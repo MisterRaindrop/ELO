@@ -84,7 +84,7 @@
     "@xterm/addon-serialize-daemon": "npm:@xterm/addon-serialize@0.15.0-beta.330",
     "@xterm/headless": "^5.5.0",
     "@xterm/headless-daemon": "npm:@xterm/headless@6.1.0-beta.334",
-    "@xterm/xterm": "^5.5.0",
+    "@xterm/xterm": "^6.0.0",
     "builder-util-runtime": "9.7.0",
     "electron-updater": "^6.8.11",
     "livekit-server-sdk": "^2.19.1",
