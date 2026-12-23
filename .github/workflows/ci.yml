@@ -142,6 +142,8 @@ jobs:
       matrix:
         os: [macos-15, ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
+    # Windows support is Experimental; keep running for visibility without blocking macOS/Linux CI.
+    continue-on-error: ${{ matrix.os == 'windows-2022' }}
     timeout-minutes: 25
     env:
       GIT_CONFIG_COUNT: "1"
@@ -314,6 +316,8 @@ jobs:
           - os: windows-2022
             shard: 4/4
     runs-on: ${{ matrix.os }}
+    # Windows support is Experimental; keep running for visibility without blocking macOS/Linux CI.
+    continue-on-error: ${{ matrix.os == 'windows-2022' }}
     timeout-minutes: 25
     env:
       GIT_CONFIG_COUNT: "1"

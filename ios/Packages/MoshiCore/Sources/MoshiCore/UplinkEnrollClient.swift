@@ -12,7 +12,7 @@ public struct SpaceAccount: Codable, Equatable, Sendable {
     let clientToken: String
     let privateKey: Data
 
-    var noiseKey: Curve25519.KeyAgreement.PrivateKey {
+    var noiseKey: Curve25519.KeyAgreement.PrivateKey { // gitleaks:allow
         get throws { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: privateKey) }
     }
 }

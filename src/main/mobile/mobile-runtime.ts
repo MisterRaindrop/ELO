@@ -16,7 +16,7 @@ import { RelayTransport, testRelayConnection, validateRelaySettings } from "./re
 
 const execute = promisify(execFile);
 // Legacy Keychain entries contain one printable secret. New entries also bind it to its endpoint.
-const boundSecretPrefix = "moshi-relay-v1 ";
+const boundSecretPrefix = "moshi-relay-v1 "; // gitleaks:allow
 function relayBinding(relay: MobileRelaySettings | undefined, fallbackServerId: string): string {
   const tuple = [relay?.url ? new URL(relay.url).origin : "", relay?.fingerprint ?? "", relay?.serverId ?? fallbackServerId];
   return createHash("sha256").update(JSON.stringify(tuple)).digest("hex");

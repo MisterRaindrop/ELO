@@ -315,7 +315,7 @@
   },
   "overrides": {
     "dompurify": ">=3.5.1",
-    "tar": ">=8.0.2",
+    "tar": ">=7.5.24 <8.0.0",
     "@xterm/addon-serialize-daemon": {
       "@xterm/xterm": "$@xterm/xterm"
     }

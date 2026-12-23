@@ -138,7 +138,7 @@ public enum TriageEngine {
 }
 
 public struct TriageDismissalStore: Sendable {
-    private static let key = "moshi.triageDismissedIDs.v1"
+    private static let key = "moshi.triageDismissedIDs.v1" // gitleaks:allow
 
     public static func load(defaults: UserDefaults = .standard) -> Set<String> {
         StoredSessionIDs.load(key: key, defaults: defaults)

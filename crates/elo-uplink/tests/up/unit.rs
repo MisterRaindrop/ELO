@@ -208,7 +208,12 @@ async fn request(io: DuplexStream, store: &Store, status: u16, id: &str) -> Valu
     let body: Value = serde_json::from_slice(&buf).unwrap();
     // This is checked before the HTTP response, not only after registration.
     assert!(crate::store::exclusive(&store.path(".up.lock")).is_err());
-    let lock = crate::store::exclusive(&store.path(".lock")).unwrap();
+    // Wait briefly in case a sibling test thread's fork() has not exec()'d yet on macOS;
+    // if register() still held `.lock` across the HTTP call, this would deadlock and time out.
+    let lock = timeout(Duration::from_secs(1), store.lock())
+        .await
+        .expect("register must not hold .lock during relay HTTP request")
+        .unwrap();
     let tx: Value = json_file(&store.path("up_tx.json")).unwrap();
     assert_eq!(tx["stage"], "prepared");
     assert_eq!(tx["token_hash"], body["meta"]["attest_token_hash"]);

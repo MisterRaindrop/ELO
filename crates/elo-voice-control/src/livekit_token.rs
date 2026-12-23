@@ -367,7 +367,7 @@ mod tests {
         let connection = LiveKitConnection {
             url: LOCAL_LIVEKIT_URL.into(),
             api_key: "test-key".into(),
-            api_secret: "test-secret-that-is-long-enough-for-hs256".into(),
+            api_secret: "test-secret-that-is-long-enough-for-hs256".into(), // gitleaks:allow
         };
         let request = LocalLiveKitTokenRequest {
             discussion_id: "discussion/one".into(),
@@ -383,7 +383,7 @@ mod tests {
         let now = 1_700_000_000;
         let nonce = Uuid::parse_str("12345678-0000-4000-8000-000000000000").unwrap();
         let result = create_at(&request, &connection, &options, now, nonce).unwrap();
-        const EXPECTED: &str = "eyJhbGciOiJIUzI1NiJ9.eyJuYW1lIjoiRUxPIHVzZXIiLCJ2aWRlbyI6eyJyb29tIjoibW9zaGktdm9pY2UtZGlzY3Vzc2lvbi1vbmUtMTIzNDU2NzgiLCJyb29tSm9pbiI6dHJ1ZSwiY2FuUHVibGlzaCI6dHJ1ZSwiY2FuUHVibGlzaERhdGEiOnRydWUsImNhblN1YnNjcmliZSI6dHJ1ZX0sInJvb21Db25maWciOnsibmFtZSI6Im1vc2hpLXZvaWNlLWRpc2N1c3Npb24tb25lLTEyMzQ1Njc4IiwiZW1wdHlUaW1lb3V0IjowLCJkZXBhcnR1cmVUaW1lb3V0IjowLCJtYXhQYXJ0aWNpcGFudHMiOjAsIm1pblBsYXlvdXREZWxheSI6MCwibWF4UGxheW91dERlbGF5IjowLCJzeW5jU3RyZWFtcyI6ZmFsc2UsImFnZW50cyI6W3siYWdlbnROYW1lIjoibW9zaGktbG9jYWwtdm9pY2UiLCJtZXRhZGF0YSI6IntcImRpc2N1c3Npb25JZFwiOlwiZGlzY3Vzc2lvbi9vbmVcIixcInZvaWNlXCI6XCJzZXJlbmFcIixcInJlY29nbml0aW9uVGVybXNcIjpcIlwiLFwiYXV0b0NvcnJlY3Rpb25cIjp0cnVlfSIsInJlc3RhcnRQb2xpY3kiOiJKUlBfT05fRkFJTFVSRSIsImRlcGxveW1lbnQiOiIiLCJhdHRyaWJ1dGVzIjp7fX1dLCJtZXRhZGF0YSI6IiIsInRhZ3MiOnt9fSwiaXNzIjoidGVzdC1rZXkiLCJleHAiOjE3MDAwMDcyMDAsIm5iZiI6MTcwMDAwMDAwMCwic3ViIjoidGVzdC11c2VyIn0.93xaXYNOLbDmwKA_4k16oFmC33qytFvLpDJbBorRm5w";
+        const EXPECTED: &str = "eyJhbGciOiJIUzI1NiJ9.eyJuYW1lIjoiRUxPIHVzZXIiLCJ2aWRlbyI6eyJyb29tIjoibW9zaGktdm9pY2UtZGlzY3Vzc2lvbi1vbmUtMTIzNDU2NzgiLCJyb29tSm9pbiI6dHJ1ZSwiY2FuUHVibGlzaCI6dHJ1ZSwiY2FuUHVibGlzaERhdGEiOnRydWUsImNhblN1YnNjcmliZSI6dHJ1ZX0sInJvb21Db25maWciOnsibmFtZSI6Im1vc2hpLXZvaWNlLWRpc2N1c3Npb24tb25lLTEyMzQ1Njc4IiwiZW1wdHlUaW1lb3V0IjowLCJkZXBhcnR1cmVUaW1lb3V0IjowLCJtYXhQYXJ0aWNpcGFudHMiOjAsIm1pblBsYXlvdXREZWxheSI6MCwibWF4UGxheW91dERlbGF5IjowLCJzeW5jU3RyZWFtcyI6ZmFsc2UsImFnZW50cyI6W3siYWdlbnROYW1lIjoibW9zaGktbG9jYWwtdm9pY2UiLCJtZXRhZGF0YSI6IntcImRpc2N1c3Npb25JZFwiOlwiZGlzY3Vzc2lvbi9vbmVcIixcInZvaWNlXCI6XCJzZXJlbmFcIixcInJlY29nbml0aW9uVGVybXNcIjpcIlwiLFwiYXV0b0NvcnJlY3Rpb25cIjp0cnVlfSIsInJlc3RhcnRQb2xpY3kiOiJKUlBfT05fRkFJTFVSRSIsImRlcGxveW1lbnQiOiIiLCJhdHRyaWJ1dGVzIjp7fX1dLCJtZXRhZGF0YSI6IiIsInRhZ3MiOnt9fSwiaXNzIjoidGVzdC1rZXkiLCJleHAiOjE3MDAwMDcyMDAsIm5iZiI6MTcwMDAwMDAwMCwic3ViIjoidGVzdC11c2VyIn0.93xaXYNOLbDmwKA_4k16oFmC33qytFvLpDJbBorRm5w"; // gitleaks:allow
         assert_eq!(result.token, EXPECTED);
         let verified = verify(EXPECTED, "test-key", &connection.api_secret, now).unwrap();
         assert_eq!(verified.video.room, result.room);

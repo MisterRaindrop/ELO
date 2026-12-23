@@ -44,7 +44,7 @@ enum NoiseIK {
 }
 
 final class NoiseIKInitiator {
-    private typealias Key = Curve25519.KeyAgreement.PrivateKey
+    private typealias Key = Curve25519.KeyAgreement.PrivateKey // gitleaks:allow
     private let client: Key
     private let ephemeral: Key
     private let host: Data

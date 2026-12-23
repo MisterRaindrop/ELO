@@ -85,7 +85,7 @@ const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const TIMEOUT_MS = 15_000;
 // gh applies enterprise environment tokens to any non-cloud hostname. A checkout's
 // origin can use a login already scoped to that host.
-const ghPrefix = ["env", "-u", "GH_DEBUG", "-u", "GH_ENTERPRISE_TOKEN", "-u", "GITHUB_ENTERPRISE_TOKEN",
+const ghPrefix = ["env", "-u", "GH_DEBUG", "-u", "GH_ENTERPRISE_TOKEN", "-u", "GITHUB_ENTERPRISE_TOKEN", // gitleaks:allow
   "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1", "gh"];
 const identifierPattern = /^[#!A-Za-z0-9._-]{1,64}$/u;
 const jiraKey = /^[A-Z][A-Z0-9_]*-\d+$/iu;
