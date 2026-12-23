@@ -3,11 +3,14 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../../shared/contracts";
 import { serializeRemoteArgv, type RemoteCommandRunner } from "../remote";
 import { LocalCommandRunner } from "../remote/local-runner";
 import { MobileGitActions } from "./mobile-git-actions";
+
+// Every test in this suite spawns multiple real git subprocesses; give CI runners headroom.
+vi.setConfig({ testTimeout: 15_000 });
 
 const execute = promisify(execFile);
 const host = { id: "mac", address: "127.0.0.1" } as HostRecord;
@@ -404,7 +407,7 @@ describe("mobile worktrees and GitHub reads", () => {
     expect((await actions.worktrees({ path: f.path })).worktrees).toHaveLength(1);
     const clean = await actions.worktreeCreate({ repoPath: f.path, branchName: "clean" });
     expect(await actions.worktreeRemove({ repoPath: f.path, worktreePath: clean.path })).toEqual({ ok: true, removedPath: clean.path });
-  }, 15_000);
+  });
 
   it("lists GitHub issues with validated flags and normalized authors and labels", async () => {
     const f = await repository(), gh = await stubGh(f);
