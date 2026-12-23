@@ -120,7 +120,7 @@
 
     <rect x="566" y="36" width="258" height="64" rx="9" fill="#0e0e22" stroke="#94a3b8" stroke-opacity="0.22" />
     <text x="580" y="57" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">Agent Hub &amp; MCP</text>
-    <text x="580" y="75" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">44+ catalog agents (21+ ACP),</text>
+    <text x="580" y="75" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">Multi-agent CLI &amp; ACP catalog,</text>
     <text x="580" y="90" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">skills, rules &amp; MCP provisioning</text>
 
     <rect x="838" y="36" width="260" height="64" rx="9" fill="#0e0e22" stroke="#a78bfa" stroke-opacity="0.38" />

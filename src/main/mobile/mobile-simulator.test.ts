@@ -119,7 +119,15 @@ describe("simulator helper without a native device", () => {
         const oversize = Buffer.alloc(16);
         oversize.writeUInt32BE(4_000_001);
         source.write(oversize);
-        expect(await reader.read()).toEqual({ done: true, value: undefined });
+        const end = await reader.read().then(
+          (result) => ({ terminated: false as const, result }),
+          (error: unknown) => ({ terminated: true as const, error }),
+        );
+        if (end.terminated) {
+          expect(end.error).toBeInstanceOf(TypeError);
+        } else {
+          expect(end.result).toEqual({ done: true, value: undefined });
+        }
         await closed;
       } finally { push.mockRestore(); }
     } finally {

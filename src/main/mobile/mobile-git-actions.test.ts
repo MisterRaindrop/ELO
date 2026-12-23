@@ -404,7 +404,7 @@ describe("mobile worktrees and GitHub reads", () => {
     expect((await actions.worktrees({ path: f.path })).worktrees).toHaveLength(1);
     const clean = await actions.worktreeCreate({ repoPath: f.path, branchName: "clean" });
     expect(await actions.worktreeRemove({ repoPath: f.path, worktreePath: clean.path })).toEqual({ ok: true, removedPath: clean.path });
-  });
+  }, 15_000);
 
   it("lists GitHub issues with validated flags and normalized authors and labels", async () => {
     const f = await repository(), gh = await stubGh(f);

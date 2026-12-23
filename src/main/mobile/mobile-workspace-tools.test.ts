@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -72,25 +72,31 @@ describe("mobile MCP settings", () => {
     const project = { mcpServers: { project: { url: "https://example.test/mcp" } } };
     await writeFile(f.claude, JSON.stringify(claude), { mode: 0o640 });
     await writeFile(f.projectConfig, JSON.stringify(project));
-    const before = await stat(f.claude);
-    expect(await Promise.all([
-      f.tools.mcpToggle({ id: "first", enabled: true, source: "claude", projectPath: f.project }),
-      f.tools.mcpToggle({ id: "second", enabled: false, source: "claude", projectPath: f.project }),
-      f.tools.mcpToggle({ id: "project", enabled: false, source: "project", projectPath: f.project }),
-    ])).toEqual([{ ok: true }, { ok: true }, { ok: true }]);
-    expect(JSON.parse(await readFile(f.claude, "utf8"))).toEqual({
-      ...claude, projects: { [f.project]: { disabledMcpServers: ["second"], preserved: true } },
-    });
-    expect(JSON.parse(await readFile(f.projectConfig, "utf8"))).toEqual(project);
-    const settings = join(f.project, ".claude/settings.local.json");
-    expect(JSON.parse(await readFile(settings, "utf8"))).toEqual({ disabledMcpjsonServers: ["project"] });
-    const after = await stat(f.claude);
-    expect(after.ino).not.toBe(before.ino);
-    expect(after.mode).toBe(before.mode);
-    expect((await readdir(f.root)).sort()).toEqual(["claude.json", "workspace"]);
-    expect((await f.tools.mcpList({ projectPath: f.project })).servers.map((server) => server.enabled)).toEqual([true, false, false]);
-    expect(await f.tools.mcpToggle({ id: "project", enabled: true, source: "project", projectPath: f.project })).toEqual({ ok: true });
-    expect(JSON.parse(await readFile(settings, "utf8"))).toEqual({ disabledMcpjsonServers: [] });
+    // Keep the original inode pinned so ext4 cannot recycle it on the second sequential atomic rewrite.
+    const pinned = await open(f.claude, "r");
+    try {
+      const before = await stat(f.claude);
+      expect(await Promise.all([
+        f.tools.mcpToggle({ id: "first", enabled: true, source: "claude", projectPath: f.project }),
+        f.tools.mcpToggle({ id: "second", enabled: false, source: "claude", projectPath: f.project }),
+        f.tools.mcpToggle({ id: "project", enabled: false, source: "project", projectPath: f.project }),
+      ])).toEqual([{ ok: true }, { ok: true }, { ok: true }]);
+      expect(JSON.parse(await readFile(f.claude, "utf8"))).toEqual({
+        ...claude, projects: { [f.project]: { disabledMcpServers: ["second"], preserved: true } },
+      });
+      expect(JSON.parse(await readFile(f.projectConfig, "utf8"))).toEqual(project);
+      const settings = join(f.project, ".claude/settings.local.json");
+      expect(JSON.parse(await readFile(settings, "utf8"))).toEqual({ disabledMcpjsonServers: ["project"] });
+      const after = await stat(f.claude);
+      expect(after.ino).not.toBe(before.ino);
+      expect(after.mode).toBe(before.mode);
+      expect((await readdir(f.root)).sort()).toEqual(["claude.json", "workspace"]);
+      expect((await f.tools.mcpList({ projectPath: f.project })).servers.map((server) => server.enabled)).toEqual([true, false, false]);
+      expect(await f.tools.mcpToggle({ id: "project", enabled: true, source: "project", projectPath: f.project })).toEqual({ ok: true });
+      expect(JSON.parse(await readFile(settings, "utf8"))).toEqual({ disabledMcpjsonServers: [] });
+    } finally {
+      await pinned.close();
+    }
   });
 
   it("handles missing and malformed files independently and reports read-only configs", async () => {
