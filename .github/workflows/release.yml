@@ -139,7 +139,7 @@ jobs:
           node scripts/remote-daemon/check-remote-daemon.mjs
           (cd out/remote-daemon && sha256sum -c SHA256SUMS)
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-remote-daemon
           path: out/remote-daemon
@@ -169,7 +169,7 @@ jobs:
           node scripts/uplink/check-uplink.mjs
           (cd out/uplink && sha256sum -c SHA256SUMS)
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-uplink
           path: out/uplink
@@ -281,7 +281,7 @@ jobs:
             cp "$asset" release-assets/
           done
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets-${{ matrix.platform }}-${{ matrix.arch }}
           path: release-assets
@@ -328,7 +328,7 @@ jobs:
       - name: Package and verify the native arm64 app
         run: npx --no-install electron-builder --win dir --arm64 --publish never -c.directories.output=release-arm64
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: acceptance-windows-arm64
           path: release-arm64/*-unpacked/
