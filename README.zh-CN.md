@@ -48,7 +48,7 @@
 
 1. **持久化本机与 SSH Daemon** — 终端 PTY 与滚动历史托管在独立 daemon 中：本机走认证 Unix Socket，远端支持 `SSH + tmux`、受管 Node.js 包或零宿主依赖的静态 Rust/musl daemon。关闭应用、切换网络或升级版本后，Agent 会话持续运行并无损重连。
 2. **默认并行隔离** — 每个任务拥有独立的 Git 工作树与分支、内置差异审阅器、显式命令审批门控，以及操作系统级进程沙箱（macOS Seatbelt 与 Linux `bwrap`），多个 Agent 并行开发互不污染。
-3. **Agent 无关与统一工具编排** — 开箱内置 **44+ 编程 Agent**（含 **21+ Agent Client Protocol (ACP)** 集成），并支持注册自定义 CLI、ACP 或 OpenAI 兼容运行时；通过 Agent Hub 在本机与远端主机一致分发 MCP 工具、技能与项目指令。
+3. **兼容多种编程 Agent 与统一编排** — 开箱兼容 **Claude Code、Codex、Gemini CLI** 等主流命令行与 **Agent Client Protocol（ACP）** 编程 Agent，并支持注册自定义 CLI、ACP 或 OpenAI 兼容运行时；通过 Agent Hub 在本机与远端主机一致分发 MCP 工具、技能与项目指令。
 4. **本地优先与零信任端到端加密** — 工作区数据全部存储在本地 SQLite 与系统钥匙串，零遥测；iPhone 客户端可通过 Tailscale TLS 直连，或经自建 Go 中继建立 `Noise NK` 端到端加密隧道；另支持在 Apple Silicon 上部署全本地语音栈（LiveKit、MLX Whisper、Qwen）。
 
 ## 5 分钟快速上手
@@ -88,7 +88,7 @@ npm run dev
 
 | 能力领域 | 提供的功能 | 当前状态 |
 | --- | --- | --- |
-| **多 Agent 工作台与 Agent Hub** | 44+ 内置编程 Agent（含 21+ ACP）、自定义 Agent 注册表、终端/结构化聊天切换、统一 MCP / 技能 / 指令分发 | `Stable` |
+| **多 Agent 工作台与 Agent Hub** | 多 Agent 命令行与 ACP 协议兼容（Claude Code、Codex、Gemini CLI 等）、自定义 Agent 注册表、终端/结构化聊天切换、统一 MCP / 技能 / 指令分发 | `Stable` |
 | **持久化本机与 SSH 终端** | 本机 Rust/Node daemon、SSH + tmux、受管 Linux Node 包与可选静态 Rust/musl daemon，断网与重启后无损重连 | `Stable` |
 | **Git 工作树、差异审阅与沙箱** | 按任务隔离分支与工作树、内置 Diff 审阅、命令审批门控，以及操作系统级进程隔离（macOS Seatbelt / Linux `bwrap`） | `Stable`（工作树）· `Beta`（OS 沙箱） |
 | **Bot、Autopilot 与插件 SDK** | 定时与按需 Bot、受治理的 Autopilot Worker、Webhook/聊天连接器、内置插件（知识库、Skin Studio）及 `@elo/plugin-sdk` | `Stable`（内置）· `Beta`（第三方 SDK） |

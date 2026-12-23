@@ -48,7 +48,7 @@
 
 1. **Persistent Local & SSH Daemons** — Terminal PTYs and scrollback live in a managed local daemon (authenticated Unix sockets) or on remote Linux hosts (`SSH + tmux`, managed Node bundle, or zero-dependency static Rust/musl daemon). Close the app, switch networks, or upgrade — your agents keep running and reattach without losing state.
 2. **Parallel Isolation by Default** — Every task gets its own Git worktree and branch, inline diff viewer, explicit command approval gates, and OS-level process sandboxing (macOS Seatbelt and Linux `bwrap`) so parallel agents never collide on a shared working tree.
-3. **Agent-Agnostic** — Launch **44+ coding agents** out of the box, including **21+ Agent Client Protocol (ACP)** integrations, or register your own CLI, ACP, or OpenAI-compatible runtime. Provision MCP servers, skills, and project instructions consistently across machines through Agent Hub.
+3. **Multi-Agent Compatible** — Work seamlessly across **Claude Code, Codex, Gemini CLI**, and dozens of other built-in CLI and **Agent Client Protocol (ACP)** agents, or register your own CLI, ACP, or OpenAI-compatible runtime. Provision MCP servers, skills, and project instructions consistently across machines through Agent Hub.
 4. **Local-First & Zero-Trust E2EE** — Workspace state stays on your machine in SQLite and OS Keychain with zero telemetry. Pair an iPhone companion directly over Tailscale TLS or through a self-hosted Go relay using end-to-end encrypted `Noise NK` tunnels, and optionally run an on-device Apple Silicon voice stack (LiveKit, MLX Whisper, Qwen).
 
 ## 5-Minute Quickstart
@@ -88,7 +88,7 @@ Run `npm run build` to type-check and build the desktop app, or `npm test` to ru
 
 | Area | Capabilities | Status |
 | --- | --- | --- |
-| **Multi-agent workspace & Agent Hub** | 44+ catalog coding agents (21+ ACP), custom agent registry, live session switching, and unified MCP / skills / instructions provisioning | `Stable` |
+| **Multi-agent workspace & Agent Hub** | Built-in multi-agent CLI & ACP compatibility (Claude Code, Codex, Gemini CLI, and more), custom agent registry, live session switching, and unified MCP / skills / instructions provisioning | `Stable` |
 | **Persistent local & SSH terminals** | Reconnectable PTY sessions and scrollback via local Rust/Node daemon, SSH + tmux, managed Linux Node bundle, and opt-in static Rust/musl daemon | `Stable` |
 | **Git worktrees, diff review & sandboxing** | Dedicated branch/worktree per task, inline diff review, approval gates, and OS process isolation (macOS Seatbelt / Linux `bwrap`) | `Stable` (worktrees) · `Beta` (OS sandbox) |
 | **Bots, Autopilot & Plugin SDK** | Scheduled/on-demand Bots, governed Autopilot workers, webhooks/connectors, bundled plugins (Knowledge Base, Skin Studio), and `@elo/plugin-sdk` | `Stable` (bundled) · `Beta` (3rd-party SDK) |
