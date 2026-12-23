@@ -115,7 +115,7 @@
     "livekit-client": "^2.22.3",
     "mermaid": "^11.17.2",
     "monaco-editor": "^0.58.0",
-    "playwright": "^1.65.2",
+    "playwright": "^1.66.1",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
     "react-markdown": "^10.1.0",
