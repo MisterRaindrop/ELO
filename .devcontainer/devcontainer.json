@@ -1,0 +1,22 @@
+{
+  "name": "ELO contributor workspace",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "remoteUser": "vscode",
+  "features": {
+    "ghcr.io/devcontainers/features/node:2": {
+      "version": "24"
+    },
+    "ghcr.io/devcontainers/features/rust:1": {
+      "version": "latest",
+      "components": "rustfmt,clippy"
+    },
+    "ghcr.io/devcontainers/features/go:1": {
+      "version": "1.26",
+      "installGoTools": false
+    },
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    }
+  },
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y build-essential pkg-config tmux && npm ci"
+}

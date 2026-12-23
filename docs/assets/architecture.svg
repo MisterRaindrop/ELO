@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-labelledby="elo-arch-title elo-arch-desc">
+  <title id="elo-arch-title">ELO Layered Architecture Diagram</title>
+  <desc id="elo-arch-desc">Four-layer architecture of ELO connecting ELO Desktop (Electron, React, WebContentsView), Local and Remote Rust/Node Daemons with OS Sandboxing, Agent Orchestration (Worktrees, Bots, Autopilot, MCP, Plugin SDK), and Companion Surfaces (iOS SwiftUI, Encrypted Relay, Headless CLI, Local Voice).</desc>
+  <defs>
+    <linearGradient id="arch-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090d16" />
+      <stop offset="50%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#111b30" />
+    </linearGradient>
+    <pattern id="arch-grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#94a3b8" stroke-opacity="0.05" stroke-width="1" />
+    </pattern>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 2 L 8 5 L 1 8 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 2 L 8 5 L 1 8 z" fill="#34d399" />
+    </marker>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 2 L 8 5 L 1 8 z" fill="#a78bfa" />
+    </marker>
+    <clipPath id="arch-clip">
+      <rect x="8" y="8" width="1184" height="644" rx="22" />
+    </clipPath>
+  </defs>
+
+  <!-- Outer card frame -->
+  <g clip-path="url(#arch-clip)">
+    <rect x="8" y="8" width="1184" height="644" rx="22" fill="url(#arch-bg)" />
+    <rect x="8" y="8" width="1184" height="644" fill="url(#arch-grid)" />
+  </g>
+  <rect x="8.5" y="8.5" width="1183" height="643" rx="21.5" fill="none" stroke="#94a3b8" stroke-opacity="0.28" stroke-width="1" />
+
+  <!-- Title header -->
+  <g transform="translate(40, 38)">
+    <text x="0" y="16" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="20" font-weight="750" letter-spacing="-0.015em">ELO System Architecture</text>
+    <text x="0" y="36" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5">Layered trust boundaries across Desktop UI, persistent local/SSH daemons, agent orchestration, and companion surfaces</text>
+    <rect x="942" y="2" width="178" height="24" rx="12" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.35" />
+    <text x="1031" y="17.5" text-anchor="middle" fill="#bae6fd" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600">4 LAYERS · E2E SANDBOXED</text>
+  </g>
+
+  <!-- LAYER 1: ELO DESKTOP -->
+  <g transform="translate(40, 96)">
+    <rect x="0" y="0" width="1120" height="106" rx="14" fill="#111c33" fill-opacity="0.92" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.2" />
+    <rect x="0" y="0" width="6" height="106" rx="3" fill="#38bdf8" />
+    <text x="22" y="24" fill="#38bdf8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.08em">01 · ELO DESKTOP APPLICATION (ELECTRON)</text>
+
+    <!-- Card 1.1 -->
+    <rect x="22" y="36" width="336" height="56" rx="9" fill="#0b1220" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="36" y="57" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">React Workspace Renderer</text>
+    <text x="36" y="76" fill="#94a3b8" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">Context-isolated · No Node · Typed Preload IPC</text>
+
+    <!-- Card 1.2 -->
+    <rect x="376" y="36" width="356" height="56" rx="9" fill="#0b1220" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="390" y="57" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">WebContentsView Surfaces</text>
+    <text x="390" y="76" fill="#94a3b8" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">Floating Panes · Diffs · Browser · Plugin Guests</text>
+
+    <!-- Card 1.3 -->
+    <rect x="750" y="36" width="348" height="56" rx="9" fill="#0b1220" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="764" y="57" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">Electron Main Control Plane</text>
+    <text x="764" y="76" fill="#94a3b8" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">SQLite · Keychain · SSH · Mobile Bridge · Updates</text>
+  </g>
+
+  <!-- Connector 1 <-> 2 -->
+  <g>
+    <line x1="250" y1="205" x2="250" y2="233" stroke="#38bdf8" stroke-width="1.6" marker-start="url(#arrow-cyan)" marker-end="url(#arrow-cyan)" />
+    <line x1="600" y1="205" x2="600" y2="233" stroke="#38bdf8" stroke-width="1.6" marker-start="url(#arrow-cyan)" marker-end="url(#arrow-cyan)" />
+    <line x1="950" y1="205" x2="950" y2="233" stroke="#38bdf8" stroke-width="1.6" marker-start="url(#arrow-cyan)" marker-end="url(#arrow-cyan)" />
+    <rect x="466" y="209" width="268" height="20" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.35" />
+    <text x="600" y="222.5" text-anchor="middle" fill="#bae6fd" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10">Auth Unix Socket · SSH Forward / Stdio Bridge</text>
+  </g>
+
+  <!-- LAYER 2: LOCAL & REMOTE DAEMONS + OS SANDBOX -->
+  <g transform="translate(40, 236)">
+    <rect x="0" y="0" width="1120" height="106" rx="14" fill="#101f2b" fill-opacity="0.92" stroke="#34d399" stroke-opacity="0.38" stroke-width="1.2" />
+    <rect x="0" y="0" width="6" height="106" rx="3" fill="#34d399" />
+    <text x="22" y="24" fill="#34d399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.08em">02 · LOCAL &amp; REMOTE DAEMON RUNTIME (PERSISTENT PTY + OS SANDBOX)</text>
+
+    <!-- Card 2.1 -->
+    <rect x="22" y="36" width="336" height="56" rx="9" fill="#0a141d" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="36" y="57" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">Local macOS Daemon</text>
+    <text x="36" y="76" fill="#94a3b8" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">Rust moshi-daemon &amp; Node PTY · Reconnectable</text>
+
+    <!-- Card 2.2 -->
+    <rect x="376" y="36" width="356" height="56" rx="9" fill="#0a141d" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="390" y="57" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">Linux SSH Hosts (x64 &amp; arm64)</text>
+    <text x="390" y="76" fill="#94a3b8" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">SSH + tmux · Managed Node · Opt-in Rust/musl</text>
+
+    <!-- Card 2.3 -->
+    <rect x="750" y="36" width="348" height="56" rx="9" fill="#0a141d" stroke="#34d399" stroke-opacity="0.35" />
+    <text x="764" y="57" fill="#ecfdf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">OS Process Sandboxing</text>
+    <text x="764" y="76" fill="#6ee7b7" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">macOS Seatbelt · Linux bwrap · Scoped FS/Net</text>
+  </g>
+
+  <!-- Connector 2 <-> 3 -->
+  <g>
+    <line x1="250" y1="345" x2="250" y2="373" stroke="#34d399" stroke-width="1.6" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)" />
+    <line x1="600" y1="345" x2="600" y2="373" stroke="#34d399" stroke-width="1.6" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)" />
+    <line x1="950" y1="345" x2="950" y2="373" stroke="#34d399" stroke-width="1.6" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)" />
+    <rect x="444" y="349" width="312" height="20" rx="10" fill="#0f172a" stroke="#34d399" stroke-opacity="0.35" />
+    <text x="600" y="362.5" text-anchor="middle" fill="#a7f3d0" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10">ACP · MCP Relay · Agent Hooks · Approval Policies</text>
+  </g>
+
+  <!-- LAYER 3: AGENT ORCHESTRATION & EXTENSIBILITY -->
+  <g transform="translate(40, 376)">
+    <rect x="0" y="0" width="1120" height="114" rx="14" fill="#171630" fill-opacity="0.92" stroke="#a78bfa" stroke-opacity="0.4" stroke-width="1.2" />
+    <rect x="0" y="0" width="6" height="114" rx="3" fill="#a78bfa" />
+    <text x="22" y="24" fill="#c4b5fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.08em">03 · AGENT ORCHESTRATION, WORKTREES &amp; EXTENSIBILITY</text>
+
+    <!-- 4 cards across -->
+    <rect x="22" y="36" width="258" height="64" rx="9" fill="#0e0e22" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="36" y="57" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">Git Worktrees &amp; Review</text>
+    <text x="36" y="75" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">Isolated branches per task,</text>
+    <text x="36" y="90" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">diff viewer &amp; merge gates</text>
+
+    <rect x="294" y="36" width="258" height="64" rx="9" fill="#0e0e22" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="308" y="57" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">Bots &amp; Autopilot</text>
+    <text x="308" y="75" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">Bot Core, scheduled runs,</text>
+    <text x="308" y="90" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">governed workers &amp; webhooks</text>
+
+    <rect x="566" y="36" width="258" height="64" rx="9" fill="#0e0e22" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="580" y="57" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">Agent Hub &amp; MCP</text>
+    <text x="580" y="75" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">44+ catalog agents (21+ ACP),</text>
+    <text x="580" y="90" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">skills, rules &amp; MCP provisioning</text>
+
+    <rect x="838" y="36" width="260" height="64" rx="9" fill="#0e0e22" stroke="#a78bfa" stroke-opacity="0.38" />
+    <text x="852" y="57" fill="#f5f3ff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">@elo/plugin-sdk &amp; Plugins</text>
+    <text x="852" y="75" fill="#c4b5fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">Capability-scoped host APIs,</text>
+    <text x="852" y="90" fill="#c4b5fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11">Knowledge Base &amp; Skin Studio</text>
+  </g>
+
+  <!-- Connector 3 <-> 4 -->
+  <g>
+    <line x1="250" y1="493" x2="250" y2="521" stroke="#a78bfa" stroke-width="1.6" marker-start="url(#arrow-violet)" marker-end="url(#arrow-violet)" />
+    <line x1="600" y1="493" x2="600" y2="521" stroke="#a78bfa" stroke-width="1.6" marker-start="url(#arrow-violet)" marker-end="url(#arrow-violet)" />
+    <line x1="950" y1="493" x2="950" y2="521" stroke="#a78bfa" stroke-width="1.6" marker-start="url(#arrow-violet)" marker-end="url(#arrow-violet)" />
+    <rect x="424" y="497" width="352" height="20" rx="10" fill="#0f172a" stroke="#a78bfa" stroke-opacity="0.35" />
+    <text x="600" y="510.5" text-anchor="middle" fill="#ddd6fe" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10">TLS 1.3 + Noise NK E2EE · Run-Scoped Bearer API · Local Audio</text>
+  </g>
+
+  <!-- LAYER 4: COMPANION SURFACES & HEADLESS CLI -->
+  <g transform="translate(40, 524)">
+    <rect x="0" y="0" width="1120" height="104" rx="14" fill="#1e1b26" fill-opacity="0.92" stroke="#f59e0b" stroke-opacity="0.38" stroke-width="1.2" />
+    <rect x="0" y="0" width="6" height="104" rx="3" fill="#f59e0b" />
+    <text x="22" y="24" fill="#fbbf24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.08em">04 · COMPANION SURFACES, RELAY &amp; HEADLESS AUTOMATION</text>
+
+    <!-- Card 4.1 -->
+    <rect x="22" y="36" width="336" height="54" rx="9" fill="#14111b" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="36" y="56" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">iOS SwiftUI Companion &amp; Go Relay</text>
+    <text x="36" y="75" fill="#94a3b8" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">Tailscale Direct or moshi-relay (Noise NK E2EE)</text>
+
+    <!-- Card 4.2 -->
+    <rect x="376" y="36" width="356" height="54" rx="9" fill="#14111b" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="390" y="56" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">Headless CLI &amp; Project Contract</text>
+    <text x="390" y="75" fill="#94a3b8" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">elo.yaml · moshi CLI · CI &amp; Run Decisions</text>
+
+    <!-- Card 4.3 -->
+    <rect x="750" y="36" width="348" height="54" rx="9" fill="#14111b" stroke="#94a3b8" stroke-opacity="0.22" />
+    <text x="764" y="56" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="650">Local Apple Silicon Voice Stack</text>
+    <text x="764" y="75" fill="#94a3b8" font-family="'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">LiveKit · MLX Whisper ASR · Qwen Local TTS</text>
+  </g>
+</svg>

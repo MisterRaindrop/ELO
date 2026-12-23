@@ -1,0 +1,4189 @@
+/* Minimalist Cursor / VS Code v2 Monaco Code Surface — aligned 1:1 with Moshi Hub --mac-* tokens */
+
+.monaco-code {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  background: var(--mac-window);
+  color: var(--mac-text);
+  overflow: hidden;
+  user-select: none;
+}
+
+.monaco-code__body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Shared Icon & Button Primitives */
+.monaco-code__icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: var(--mac-secondary);
+  background: transparent;
+  flex: 0 0 auto;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.monaco-code__icon-btn--xs {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+.monaco-code__icon-btn:hover:not(:disabled) {
+  color: var(--mac-text);
+  background: var(--mac-hover);
+}
+
+.monaco-code__icon-btn--active {
+  color: var(--mac-text);
+  background: var(--mac-control);
+}
+
+.monaco-code__icon-btn--danger {
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+}
+
+.monaco-code__icon-btn:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+
+.monaco-code__icon-btn svg,
+.monaco-code__btn svg,
+.monaco-code__drawer svg,
+.monaco-code__tab-graph-ico svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.55;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.monaco-code__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--mac-control);
+  color: var(--mac-text);
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.monaco-code__btn:hover:not(:disabled) {
+  background: var(--mac-control-hover);
+}
+
+.monaco-code__btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.monaco-code__btn--primary {
+  background: var(--mac-primary);
+  color: var(--mac-on-primary);
+  font-weight: 550;
+}
+
+.monaco-code__btn--primary:hover:not(:disabled) {
+  background: var(--mac-primary-hover);
+}
+
+.monaco-code__btn--danger {
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+  font-weight: 560;
+}
+
+/* Collapsible & Resizable Left Sidebar */
+.monaco-code__drawer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 244px;
+  min-width: 190px;
+  max-width: 380px;
+  flex: 0 0 244px;
+  min-height: 0;
+  border-right: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+  overflow: hidden;
+}
+
+.monaco-code__drawer-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 8;
+}
+
+.monaco-code__drawer-resizer:hover {
+  background: var(--mac-accent-soft);
+}
+
+/* Cursor Centered Sidebar Top Icons + `⌄` Views & Mini-Plugins Popover */
+.monaco-code__sidebar-tabs-wrap {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.monaco-code__sidebar-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--mac-separator);
+  flex: 0 0 auto;
+}
+
+.monaco-code__sidebar-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mac-tertiary);
+  cursor: pointer;
+  transition: background 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.monaco-code__sidebar-tab svg {
+  width: 15px;
+  height: 15px;
+}
+
+.monaco-code__sidebar-tab--chevron svg {
+  width: 12px;
+  height: 12px;
+}
+
+.monaco-code__sidebar-tab--temp {
+  border: 1px dashed var(--mac-separator-strong);
+}
+
+.monaco-code__sidebar-tab:hover {
+  color: var(--mac-text);
+  background: var(--mac-hover);
+}
+
+.monaco-code__sidebar-tab.active {
+  color: var(--mac-text);
+  background: var(--mac-control);
+}
+
+.monaco-code__sidebar-badge {
+  position: absolute;
+  top: -1px;
+  right: -2px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 99px;
+  background: var(--mac-accent);
+  color: #fff;
+  font: 650 8.5px/13px var(--mac-mono);
+  text-align: center;
+}
+
+.monaco-code__views-popover {
+  position: absolute;
+  top: 32px;
+  left: 8px;
+  right: 8px;
+  z-index: 65;
+  padding: 4px;
+  border-radius: var(--mac-radius-md);
+  border: 1px solid var(--mac-separator-strong);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(20px);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.monaco-code__views-item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 5px;
+}
+
+.monaco-code__views-item:hover {
+  background: var(--mac-hover);
+}
+
+.monaco-code__views-item.active {
+  background: var(--mac-accent-soft);
+}
+
+.monaco-code__views-item-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--mac-text);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__views-item.active .monaco-code__views-item-main {
+  color: var(--mac-accent-text);
+  font-weight: 530;
+}
+
+.monaco-code__views-item-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--mac-secondary);
+  flex: 0 0 auto;
+}
+
+.monaco-code__views-item.active .monaco-code__views-item-ico {
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__views-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__views-item-kbd {
+  font: 500 9.5px/1 var(--mac-mono);
+  color: var(--mac-tertiary);
+  flex: 0 0 auto;
+}
+
+.monaco-code__views-pin-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-right: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-tertiary);
+  opacity: 0.55;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: opacity 120ms var(--ease-out), color 120ms var(--ease-out), background 120ms var(--ease-out);
+}
+
+.monaco-code__views-pin-btn svg {
+  width: 12px;
+  height: 12px;
+}
+
+.monaco-code__views-item:hover .monaco-code__views-pin-btn,
+.monaco-code__views-pin-btn.is-pinned {
+  opacity: 1;
+}
+
+.monaco-code__views-pin-btn.is-pinned {
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__views-pin-btn:hover {
+  background: var(--mac-control);
+  color: var(--mac-text);
+}
+
+.monaco-code__standalone-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 6px 10px;
+}
+
+.monaco-code__drawer-pane {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.monaco-code__section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  height: 26px;
+  padding: 0 6px 0 8px;
+  border-bottom: 1px solid var(--mac-separator);
+  flex: 0 0 auto;
+}
+
+.monaco-code__section-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--mac-secondary);
+  cursor: pointer;
+}
+
+.monaco-code__section-toggle:hover {
+  color: var(--mac-text);
+}
+
+.monaco-code__section-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  color: var(--mac-secondary);
+}
+
+.monaco-code__section-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: 0 0 auto;
+}
+
+.monaco-code__count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: 99px;
+  background: var(--mac-control);
+  color: var(--mac-secondary);
+  font: 600 9.5px/1 var(--mac-mono);
+  flex: 0 0 auto;
+}
+
+.monaco-code__drawer-empty {
+  padding: 14px 10px;
+  font-size: 11px;
+  color: var(--mac-tertiary);
+  text-align: center;
+  line-height: 1.5;
+}
+
+/* Colored File-Type Icons */
+.monaco-code__ftype-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 3.5px;
+  font: 700 8px/1 var(--mac-mono);
+  letter-spacing: -0.03em;
+  flex: 0 0 15px;
+}
+
+.monaco-code__ftype-svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+}
+
+.monaco-code__ftype-svg--folder {
+  color: #60a5fa;
+}
+
+/* Explorer File Tree with 1px Indent Guides & Git Status */
+.monaco-code__tree {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 3px 0 8px;
+}
+
+.monaco-code__tree-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  height: 23px;
+  padding-right: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__tree-row:hover {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-code__tree-row--active {
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+  font-weight: 520;
+}
+
+.monaco-code__tree-row--git-mod .monaco-code__tree-name {
+  color: var(--mac-orange-text);
+}
+
+.monaco-code__tree-row--git-add .monaco-code__tree-name,
+.monaco-code__tree-row--git-untracked .monaco-code__tree-name {
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__tree-row--git-del .monaco-code__tree-name {
+  color: var(--mac-danger-text);
+}
+
+.monaco-code__tree-guides {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.monaco-code__tree-guide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--mac-separator);
+  opacity: 0.7;
+}
+
+.monaco-code__tree-twist {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__chevron {
+  width: 11px !important;
+  height: 11px !important;
+  transition: transform 120ms var(--ease-out);
+}
+
+.monaco-code__chevron--open {
+  transform: rotate(90deg);
+}
+
+.monaco-code__tree-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--mac-tertiary);
+  flex: 0 0 auto;
+}
+
+.monaco-code__tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__tree-git {
+  font: 650 10px/1 var(--mac-mono);
+  flex: 0 0 auto;
+  margin-left: 3px;
+}
+
+.monaco-code__tree-git--mod {
+  color: var(--mac-orange-text);
+}
+
+.monaco-code__tree-git--add {
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__tree-git--del {
+  color: var(--mac-danger-text);
+}
+
+.monaco-code__tree-git--untracked {
+  color: var(--mac-blue-text);
+}
+
+.monaco-code__tree-dirty-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--mac-orange-text);
+  opacity: 0.85;
+  flex: 0 0 auto;
+}
+
+.monaco-code__tree-empty {
+  padding-top: 2px;
+  padding-bottom: 2px;
+  font-size: 11px;
+  color: var(--mac-tertiary);
+  font-style: italic;
+}
+
+.monaco-code__tree-spin {
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid var(--mac-separator-strong);
+  border-top-color: var(--mac-accent);
+  border-radius: 50%;
+  animation: monaco-code-spin 0.7s linear infinite;
+  flex: 0 0 auto;
+}
+
+/* Explorer Bottom Pinned Accordions (OUTLINE & Timeline) */
+.monaco-code__accordions {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  max-height: 46%;
+  border-top: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+}
+
+.monaco-code__accordion {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.monaco-code__accordion + .monaco-code__accordion {
+  border-top: 1px solid var(--mac-separator);
+}
+
+.monaco-code__accordion.is-open {
+  flex: 1 1 auto;
+  max-height: 210px;
+}
+
+.monaco-code__accordion-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  height: 25px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--mac-secondary);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.monaco-code__accordion-head:hover {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-code__accordion-title {
+  flex: 1;
+  text-align: left;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+
+.monaco-code__accordion-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 0 6px;
+}
+
+.monaco-code__outline-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__outline-row:hover {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-code__sym-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 3px;
+  font: 700 8.5px/1 var(--mac-mono);
+  flex: 0 0 auto;
+  background: var(--mac-control);
+  color: var(--mac-secondary);
+}
+
+.monaco-code__sym-badge--function,
+.monaco-code__sym-badge--method {
+  background: rgba(167, 139, 250, 0.16);
+  color: #a78bfa;
+}
+
+.monaco-code__sym-badge--class {
+  background: rgba(251, 146, 60, 0.16);
+  color: #fb923c;
+}
+
+.monaco-code__sym-badge--interface,
+.monaco-code__sym-badge--type {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+
+.monaco-code__sym-badge--heading {
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__outline-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mac-text);
+}
+
+.monaco-code__outline-ln {
+  font: 500 10px var(--mac-mono);
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__history-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-bottom: 1px solid var(--mac-separator);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__history-row:hover {
+  background: var(--mac-hover);
+}
+
+.monaco-code__history-row--active {
+  background: var(--mac-accent-soft);
+}
+
+.monaco-code__history-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.monaco-code__history-hash {
+  font: 600 10px var(--mac-mono);
+  color: var(--mac-blue-text);
+}
+
+.monaco-code__history-date,
+.monaco-code__history-author {
+  font-size: 9.5px;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__history-subj {
+  font-size: 11px;
+  color: var(--mac-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Sidebar 2: Search (Cursor Image 1 Style) */
+.monaco-code__search-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--mac-separator);
+  flex: 0 0 auto;
+}
+
+.monaco-code__search-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 27px;
+  padding: 0 3px 0 7px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: 6px;
+  background: var(--mac-window);
+}
+
+.monaco-code__search-input-wrap:focus-within {
+  border-color: var(--mac-accent);
+  box-shadow: var(--mac-focus-ring);
+}
+
+.monaco-code__search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mac-text);
+  font-size: 12px;
+  outline: none;
+}
+
+.monaco-code__search-flags {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.monaco-code__search-flag {
+  height: 20px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-tertiary);
+  font: 600 10.5px/1 var(--mac-mono);
+  cursor: pointer;
+}
+
+.monaco-code__search-flag:hover {
+  color: var(--mac-text);
+  background: var(--mac-hover);
+}
+
+.monaco-code__search-flag.active {
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__search-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.monaco-code__search-field span {
+  font-size: 10px;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__search-field input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: 5px;
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font-size: 11px;
+  outline: none;
+}
+
+.monaco-code__search-field input:focus {
+  border-color: var(--mac-accent);
+}
+
+.monaco-code__search-meta {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--mac-separator);
+  font-size: 10.5px;
+  color: var(--mac-tertiary);
+  flex: 0 0 auto;
+}
+
+.monaco-code__search-results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 0 10px;
+}
+
+.monaco-code__search-group {
+  margin-bottom: 4px;
+}
+
+.monaco-code__search-file {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  color: var(--mac-text);
+}
+
+.monaco-code__search-fname {
+  font-weight: 520;
+  white-space: nowrap;
+}
+
+.monaco-code__search-fdir {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__search-hit {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 2.5px 8px 2.5px 22px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__search-hit:hover {
+  background: var(--mac-hover);
+}
+
+.monaco-code__search-ln {
+  font: 500 10px var(--mac-mono);
+  color: var(--mac-tertiary);
+  flex: 0 0 auto;
+  min-width: 24px;
+}
+
+.monaco-code__search-txt {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 11px/1.35 var(--mac-mono);
+  color: var(--mac-secondary);
+}
+
+/* Sidebar 3: Source Control (Cursor Image 2 Style) */
+.monaco-code__git-pane {
+  display: flex;
+  flex-direction: column;
+}
+
+.monaco-code__git-sec {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-height: 0;
+}
+
+.monaco-code__git-sec + .monaco-code__git-sec {
+  border-top: 1px solid var(--mac-separator);
+}
+
+.monaco-code__git-sec--grow.is-open {
+  flex: 1 1 auto;
+}
+
+.monaco-code__git-sec-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.monaco-code__section-head--git {
+  position: relative;
+}
+
+.monaco-code__git-menu-wrap {
+  position: static;
+  display: inline-flex;
+}
+
+.monaco-code__menu-group-label {
+  padding: 3px 8px 2px;
+  font-size: 9.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__git-inline-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-window);
+  flex: 0 0 auto;
+}
+
+.monaco-code__git-inline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--mac-secondary);
+}
+
+.monaco-code__git-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.monaco-code__git-inline-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: 5px;
+  background: var(--mac-panel);
+  color: var(--mac-text);
+  font-size: 11px;
+  outline: none;
+}
+
+.monaco-code__git-inline-input:focus {
+  border-color: var(--mac-accent);
+  box-shadow: var(--mac-focus-ring);
+}
+
+.monaco-code__git-branch-list {
+  max-height: 150px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.monaco-code__git-branch-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 23px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__git-branch-item:hover:not(:disabled) {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-code__git-branch-item.is-current {
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+  font-weight: 550;
+}
+
+.monaco-code__git-branch-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mac-mono);
+  font-size: 10.5px;
+}
+
+.monaco-code__change-row--dir .monaco-code__change-main {
+  gap: 5px;
+}
+
+.monaco-code__change-name--dir {
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+}
+
+.monaco-code__git-sec--output {
+  max-height: 30%;
+  min-height: 84px;
+}
+
+.monaco-code__git-output-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 6px 6px;
+  background: var(--mac-window);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.monaco-code__git-output-entry {
+  padding: 4px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+}
+
+.monaco-code__git-output-entry--err {
+  border-color: var(--mac-danger-soft);
+  background: var(--mac-danger-soft);
+}
+
+.monaco-code__git-output-cmd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font: 600 10px/1.3 var(--mac-mono);
+  color: var(--mac-text);
+}
+
+.monaco-code__git-output-entry--err .monaco-code__git-output-cmd {
+  color: var(--mac-danger-text);
+}
+
+.monaco-code__git-output-time {
+  font-weight: 500;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__git-output-text {
+  margin: 3px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font: 10px/1.4 var(--mac-mono);
+  color: var(--mac-secondary);
+  max-height: 90px;
+  overflow-y: auto;
+  user-select: text;
+}
+
+.monaco-code__commit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--mac-separator);
+  flex: 0 0 auto;
+}
+
+.monaco-code__commit-box textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: none;
+  padding: 6px 7px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: 6px;
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font: 11.5px/1.4 inherit;
+  outline: none;
+}
+
+.monaco-code__commit-box textarea:focus {
+  border-color: var(--mac-accent);
+  box-shadow: var(--mac-focus-ring);
+}
+
+.monaco-code__commit-submit {
+  width: 100%;
+}
+
+.monaco-code__changes {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 3px 0 8px;
+}
+
+.monaco-code__git-group {
+  margin-bottom: 4px;
+}
+
+.monaco-code__git-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--mac-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.monaco-code__git-mini-btn {
+  border: 0;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.monaco-code__git-mini-btn:hover:not(:disabled) {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-code__change-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding-right: 4px;
+}
+
+.monaco-code__change-row:hover {
+  background: var(--mac-hover);
+}
+
+.monaco-code__change-row--active {
+  background: var(--mac-accent-soft);
+}
+
+.monaco-code__change-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 4px 4px 4px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--mac-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__change-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: 0 0 auto;
+  opacity: 0;
+  transition: opacity 100ms var(--ease-out);
+}
+
+.monaco-code__change-row:hover .monaco-code__change-actions,
+.monaco-code__change-row--active .monaco-code__change-actions {
+  opacity: 1;
+}
+
+.monaco-code__change-act-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.monaco-code__change-act-btn:hover:not(:disabled) {
+  background: var(--mac-control);
+  color: var(--mac-text);
+}
+
+.monaco-code__change-act-btn--danger {
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+}
+
+.monaco-code__change-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.monaco-code__change-name {
+  font-size: 12px;
+  color: var(--mac-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__change-dir {
+  font-size: 10px;
+  color: var(--mac-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* AGENT REVIEW section */
+.monaco-code__agent-review {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+}
+
+.monaco-code__agent-review-desc {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__agent-review-btn {
+  width: 100%;
+  height: 27px;
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+  font-weight: 560;
+}
+
+.monaco-code__agent-review-btn:hover:not(:disabled) {
+  background: var(--mac-accent);
+  color: #fff;
+}
+
+/* Compact GRAPH section at bottom of Git Sidebar */
+.monaco-code__git-sec--graph {
+  max-height: 36%;
+}
+
+.monaco-code__mini-graph {
+  overflow-y: auto;
+  padding: 3px 0 6px;
+}
+
+.monaco-code__mini-commit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 23px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__mini-commit:hover {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-code__mini-rail {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 100%;
+  flex: 0 0 12px;
+}
+
+.monaco-code__mini-rail::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  background: var(--mac-separator-strong);
+  transform: translateX(-0.5px);
+}
+
+.monaco-code__mini-dot {
+  position: relative;
+  z-index: 1;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.monaco-code__mini-subj {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__mini-ref {
+  max-width: 72px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--mac-blue-soft);
+  color: var(--mac-blue-text);
+  font: 600 9.5px/1.2 var(--mac-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+/* Sidebar 4: Mini-Plugins / Extensions */
+.monaco-code__plugins-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+}
+
+.monaco-code__plugin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 7px;
+  background: var(--mac-window);
+}
+
+.monaco-code__plugin-card--row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.monaco-code__plugin-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.monaco-code__plugin-expand {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mac-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__plugin-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+  flex: 0 0 24px;
+}
+
+.monaco-code__plugin-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.monaco-code__plugin-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--mac-text);
+}
+
+.monaco-code__plugin-desc {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__plugin-action {
+  width: 100%;
+}
+
+.monaco-code__plugin-todos {
+  max-height: 220px;
+  overflow-y: auto;
+  border-top: 1px solid var(--mac-separator);
+  padding-top: 4px;
+}
+
+.monaco-code__todo-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 4px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__todo-row:hover {
+  background: var(--mac-hover);
+}
+
+.monaco-code__todo-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.monaco-code__todo-tag {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--mac-orange-soft);
+  color: var(--mac-orange-text);
+  font: 700 8.5px/1.2 var(--mac-mono);
+}
+
+.monaco-code__todo-loc {
+  font: 500 10px var(--mac-mono);
+  color: var(--mac-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__todo-text {
+  font-size: 10.5px;
+  color: var(--mac-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Toggle Switch */
+.monaco-code__switch {
+  position: relative;
+  width: 30px;
+  height: 17px;
+  padding: 0;
+  border: 0;
+  border-radius: 99px;
+  background: var(--mac-control-hover);
+  flex: 0 0 30px;
+  cursor: pointer;
+  transition: background 140ms var(--ease-out);
+}
+
+.monaco-code__switch.is-on {
+  background: var(--mac-accent);
+}
+
+.monaco-code__switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 140ms var(--ease-out);
+}
+
+.monaco-code__switch.is-on .monaco-code__switch-thumb {
+  transform: translateX(13px);
+}
+
+/* Main Editor Column */
+.monaco-code__main {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  background: var(--mac-window);
+  overflow: hidden;
+}
+
+/* ONE Clean Cursor / VS Code Tab Bar (34px) */
+.monaco-code__tabbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0 6px;
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+}
+
+.monaco-code__tabbar-toggle {
+  margin-right: 2px;
+}
+
+.monaco-code__tabs-strip {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.monaco-code__tabs-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.monaco-code__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  max-width: 240px;
+  padding: 0 5px 0 8px;
+  border-radius: 6px;
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background 110ms var(--ease-out), color 110ms var(--ease-out);
+}
+
+.monaco-code__tab:hover {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-code__tab--active {
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font-weight: 520;
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong);
+}
+
+.monaco-code__tab-graph-ico {
+  display: inline-flex;
+  align-items: center;
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__tab-suffix {
+  font-size: 10.5px;
+  color: var(--mac-tertiary);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.monaco-code__dirty-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mac-accent);
+  flex: 0 0 auto;
+}
+
+.monaco-code__tab-close {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.monaco-code__tab-close:hover {
+  color: var(--mac-text);
+  background: var(--mac-control-hover);
+}
+
+.monaco-code__tabbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  padding-left: 4px;
+  border-left: 1px solid var(--mac-separator);
+}
+
+/* More Actions Dropdown Menu (`⋯`) */
+.monaco-code__more-wrap {
+  position: relative;
+}
+
+.monaco-code__more-menu {
+  position: absolute;
+  top: 28px;
+  right: 0;
+  z-index: 60;
+  min-width: 224px;
+  padding: 4px;
+  border-radius: var(--mac-radius-md);
+  border: 1px solid var(--mac-separator-strong);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(20px);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.monaco-code__menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--mac-text);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__menu-item:hover:not(:disabled) {
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__menu-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.monaco-code__menu-item kbd,
+.monaco-code__menu-tag,
+.monaco-code__menu-check {
+  font: 500 10px var(--mac-mono);
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__menu-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--mac-separator);
+}
+
+/* Slim Breadcrumbs Row (24px) */
+.monaco-code__breadcrumbs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 24px;
+  padding: 0 10px;
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-window);
+  font-size: 11px;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__crumb-path {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.monaco-code__crumb-sep {
+  opacity: 0.5;
+}
+
+.monaco-code__crumb-leaf {
+  color: var(--mac-text);
+  font-weight: 500;
+}
+
+.monaco-code__crumb-diff-range {
+  margin-left: 4px;
+  font: 500 10.5px var(--mac-mono);
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__crumb-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.monaco-code__crumb-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  margin-right: 2px;
+  border: 1px solid var(--mac-separator-strong);
+  border-radius: var(--mac-radius-xs);
+  background: var(--mac-panel);
+  color: var(--mac-secondary);
+  font: 500 11px/1 var(--mac-font);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.monaco-code__crumb-mode-btn svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: 0 0 auto;
+}
+
+.monaco-code__crumb-mode-btn:hover {
+  background: var(--mac-control);
+  border-color: var(--mac-field-border);
+  color: var(--mac-text);
+}
+
+.monaco-code__crumb-mode-btn:active {
+  background: var(--mac-control-hover);
+}
+
+.monaco-code__review-icon {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: 0 0 auto;
+}
+
+.monaco-code__meta-lang {
+  margin-left: 4px;
+  font: 500 10px/1 var(--mac-mono);
+  color: var(--mac-tertiary);
+}
+
+/* Split Stage & Editor Viewports */
+.monaco-code__split-stage {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.monaco-code__viewport {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  user-select: text;
+}
+
+.monaco-code__git-graph-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--mac-window);
+  user-select: none;
+}
+
+.monaco-code__split-resizer {
+  width: 4px;
+  flex: 0 0 4px;
+  cursor: col-resize;
+  background: var(--mac-separator);
+  transition: background 120ms var(--ease-out);
+}
+
+.monaco-code__split-resizer:hover {
+  background: var(--mac-accent);
+}
+
+.monaco-code__split-secondary {
+  display: flex;
+  flex: 1;
+  min-width: 180px;
+  min-height: 0;
+  flex-direction: column;
+  background: var(--mac-window);
+  overflow: hidden;
+}
+
+.monaco-code__split-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 26px;
+  padding: 0 6px 0 8px;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+  flex: 0 0 auto;
+}
+
+.monaco-code__split-select {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 4px;
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font-size: 11px;
+  outline: none;
+}
+
+.monaco-code__split-title {
+  font-size: 11px;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__split-body {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  user-select: text;
+}
+
+.monaco-code__editor-host {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.monaco-code__editor-host--hidden {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.monaco-code__empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px;
+  text-align: center;
+  color: var(--mac-secondary);
+  user-select: none;
+}
+
+.monaco-code__empty h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 560;
+  color: var(--mac-text);
+}
+
+.monaco-code__empty p {
+  margin: 0;
+  max-width: 380px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__empty-keys {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.monaco-code__spinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--mac-separator-strong);
+  border-top-color: var(--mac-accent);
+  border-radius: 50%;
+  animation: monaco-code-spin 0.7s linear infinite;
+}
+
+@keyframes monaco-code-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Floating Toast Notification */
+.monaco-code__toast-float {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 42;
+  padding: 4px 10px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 520;
+  white-space: nowrap;
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(14px);
+  pointer-events: none;
+}
+
+.monaco-code__toast--ok {
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__toast--warn {
+  background: var(--mac-orange-soft);
+  color: var(--mac-orange-text);
+}
+
+/* Monaco Decorations: Flash, Git Gutter, Inline Blame */
+.monaco-code-line-flash {
+  background: var(--mac-accent-soft);
+}
+
+.moshi-git-gutter-add {
+  border-left: 3px solid #30d158;
+  margin-left: 3px;
+}
+
+.moshi-git-gutter-mod {
+  border-left: 3px solid #3ea6ff;
+  margin-left: 3px;
+}
+
+.moshi-git-gutter-del {
+  border-left: 3px solid #ff6961;
+  margin-left: 3px;
+}
+
+.moshi-git-blame-inline {
+  color: var(--mac-tertiary) !important;
+  opacity: 0.62;
+  font-style: italic;
+  font-size: 0.9em;
+  pointer-events: none;
+}
+
+/* Cursor Selection Hover Pill (Positioned directly near selected code line; hidden when Inline AI is open!) */
+.monaco-code__selection-pill {
+  position: absolute;
+  z-index: 26;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 2px 4px;
+  border-radius: 7px;
+  border: 1px solid var(--mac-separator-strong);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(18px);
+  user-select: none;
+}
+
+.monaco-code__pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--mac-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.monaco-code__pill-btn:hover {
+  background: var(--mac-hover);
+}
+
+.monaco-code__pill-btn--chat:hover {
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__pill-btn kbd {
+  font: 500 10px/1 var(--mac-mono);
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__pill-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--mac-separator-strong);
+  margin: 0 1px;
+}
+
+/* Cursor-Style Inline AI Box (`⌘K`) */
+.monaco-ai-box {
+  position: absolute;
+  left: 32px;
+  right: 20px;
+  z-index: 36;
+  max-width: 680px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--mac-radius-md);
+  border: 1px solid var(--mac-separator-strong);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(22px);
+  user-select: text;
+}
+
+.monaco-ai-box--compact {
+  left: 32px;
+  right: 20px;
+  max-width: 560px;
+  gap: 6px;
+  padding: 4px 5px;
+  border-radius: 9px;
+}
+
+.monaco-ai-box--compact.monaco-ai-box--expanded {
+  padding: 6px 7px;
+}
+
+.monaco-ai-box__bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+}
+
+.monaco-ai-box__input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: 6px;
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font: 12px/1 inherit;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.monaco-ai-box__input::placeholder {
+  color: var(--mac-tertiary);
+}
+
+.monaco-ai-box__input:focus {
+  border-color: var(--mac-accent);
+  box-shadow: var(--mac-focus-ring);
+}
+
+.monaco-ai-box__action {
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 560;
+  cursor: pointer;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  transition: background 120ms var(--ease-out), opacity 120ms var(--ease-out);
+}
+
+.monaco-ai-box__action--primary {
+  background: var(--mac-accent);
+  color: #fff;
+}
+
+.monaco-ai-box__action--primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.monaco-ai-box__action--primary:disabled {
+  background: var(--mac-control);
+  color: var(--mac-tertiary);
+  cursor: default;
+}
+
+.monaco-ai-box__action--danger {
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+}
+
+.monaco-ai-box__action--danger:hover {
+  filter: brightness(1.06);
+}
+
+.monaco-ai-box__icon {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--mac-tertiary);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex: 0 0 24px;
+}
+
+.monaco-ai-box__icon:hover {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-ai-box__error--wrap {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.monaco-ai-box__error-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.monaco-ai-box__error-link:hover {
+  opacity: 0.85;
+}
+
+.monaco-ai-box__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  user-select: none;
+}
+
+.monaco-ai-box__spark {
+  font-size: 12px;
+}
+
+.monaco-ai-box__loc {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--mac-control);
+  color: var(--mac-accent-text);
+  font: 550 10.5px/1.4 var(--mac-mono);
+}
+
+.monaco-ai-box__seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--mac-control);
+}
+
+.monaco-ai-box__seg button {
+  height: 19px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.monaco-ai-box__seg button.active {
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font-weight: 550;
+}
+
+.monaco-ai-box__seg button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.monaco-ai-box__spacer {
+  flex: 1;
+  min-width: 4px;
+}
+
+.monaco-ai-box__select {
+  height: 22px;
+  max-width: 112px;
+  padding: 0 5px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 5px;
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font-size: 11px;
+  outline: none;
+}
+
+.monaco-ai-box__select--model {
+  max-width: 145px;
+  font-family: var(--mac-mono);
+  font-size: 10.5px;
+}
+
+.monaco-ai-box__key-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.monaco-ai-box__key-btn:hover {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-ai-box__key-btn--warn {
+  background: var(--mac-orange-soft);
+  color: var(--mac-orange-text);
+  border-color: transparent;
+}
+
+.monaco-ai-box__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  user-select: none;
+}
+
+.monaco-ai-box__chip {
+  height: 21px;
+  padding: 0 8px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 99px;
+  background: var(--mac-window);
+  color: var(--mac-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.monaco-ai-box__chip:hover:not(:disabled) {
+  border-color: var(--mac-accent);
+  color: var(--mac-text);
+  background: var(--mac-accent-soft);
+}
+
+.monaco-ai-box__chip:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.monaco-ai-box__thread {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--mac-window);
+  border: 1px solid var(--mac-separator);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.monaco-ai-box__user-msg {
+  align-self: flex-end;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+  font-size: 11.5px;
+}
+
+.monaco-ai-box__md {
+  color: var(--mac-text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.monaco-ai-box__md p {
+  margin: 0 0 5px;
+}
+
+.monaco-ai-box__md p:last-child {
+  margin-bottom: 0;
+}
+
+.monaco-ai-box__md pre {
+  margin: 5px 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mac-panel);
+  overflow-x: auto;
+  font: 11px/1.45 var(--mac-mono);
+}
+
+.monaco-ai-box__md code {
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.monaco-ai-box__thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.monaco-ai-box__error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+  font-size: 11.5px;
+}
+
+.monaco-ai-box__diff {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 7px;
+  background: var(--mac-window);
+  overflow: hidden;
+}
+
+.monaco-ai-box__diff-code {
+  max-height: 180px;
+  overflow: auto;
+  font: 11.5px/1.45 var(--mac-mono);
+  padding: 4px 0;
+}
+
+.monaco-ai-box__diff-line {
+  display: flex;
+  padding: 0 8px;
+  white-space: pre;
+}
+
+.monaco-ai-box__diff-line--add {
+  background: rgba(48, 209, 88, 0.14);
+  color: var(--mac-accent-text);
+}
+
+.monaco-ai-box__diff-line--del {
+  background: rgba(255, 105, 97, 0.16);
+  color: var(--mac-danger-text);
+}
+
+.monaco-ai-box__diff-sign {
+  width: 14px;
+  flex: 0 0 14px;
+  opacity: 0.7;
+  user-select: none;
+}
+
+.monaco-ai-box__diff-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+}
+
+.monaco-ai-box__composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.monaco-ai-box__composer textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 28px;
+  max-height: 84px;
+  padding: 5px 8px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: 6px;
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font: 12px/1.4 inherit;
+  resize: none;
+  outline: none;
+}
+
+.monaco-ai-box__composer textarea:focus {
+  border-color: var(--mac-accent);
+  box-shadow: var(--mac-focus-ring);
+}
+
+.monaco-ai-box__composer-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+/* Quick Open / Symbol Outline / Go to Line Palette Modals */
+.monaco-code__modal-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 44;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 18px;
+  background: rgba(0, 0, 0, 0.18);
+  user-select: none;
+}
+
+.monaco-code__palette {
+  width: min(500px, calc(100% - 28px));
+  max-height: min(360px, calc(100% - 36px));
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--mac-radius-md);
+  border: 1px solid var(--mac-separator-strong);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(22px);
+  overflow: hidden;
+}
+
+.monaco-code__palette--compact {
+  width: min(340px, calc(100% - 28px));
+}
+
+.monaco-code__palette-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 1px solid var(--mac-separator);
+  background: transparent;
+  color: var(--mac-text);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.monaco-code__palette-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.monaco-code__palette-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mac-text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__palette-item.active,
+.monaco-code__palette-item:hover {
+  background: var(--mac-accent-soft);
+}
+
+.monaco-code__palette-name {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.monaco-code__palette-dir {
+  margin-left: auto;
+  font: 10.5px var(--mac-mono);
+  color: var(--mac-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Definitions & References Picker Popover */
+.monaco-code__def-popover {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 38;
+  width: min(540px, calc(100% - 24px));
+  max-height: 280px;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--mac-radius-md);
+  border: 1px solid var(--mac-separator-strong);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(20px);
+  overflow: hidden;
+  user-select: none;
+}
+
+.monaco-code__def-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--mac-separator);
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--mac-text);
+}
+
+.monaco-code__def-ms {
+  margin-left: auto;
+  font: 500 10.5px/1 var(--mac-mono);
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__def-list {
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.monaco-code__def-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__def-item:hover {
+  background: var(--mac-hover);
+}
+
+.monaco-code__def-loc {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.monaco-code__def-kind {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font: 600 9.5px/1.2 var(--mac-mono);
+}
+
+.monaco-code__def-kind--import {
+  background: var(--mac-blue-soft);
+  color: var(--mac-blue-text);
+}
+
+.monaco-code__def-kind--definition {
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+}
+
+.monaco-code__def-kind--reference {
+  background: var(--mac-orange-soft);
+  color: var(--mac-orange-text);
+}
+
+.monaco-code__def-path {
+  font: 500 11.5px var(--mac-mono);
+  color: var(--mac-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__def-preview {
+  font: 11px/1.4 var(--mac-mono);
+  color: var(--mac-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Context Capsules Bar (`⌘L` / `Add to Agent`) */
+.monaco-code__capsule-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  flex: 0 0 auto;
+  border-top: 1px solid var(--mac-separator-strong);
+  background: var(--mac-panel);
+}
+
+.monaco-code__capsule-label {
+  font-size: 11px;
+  font-weight: 580;
+  color: var(--mac-secondary);
+  white-space: nowrap;
+}
+
+.monaco-code__capsule-chips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.monaco-code__capsule-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.monaco-code__capsule-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 21px;
+  padding: 0 4px 0 7px;
+  border-radius: 99px;
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+  flex: 0 0 auto;
+}
+
+.monaco-code__capsule-jump {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: 550 10.5px/1 var(--mac-mono);
+  cursor: pointer;
+}
+
+.monaco-code__capsule-rm {
+  border: 0;
+  padding: 0 3px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.monaco-code__capsule-rm:hover {
+  opacity: 1;
+}
+
+/* Status Footer */
+.monaco-code__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 22px;
+  padding: 0 10px;
+  flex: 0 0 auto;
+  border-top: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+  font-size: 10.5px;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__footer-left {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.monaco-code__footer-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__blame-pill {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.monaco-code__blame-pill:hover:not(:disabled) {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-code__blame-pill:disabled {
+  cursor: default;
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__footer-pos {
+  font-family: var(--mac-mono);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+/* Portals keep the cascade outside the sidebar and editor clipping contexts. */
+.monaco-code__cascade-menu {
+  position: fixed;
+  z-index: 10000;
+  min-width: 190px;
+  width: max-content;
+  max-width: calc(100vw - 12px);
+  padding: 5px;
+  border: 1px solid var(--mac-separator-strong);
+  border-radius: 8px;
+  background: var(--mac-menu);
+  color: var(--mac-text);
+  backdrop-filter: blur(24px);
+  box-shadow: 0 8px 28px #0003;
+  font: 12px -apple-system, BlinkMacSystemFont, sans-serif;
+  animation: code-cascade-in 80ms ease-out;
+}
+.monaco-code__cascade-item {
+  width: 100%;
+  height: var(--code-menu-row-height, 25px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  text-align: left;
+  cursor: default;
+}
+.monaco-code__cascade-item:hover:not(:disabled), .monaco-code__cascade-item:focus-visible, .monaco-code__cascade-item.active { background: var(--mac-accent-subtle, #0a84ff30); outline: none; }
+.monaco-code__cascade-item:disabled { opacity: .4; }
+.monaco-code__cascade-sep { height: 1px; margin: 3px 5px 4px; background: var(--mac-separator-strong); }
+@keyframes code-cascade-in { from { opacity: 0; } to { opacity: 1; } }
+.monaco-code__index-status { border: 0; background: none; color: inherit; cursor: pointer; font: inherit; padding: 0 7px; opacity: .75; }
+.monaco-code__reference-file { border-bottom: 1px solid var(--mac-separator-strong); }
+.monaco-code__reference-file > summary { cursor: pointer; padding: 8px; font-size: 11px; overflow-wrap: anywhere; }
+.monaco-code__def-preview mark { color: inherit; background: #0a84ff44; border-radius: 2px; }
+.monaco-code__workspace-symbols { position: absolute; top: 40px; left: 50%; transform: translateX(-50%); width: min(620px, 90%); max-height: 70%; overflow: auto; z-index: 30; padding: 8px; border: 1px solid var(--mac-separator-strong); border-radius: 9px; background: var(--mac-menu); box-shadow: 0 8px 32px #0004; }
+.monaco-code__workspace-symbols input { width: 100%; box-sizing: border-box; padding: 8px; color: inherit; background: transparent; border: 1px solid var(--mac-separator-strong); border-radius: 5px; }
+.monaco-code__workspace-symbols .active { background: #0a84ff30; }
+
+.monaco-code__inline-bar,
+.monaco-code__group-tabs,
+.monaco-code__replace-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.monaco-code__inline-bar {
+  flex: none;
+  flex-wrap: wrap;
+  padding: 4px 8px;
+  font: 12px var(--mac-font);
+  color: var(--mac-text);
+}
+
+.monaco-code__inline-bar input,
+.monaco-code__inline-bar select {
+  flex: 1 1 80px;
+  min-width: 0;
+  padding: 3px 6px;
+  background: var(--mac-control);
+  border: 1px solid var(--mac-field-border);
+  border-radius: var(--mac-radius-xs);
+  color: var(--mac-text);
+  font: inherit;
+}
+
+.monaco-code__inline-bar button,
+.monaco-code__replace-toggle,
+.monaco-code__group-tabs button,
+.monaco-code__stash-title {
+  padding: 2px 6px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: var(--mac-radius-xs);
+  background: var(--mac-control);
+  color: var(--mac-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.monaco-code__inline-bar button:enabled:hover,
+.monaco-code__replace-toggle:hover,
+.monaco-code__group-tabs button:hover,
+.monaco-code__stash-title:hover {
+  background: var(--mac-control-hover);
+}
+
+.monaco-code__inline-bar button:disabled {
+  opacity: .48;
+  cursor: default;
+}
+
+.monaco-code__inline-bar strong,
+.monaco-code__detail-row,
+.monaco-code__inline-bar details {
+  overflow-wrap: anywhere;
+}
+
+.monaco-code__inline-bar details[open] {
+  max-height: 120px;
+  overflow: auto;
+}
+
+.monaco-code__notice {
+  background: var(--mac-orange-soft);
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.monaco-code__hunks {
+  justify-content: flex-end;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.monaco-code__group-tabs {
+  flex: 1;
+  overflow-x: auto;
+}
+
+.monaco-code__group-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  white-space: nowrap;
+}
+
+.monaco-code__group-tabs [aria-selected=true] {
+  color: var(--mac-accent-text);
+  background: var(--mac-accent-soft);
+  border-color: var(--mac-accent);
+}
+
+.monaco-code__group-tabs svg,
+.monaco-code__replace-toggle svg {
+  width: 13px;
+  height: 13px;
+}
+
+.monaco-code__replace-toggle,
+.monaco-code__stash-title {
+  text-align: left;
+  border-color: transparent;
+  background: transparent;
+}
+
+.monaco-code__stash-title {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__detail-row {
+  padding: 3px 8px;
+  color: var(--mac-secondary);
+  font: 11px var(--mac-mono);
+}
+
+.monaco-code__detail-row b {
+  margin-right: 6px;
+  color: var(--mac-text);
+}
+
+.monaco-code__disk-diff {
+  flex: 0 1 240px;
+  min-height: 90px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.monaco-code__current-block { background: var(--mac-accent-soft); }
+.monaco-code__incoming-block { background: var(--mac-orange-soft); }
+
+.monaco-code__group-tab {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.monaco-code__group-tab .monaco-code__tab-close {
+  padding-inline: 3px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--mac-secondary);
+}
+
+.monaco-code__split-drop {
+  position: absolute;
+  inset: 0 0 0 50%;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  color: var(--mac-accent-text);
+  background: var(--mac-accent-soft);
+  border: 1px dashed var(--mac-accent);
+}
+
+/* ============================================================
+   Diff Inline Review Comments + Batch Fill Bar + PR Modal
+   ============================================================ */
+
+/* Gutter hover `+` affordance */
+.monaco-code__diff-add-glyph {
+  position: relative;
+  cursor: pointer;
+}
+
+.monaco-code__diff-add-glyph::before {
+  content: "+";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  background: var(--mac-accent);
+  color: #fff;
+  font: 700 12px/1 var(--mac-mono);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+  transition: transform 100ms var(--ease-out), opacity 100ms var(--ease-out);
+}
+
+.monaco-code__diff-add-glyph:hover::before {
+  transform: translate(-50%, -50%) scale(1.08);
+}
+
+/* Commented line glyph badges (blue=pending, purple=sent, green=resolved) */
+.monaco-code__diff-comment-glyph {
+  position: relative;
+  cursor: pointer;
+}
+
+.monaco-code__diff-comment-glyph::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 9px;
+  height: 9px;
+  border-radius: 99px;
+  box-shadow: 0 0 0 2px var(--mac-window);
+}
+
+.monaco-code__diff-comment-glyph--pending::after {
+  background: #3b82f6;
+}
+
+.monaco-code__diff-comment-glyph--filled::after,
+.monaco-code__diff-comment-glyph--submitted::after {
+  background: #a855f7;
+}
+
+.monaco-code__diff-comment-glyph--resolved::after {
+  background: #22c55e;
+}
+
+.monaco-code__diff-comment-line--pending {
+  background: rgba(59, 130, 246, 0.1);
+}
+
+.monaco-code__diff-comment-line--filled,
+.monaco-code__diff-comment-line--submitted {
+  background: rgba(168, 85, 247, 0.1);
+}
+
+.monaco-code__diff-comment-line--resolved {
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.monaco-code__review-viewzone-spacer {
+  pointer-events: none;
+}
+
+/* Inline Review Composer Card (anchored below target line) */
+.monaco-code__review-composer {
+  position: absolute;
+  z-index: 32;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: var(--mac-radius-md);
+  border: 1px solid var(--mac-accent);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(20px);
+  user-select: text;
+}
+
+.monaco-code__review-composer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.monaco-code__review-composer-loc {
+  font: 600 11px/1.2 var(--mac-mono);
+  color: var(--mac-accent-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__review-composer-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 62px;
+  max-height: 150px;
+  padding: 6px 8px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: 6px;
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font: 12px/1.45 var(--mac-font);
+  resize: vertical;
+  outline: none;
+}
+
+.monaco-code__review-composer-input:focus {
+  border-color: var(--mac-accent);
+  box-shadow: var(--mac-focus-ring);
+}
+
+.monaco-code__review-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.monaco-code__review-composer-hint {
+  margin-right: auto;
+  font: 500 10.5px/1 var(--mac-mono);
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__pill-btn--review {
+  color: var(--mac-blue-text);
+  font-weight: 560;
+}
+
+/* Diff Review Toolbar Bar */
+.monaco-code__review-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 5px 10px;
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+}
+
+.monaco-code__review-bar--compact {
+  padding: 6px 8px;
+  gap: 6px;
+  border-bottom: 1px solid var(--mac-separator);
+  background: transparent;
+}
+
+.monaco-code__review-bar-left,
+.monaco-code__review-bar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.monaco-code__review-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+
+.monaco-code__review-pill--pending {
+  background: rgba(59, 130, 246, 0.16);
+  color: var(--mac-blue-text);
+}
+
+.monaco-code__review-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--mac-tertiary);
+  white-space: nowrap;
+}
+
+.monaco-code__review-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 99px;
+  background: var(--mac-window);
+  color: var(--mac-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.monaco-code__review-chip:hover,
+.monaco-code__review-chip.is-active {
+  color: var(--mac-text);
+  border-color: var(--mac-separator-strong);
+  background: var(--mac-control);
+}
+
+.monaco-code__review-changed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 99px;
+  background: var(--mac-control);
+  color: var(--mac-secondary);
+  font-size: 11px;
+  font-weight: 520;
+}
+
+.monaco-code__review-changed-btn {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: 600 11px/1 inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.monaco-code__review-changed-btn:hover {
+  opacity: 0.85;
+}
+
+.monaco-code__review-pack-btn {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.monaco-code__review-pr-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  font-weight: 550;
+}
+
+/* Active File Review Threads Strip */
+.monaco-code__review-threads {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 148px;
+  overflow-y: auto;
+  padding: 6px 10px;
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-window);
+}
+
+.monaco-code__review-thread {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+  font-size: 11.5px;
+}
+
+.monaco-code__review-thread--resolved {
+  opacity: 0.72;
+}
+
+.monaco-code__review-thread-line {
+  border: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--mac-control);
+  color: var(--mac-accent-text);
+  font: 600 10.5px/1.3 var(--mac-mono);
+  white-space: nowrap;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.monaco-code__review-thread-line:hover {
+  background: var(--mac-accent-soft);
+}
+
+.monaco-code__review-status {
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.monaco-code__review-status--pending {
+  background: rgba(59, 130, 246, 0.16);
+  color: var(--mac-blue-text);
+}
+
+.monaco-code__review-status--filled,
+.monaco-code__review-status--submitted {
+  background: rgba(168, 85, 247, 0.16);
+  color: #a855f7;
+}
+
+.monaco-code__review-status--resolved {
+  background: rgba(34, 197, 94, 0.16);
+  color: #16a34a;
+}
+
+.monaco-code__review-thread-body {
+  flex: 1;
+  min-width: 0;
+  color: var(--mac-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__review-thread-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.monaco-code__review-mini-btn {
+  border: 0;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.monaco-code__review-mini-btn:hover {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.monaco-code__review-mini-btn--danger:hover {
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+}
+
+/* Git Sidebar REVIEW COMMENTS Accordion */
+.monaco-code__review-sidebar {
+  display: flex;
+  flex-direction: column;
+  max-height: 220px;
+  overflow: hidden;
+}
+
+.monaco-code__review-sidebar-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 3px 4px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.monaco-code__review-sidebar-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 5px;
+  padding-right: 4px;
+}
+
+.monaco-code__review-sidebar-item:hover {
+  background: var(--mac-hover);
+}
+
+.monaco-code__review-sidebar-item--resolved {
+  opacity: 0.65;
+}
+
+.monaco-code__review-sidebar-jump {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__review-dot {
+  position: relative;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.monaco-code__review-dot--pending {
+  background: #3b82f6;
+}
+
+.monaco-code__review-dot--filled,
+.monaco-code__review-dot--submitted {
+  background: #a855f7;
+}
+
+.monaco-code__review-dot--resolved {
+  background: #22c55e;
+}
+
+.monaco-code__review-sidebar-loc {
+  font: 550 10.5px/1.25 var(--mac-mono);
+  color: var(--mac-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__review-sidebar-body {
+  font-size: 11px;
+  color: var(--mac-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__review-sidebar-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: 0 0 auto;
+}
+
+/* PR Modal */
+.monaco-code__pr-backdrop {
+  position: fixed;
+  z-index: 95;
+  align-items: center;
+  padding-top: 0;
+}
+
+.monaco-code__pr-modal {
+  width: min(560px, calc(100vw - 32px));
+  max-height: min(640px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--mac-radius-md);
+  border: 1px solid var(--mac-separator-strong);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(24px);
+  overflow: hidden;
+  user-select: text;
+}
+
+.monaco-code__pr-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.monaco-code__pr-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mac-text);
+}
+
+.monaco-code__pr-branch {
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: var(--mac-control);
+  color: var(--mac-secondary);
+  font: 550 10.5px/1.2 var(--mac-mono);
+}
+
+.monaco-code__pr-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.monaco-code__pr-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.monaco-code__pr-empty,
+.monaco-code__pr-muted {
+  margin: 0;
+  font-size: 12px;
+  color: var(--mac-secondary);
+}
+
+.monaco-code__pr-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--mac-separator);
+  background: var(--mac-window);
+}
+
+.monaco-code__pr-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--mac-text);
+}
+
+.monaco-code__pr-state {
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--mac-control);
+  color: var(--mac-secondary);
+}
+
+.monaco-code__pr-state--mergeable,
+.monaco-code__pr-state--merged {
+  background: rgba(34, 197, 94, 0.16);
+  color: #16a34a;
+}
+
+.monaco-code__pr-state--checks_failed,
+.monaco-code__pr-state--conflicts,
+.monaco-code__pr-state--changes_requested {
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+}
+
+.monaco-code__pr-state--checks_pending,
+.monaco-code__pr-state--review_required {
+  background: var(--mac-orange-soft);
+  color: var(--mac-orange-text);
+}
+
+.monaco-code__pr-card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font: 11px/1.3 var(--mac-mono);
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__pr-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.monaco-code__pr-details {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.monaco-code__pr-section-label {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  color: var(--mac-secondary);
+  margin-bottom: 5px;
+}
+
+.monaco-code__pr-check-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.monaco-code__pr-check-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monaco-code__pr-check-row:hover:not(:disabled) {
+  background: var(--mac-hover);
+}
+
+.monaco-code__pr-check-row:disabled {
+  cursor: default;
+}
+
+.monaco-code__pr-check-icon {
+  font-weight: 700;
+  width: 14px;
+  text-align: center;
+  flex: 0 0 14px;
+}
+
+.monaco-code__pr-check-icon--ok {
+  color: #16a34a;
+}
+
+.monaco-code__pr-check-icon--fail {
+  color: var(--mac-danger-text);
+}
+
+.monaco-code__pr-check-icon--pending {
+  color: var(--mac-orange-text);
+}
+
+.monaco-code__pr-check-icon--neutral {
+  color: var(--mac-tertiary);
+}
+
+.monaco-code__pr-check-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monaco-code__pr-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.monaco-code__pr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--mac-secondary);
+}
+
+.monaco-code__pr-field input,
+.monaco-code__pr-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: 6px;
+  background: var(--mac-window);
+  color: var(--mac-text);
+  font: 12px/1.45 var(--mac-font);
+  outline: none;
+}
+
+.monaco-code__pr-field input:focus,
+.monaco-code__pr-field textarea:focus {
+  border-color: var(--mac-accent);
+  box-shadow: var(--mac-focus-ring);
+}
+
+.monaco-code__pr-checks-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.monaco-code__pr-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--mac-text);
+  cursor: pointer;
+}
+
+.monaco-code__pr-push-hint {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mac-orange-soft);
+  color: var(--mac-orange-text);
+  font-size: 11.5px;
+}
+
+.monaco-code__pr-notice {
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  word-break: break-word;
+}
+
+.monaco-code__pr-notice--ok {
+  background: rgba(34, 197, 94, 0.14);
+  color: #16a34a;
+}
+
+.monaco-code__pr-notice--error {
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+}
+
+.monaco-code__pr-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.monaco-code__git-graph-stage--hidden { visibility: hidden; pointer-events: none; position: absolute; inset: 0; z-index: -1; }
+
+/* P0-3: AI Line Attribution Gutter, Review Guide Panel, and PR Babysit Watch */
+.moshi-ai-attr-gutter {
+  border-left: 2.5px solid #8b5cf6;
+  margin-left: 2px;
+  opacity: 0.85;
+}
+
+.moshi-ai-attr-pill {
+  font-variant-numeric: tabular-nums;
+}
+
+.moshi-ai-attr-pill.is-active {
+  border-color: rgba(139, 92, 246, 0.45);
+  color: #a78bfa;
+}
+
+.moshi-review-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 7px;
+  background: var(--mac-control, rgba(128, 128, 128, 0.08));
+  font-size: 11.5px;
+}
+
+.moshi-review-guide__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.moshi-review-guide__title {
+  font-weight: 600;
+  color: var(--mac-text);
+}
+
+.moshi-review-guide__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--mac-secondary);
+  font-size: 10.5px;
+}
+
+.moshi-review-guide__chip {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.16);
+}
+
+.moshi-review-guide__chip--warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+}
+
+.moshi-review-guide__empty,
+.moshi-review-guide__text {
+  margin: 0;
+  color: var(--mac-secondary);
+  line-height: 1.45;
+}
+
+.moshi-review-guide__error {
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--mac-danger-soft, rgba(239, 68, 68, 0.14));
+  color: var(--mac-danger-text, #ef4444);
+}
+
+.moshi-review-guide__section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.moshi-review-guide__section-title {
+  margin: 0;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--mac-secondary);
+}
+
+.moshi-review-guide__stops {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.moshi-review-guide__stop {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.16);
+  background: var(--mac-window, transparent);
+}
+
+.moshi-review-guide__stop-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.moshi-review-guide__stop-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mac-text);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.moshi-review-guide__stop-loc {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mac-accent, #60a5fa);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.moshi-review-guide__risk {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.moshi-review-guide__risk--high {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+}
+
+.moshi-review-guide__risk--medium {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+}
+
+.moshi-review-guide__risk--low {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+}
+
+.moshi-review-guide__ai-badge {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(139, 92, 246, 0.16);
+  color: #a78bfa;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.moshi-review-guide__stop-reason,
+.moshi-review-guide__stop-summary {
+  margin: 0;
+  color: var(--mac-secondary);
+  line-height: 1.4;
+}
+
+.moshi-review-guide__checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.moshi-review-guide__check-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.moshi-review-guide__check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.moshi-review-guide__check-label .is-checked {
+  text-decoration: line-through;
+  opacity: 0.6;
+}
+
+.moshi-review-guide__check-loc {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mac-accent, #60a5fa);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.moshi-pr-watch {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(128, 128, 128, 0.18);
+  background: var(--mac-control, rgba(128, 128, 128, 0.08));
+  font-size: 11.5px;
+}
+
+.moshi-pr-watch__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.moshi-pr-watch__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.moshi-pr-watch__title {
+  font-weight: 600;
+}
+
+.moshi-pr-watch__status {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: rgba(128, 128, 128, 0.16);
+  color: var(--mac-secondary);
+}
+
+.moshi-pr-watch__status.is-active {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+}
+
+.moshi-pr-watch__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.moshi-pr-watch__field,
+.moshi-pr-watch__budget,
+.moshi-pr-watch__max-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.moshi-pr-watch__max-input input {
+  width: 48px;
+}
+
+.moshi-pr-watch__triggers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.moshi-pr-watch__trigger-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.moshi-pr-watch__notice {
+  color: var(--mac-secondary);
+  font-size: 11px;
+}
+
+.moshi-pr-watch__error {
+  padding: 5px 7px;
+  border-radius: 5px;
+  background: var(--mac-danger-soft, rgba(239, 68, 68, 0.14));
+  color: var(--mac-danger-text, #ef4444);
+}
+
+.moshi-pr-watch__log-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--mac-secondary);
+  margin-bottom: 4px;
+}
+
+.moshi-pr-watch__log-empty {
+  color: var(--mac-secondary);
+  font-size: 11px;
+}
+
+.moshi-pr-watch__log-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.moshi-pr-watch__log-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.moshi-pr-watch__log-kind {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(128, 128, 128, 0.16);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+}
+
+.moshi-pr-watch__log-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.moshi-pr-watch__log-dispatch {
+  font-size: 10px;
+  color: var(--mac-secondary);
+}

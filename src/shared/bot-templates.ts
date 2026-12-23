@@ -1,0 +1,398 @@
+// Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
+// The built-in Bot templates, adapted to Moshi: a soul seed, starter skills and an animal, with
+// optional schedules, repository triggers and connectors. A template is copied once into the new Bot.
+import type { BotTemplate, BotTemplateCategory, BotTemplateText } from "./bot-core-contracts";
+import type { Language } from "./contracts";
+
+export const BOT_TEMPLATE_SKILLS = [
+  "pr-review-checklist",
+  "bug-reproduction",
+  "ci-failure-triage",
+  "release-readiness",
+  "release-notes-style",
+  "dependency-upgrade",
+  "security-checklist",
+  "issue-triage",
+  "feedback-themes",
+  "status-brief",
+  "spec-format",
+  "incident-timeline",
+  "workspace-hygiene",
+] as const;
+export type BotTemplateSkill = (typeof BOT_TEMPLATE_SKILLS)[number];
+
+export function isBotTemplateSkill(value: unknown): value is BotTemplateSkill {
+  return typeof value === "string" && (BOT_TEMPLATE_SKILLS as readonly string[]).includes(value);
+}
+
+const t = (zh: string, en: string): BotTemplateText => ({ "zh-CN": zh, en });
+
+/** What each template skill is for, as the new-Bot flow lists it. */
+export const BOT_TEMPLATE_SKILL_LABELS: Record<BotTemplateSkill, BotTemplateText> = {
+  "pr-review-checklist": t("审核 PR 的清单：有风险的改动带文件和行号", "PR review checklist: risky changes with file and line"),
+  "bug-reproduction": t("先用确切步骤复现 bug，再找原因", "Reproduce a bug with exact steps before finding its cause"),
+  "ci-failure-triage": t("分清真失败、偶发和基础设施问题", "Tell real failures from flaky checks and broken infrastructure"),
+  "release-readiness": t("列出阻塞发布的东西", "List what blocks a release"),
+  "release-notes-style": t("按新增、修复、变更写发布说明", "Release notes in three groups: new, fixed, changed"),
+  "dependency-upgrade": t("一次升级一组依赖，每组一个 PR", "Upgrade dependencies one group per pull request"),
+  "security-checklist": t("查泄露的秘密、注入、权限和不安全默认值", "Check for leaked secrets, injection, access and unsafe defaults"),
+  "issue-triage": t("issue 的标签、重复和缺的信息", "Labels, duplicates and missing details for issues"),
+  "feedback-themes": t("把反馈归成带人数和引用的主题", "Group feedback into themes with counts and quotes"),
+  "status-brief": t("十行以内的进展简报", "A status brief in under ten lines"),
+  "spec-format": t("一页规格：问题、决定、范围、待定问题", "A one-page spec: problem, decision, scope, open questions"),
+  "incident-timeline": t("事故时间线和不追责的复盘", "An incident timeline and a blameless write-up"),
+  "workspace-hygiene": t("工作区什么时候能清理、删前查什么", "When a workspace can go, and what to check first"),
+};
+
+export const BOT_TEMPLATE_CATEGORIES: readonly BotTemplateCategory[] = ["coding", "releases", "support", "planning", "ops", "personal"];
+
+export const BOT_TEMPLATE_CATEGORY_LABELS: Record<BotTemplateCategory, BotTemplateText> = {
+  coding: t("编程", "Coding"),
+  releases: t("发布与 CI", "Releases & CI"),
+  support: t("支持与分诊", "Support & Triage"),
+  planning: t("规划与文档", "Planning & Docs"),
+  ops: t("运维", "Ops"),
+  personal: t("个人助理", "Personal"),
+};
+
+export const BOT_TEMPLATES: readonly BotTemplate[] = [
+  {
+    id: "pr-review", category: "coding", animal: "owl", skills: ["pr-review-checklist"],
+    connectors: ["github", "gitlab"],
+    repoTriggers: ["pr_opened", "review_requested", "head_updated"],
+    triggerSummary: t("当有人请你评审 PR / MR 时", "When a PR / MR requests your review"),
+    needsSetup: true,
+    name: t("代码审查", "Pull request review"),
+    line: t("审核请你审的 PR，列出有风险的改动。", "Reviews pull requests you're asked to review and lists risky changes."),
+    watches: t("你挑的仓库里等你审核的 PR", "Pull requests waiting on your review, in the repos you pick"),
+    does: t("逐个审核，列出有风险的改动和缺的测试，带文件和行号。", "Reviews each one and lists risky changes and missing tests, with file and line."),
+    reports: t("在这里，每审完一个", "Here, after each review"),
+    firstChat: t("先问要看哪些仓库，再审等你审核的 PR，把发现发在这里。你说可以之前，它不在 GitHub 上评论。", "Asks which repos to cover, then reviews the pull requests waiting on you and posts its findings here. It doesn't comment on GitHub until you say it can."),
+    example: [t("#4121：重试计数从不归零，第二次故障后就不再重试。", "#4121: the retry counter is never reset, so a second outage stops retries."), t("新的超时分支没有测试覆盖。", "No test covers the new timeout path.")],
+  },
+  {
+    id: "bug-investigation", category: "coding", animal: "hedgehog", skills: ["bug-reproduction"],
+    connectors: ["github", "linear"],
+    triggerSummary: t("收到缺陷报告或 Linear 分配时", "When a bug or Linear issue arrives"),
+    name: t("Bug 调查", "Bug investigation"),
+    line: t("复现报告的 bug，找到它从哪里开始。", "Reproduces a reported bug and finds where it starts."),
+    watches: t("你交给它的 bug 报告和 issue 链接", "Bug reports and issue links you hand it"),
+    does: t("在新的工作区里复现，找到源头，提出修法。", "Reproduces the bug in a new workspace, finds where it starts, and proposes a fix."),
+    reports: t("在这里，有了复现步骤和原因时", "Here, when it has a repro and a cause"),
+    firstChat: t("给它一个 bug 报告或 issue 链接。它在新的工作区里让 Agent 写下复现步骤，再报告原因。你同意后才写修复。", "Give it a bug report or an issue link. It has an Agent write down how to reproduce it in a new workspace, then reports the cause. It writes a fix only after you agree."),
+    example: [t("复现了：没有换行时粘贴会丢掉最后一行。", "Reproduced: paste drops the last line when it has no newline."), t("原因：结束标记在最后一块之前发出。要开始修吗？", "Cause: the end marker goes out before the final chunk. Start a fix?")],
+  },
+  {
+    id: "dependency-updates", category: "coding", animal: "turtle", skills: ["dependency-upgrade"],
+    connectors: ["github"],
+    schedules: [{
+      name: t("依赖升级检查", "Dependency upgrade check"),
+      prompt: t(
+        "检查已选仓库的依赖，列出新增安全公告和可用升级。按紧急程度排序，并给出修复版本和建议的升级分组。",
+        "Check dependencies in the selected repos for new advisories and available upgrades. Sort by urgency and include fixed versions and suggested upgrade groups.",
+      ),
+      kind: "daily", localTime: "09:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("工作日 09:00", "Weekdays 09:00"),
+    name: t("依赖升级", "Dependency updates"),
+    line: t("检查过时和有漏洞的包，提出升级方案。", "Checks for outdated and vulnerable packages and proposes upgrades."),
+    watches: t("你挑的仓库里的依赖", "Packages in the repos you pick"),
+    does: t("按紧急程度列出安全公告和过时的包；你同意后每组开一个 PR。", "Lists advisories and outdated packages, most urgent first; upgrades one group per pull request once agreed."),
+    reports: t("在这里，你让它看的时候", "Here, when you ask"),
+    firstChat: t("在你挑的仓库里列出过时和有漏洞的包，最紧急的在前。你同意后，Agent 每组开一个 PR。", "Lists outdated and vulnerable packages in a repo you pick, most urgent first. After you agree, an Agent opens one pull request per group."),
+    example: [t("1 个安全公告：http-client 6.19 的高危问题在 6.21 修了。", "1 advisory: http-client 6.19 has a high-severity fix in 6.21."), t("4 个小版本升级可以放进一个 PR。", "4 minor upgrades can go in one pull request.")],
+  },
+  {
+    id: "security-check", category: "coding", animal: "tiger", skills: ["security-checklist"],
+    connectors: ["github", "gitlab"],
+    repoTriggers: ["pr_opened", "head_updated"],
+    schedules: [{
+      name: t("安全检查简报", "Security review digest"),
+      prompt: t(
+        "检查已选仓库近期合并的 PR / MR，汇报泄露凭证、注入风险、缺失的权限检查和不安全的默认值。附文件和行号，隐去凭证值。",
+        "Review recently merged PRs and MRs in the selected repos for exposed credentials, injection risks, missing authorization checks and unsafe defaults. Cite file and line and redact credential values.",
+      ),
+      kind: "daily", localTime: "09:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("PR / MR 打开或有新提交时 / 工作日 09:00", "On new or updated PRs / MRs / Weekdays 09:00"),
+    needsSetup: true,
+    name: t("安全检查", "Security check"),
+    line: t("检查合并的改动里有没有泄露的秘密和有风险的代码。", "Looks at merged changes for leaked secrets and risky code."),
+    watches: t("你挑的仓库里合并的 PR", "Merged pull requests in the repos you pick"),
+    does: t("查泄露的秘密、注入、缺失的权限检查和不安全的默认值。", "Checks them for leaked secrets, injection, missing auth and unsafe defaults."),
+    reports: t("在这里，你让它看的时候", "Here, when you ask"),
+    firstChat: t("先问要看哪些仓库和多长时间内的合并，再逐个检查并在这里报告，只报告能指出位置的。", "Asks which repos and how far back, then checks each merged change and reports here, only what it can point to."),
+    example: [t("#88 在测试数据里提交了一个真实的 API key，需要轮换。", "#88 committed a real API key in a fixture; it needs rotating."), t("其余 6 个改动没有发现。", "Nothing found in the other 6 changes.")],
+  },
+  {
+    id: "workspace-cleanup", category: "coding", animal: "otter", skills: ["workspace-hygiene"],
+    connectors: ["github"],
+    schedules: [{
+      name: t("工作区清理建议", "Workspace cleanup suggestions"),
+      prompt: t(
+        "列出已完成或长期未使用的工作区，注明关联 PR 的状态、未提交和未推送的改动。只汇报清理建议。",
+        "List completed or inactive workspaces with their PR status and any uncommitted or unpushed changes. Report cleanup suggestions for review.",
+      ),
+      kind: "daily", localTime: "16:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("工作日 16:00", "Weekdays 16:00"),
+    name: t("工作区清理", "Workspace cleanup"),
+    line: t("找出做完或废弃的工作区，提出删掉哪些。", "Finds finished or abandoned workspaces and offers to remove them."),
+    watches: t("Moshi 的工作区和它们的 PR", "Moshi's workspaces and their pull requests"),
+    does: t("列出做完或废弃的工作区和未提交的改动；只删你挑的。", "Lists workspaces that are done or abandoned, with uncommitted changes; removes only the ones you pick."),
+    reports: t("在这里，你让它看的时候", "Here, when you ask"),
+    firstChat: t("列出看起来已经做完或废弃的工作区，以及每个里面未提交、未推送的工作。只删你点名的。", "Lists workspaces that look done or abandoned, with any uncommitted or unpushed work in each. It removes only the ones you name."),
+    example: [t("fix-login：PR 已合并，没有未提交的改动，可以删。", "fix-login: pull request merged, nothing uncommitted, safe to remove."), t("spike-cache：三周没动，有 2 个文件未提交。", "spike-cache: untouched for three weeks, 2 files uncommitted.")],
+  },
+  {
+    id: "unreviewed-work", category: "coding", animal: "fox", skills: [],
+    connectors: [],
+    schedules: [{
+      name: t("待审阅的 Agent 工作", "Agent work waiting for review"),
+      prompt: t(
+        "列出 Agent 已完成但改动尚未审阅或还没提 PR 的工作区。注明完成时间、改动规模和可用的 PR 链接。",
+        "List workspaces where an agent finished with changes still awaiting review or without a PR. Include completion time, diff size and any PR link.",
+      ),
+      kind: "daily", localTime: "09:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("工作日 09:00", "Weekdays 09:00"),
+    name: t("待审阅工作", "Unreviewed agent work"),
+    line: t("找出 Agent 已完成但无人审阅或未提 PR 的工作区。", "Finds finished agent workspaces that still need a review or a PR."),
+    watches: t("Moshi 的工作区、Agent 完成记录和关联的 PR", "Moshi workspaces, agent completions and linked PRs"),
+    does: t("列出待审阅的改动、完成时间和 PR 状态。", "Lists changes awaiting review, when they finished and their PR status."),
+    reports: t("在这里，工作日 09:00", "Here, weekdays at 09:00"),
+    firstChat: t("先问要看哪些工作区，再列出已完成但待审阅或待提 PR 的改动。", "Asks which workspaces to cover, then lists finished changes that still need a review or a PR."),
+    example: [t("fix-retry：昨天完成，改动 82 行，尚未提 PR。", "fix-retry finished yesterday with an 82-line diff and no PR."), t("#4121 已提交，仍在等第一次审阅。", "#4121 is open and still waiting for its first review.")],
+  },
+  {
+    id: "release-readiness", category: "releases", animal: "elephant", skills: ["release-readiness"],
+    connectors: ["github", "gitlab"],
+    schedules: [{
+      name: t("发布就绪检查", "Release readiness check"),
+      prompt: t(
+        "检查已选发布的必需检查、待评审 PR / MR 和未关闭的阻塞问题。先说明能否发布，再附上阻塞项链接。",
+        "Check required CI, PRs and MRs awaiting review, and open blockers for the selected release. Lead with ready or blocked and link to each blocker.",
+      ),
+      kind: "daily", localTime: "09:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("工作日 09:00", "Weekdays 09:00"),
+    name: t("发布就绪", "Release readiness"),
+    line: t("跟踪什么在阻塞下一次发布。", "Tracks what's blocking the next release."),
+    watches: t("PR、检查和工作区", "Pull requests, checks and workspaces"),
+    does: t("维护一份简短的就绪清单：失败的检查、等审核的 PR、未关闭的阻塞问题。", "Keeps a short readiness list: failing checks, pull requests waiting for review, open blockers."),
+    reports: t("在这里，你让它看的时候", "Here, when you ask"),
+    firstChat: t("先问是哪个仓库、哪次发布，再列出现在阻塞发布的东西，最大的阻塞放第一行。", "Asks which repo and release, then lists what blocks it now, the biggest blocker first."),
+    example: [t("被阻塞：2 个必需检查在 release/1.9 上失败。", "Blocked: 2 required checks fail on release/1.9."), t("#512 等审核 3 天了。", "#512 has waited 3 days for review.")],
+  },
+  {
+    id: "release-notes", category: "releases", animal: "penguin", skills: ["release-notes-style"],
+    connectors: ["github", "gitlab"],
+    triggerSummary: t("按需起草", "On request"),
+    name: t("发布说明", "Release notes"),
+    line: t("根据合并的 PR 起草下一次发布的说明。", "Drafts the next release's notes from merged pull requests."),
+    watches: t("上次发布以来合并的 PR", "Pull requests merged since the last release"),
+    does: t("给用户写发布说明，分新增、修复、变更三组。", "Drafts release notes for users in three groups: new, fixed, changed."),
+    reports: t("在这里，你让它写的时候", "Here, when you ask"),
+    firstChat: t("先问是哪个仓库，找到上一个 tag，然后把草稿发在这里给你改。它不会自己发布。", "Asks which repo, finds the last tag, and posts a draft here for you to edit. It never publishes it."),
+    example: [t("新增：可以把会话拖进文件夹。", "New: drag sessions into folders."), t("修复：长输出不会再把终端卡住。", "Fixed: long output no longer freezes the terminal.")],
+  },
+  {
+    id: "ci-failures", category: "releases", animal: "raccoon", skills: ["ci-failure-triage"],
+    connectors: ["github", "gitlab"],
+    repoTriggers: ["ci_failed"],
+    schedules: [{
+      name: t("每周 CI 失败汇总", "Weekly CI failure digest"),
+      prompt: t(
+        "汇总已选仓库过去七天的 CI 失败，区分实际回归、偶发检查和基础设施问题。附失败次数、相关运行链接和判断依据。",
+        "Summarize CI failures from the past seven days in the selected repos. Distinguish regressions, flaky checks and infrastructure problems, with counts, run links and supporting evidence.",
+      ),
+      kind: "daily", localTime: "09:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("CI 检查失败时 / 工作日 09:00", "On failed CI / Weekdays 09:00"),
+    needsSetup: true,
+    name: t("CI 失败", "CI failures"),
+    line: t("解释失败的检查，维护一份偶发检查的列表。", "Explains failed checks and keeps a list of flaky ones."),
+    watches: t("你挑的仓库里的检查结果", "Check runs in the repos you pick"),
+    does: t("分清偶发和真失败，解释每个失败，记下偶发的检查。", "Tells flaky checks from real failures, explains each failure, and keeps a list of flaky checks."),
+    reports: t("在这里，你让它看的时候", "Here, when you ask"),
+    firstChat: t("给它一个失败的 CI 链接或 PR。它说明是真失败、偶发还是基础设施问题，以及证据。", "Give it a failed CI link or pull request. It says whether it's a real failure, flaky or infrastructure, with the evidence."),
+    example: [t("e2e/login：偶发，最近 20 次失败 3 次，同一行超时。", "e2e/login: flaky, 3 of the last 20 runs failed, same timeout."), t("unit/retry：真失败，由 a1b2c3 引入。", "unit/retry: real, started at a1b2c3.")],
+  },
+  {
+    id: "deploy-watch", category: "releases", animal: "whale", skills: [],
+    connectors: ["github", "webhook"],
+    triggerSummary: t("收到部署 Webhook 回调时", "On deployment webhook"),
+    needsSetup: true,
+    name: t("部署监控", "Deploy watch"),
+    line: t("根据本次交付的 PR 汇总部署变更和回滚信息。", "Summarizes what shipped and how to roll it back from the delivered PRs."),
+    watches: t("部署工具的 Webhook 回调和 GitHub PR", "Deployment webhooks and GitHub pull requests"),
+    does: t("按部署环境和结果汇总交付的 PR，标出失败步骤和可用的回滚目标。", "Summarizes shipped PRs by environment and outcome, flagging failed steps and available rollback targets."),
+    reports: t("在这里，每次收到部署回调后", "Here, after each deployment callback"),
+    firstChat: t("先确认部署工具、仓库和回调中的版本字段。收到回调后，列出本次交付的 PR、部署结果和回滚信息。", "Confirms the deploy tool, repo and revision fields in its callback. After a callback, lists the shipped PRs, deployment result and rollback details."),
+    example: [t("生产部署 v1.9.2 成功，包含 #4121 的重试修复。", "Production deploy v1.9.2 succeeded and shipped the retry fix in #4121."), t("预发迁移失败。上次成功版本为 v1.9.1，回滚前需确认迁移状态。", "Staging migration failed. The last successful version is v1.9.1. Check migration status before rolling back.")],
+  },
+  {
+    id: "issue-triage", category: "support", animal: "shiba", skills: ["issue-triage"],
+    connectors: ["github", "linear"],
+    triggerSummary: t("收到新 Issue 或你要求时", "When a new issue arrives or on request"),
+    name: t("Issue 分诊", "Issue triage"),
+    line: t("给新 issue 提标签、找重复、问缺的信息。", "Labels new issues, finds duplicates and asks for missing details."),
+    watches: t("你挑的仓库里的新 issue", "New issues in the repos you pick"),
+    does: t("为每个新 issue 提出标签和重复项，列出缺的信息。", "Proposes labels and duplicates, and lists missing details, for each new issue."),
+    reports: t("在这里，你让它看的时候", "Here, when you ask"),
+    firstChat: t("先问要看哪个仓库，再列出最近的新 issue 和对每个的建议。你说可以之前，它不打标签、不评论。", "Asks which repo, then lists recent new issues with a proposal for each. It doesn't label or comment until you say it can."),
+    example: [t("#301：bug，可能和 #288 重复（同样的崩溃栈）。", "#301: bug, likely a duplicate of #288 (same crash stack)."), t("#302：缺版本号和复现步骤。", "#302: missing version and steps.")],
+  },
+  {
+    id: "feedback-digest", category: "support", animal: "rabbit", skills: ["feedback-themes"],
+    connectors: ["slack", "linear"],
+    schedules: [{
+      name: t("反馈主题汇总", "Feedback themes digest"),
+      prompt: t(
+        "将已选 Slack 频道过去一周的反馈按主题归纳。按人数排序，附代表性引用，并关联已有的 Linear issue。",
+        "Group the past week's feedback from the selected Slack channels by theme. Sort by the number of people, cite representative messages and link related Linear issues.",
+      ),
+      kind: "daily", localTime: "09:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("工作日 09:00", "Weekdays 09:00"),
+    name: t("反馈汇总", "Feedback digest"),
+    line: t("把反馈整理成带人数的主题列表。", "Turns feedback into a list of themes with counts."),
+    watches: t("你交给它的反馈（issue、讨论、导出的消息）", "Feedback you hand it (issues, discussions, exported messages)"),
+    does: t("把反馈归成主题，带引用和人数，并关联已有的 issue。", "Groups feedback into themes with quotes and counts, and links existing issues."),
+    reports: t("在这里，你让它整理的时候", "Here, when you ask"),
+    firstChat: t("给它一批反馈或一个 issue 搜索链接。它按主题整理，最大的主题在前，控制在一屏以内。", "Give it a batch of feedback or an issue search link. It groups it into themes, biggest first, within one screen."),
+    example: [t("粘贴会丢行：7 人提到，比上周多 3 人。", "Pasting drops lines: 7 people, 3 more than last week."), t("新出现：想要按项目分组会话。", "New: wants sessions grouped by project.")],
+  },
+  {
+    id: "project-briefing", category: "planning", animal: "koala", skills: ["status-brief"],
+    connectors: ["github", "linear"],
+    schedules: [{
+      name: t("项目进展简报", "Project status brief"),
+      prompt: t(
+        "根据已选项目的 PR 和 issue 写一份十行以内的进展简报。先列需要决定的事项，再写近期变更和阻塞项，附链接。",
+        "Write a status brief in under ten lines from PRs and issues in the selected projects. Start with decisions needed, then link recent changes and blockers.",
+      ),
+      kind: "daily", localTime: "15:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("工作日 15:00", "Weekdays 15:00"),
+    name: t("项目简报", "Project briefing"),
+    line: t("为你挑的项目写简短的进展简报。", "A short brief on the projects you pick."),
+    watches: t("你挑的 GitHub 仓库和它们的 PR、issue", "The GitHub repos you pick, with their pull requests and issues"),
+    does: t("写清变了什么、卡在哪、要谁决定。", "Writes what changed, what's blocked and what needs a decision."),
+    reports: t("在这里，你让它写的时候", "Here, when you ask"),
+    firstChat: t("先问要看哪些项目，再写第一份简报，十行以内，需要你决定的放最前面。", "Asks which projects, then writes a first brief in under ten lines, with what needs your decision first."),
+    example: [t("需要决定：#77 的两种缓存方案选哪个？", "Needs a decision: which cache design for #77?"), t("本周合并 9 个 PR，关闭 6 个 issue。", "9 pull requests merged, 6 issues closed this week.")],
+  },
+  {
+    id: "spec-drafts", category: "planning", animal: "cat", skills: ["spec-format"],
+    connectors: ["slack"],
+    triggerSummary: t("收到讨论或文档时", "When given a discussion or document"),
+    name: t("规格起草", "Spec drafting"),
+    line: t("把一次讨论整理成可以分享的简短规格。", "Turns a discussion into a short spec you can share."),
+    watches: t("你交给它的讨论和文档", "Discussions and docs you hand it"),
+    does: t("起草一页规格：问题、决定、范围、待定问题。", "Drafts a one-page spec: problem, decision, scope, open questions."),
+    reports: t("在这里，你让它写的时候", "Here, when you ask"),
+    firstChat: t("贴给它一段讨论或文档链接。它起草一页规格，并把每个待定问题拿来问你。", "Paste a discussion or a doc link. It drafts a one-page spec and asks you about each open question."),
+    example: [t("决定：会话搜索先只做本机。", "Decision: session search starts local-only."), t("待定：远程主机的索引谁来建？", "Open: who builds the index on remote hosts?")],
+  },
+  {
+    id: "docs-upkeep", category: "planning", animal: "koala", skills: [],
+    connectors: ["github", "gitlab"],
+    schedules: [{
+      name: t("文档巡检", "Documentation review"),
+      prompt: t(
+        "对照已选仓库近期合并的 PR / MR 检查 README 和文档。列出与代码不符的段落、文件位置和引入变更的 PR / MR。",
+        "Compare README files and docs with recently merged PRs and MRs in the selected repos. List stale passages with file locations and links to the changes that made them stale.",
+      ),
+      kind: "daily", localTime: "10:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("工作日 10:00", "Weekdays 10:00"),
+    name: t("文档维护", "Docs upkeep"),
+    line: t("从近期合并的改动中找出过时的文档和 README。", "Finds docs and README sections made stale by recently merged changes."),
+    watches: t("所选仓库的合并记录、README 和文档", "Merged changes, README files and docs in the selected repos"),
+    does: t("标出过时的段落和对应的代码改动，建议如何更新。", "Flags stale passages and the code changes behind them, then suggests updates."),
+    reports: t("在这里，工作日 10:00", "Here, weekdays at 10:00"),
+    firstChat: t("先问要检查哪些仓库，再按近期合并记录列出需要更新的文档。", "Asks which repos to check, then lists docs that need updating based on recent merges."),
+    example: [t("README 第 42 行仍使用旧参数，#4108 已将它改为 --project。", "README line 42 still uses the old flag. #4108 renamed it to --project."), t("部署指南缺少 #4130 新增的检查步骤。", "The deployment guide omits a check added in #4130.")],
+  },
+  {
+    id: "backlog-cleanup", category: "planning", animal: "raccoon", skills: ["issue-triage"],
+    connectors: ["linear", "github"],
+    schedules: [{
+      name: t("积压 Issue 清单", "Backlog review"),
+      prompt: t(
+        "在已选 Linear 团队和 GitHub 仓库中找出长期未更新、疑似重复和未分配负责人的开放 issue。给出链接和判断依据，在这里列出建议。",
+        "Find stale, potentially duplicate and unassigned open issues in the selected Linear teams and GitHub repos. Report suggestions here with links and evidence.",
+      ),
+      kind: "daily", localTime: "09:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("工作日 09:00", "Weekdays 09:00"),
+    name: t("积压清理", "Backlog cleanup"),
+    line: t("找出长期停滞、疑似重复或缺少负责人的 Issue。", "Finds stale, potentially duplicate and unassigned issues."),
+    watches: t("你挑的 Linear 团队和 GitHub 仓库中的待办 Issue", "Open issues in the Linear teams and GitHub repos you pick"),
+    does: t("逐项给出判断依据和建议，等你确认后再修改 Issue。", "Explains each finding and proposes changes for your approval."),
+    reports: t("在这里，工作日 09:00", "Here, weekdays at 09:00"),
+    firstChat: t("先问要看哪些团队和仓库，以及多久没更新算停滞，再给出第一份清单。", "Asks which teams and repos to cover and how old an issue should be to count as stale, then drafts the first list."),
+    example: [t("#302 已 64 天未更新，仍无人负责。", "#302 has been untouched for 64 days and has no assignee."), t("APP-511 和 #688 可能是重复缺陷，复现步骤一致。", "APP-511 and #688 may be duplicates. Their reproduction steps match.")],
+  },
+  {
+    id: "incident-notes", category: "ops", animal: "whale", skills: ["incident-timeline"],
+    connectors: ["slack", "discord"],
+    triggerSummary: t("收到转发的事故告警或消息时", "When you forward an incident alert or update"),
+    name: t("事故记录", "Incident notes"),
+    line: t("事故中记时间线，结束后起草复盘。", "Keeps an incident timeline and drafts the write-up."),
+    watches: t("你转给它的告警、日志和消息", "Alerts, logs and messages you forward to it"),
+    does: t("记带时间戳的时间线，结束后起草不追责的复盘。", "Keeps a timestamped timeline, then drafts a blameless write-up."),
+    reports: t("在这里，事故中和事故后", "Here, during and after an incident"),
+    firstChat: t("事故发生时把告警和消息转给它。它记时间线，事故结束后在这里起草复盘给你改。", "Forward it alerts and messages during an incident. It keeps the timeline and drafts the write-up here for you to edit afterwards."),
+    example: [t("14:02 CST 告警：API 错误率 12%。", "14:02 CST alert: API error rate 12%."), t("14:20 回滚 v2.3.1 后恢复。", "14:20 recovered after rolling back v2.3.1.")],
+  },
+  {
+    id: "standup", category: "personal", animal: "hamster", skills: ["status-brief"],
+    connectors: ["github", "linear"],
+    schedules: [{
+      name: t("每日站会稿", "Daily standup draft"),
+      prompt: t(
+        "根据上个工作日的工作区改动、已合并 PR 和当前活跃任务，起草站会稿。写清已完成事项、今天的计划和需要帮助的阻塞项。",
+        "Draft standup notes from the last workday's workspace changes and merged PRs, plus current tasks. Cover what shipped, today's plan and blockers that need help.",
+      ),
+      kind: "daily", localTime: "09:00", weekdaysOnly: true,
+    }],
+    triggerSummary: t("工作日 09:00", "Weekdays 09:00"),
+    name: t("每日站会", "Daily standup notes"),
+    line: t("从工作区、已合并 PR 和活跃任务起草站会稿。", "Drafts standup notes from workspace changes, merged PRs and active tasks."),
+    watches: t("你和 Agent 的工作区、GitHub PR 和 Linear 任务", "Your and your agents' workspaces, GitHub PRs and Linear tasks"),
+    does: t("写清上个工作日的进展、今天的计划和阻塞项。", "Summarizes the previous workday, today's plan and blockers."),
+    reports: t("在这里，工作日 09:00", "Here, weekdays at 09:00"),
+    firstChat: t("先问要覆盖哪些项目，再写一份供你编辑的站会稿。", "Asks which projects to cover, then writes a standup draft for you to edit."),
+    example: [t("上个工作日合并 #4121，Agent 完成两个工作区的改动。", "Last workday: merged #4121 and finished changes in two agent workspaces."), t("今天处理 APP-702。#4130 需要一位评审。", "Today: pick up APP-702. #4130 needs a reviewer.")],
+  },
+  {
+    id: "followup", category: "personal", animal: "otter", skills: [],
+    connectors: ["slack", "linear"],
+    schedules: [{
+      name: t("待跟进事项", "Follow-up reminders"),
+      prompt: t(
+        "检查已选 Slack 讨论和 Linear 评论，找出用户尚未回复的问题和承诺过但尚未完成的事项。按最早待办排序，附原文链接。",
+        "Find unanswered questions addressed to the Bot's owner and outstanding commitments they made in the selected Slack threads and Linear comments. Sort oldest first and link to the source.",
+      ),
+      kind: "daily", localTime: "16:00", weekdaysOnly: false,
+    }],
+    triggerSummary: t("每天 16:00", "Daily 16:00"),
+    name: t("待回复与跟进", "Replies and follow-ups"),
+    line: t("提醒你还有哪些问题未回复、哪些承诺待跟进。", "Reminds you which questions need your reply and which commitments are still open."),
+    watches: t("你选的 Slack 讨论和 Linear 评论", "Slack threads and Linear comments you select"),
+    does: t("找出仍待你处理的事项，附来源、时间和你承诺的下一步。", "Lists items waiting on you, with the source, date and any next step you promised."),
+    reports: t("在这里，每天 16:00", "Here, daily at 16:00"),
+    firstChat: t("先问要看哪些频道和项目，再把尚未回复的问题和承诺过的事项列出来。", "Asks which channels and projects to cover, then lists unanswered questions and open commitments for you to review."),
+    example: [t("你两天前在 #release 答应确认回滚步骤，仍未跟进。", "You offered to verify the rollback steps in #release two days ago. Follow-up is still open."), t("APP-881 昨天有个发给你的问题，正在等待回复。", "APP-881 has a question for you from yesterday that is still awaiting a reply.")],
+  },
+];
+
+export function botTemplate(id: string | undefined): BotTemplate | undefined {
+  return BOT_TEMPLATES.find((template) => template.id === id);
+}
+
+export function templateText(text: BotTemplateText, language: Language = "zh-CN"): string {
+  return text[language] ?? text["zh-CN"];
+}

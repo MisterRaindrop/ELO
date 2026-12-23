@@ -1,0 +1,40 @@
+[package]
+name = "moshi-daemon"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license.workspace = true
+publish = false
+
+[dependencies]
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+unicode-width = "0.2"
+url = "2"
+percent-encoding = "2"
+time = { version = "0.3", features = ["formatting"] }
+libc = "0.2"
+regex = "1"
+sha2 = "0.10"
+subtle = "2.6"
+
+[target.'cfg(unix)'.dependencies]
+rustix-openpty = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

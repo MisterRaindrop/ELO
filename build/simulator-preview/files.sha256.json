@@ -1,0 +1,12 @@
+{
+  "LICENSE": "9024cdf56dfe7e66523698a9f63d3a0061eb15f43bd5ea8e3833a56017ae37fd",
+  "NOTICE": "5e7f3aa887b6142b728b0885a016541ddf7ca729549e96ad9a3c430804a601cf",
+  "PROVENANCE.txt": "323806e2b5edba17e1f479528412c7bb07331f336654f53427e2648dd4d26cd6",
+  "dist/bin/LiveKitWebRTC.framework/LiveKitWebRTC": "5a63c064a8c60a01a2a5b0c8385962d224eb61b5fb0bb0f088937c2415979090",
+  "dist/bin/LiveKitWebRTC.framework/Resources/Info.plist": "920cdc6abdf870a35e9639e09e39caa6d9e9b522325771bf5db4fef58c935ed2",
+  "dist/bin/LiveKitWebRTC.framework/Resources/LICENSE.webrtc": "ab00a482b6a3902e40211b43c5d0441962ea99b6cc7c25c0f243fa270b78d482",
+  "dist/bin/LiveKitWebRTC.framework/Resources/PrivacyInfo.xcprivacy": "eb9337f2dee5992f74ae2b10f78f526d3eec1da8cfde029131081c0b18579614",
+  "dist/bin/LiveKitWebRTC.framework/_CodeSignature/CodeResources": "adf591d9a38fae92d2effaa4c6701400f05becc5d0156a769a5ae76fe9987dcc",
+  "dist/native/serve-sim-native.node": "2b3c9e3038b0d3d9d741c1038b7df3d4871ce63ae2a0aa53754d67e055be2de5",
+  "mobile-simulator-helper.cjs": "ad2855cacd8ee0edfa3ebb1b780dded7c786ce7ed26267cb693f82a3d325c7fa"
+}

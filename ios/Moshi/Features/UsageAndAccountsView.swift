@@ -1,0 +1,705 @@
+import SwiftUI
+import MoshiCore
+
+/// Shared low-quota alert & widget quota cache updated whenever Usage refreshes or Home polls.
+@Observable @MainActor final class QuotaAlertCenter {
+    static let shared = QuotaAlertCenter()
+    private var usageClient: MacClient?
+    private var latestUsage: [MoshiWidgetQuotaItem.Provider: WidgetSnapshotSync.QuotaUsage] = [:]
+    private var alerts: [MoshiQuotaAlert] = []
+    private var dismissedIDs: Set<String> = []
+    private var lastFetchAt: Date?
+
+    func visibleAlerts(for store: WorkspaceStore) -> [MoshiQuotaAlert] {
+        guard store.macClient === usageClient else { return [] }
+        return alerts.filter { !dismissedIDs.contains($0.id) }
+    }
+
+    func dismissCurrent() {
+        for alert in alerts { dismissedIDs.insert(alert.id) }
+    }
+
+    func publish(_ snapshot: MobileUsageSnapshot, store: WorkspaceStore) {
+        updateClient(store.macClient)
+        let byProvider = Dictionary(uniqueKeysWithValues: snapshot.providers.map { ($0.provider, $0) })
+        let usage = WidgetSnapshotSync.projectUsage(byProvider) { $0.toWidgetQuotaUsage() }
+        latestUsage = usage
+        lastFetchAt = .now
+        let next = WidgetSnapshotSync.quotaAlerts(usage: usage, capabilities: store.capabilities,
+                                                  thresholdPercent: store.preferences.resolvedQuotaAlertThresholdPercent)
+        alerts = next
+        let activeIDs = Set(next.map(\.id))
+        dismissedIDs = dismissedIDs.intersection(activeIDs)
+        syncSessionsOnly(store: store)
+    }
+
+    func syncSessionsOnly(store: WorkspaceStore) {
+        updateClient(store.macClient)
+        let topology = store.topology
+        WidgetSnapshotSync.sync(store: store, topology: topology, usage: latestUsage)
+    }
+
+    func refreshIfNeeded(store: WorkspaceStore) async {
+        updateClient(store.macClient)
+        guard store.capabilities.contains("mobile:usage") || store.capabilities.contains("mobile:quota"),
+              let client = store.macClient, store.connectionError == nil else {
+            syncSessionsOnly(store: store)
+            return
+        }
+        if let lastFetchAt, Date().timeIntervalSince(lastFetchAt) < 120 {
+            syncSessionsOnly(store: store)
+            return
+        }
+        let lastPublishedAt = lastFetchAt
+        let next = try? await store.mobileUsage(refresh: false)
+        guard store.macClient === client, lastFetchAt == lastPublishedAt, !Task.isCancelled else { return }
+        guard let next else {
+            syncSessionsOnly(store: store)
+            return
+        }
+        publish(next, store: store)
+    }
+
+    private func updateClient(_ client: MacClient?) {
+        guard usageClient !== client else { return }
+        usageClient = client
+        latestUsage = [:]
+        alerts = []
+        dismissedIDs = []
+        lastFetchAt = nil
+    }
+}
+
+struct UsageAndAccountsView: View {
+    @Environment(WorkspaceStore.self) private var store
+    @Environment(\.moshiPalette) private var palette
+
+    @State private var snapshot: MobileUsageSnapshot?
+    @State private var usageClient: MacClient?
+    @State private var syncedAt: Date?
+    @State private var requestingClient: MacClient?
+    @State private var pendingResetClient: MacClient?
+    @State private var resetTarget: CodexResetTarget?
+    @State private var syncFailed = false
+    @State private var syncErrorMessage: String?
+    @State private var actionMessage: String?
+    @State private var recentUsageSessions: [MobileUsageRecentSession] = []
+    @State private var showAllRecentUsageSessions = false
+
+    init() {}
+
+    var body: some View {
+        List {
+            Section {
+                SessionStatsCardView(
+                    sessions: store.snapshot.sessions,
+                    showRecentSessionsInline: false,
+                    onRecentSessionsChange: { recent in
+                        recentUsageSessions = recent
+                    }
+                )
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .listRowBackground(Color.clear)
+            }
+            providerSection(.claude, title: "Claude Code 账号与额度")
+            codexSection
+            providerSection(.gemini, title: "Gemini 额度与账号")
+            Section {
+                if let actionMessage, usageClient === store.macClient {
+                    Text(actionMessage)
+                        .font(.footnote)
+                        .foregroundStyle(palette.ink)
+                        .listRowBackground(palette.card)
+                }
+                if isBusy {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在同步额度…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .listRowBackground(palette.card)
+                } else {
+                    Text(syncStatus)
+                        .font(.footnote)
+                        .foregroundStyle(syncFailed ? palette.bad : .secondary)
+                        .listRowBackground(palette.card)
+                }
+            }
+            if !recentUsageSessions.isEmpty {
+                recentUsageSessionsSection
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.background)
+        .navigationTitle("用量与账号")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: identity) {
+            if usageClient !== store.macClient {
+                usageClient = store.macClient
+                snapshot = nil
+                syncedAt = nil
+                syncFailed = false
+                syncErrorMessage = nil
+                actionMessage = nil
+                resetTarget = nil
+                pendingResetClient = nil
+                recentUsageSessions = []
+                showAllRecentUsageSessions = false
+            }
+            if hasUsageCapability {
+                await refresh(forceRefresh: false)
+            }
+        }
+        .refreshable {
+            await refresh(forceRefresh: true)
+        }
+        .confirmationDialog(
+            "使用 Codex Reset Credit？",
+            isPresented: Binding(get: { resetTarget != nil }, set: { if !$0 { resetTarget = nil } }),
+            titleVisibility: .visible,
+            presenting: resetTarget
+        ) { target in
+            Button("使用 1 次 Reset Credit") { Task { await resetCodex(target) } }
+        } message: { _ in
+            Text("这会消耗当前 Codex 账号的 1 次 Reset Credit。")
+        }
+    }
+
+    private var identity: RefreshIdentity {
+        RefreshIdentity(client: store.macClient.map(ObjectIdentifier.init), hasUsage: hasUsageCapability)
+    }
+
+    private var hasUsageCapability: Bool {
+        store.capabilities.contains("mobile:usage") || store.capabilities.contains("mobile:quota")
+    }
+
+    private var isBusy: Bool {
+        requestingClient != nil && requestingClient === store.macClient
+    }
+
+    private var recentUsageSessionsSection: some View {
+        let visible = showAllRecentUsageSessions ? recentUsageSessions : Array(recentUsageSessions.prefix(6))
+        return Section {
+            ForEach(visible) { row in
+                let brandKey = row.provider == "google" ? "antigravity" : row.provider
+                HStack(alignment: .center, spacing: 10) {
+                    MoshiAgentBrandIcon(agentType: brandKey, size: 16)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.directory.isEmpty ? row.id : row.directory)
+                            .font(.caption.monospaced().weight(.medium))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        HStack(spacing: 5) {
+                            Text(row.lastDate.formatted(.dateTime.month().day().hour().minute()))
+                            Text("· \(row.hostLabel)")
+                            if let model = row.model, !model.isEmpty {
+                                Text("· \(AgentTranscript.shortModelName(model))")
+                            }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(MobileUsageFormatter.tokens(row.totalTokens))
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(palette.ink)
+                        Text(MobileUsageFormatter.cost(row.cost))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(palette.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
+                .listRowBackground(palette.card)
+            }
+            if recentUsageSessions.count > 6 {
+                Button {
+                    showAllRecentUsageSessions.toggle()
+                } label: {
+                    HStack {
+                        Spacer()
+                        Text(showAllRecentUsageSessions ? "收起" : "展开全部 \(recentUsageSessions.count) 条记录")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(palette.link)
+                        Spacer()
+                    }
+                }
+                .listRowBackground(palette.card)
+            }
+        } header: {
+            HStack {
+                Text("最近会话用量 (\(recentUsageSessions.count))")
+                Spacer()
+                if recentUsageSessions.count > 6 {
+                    Button(showAllRecentUsageSessions ? "收起" : "展开全部") {
+                        showAllRecentUsageSessions.toggle()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.link)
+                    .textCase(nil)
+                }
+            }
+        }
+    }
+
+    private func syncedUsage(for provider: UsageProvider) -> ProviderUsage? {
+        guard usageClient === store.macClient else { return nil }
+        return snapshot?[provider]
+    }
+
+    private func canSwitch(_ provider: UsageProvider) -> Bool {
+        guard store.capabilities.contains("mobile:account-switch"),
+              let accounts = syncedUsage(for: provider)?.accounts else { return false }
+        return accounts.count > 1 || accounts.contains { $0.id != syncedUsage(for: provider)?.activeAccountId }
+    }
+
+    private var canReset: Bool {
+        guard let codex = syncedUsage(for: .codex),
+              codex.rateLimitResetCredits?.supportsConsume == true,
+              store.capabilities.contains("mobile:codex-reset-credit"),
+              store.connectionError == nil, !syncFailed, !isBusy, pendingResetClient !== store.macClient else { return false }
+        return (codex.rateLimitResetCredits?.availableCount ?? 0) > 0
+    }
+
+    private var syncStatus: String {
+        if !store.isRemote { return "连接 Mac 端 ELO 后可检查实时额度。" }
+        if !hasUsageCapability {
+            return store.lastSyncedAt == nil ? "下拉检查 ELO 连接和额度同步。" : "当前 Mac 端 ELO 版本尚未提供手机端额度同步，请更新 Mac 端。"
+        }
+        if syncFailed {
+            if let syncErrorMessage, !syncErrorMessage.isEmpty {
+                return "额度同步失败：\(syncErrorMessage)。下拉可重试。"
+            }
+            return "额度同步失败。下拉可重试。"
+        }
+        if let syncedAt {
+            return "额度更新于 \(syncedAt.formatted(date: .abbreviated, time: .shortened))"
+        }
+        return "下拉同步 ELO 的额度。"
+    }
+
+    // MARK: Sections
+
+    private func providerSection(_ provider: UsageProvider, title: String) -> some View {
+        let synced = syncedUsage(for: provider)
+        let accounts = synced?.accounts ?? []
+
+        return Section {
+            if accounts.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(emptyAccountsMessage(for: provider, synced: synced))
+                        .font(.subheadline)
+                        .foregroundStyle(synced?.status == .error ? palette.bad : .secondary)
+                    quotaWindowsView(synced?.windows ?? [], fallbackLabel: provider.defaultQuotaLabel, status: synced?.status, statusMessage: synced?.statusMessage)
+                }
+                .padding(.vertical, 4)
+                .listRowBackground(palette.card)
+            } else {
+                ForEach(accounts) { account in
+                    accountRow(account, provider: provider, synced: synced)
+                }
+                if let message = supplementaryStatusMessage(for: synced) {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(synced?.status == .error ? palette.bad : .secondary)
+                        .listRowBackground(palette.card)
+                }
+            }
+        } header: {
+            HStack(spacing: 6) {
+                MoshiAgentBrandIcon(agentType: provider.rawValue, size: 13)
+                Text(title)
+            }
+        } footer: {
+            if accounts.count > 1 && !store.capabilities.contains("mobile:account-switch") {
+                Text("当前 Mac 端 ELO 暂不支持手机端切号，请在 Mac 端切换。")
+            } else if let updated = parseISODate(synced?.updatedAt) {
+                Text("最近采集：\(updated.formatted(date: .abbreviated, time: .shortened))")
+            }
+        }
+    }
+
+    private var codexSection: some View {
+        let codex = syncedUsage(for: .codex)
+        let accounts = codex?.accounts ?? []
+        let credits = codex?.rateLimitResetCredits
+
+        return Section {
+            if accounts.isEmpty {
+                VStack(alignment: .leading, spacing: 9) {
+                    if let label = codex?.plan, !label.isEmpty {
+                        Text(label).font(.body.weight(.medium))
+                    } else if let message = codexStatusLead(codex) {
+                        Text(message)
+                            .font(.subheadline)
+                            .foregroundStyle(codex?.status == .error ? palette.bad : .secondary)
+                    }
+                    quotaWindowsView(codex?.windows ?? [], fallbackLabel: UsageProvider.codex.defaultQuotaLabel, status: codex?.status, statusMessage: codex?.statusMessage)
+                }
+                .padding(.vertical, 4)
+                .listRowBackground(palette.card)
+            } else {
+                ForEach(accounts) { account in
+                    accountRow(account, provider: .codex, synced: codex)
+                }
+                if let message = supplementaryStatusMessage(for: codex) {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(codex?.status == .error ? palette.bad : .secondary)
+                        .listRowBackground(palette.card)
+                }
+            }
+
+            codexResetCreditRow(credits: credits, activeAccountID: codex?.activeAccountId)
+        } header: {
+            HStack(spacing: 6) {
+                MoshiAgentBrandIcon(agentType: UsageProvider.codex.rawValue, size: 13)
+                Text("Codex 额度")
+            }
+        } footer: {
+            if let updated = parseISODate(codex?.updatedAt) {
+                Text("最近采集：\(updated.formatted(date: .abbreviated, time: .shortened))")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func codexResetCreditRow(credits: CodexResetCreditsInfo?, activeAccountID: String?) -> some View {
+        let supportsConsume = credits?.supportsConsume == true && store.capabilities.contains("mobile:codex-reset-credit")
+        if supportsConsume {
+            Button("使用 Reset Credit", systemImage: "arrow.counterclockwise") {
+                guard let client = store.macClient, canReset else { return }
+                resetTarget = CodexResetTarget(client: client, accountID: activeAccountID)
+            }
+            .disabled(!canReset)
+            .listRowBackground(palette.card)
+        }
+
+        HStack(spacing: 10) {
+            Label("Reset Credit", systemImage: "arrow.counterclockwise")
+                .font(.subheadline)
+                .foregroundStyle(palette.ink)
+            Spacer()
+            if let count = credits?.availableCount {
+                Text(count > 0 ? "剩余 \(count) 次" : "已用完（0 次）")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(count > 0 ? palette.ok : .secondary)
+            } else {
+                Text(syncedUsage(for: .codex) == nil ? "待同步" : "暂无余额数据")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .listRowBackground(palette.card)
+
+        if !supportsConsume, let count = credits?.availableCount, count > 0 {
+            Text("当前仅支持在手机端查看余额，如需使用 Reset Credit 请在 ELO 桌面端操作。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .listRowBackground(palette.card)
+        }
+    }
+
+    private func accountRow(_ account: UsageAccount, provider: UsageProvider, synced: ProviderUsage?) -> some View {
+        let isCurrent = account.id == synced?.activeAccountId
+        let accountWindows = (account.windows?.isEmpty == false ? account.windows : nil) ?? (isCurrent ? synced?.windows : nil) ?? []
+        let canTapSwitch = canSwitch(provider) && !isCurrent && !isBusy && store.connectionError == nil
+
+        return Button {
+            guard canTapSwitch, let client = store.macClient else { return }
+            Task { await switchAccount(account, provider: provider, client: client) }
+        } label: {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(account.label)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(palette.ink)
+                            if account.isSystem == true {
+                                Text("系统")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(palette.fill, in: Capsule())
+                            }
+                        }
+                        if let plan = account.plan, !plan.isEmpty {
+                            Text(plan)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    if isCurrent {
+                        Label("当前", systemImage: "checkmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(palette.ok)
+                    } else if !account.authenticated {
+                        Text("未登录")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if store.capabilities.contains("mobile:account-switch") {
+                        Text("切换")
+                            .font(.footnote)
+                            .foregroundStyle(palette.secondary)
+                    }
+                }
+
+                if isCurrent || !accountWindows.isEmpty {
+                    quotaWindowsView(
+                        accountWindows,
+                        fallbackLabel: provider.defaultQuotaLabel,
+                        status: account.authenticated ? synced?.status : .unauthenticated,
+                        statusMessage: account.authenticated ? synced?.statusMessage : "此账号尚未登录"
+                    )
+                }
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canTapSwitch)
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
+        .listRowBackground(palette.card)
+    }
+
+    @ViewBuilder
+    private func quotaWindowsView(
+        _ windows: [QuotaWindow],
+        fallbackLabel: String,
+        status: ProviderUsageStatus?,
+        statusMessage: String?
+    ) -> some View {
+        if windows.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(fallbackLabel)
+                    Spacer()
+                    Text(emptyQuotaValueLabel(status: status))
+                }
+                Capsule().fill(palette.track).frame(height: 4).accessibilityHidden(true)
+                Text(emptyQuotaDetailLabel(status: status, statusMessage: statusMessage))
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(windows) { window in
+                    quotaMeter(window)
+                }
+            }
+        }
+    }
+
+    private func quotaMeter(_ quota: QuotaWindow) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ProgressView(value: min(100, max(0, quota.usedPercent)), total: 100) {
+                Text(quota.label)
+            } currentValueLabel: {
+                Text((quota.usedPercent / 100).formatted(.percent.precision(.fractionLength(0))))
+                    .monospacedDigit()
+            }
+            .tint(quota.usedPercent >= 85 ? palette.needDot : palette.link)
+
+            if let resetsAt = parseISODate(quota.resetsAt) {
+                Text("重置时间 \(resetsAt.formatted(date: .abbreviated, time: .shortened))")
+            } else {
+                Text("重置时间未提供")
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+    }
+
+    // MARK: Messaging
+
+    private func emptyAccountsMessage(for provider: UsageProvider, synced: ProviderUsage?) -> String {
+        if !store.isRemote { return "连接 Mac 端 ELO 后同步账号与实时额度。" }
+        guard let synced else {
+            return isBusy ? "正在从 ELO 同步账号与额度…" : "尚未同步账号信息，下拉即可刷新。"
+        }
+        if let message = synced.statusMessage, !message.isEmpty { return message }
+        switch synced.status {
+        case .unauthenticated: return "尚未在 Mac 端 ELO 登录 \(provider.displayName)。"
+        case .unavailable: return "当前暂不支持读取 \(provider.displayName) 的实时额度。"
+        case .error: return "读取 \(provider.displayName) 额度失败，下拉可重试。"
+        case .ok: return "已同步，当前没有可显示的账号。"
+        }
+    }
+
+    private func codexStatusLead(_ codex: ProviderUsage?) -> String? {
+        if !store.isRemote { return "连接 Mac 端 ELO 后同步 Codex 实时额度。" }
+        guard let codex else { return isBusy ? "正在同步 Codex 额度…" : nil }
+        if codex.status == .ok { return nil }
+        return codex.statusMessage ?? emptyAccountsMessage(for: .codex, synced: codex)
+    }
+
+    private func supplementaryStatusMessage(for synced: ProviderUsage?) -> String? {
+        guard let synced, synced.windows.isEmpty, let message = synced.statusMessage, !message.isEmpty else { return nil }
+        return message
+    }
+
+    private func emptyQuotaValueLabel(status: ProviderUsageStatus?) -> String {
+        switch status {
+        case .unauthenticated: "未登录"
+        case .unavailable: "暂不支持"
+        case .error: "同步失败"
+        case .ok: "暂无窗口"
+        case nil: isBusy ? "同步中" : "待同步"
+        }
+    }
+
+    private func emptyQuotaDetailLabel(status: ProviderUsageStatus?, statusMessage: String?) -> String {
+        if let statusMessage, !statusMessage.isEmpty { return statusMessage }
+        switch status {
+        case .unauthenticated: return "请在 Mac 端 ELO 完成登录。"
+        case .unavailable: return "该工具暂未提供额度接口。"
+        case .error: return "下拉重新获取额度。"
+        case .ok: return "当前无活跃额度窗口。"
+        case nil: return "重置时间待同步"
+        }
+    }
+
+    private func parseISODate(_ value: String?) -> Date? {
+        guard let value, !value.isEmpty else { return nil }
+        return (try? Date(value, strategy: .iso8601))
+            ?? (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+    }
+
+    // MARK: Actions
+
+    private func refresh(forceRefresh: Bool) async {
+        guard let client = store.macClient, !isBusy else { return }
+        requestingClient = client
+        actionMessage = nil
+        defer { if requestingClient === client { requestingClient = nil } }
+        if !hasUsageCapability { await store.refreshRemote() }
+        await fetchUsage(from: client, forceRefresh: forceRefresh)
+    }
+
+    private func fetchUsage(from client: MacClient, forceRefresh: Bool) async {
+        guard store.macClient === client, hasUsageCapability, !Task.isCancelled else { return }
+        do {
+            let next = try await store.mobileUsage(refresh: forceRefresh)
+            guard store.macClient === client, !Task.isCancelled else { return }
+            usageClient = client
+            snapshot = next
+            syncedAt = .now
+            syncFailed = false
+            syncErrorMessage = nil
+            QuotaAlertCenter.shared.publish(next, store: store)
+            if next[.codex] != nil, pendingResetClient === client { pendingResetClient = nil }
+        } catch {
+            guard store.macClient === client, !Task.isCancelled else { return }
+            syncFailed = true
+            syncErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func switchAccount(_ account: UsageAccount, provider: UsageProvider, client: MacClient) async {
+        guard store.macClient === client, canSwitch(provider), !isBusy, store.connectionError == nil else { return }
+        requestingClient = client
+        defer { if requestingClient === client { requestingClient = nil } }
+        do {
+            let result = try await store.switchMobileAccount(provider: provider, accountId: account.id)
+            guard store.macClient === client else { return }
+            usageClient = client
+            snapshot = result.usage
+            syncedAt = .now
+            syncFailed = false
+            syncErrorMessage = nil
+            QuotaAlertCenter.shared.publish(result.usage, store: store)
+            actionMessage = "ELO 已切换到 \(account.label)。"
+            Haptics.success()
+        } catch {
+            guard store.macClient === client else { return }
+            actionMessage = "暂时无法确认切换结果，请下拉刷新查看当前账号。"
+        }
+    }
+
+    private func resetCodex(_ target: CodexResetTarget) async {
+        let client = target.client
+        guard store.macClient === client, canReset, syncedUsage(for: .codex)?.activeAccountId == target.accountID else { return }
+        requestingClient = client
+        pendingResetClient = client
+        defer { if requestingClient === client { requestingClient = nil } }
+        do {
+            let input: JSONValue = target.accountID.map { ["accountId": .string($0)] } ?? [:]
+            _ = try await store.command("mobile:codex-reset-credit", input: input)
+            guard store.macClient === client else { return }
+            actionMessage = "ELO 已处理 Reset Credit 请求。"
+        } catch {
+            guard store.macClient === client else { return }
+            actionMessage = "暂时无法确认 Reset Credit 的结果。请同步额度后再操作。"
+        }
+        await fetchUsage(from: client, forceRefresh: true)
+    }
+}
+
+private struct RefreshIdentity: Equatable, Sendable {
+    let client: ObjectIdentifier?
+    let hasUsage: Bool
+}
+
+private struct CodexResetTarget: Sendable {
+    let client: MacClient
+    let accountID: String?
+}
+
+private extension UsageProvider {
+    var displayName: String {
+        switch self {
+        case .claude: "Claude Code"
+        case .codex: "Codex"
+        case .gemini: "Gemini"
+        }
+    }
+
+    var defaultQuotaLabel: String {
+        switch self {
+        case .claude: "5 小时用量"
+        case .codex: "当前窗口用量"
+        case .gemini: "每日用量"
+        }
+    }
+}
+private extension ProviderUsage {
+    func toWidgetQuotaUsage() -> WidgetSnapshotSync.QuotaUsage {
+        let active = accounts.first { $0.id == activeAccountId }
+        let candidateWindows = (active?.windows?.isEmpty == false ? active?.windows : nil) ?? windows
+        let fiveHour = candidateWindows.first {
+            let id = $0.id.lowercased()
+            return id == "5h" || id.hasSuffix("-5h") || id.contains("5h")
+        }
+        let weekly = candidateWindows.first {
+            let id = $0.id.lowercased()
+            return id == "weekly" || id == "7d" || id == "seven_day" || id.hasSuffix("-weekly") || id.contains("weekly")
+        }
+        let primary = fiveHour ?? weekly ?? candidateWindows.first
+
+        func parseDate(_ raw: String?) -> Date? {
+            guard let raw else { return nil }
+            return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
+                ?? (try? Date.ISO8601FormatStyle().parse(raw))
+        }
+
+        return WidgetSnapshotSync.QuotaUsage(
+            accountLabel: active?.label ?? plan,
+            usedPercent: primary?.usedPercent,
+            resetsAt: parseDate(primary?.resetsAt),
+            hasAlternativeAccount: accounts.count > 1,
+            resetCredits: rateLimitResetCredits?.availableCount.map(Double.init),
+            fiveHourUsedPercent: fiveHour?.usedPercent,
+            fiveHourResetsAt: parseDate(fiveHour?.resetsAt),
+            weeklyUsedPercent: weekly?.usedPercent,
+            weeklyResetsAt: parseDate(weekly?.resetsAt)
+        )
+    }
+}

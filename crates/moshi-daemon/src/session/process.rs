@@ -1,0 +1,755 @@
+use crate::history::owner::pid_missing;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::io::{self, Read, Seek};
+use std::path::Path;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+#[path = "process/macos.rs"]
+mod native;
+#[cfg(target_os = "linux")]
+#[path = "process/linux.rs"]
+mod native;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use native::{cwd, process_name};
+
+pub const AGENTS: [&str; 3] = ["claude", "codex", "antigravity"];
+
+pub struct Process {
+    pub ppid: u32,
+    pub command: String,
+}
+
+type Rows = HashMap<u32, Process>;
+type Flights = HashMap<(u32, Option<u32>), Weak<OnceLock<Value>>>;
+
+// Only observational processInfo calls may share a snapshot. Hook validation
+// and guarded writes must continue to use a fresh table.
+#[derive(Default)]
+pub struct InfoCache {
+    flights: Mutex<Flights>,
+    snapshot: Mutex<Option<(Instant, Arc<Rows>)>>,
+}
+
+impl InfoCache {
+    // Queue entries share a flight, including on Linux where reading cmdline
+    // and cwd can otherwise race the same process exiting. Never wait for I/O
+    // under this lock: it is also used by the control reader.
+    pub fn flight(&self, pid: u32, group: Option<u32>) -> Arc<OnceLock<Value>> {
+        let mut flights = self.flights.lock().unwrap();
+        flights.retain(|_, flight| flight.strong_count() != 0);
+        let entry = flights.entry((pid, group)).or_default();
+        if let Some(pending) = entry.upgrade() {
+            return pending;
+        }
+        let pending = Arc::new(OnceLock::new());
+        *entry = Arc::downgrade(&pending);
+        pending
+    }
+
+    fn rows(&self) -> Arc<Rows> {
+        // Worker-only lock. Expiry starts at completion, so even a slow scan
+        // is shared by the entire waiting batch.
+        let mut snapshot = self.snapshot.lock().unwrap();
+        if let Some((at, rows)) = &*snapshot
+            && at.elapsed() < Duration::from_millis(500)
+        {
+            return Arc::clone(rows);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let rows = Arc::new(native::snapshot());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let rows = Arc::new(table());
+        *snapshot = Some((Instant::now(), Arc::clone(&rows)));
+        rows
+    }
+
+    pub fn read(&self, pid: u32, group: Option<u32>) -> Value {
+        let rows = self.rows();
+        // tcgetpgrp returns a process group ID. Read the executable live so
+        // an exec or foreground switch is visible inside the snapshot TTL.
+        let (foreground, name) = foreground_process(&rows, pid, group);
+        let agent = is_agent_command(&name) || agent_in_tree(&rows, pid);
+        let nested = nested_agents(&rows, pid);
+        let mut info = json!({"foreground":name, "foregroundPid":foreground, "pid":pid,
+            "cwd":cwd(foreground.unwrap_or(pid)), "agentInTree":agent});
+        if !nested.is_empty() {
+            info["nestedAgents"] = json!(nested);
+        }
+        info
+    }
+}
+
+fn foreground_process(rows: &Rows, pid: u32, group: Option<u32>) -> (Option<u32>, String) {
+    let name = group.map(process_name).unwrap_or_default();
+    #[cfg(unix)]
+    if let Some(group) = group
+        && name.is_empty()
+    {
+        // A pipeline can outlive its leader. Check live membership before
+        // using a surviving process for the name and working directory.
+        for &member in rows.keys() {
+            if member != group && descendant(rows, member, pid)
+                // SAFETY: getpgid takes only a process id.
+                && unsafe { libc::getpgid(member as i32) } == group as i32
+            {
+                let member_name = process_name(member);
+                if !member_name.is_empty() {
+                    return (Some(member), member_name);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    let _ = (rows, pid);
+    (group, name)
+}
+
+// Only read argument vectors for this daemon's subtree. Keep full arguments
+// there so node/bun launchers and nested agents are still distinguishable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn subtree(mut children: HashMap<u32, Vec<u32>>, mut command: impl FnMut(u32) -> String) -> Rows {
+    let mut rows = Rows::new();
+    let mut stack = vec![std::process::id()];
+    while let Some(ppid) = stack.pop() {
+        if let Some(pids) = children.remove(&ppid) {
+            for pid in pids {
+                rows.insert(
+                    pid,
+                    Process {
+                        ppid,
+                        command: command(pid),
+                    },
+                );
+                stack.push(pid);
+            }
+        }
+    }
+    rows
+}
+
+#[cfg(unix)]
+pub(crate) fn ps(args: &[&str]) -> io::Result<Vec<u8>> {
+    // A file lets the child produce a full process table without blocking on a pipe.
+    let mut stdout = tempfile::tempfile()?;
+    let spawn = |program: &str| {
+        Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    let mut child = match spawn("ps") {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => spawn("/bin/ps")?,
+        result => result?,
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let failure = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                stdout.rewind()?;
+                let mut bytes = Vec::new();
+                stdout.read_to_end(&mut bytes)?;
+                return Ok(bytes);
+            }
+            Ok(Some(status)) => return Err(io::Error::other(format!("ps exited with {status}"))),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None) => break io::Error::new(io::ErrorKind::TimedOut, "ps timed out"),
+            Err(error) => break error,
+        }
+    };
+    let _ = child.kill();
+    // A child stuck in uninterruptible kernel sleep may take longer to reap.
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        std::thread::Builder::new()
+            .name("ps-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            })?;
+    }
+    Err(failure)
+}
+
+#[cfg(unix)]
+pub fn table() -> HashMap<u32, Process> {
+    let Ok(output) = ps(&["-A", "-ww", "-o", "pid=,ppid=,stat=,command="]) else {
+        return HashMap::new();
+    };
+    String::from_utf8_lossy(&output)
+        .lines()
+        .filter_map(|mut line| {
+            let mut field = || {
+                line = line.trim_start();
+                let (result, remaining) =
+                    line.split_at(line.find(char::is_whitespace).unwrap_or(line.len()));
+                line = remaining;
+                result
+            };
+            let pid = field().parse().ok()?;
+            let ppid = field().parse().ok()?;
+            if field().starts_with('Z') {
+                return None;
+            }
+            Some((
+                pid,
+                Process {
+                    ppid,
+                    command: line.trim_start().to_owned(),
+                },
+            ))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+pub fn table() -> HashMap<u32, Process> {
+    use crate::endpoint::windows::handle;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut rows = HashMap::new();
+    let Ok(snapshot) = handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return rows;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let raw = snapshot.as_raw_handle();
+    let mut available = unsafe { Process32FirstW(raw, &mut entry) };
+    while available != 0 {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let command = String::from_utf16_lossy(&entry.szExeFile[..end]);
+        rows.insert(
+            entry.th32ProcessID,
+            Process {
+                ppid: entry.th32ParentProcessID,
+                command,
+            },
+        );
+        available = unsafe { Process32NextW(raw, &mut entry) };
+    }
+    rows
+}
+
+#[cfg(windows)]
+pub fn process_name(pid: u32) -> String {
+    table()
+        .remove(&pid)
+        .map_or_else(String::new, |row| normalise(&row.command))
+}
+
+pub fn alive(pid: u32) -> bool {
+    if pid_missing(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        return !stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, tail)| tail.starts_with("Z "));
+    }
+    true
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn process_name(pid: u32) -> String {
+    ps(&["-o", "comm=", "-p", &pid.to_string()]).map_or_else(
+        |_| String::new(),
+        |out| normalise(&String::from_utf8_lossy(&out)),
+    )
+}
+
+pub fn normalise(command: &str) -> String {
+    let name = base(command.trim());
+    name.strip_prefix('-').unwrap_or(name).to_owned()
+}
+
+#[cfg(windows)]
+pub fn cwd(_: u32) -> Option<String> {
+    // Toolhelp exposes the executable and parent PID, but no working directory.
+    None
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn cwd(pid: u32) -> Option<String> {
+    let output = Command::new("/usr/sbin/lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix('n').map(str::to_owned))
+}
+
+pub fn is_shell(name: &str) -> bool {
+    #[cfg(windows)]
+    if matches!(name, "cmd" | "powershell" | "pwsh") {
+        return true;
+    }
+    matches!(
+        name,
+        "bash" | "zsh" | "sh" | "fish" | "dash" | "ksh" | "tcsh" | "-bash" | "-zsh" | "-sh"
+    )
+}
+
+fn base(word: &str) -> &str {
+    #[cfg(unix)]
+    return word.rsplit('/').next().unwrap_or("");
+    #[cfg(windows)]
+    {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or("");
+        name.strip_suffix(".exe").unwrap_or(name)
+    }
+}
+
+fn version(name: &str) -> bool {
+    let core = name.split(['-', '+']).next().unwrap_or("");
+    core.split('.').count() == 3
+        && core
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn is_agent_command(name: &str) -> bool {
+    name.contains("claude")
+        || name.contains("Claude")
+        || name.contains("codex")
+        || name.contains("Codex")
+        || version(name)
+}
+
+pub fn runs_agent(command: &str, agent: &str) -> bool {
+    let mut words = command.split_whitespace();
+    let first = words.next().unwrap_or("");
+    let script = match base(first) {
+        "node" | "nodejs" | "bun" | "deno" | "npm" | "npx" | "sh" | "bash" | "zsh" | "dash"
+        | "ksh" | "fish" => words.next(),
+        _ => None,
+    };
+    std::iter::once(first).chain(script).any(|word| {
+        let name = base(word);
+        match agent {
+            "claude" => {
+                name == "claude"
+                    || word.ends_with("@anthropic-ai/claude-code/cli.js")
+                    || word
+                        .rsplit_once('/')
+                        .is_some_and(|(dir, _)| dir.ends_with("claude/versions") && version(name))
+            }
+            "codex" => matches!(name, "codex" | "codex.js"),
+            "antigravity" => matches!(name, "agy" | "antigravity"),
+            _ => false,
+        }
+    })
+}
+
+fn agent_name(command: &str) -> Option<&'static str> {
+    AGENTS.into_iter().find(|agent| runs_agent(command, agent))
+}
+
+fn launcher(command: &str) -> bool {
+    matches!(
+        base(command.split_whitespace().next().unwrap_or("")),
+        "node" | "nodejs" | "bun" | "deno" | "npm" | "npx"
+    )
+}
+
+fn served(row: &Process) -> bool {
+    runs_agent(&row.command, "codex")
+        && row
+            .command
+            .split_whitespace()
+            .skip(1)
+            .any(|part| part == "app-server")
+}
+
+#[derive(Default)]
+pub struct Walk {
+    pub inside: bool,
+    pub served: bool,
+    pub agent: Option<u32>,
+    pub nested: bool,
+}
+
+pub fn walk(rows: &HashMap<u32, Process>, mut pid: u32, root: Option<u32>, agent: &str) -> Walk {
+    let mut below = None;
+    let mut nearest = None;
+    let mut previous = None;
+    let mut nested = false;
+    for _ in 0..30 {
+        if Some(pid) == root || pid <= 1 {
+            break;
+        }
+        let Some(row) = rows.get(&pid) else {
+            return Walk::default();
+        };
+        if served(row) {
+            return Walk {
+                served: true,
+                ..Walk::default()
+            };
+        }
+        let active = agent_name(&row.command);
+        if let Some(active) = active {
+            nested |= active != agent
+                || (nearest.is_some() && (previous != Some(active) || !launcher(&row.command)));
+            if active == agent && nearest.is_none() {
+                nearest = Some(pid);
+            }
+        }
+        previous = active;
+        below = Some(pid);
+        pid = row.ppid;
+    }
+    if Some(pid) != root {
+        return Walk::default();
+    }
+    let root_agent = rows
+        .get(&pid)
+        .and_then(|row| agent_name(&row.command).map(|kind| (row, kind)));
+    if let Some((row, kind)) = root_agent {
+        if served(row) {
+            return Walk {
+                served: true,
+                ..Walk::default()
+            };
+        }
+        nested |= kind != agent || (nearest.is_some() && !launcher(&row.command));
+        if kind == agent && nearest.is_none() {
+            nearest = Some(pid);
+        }
+    }
+    Walk {
+        inside: true,
+        served: false,
+        agent: nearest.or(below),
+        nested,
+    }
+}
+
+pub fn descendant(rows: &HashMap<u32, Process>, mut pid: u32, root: u32) -> bool {
+    let mut seen = HashSet::new();
+    while pid > 1 && seen.insert(pid) {
+        if pid == root {
+            return true;
+        }
+        let Some(row) = rows.get(&pid) else { break };
+        pid = row.ppid;
+    }
+    false
+}
+
+pub fn agent_in_tree(rows: &HashMap<u32, Process>, root: u32) -> bool {
+    rows.iter().any(|(&pid, row)| {
+        descendant(rows, pid, root)
+            && (runs_agent(&row.command, "codex")
+                || runs_agent(&row.command, "claude")
+                || is_agent_command(base(row.command.split_whitespace().next().unwrap_or(""))))
+    })
+}
+
+struct AgentProcess {
+    agent: &'static str,
+    wrapper: bool,
+    package_runner: bool,
+    served: bool,
+}
+
+fn named_process(word: &str) -> Option<&'static str> {
+    let name = base(word);
+    match name {
+        "agy" | "antigravity" => Some("antigravity"),
+        "claude" => Some("claude"),
+        "codex" | "codex.js" => Some("codex"),
+        "gemini" => Some("gemini"),
+        "opencode" => Some("opencode"),
+        "goose" => Some("goose"),
+        "aider" => Some("aider"),
+        "pi" => Some("pi"),
+        "kimi" => Some("kimi"),
+        "qwen" => Some("qwen"),
+        _ => [
+            ("@anthropic-ai/claude-code", "claude"),
+            ("@openai/codex", "codex"),
+            ("antigravity-cli", "antigravity"),
+            ("@google/gemini-cli", "gemini"),
+            ("opencode-ai", "opencode"),
+            ("@mariozechner/pi-coding-agent", "pi"),
+            ("@qwen-code/qwen-code", "qwen"),
+            ("kimi-cli", "kimi"),
+        ]
+        .into_iter()
+        .find(|(package, _)| {
+            word.match_indices(package).any(|(index, value)| {
+                (index == 0 || word.as_bytes()[index - 1] == b'/')
+                    && matches!(word.as_bytes().get(index + value.len()), None | Some(b'/'))
+            })
+        })
+        .map(|(_, agent)| agent)
+        .or_else(|| runs_agent(word, "claude").then_some("claude")),
+    }
+}
+
+fn identify_process(command: &str) -> Option<AgentProcess> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static WORDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'|(\S+)"#).unwrap());
+    let words: Vec<_> = WORDS
+        .captures_iter(command)
+        .filter_map(|record| {
+            record
+                .get(1)
+                .or_else(|| record.get(2))
+                .or_else(|| record.get(3))
+                .map(|word| word.as_str())
+        })
+        .collect();
+    let program = base(*words.first()?);
+    let package_runner = matches!(program, "npm" | "npx");
+    let identity = |index, wrapper| {
+        let agent = named_process(words[index])?;
+        let mut remaining = words[index + 1..].iter();
+        let mut subcommand = None;
+        while let Some(word) = remaining.next() {
+            if matches!(
+                *word,
+                "-c" | "--config"
+                    | "-p"
+                    | "--profile"
+                    | "-C"
+                    | "--cd"
+                    | "-m"
+                    | "--model"
+                    | "-s"
+                    | "--sandbox"
+                    | "-a"
+                    | "--ask-for-approval"
+                    | "--enable"
+                    | "--disable"
+            ) {
+                remaining.next();
+            } else if !word.starts_with('-') {
+                subcommand = Some(*word);
+                break;
+            }
+        }
+        Some(AgentProcess {
+            agent,
+            wrapper,
+            package_runner,
+            served: agent == "codex" && subcommand == Some("app-server"),
+        })
+    };
+    if named_process(words[0]).is_some() {
+        return identity(0, false);
+    }
+    if !matches!(program, "node" | "nodejs" | "bun" | "deno" | "npm" | "npx") {
+        return None;
+    }
+    let mut args = words.iter().enumerate().skip(1);
+    while let Some((index, word)) = args.next() {
+        if matches!(*word, "-e" | "--eval" | "--print") || *word == "-p" && !package_runner {
+            return None;
+        }
+        if matches!(
+            *word,
+            "-r" | "--require" | "--loader" | "--import" | "--package" | "-p"
+        ) {
+            args.next();
+            continue;
+        }
+        if word.starts_with('-')
+            || matches!(
+                (program, *word),
+                ("npm", "exec") | ("bun", "x" | "run") | ("deno", "run")
+            )
+        {
+            continue;
+        }
+        return identity(index, true);
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct Ancestor {
+    pid: u32,
+    chain: u32,
+    agent: &'static str,
+    wrapper: bool,
+    package_runner: bool,
+    nested: bool,
+}
+
+pub fn nested_agents(rows: &HashMap<u32, Process>, root: u32) -> Vec<serde_json::Value> {
+    let mut children = HashMap::<u32, Vec<u32>>::new();
+    for (&pid, row) in rows {
+        children.entry(row.ppid).or_default().push(pid);
+    }
+    let mut stack = vec![(root, None::<Ancestor>)];
+    let mut seen = HashSet::new();
+    let mut nested = std::collections::BTreeMap::new();
+    while let Some((pid, mut ancestor)) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some(row) = rows.get(&pid) {
+            if let Some(found) = identify_process(&row.command) {
+                if found.served {
+                    continue;
+                }
+                let wrapper =
+                    ancestor.filter(|a| a.chain == row.ppid && a.wrapper && a.agent == found.agent);
+                let is_nested = wrapper.map_or(ancestor.is_some(), |anchor| anchor.nested);
+                if let Some(wrapper) = wrapper {
+                    nested.remove(&wrapper.pid);
+                }
+                if is_nested {
+                    let command: String = row
+                        .command
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(80)
+                        .collect();
+                    nested.insert(
+                        pid,
+                        serde_json::json!({"pid":pid, "agent":found.agent, "command":command}),
+                    );
+                }
+                ancestor = Some(Ancestor {
+                    pid,
+                    chain: pid,
+                    agent: found.agent,
+                    wrapper: found.wrapper,
+                    package_runner: found.package_runner,
+                    nested: is_nested,
+                });
+            } else if let Some(anchor) = &mut ancestor
+                && anchor.package_runner
+                && anchor.chain == row.ppid
+                && is_shell(base(row.command.split_whitespace().next().unwrap_or("")))
+            {
+                anchor.chain = pid;
+            }
+        }
+        if let Some(pids) = children.get(&pid) {
+            stack.extend(pids.iter().map(|pid| (*pid, ancestor)));
+        }
+    }
+    nested.into_values().collect()
+}
+
+pub fn valid_cwd(cwd: Option<&str>, home: &Path) -> std::path::PathBuf {
+    cwd.map(Path::new)
+        .filter(|path| path.is_dir())
+        .or_else(|| home.is_dir().then_some(home))
+        .unwrap_or_else(|| Path::new("/"))
+        .to_owned()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn a_zombie_is_not_a_live_agent() {
+        #[cfg(unix)]
+        use std::time::{Duration, Instant};
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pid = child.id();
+        while super::alive(pid) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!super::pid_missing(pid));
+        assert!(!super::table().contains_key(&pid));
+        child.wait().unwrap();
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod info_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn native_snapshot_preserves_argv_and_foreground_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new("/bin/bash")
+            .arg0("codex")
+            .args(["--noprofile", "--norc", "-c", "read -r line"])
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let info = InfoCache::default().read(pid, Some(pid));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(info["foregroundPid"], pid);
+        assert_eq!(
+            info["cwd"],
+            dir.path().canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(info["agentInTree"], true, "{info}");
+        #[cfg(target_os = "macos")]
+        assert_eq!(info["foreground"], "bash");
+        #[cfg(target_os = "linux")]
+        assert_eq!(info["foreground"], "codex");
+    }
+
+    #[test]
+    fn concurrent_queries_share_one_snapshot_but_not_stale_foregrounds() {
+        let cache = InfoCache::default();
+        let barrier = std::sync::Barrier::new(18);
+        let results = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..18)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        cache.rows()
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(results.iter().all(|rows| Arc::ptr_eq(rows, &results[0])));
+        cache.snapshot.lock().unwrap().as_mut().unwrap().0 -= Duration::from_secs(1);
+        assert!(!Arc::ptr_eq(&results[0], &cache.rows()));
+        let running = cache.flight(1, Some(2));
+        assert!(Arc::ptr_eq(&running, &cache.flight(1, Some(2))));
+        assert!(!Arc::ptr_eq(&running, &cache.flight(1, Some(3))));
+        assert!(!Arc::ptr_eq(&running, &cache.flight(4, Some(2))));
+        running.set(Value::Null).unwrap();
+        drop(running);
+        assert!(cache.flight(1, Some(2)).get().is_none());
+    }
+}

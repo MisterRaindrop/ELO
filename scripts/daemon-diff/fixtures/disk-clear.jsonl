@@ -1,0 +1,7 @@
+{"op":"resize","cols":18,"rows":3}
+{"op":"feed","bytesBase64":"b2xkMQ0Kb2xkMg0Kb2xkMw0KY3VycmVudA=="}
+{"op":"checkpoint","dir":"clear"}
+{"op":"clear"}
+{"op":"feed","bytesBase64":"IQ=="}
+{"op":"restoreFromDisk","dir":"clear","exactLog":true}
+{"op":"attach","clientId":"c1"}

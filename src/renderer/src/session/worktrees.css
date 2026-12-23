@@ -1,0 +1,513 @@
+/* A repository's worktrees inside its sidebar folder: one line each, anchored by a subtle tree rail. */
+.sidebar-directory > .sidebar-folder__items:has(> .sidebar-worktree, > .sidebar-worktrees-hidden, > .sidebar-worktrees-folded-empty) {
+  margin: 1px 0 4px 15px;
+  padding: 1px 0 2px 10px;
+  border-left: 1px solid color-mix(in srgb, var(--mac-separator) 85%, transparent);
+}
+
+.sidebar-worktree + .sidebar-worktree {
+  margin-top: 1px;
+}
+
+.sidebar-worktree > .sidebar-folder__items {
+  margin: 1px 0 3px 13px;
+  padding: 1px 0 2px 10px;
+  border-left: 1px solid color-mix(in srgb, var(--mac-separator) 65%, transparent);
+}
+
+.sidebar-worktree .sidebar-folder__main {
+  height: 27px;
+  gap: 7px;
+  padding: 0 8px;
+}
+
+.sidebar-worktree__glyph {
+  flex: 0 0 auto;
+  color: var(--mac-tertiary);
+}
+
+.sidebar-worktree .sidebar-folder__row:hover .sidebar-worktree__glyph {
+  color: var(--mac-secondary);
+}
+
+.sidebar-worktree--moshi .sidebar-worktree__glyph {
+  color: color-mix(in srgb, var(--mac-accent) 72%, var(--mac-secondary));
+}
+
+.sidebar-worktree__name {
+  font-family: var(--mac-mono);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+.sidebar-worktree--missing .sidebar-worktree__name {
+  color: var(--mac-tertiary);
+  text-decoration: line-through;
+}
+
+.sidebar-worktree--sleeping .sidebar-worktree__name,
+.sidebar-worktree--sleeping .sidebar-worktree__glyph {
+  opacity: 0.65;
+}
+
+.sidebar-worktree__unread-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--mac-blue);
+}
+
+.sidebar-worktree__badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  color: var(--mac-tertiary);
+}
+
+.sidebar-worktree__badge--pin {
+  color: var(--mac-accent-strong, var(--mac-accent));
+}
+
+.sidebar-worktree__badge--sleep {
+  color: var(--mac-secondary);
+}
+
+.sidebar-worktree__badge--muted {
+  color: var(--mac-tertiary);
+  opacity: 0.85;
+}
+
+.sidebar-worktree__status-pill {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 550;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.sidebar-worktree__status-pill--in_progress {
+  color: var(--mac-blue);
+  background: color-mix(in srgb, var(--mac-blue) 14%, transparent);
+}
+
+.sidebar-worktree__status-pill--review {
+  color: var(--mac-purple, #9b6dff);
+  background: color-mix(in srgb, var(--mac-purple, #9b6dff) 14%, transparent);
+}
+
+.sidebar-worktree__status-pill--follow_up {
+  color: var(--mac-orange-text, var(--mac-orange));
+  background: color-mix(in srgb, var(--mac-orange) 15%, transparent);
+}
+
+.sidebar-worktree__status-pill--done,
+.sidebar-worktree__status-pill--completed {
+  color: #c7a594;
+  background: color-mix(in srgb, #c7a594 18%, transparent);
+}
+
+.sidebar-worktree__status-pill--todo {
+  color: var(--mac-secondary);
+  background: var(--mac-control);
+}
+
+.sidebar-worktree__status-pill--in-progress {
+  color: #d4a300;
+  background: color-mix(in srgb, #d4a300 18%, transparent);
+}
+
+.sidebar-worktree__status-pill--in-review {
+  color: #16a34a;
+  background: color-mix(in srgb, #16a34a 18%, transparent);
+}
+
+.sidebar-worktree--dragging > .sidebar-folder__row {
+  opacity: 0.45;
+}
+
+.sidebar-worktree--drag-before > .sidebar-folder__row {
+  box-shadow: inset 0 2px 0 var(--mac-accent);
+}
+
+.sidebar-worktree--drag-after > .sidebar-folder__row {
+  box-shadow: inset 0 -2px 0 var(--mac-accent);
+}
+
+/* Nested parent-child worktree hierarchy */
+.sidebar-worktree-children {
+  position: relative;
+  margin: 1px 0 3px 15px;
+  padding-left: 10px;
+  border-left: 1px solid color-mix(in srgb, var(--mac-separator) 80%, transparent);
+}
+
+.sidebar-worktree__children-pill {
+  display: inline-flex;
+  height: 20px;
+  align-items: center;
+  gap: 4px;
+  margin: 1px 0 2px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 999px;
+  color: var(--mac-tertiary);
+  background: var(--mac-control);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.sidebar-worktree__children-pill:hover {
+  color: var(--mac-text);
+  background: var(--mac-control-hover);
+}
+
+.sidebar-worktree__children-caret {
+  display: inline-block;
+  font-size: 10px;
+  transform: rotate(-90deg);
+  transition: transform 0.14s ease;
+}
+
+.sidebar-worktree__children-caret--open {
+  transform: rotate(0deg);
+}
+
+.sidebar-worktree-children__list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+}
+
+.sidebar-worktree-status-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--mac-tertiary);
+}
+
+.sidebar-worktree-status-dot--none {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.4px var(--mac-tertiary);
+}
+
+.sidebar-worktree-status-dot--in_progress {
+  background: var(--mac-blue);
+}
+
+.sidebar-worktree--child .sidebar-folder__main {
+  height: 24px;
+}
+
+.sidebar-worktree--child .sidebar-worktree__name {
+  font-size: 11.5px;
+}
+
+.sidebar-worktree-status-dot--review {
+  background: var(--mac-purple, #9b6dff);
+}
+
+.sidebar-worktree-status-dot--follow_up {
+  background: var(--mac-orange);
+}
+
+.sidebar-worktree-status-dot--done {
+  background: var(--mac-accent);
+}
+
+.sidebar-worktree__tag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--mac-tertiary);
+  background: var(--mac-control);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 14px;
+}
+
+/* Uncommitted changes: a small hollow dot, quieter than the waiting dot. */
+.sidebar-worktree__dirty {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border: 1.5px solid var(--mac-orange);
+  border-radius: 50%;
+}
+
+.sidebar-worktree__sync {
+  flex: 0 0 auto;
+  color: var(--mac-tertiary);
+  font: 10.5px var(--mac-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-worktree__state {
+  margin-left: 0;
+}
+
+.sidebar-folder__row:hover .sidebar-worktree__state,
+.sidebar-folder__row:focus-within .sidebar-worktree__state {
+  visibility: hidden;
+}
+
+.sidebar-worktrees-hidden__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  justify-self: start;
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-tertiary);
+  background: transparent;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.sidebar-worktrees-hidden__chevron {
+  flex: 0 0 auto;
+  opacity: 0.75;
+  transition: transform 0.14s ease;
+}
+
+.sidebar-worktrees-hidden__chevron--open {
+  transform: rotate(90deg);
+}
+
+.sidebar-worktrees-hidden__toggle:hover {
+  color: var(--mac-secondary);
+  background: var(--sidebar-hover);
+}
+
+.sidebar-worktrees-hidden .sidebar-worktree__glyph {
+  color: var(--mac-tertiary);
+}
+
+/* 删除 worktree and worktree 设置: a small sheet over the app. */
+.wtd-backdrop {
+  position: fixed;
+  z-index: 120;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--mac-backdrop);
+}
+
+.wtd-dialog {
+  display: grid;
+  width: min(520px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  gap: 10px;
+  overflow: auto;
+  padding: 18px 20px 16px;
+  border-radius: var(--mac-radius-xl);
+  outline: none;
+  color: var(--mac-text);
+  background: var(--mac-elevated);
+  box-shadow: var(--mac-shadow-sheet);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.wtd-dialog--settings {
+  width: min(600px, calc(100vw - 48px));
+}
+
+.wtd-dialog h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.wtd-dialog p,
+.wtd-dialog ul {
+  margin: 0;
+}
+
+.wtd-dialog ul {
+  padding-left: 18px;
+}
+
+.wtd-path {
+  color: var(--mac-tertiary);
+  font: 11.5px var(--mac-mono);
+  overflow-wrap: anywhere;
+}
+
+.wtd-subtitle,
+.wtd-status,
+.wtd-note {
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.wtd-section {
+  display: grid;
+  gap: 4px;
+}
+
+.wtd-losses li {
+  color: var(--mac-orange-text);
+}
+
+.wtd-safe,
+.wtd-kept {
+  color: var(--mac-secondary);
+}
+
+.wtd-branch {
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.wtd-warning {
+  padding: 8px 10px;
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-orange-text);
+  background: var(--mac-orange-soft);
+  font-size: 12px;
+}
+
+.wtd-error {
+  color: var(--mac-danger-text);
+  font-size: 12px;
+}
+
+.wtd-field {
+  display: grid;
+  gap: 4px;
+}
+
+.wtd-field > span {
+  font-weight: 600;
+}
+
+.wtd-field textarea,
+.wtd-field .wtd-input {
+  padding: 6px 8px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-text);
+  background: var(--mac-window);
+  font: 12.5px var(--mac-font);
+}
+
+.wtd-field textarea {
+  min-height: 72px;
+  font: 12px var(--mac-mono);
+  resize: vertical;
+}
+
+.wtd-picker-list {
+  display: grid;
+  gap: 4px;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.wtd-picker-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--mac-radius-sm);
+  background: var(--mac-control);
+  cursor: pointer;
+}
+
+.wtd-picker-option--active {
+  background: var(--mac-selection);
+}
+
+.wtd-picker-option__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
+}
+
+.wtd-picker-option__path {
+  color: var(--mac-tertiary);
+  font: 11px var(--mac-mono);
+}
+
+.wtd-footer--split {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.wtd-footer__right {
+  display: flex;
+  gap: 8px;
+}
+
+.wtd-footer .wtd-link-btn {
+  color: var(--mac-secondary);
+  background: transparent;
+  padding: 0 6px;
+}
+
+.wtd-footer .wtd-link-btn:hover {
+  color: var(--mac-text);
+  background: var(--mac-control);
+}
+
+.wtd-field small {
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.wtd-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.wtd-footer button {
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-text);
+  background: var(--mac-control);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.wtd-footer button:hover:not(:disabled) {
+  background: var(--mac-control-hover);
+}
+
+.wtd-footer button:disabled {
+  opacity: 0.5;
+}
+
+.wtd-footer .wtd-danger,
+.wtd-footer .wtd-danger:hover:not(:disabled) {
+  color: #fff;
+  background: var(--mac-danger-fill);
+}
+
+.wtd-footer .wtd-primary,
+.wtd-footer .wtd-primary:hover:not(:disabled) {
+  color: #fff;
+  background: var(--mac-accent);
+}
+
+/* Trade ancillary badges for actions on hover; the layout also reserves the actions' width. */
+.sidebar-worktree > .sidebar-folder__row:is(:hover, :focus-within, [data-swipe-open="true"]) :is(.sidebar-worktree__tag, .sidebar-worktree__dirty, .sidebar-worktree__sync, .sidebar-worktree__status-pill, .sidebar-worktree__badge, .sidebar-worktree__state) { display: none; }
+.wtd-checkbox { display: flex; align-items: flex-start; gap: 7px; margin-top: 14px; font-size: 12px; color: var(--mac-secondary); }
+.wtd-checkbox input { margin: 1px 0 0; accent-color: var(--mac-blue); }

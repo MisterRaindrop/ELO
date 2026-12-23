@@ -1,0 +1,754 @@
+/* 设置 › Agent Client (AgentLaunchSettingsPage, AgentOpenModeCards, AgentDetailSubpage). */
+
+.agent-launch-settings {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+
+.agent-launch-settings__section,
+.agent-launch-settings__catalog,
+.agent-launch-settings__group {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.agent-launch-settings__section-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.agent-launch-settings__section-title {
+  margin: 0;
+  color: var(--mac-text);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.agent-launch-settings__section-head .settings-hint {
+  margin-top: 2px;
+}
+
+/* ── How agents open (AgentOpenModeCards) ───────────────── */
+.agent-open-mode {
+  display: grid;
+  gap: 10px;
+}
+
+.agent-open-mode__card {
+  gap: 12px;
+  padding: 14px;
+}
+
+.agent-open-mode__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.agent-open-mode__option {
+  display: grid;
+  gap: 12px;
+  padding: 10px;
+  border: 0;
+  border-radius: var(--settings-radius-md, 10px);
+  color: var(--mac-text);
+  background: var(--settings-fill);
+  box-shadow: inset 0 0 0 1px var(--settings-line);
+  text-align: left;
+  cursor: default;
+  transition: box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.agent-open-mode__option:hover {
+  background: var(--settings-hover);
+}
+
+.agent-open-mode__option.active {
+  background: var(--settings-ok-soft);
+  box-shadow: inset 0 0 0 1.5px var(--mac-accent);
+}
+
+.agent-open-mode__option:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--mac-accent), var(--mac-focus-ring);
+}
+
+.agent-open-mode__preview {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  height: 118px;
+  overflow: hidden;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--mac-window) 88%, #000 12%);
+  box-shadow: inset 0 0 0 1px var(--settings-line);
+  font-size: 9.5px;
+  line-height: 1.35;
+}
+
+.agent-open-mode__preview-tabs {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--settings-line);
+  background: color-mix(in srgb, var(--settings-nav) 85%, transparent);
+}
+
+.agent-open-mode__preview-tab {
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--mac-tertiary);
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.agent-open-mode__preview-tab--active {
+  color: var(--mac-text);
+  background: var(--settings-card);
+  box-shadow: inset 0 0 0 0.5px var(--settings-ring);
+}
+
+.agent-open-mode__preview-dots {
+  display: inline-flex;
+  gap: 3px;
+  margin-left: auto;
+}
+
+.agent-open-mode__preview-dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--settings-ring);
+}
+
+.agent-open-mode__preview-body {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  padding: 7px 9px;
+}
+
+.agent-open-mode__chat-user {
+  justify-self: end;
+  padding: 2px 7px;
+  border-radius: 8px;
+  color: var(--mac-text);
+  background: var(--settings-card);
+  box-shadow: inset 0 0 0 0.5px var(--settings-ring);
+  font-size: 8.5px;
+}
+
+.agent-open-mode__chat-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--mac-tertiary);
+  font-family: var(--mac-mono);
+  font-size: 8.5px;
+}
+
+.agent-open-mode__chat-tool i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--mac-accent);
+}
+
+.agent-open-mode__chat-diagram {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--settings-fill);
+  box-shadow: inset 0 0 0 0.5px var(--settings-line);
+  font-size: 8px;
+}
+
+.agent-open-mode__diagram-node {
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--mac-secondary);
+  background: var(--settings-card);
+}
+
+.agent-open-mode__diagram-node--accent {
+  color: var(--settings-ok-text);
+  background: var(--settings-ok-soft);
+}
+
+.agent-open-mode__diagram-arrow {
+  color: var(--mac-tertiary);
+}
+
+.agent-open-mode__chat-lines {
+  display: grid;
+  gap: 3px;
+}
+
+.agent-open-mode__chat-lines span {
+  height: 4px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--mac-tertiary) 35%, transparent);
+}
+
+.agent-open-mode__chat-composer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 8px 6px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  color: var(--mac-tertiary);
+  background: var(--settings-card);
+  box-shadow: inset 0 0 0 0.5px var(--settings-ring);
+  font-size: 8.5px;
+}
+
+.agent-open-mode__chat-composer i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--mac-accent);
+}
+
+.agent-open-mode__terminal-body {
+  font-family: var(--mac-mono);
+  font-size: 8.5px;
+  gap: 4px;
+}
+
+.agent-open-mode__term-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--mac-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-open-mode__term-line--accent {
+  color: var(--settings-ok-text);
+}
+
+.agent-open-mode__term-line--muted {
+  color: var(--mac-tertiary);
+}
+
+.agent-open-mode__term-prompt {
+  color: var(--mac-accent);
+  font-weight: 600;
+}
+
+.agent-open-mode__term-cursor {
+  display: inline-block;
+  width: 5px;
+  height: 9px;
+  background: var(--mac-text);
+  opacity: 0.7;
+}
+
+.agent-open-mode__meta {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 0 2px;
+}
+
+.agent-open-mode__radio {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin-top: 2px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--mac-tertiary);
+}
+
+.agent-open-mode__option.active .agent-open-mode__radio {
+  box-shadow: inset 0 0 0 4.5px var(--mac-accent);
+}
+
+.agent-open-mode__meta > span {
+  display: grid;
+  gap: 2px;
+}
+
+.agent-open-mode__meta strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-open-mode__meta small {
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.agent-open-mode__footer {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.agent-open-mode__choose {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: var(--settings-radius-sm, 6px);
+  color: var(--mac-secondary);
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: default;
+}
+
+.agent-open-mode__choose:hover {
+  color: var(--mac-text);
+  background: var(--settings-hover);
+}
+
+/* ── Toolbar & agent list ───────────────────────────────── */
+.agent-launch-settings__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-launch-settings__host-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+}
+
+.agent-launch-settings__host-label {
+  white-space: nowrap;
+}
+
+.agent-launch-settings__host-select select {
+  min-width: 120px;
+}
+
+.agent-launch-settings__search {
+  flex: 1 1 200px;
+  width: auto;
+  height: 30px;
+}
+
+.agent-launch-settings__group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.agent-launch-settings__heading {
+  margin: 0;
+  color: var(--mac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-launch-settings__list {
+  overflow: visible;
+}
+
+.agent-launch-settings__item {
+  border-bottom: 1px solid var(--settings-line);
+  transition: background-color 110ms ease;
+}
+
+.agent-launch-settings__item:first-child {
+  border-radius: var(--settings-radius-lg, 12px) var(--settings-radius-lg, 12px) 0 0;
+}
+
+.agent-launch-settings__item:last-child {
+  border-bottom: 0;
+  border-radius: 0 0 var(--settings-radius-lg, 12px) var(--settings-radius-lg, 12px);
+}
+
+.agent-launch-settings__item:only-child {
+  border-radius: var(--settings-radius-lg, 12px);
+}
+
+.agent-launch-settings__item--installing {
+  background: color-mix(in srgb, var(--settings-fill) 45%, transparent);
+}
+
+.agent-launch-settings__row {
+  display: flex;
+  min-height: 54px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px 6px 12px;
+  border-radius: inherit;
+  transition: background-color 110ms ease;
+}
+
+.agent-launch-settings__row:hover {
+  background: var(--settings-hover);
+}
+
+.agent-launch-settings__row--available {
+  background: color-mix(in srgb, var(--settings-fill) 24%, transparent);
+}
+
+.agent-launch-settings__row--available:hover {
+  background: var(--settings-hover);
+}
+
+.agent-launch-settings__row--available .agent-launch-settings__row-main {
+  opacity: 0.78;
+  transition: opacity 110ms ease;
+}
+
+.agent-launch-settings__row--available:hover .agent-launch-settings__row-main,
+.agent-launch-settings__item--installing .agent-launch-settings__row--available .agent-launch-settings__row-main {
+  opacity: 0.96;
+}
+
+.agent-launch-settings__row--disabled .agent-launch-settings__row-main {
+  opacity: 0.55;
+}
+
+.agent-launch-settings__row-main {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--settings-radius-sm, 6px);
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+
+.agent-launch-settings__row-main:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.agent-launch-settings__row-main > .agent-glyph {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  box-shadow: inset 0 0 0 1px var(--settings-line);
+}
+
+.agent-launch-settings__row-main > .agent-glyph svg {
+  width: 15px;
+  height: 15px;
+}
+
+.agent-launch-settings__row-main > .agent-glyph .agent-glyph__letters {
+  font-size: 11px;
+}
+
+.agent-launch-settings__row--available .agent-launch-settings__row-main > .agent-glyph {
+  opacity: 0.85;
+}
+
+.agent-launch-settings__install-btn.active {
+  color: var(--mac-text);
+  background: var(--settings-hover);
+  box-shadow: inset 0 0 0 1px var(--mac-accent);
+}
+
+.agent-launch-settings__install-drawer {
+  display: grid;
+  gap: 10px;
+  margin: 2px 12px 12px 54px;
+  padding: 12px 14px;
+  border-radius: var(--settings-radius-md, 10px);
+  background: var(--settings-fill);
+  box-shadow: inset 0 0 0 1px var(--settings-line);
+}
+
+.agent-launch-settings__install-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-launch-settings__install-target {
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.agent-launch-settings__install-drawer .agent-launch-settings__install {
+  background: var(--settings-card);
+  box-shadow: inset 0 0 0 1px var(--settings-line);
+  color: var(--mac-text);
+  font-size: 12px;
+}
+
+.agent-launch-settings__install-drawer-actions,
+.agent-detail__install-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-launch-settings__row-info {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+}
+
+.agent-launch-settings__row-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-launch-settings__row-name strong {
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.agent-launch-settings__row-command {
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-launch-settings__row-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-launch-settings__surface button {
+  height: 22px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+.agent-launch-settings__chevron {
+  color: var(--mac-tertiary);
+}
+
+/* Standalone NSSwitch-style toggle for rows & detail subpage. */
+.agent-launch-settings__switch {
+  position: relative;
+  width: 34px;
+  min-width: 34px;
+  height: 20px;
+  min-height: 20px;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  color: inherit;
+  background: var(--mac-control-hover);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+  appearance: none;
+  transition: background-color 160ms ease;
+}
+
+.agent-launch-settings__switch::before {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  content: "";
+  transition: transform 160ms ease;
+}
+
+.agent-launch-settings__switch:checked {
+  border-color: transparent;
+  background: var(--mac-accent-strong);
+}
+
+.agent-launch-settings__switch:checked::before {
+  transform: translateX(14px);
+}
+
+.agent-launch-settings__switch:disabled {
+  opacity: 0.5;
+}
+
+.agent-launch-settings__switch:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+/* ── Detail subpage (AgentDetailSubpage) ────────────────── */
+.agent-detail {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+}
+
+.agent-detail__nav {
+  display: flex;
+}
+
+.agent-detail__back {
+  padding-left: 4px;
+}
+
+.agent-detail__header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--settings-line);
+}
+
+.agent-detail__header > .agent-glyph {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  box-shadow: inset 0 0 0 1px var(--settings-line);
+}
+
+.agent-detail__header > .agent-glyph svg {
+  width: 18px;
+  height: 18px;
+}
+
+.agent-detail__header > .agent-glyph .agent-glyph__letters {
+  font-size: 12.5px;
+}
+
+.agent-detail__title {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 3px;
+}
+
+.agent-detail__title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-detail__title h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.agent-detail__command {
+  color: var(--mac-tertiary);
+  font-size: 12px;
+}
+
+.agent-detail__group {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-detail__fields {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.agent-detail__install-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+/* ── Shared form field styles ───────────────────────────── */
+.agent-launch-settings__choices {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+}
+
+.agent-launch-settings__field {
+  display: grid;
+  gap: 5px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.agent-launch-settings__field input {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--mac-mono);
+  font-size: 12px;
+}
+
+.agent-launch-settings__field input[aria-invalid="true"] {
+  border-color: var(--mac-danger);
+}
+
+.agent-launch-settings__field select {
+  max-width: 100%;
+  min-width: 160px;
+}
+
+.agent-launch-settings__field small,
+.agent-launch-settings__note {
+  margin: 0;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.agent-launch-settings__error {
+  color: var(--mac-danger) !important;
+}
+
+.agent-launch-settings__actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.agent-launch-settings__install {
+  display: block;
+  flex: 1 1 240px;
+  padding: 6px 10px;
+  border-radius: var(--settings-radius-sm, 6px);
+  background: var(--settings-fill);
+  color: var(--mac-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+@media (max-width: 680px) {
+  .agent-open-mode__grid {
+    grid-template-columns: 1fr;
+  }
+
+  .agent-launch-settings__install-drawer {
+    margin-left: 12px;
+  }
+}

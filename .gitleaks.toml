@@ -1,0 +1,17 @@
+title = "Moshi Hub gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic secret and redaction fixtures in unit tests"
+paths = [
+  '''^scripts/audit-package\.test\.mjs$''',
+  '''^plugins/knowledge/src/raw/raw-layer\.test\.ts$''',
+  '''^plugins/knowledge/src/redact/redactor\.test\.ts$''',
+  '''^src/main/activity/activity\.test\.ts$''',
+  '''^src/main/mcp/MoshiMcpServer\.test\.ts$''',
+  '''^src/main/voice/livekit-token\.test\.ts$''',
+  '''^src/shared/bot-text-scan\.test\.ts$''',
+  '''^src/shared/bot-text-scan\.regression\.test\.ts$''',
+]

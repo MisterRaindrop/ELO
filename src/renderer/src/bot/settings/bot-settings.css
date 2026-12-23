@@ -1,0 +1,856 @@
+/* Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc. */
+.bot-settings {
+  --bot-accent: var(--mac-accent);
+  --bot-card: var(--settings-card, var(--mac-card));
+  --bot-danger: var(--mac-danger);
+  --bot-elevated: var(--mac-elevated);
+  --bot-field-border: var(--mac-field-border);
+  --bot-fill: var(--settings-fill, var(--mac-control));
+  --bot-fill-hover: var(--settings-hover, var(--mac-control-hover));
+  --bot-hover: var(--mac-hover);
+  --bot-on-primary: var(--mac-on-primary);
+  --bot-primary: var(--mac-primary);
+  --bot-running: var(--mac-blue);
+  --bot-secondary: var(--mac-secondary);
+  --bot-selection: var(--mac-selection);
+  --bot-separator: var(--settings-line, var(--mac-separator));
+  --bot-tertiary: var(--mac-tertiary);
+  --bot-text: var(--mac-text);
+  --bot-waiting: var(--mac-orange);
+  --bot-waiting-soft: var(--mac-orange-soft);
+  --bot-waiting-text: var(--mac-orange-text);
+  --bot-window: var(--mac-window);
+  display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+/* Single-Bot Hero Card (Orca style: direct avatar picker + inline name/bio edit) */
+.bot-settings__hero {
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--settings-fill, var(--mac-control, #8881)); border-radius: 10px;
+}
+.bot-settings__hero-main { display: flex; gap: 12px; align-items: center; padding: 12px 14px; }
+.bot-settings__avatar-btn {
+  position: relative; display: inline-flex; padding: 0; border: 0; border-radius: 10px;
+  background: transparent; cursor: pointer; flex: 0 0 auto;
+}
+.bot-settings__avatar {
+  display: flex; align-items: center; justify-content: center; width: 38px; height: 38px;
+  border-radius: 10px; overflow: hidden;
+  background: linear-gradient(var(--bot-avatar-from), var(--bot-avatar-to)); color: var(--bot-avatar-ink);
+}
+.bot-settings__avatar img { width: 100%; height: 100%; object-fit: cover; }
+.bot-settings__avatar-veil {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  border-radius: inherit; background: rgba(0, 0, 0, 0.52); color: #fff;
+  opacity: 0; transition: opacity 120ms ease; pointer-events: none;
+}
+.bot-settings__avatar-btn:hover .bot-settings__avatar-veil,
+.bot-settings__avatar-btn:focus-visible .bot-settings__avatar-veil,
+.bot-settings__avatar-btn[aria-expanded="true"] .bot-settings__avatar-veil { opacity: 1; }
+.bot-settings__hero-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; align-items: flex-start; }
+.bot-settings__name-btn {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 1px 4px; margin-left: -4px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--mac-text);
+  font: inherit; text-align: left; cursor: text;
+}
+.bot-settings__name-btn:hover { background: var(--settings-hover, #8881); }
+.bot-settings__name-btn h2 { margin: 0; font-size: 14.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-settings__edit-glyph { flex: none; color: var(--mac-tertiary); opacity: 0; transition: opacity 120ms ease; }
+.bot-settings__name-btn:hover .bot-settings__edit-glyph,
+.bot-settings__name-btn:focus-visible .bot-settings__edit-glyph { opacity: 1; }
+.bot-settings__bio-btn {
+  display: block; max-width: 100%; padding: 1px 4px; margin-left: -4px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--mac-secondary); font: inherit; text-align: left; cursor: text;
+}
+.bot-settings__bio-btn:hover { background: var(--settings-hover, #8881); }
+.bot-settings__bio-btn small { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-settings__hero-panel {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--settings-line, var(--mac-separator, #8882));
+  background: color-mix(in srgb, var(--settings-card, var(--mac-window)) 55%, transparent);
+}
+.bot-settings__hero-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* Visual animal avatar grid picker */
+.bot-picture-picker { display: flex; flex-direction: column; gap: 12px; }
+.bot-picture-picker__grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(42px, 1fr)); gap: 6px;
+}
+.bot-picture-picker__cell {
+  display: flex; align-items: center; justify-content: center; width: 42px; height: 42px;
+  padding: 0; border: 2px solid transparent; border-radius: 10px; overflow: hidden;
+  background: var(--settings-fill, var(--mac-control, #8881)); cursor: pointer;
+  transition: transform 100ms ease, border-color 120ms ease;
+}
+.bot-picture-picker__cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.bot-picture-picker__cell:hover { transform: scale(1.06); }
+.bot-picture-picker__cell.is-selected { border-color: var(--mac-accent-strong, var(--mac-accent, #668cff)); }
+.bot-picture-picker__footer { display: flex; align-items: center; gap: 8px; }
+.bot-picture-picker__file { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+
+.bot-settings__card { display: flex; gap: 12px; align-items: center; padding: 12px; background: var(--settings-fill, var(--mac-control, #8881)); border-radius: 10px; }
+.bot-settings__card h2 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.bot-settings__card small { display: block; opacity: .65; overflow-wrap: anywhere; }
+
+/* Orca-style inset groups with icon-aligned hairlines (left: 38px when rows have icons) */
+.bot-settings__group > h3 { margin: 0 0 6px 12px; font-size: 12px; font-weight: 500; color: var(--mac-secondary); }
+.bot-settings__group-note { margin: 6px 0 0 12px; }
+.bot-settings__rows { overflow: hidden; border-radius: 10px; background: var(--settings-fill, var(--mac-control, #8881)); }
+.bot-settings__item { position: relative; }
+.bot-settings__item + .bot-settings__item::before {
+  content: ""; position: absolute; top: 0; left: 12px; right: 0; height: 1px;
+  background: var(--settings-line, var(--mac-separator, #8882)); pointer-events: none;
+}
+.bot-settings__item[data-row-icon] + .bot-settings__item[data-row-icon]::before { left: 38px; }
+.bot-settings__row + .bot-settings__row { border-top: 1px solid var(--settings-line, var(--mac-separator, #8882)); }
+.bot-settings__row {
+  display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 8px 12px;
+  border: 0; background: none; color: var(--mac-text); text-align: left; width: 100%;
+  cursor: pointer; font: inherit; font-size: 13px; transition: background-color 120ms ease;
+}
+.bot-settings__row--with-end { padding: 0 12px 0 0; cursor: default; }
+.bot-settings__row-main {
+  display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; min-height: 40px;
+  padding: 8px 8px 8px 12px; border: 0; background: transparent; color: inherit;
+  font: inherit; text-align: left; cursor: pointer;
+}
+.bot-settings__row-icon {
+  display: inline-flex; width: 16px; justify-content: center; flex: none;
+  color: var(--mac-secondary);
+}
+.bot-settings__row-title { flex: 1; min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-settings__row-value {
+  margin-left: auto; font-size: 12px; color: var(--mac-secondary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%;
+}
+.bot-settings__row-end { display: inline-flex; align-items: center; flex: none; padding-left: 4px; }
+.bot-settings__row:not(.bot-settings__row--with-end):hover,
+.bot-settings__row--with-end:has(.bot-settings__row-main:hover) { background: var(--settings-hover, #8881); }
+.bot-settings__item--open > .bot-settings__row { background: var(--settings-hover, #8881); }
+
+/* Compact switch matching Orca's BotSettingsSwitch */
+.bot-settings__switch {
+  position: relative; width: 32px; min-width: 32px; height: 18px; min-height: 18px;
+  flex: 0 0 auto; margin: 0; padding: 0; border: 0; border-radius: 999px;
+  background: var(--mac-control-hover, #8884);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+  appearance: none; cursor: pointer; transition: background-color 160ms ease;
+}
+.bot-settings__switch::before {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+  border-radius: 50%; background: #ffffff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: transform 160ms ease;
+}
+.bot-settings__switch:checked { background: var(--mac-accent-strong, #30d158); box-shadow: none; }
+.bot-settings__switch:checked::before { transform: translateX(14px); }
+.bot-settings__switch:disabled { opacity: 0.5; cursor: default; }
+
+.bot-settings__dropdown {
+  padding: 14px 16px 16px;
+  border-top: 1px solid var(--settings-line, var(--mac-separator, #8882));
+  background: color-mix(in srgb, var(--settings-card, var(--mac-window)) 55%, transparent);
+}
+.bot-settings__dropdown > :first-child { margin-top: 0; }
+.bot-settings__dropdown .settings-section-title:first-child { margin-top: 0; }
+
+/* Standalone red delete button (Orca style) */
+.bot-settings__delete-bar { display: flex; padding-top: 4px; }
+.bot-settings__delete-btn {
+  display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px;
+  border: 0; border-radius: 7px; background: transparent;
+  color: var(--mac-danger, #dc5050); font: inherit; font-size: 13px; font-weight: 500;
+  cursor: pointer; transition: background-color 120ms ease;
+}
+.bot-settings__delete-btn:hover:not(:disabled) { background: var(--settings-danger-soft, rgba(220, 80, 80, 0.12)); }
+.bot-settings__delete-btn:disabled { opacity: 0.5; }
+
+.bot-settings__confirm {
+  display: grid; gap: 10px; padding: 12px 14px; border-radius: 10px;
+  border: 1px solid var(--settings-danger-soft, var(--mac-danger));
+  background: var(--settings-fill, var(--mac-control, #8881));
+}
+.bot-settings__confirm p { margin: 0; font-size: 13px; }
+.bot-settings__confirm-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.bot-settings button:focus-visible { outline: 2px solid var(--mac-accent, #668cff); outline-offset: -2px; }
+.bot-settings__back { display: flex; align-items: center; gap: 12px; }
+.bot-settings__back h3 { margin: 0; font-size: 14px; }
+.bot-settings__form { display: flex; flex-direction: column; gap: 12px; }
+.bot-settings__form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.bot-settings__form input, .bot-settings__form select, .bot-settings__form textarea { max-width: 100%; min-width: 0; font: inherit; }
+.bot-settings__form textarea { min-height: 80px; }
+.bot-settings__note { margin: 0; font-size: 12px; opacity: .65; line-height: 1.6; }
+.bot-settings__danger { color: var(--mac-danger, #dc5050); }
+
+.bot-settings .bot-core { min-width: 0; margin: 0; padding: 0; border: 0; }
+.bot-settings .bot-core > legend { display: none; }
+.bot-settings .bot-core-soul textarea { width: 100%; box-sizing: border-box; }
+/* Neutralize legacy green-text .bot-core button rules inside Settings */
+.bot-settings .bot-core button.settings-button {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--settings-radius, 7px);
+  color: var(--mac-text);
+  background: var(--settings-card, var(--mac-card));
+  box-shadow: inset 0 0 0 1px var(--settings-ring, var(--mac-field-border));
+  font-size: 12px;
+  font-weight: 500;
+}
+.bot-settings .bot-core button.settings-button:hover:not(:disabled) {
+  background: var(--settings-hover, var(--mac-control-hover));
+}
+.bot-settings .bot-core button.settings-button.settings-button--ghost {
+  color: var(--mac-secondary);
+  background: transparent;
+  box-shadow: none;
+}
+.bot-settings .bot-core button.settings-button.settings-button--ghost:hover:not(:disabled) {
+  color: var(--mac-text);
+  background: var(--settings-hover, var(--mac-control-hover));
+}
+.bot-settings .bot-core button.settings-button.settings-button--primary {
+  color: var(--settings-on-primary, var(--mac-on-primary));
+  background: var(--settings-primary, var(--mac-primary));
+  box-shadow: none;
+}
+.bot-settings .bot-core button.settings-button.settings-button--danger {
+  color: var(--mac-danger, #dc5050);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--settings-danger-soft, rgba(220, 80, 80, 0.25));
+}
+.bot-settings .bot-core button.settings-button:disabled {
+  opacity: 0.45;
+  color: var(--mac-tertiary);
+}
+.bot-settings .bot-core textarea,
+.bot-settings .bot-core input:not([type="checkbox"]):not([type="radio"]),
+.bot-settings .bot-core select {
+  border: 1px solid var(--mac-field-border);
+  border-radius: 6px;
+  color: var(--mac-text);
+  background: var(--settings-card, var(--mac-card));
+}
+.bot-settings .bot-core select { height: 26px; max-width: 120px; padding: 0 8px; }
+
+/* Shared inner panel building blocks (Memory / Skills / Upkeep / Journal / Rules) */
+.bot-panel-stack { display: flex; flex-direction: column; gap: 12px; }
+.bot-panel-toolbar {
+  display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 14px;
+}
+.bot-panel-toolbar__hint {
+  margin: 0; flex: 1 1 240px; min-width: 0;
+  font-size: 12px; color: var(--mac-secondary); line-height: 1.5;
+}
+.bot-panel-toolbar__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
+.bot-panel-empty {
+  padding: 18px 16px; border: 1px dashed var(--settings-line, var(--mac-separator));
+  border-radius: 8px; text-align: center;
+}
+.bot-panel-empty .bot-memory__empty { margin: 0; font-size: 12px; color: var(--mac-secondary); }
+.bot-panel-list {
+  display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none;
+  border: 1px solid var(--settings-line, var(--mac-separator)); border-radius: 8px;
+  background: transparent; overflow: hidden;
+}
+.bot-panel-list__row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 12px;
+}
+.bot-panel-list__row + .bot-panel-list__row,
+.bot-panel-list__row + .bot-panel-list__edit,
+.bot-panel-list__edit + .bot-panel-list__row {
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+}
+.bot-panel-list__edit { padding: 10px 12px; }
+.bot-panel-list__copy { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.bot-panel-list__copy p { margin: 0; font-size: 13px; color: var(--mac-text); overflow-wrap: anywhere; }
+.bot-panel-list__copy small { font-size: 11.5px; color: var(--mac-secondary); }
+.bot-panel-list__actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.bot-panel-list--journal li { padding: 10px 12px; }
+.bot-panel-list--journal li + li { border-top: 1px solid var(--settings-line, var(--mac-separator)); }
+.bot-panel-editor {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+  border: 1px solid var(--settings-line, var(--mac-separator)); border-radius: 8px;
+  background: var(--settings-fill, var(--mac-control, #8881));
+}
+.bot-panel-editor textarea { width: 100%; box-sizing: border-box; min-height: 72px; }
+.bot-panel-editor__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.bot-panel-tidy-bar {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+  border: 1px solid var(--settings-line, var(--mac-separator)); border-radius: 8px;
+}
+.bot-panel-tidy-bar__row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.bot-panel-tidy-bar__row .bot-core__hint { font-size: 12px; color: var(--mac-secondary); line-height: 1.45; }
+.bot-panel-subcard {
+  display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
+  border: 1px solid var(--settings-line, var(--mac-separator)); border-radius: 8px;
+  background: var(--settings-fill, var(--mac-control, #8881));
+}
+
+.bot-core-memory, .bot-core-skills { container-type: inline-size; }
+.bot-core-skills .bot-panel-toolbar__actions { margin-inline-start: auto; }
+.bot-core-memory .bot-panel-toolbar, .bot-core-skills .bot-panel-toolbar { align-items: center; }
+.bot-core-skills .bot-panel-toolbar__hint { flex: 1 1 auto; }
+.bot-memory__views, .bot-memory__views h4 { display: flex; align-items: center; gap: 8px; }
+.bot-memory__views h4 { margin: 0; color: var(--mac-text); font-size: 13px; font-weight: 600; }
+.bot-memory__count {
+  padding: 1px 6px; border-radius: 999px; background: var(--settings-fill, var(--mac-control));
+  color: var(--mac-secondary); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums;
+}
+.bot-memory__views h4 { padding-right: 10px; border-right: 1px solid var(--settings-line); }
+.bot-memory__quiet { margin: 0; padding: 3px 0; color: var(--mac-secondary); font-size: 12px; }
+.bot-tidy-inline { display: grid; justify-items: end; gap: 4px; color: var(--mac-secondary); }
+.bot-panel-list__row:hover, .bot-panel-list__row:focus-within { background: var(--settings-hover); }
+.bot-panel-list__copy p { line-height: 1.5; white-space: pre-wrap; user-select: text; }
+.bot-panel-list__copy small { overflow-wrap: anywhere; }
+.bot-panel-list__actions { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+.bot-core-memory__topic h4, .bot-core-memory__topic summary { color: var(--mac-secondary); font-size: 12px; }
+.bot-skills__empty {
+  box-sizing: border-box; min-height: 50px; display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px; border-radius: 8px; background: var(--settings-fill, var(--mac-control));
+  color: var(--mac-secondary); font-size: 12px;
+}
+.bot-core-skills .bot-panel-list__row > svg { color: var(--mac-secondary); flex: none; }
+.bot-core-skills .bot-panel-list code {
+  padding: 2px 5px; border-radius: 4px; background: var(--settings-fill, var(--mac-control)); font-size: 12px;
+}
+.bot-core-skills__editor label { display: grid; gap: 5px; color: var(--mac-secondary); font-size: 12px; }
+.bot-core-skills__editor input { min-width: 0; }
+.bot-skills__foot { justify-content: flex-end; }
+@container (max-width: 420px) {
+  .bot-panel-list__row { flex-wrap: wrap; gap: 6px 10px; }
+  .bot-panel-list__actions { flex-basis: 100%; }
+  .bot-panel-toolbar__actions, .bot-memory__confirm { flex-wrap: wrap; max-width: 100%; }
+}
+/* Clean Memory upkeep panel (fixes Image 1) */
+.bot-upkeep { display: flex; flex-direction: column; gap: 12px; }
+.bot-upkeep__toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.bot-upkeep__toggle-copy { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.bot-upkeep__toggle-copy strong { font-size: 13px; font-weight: 550; color: var(--mac-text); }
+.bot-upkeep__toggle-copy small { font-size: 12px; color: var(--mac-secondary); line-height: 1.45; }
+.bot-upkeep__stats {
+  display: flex; flex-direction: column; margin: 0;
+  border: 1px solid var(--settings-line, var(--mac-separator)); border-radius: 8px; overflow: hidden;
+}
+.bot-upkeep__stat-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 9px 12px; font-size: 12.5px;
+}
+.bot-upkeep__stat-row + .bot-upkeep__stat-row {
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+}
+.bot-upkeep__stat-row dt { margin: 0; color: var(--mac-secondary); font-weight: 450; }
+.bot-upkeep__stat-row dd { margin: 0; color: var(--mac-text); font-variant-numeric: tabular-nums; }
+
+/* Look around inside Bot settings dropdown */
+.bot-settings__dropdown .bot-panel-look { display: flex; flex-direction: column; gap: 12px; }
+.bot-settings__dropdown .bot-panel-note { margin: 0; font-size: 12px; color: var(--mac-secondary); line-height: 1.5; }
+.bot-settings__dropdown .bot-panel-look__row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px;
+}
+.bot-settings__dropdown .bot-panel-look__row select {
+  height: 28px; padding: 0 8px; border: 1px solid var(--mac-field-border); border-radius: 6px;
+  color: var(--mac-text); background: var(--settings-card, var(--mac-card)); font-size: 12.5px;
+}
+.bot-settings__dropdown .bot-panel-look__focus { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--mac-secondary); }
+.bot-settings__dropdown .bot-panel-look__focus input {
+  padding: 7px 10px; border: 1px solid var(--mac-field-border); border-radius: 6px;
+  color: var(--mac-text); background: var(--settings-card, var(--mac-card)); font: inherit; font-size: 13px;
+}
+.bot-settings__dropdown .bot-panel-look__foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.bot-settings__dropdown .bot-panel-look__foot small { font-size: 12px; color: var(--mac-secondary); }
+
+.bot-constraints {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--settings-line);
+  border-radius: 8px;
+  background: var(--settings-card);
+}
+.bot-constraints label { font-size: 13px; font-weight: 600; color: var(--mac-text); }
+.bot-constraints p { margin: 0; }
+.bot-constraints p:not([role="alert"]), .bot-constraints footer small { color: var(--mac-secondary); font-size: 12px; }
+.bot-constraints textarea {
+  box-sizing: border-box; width: 100%; min-height: 76px; margin: 4px 0; padding: 8px 10px;
+  resize: vertical; font: inherit; font-size: 13px; line-height: 1.55; color: var(--mac-text);
+  background: var(--settings-fill); border: 1px solid var(--mac-field-border); border-radius: 6px;
+}
+.bot-constraints footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+.bot-settings__form input:not([type="file"]), .bot-settings__form select, .bot-settings__form textarea {
+  padding: 6px 8px; border: 1px solid var(--mac-field-border); border-radius: 6px;
+  color: var(--mac-text); background: var(--settings-card, var(--mac-card));
+}
+.bot-settings-entry-avatar { display: flex; width: 20px; height: 20px; overflow: hidden; align-items: center; justify-content: center; border-radius: 5px; background: linear-gradient(var(--bot-avatar-from), var(--bot-avatar-to)); color: var(--bot-avatar-ink); }
+.bot-settings-entry-avatar img { width: 100%; height: 100%; object-fit: cover; }
+
+/* Unified Settings › Bots page (Orca layout) */
+.bots-settings {
+  gap: 24px;
+}
+
+/* Flat, borderless top switch row matching Orca's SettingsSwitchRow */
+.settings-screen .display-settings__skin-switch.bots-settings__toggle,
+.display-settings__skin-switch.bots-settings__toggle {
+  padding: 4px 0 6px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  align-items: center;
+  gap: 24px;
+}
+
+.bots-settings__toggle > span {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bots-settings__toggle > span strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--mac-text);
+}
+
+.bots-settings__toggle > span small {
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+/* Top-level collapsible groups: hairline divider, icon + title + detail on left, chevron on right */
+.bots-group {
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+  padding-top: 22px;
+}
+
+.bots-group__trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mac-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bots-group__trigger:hover .bots-group__chevron {
+  color: var(--mac-text);
+}
+
+.bots-group__heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bots-group__heading h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--mac-text);
+  flex: none;
+}
+
+.bots-group__icon {
+  flex: none;
+  color: var(--mac-secondary);
+}
+
+.bots-group__detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--mac-tertiary);
+}
+
+.bots-group__chevron {
+  flex: none;
+  color: var(--mac-tertiary);
+  transition: color 120ms ease;
+}
+
+.bots-group__body {
+  margin-top: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+/* Subsection headers (Linear / GitHub / GitLab / 连接器) */
+.bots-subsection-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bots-subsection-head__text {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.bots-subsection-head__text h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--mac-text);
+}
+
+.bots-subsection-head__text p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--mac-secondary);
+  line-height: 1.5;
+}
+
+/* Platform account subsections (flat & unboxed, bordered list only when connected) */
+.bots-account {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bots-account__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.bots-account__empty-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 32px;
+}
+
+.bots-account__status {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--mac-secondary);
+  line-height: 1.5;
+}
+
+/* Transparent bordered list (Orca divide-y rounded-md border) used by connected accounts & Connectors */
+.bots-bordered-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--settings-line, var(--mac-separator));
+  border-radius: 8px;
+  background: transparent;
+  overflow: hidden;
+}
+
+.bots-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+}
+
+.bots-account-row + .bots-account-row {
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+}
+
+.bots-account-row__text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bots-account-row__text strong {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--mac-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bots-account-row__text small {
+  font-size: 12px;
+  color: var(--mac-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bots-account-row__error {
+  color: var(--mac-danger, #dc5050);
+}
+
+/* Soft filled inset group (Orca SettingsInsetGroup) used by Bots list & Global rules */
+.bots-inset-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bots-inset-section__title {
+  margin: 0 0 0 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--mac-secondary);
+}
+
+.bots-inset-list {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  background: var(--settings-fill, var(--mac-control, #8881));
+  overflow: hidden;
+}
+
+.bots-inset-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--mac-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.bots-inset-row + .bots-inset-row::before,
+.bots-inset-item + .bots-inset-item::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 1px;
+  background: var(--settings-line, var(--mac-separator));
+}
+
+.bots-inset-item {
+  position: relative;
+}
+
+.bots-inset-item--open > .bots-inset-row {
+  background: var(--settings-hover, #8881);
+}
+
+.bots-inset-row:hover {
+  background: var(--settings-hover, #8881);
+}
+
+.bots-bot-row__avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  overflow: hidden;
+  background: linear-gradient(var(--bot-avatar-from), var(--bot-avatar-to));
+  color: var(--bot-avatar-ink);
+  font-size: 13px;
+}
+
+.bots-bot-row__avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.bots-bot-row__text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bots-bot-row__text strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--mac-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bots-bot-row__text small {
+  font-size: 12px;
+  color: var(--mac-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Connectors section (bordered rows with brand icons) */
+.bots-connectors-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bots-connector-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--mac-text);
+  font: inherit;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.bots-connector-item + .bots-connector-item {
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+}
+
+.bots-connector-item--open > .bots-connector-row {
+  background: var(--settings-hover, #8881);
+}
+
+.bots-connector-row + .bots-connector-row {
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+}
+
+.bots-connector-row:hover {
+  background: var(--settings-hover, #8881);
+}
+
+/* Inline dropdown panels inside Bots settings (Connectors & Global rules) */
+.bots-dropdown-panel {
+  padding: 14px 16px 16px;
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+}
+
+.bots-dropdown-panel--bordered {
+  background: color-mix(in srgb, var(--settings-fill, var(--mac-control)) 45%, transparent);
+}
+
+.bots-dropdown-panel--inset {
+  background: color-mix(in srgb, var(--settings-card, var(--mac-window)) 55%, transparent);
+}
+
+.bots-dropdown-panel .settings-section-title:first-child {
+  margin-top: 0;
+}
+
+.bots-connector-row__icon {
+  flex: none;
+  color: var(--mac-text);
+}
+
+.bots-connector-row__label {
+  flex: 1;
+  min-width: 0;
+  font-weight: 450;
+}
+
+.bots-connector-row__status {
+  font-size: 12px;
+  color: var(--mac-secondary);
+  white-space: nowrap;
+}
+
+.bots-pending-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--settings-warn-soft, var(--mac-orange-soft));
+  border-radius: 999px;
+  background: var(--settings-warn-soft, var(--mac-orange-soft));
+  color: var(--settings-warn-text, var(--mac-orange-text));
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* Global rules section */
+.bots-rules-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bots-rules-section__desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--mac-secondary);
+  line-height: 1.5;
+}
+
+.bots-rule-row__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--mac-secondary);
+}
+
+.bots-rule-row__label {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.bots-rule-row__value {
+  font-size: 12px;
+  color: var(--mac-secondary);
+  white-space: nowrap;
+}
+
+.bots-row-chevron {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--mac-tertiary);
+}
+
+/* Subpage drill-in header */
+.bots-settings__subpage-head {
+  align-items: center;
+}
+
+.bots-settings__subpage-title {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.bots-settings__subpage-title small {
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.bots-settings__all-connectors {
+  margin-left: auto;
+}

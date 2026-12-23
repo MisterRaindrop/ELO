@@ -1,0 +1,3 @@
+{"type":"user","sessionId":"22222222-2222-4222-8222-222222222222","cwd":"/srv/app","timestamp":"2026-11-05T10:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"Refactor the payment gateway retry logic"}]}}
+{"type":"assistant","sessionId":"22222222-2222-4222-8222-222222222222","cwd":"/srv/app","timestamp":"2026-11-05T10:00:30.000Z","message":{"role":"assistant","content":[{"type":"text","text":"I'll add exponential backoff to PaymentGateway.retry() and cap it at 5 attempts (100% safe)."}]}}
+{"type":"custom-title","sessionId":"22222222-2222-4222-8222-222222222222","customTitle":"Payment retries"}

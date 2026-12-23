@@ -1,0 +1,32 @@
+[package]
+name = "elo-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+elo-protocol.workspace = true
+elo-core-runtime.workspace = true
+elo-core-infra.workspace = true
+elo-core-net.workspace = true
+elo-knowledge.workspace = true
+elo-agent-hub.workspace = true
+elo-workspace.workspace = true
+elo-terminal-delivery.workspace = true
+elo-core-db.workspace = true
+elo-bots.workspace = true
+elo-connectors-mcp.workspace = true
+elo-autopilot.workspace = true
+elo-agents.workspace = true
+elo-mobile.workspace = true
+elo-voice-control.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

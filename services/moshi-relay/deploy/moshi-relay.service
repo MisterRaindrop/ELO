@@ -1,0 +1,21 @@
+[Unit]
+Description=Moshi self-hosted WebSocket relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=moshi-relay
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/moshi-relay -config /etc/moshi-relay/moshi-relay.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+TimeoutStopSec=20
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

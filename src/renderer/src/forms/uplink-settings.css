@@ -1,0 +1,857 @@
+/*
+ * Uplink Space settings card, multi-device pairing modal, one-line `up` onboarding sheet,
+ * and per-host Uplink panel. Uses native --mac-* and --settings-* tokens so dark, light,
+ * and custom skins adapt cleanly without overriding global dialog or settings rules.
+ */
+
+/* ── Uplink Space Settings Card ──────────────────────────── */
+.settings-list__header.uplink-space-card__header {
+  display: flex;
+  height: auto;
+  min-height: 46px;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.uplink-space-card__heading {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.uplink-space-card__title {
+  color: var(--mac-text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.uplink-space-card__subtitle {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+/* Preserve semantic chip text color over .settings-list__header span { color: var(--mac-tertiary) }. */
+.settings-list__header.uplink-space-card__header .settings-chip--ok {
+  color: var(--settings-ok-text, var(--mac-accent-text));
+  flex: none;
+  margin-top: 1px;
+}
+
+.settings-list__header.uplink-space-card__header .settings-chip--warn {
+  color: var(--settings-warn-text, var(--mac-orange-text));
+  flex: none;
+  margin-top: 1px;
+}
+
+.uplink-space-card__body {
+  display: grid;
+  gap: 14px;
+  padding: 14px 16px 16px;
+}
+
+/* ── Hero one-click quick import box ─────────────────────── */
+.uplink-quick-import {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--settings-radius-md, var(--mac-radius-md, 10px));
+  background: color-mix(in srgb, var(--mac-accent) 6%, var(--settings-card, var(--mac-card)));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 26%, var(--settings-line, var(--mac-separator)));
+}
+
+.uplink-quick-import__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.uplink-quick-import__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.uplink-quick-import__hint {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.uplink-quick-import__input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.uplink-quick-import__input-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.uplink-field__error {
+  margin: 2px 0 0;
+  color: var(--mac-danger-text, var(--mac-danger));
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* ── Summary bar (parsed Space metadata + pills) ─────────── */
+.uplink-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--settings-radius, var(--mac-radius, 8px));
+  background: var(--settings-fill, var(--mac-fill));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+}
+
+.uplink-summary-bar__items {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--mac-secondary);
+}
+
+.uplink-summary-bar__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.uplink-summary-bar__label {
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.uplink-summary-bar__item code {
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  color: var(--mac-text);
+  word-break: break-all;
+}
+
+.uplink-summary-bar__pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ── Disclosure toggle & collapsible manual panel ────────── */
+.uplink-section-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--settings-radius-sm, var(--mac-radius-sm, 6px));
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--settings-ring, var(--mac-separator-strong));
+  color: var(--mac-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: default;
+  transition: color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.uplink-section-toggle:hover {
+  color: var(--mac-text);
+  background: var(--settings-hover, var(--mac-hover));
+}
+
+.uplink-section-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.uplink-manual-panel {
+  display: grid;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--settings-radius-md, var(--mac-radius-md, 10px));
+  background: var(--settings-fill, var(--mac-fill));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+}
+
+/* ── Form fields & inputs inside Settings cards & Modals ─── */
+.uplink-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.uplink-field-grid--three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.uplink-field,
+.dialog-card label.uplink-field {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  min-width: 0;
+}
+
+.uplink-field--full {
+  grid-column: 1 / -1;
+}
+
+.uplink-field > span,
+.dialog-card label.uplink-field > span {
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1.35;
+}
+
+.uplink-field input[type="text"],
+.uplink-field input[type="url"],
+.uplink-field input[type="password"],
+.uplink-field input[type="number"],
+.uplink-field select,
+.uplink-field textarea,
+.dialog-card .uplink-field input[type="text"],
+.dialog-card .uplink-field input[type="url"],
+.dialog-card .uplink-field input[type="password"],
+.dialog-card .uplink-field input[type="number"],
+.dialog-card .uplink-field select,
+.dialog-card .uplink-field textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: var(--mac-radius-sm, 6px);
+  outline: none;
+  color: var(--mac-text);
+  background: var(--settings-card, var(--mac-card));
+  font: inherit;
+  font-size: 12.5px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.dialog-card .uplink-field input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.dialog-card .uplink-field select {
+  height: 30px;
+}
+
+.uplink-field input.uplink-input--mono,
+.uplink-field textarea.uplink-input--mono,
+.dialog-card .uplink-field input.uplink-input--mono,
+.dialog-card .uplink-field textarea.uplink-input--mono {
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+}
+
+.uplink-field textarea,
+.dialog-card .uplink-field textarea {
+  min-height: 68px;
+  padding: 7px 10px;
+  resize: vertical;
+  line-height: 1.45;
+}
+
+.uplink-field input:focus,
+.uplink-field select:focus,
+.uplink-field textarea:focus,
+.dialog-card .uplink-field input:focus,
+.dialog-card .uplink-field select:focus,
+.dialog-card .uplink-field textarea:focus {
+  border-color: var(--mac-accent);
+  box-shadow: var(--mac-focus-ring);
+}
+
+.uplink-field input[aria-invalid="true"],
+.uplink-field textarea[aria-invalid="true"],
+.dialog-card .uplink-field input[aria-invalid="true"],
+.dialog-card .uplink-field textarea[aria-invalid="true"] {
+  border-color: var(--mac-danger);
+}
+
+/* ── Native macOS Switch Rows (UplinkSpaceSettingsCard) ──── */
+.uplink-switch-group {
+  display: grid;
+  overflow: hidden;
+  border-radius: var(--settings-radius-md, var(--mac-radius-md, 10px));
+  background: var(--settings-fill, var(--mac-fill));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+}
+
+.uplink-switch-row {
+  display: flex;
+  min-height: 48px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--settings-line, var(--mac-separator));
+  cursor: default;
+}
+
+.uplink-switch-row:last-child {
+  border-bottom: 0;
+}
+
+.uplink-switch-row > span:first-child {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+}
+
+.uplink-switch-row strong {
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.35;
+}
+
+.uplink-switch-row small {
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.uplink-switch-row input[role="switch"] {
+  position: relative;
+  width: 38px;
+  min-width: 38px;
+  height: 22px;
+  min-height: 22px;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  color: inherit;
+  background: var(--mac-control-hover);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+  appearance: none;
+  transition: background-color 160ms ease;
+}
+
+.uplink-switch-row input[role="switch"]::before {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  content: "";
+  transition: transform 160ms ease;
+}
+
+.uplink-switch-row input[role="switch"]:checked {
+  border-color: transparent;
+  background: var(--mac-accent-strong);
+}
+
+.uplink-switch-row input[role="switch"]:checked::before {
+  transform: translateX(16px);
+}
+
+.uplink-switch-row input[role="switch"]:disabled {
+  opacity: 0.5;
+}
+
+.uplink-switch-row input[role="switch"]:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+/* ── Checkboxes inside Modals (overrides .dialog-card label) */
+.uplink-toggle-list {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--settings-radius, var(--mac-radius, 8px));
+  background: var(--settings-fill, var(--mac-fill));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+}
+
+.uplink-checkbox,
+.dialog-card label.uplink-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  cursor: default;
+}
+
+.uplink-checkbox input[type="checkbox"],
+.dialog-card label.uplink-checkbox input[type="checkbox"] {
+  width: 15px;
+  min-width: 15px;
+  height: 15px;
+  min-height: 15px;
+  margin: 2px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  flex: 0 0 auto;
+  accent-color: var(--mac-accent-strong);
+  cursor: default;
+}
+
+.uplink-checkbox__text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.uplink-checkbox__desc {
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+/* ── Action footer, danger buttons & status callouts ─────── */
+.uplink-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+}
+
+.uplink-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.uplink-actions--end {
+  justify-content: flex-end;
+}
+
+.button-danger {
+  color: var(--mac-danger-text, var(--mac-danger));
+  background: transparent;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-danger) 28%, transparent);
+}
+
+.button-danger:hover:not(:disabled) {
+  background: var(--settings-danger-soft, var(--mac-danger-soft));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-danger) 42%, transparent);
+}
+
+.button-danger:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mac-danger) 30%, transparent);
+}
+
+.uplink-callout--warn {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: var(--mac-radius, 8px);
+  color: var(--settings-warn-text, var(--mac-orange-text));
+  background: var(--settings-warn-soft, var(--mac-orange-soft));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-orange) 26%, transparent);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.uplink-callout--ok {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: var(--mac-radius, 8px);
+  color: var(--settings-ok-text, var(--mac-accent-text));
+  background: var(--settings-ok-soft, var(--mac-accent-soft));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 26%, transparent);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* ── Modals (UplinkDevicesModal & UplinkAddHostModal) ────── */
+.dialog-card--wide {
+  width: min(640px, 100%);
+  max-height: min(86vh, 780px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow: hidden;
+}
+
+.dialog-card--wide > header,
+.dialog-card--wide > footer {
+  flex: 0 0 auto;
+}
+
+.dialog-card--wide .uplink-dialog__subtitle {
+  margin: 4px 0 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.uplink-modal-body {
+  display: grid;
+  flex: 1 1 auto;
+  align-content: start;
+  gap: 14px;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+/* Segmented tabs matching macOS / settings-segmented */
+.uplink-tabs {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--settings-radius, var(--mac-radius, 8px));
+  background: var(--mac-control-hover);
+}
+
+.uplink-tab {
+  display: flex;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--settings-radius-sm, var(--mac-radius-sm, 6px));
+  background: transparent;
+  color: var(--mac-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: default;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.uplink-tab:hover {
+  color: var(--mac-text);
+}
+
+.uplink-tab:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.uplink-tab[aria-selected="true"] {
+  background: var(--settings-card, var(--mac-card));
+  color: var(--mac-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14), 0 0 0 0.5px var(--settings-ring, var(--mac-separator-strong));
+}
+
+.uplink-subcard {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--mac-radius-md, 10px);
+  background: var(--settings-fill, var(--mac-fill));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+}
+
+.uplink-subcard__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.uplink-subcard__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mac-text);
+}
+
+.uplink-subcard__hint {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* ── Code block & copy presentation ──────────────────────── */
+.uplink-code-block {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 132px;
+  overflow-y: auto;
+  border-radius: var(--mac-radius, 8px);
+  background: color-mix(in srgb, var(--mac-window) 72%, var(--mac-card));
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong);
+  color: var(--mac-text);
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: all;
+}
+
+.uplink-qr-stage {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--mac-radius-md, 10px);
+  background: var(--settings-card, var(--mac-card));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+}
+
+.uplink-qr-stage .uplink-code-block {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.uplink-qr-stage__status {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  text-align: center;
+}
+
+.uplink-qr-frame {
+  padding: 12px;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.08);
+  line-height: 0;
+}
+
+/* ── Device list & revocation steps ──────────────────────── */
+.uplink-device-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.uplink-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--mac-radius, 8px);
+  background: var(--settings-card, var(--mac-card));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+}
+
+.uplink-device-row__info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.uplink-device-row__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.uplink-device-row__title strong {
+  color: var(--mac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.uplink-device-row__meta {
+  color: var(--mac-secondary);
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+}
+
+.uplink-revocation-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--mac-secondary);
+}
+
+.uplink-revocation-list li {
+  padding: 6px 10px;
+  border-radius: var(--mac-radius-sm, 6px);
+  background: var(--settings-card, var(--mac-card));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+}
+
+/* ── Onboarding Progress Stepper Chips ───────────────────── */
+.uplink-stage-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.uplink-stage-chip {
+  display: inline-flex;
+  height: 22px;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-tertiary);
+  background: var(--settings-fill, var(--mac-fill));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.uplink-stage-chip--done {
+  color: var(--settings-ok-text, var(--mac-accent-text));
+  background: var(--settings-ok-soft, var(--mac-accent-soft));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 24%, transparent);
+}
+
+.uplink-stage-chip--current {
+  color: var(--settings-blue-text, var(--mac-blue-text));
+  background: var(--settings-blue-soft, var(--mac-blue-soft));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-blue) 32%, transparent);
+}
+
+.uplink-stage-chip--warn {
+  color: var(--settings-warn-text, var(--mac-orange-text));
+  background: var(--settings-warn-soft, var(--mac-orange-soft));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-orange) 28%, transparent);
+}
+
+.uplink-stage-chip__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.uplink-stage-chip--current .uplink-stage-chip__dot {
+  animation: uplink-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes uplink-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.uplink-status-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--mac-radius-sm, 6px);
+  background: var(--settings-fill, var(--mac-fill));
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.uplink-status-note--ok {
+  color: var(--settings-ok-text, var(--mac-accent-text));
+  background: var(--settings-ok-soft, var(--mac-accent-soft));
+}
+
+/* ── Per-host Uplink panel inside HostEditor ─────────────── */
+.host-uplink .host-hooks__actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding-top: 4px;
+}
+
+.host-uplink__badge--warn {
+  color: var(--settings-warn-text, var(--mac-orange-text));
+  background: var(--settings-warn-soft, var(--mac-orange-soft));
+}
+
+.host-uplink__policy {
+  display: grid;
+  gap: 10px;
+}
+
+.host-uplink__attach-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 88px auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.host-uplink__caps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 12px;
+  margin: 0;
+  padding: 9px 11px;
+  list-style: none;
+  border-radius: var(--mac-radius-sm, 6px);
+  background: var(--settings-fill, var(--mac-fill));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.host-uplink__cap--ok {
+  color: var(--mac-text);
+}
+
+.host-uplink__cap--no {
+  color: var(--mac-tertiary);
+}
+
+@media (max-width: 640px) {
+  .uplink-field-grid,
+  .uplink-field-grid--three,
+  .host-uplink__caps {
+    grid-template-columns: 1fr;
+  }
+
+  .host-uplink__attach-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .uplink-stage-chip--current .uplink-stage-chip__dot {
+    animation: none;
+  }
+}

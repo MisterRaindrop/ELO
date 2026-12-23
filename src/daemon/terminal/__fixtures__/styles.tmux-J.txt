@@ -1,0 +1,10 @@
+plain line
+bold normal dim back red bright
+grey256 rgb bluebg rev it-ul
+boldredjustred end   wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwXyyyyyyyyyyyyyyyyyyyy
+  › Type here
+
+
+
+
+

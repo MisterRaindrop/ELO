@@ -1,0 +1,462 @@
+/* 对话搜索: the list of conversations on the left, the one chosen on the right. */
+.session-search {
+  display: grid;
+  min-height: 0;
+  grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.session-search__list-pane {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  border-right: 1px solid var(--mac-separator);
+}
+
+.session-search__controls {
+  display: grid;
+  gap: 8px;
+  padding: 12px 12px 10px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.session-search__field {
+  width: 100%;
+  margin: 0;
+}
+
+.session-search__field input::-webkit-search-cancel-button {
+  cursor: default;
+}
+
+.session-search__filters {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-search__filters select {
+  min-width: 0;
+  max-width: 140px;
+  height: 26px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-text);
+  background: var(--mac-control-hover);
+  font: 12px var(--mac-font);
+}
+
+.session-search__filters select:focus-visible,
+.session-search__agents button:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.session-search__agents {
+  display: inline-grid;
+  min-width: 0;
+  flex: 1;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--mac-control-hover);
+}
+
+.session-search__agents button {
+  height: 22px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--mac-secondary);
+  background: transparent;
+  font: 550 11.5px var(--mac-font);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-search__agents button.active {
+  color: var(--mac-text);
+  background: var(--mac-elevated);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.session-search__computers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.session-search__computers li {
+  display: flex;
+  min-width: 0;
+  gap: 5px;
+}
+
+.session-search__computers strong {
+  color: var(--mac-secondary);
+  font-weight: 550;
+}
+
+.session-search__computer--problem span {
+  color: var(--mac-orange);
+}
+
+.session-search__off,
+.session-search__notice {
+  margin: 0;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.session-search__notice {
+  padding: 8px 12px;
+  color: var(--mac-danger);
+}
+
+.session-search__link {
+  margin-left: 8px;
+  padding: 0;
+  border: 0;
+  color: var(--mac-accent);
+  background: none;
+  font: inherit;
+}
+
+.session-search__link:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.session-search__offcard {
+  display: grid;
+  gap: 8px;
+  margin: 16px 12px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--mac-elevated);
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+  color: var(--mac-text);
+  font-size: 13px;
+}
+
+.session-search__offcard p {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.session-search__offcard div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.session-search__primary {
+  color: #fff;
+  background: var(--mac-accent);
+  box-shadow: none;
+}
+
+.session-search__primary:hover {
+  background: var(--mac-accent);
+  filter: brightness(1.08);
+}
+
+.session-search__results {
+  min-height: 0;
+  flex: 1;
+  margin: 0;
+  padding: 4px 0;
+  overflow: auto;
+  list-style: none;
+  transition: opacity 120ms ease;
+}
+
+.session-search__result {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 58px;
+}
+
+.session-search__results--stale {
+  opacity: 0.55;
+}
+
+.session-search__empty {
+  padding: 18px 14px;
+  color: var(--mac-tertiary);
+  font-size: 12.5px;
+}
+
+.session-search-row {
+  display: grid;
+  width: 100%;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 9px;
+  padding: 8px 12px;
+  border: 0;
+  color: var(--mac-text);
+  background: transparent;
+  font: 13px var(--mac-font);
+  text-align: left;
+}
+
+.session-search-row--highlight {
+  background: var(--mac-hover, var(--mac-control));
+}
+
+.session-search-row--selected {
+  background: var(--mac-control-hover);
+}
+
+.session-search-row:focus-visible {
+  outline: none;
+  box-shadow: inset var(--mac-focus-ring);
+}
+
+.session-search-row .agent-glyph {
+  margin-top: 1px;
+}
+
+.session-search-row__body {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.session-search-row__title {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-search-row__meta {
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-search-row__snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.session-search-row__snippet b {
+  color: var(--mac-text);
+  font-weight: 550;
+}
+
+.session-search-row__snippet mark {
+  padding: 0 1px;
+  border-radius: 3px;
+  color: var(--mac-text);
+  background: color-mix(in srgb, var(--mac-accent) 26%, transparent);
+  font-weight: 600;
+}
+
+.session-search__preview {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.session-search__preview-head {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.session-search__preview-head > div {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+}
+
+.session-search__preview-head strong {
+  overflow: hidden;
+  color: var(--mac-text);
+  font-size: 13.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-search__preview-head small {
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-search__locating {
+  flex: none;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.session-search__chat {
+  display: grid;
+  min-height: 0;
+}
+
+.session-search__pick {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 6px;
+  padding: 24px;
+  color: var(--mac-secondary);
+  text-align: center;
+}
+
+.session-search__pick strong {
+  color: var(--mac-text);
+  font-size: 14px;
+}
+
+.session-search__pick p {
+  max-width: 420px;
+  margin: 0;
+  color: var(--mac-tertiary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+/* 设置 › 对话搜索 */
+.session-search-settings {
+  display: grid;
+  min-width: 0;
+  grid-auto-rows: max-content;
+  gap: 10px;
+}
+
+.session-search-settings__row > span {
+  min-width: 0;
+}
+
+.session-search-settings__row small {
+  display: block;
+  margin-top: 2px;
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.session-search-settings__row--dim {
+  opacity: 0.6;
+}
+
+.session-search-settings__advanced {
+  display: grid;
+  gap: 10px;
+}
+
+.session-search-settings__advanced summary {
+  width: max-content;
+  color: var(--mac-secondary);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: default;
+}
+
+.session-search-settings__error {
+  color: var(--mac-danger);
+}
+
+.session-search__anchor:not([hidden]) {
+  display: grid;
+  min-height: 0;
+}
+
+.session-search-match {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+}
+
+.session-search-match__nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.session-search-match__nav strong {
+  margin-right: auto;
+  color: var(--mac-text);
+}
+
+.session-search-match__scroll {
+  min-height: 0;
+  overflow: auto;
+  padding: 10px clamp(12px, 3vw, 32px);
+  user-select: text;
+}
+
+.session-search-match article {
+  max-width: 78ch;
+  margin: 0 auto;
+  padding: 14px 2px;
+  color: var(--mac-text);
+}
+
+.session-search-match article + article {
+  border-top: 1px solid var(--mac-separator);
+}
+
+.session-search-match article header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.session-search-match article p {
+  margin: 6px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
+.session-search-match mark {
+  color: var(--mac-text);
+  background: color-mix(in srgb, var(--mac-accent) 24%, transparent);
+  border-radius: 2px;
+}
+
+.session-search-match mark[aria-current="location"] {
+  background: color-mix(in srgb, var(--mac-accent) 40%, transparent);
+  outline: 1px solid var(--mac-accent);
+}

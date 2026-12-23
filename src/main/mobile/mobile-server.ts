@@ -1,0 +1,1978 @@
+import { snapshotText } from "../terminal/daemon-pty";
+import type { AuthorityScreen } from "../terminal/terminal-screen-source";
+import { TerminalMirrors } from "../terminal/terminal-mirror";
+import { TerminalSessionEndedError } from "../terminal/TerminalSessionEndedError";
+import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
+import { createServer, type Server } from "node:https";
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { mkdir, mkdtemp, open, realpath, rm, stat } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { join } from "node:path";
+import { deflateRaw, gzip } from "node:zlib";
+import { promisify } from "node:util";
+import { ipcChannels, type CreateSessionResult, type HostRecord, type RemoteGitStatus, type StartSessionInput, type TerminalChunk, type TerminalShellEvent, type TmuxSessionInfo } from "../../shared/contracts";
+import { isTerminalAgentId } from "../../shared/agent-catalog";
+import { dailyChatChannels } from "../../shared/daily-chat";
+import { coreHostId } from "../../shared/execution-contracts";
+import { isLocalHost, savedSessionNames } from "../../shared/session-keeper";
+import { withMobileDailyChatSnapshotOptions } from "../daily-chat/daily-chat-service";
+import { currentLocalUser } from "../local-user";
+import { hostRoutedRunner, LocalCommandRunner } from "../remote/local-runner";
+import { parseStartSessionInput, startNewSession } from "../sessions/new-session";
+import { MOBILE_PROTOCOL, mobileCommands, mobilePathWithin, mobileProjectScope, mobileReadCommands, publicResult, type ResolveMobileProject } from "./protocol";
+import { FOLDER_BYTES, FOLDER_CONTENT_TYPE, FOLDER_WIRE_BYTES, packFolder, unpackFolder } from "./folder-bundle";
+import type { PhoneTerminalScreen } from "../../shared/voice";
+import { VOICE_IMPORT_BYTES, type MobileVoiceLibrary } from "./mobile-voice-library";
+import type { MobileNotifications } from "./mobile-notifications";
+import type { MobileSimulator } from "./mobile-simulator";
+import type { MobilePreview } from "./mobile-preview";
+import { MobileAgentHistory, mobileHistoryLauncher } from "./mobile-agent-history";
+import { MobileArtifacts } from "./mobile-artifacts";
+import { MobileCheckpoints } from "./mobile-checkpoints";
+import { MobileEnvDoctor, mobileEnvDoctorBridgeCommand, type MobileEnvDoctorBridge } from "./mobile-env-doctor";
+import { MOBILE_FILE_WRITE_BYTES, MobileFileConflictError, MobileFileEditor } from "./mobile-file-editor";
+import { MobileFileSearch } from "./mobile-file-search";
+import { MobileGitActions } from "./mobile-git-actions";
+import { MobileGlobalSearch } from "./mobile-global-search";
+import { guestRequestKind, handleGuestLinksRequest, MobileGuestLinksManager } from "./mobile-guest-links";
+import { MobileHandoff, MobileThreadRequestError } from "./mobile-handoff";
+import { MobileProjectScripts } from "./mobile-project-scripts";
+import { mobileHostServices, type MobileHostServices, type MobileSessionChat } from "./mobile-session-chat";
+import { MobileWorkspaceTools } from "./mobile-workspace-tools";
+import { unchangedBotSnapshot } from "./mobile-bots";
+
+import { copyMobilePermissions, devicePath, pairingPermissions, readMobileDevices, writeMobileFile, type MobileDevice as Device, type MobilePermissions, type MobileTransport, type RelayDevice } from "./mobile-persistence";
+import { MuxHttpBridge, MuxStreamSocket } from "./relay/mux-stream-socket";
+import type { RelayAllowlist, RelaySessionMetadata } from "./relay/relay-transport";
+import type { RelayMuxStream, StreamMuxSession } from "./relay/stream-mux";
+
+type Pairing = { hash: string; expiresAt: number; permissions: MobilePermissions };
+type RelayPairing = Pairing & { accessHash: string; used: boolean };
+type PairedDevice = Pick<Device, "id" | "name" | "expiresAt"> & MobilePermissions & { transport: MobileTransport };
+type ProjectScope = ReturnType<typeof mobileProjectScope>;
+export const mobileGuestLinkSecretsCommand = "internal:guest-link-provider-secrets";
+const scopedSessionReads = new Set(["mobile:session-chat", "mobile:session-approval", "tmux:capture-history"]);
+const scopedTaskCommands = new Set(["mobile:task-read", "mobile:task-edit", "mobile:task-create"]);
+const scopedFileReads = new Set(["remote-file:read", "remote-directory:list"]);
+export type MobileDirectEndpoint = { url: string; fingerprint: string; kind: "lan" | "tailscale" };
+export type MobilePushEvent = { type: "workspace" | "bot" | "daily-chat"; chatId?: string; revision?: number; ts?: number };
+export interface MobileTerminal {
+  authorityScreen?(id: string): AuthorityScreen | undefined;
+  open(input: { hostId: string; sessionId: string; columns: number; rows: number }): Promise<{ connectionId: string; transport: string }>;
+  ready(id: string): void;
+  write(id: string, data: string): void;
+  resize(id: string, columns: number, rows: number): void;
+  close(id: string): unknown;
+  onData(listener: (event: TerminalChunk) => void): () => void;
+  onExit(listener: (event: { connectionId: string; exitCode: number }) => void): () => void;
+}
+const TERMINAL_RING_BYTES = 2_000_000;
+const TERMINAL_RELAY_OPEN_BYTES = 48 * 1024;
+const TERMINAL_DIRECT_OPEN_BYTES = 128 * 1024;
+const TERMINAL_RELAY_POLL_BYTES = 64 * 1024;
+const TERMINAL_DIRECT_FRAME_BYTES = 128 * 1024;
+const TERMINAL_RELAY_FRAME_BYTES = 32 * 1024;
+const TERMINAL_RELAY_RESET_BYTES = 64 * 1024;
+const TERMINAL_FRAME_HEADER_BYTES = 14;
+const TERMINAL_FRAME_TRUNCATED = 0x01;
+const TERMINAL_FRAME_DEFLATE = 0x02;
+const TERMINAL_FLUSH_MS = 4;
+const TERMINAL_HEARTBEAT_MS = 20_000;
+const MAX_TERMINALS_PER_DEVICE = 5;
+const TERMINAL_IDLE_MS = 600_000;
+const MAX_EVENT_STREAMS_PER_DEVICE = 2;
+const MAX_PENDING_GUEST_REQUESTS = 32;
+type SequencedTerminalOutput = { seq: number; data: string };
+enum TerminalFrameType { Data = 1, Reset, Exit, Heartbeat, GapError }
+type TerminalSubscriber = { schedule: () => void; end: () => void; destroy: () => void };
+interface TerminalStream {
+  authority?: AuthorityScreen;
+  unsubscribeShell?: () => void;
+  connectionId: string; transport: string; attachmentId: string; generation: string;
+  attachable: boolean; relay: boolean; columns: number; rows: number;
+  owner: string; hostId: string; sessionId: string; seq: number; bytes: number;
+  initial: SequencedTerminalOutput[]; chunks: SequencedTerminalOutput[];
+  touchedAt: number; discardedThrough: number; exitCode?: number; wake?: () => void; subscriber?: TerminalSubscriber;
+  screen?: { text: string; cursor: number; revision: number; receivedAt: number; atBottom: boolean };
+}
+
+const jsonStringBytes = (data: string): number => Buffer.byteLength(JSON.stringify(data));
+
+// Match JSON.stringify's UTF-8 cost for one code point, excluding the surrounding quotes.
+function jsonCodePointBytes(codePoint: number): number {
+  if (codePoint < 0x20) return codePoint === 0x08 || codePoint === 0x09 || codePoint === 0x0a
+    || codePoint === 0x0c || codePoint === 0x0d ? 2 : 6;
+  if (codePoint < 0x80) return codePoint === 0x22 || codePoint === 0x5c ? 2 : 1;
+  if (codePoint < 0x800) return 2;
+  if (codePoint >= 0xd800 && codePoint <= 0xdfff) return 6; // An unpaired surrogate is escaped.
+  return codePoint <= 0xffff ? 3 : 4;
+}
+
+function jsonStringTail(data: string, maxBytes: number): string {
+  if (jsonStringBytes(data) <= maxBytes) return data;
+  let start = data.length;
+  let bytes = 2;
+  while (start > 0) {
+    let previous = start - 1;
+    const last = data.charCodeAt(previous);
+    const high = data.charCodeAt(previous - 1);
+    if (last >= 0xdc00 && last <= 0xdfff && high >= 0xd800 && high <= 0xdbff) previous--;
+    bytes += jsonCodePointBytes(data.codePointAt(previous)!);
+    if (bytes > maxBytes) break;
+    start = previous;
+  }
+  return data.slice(start);
+}
+
+function capTerminalOpenOutput<T extends { data: string }>(output: T, maxBytes: number): T & { truncated?: boolean } {
+  const data = jsonStringTail(output.data, maxBytes);
+  return data.length === output.data.length ? output : { ...output, data, truncated: true };
+}
+
+function splitTerminalOutput(data: string, bytes: number, relay: boolean): string[] {
+  const rawLimit = relay ? TERMINAL_RELAY_FRAME_BYTES : TERMINAL_DIRECT_FRAME_BYTES;
+  if (bytes <= rawLimit && (!relay || jsonStringBytes(data) <= TERMINAL_RELAY_POLL_BYTES)) return [data];
+  const parts: string[] = [];
+  let start = 0, offset = 0, rawBytes = 0, jsonBytes = 2;
+  for (const character of data) {
+    const rawSize = Buffer.byteLength(character);
+    const jsonSize = relay ? jsonCodePointBytes(character.codePointAt(0)!) : 0;
+    if (rawBytes + rawSize > rawLimit || jsonBytes + jsonSize > TERMINAL_RELAY_POLL_BYTES) {
+      parts.push(data.slice(start, offset));
+      start = offset;
+      rawBytes = 0;
+      jsonBytes = 2;
+    }
+    rawBytes += rawSize;
+    jsonBytes += jsonSize;
+    offset += character.length;
+  }
+  parts.push(data.slice(start));
+  return parts;
+}
+
+function terminalOutputAfter(stream: TerminalStream, cursor: number, maxBytes = Infinity, raw = false) {
+  const parts: string[] = [];
+  let bytes = raw ? 0 : 2;
+  for (const chunks of [stream.initial, stream.chunks]) {
+    let start = 0, end = chunks.length;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      if (chunks[middle]!.seq <= cursor) start = middle + 1;
+      else end = middle;
+    }
+    for (let index = start; index < chunks.length; index++) {
+      const chunk = chunks[index]!;
+      if (maxBytes !== Infinity) {
+        bytes += raw ? Buffer.byteLength(chunk.data) : jsonStringBytes(chunk.data) - 2;
+        if (bytes > maxBytes) return { cursor, data: parts.join("") };
+      }
+      parts.push(chunk.data);
+      cursor = chunk.seq;
+    }
+  }
+  return { cursor, data: parts.join(""), exitCode: stream.exitCode };
+}
+
+const compressFrame = promisify(deflateRaw);
+const compressJson = promisify(gzip);
+
+export async function terminalFrame(type: TerminalFrameType, cursor: number, payload: Buffer = Buffer.alloc(0), flags = 0): Promise<Buffer> {
+  if (payload.length >= 512) {
+    const compressed = await compressFrame(payload, { level: 1 }).catch(() => payload);
+    if (compressed.length < payload.length) {
+      payload = compressed;
+      flags |= TERMINAL_FRAME_DEFLATE;
+    }
+  }
+  const frame = Buffer.allocUnsafe(TERMINAL_FRAME_HEADER_BYTES + payload.length);
+  frame[0] = type;
+  frame[1] = flags;
+  frame.writeBigUInt64BE(BigInt(cursor), 2);
+  frame.writeUInt32BE(payload.length, 10);
+  payload.copy(frame, TERMINAL_FRAME_HEADER_BYTES);
+  return frame;
+}
+
+export interface MobileServerOptions {
+  dataDirectory: string; certificate?: string; privateKey?: string; address?: string; publicHost?: string; port?: number;
+  lanAddress?: string; lanCertificate?: string; lanPrivateKey?: string; lanPort?: number;
+  subscribeEvents?: (emit: (event: MobilePushEvent) => void) => () => void;
+  relayFingerprint?: string;
+  onRelayAllowlistChanged?: (snapshot: RelayAllowlist, requireConnection?: boolean) => Promise<void>;
+  onRelayDisconnectDevice?: (reason: "revoked" | "shutdown", deviceId?: string) => void;
+  name: string; version: string; snapshot(): unknown; commands: Map<string, (value: unknown, capabilities?: string[]) => unknown>;
+  /** Resolve desktop-configured project IDs to their authoritative host and root path. */
+  resolveProject?: ResolveMobileProject;
+  terminal: MobileTerminal; now?: () => number;
+  terminalActivity?: (sessionId: string, event: "open" | "close" | "output" | "input" | "bell") => void;
+  /** How long one HTTP caller waits for a write that may still be running remotely. */
+  requestWaitMs?: number;
+  voiceLibrary?: MobileVoiceLibrary;
+  notifications?: MobileNotifications;
+  previews?: MobilePreview;
+  simulators?: MobileSimulator;
+  /** Shared checkpoint store owned by main so desktop and mobile never race on checkpoints.json. */
+  checkpoints?: MobileCheckpoints;
+  terminalDiscussion?: (source: { hostId: string; sessionId: string }, screen: () => PhoneTerminalScreen | undefined) => Promise<unknown>;
+  terminalDiscussionOnce?: (source: { hostId: string; sessionId: string }, connectionID: string, operationKey: string, screen: () => PhoneTerminalScreen | undefined) => Promise<unknown>;
+  files?: {
+    supportsFolders?: boolean;
+    upload(hostId: string, directory: string, localPath: string): Promise<unknown>;
+    download(hostId: string, remotePath: string, localPath: string, kind?: "directory"): Promise<{ name: string }>;
+  };
+}
+async function registerMobileHostCommands(
+  commands: MobileServerOptions["commands"], dataDirectory: string, now: () => number, directEndpoints: () => number,
+  sharedCheckpoints?: MobileCheckpoints,
+): Promise<void> {
+  // Only the in-process chat handler recognizes this symbol. The phone can send JSON only.
+  const readChat = commands.get("mobile:session-chat");
+  const services = await readChat?.(mobileHostServices) as MobileHostServices | undefined;
+  const threadInput = (sessionId: string) => {
+    const host = services?.snapshot?.().hosts.find(({ sessions }) => sessions.some(({ id }) => id === sessionId))?.host;
+    return host && { hostId: host.id, sessionId };
+  };
+  const readTranscriptStart = async (sessionId: string) => {
+    const input = threadInput(sessionId);
+    if (!readChat || !input) return undefined;
+    try {
+      const chat = await readChat(input) as Awaited<ReturnType<MobileSessionChat["read"]>> | undefined;
+      if (chat?.available && "events" in chat) return { agent: chat.agent, identity: chat.identity, entries: chat.events };
+    } catch {
+      // A closed session or unreachable host has no usable transcript.
+      return undefined;
+    }
+  };
+  const readSessionTranscript = async (sessionId: string) => {
+    if (!services?.readThreadTail) return readTranscriptStart(sessionId);
+    const input = threadInput(sessionId);
+    if (!input) return undefined;
+    const chat = await services.readThreadTail(input);
+    if (chat.available) return { agent: chat.agent, identity: chat.identity, entries: chat.events, start: chat.start };
+  };
+  const artifacts = new MobileArtifacts({ readSessionTranscript, dataDirectory, now });
+  commands.set("mobile:artifacts-list", (value) => artifacts.listArtifacts(value));
+  commands.set("mobile:notes-list", (value) => artifacts.listNotes(value));
+  commands.set("mobile:notes-save", (value) => artifacts.saveNote(value));
+  commands.set("mobile:notes-delete", (value) => artifacts.deleteNote(value));
+
+  const doctorBridge = commands.get(mobileEnvDoctorBridgeCommand)?.(undefined) as MobileEnvDoctorBridge | undefined;
+  const doctor = new MobileEnvDoctor({
+    checkCliStatus: doctorBridge?.checkCliStatus,
+    updateCliTool: doctorBridge?.updateCliTool,
+    now,
+    getBridgeHealth: async () => {
+      const relayConnected = await doctorBridge?.getRelayConnected?.();
+      const activeSessions = services?.snapshot?.().hosts.flatMap(({ sessions }) => sessions)
+        .filter(({ runtimeState }) => runtimeState !== "disconnected" && runtimeState !== "unavailable").length;
+      return { directEndpoints: directEndpoints(), relayConnected, activeSessions };
+    },
+  });
+  commands.set("mobile:cli-status", () => doctor.cliStatus());
+  if (doctorBridge?.updateCliTool) commands.set("mobile:cli-update", (value) => doctor.cliUpdate(value));
+  commands.set("mobile:env-doctor", () => doctor.doctor());
+
+  if (commands.has("mobile:agent-history") && commands.has("remote-git:worktrees")) return;
+  const hosts = () => services?.snapshot?.().hosts.map(({ host }) => host) ?? [];
+  const findHost = (id: string) => hosts().find((host) => host.id === id);
+  const git = new MobileGitActions(services?.runner, findHost);
+  commands.set("remote-git:worktrees", (value) => git.worktrees(value));
+  commands.set("remote-git:worktree-create", (value) => git.worktreeCreate(value));
+  commands.set("remote-git:worktree-remove", (value) => git.worktreeRemove(value));
+  commands.set("remote-git:issues", (value) => git.issues(value));
+  commands.set("remote-git:pr-comments", (value) => git.prComments(value));
+
+  if (!services?.snapshot || !services.runner || commands.has("mobile:agent-history")) return;
+  const { snapshot, runner, backends } = services;
+  commands.set("remote-git:commit", (value) => git.commit(value));
+  commands.set("remote-git:push", (value) => git.push(value));
+  commands.set("remote-git:create-pr", (value) => git.createPr(value));
+  commands.set("remote-git:branches", (value) => git.branches(value));
+  commands.set("remote-git:checkout", (value) => git.checkout(value));
+  commands.set("remote-git:stage", (value) => git.stage(value));
+  commands.set("remote-git:discard", (value) => git.discard(value));
+  commands.set("remote-git:pr-list", (value) => git.prList(value));
+  commands.set("remote-git:pr-merge", (value) => git.prMerge(value));
+  const search = new MobileFileSearch(runner, findHost);
+  commands.set("remote-files:search", (value) => search.search(value));
+
+  const localHost: HostRecord = {
+    id: coreHostId, displayName: "This Mac", address: "127.0.0.1", sshPort: 22, username: "",
+    authKind: "ssh-agent", preferredTransport: "ssh", createdAt: "", updatedAt: "",
+  };
+  const findFileHost = (id: string) => id === coreHostId ? localHost : findHost(id);
+  const localUser = currentLocalUser();
+  const checkpointRunner = hostRoutedRunner(runner, new LocalCommandRunner(), (host) => host === localHost || isLocalHost(host, localUser));
+  const checkpoints = sharedCheckpoints ?? new MobileCheckpoints(checkpointRunner, findFileHost, dataDirectory, now);
+  services.registerCheckpointCapture?.((value) => checkpoints.create(value));
+  const files = new MobileFileEditor(runner, findFileHost, (hostId) => {
+    const sessions = snapshot().hosts.find(({ host }) => host.id === hostId)?.sessions ?? [];
+    return sessions.filter(({ runtimeState }) => runtimeState !== "disconnected" && runtimeState !== "unavailable")
+      .flatMap(({ cwd, worktree }) => [cwd, worktree?.path].filter((path): path is string => !!path));
+  });
+  commands.set("mobile:checkpoint-create", (value) => checkpoints.create(value));
+  commands.set("mobile:checkpoint-list", (value) => checkpoints.list(value));
+  commands.set("mobile:checkpoint-diff", (value) => checkpoints.diff(value));
+  commands.set("mobile:checkpoint-restore", (value) => checkpoints.restore(value));
+  commands.set("remote-file:write", (value) => files.write(value));
+  commands.set("mobile:session-image-thumb", (value) => files.imageThumb(value));
+  const readFile = commands.get("remote-file:read");
+  if (readFile) commands.set("remote-file:read", async (value) => {
+    const result = await readFile(value) as { kind?: string; content?: string; size?: number } | undefined;
+    if (result?.kind !== "text" || typeof result.content !== "string") return result;
+    // Restore the leading BOM dropped by the UTF-8 decoder so a client hashing
+    // the mobile text gets the same digest as a client using the supplied hash.
+    const prefix = result.size === Buffer.byteLength(result.content) + 3 ? "\uFEFF" : "";
+    const content = prefix + result.content;
+    return { ...result, content, sha256: hash(content) };
+  });
+
+  const createTerminal = commands.get(ipcChannels.tmuxCreate), saveSession = commands.get(ipcChannels.sessionCreate);
+  const startMobileSession = async (start: StartSessionInput, label?: string) => {
+    if (!backends || !createTerminal || !saveSession) throw new Error("Launching an agent session is unavailable.");
+    const hostEntry = snapshot().hosts.find(({ host }) => host.id === start.hostId);
+    if (!hostEntry) throw new Error("Session host not found.");
+    return startNewSession({
+      backends: {
+        listAllSessions: (host) => backends.listAllSessions(host),
+        get: (id) => backends.get(id),
+        createSession: async (_host, input) => await createTerminal(input) as TmuxSessionInfo,
+      },
+      sessions: {
+        create: async (host, input) => {
+          // The IPC handler saves the keeper and worktree details and reloads manual sessions.
+          const result = await saveSession({ ...input, name: label ?? input.name }) as CreateSessionResult;
+          const session = result.hosts.find((entry) => entry.host.id === host.id)?.sessions.find(({ id }) => id === result.createdSessionId);
+          if (!session) throw new Error("The new agent session was not recorded in the workspace.");
+          return session;
+        },
+      },
+      commands: runner,
+    }, hostEntry.host, start, hostEntry.sessions.flatMap(savedSessionNames));
+  };
+  const inspectGit = commands.get(ipcChannels.remoteGitInspect);
+  const threadSnapshot = () => {
+    const { hosts } = snapshot();
+    return {
+      hosts: hosts.map(({ host }) => ({ id: host.id, name: host.displayName })),
+      sessions: hosts.flatMap(({ sessions }) => sessions.map((session) => ({
+        id: session.id, hostID: session.hostId, name: session.displayName ?? session.remoteSessionId,
+        directory: session.cwd || session.worktree?.path, agentType: session.agentType, lastActivityAt: session.lastActivityAt,
+      }))),
+    };
+  };
+  const globalSearch = new MobileGlobalSearch({ snapshot: threadSnapshot, readSessionTranscript });
+  const projectScripts = new MobileProjectScripts({ runner, findHost: findFileHost });
+  const handoff = new MobileHandoff({
+    snapshot: threadSnapshot,
+    readSessionTranscript,
+    readInitialRequest: async (sessionId, identity) => {
+      const first = await readTranscriptStart(sessionId);
+      if (first?.identity === identity) return first.entries.find(({ kind }) => kind === "user")?.text;
+    },
+    readGitContext: inspectGit && (async (hostId, directory) => {
+      const status = await inspectGit({ hostId, directory }) as RemoteGitStatus;
+      if (!status.repositoryPath) return undefined;
+      return { branch: status.branch, changedFiles: status.changes.map(({ path }) => path) };
+    }),
+    createWorktree: ({ hostId, directory, branchName }) => git.worktreeCreate(
+      { hostId, repoPath: directory, branchName }, { reuseExisting: true },
+    ),
+    createSession: async ({ hostId, directory, name, agentType, initialPrompt }) => {
+      const agent = agentType ?? "codex";
+      // The prompt is agent input. A shell session would run it as commands.
+      if (!isTerminalAgentId(agent)) throw new Error("Unknown terminal agent.");
+      const start = parseStartSessionInput({ hostId, directory, agent, prompt: initialPrompt });
+      if (!start.directory) throw new Error("The session needs a working directory.");
+      const outcome = await startMobileSession(start, name);
+      const launchError = outcome.launchError ?? (outcome.launch !== "sent" ? "The agent launch did not send the first message." : undefined);
+      return { sessionId: outcome.session.id, ...(launchError ? { launchError } : {}) };
+    },
+  });
+  commands.set("mobile:global-search", (value) => globalSearch.search(value));
+  commands.set("mobile:thread-summary", (value) => handoff.summarizeThread(value));
+  commands.set("mobile:project-scripts", (value) => projectScripts.list(value));
+
+  const launch = backends && createTerminal && saveSession ? mobileHistoryLauncher(snapshot, backends, runner, createTerminal, saveSession) : undefined;
+  const history = new MobileAgentHistory(hosts, launch);
+  commands.set("mobile:agent-history", (value) => history.list(value));
+  if (launch) {
+    commands.set("mobile:session-start", async (value) => {
+      const input = object(value);
+      const { agent, worktreeBase } = input;
+      // Translate the phone's worktree options before applying desktop validation.
+      const start = parseStartSessionInput({
+        ...input,
+        agent: agent === undefined || (typeof agent === "string" && !agent.trim()) ? "shell" : agent,
+        taskName: input.worktreeTask ?? input.taskName,
+        branchName: input.worktreeBranch ?? input.branchName,
+        baseRef: typeof worktreeBase === "string" && worktreeBase && !worktreeBase.startsWith("refs/")
+          ? `refs/heads/${worktreeBase}` : worktreeBase ?? input.baseRef,
+      });
+      const outcome = await startMobileSession(start);
+      return {
+        sessionId: outcome.session.id,
+        hostId: start.hostId,
+        directory: outcome.session.cwd ?? start.directory ?? "",
+        launch: outcome.launch,
+        ...(outcome.launchError ? { launchError: outcome.launchError } : {}),
+        ...(outcome.worktree ? { worktree: outcome.worktree.outcome } : {}),
+      };
+    });
+    commands.set("mobile:session-resume", (value) => history.start(value, "resume"));
+    commands.set("mobile:session-fork", (value) => history.start(value, "fork"));
+    commands.set("mobile:session-handoff", (value) => handoff.handoff(value));
+    commands.set("mobile:issue-thread-launch", async (value) => {
+      // Reject an invalid launch target before the issue handler can create a worktree.
+      const { hostId } = object(value);
+      if (typeof hostId === "string" && !findHost(hostId)) throw new Error("Session host not found.");
+      return handoff.launchIssueThread(value);
+    });
+  }
+}
+
+class RequestError extends Error { constructor(readonly status: number, message: string, readonly code?: string) { super(message); } }
+const projectForbidden = () => new RequestError(403, "此设备没有该项目的访问权限", "project_forbidden");
+const readOnlyForbidden = () => new RequestError(403, "此设备只有读取权限", "device_read_only");
+function projectRestricted(device: Device): boolean {
+  return device.restrictProjects === true || device.allowedProjectIds !== undefined;
+}
+function restricted(device: Device): boolean {
+  return device.accessMode === "read-only" || projectRestricted(device);
+}
+function supportsScopedCommand(command: string): boolean {
+  return scopedSessionReads.has(command) || scopedTaskCommands.has(command) || scopedFileReads.has(command);
+}
+const terminalAttachmentExpired = () => new RequestError(404, "终端连接已结束，请重新打开会话", "terminal_attachment_expired");
+const MAX_PENDING_WRITES = 128;
+const DEFAULT_WRITE_WAIT_MS = 120_000;
+const hash = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+function acceptsGzip(header?: string): boolean {
+  return header?.split(",").some((entry) => {
+    const match = /^gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/iu.exec(entry.trim());
+    return !!match && (match[1] === undefined || Number(match[1]) > 0);
+  }) ?? false;
+}
+
+// Compare a freshly scoped projection with the last wire value. Projectors may reuse mutable
+// records, omit optional fields or return new objects. The strong ETag also covers key order.
+function matchesWorkspaceJson(current: unknown, wire: unknown): boolean {
+  if (current === wire) return true;
+  if (!current || !wire || typeof current !== "object" || typeof wire !== "object" || "toJSON" in current) return false;
+  if (Array.isArray(current)) {
+    if (!Array.isArray(wire) || current.length !== wire.length) return false;
+    for (let i = 0; i < current.length; i++) if (!matchesWorkspaceJson(current[i], wire[i])) return false;
+    return true;
+  }
+  if (Array.isArray(wire) || Object.getPrototypeOf(current) !== Object.prototype) return false;
+  const keys = Object.keys(wire);
+  let i = 0;
+  for (const key of Object.keys(current)) {
+    const value = (current as Record<string, unknown>)[key];
+    if (value === undefined) continue;
+    if (keys[i++] !== key || !matchesWorkspaceJson(value, (wire as Record<string, unknown>)[key])) return false;
+  }
+  return i === keys.length;
+}
+
+class EncodedWorkspace {
+  readonly prefix: string;
+  private readonly digest;
+  private parsed?: { workspace?: unknown };
+  private readonly json: string;
+
+  constructor(readonly device: Device, workspace: unknown) {
+    this.json = JSON.stringify({ workspace });
+    this.prefix = this.json === "{}" ? "{" : this.json.slice(0, -1) + ",";
+    this.digest = createHash("sha256").update(this.prefix);
+  }
+
+  matches(device: Device, workspace: unknown): boolean {
+    if (device !== this.device) return false;
+    this.parsed ??= JSON.parse(this.json);
+    return matchesWorkspaceJson(workspace, this.parsed?.workspace);
+  }
+
+  etag(suffix: string): string {
+    return `"${this.digest.copy().update(suffix).digest("hex").slice(0, 24)}"`;
+  }
+}
+const secret = (): string => randomBytes(32).toString("base64url");
+function requestFingerprint(body: Record<string, unknown>): string {
+  // A resend can encode the same JSON object with a different key order.
+  return hash(JSON.stringify(body, (_key, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]]));
+  }));
+}
+function same(a: string, b: string): boolean { return a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b)); }
+function object(input: unknown): Record<string, unknown> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new RequestError(400, "请求格式无效");
+  return input as Record<string, unknown>;
+}
+function text(input: unknown, limit = 256): string {
+  if (typeof input !== "string" || !input.length || input.length > limit || input.includes("\0")) throw new RequestError(400, "字段无效");
+  return input;
+}
+function dimension(input: unknown): number {
+  if (!Number.isSafeInteger(input) || Number(input) < 2 || Number(input) > 500) throw new RequestError(400, "终端尺寸无效");
+  return Number(input);
+}
+
+export class MobileServer {
+  private server?: Server;
+  private lanServer?: Server;
+  private lanEndpoint?: MobileDirectEndpoint;
+  private active = false;
+  private failClosed = false;
+  private readonly blockedStores = new Set<MobileTransport>();
+  private readonly dirtyRevocations = new Set<MobileTransport>();
+  private readonly dirtyPairRollbacks = new Set<MobileTransport>();
+  private retryingPairRollbacks = false;
+  private devicesLoaded = false;
+  private devicesLoading?: Promise<void>;
+  private devices: Device[] = [];
+  private relayDevices: RelayDevice[] = [];
+  private relayPairing?: RelayPairing;
+  private bridge?: MuxHttpBridge;
+  private readonly inFlight = new Map<ServerResponse, { req: IncomingMessage; device: Device }>();
+  private readonly directSockets = new Map<IncomingMessage["socket"], string>();
+  private readonly eventStreams = new Map<ServerResponse, Device>();
+  private readonly pendingEvents = new Map<string, MobilePushEvent>();
+  private eventFlush?: ReturnType<typeof setTimeout>;
+  private eventKeepalive?: ReturnType<typeof setInterval>;
+  private eventAuthorization?: ReturnType<typeof setInterval>;
+  private readonly pendingPairs = new Set<Promise<void>>();
+  private readonly pendingGuestRequests = new Set<Promise<boolean>>();
+  private readonly pendingRelayDevices = new Set<RelayDevice>();
+  private authEpoch = 0;
+  private globalAttempts?: { count: number; at: number };
+  private pairing?: Pairing;
+  private streams = new Map<string, TerminalStream>();
+  private readonly terminalMirrors = new TerminalMirrors();
+  private requests = new Map<string, { fingerprint: string; result: Promise<unknown>; completedAt?: number }>();
+  private opening = new Map<string, number>();
+  private readonly openingAttachments = new Map<string, Promise<TerminalStream>>();
+  private transferring = new Map<string, number>();
+  private downloads = new Map<AbortController, string>();
+  private incomingBodies = new Map<IncomingMessage, string>();
+  private hostGenerations = new Map<string, number>();
+  private generation = 0;
+  private attempts = new Map<string, { count: number; at: number }>();
+  private cleanupTimer?: ReturnType<typeof setInterval>;
+  private unsubscribe: Array<() => void> = [];
+  private writeQueue = Promise.resolve();
+  private readonly now: () => number;
+  private readonly guestLinks: MobileGuestLinksManager;
+  private readonly fingerprint?: string;
+  private readonly workspaceInstanceID = randomUUID();
+  private workspaceRevision = 0;
+  private encodedWorkspace?: EncodedWorkspace;
+  private boundPort = 0;
+  constructor(private options: MobileServerOptions) {
+    this.now = options.now ?? Date.now;
+    this.guestLinks = new MobileGuestLinksManager({
+      dataDirectory: options.dataDirectory,
+      now: this.now,
+      readThread: async (threadId) => {
+        const target = await this.guestChatTarget(threadId);
+        if (!target) return;
+        const chat = target.services.readThreadTail
+          ? await target.services.readThreadTail(target.input).catch(() => undefined)
+          : await this.readGuestChat(target.input);
+        if (!chat?.available) return;
+        return {
+          identity: chat.identity,
+          title: target.title,
+          messages: chat.events.flatMap((event) => event.kind === "user" || event.kind === "assistant" ? [{
+            id: event.id, author: event.kind, text: event.text,
+            createdAt: "at" in event && typeof event.at === "string" ? Date.parse(event.at) : null,
+          }] : []),
+        };
+      },
+      getProviderSecrets: async () => {
+        const readSecrets = options.commands.get(mobileGuestLinkSecretsCommand);
+        return readSecrets ? await readSecrets(undefined) as readonly string[] : [];
+      },
+    });
+    if (options.certificate) this.fingerprint = createHash("sha256").update(new X509Certificate(options.certificate).raw).digest("hex");
+  }
+  private async guestChatTarget(sessionId: string) {
+    const services = await this.options.commands.get("mobile:session-chat")?.(mobileHostServices) as MobileHostServices | undefined;
+    const host = services?.snapshot?.().hosts.find(({ sessions }) => sessions.some(({ id }) => id === sessionId));
+    const session = host?.sessions.find(({ id }) => id === sessionId);
+    if (!services || !host || !session) return;
+    return { services, input: { hostId: host.host.id, sessionId }, title: session.displayName || session.remoteSessionId };
+  }
+  private async readGuestChat(input: { hostId: string; sessionId: string }) {
+    try {
+      const result = await this.options.commands.get("mobile:session-chat")?.(input) as Awaited<ReturnType<MobileSessionChat["read"]>> | undefined;
+      if (result?.available && "events" in result) return result;
+    } catch {
+      // A session may close after it was found in the live workspace.
+    }
+  }
+  private projectScope(device: Device): ProjectScope | undefined {
+    if (!projectRestricted(device)) return undefined;
+    return mobileProjectScope(this.options.snapshot(), device.allowedProjectIds ?? [], this.options.resolveProject);
+  }
+  private workspaceResponse(device: Device, advanceRevision = true) {
+    // Capture and number synchronously at response time, after any command has
+    // completed. HTTP completion order and command start order can both differ.
+    const workspace = this.projectScope(device)?.workspace ?? this.options.snapshot();
+    const revision = advanceRevision ? ++this.workspaceRevision : this.workspaceRevision;
+    return { workspace, sync: { instanceID: this.workspaceInstanceID, revision } };
+  }
+  private capabilities(device?: Device): string[] {
+    const readOnly = device?.accessMode === "read-only";
+    const scoped = device !== undefined && projectRestricted(device);
+    const limited = readOnly || scoped;
+    return [
+      ...[...mobileCommands].filter((name) => this.options.commands.has(name) &&
+        (!readOnly || mobileReadCommands.has(name)) &&
+        (!scoped || supportsScopedCommand(name))),
+      ...(!limited ? ["mobile:warm-terminal-pool", "mobile:terminal-resume", "mobile:terminal-stream"] : []),
+      ...(!scoped ? ["mobile:events"] : []),
+      ...(!scoped && this.directEndpoints().length ? ["mobile:direct-upgrade"] : []),
+      ...(!limited && this.options.terminalDiscussion ? ["mobile:terminal-context"] : []),
+      ...(!limited && this.options.terminalDiscussionOnce ? ["mobile:terminal-discussion-create"] : []),
+      ...(this.options.files?.supportsFolders ? ["mobile:folder-transfer"] : []),
+      ...(!limited && this.options.voiceLibrary ? ["mobile:voice-import"] : []),
+      ...(!limited && this.options.previews ? ["mobile:preview"] : []),
+      ...(!limited && this.options.simulators ? ["mobile:simulator-direct"] : []),
+      ...(this.options.relayFingerprint ? ["mobile:relay"] : []),
+    ];
+  }
+  async start(): Promise<void> {
+    if (this.active) return;
+    if (this.failClosed) throw new Error("上次撤销未能保存，请重试撤销");
+    await registerMobileHostCommands(this.options.commands, this.options.dataDirectory, this.now, () => this.directEndpoints().length, this.options.checkpoints);
+    const workspace = new MobileWorkspaceTools({
+      hubVersion: this.options.version, now: this.now,
+    });
+    this.options.commands.set("remote-mcp:list", (value) => workspace.mcpList(value));
+    this.options.commands.set("remote-mcp:toggle", (value) => workspace.mcpToggle(value));
+    this.options.commands.set("remote-preview:ports", (value) => workspace.previewPorts(value));
+    this.options.commands.set("mobile:diagnostics", (value, capabilities = this.capabilities()) => workspace.diagnostics(value, capabilities));
+    await this.loadDevices();
+    // A new listener must not accept completions from requests on a stopped instance.
+    this.devices = this.devices.map((device) => ({ ...device }));
+    this.relayDevices = this.relayDevices.map((device) => ({ ...device }));
+    await mkdir(this.options.dataDirectory, { recursive: true, mode: 0o700 });
+    await rm(join(this.options.dataDirectory, "transfers"), { recursive: true, force: true });
+    if (this.options.relayFingerprint) {
+      const internalHttpServer = createHttpServer((req, res) => { void this.handle(req, res, "relay"); });
+      internalHttpServer.maxHeadersCount = 30;
+      internalHttpServer.keepAliveTimeout = 30_000;
+      this.bridge = new MuxHttpBridge(internalHttpServer);
+    }
+    if (this.options.address && this.options.certificate && this.options.privateKey) {
+      const server = this.server = createServer({ cert: this.options.certificate, key: this.options.privateKey, minVersion: "TLSv1.2", noDelay: true },
+        (req, res) => { void this.handle(req, res, "tailscale"); });
+      server.requestTimeout = 5 * 60_000;
+      server.headersTimeout = 10_000;
+      server.keepAliveTimeout = 30_000;
+      server.maxHeadersCount = 30;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(this.options.port ?? 48847, this.options.address, () => {
+            server.removeListener("error", reject);
+            const address = server.address();
+            if (address && typeof address !== "string") this.boundPort = address.port;
+            resolve();
+          });
+        });
+      } catch (error) {
+        this.server = undefined;
+        if (!this.bridge) throw error;
+        console.warn("Tailscale 手机端口不可用，正在使用自建中继");
+      }
+    }
+    await this.startLan();
+    this.active = true;
+    this.unsubscribe = [
+      this.terminalMirrors.onShellEvent((event) => this.shellEvent(event)),
+      this.options.terminal.onData((chunk) => {
+        const { connectionId, data, reset } = chunk;
+        const stream = this.streams.get(connectionId);
+        if (!stream) return;
+        if (reset) this.bindTerminalScreen(stream);
+        if (!stream.authority) this.terminalMirrors.write(connectionId, data, chunk);
+        if (data && !reset) this.options.terminalActivity?.(stream.sessionId, "output");
+        const text = reset ? "\x18\x1bc" + data : data;
+        if (!text.length) return;
+        const bytes = Buffer.byteLength(text);
+        const baseline = reset && stream.seq === 0 && bytes <= TERMINAL_RING_BYTES;
+        // Polls and binary frames advance over whole chunks. Keep oversized writes
+        // that exceed the ring budget on the existing overflow recovery path.
+        const parts = bytes <= TERMINAL_RING_BYTES ? splitTerminalOutput(text, bytes, stream.relay) : [text];
+        const chunks = baseline ? stream.initial : stream.chunks;
+        for (const part of parts) chunks.push({ seq: ++stream.seq, data: part });
+        // The attach baseline has its own budget and cannot evict itself.
+        if (!baseline) {
+          stream.bytes += bytes;
+          while (stream.bytes > TERMINAL_RING_BYTES && stream.chunks.length) {
+            const removed = stream.chunks.shift()!;
+            stream.bytes -= Buffer.byteLength(removed.data);
+            stream.discardedThrough = removed.seq;
+            // No cursor before this gap can replay the attach baseline.
+            stream.initial.length = 0;
+          }
+        }
+        stream.wake?.();
+        stream.subscriber?.schedule();
+      }),
+      this.options.terminal.onExit(({ connectionId, exitCode }) => {
+        const stream = this.streams.get(connectionId);
+        if (!stream) return;
+        stream.exitCode = exitCode;
+        stream.wake?.();
+        stream.subscriber?.schedule();
+      }),
+    ];
+    this.cleanupTimer = setInterval(() => this.cleanup(), 10_000);
+    this.cleanupTimer.unref();
+    const unsubscribeEvents = this.options.subscribeEvents?.((event) => this.queueEvent(event));
+    if (unsubscribeEvents) this.unsubscribe.push(unsubscribeEvents);
+    this.eventKeepalive = setInterval(() => this.broadcastEvent({ type: "ping", ts: this.now() }), 25_000).unref();
+    this.eventAuthorization = setInterval(() => {
+      for (const [res, device] of this.eventStreams) if (!this.isAuthorized(device)) this.closeEventStream(res);
+    }, 1_000).unref();
+  }
+  private async startLan(): Promise<void> {
+    const { lanAddress, lanCertificate, lanPrivateKey, lanPort } = this.options;
+    if (!lanAddress || !lanCertificate || !lanPrivateKey) return;
+    try {
+      const fingerprint = createHash("sha256").update(new X509Certificate(lanCertificate).raw).digest("hex");
+      const server = createServer({ cert: lanCertificate, key: lanPrivateKey, minVersion: "TLSv1.2", noDelay: true },
+        (req, res) => { void this.handle(req, res, "tailscale"); });
+      server.requestTimeout = 5 * 60_000;
+      server.headersTimeout = 10_000;
+      server.keepAliveTimeout = 30_000;
+      server.maxHeadersCount = 30;
+      const port = await new Promise<number>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(lanPort ?? 0, lanAddress, () => {
+          server.removeListener("error", reject);
+          resolve((server.address() as { port: number }).port);
+        });
+      });
+      this.lanServer = server;
+      this.lanEndpoint = { url: `https://${lanAddress}:${port}`, fingerprint, kind: "lan" };
+    } catch (error) {
+      console.warn("局域网手机端口不可用", error);
+    }
+  }
+  get httpsURL(): string | undefined {
+    return this.server && this.boundPort ? `https://${this.options.publicHost ?? this.options.address}:${this.boundPort}` : undefined;
+  }
+  get url(): string { return this.httpsURL ?? "https://moshi.local"; }
+  directEndpoints(): MobileDirectEndpoint[] {
+    if (!this.active) return [];
+    const endpoints: MobileDirectEndpoint[] = [];
+    if (this.lanEndpoint) endpoints.push({ ...this.lanEndpoint });
+    const url = this.httpsURL;
+    if (url && this.fingerprint) endpoints.push({ url, fingerprint: this.fingerprint, kind: "tailscale" });
+    return endpoints;
+  }
+  get authorizationBlocked(): boolean { return this.failClosed || this.blockedStores.size > 0; }
+  get hasUnpersistedRevocations(): boolean { return this.failClosed; }
+  private isBlocked(transport: MobileTransport): boolean { return this.failClosed || this.blockedStores.has(transport); }
+  isDeviceAuthorized(deviceId: string): boolean {
+    // Existing out-of-request consumers deliver workspace-wide push data or authorize voice actions.
+    return [...this.devices, ...this.relayDevices].some((device) =>
+      device.id === deviceId && !restricted(device) && this.isAuthorized(device));
+  }
+  get connectedDevices(): number { return this.pairedDevices.length; }
+  get pairedDevices(): PairedDevice[] {
+    return this.listDevices(this.devices, "tailscale").concat(
+      this.listDevices(this.relayDevices.filter((device) => !this.options.relayFingerprint || device.identityScope === this.options.relayFingerprint), "relay"));
+  }
+  private listDevices(devices: Device[], transport: MobileTransport): PairedDevice[] {
+    return devices.filter((d) => d.expiresAt > this.now()).map((device) =>
+      ({ id: device.id, name: device.name, expiresAt: device.expiresAt, transport, ...copyMobilePermissions(device) }));
+  }
+  attachRelaySession(session: StreamMuxSession, metadata: RelaySessionMetadata): void {
+    const bridge = this.bridge;
+    if (!this.active || this.isBlocked("relay") || !bridge) { session.close(); return; }
+    const deviceId = metadata.deviceId;
+    if (!deviceId || (deviceId !== "pairing" && !this.relayDevices.some((device) => device.id === deviceId && this.isAuthorized(device)))) {
+      session.close();
+      return;
+    }
+    session.on("stream", (stream: RelayMuxStream) => {
+      bridge.attach(stream, metadata);
+    });
+  }
+  relayAllowlist(): RelayAllowlist {
+    if (this.isBlocked("relay")) return { devices: [] };
+    const pairing = this.relayPairing;
+    return {
+      devices: this.relayDevices.filter((d) => d.identityScope === this.options.relayFingerprint && d.expiresAt > this.now() && !this.pendingRelayDevices.has(d))
+        .map((d) => ({ deviceId: d.id, tokenHash: d.relayAccessHash, expiresAt: new Date(d.expiresAt).toISOString() })),
+      ...(pairing && pairing.expiresAt > this.now() ? { pairing: { hash: pairing.accessHash, expiresAt: new Date(pairing.expiresAt).toISOString() } } : {}),
+    };
+  }
+  closeHost(hostId: string): void {
+    this.options.previews?.closeHost(hostId);
+    this.hostGenerations.set(hostId, (this.hostGenerations.get(hostId) ?? 0) + 1);
+    for (const [id, stream] of this.streams) if (stream.hostId === hostId) this.closeStream(id);
+  }
+  createPairing(permissions: MobilePermissions = {}): string {
+    const grant = pairingPermissions(permissions);
+    if (!this.active || this.isBlocked("tailscale") || !this.httpsURL || !this.fingerprint) throw new Error("Tailscale 手机连接尚未就绪");
+    const code = secret();
+    this.pairing = { hash: hash(code), expiresAt: this.now() + 10 * 60_000, permissions: grant };
+    const parameters = new URLSearchParams({ url: this.httpsURL, fingerprint: this.fingerprint, code });
+    return `moshi://pair?${parameters}`;
+  }
+  async createRelayPairing(endpoint: { serverId: string; publicKeyB64Url: string; url: string; fingerprint?: string }, permissions: MobilePermissions = {}): Promise<string> {
+    const grant = pairingPermissions(permissions);
+    if (!this.active || this.isBlocked("relay") || !this.options.onRelayAllowlistChanged) throw new Error("中继尚未连接");
+    const code = secret();
+    const access = secret();
+    const pairing = { hash: hash(code), accessHash: hash(access), expiresAt: this.now() + 10 * 60_000, used: false, permissions: grant };
+    this.relayPairing = pairing;
+    try {
+      await this.syncRelay(true);
+      if (!this.active || this.isBlocked("relay") || this.relayPairing !== pairing) throw new Error("配对信息已失效");
+    } catch (error) {
+      if (this.relayPairing === pairing) this.relayPairing = undefined;
+      throw error;
+    }
+    const parameters = new URLSearchParams({ v: "2", id: endpoint.serverId, pk: endpoint.publicKeyB64Url, relay: endpoint.url, ra: access, code });
+    if (endpoint.fingerprint) parameters.set("rf", endpoint.fingerprint);
+    return `moshi://pair?${parameters}`;
+  }
+  private syncRelay(requireConnection = false): Promise<void> {
+    return this.options.onRelayAllowlistChanged?.(this.relayAllowlist(), requireConnection) ?? Promise.resolve();
+  }
+  revokeAll(): Promise<void> { return this.revoke(); }
+  revokeDevice(deviceId: string): Promise<void> { return this.revoke(deviceId); }
+  private async revoke(deviceId?: string): Promise<void> {
+    if (deviceId) await this.loadDevices();
+    else await this.devicesLoading;
+    ++this.authEpoch;
+    const targets = (devices: Device[]) => devices.filter((device) => !deviceId || device.id === deviceId);
+    const https = targets(this.devices);
+    const relay = targets(this.relayDevices);
+    const revoked = new Set([...https, ...relay].map(({ id }) => id));
+    if (deviceId) revoked.add(deviceId);
+    this.devices = this.devices.filter((d) => !revoked.has(d.id));
+    this.relayDevices = this.relayDevices.filter((d) => !revoked.has(d.id));
+    if (!deviceId) {
+      this.devicesLoaded = true;
+      this.pairing = undefined;
+      this.relayPairing = undefined;
+    }
+    this.cancelResources("revoked", deviceId);
+    if (!deviceId || https.length) this.dirtyRevocations.add("tailscale");
+    if (!deviceId || relay.length) this.dirtyRevocations.add("relay");
+    const saved = [...this.dirtyRevocations];
+    try {
+      await this.saveDevices(saved);
+      for (const transport of saved) {
+        this.dirtyRevocations.delete(transport);
+        this.blockedStores.delete(transport);
+      }
+      this.failClosed = false;
+    } catch {
+      this.failClosed = true;
+      this.cancelResources("revoked");
+      await this.syncRelay().catch(() => undefined);
+      throw new Error("无法保存手机授权撤销，手机连接已拒绝所有请求，请重试撤销");
+    }
+    const sync = this.syncRelay();
+    try { await sync; } finally {
+      try { await this.options.notifications?.revoke(deviceId); }
+      catch { console.warn("手机访问已撤销，APNs 注册清理失败"); }
+    }
+  }
+  private cancelResources(reason: "revoked" | "shutdown", deviceId?: string): void {
+    const matches = (owner: string | undefined) => !deviceId || owner === deviceId;
+    if (matches(this.encodedWorkspace?.device.id)) this.encodedWorkspace = undefined;
+    this.closeEventStreams(deviceId);
+    this.options.onRelayDisconnectDevice?.(reason, deviceId);
+    for (const [request, owner] of this.incomingBodies) if (matches(owner)) request.destroy();
+    for (const [download, owner] of this.downloads) if (matches(owner)) download.abort();
+    for (const [id, stream] of this.streams) if (matches(stream.owner)) this.closeStream(id);
+    for (const [key] of this.requests) if (matches(key.slice(0, key.indexOf(":")))) this.requests.delete(key);
+    const activeSockets = new Set<IncomingMessage["socket"]>();
+    for (const [res, { req, device }] of this.inFlight) {
+      activeSockets.add(req.socket);
+      if (!matches(device.id) || res.destroyed) continue;
+      if (reason === "revoked" && req.complete && !res.headersSent) {
+        res.setHeader("Connection", "close");
+        res.statusCode = 401;
+        void this.reply(res, { error: "设备授权已失效，请重新配对" }, req).catch(() => res.destroy());
+      } else res.destroy();
+    }
+    for (const [socket, owner] of this.directSockets) {
+      if (matches(owner) && !activeSockets.has(socket)) socket.destroy();
+    }
+    this.options.previews?.revoke(deviceId);
+    this.options.simulators?.revoke(deviceId);
+  }
+  async stop(): Promise<void> {
+    this.active = false;
+    ++this.authEpoch;
+    this.options.previews?.stop();
+    this.options.simulators?.stop();
+    this.generation++;
+    clearInterval(this.cleanupTimer);
+    clearInterval(this.eventKeepalive);
+    clearInterval(this.eventAuthorization);
+    clearTimeout(this.eventFlush);
+    this.eventFlush = undefined;
+    this.pendingEvents.clear();
+    this.cancelResources("shutdown");
+    this.unsubscribe.forEach((off) => off()); this.unsubscribe = [];
+    this.pairing = undefined;
+    this.relayPairing = undefined;
+    this.bridge?.close();
+    this.bridge = undefined;
+    const server = this.server; this.server = undefined;
+    const lanServer = this.lanServer; this.lanServer = undefined;
+    this.lanEndpoint = undefined;
+    await Promise.all([server, lanServer].map((listener) => listener && new Promise<void>((resolve) => {
+      listener.close(() => resolve());
+      listener.closeAllConnections();
+    })));
+    await Promise.allSettled([...this.pendingPairs, ...this.pendingGuestRequests]);
+    await this.writeQueue.catch(() => undefined);
+  }
+  private closeStream(id: string): void {
+    const stream = this.streams.get(id);
+    stream?.subscriber?.destroy();
+    stream?.wake?.();
+    if (stream) { stream.unsubscribeShell?.(); stream.chunks = []; stream.initial = []; stream.bytes = 0; }
+    this.streams.delete(id);
+    this.terminalMirrors.close(id);
+    if (stream) this.options.terminalActivity?.(stream.sessionId, "close");
+    this.options.terminal.close(id);
+  }
+  private loadDevices(): Promise<void> {
+    if (this.devicesLoaded) return Promise.resolve();
+    this.devicesLoading ??= Promise.allSettled([
+      readMobileDevices(this.options.dataDirectory, "tailscale"),
+      readMobileDevices(this.options.dataDirectory, "relay"),
+    ]).then(([https, relay]) => {
+      this.devices = https.status === "fulfilled" ? https.value : [];
+      this.relayDevices = relay.status === "fulfilled" ? relay.value : [];
+      if (https.status === "rejected") this.blockedStores.add("tailscale");
+      if (relay.status === "rejected") this.blockedStores.add("relay");
+      this.devicesLoaded = true;
+    }).finally(() => { this.devicesLoading = undefined; });
+    return this.devicesLoading;
+  }
+  private saveDevices(transports: MobileTransport[]): Promise<void> {
+    this.writeQueue = this.writeQueue.catch(() => undefined).then(async () => {
+      for (const transport of transports) {
+        const devices = transport === "relay" ? this.relayDevices : this.devices;
+        await writeMobileFile(devicePath(this.options.dataDirectory, transport), JSON.stringify(devices));
+        this.dirtyPairRollbacks.delete(transport);
+      }
+    });
+    return this.writeQueue;
+  }
+  private cleanup(): void {
+    if (this.dirtyPairRollbacks.size && !this.retryingPairRollbacks) {
+      const pending = [...this.dirtyPairRollbacks].filter((transport) => !this.isBlocked(transport));
+      if (pending.length) {
+        this.retryingPairRollbacks = true;
+        void this.saveDevices(pending).catch(() => undefined).finally(() => { this.retryingPairRollbacks = false; });
+      }
+    }
+    for (const [id, stream] of this.streams) {
+      if (!stream.wake && !stream.subscriber && this.now() - stream.touchedAt >= TERMINAL_IDLE_MS) this.closeStream(id);
+    }
+    for (const [key, record] of this.requests) if (record.completedAt !== undefined && this.now() - record.completedAt > 10 * 60_000) this.requests.delete(key);
+    for (const [key, attempt] of this.attempts) if (this.now() - attempt.at > 60_000) this.attempts.delete(key);
+  }
+  private async body(req: IncomingMessage): Promise<Record<string, unknown>> {
+    if (!req.headers["content-type"]?.startsWith("application/json")) throw new RequestError(415, "需要 JSON 请求");
+    // JSON can escape each byte of a quick edit as six characters (e.g. \\u0001).
+    const limit = req.url === "/v1/command" ? 6 * MOBILE_FILE_WRITE_BYTES + 32 * 1024 : 1_000_000;
+    const chunks: Buffer[] = []; let size = 0;
+    for await (const data of req) {
+      size += data.length;
+      if (size > limit) throw new RequestError(413, "请求过大");
+      chunks.push(data);
+    }
+    let parsed: Record<string, unknown>;
+    try { parsed = object(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
+    catch { throw new RequestError(400, "请求格式无效"); }
+    if (size > 1_000_000 && parsed.command !== "remote-file:write") throw new RequestError(413, "请求过大");
+    return parsed;
+  }
+  private authenticate(req: IncomingMessage, transport: MobileTransport): Device {
+    const authorization = req.headers.authorization;
+    if (!authorization?.startsWith("Bearer ") || authorization.length > 200) throw new RequestError(401, "请重新与 Mac 配对");
+    const tokenHash = hash(authorization.slice(7));
+    const now = this.now();
+    const matches = (candidate: Device) => candidate.expiresAt > now && same(candidate.hash, tokenHash);
+    const directDevice = transport !== "relay" && !this.isBlocked("tailscale") ? this.devices.find(matches) : undefined;
+    const relayOwner = req.socket instanceof MuxStreamSocket ? req.socket.metadata?.deviceId : undefined;
+    const device = directDevice ?? (this.options.relayFingerprint && !this.isBlocked("relay")
+      ? this.relayDevices.find((candidate) => candidate.identityScope === this.options.relayFingerprint
+        && (transport !== "relay" || relayOwner === candidate.id) && matches(candidate))
+      : undefined);
+    if (!device) throw new RequestError(401, "设备授权已失效，请重新配对");
+    return device;
+  }
+  private ownedStream(id: string, device: Device): TerminalStream {
+    this.requireActive(device);
+    const stream = this.streams.get(id);
+    if (!stream || stream.owner !== device.id) throw terminalAttachmentExpired();
+    stream.touchedAt = this.now(); return stream;
+  }
+  private async scopedFilePath(scope: ProjectScope, hostId: unknown, path: unknown): Promise<string> {
+    // This resolver runs on the Mac. An SSH host requires a scope-aware filesystem adapter.
+    if (typeof path !== "string" || path.length > 4096 || path.trim() !== path ||
+        !scope.workspace.hosts.some((host) => host.id === hostId && host.isLocal === true)) throw projectForbidden();
+    const roots = scope.roots.filter((root) => root.hostId === hostId && mobilePathWithin(root.path, path));
+    if (!roots.length) throw projectForbidden();
+    const canonical = await realpath(path).catch(() => undefined);
+    const canonicalRoots = await Promise.all(roots.map((root) => realpath(root.path).catch(() => undefined)));
+    if (!canonical || canonical.trim() !== canonical ||
+        !canonicalRoots.some((root) => root !== undefined && mobilePathWithin(root, canonical))) throw projectForbidden();
+    return canonical;
+  }
+  private async scopedCommandInput(scope: ProjectScope, command: string, value: unknown): Promise<unknown> {
+    if (!supportsScopedCommand(command)) throw projectForbidden();
+    const input = object(value);
+    const { sessions, tasks } = scope.workspace;
+    if (scopedSessionReads.has(command)) {
+      if (!sessions.some((session) => session.id === input.sessionId && session.hostID === input.hostId)) throw projectForbidden();
+      return input;
+    }
+    if (scopedFileReads.has(command)) {
+      return { ...input, path: await this.scopedFilePath(scope, input.hostId, input.path) };
+    }
+    if (command !== "mobile:task-create" && !tasks.some((task) => task.id === input.taskId)) throw projectForbidden();
+    if (command !== "mobile:task-read") {
+      // Both creation and edits must be attached to an authorized session after the change.
+      const task = object(input.task);
+      if (!sessions.some((session) => session.id === task.sessionId)) throw projectForbidden();
+    }
+    return input;
+  }
+  private openBinaryTerminalStream(req: IncomingMessage, res: ServerResponse, device: Device): void {
+    const { searchParams } = new URL(req.url!, this.url);
+    const id = text(searchParams.get("connectionID"));
+    const stream = this.ownedStream(id, device);
+    const rawCursor = searchParams.get("cursor");
+    let cursor = Number(rawCursor);
+    if (!rawCursor || !/^\d+$/u.test(rawCursor) || !Number.isSafeInteger(cursor) || cursor > stream.seq) {
+      throw new RequestError(400, "终端游标无效");
+    }
+    const relay = req.socket instanceof MuxStreamSocket;
+    const maxBytes = relay ? TERMINAL_RELAY_FRAME_BYTES : TERMINAL_DIRECT_FRAME_BYTES;
+    const resync = searchParams.get("resync") === "1";
+    let heartbeatDue = cursor === stream.seq;
+    let flushing = false;
+    let blocked = false;
+    let flushTimer: NodeJS.Timeout | undefined;
+
+    const onDrain = () => { blocked = false; void flush(); };
+    const write = async (type: TerminalFrameType, payload?: Buffer, flags?: number) => {
+      // One in-flight frame per stream. A replacement subscriber or revocation
+      // can win while libuv compresses a large viewport.
+      const frame = await terminalFrame(type, cursor, payload, flags);
+      if (res.destroyed || res.writableEnded || stream.subscriber !== subscriber) return;
+      this.requireActive(device);
+      if (!res.write(frame)) {
+        blocked = true;
+        res.once("drain", onDrain);
+      }
+    };
+    const flush = async () => {
+      if (blocked || flushing || res.destroyed || res.writableEnded) return;
+      flushing = true;
+      try {
+        this.requireActive(device);
+        stream.touchedAt = this.now();
+        while (!blocked && !res.destroyed && !res.writableEnded && stream.subscriber === subscriber) {
+          if (cursor < stream.discardedThrough) {
+            // Capture the cursor at the mirror's parser barrier and check for
+            // output that arrived during serialization on the next pass.
+            const snapshotBudget = relay ? TERMINAL_RELAY_RESET_BYTES : TERMINAL_RING_BYTES;
+            const snapshot = resync ? await this.mobileSnapshot(stream, snapshotBudget) : undefined;
+            if (res.destroyed || res.writableEnded) return;
+            this.requireActive(device);
+            if (!snapshot) {
+              await write(TerminalFrameType.GapError);
+              res.end();
+              return;
+            }
+            const { data } = snapshot;
+            cursor = snapshot.cursor;
+            // Keep the complete ANSI reset, including buffer modes and cursor
+            // placement. StreamMux splits a dense viewport across bounded writes.
+            await write(TerminalFrameType.Reset, Buffer.from(data, "utf8"), TERMINAL_FRAME_TRUNCATED);
+          } else if (cursor < stream.seq) {
+            const output = terminalOutputAfter(stream, cursor, maxBytes, true);
+            if (output.cursor === cursor) { res.destroy(); return; }
+            cursor = output.cursor;
+            await write(TerminalFrameType.Data, Buffer.from(output.data, "utf8"));
+          } else {
+            if (stream.exitCode !== undefined) {
+              const payload = Buffer.allocUnsafe(4);
+              payload.writeInt32BE(stream.exitCode);
+              await write(TerminalFrameType.Exit, payload);
+              res.end();
+            } else if (heartbeatDue) {
+              heartbeatDue = false;
+              await write(TerminalFrameType.Heartbeat);
+              if (cursor < stream.seq || stream.exitCode !== undefined) continue;
+            }
+            return;
+          }
+        }
+      } catch {
+        res.destroy();
+      } finally {
+        flushing = false;
+      }
+    };
+
+    const cleanup = () => {
+      clearTimeout(flushTimer);
+      clearInterval(heartbeat);
+      clearInterval(authorization);
+      res.off("drain", onDrain);
+      res.off("finish", cleanup);
+      res.off("close", cleanup);
+      if (stream.subscriber === subscriber) stream.subscriber = undefined;
+    };
+    const subscriber: TerminalSubscriber = {
+      schedule: () => {
+        if (flushTimer || blocked || flushing || res.destroyed || res.writableEnded) return;
+        flushTimer = setTimeout(() => { flushTimer = undefined; void flush(); }, TERMINAL_FLUSH_MS).unref();
+      },
+      end: () => { cleanup(); res.end(); },
+      destroy: () => { cleanup(); res.destroy(); },
+    };
+    const heartbeat = setInterval(() => { heartbeatDue = true; void flush(); }, TERMINAL_HEARTBEAT_MS).unref();
+    const authorization = setInterval(() => {
+      try { this.requireActive(device); stream.touchedAt = this.now(); }
+      catch { subscriber.destroy(); }
+    }, 1_000).unref();
+    res.once("finish", cleanup);
+    res.once("close", cleanup);
+    stream.subscriber?.end();
+    stream.subscriber = subscriber;
+    stream.wake?.();
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.flushHeaders();
+    void flush();
+  }
+  private resizeStream(stream: TerminalStream, columns: number, rows: number): void {
+    this.options.terminal.resize(stream.connectionId, columns, rows);
+    if (!stream.authority) this.terminalMirrors.resize(stream.connectionId, columns, rows);
+    stream.columns = columns;
+    stream.rows = rows;
+  }
+  private async openTerminal(device: Device, body: Record<string, unknown>) {
+    const input = { hostId: text(body.hostID), sessionId: text(body.sessionID), columns: dimension(body.columns), rows: dimension(body.rows) };
+    const attachmentId = body.attachmentId === undefined ? undefined : text(body.attachmentId, 128);
+    const { generation, lastCursor } = body;
+    if (generation !== undefined && (typeof generation !== "string" || generation.length > 128)) throw new RequestError(400, "字段无效");
+    if (lastCursor !== undefined && (!Number.isSafeInteger(lastCursor) || Number(lastCursor) < 0)) throw new RequestError(400, "终端游标无效");
+
+    // A retry identifies the same attachment by its target. Apply the caller's
+    // grid after resolving the receipt, including while the first open is pending.
+    const receipt = { requestId: body.requestId, route: "/v1/terminal/open", hostID: input.hostId, sessionID: input.sessionId };
+    // Replaying an in-flight or successful open is safe. A failed attach has
+    // no live stream to recover and must not poison subsequent retries.
+    const result = this.once(device, receipt, () => this.attachTerminal(device, input, attachmentId), true);
+    try {
+      return { columns: input.columns, rows: input.rows, receipt: await result as Awaited<ReturnType<MobileServer["attachTerminal"]>> };
+    } catch (error) {
+      if (error instanceof TerminalSessionEndedError) throw new RequestError(404, error.message, "terminal_session_missing");
+      throw error;
+    }
+  }
+  private async attachTerminal(device: Device, input: Parameters<MobileTerminal["open"]>[0], attachmentId: string | undefined) {
+    const hostGeneration = this.hostGenerations.get(input.hostId) ?? 0;
+    const attachmentKey = JSON.stringify([device.id, input.hostId, input.sessionId, this.generation, hostGeneration]);
+    let stream = [...this.streams.values()].find((candidate) => candidate.attachable && candidate.owner === device.id && candidate.exitCode === undefined
+      && candidate.hostId === input.hostId && candidate.sessionId === input.sessionId);
+    if (!stream) {
+      const opening = this.openingAttachments.get(attachmentKey);
+      if (opening) stream = await opening;
+    }
+
+    const reused = stream !== undefined;
+    if (!stream) {
+      // The mobile workspace reports both tmux and daemon sessions as tmux.
+      const workspace = this.options.snapshot() as { sessions?: Array<{ id: string; hostID: string; kind: string }> } | undefined;
+      const attachable = workspace?.sessions?.some((session) =>
+        session.id === input.sessionId && session.hostID === input.hostId && session.kind === "tmux") ?? false;
+      const opening = this.openTerminalStream(device, input, { attachmentId, attachable });
+      if (attachable) this.openingAttachments.set(attachmentKey, opening);
+      try { stream = await opening; }
+      finally { if (attachable) this.openingAttachments.delete(attachmentKey); }
+    }
+    return { connectionId: stream.connectionId, transport: stream.transport, attachmentId: stream.attachmentId, generation: stream.generation, reused };
+  }
+  private async openTerminalStream(device: Device, input: Parameters<MobileTerminal["open"]>[0], attachment: { attachmentId?: string; attachable: boolean }): Promise<TerminalStream> {
+    const generation = this.generation;
+    const hostGeneration = this.hostGenerations.get(input.hostId) ?? 0;
+    const pending = this.opening.get(device.id) ?? 0;
+    const owned = [...this.streams.values()].filter((stream) => stream.owner === device.id);
+    if (pending + owned.length >= MAX_TERMINALS_PER_DEVICE) {
+      const oldestIdle = owned.filter((stream) => !stream.wake && !stream.subscriber && (stream.hostId !== input.hostId || stream.sessionId !== input.sessionId))
+        .sort((a, b) => a.touchedAt - b.touchedAt)[0];
+      if (!oldestIdle) throw new RequestError(429, `最多同时打开 ${MAX_TERMINALS_PER_DEVICE} 个手机终端`);
+      this.closeStream(oldestIdle.connectionId);
+    }
+    this.opening.set(device.id, pending + 1);
+    try {
+      const result = await this.options.terminal.open(input);
+      if (generation !== this.generation || hostGeneration !== (this.hostGenerations.get(input.hostId) ?? 0) || !this.isAuthorized(device)) {
+        this.options.terminal.close(result.connectionId); throw new RequestError(401, "设备授权已失效，请重新配对");
+      }
+      const stream: TerminalStream = {
+        ...result, ...input, owner: device.id, attachable: attachment.attachable, relay: "identityScope" in device,
+        attachmentId: attachment.attachmentId ?? randomUUID(), generation: randomUUID(),
+        initial: [], chunks: [], seq: 0, bytes: 0, discardedThrough: 0, touchedAt: this.now(),
+      };
+      this.streams.set(result.connectionId, stream);
+      this.bindTerminalScreen(stream, true);
+      this.options.terminalActivity?.(input.sessionId, "open");
+      try { this.options.terminal.ready(result.connectionId); }
+      catch (error) { this.closeStream(result.connectionId); throw error; }
+      return stream;
+    } finally { this.opening.set(device.id, (this.opening.get(device.id) ?? 1) - 1); }
+  }
+  private shellEvent(event: TerminalShellEvent): void {
+    const stream = this.streams.get(event.connectionId);
+    if (!stream) return;
+    if (event.kind === "bell") {
+      this.options.terminalActivity?.(stream.sessionId, "bell");
+      void this.options.notifications?.notifyTerminal(stream.hostId, stream.sessionId, "bell");
+    } else if (event.kind === "command-end" && (event.durationMs ?? 0) >= 10_000) {
+      void this.options.notifications?.notifyTerminal(stream.hostId, stream.sessionId, "long-command");
+    }
+  }
+
+  private bindTerminalScreen(stream: TerminalStream, opening = false): void {
+    const { connectionId } = stream;
+    const authority = this.options.terminal.authorityScreen?.(connectionId);
+    if (!opening && authority === stream.authority) return;
+    stream.unsubscribeShell?.();
+    stream.authority = authority;
+    stream.unsubscribeShell = undefined;
+    if (authority) {
+      this.terminalMirrors.close(connectionId);
+      stream.unsubscribeShell = authority.onShellEvent((event) => this.shellEvent({ ...event, connectionId }));
+    } else {
+      this.terminalMirrors.open(connectionId, stream.columns, stream.rows, 250);
+    }
+  }
+
+  private async mobileSnapshot(stream: TerminalStream, maxBytes: number) {
+    const { connectionId, authority } = stream;
+    if (!authority) {
+      const cursor = stream.seq;
+      const data = await this.terminalMirrors.mobileSnapshot(connectionId, maxBytes).catch(() => undefined);
+      return data === undefined ? undefined : { cursor, data };
+    }
+    // The daemon's attach marker, not the start or completion of the RPC,
+    // identifies which mobile deltas are already present in the snapshot.
+    for (const history of [250, 0]) {
+      let cursor: number | undefined;
+      const result = await authority.captureViewport(false, () => { cursor = stream.seq; }, history).catch(() => undefined);
+      if (!result || cursor === undefined || stream.authority !== authority || this.streams.get(connectionId) !== stream) return;
+      const data = snapshotText(result.snapshot);
+      if (Buffer.byteLength(data) <= maxBytes) return { cursor, data };
+      if (history === 0) {
+        // Only exceptionally dense screens need the mirror's bounded text fallback.
+        const temporary = new TerminalMirrors();
+        try {
+          temporary.open(connectionId, result.snapshot.cols, result.snapshot.rows, 0);
+          temporary.write(connectionId, data);
+          const bounded = await temporary.mobileSnapshot(connectionId, maxBytes);
+          if (bounded !== undefined) return { cursor, data: bounded };
+        } finally { temporary.dispose(); }
+      }
+    }
+  }
+
+  private async terminalOpenSnapshot(stream: TerminalStream, device: Device) {
+    const { connectionId } = stream;
+    const snapshot = await this.mobileSnapshot(stream, TERMINAL_RING_BYTES);
+    this.ownedStream(connectionId, device);
+    if (snapshot) {
+      const { cursor, data } = snapshot;
+      return { cursor, data, reset: true, truncated: false, exitCode: cursor === stream.seq ? stream.exitCode : undefined };
+    }
+    if (stream.discardedThrough === 0) return { ...terminalOutputAfter(stream, 0), reset: true, truncated: false };
+    throw new RequestError(409, "终端输出已更新，请重新连接", "terminal_output_gap");
+  }
+  private requireActive(device: Device): void {
+    if (!this.isAuthorized(device)) throw new RequestError(401, "设备授权已失效，请重新配对");
+  }
+  private isAuthorized(device: Device): boolean {
+    if (!this.active || device.expiresAt <= this.now()) return false;
+    return "identityScope" in device
+      ? !this.isBlocked("relay") && device.identityScope === this.options.relayFingerprint && this.relayDevices.includes(device as RelayDevice)
+      : !this.isBlocked("tailscale") && this.devices.includes(device);
+  }
+  private openEventStream(res: ServerResponse, device: Device): void {
+    this.requireActive(device);
+    const owned = [...this.eventStreams].filter(([, owner]) => owner.id === device.id);
+    if (owned.length >= MAX_EVENT_STREAMS_PER_DEVICE) this.closeEventStream(owned[0]![0]);
+    this.eventStreams.set(res, device);
+    res.once("close", () => this.eventStreams.delete(res));
+    res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+    res.flushHeaders();
+    res.write(JSON.stringify({ type: "hello", ts: this.now() }) + "\n");
+  }
+  private closeEventStream(res: ServerResponse): void {
+    this.eventStreams.delete(res);
+    res.destroy();
+  }
+  private closeEventStreams(deviceId?: string): void {
+    for (const [res, device] of this.eventStreams) if (!deviceId || device.id === deviceId) this.closeEventStream(res);
+  }
+  private queueEvent(event: MobilePushEvent): void {
+    if (!this.active || !this.eventStreams.size) return;
+    const key = event.type === "daily-chat" && event.chatId ? `daily-chat:${event.chatId}` : event.type;
+    this.pendingEvents.set(key, event);
+    this.eventFlush ??= setTimeout(() => {
+      this.eventFlush = undefined;
+      for (const event of this.pendingEvents.values()) this.broadcastEvent(event);
+      this.pendingEvents.clear();
+    }, 50).unref();
+  }
+  private broadcastEvent(event: MobilePushEvent | { type: "ping"; ts: number }): void {
+    const line = JSON.stringify(event) + "\n";
+    for (const [res, device] of this.eventStreams) {
+      // A stalled client can reconnect and fetch current snapshots.
+      if (!this.isAuthorized(device) || !res.write(line)) this.closeEventStream(res);
+    }
+  }
+  /** Incoming bodies can stop between chunks indefinitely. Authorization must
+   * still end their receive phase, without waiting for another byte to arrive.
+   * Once the body ends, existing dispatch/response checks govern the operation;
+   * this does not cancel or roll back work already handed to a host/provider.
+   */
+  private watchIncomingBody(req: IncomingMessage, device: Device): () => void {
+    this.requireActive(device);
+    this.incomingBodies.set(req, device.id);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      clearInterval(expiry); this.incomingBodies.delete(req);
+      req.removeListener("end", release); req.removeListener("close", release);
+      req.removeListener("error", release);
+    };
+    const expiry = setInterval(() => {
+      try { this.requireActive(device); }
+      catch { req.destroy(); }
+    }, 1_000);
+    expiry.unref();
+    req.once("end", release); req.once("close", release); req.once("error", release);
+    return release;
+  }
+  private waitForWrite(result: Promise<unknown>): Promise<unknown> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([result, new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new RequestError(504, "操作仍在处理，请用相同操作编号重试", "operation_pending")),
+        this.options.requestWaitMs ?? DEFAULT_WRITE_WAIT_MS);
+    })]).finally(() => clearTimeout(timer));
+  }
+  private once(device: Device, body: Record<string, unknown>, run: () => Promise<unknown>, retryFailure = false): Promise<unknown> {
+    const requestId = text(body.requestId, 100);
+    const key = `${device.id}:${requestId}`; const fingerprint = requestFingerprint(body);
+    const previous = this.requests.get(key);
+    if (previous) {
+      if (previous.fingerprint !== fingerprint) throw new RequestError(409, "操作编号已用于其他请求");
+      return this.waitForWrite(previous.result);
+    }
+    if (this.requests.size >= 10_000 || [...this.requests.values()].filter((record) => record.completedAt === undefined).length >= MAX_PENDING_WRITES) {
+      throw new RequestError(429, "操作过于频繁，请稍后重试");
+    }
+    this.requireActive(device);
+    const result = run();
+    const record: { fingerprint: string; result: Promise<unknown>; completedAt?: number } = { fingerprint, result };
+    this.requests.set(key, record);
+    // Never evict an unfinished write: the remote operation might still commit,
+    // and a replay of its request ID must not execute it twice. The HTTP caller
+    // times out independently while the bounded receipt waits for its real end.
+    void result.then(() => { record.completedAt = this.now(); }, () => {
+      record.completedAt = this.now();
+      if (retryFailure && this.requests.get(key) === record) this.requests.delete(key);
+    });
+    return this.waitForWrite(result);
+  }
+  private async pairRequest(req: IncomingMessage, res: ServerResponse, transport: MobileTransport): Promise<void> {
+    const metadata = req.socket instanceof MuxStreamSocket ? req.socket.metadata : undefined;
+    const address = metadata?.connectionId ?? req.socket.remoteAddress ?? "unknown";
+    const now = this.now();
+    const withinWindow = (attempt?: { count: number; at: number }) => attempt && now - attempt.at < 60_000 ? attempt : { count: 0, at: now };
+    const attempt = withinWindow(this.attempts.get(address));
+    const global = withinWindow(this.globalAttempts);
+    if (attempt.count >= 8 || global.count >= 12) throw new RequestError(429, "配对尝试过多，请稍后再试");
+    this.attempts.set(address, { ...attempt, count: attempt.count + 1 });
+    this.globalAttempts = { ...global, count: global.count + 1 };
+    const epoch = this.authEpoch;
+    const body = await this.body(req);
+    const code = text(body.code, 100); const name = text(body.name, 80);
+    const relay = transport === "relay";
+    const pairing = relay ? this.relayPairing : this.pairing;
+    if (epoch !== this.authEpoch || !this.active || this.isBlocked(transport) || !pairing || pairing.expiresAt <= this.now() ||
+        ("used" in pairing && pairing.used) || !same(pairing.hash, hash(code)) ||
+        (relay && metadata?.deviceId !== "pairing")) {
+      throw new RequestError(401, "配对信息无效或已过期，请在 Mac 生成新的配对信息");
+    }
+    if ("used" in pairing) pairing.used = true;
+    else this.pairing = undefined;
+    const token = secret();
+    const device = { id: randomUUID(), name, hash: hash(token), expiresAt: this.now() + 90 * 24 * 60 * 60_000, ...pairing.permissions };
+    const access = relay ? secret() : undefined;
+    const relayDevice = access && this.options.relayFingerprint
+      ? { ...device, relayAccessHash: hash(access), identityScope: this.options.relayFingerprint } : undefined;
+    if (relay && !relayDevice) throw new RequestError(503, "中继尚未连接");
+    if (relayDevice) { this.pendingRelayDevices.add(relayDevice); this.relayDevices.push(relayDevice); }
+    else this.devices.push(device);
+    const clearPairing = () => {
+      if (relay && this.relayPairing === pairing) {
+        this.relayPairing = undefined;
+        void this.syncRelay().catch(() => undefined);
+      }
+    };
+    try {
+      await this.saveDevices([transport]);
+      if (relayDevice) { this.pendingRelayDevices.delete(relayDevice); await this.syncRelay(true); }
+      if (epoch !== this.authEpoch || !this.isAuthorized(relayDevice ?? device) || res.destroyed) throw new RequestError(401, "配对信息已失效");
+      res.once("finish", clearPairing);
+      res.once("close", clearPairing);
+      await this.reply(res, { token, deviceId: device.id, name: this.options.name, protocol: MOBILE_PROTOCOL, expiresAt: device.expiresAt / 1000,
+        ...(relayDevice ? { relayAccessToken: access, macFingerprint: relayDevice.identityScope } : {}) }, req);
+    } catch (error) {
+      this.devices = this.devices.filter((d) => d !== device);
+      this.relayDevices = this.relayDevices.filter((d) => d !== relayDevice);
+      if (relayDevice) this.pendingRelayDevices.delete(relayDevice);
+      clearPairing();
+      try { await this.saveDevices([transport]); }
+      catch {
+        this.dirtyPairRollbacks.add(transport);
+        console.warn("手机配对回滚未能保存，将重试清理");
+      }
+      throw error;
+    }
+  }
+  private async handle(req: IncomingMessage, res: ServerResponse, transport: MobileTransport): Promise<void> {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const reply = (value: unknown) => this.reply(res, value, req);
+    let authenticatedDevice: Device | undefined;
+    let releaseIncomingBody: (() => void) | undefined;
+    try {
+      const guest = guestRequestKind(req.url);
+      // The browser viewer uses same-origin requests. Device APIs remain native-only.
+      const origin = req.headers.origin;
+      if (origin !== undefined && (guest !== "token" || origin !== `https://${req.headers.host}`)) {
+        throw new RequestError(403, "仅允许已配对的原生客户端或同源访客页面");
+      }
+      const blocked = this.isBlocked(transport) && (transport === "relay" || !this.options.relayFingerprint || this.isBlocked("relay"));
+      if (!this.active || blocked) throw new RequestError(503, "手机连接未就绪");
+      if (transport === "relay" && (!(req.socket instanceof MuxStreamSocket) || !req.socket.metadata?.deviceId)) {
+        throw new RequestError(401, "中继连接缺少设备授权");
+      }
+      if (req.method === "GET" && req.url === "/v1/health") return await reply({ protocol: MOBILE_PROTOCOL });
+      if (req.method === "POST" && req.url === "/v1/pair") {
+        if (this.isBlocked(transport)) throw new RequestError(503, "手机连接未就绪");
+        const pairing = this.pairRequest(req, res, transport);
+        this.pendingPairs.add(pairing);
+        try { await pairing; } finally { this.pendingPairs.delete(pairing); }
+        return;
+      }
+      const device = guest === "token" ? undefined : this.authenticate(req, transport);
+      if (device) {
+        authenticatedDevice = device;
+        if (transport !== "relay") {
+          const socket = req.socket;
+          if (!this.directSockets.has(socket)) socket.once("close", () => this.directSockets.delete(socket));
+          this.directSockets.set(socket, device.id);
+        }
+        if (req.method === "GET" && req.url === "/v1/events") {
+          // The shared stream carries unscoped workspace and chat activity.
+          if (projectRestricted(device)) throw projectForbidden();
+          return this.openEventStream(res, device);
+        }
+        this.inFlight.set(res, { req, device });
+        const release = () => { this.inFlight.delete(res); };
+        res.once("finish", release);
+        res.once("close", release);
+      }
+      if (guest) {
+        // Link management uses the workspace-wide guest link store.
+        if (device && projectRestricted(device)) throw projectForbidden();
+        if (this.pendingGuestRequests.size >= MAX_PENDING_GUEST_REQUESTS) throw new RequestError(429, "访客请求过多，请稍后再试");
+        if (device && req.method === "POST") releaseIncomingBody = this.watchIncomingBody(req, device);
+        const request = handleGuestLinksRequest(req, res, {
+          manager: this.guestLinks,
+          isAuthenticatedDevice: device !== undefined,
+          isReadOnly: device?.accessMode === "read-only",
+          isDeviceActive: device && (() => this.isAuthorized(device)),
+          isServerActive: () => this.active && !res.destroyed,
+          shareOrigin: device && "identityScope" in device ? this.httpsURL ?? null : undefined,
+        });
+        this.pendingGuestRequests.add(request);
+        try {
+          if (await request) return;
+        } finally { this.pendingGuestRequests.delete(request); }
+        throw new RequestError(404, "接口不存在");
+      }
+      if (!device) throw new RequestError(401, "请重新与 Mac 配对");
+      if (req.method === "POST" && req.url !== "/v1/command" && req.url !== "/v1/notifications/status") {
+        if (device.accessMode === "read-only") throw readOnlyForbidden();
+        if (projectRestricted(device) && req.url?.split("?", 1)[0] !== "/v1/files/upload") throw projectForbidden();
+      }
+      if (req.method === "GET" && (req.url === "/v1/terminal/stream" || req.url?.startsWith("/v1/terminal/stream?"))) {
+        if (device.accessMode === "read-only") throw readOnlyForbidden();
+        if (projectRestricted(device)) throw projectForbidden();
+        return this.openBinaryTerminalStream(req, res, device);
+      }
+      if (req.method === "POST") releaseIncomingBody = this.watchIncomingBody(req, device);
+      if (req.url === "/v1/voice/import" && req.method === "POST") return await this.importVoice(req, res, device);
+      if (req.url?.startsWith("/v1/files/")) return await this.transfer(req, res, device);
+      if (req.method === "GET" && (req.url === "/v1/simulator/stream" || req.url?.startsWith("/v1/simulator/stream?"))) {
+        if (device.accessMode === "read-only") throw readOnlyForbidden();
+        if (projectRestricted(device)) throw projectForbidden();
+        const simulator = this.options.simulators;
+        if (!simulator) throw new RequestError(404, "当前 Mac 不支持模拟器画面");
+        if (req.socket instanceof MuxStreamSocket && req.socket.metadata?.kind !== "video") {
+          throw new RequestError(400, "模拟器画面需要独立视频通道");
+        }
+        this.requireActive(device);
+        const { searchParams } = new URL(req.url, this.url);
+        const simulatorID = text(searchParams.get("simulatorID"));
+        const codec = searchParams.get("codec") ?? "h264";
+        if (codec !== "h264" && codec !== "mjpeg") throw new RequestError(400, "模拟器画面编码无效");
+        simulator.stream(device.id, simulatorID, codec, res);
+        const expiry = setInterval(() => {
+          try { this.requireActive(device); }
+          catch { res.destroy(); }
+        }, 1_000);
+        expiry.unref();
+        res.once("close", () => clearInterval(expiry));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/snapshot") return await this.replySnapshot(req, res, device);
+      if (req.method !== "POST") throw new RequestError(404, "接口不存在");
+      const body = await this.body(req);
+      this.requireActive(device);
+      if (req.url?.startsWith("/v1/preview/") && this.options.previews) {
+        const preview = this.options.previews;
+        const result = req.url === "/v1/preview/open" ? await this.once(device, body, () => preview.open(device.id, body))
+          : req.url === "/v1/preview/connect" ? await this.once(device, body, () => preview.connection(device.id, body))
+          : req.url === "/v1/preview/write" ? await preview.write(device.id, body)
+          : req.url === "/v1/preview/poll" ? await this.pollPreview(preview, device.id, body, res)
+          : req.url === "/v1/preview/close" ? preview.close(device.id, body)
+          : req.url === "/v1/preview/keepalive" ? preview.keepalive(device.id, body)
+          : (() => { throw new RequestError(404, "预览接口不存在"); })();
+        this.requireActive(device);
+        return await reply(result);
+      }
+      if (req.url?.startsWith("/v1/simulator/") && this.options.simulators) {
+        const simulator = this.options.simulators;
+        let result: unknown;
+        if (req.url === "/v1/simulator/list") result = await simulator.list();
+        else if (req.url === "/v1/simulator/open") result = await this.once(device, body, () =>
+          simulator.open(device.id, body, transport === "relay" ? "relay" : "default"));
+        else if (req.url === "/v1/simulator/keepalive") result = simulator.keepalive(device.id, body);
+        else if (req.url === "/v1/simulator/close") result = simulator.close(device.id, body);
+        else if (req.url === "/v1/simulator/input") result = typeof body.requestId === "string"
+          ? await this.once(device, body, () => simulator.input(device.id, body)) : await simulator.input(device.id, body);
+        else throw new Error("未知模拟器操作");
+        this.requireActive(device); return await reply(result);
+      }
+      if (req.url === "/v1/notifications/status") {
+        const status = restricted(device) ? undefined : this.options.notifications?.status();
+        return await reply(status ?? { configured: false });
+      }
+      if (req.url === "/v1/notifications/register" && this.options.notifications) {
+        const macFingerprint = "identityScope" in device ? device.identityScope : this.fingerprint;
+        const result = await this.options.notifications.register(device.id, { ...body, macFingerprint });
+        this.requireActive(device);
+        return await reply(result);
+      }
+      if (req.url === "/v1/notifications/remove" && this.options.notifications) {
+        await this.options.notifications.revoke(device.id);
+        return await reply({ removed: true });
+      }
+      if (req.url === "/v1/command") {
+        const command = text(body.command, 80);
+        if (!mobileCommands.has(command)) throw new RequestError(404, "当前 Mac 版本不支持这项操作");
+        if (device.accessMode === "read-only" && !mobileReadCommands.has(command)) throw readOnlyForbidden();
+        const scope = this.projectScope(device);
+        const commandInput = scope ? await this.scopedCommandInput(scope, command, body.input) : body.input;
+        const run = this.options.commands.get(command);
+        if (!run) throw new RequestError(404, "当前 Mac 版本不支持这项操作");
+        // Uploading Mac filesystem paths is never a mobile file-transfer API.
+        // Durable creation keeps the request quota and concurrent coalescing,
+        // but its store receipt makes failures safe to retry immediately.
+        let result: unknown;
+        if (command === "mobile:bot-create" || command === "mobile:task-create" || command === "mobile:discussion-create" || command === "mobile:discussion-create-project" || command === "mobile:discussion-queue-update" || command === "mobile:discussion-queue-add") {
+          const input = object(commandInput); const operationId = text(input.operationId, 36);
+          if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu.test(operationId)) throw new RequestError(400, "操作编号无效");
+          const payload = command === "mobile:bot-create" ? { draft: object(input.draft) }
+            : command === "mobile:task-create" ? { task: object(input.task) }
+            : command === "mobile:discussion-create-project" ? { projectPath: input.projectPath }
+            : command === "mobile:discussion-queue-add" ? { id: input.id, text: input.text, backend: input.backend }
+            : command === "mobile:discussion-queue-update" ? { id: input.id, itemId: input.itemId, revision: input.revision, action: input.action, ...(input.text !== undefined ? { text: input.text } : {}) }
+            : { source: input.source };
+          result = await this.once(device, body, async () => run({ ...payload, operationKey: hash(`${device.id}:${operationId.toLowerCase()}`) }), true);
+        } else if (mobileReadCommands.has(command)) {
+          this.requireActive(device);
+          const read = () => command === "mobile:diagnostics" ? run(commandInput, this.capabilities(device)) : run(commandInput);
+          result = command === dailyChatChannels.snapshot ? await withMobileDailyChatSnapshotOptions(commandInput, read) : await read();
+          // Also support registries that still call the Bot snapshot handler without input.
+          if (command === "mobile:bot-snapshot" && result && typeof result === "object" && "snapshotVersion" in result) {
+            result = unchangedBotSnapshot(commandInput, result.snapshotVersion) ?? result;
+          }
+        } else result = await this.once(device, body, async () => run(commandInput));
+        // A long-running command may outlive revocation or token expiry. Its
+        // side effects cannot be undone here, but its data must stay on the Mac.
+        this.requireActive(device);
+        return await reply({ result: publicResult(result) ?? null, ...this.workspaceResponse(device) });
+      }
+      if (req.url === "/v1/terminal/open") {
+        const { columns, rows, receipt: { reused, ...attachment } } = await this.openTerminal(device, body);
+        const stream = this.ownedStream(attachment.connectionId, device);
+        if (stream.generation !== attachment.generation) throw terminalAttachmentExpired();
+        if (stream.columns !== columns || stream.rows !== rows) this.resizeStream(stream, columns, rows);
+        const maxBytes = req.socket instanceof MuxStreamSocket ? TERMINAL_RELAY_OPEN_BYTES : TERMINAL_DIRECT_OPEN_BYTES;
+        // Keep terminal output out of request receipts. The live stream holds the replay buffer and mirror.
+        if (reused) {
+          const { lastCursor } = body;
+          if (body.generation === stream.generation && typeof lastCursor === "number"
+            && lastCursor >= stream.discardedThrough && lastCursor <= stream.seq) {
+            return await reply({ ...attachment, resumed: true,
+              initialOutput: capTerminalOpenOutput({ ...terminalOutputAfter(stream, lastCursor), reset: false, truncated: false }, maxBytes),
+            });
+          }
+          const initialOutput = await this.terminalOpenSnapshot(stream, device);
+          return await reply({ ...attachment, resumed: false, initialOutput: capTerminalOpenOutput(initialOutput, maxBytes) });
+        }
+        if (body.initialOutput === 1 && stream.discardedThrough === 0 && (stream.seq > 0 || stream.exitCode !== undefined)) {
+          return await reply({ ...attachment, resumed: false, initialOutput: capTerminalOpenOutput(terminalOutputAfter(stream, 0), maxBytes) });
+        }
+        return await reply({ ...attachment, resumed: false });
+      }
+      if (req.url === "/v1/terminal/discussion-create") {
+        const create = this.options.terminalDiscussionOnce;
+        if (!create) throw new RequestError(404, "请先更新 Mac 手机连接服务，再新建终端讨论。");
+        const id = text(body.connectionID); const operationID = text(body.operationId, 36);
+        if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu.test(operationID)) throw new RequestError(400, "创建编号无效");
+        const source = { hostId: text(body.hostID), sessionId: text(body.sessionID) };
+        let original: TerminalStream | undefined;
+        const result = await this.once(device, body, () => create(source, id, hash(`${device.id}:${operationID.toLowerCase()}`), () => {
+          const stream = original ?? this.ownedStream(id, device);
+          if (stream.hostId !== source.hostId || stream.sessionId !== source.sessionId) throw new RequestError(409, "原终端来源不匹配，不能替换关联会话。");
+          original = stream;
+          const screen = stream.screen;
+          if (!screen) return undefined;
+          return { text: screen.text, capturedAt: new Date(screen.receivedAt).toISOString(), available: this.isAuthorized(device)
+            && this.streams.get(id) === stream
+            && stream.exitCode === undefined && screen.atBottom && screen.cursor === stream.seq && this.now() - screen.receivedAt < 5_000 };
+        }), true);
+        this.requireActive(device);
+        return await reply({ result: publicResult(result), ...this.workspaceResponse(device) });
+      }
+      if (req.url?.startsWith("/v1/terminal/")) {
+        const id = text(body.connectionID); const stream = this.ownedStream(id, device);
+        switch (req.url) {
+          case "/v1/terminal/screen": {
+            if (!this.options.terminalDiscussion) throw new RequestError(404, "当前 Mac 不支持手机终端上下文");
+            if (typeof body.text !== "string" || body.text.length > 16_000 || /[\u0000-\u0008\u000b-\u001f\u007f]/u.test(body.text)
+              || typeof body.atBottom !== "boolean" || !Number.isSafeInteger(body.cursor) || Number(body.cursor) < stream.discardedThrough || Number(body.cursor) > stream.seq
+              || !Number.isSafeInteger(body.revision) || Number(body.revision) < 1) throw new RequestError(400, "终端屏幕格式无效");
+            if (stream.exitCode !== undefined || (stream.screen && (Number(body.revision) <= stream.screen.revision || Number(body.cursor) < stream.screen.cursor))) throw new RequestError(409, "终端屏幕已过期");
+            stream.screen = { text: body.text, atBottom: body.atBottom, cursor: Number(body.cursor), revision: Number(body.revision), receivedAt: this.now() };
+            break;
+          }
+          case "/v1/terminal/discussion": {
+            const create = this.options.terminalDiscussion;
+            if (!create) throw new RequestError(404, "当前 Mac 不支持手机终端上下文");
+            const screen = (): PhoneTerminalScreen | undefined => {
+              const value = stream.screen;
+              if (!value) return undefined;
+              return { text: value.text, capturedAt: new Date(value.receivedAt).toISOString(),
+                available: this.isAuthorized(device) && this.streams.get(id) === stream
+                  && stream.exitCode === undefined && value.atBottom && value.cursor === stream.seq && this.now() - value.receivedAt < 5_000 };
+            };
+            if (!screen()?.available) throw new RequestError(409, "请等待终端同步并滚动到最新输出后再新建讨论。");
+            const result = await this.once(device, body, () => create({ hostId: stream.hostId, sessionId: stream.sessionId }, screen));
+            this.requireActive(device);
+            return await reply({ result: publicResult(result) });
+          }
+          case "/v1/terminal/poll": {
+            const cursor = body.cursor;
+            if (!Number.isSafeInteger(cursor) || Number(cursor) < 0 || Number(cursor) > stream.seq) throw new RequestError(400, "终端游标无效");
+            if (cursor === stream.seq && stream.exitCode === undefined) {
+              if (body.immediate === 1 || body.immediate === true) {
+                return await reply({ cursor: stream.seq, data: "", reset: false, truncated: false });
+              }
+              if (res.destroyed) return;
+              await new Promise<void>((resolve) => {
+                stream.wake?.();
+                const finish = (): void => { clearTimeout(timer); res.removeListener("close", finish); if (stream.wake === finish) stream.wake = undefined; resolve(); };
+                const timer = setTimeout(finish, 20_000); stream.wake = finish; res.once("close", finish);
+              });
+            }
+            this.ownedStream(id, device);
+            const relay = req.socket instanceof MuxStreamSocket;
+            if (Number(cursor) < stream.discardedThrough) {
+              const supportsResync = body.resync === 1;
+              if (supportsResync || cursor === 0) {
+                const snapshot = await this.mobileSnapshot(stream, TERMINAL_RING_BYTES);
+                this.ownedStream(id, device);
+                if (snapshot) {
+                  const { cursor: cut, data } = snapshot;
+                  const prefix = supportsResync ? "" : "\x18\x1bc";
+                  const tail = relay ? jsonStringTail(data, TERMINAL_RELAY_POLL_BYTES - (jsonStringBytes(prefix) - 2)) : data;
+                  return await reply({
+                    cursor: cut, data: prefix + tail,
+                    reset: true, truncated: true, exitCode: cut === stream.seq ? stream.exitCode : undefined,
+                  });
+                }
+              }
+              throw new RequestError(409, "终端输出已更新，请重新连接", "terminal_output_gap");
+            }
+            return await reply(terminalOutputAfter(stream, Number(cursor), relay ? TERMINAL_RELAY_POLL_BYTES : undefined));
+          }
+          case "/v1/terminal/write":
+            if (typeof body.data !== "string" || !body.data.length || body.data.length > 64_000) throw new RequestError(400, "终端输入无效");
+            await this.once(device, body, async () => {
+              this.options.terminal.write(id, body.data as string);
+              if (/[\r\n]/u.test(body.data as string)) this.options.terminalActivity?.(stream.sessionId, "input");
+            }); break;
+          case "/v1/terminal/resize": {
+            const columns = dimension(body.columns), rows = dimension(body.rows);
+            this.resizeStream(stream, columns, rows);
+            break;
+          }
+          case "/v1/terminal/close": this.closeStream(id); break;
+          default: throw new RequestError(404, "接口不存在");
+        }
+        this.requireActive(device);
+        return await reply({ ok: true });
+      }
+      throw new RequestError(404, "接口不存在");
+    } catch (error) {
+      if (!res.destroyed && !res.writableEnded) {
+        // Late failures can contain paths or provider details as well. Report
+        // only the authorization failure to a device that no longer has access.
+        let failure = error;
+        if (authenticatedDevice) {
+          try { this.requireActive(authenticatedDevice); }
+          catch (authorizationError) { failure = authorizationError; }
+        }
+        if (res.headersSent) { res.destroy(); return; }
+        if (!req.complete) { res.setHeader("Connection", "close"); res.shouldKeepAlive = false; }
+        res.statusCode = failure instanceof RequestError || failure instanceof MobileThreadRequestError ? failure.status
+          : failure instanceof MobileFileConflictError ? 409 : 400;
+        await reply({ error: failure instanceof Error ? failure.message.slice(0, 500) : "操作失败",
+          code: failure instanceof RequestError || failure instanceof MobileFileConflictError || failure instanceof MobileThreadRequestError
+            ? failure.code : undefined });
+      }
+    } finally { releaseIncomingBody?.(); }
+  }
+  private async replySnapshot(req: IncomingMessage, res: ServerResponse, device: Device): Promise<void> {
+    const directEndpoints = projectRestricted(device) ? [] : this.directEndpoints();
+    const { workspace, sync } = this.workspaceResponse(device, false);
+    const envelope = {
+      sync, name: this.options.name, version: this.options.version,
+      protocol: MOBILE_PROTOCOL, capabilities: this.capabilities(device),
+      ...(directEndpoints.length ? { directEndpoints } : {}),
+    };
+    // Always reapply permissions and project resolution before considering a match. Only the
+    // workspace prefix is reusable. The small suffix includes the current global response stamp.
+    if (!this.encodedWorkspace?.matches(device, workspace)) this.encodedWorkspace = new EncodedWorkspace(device, workspace);
+    const encoded = this.encodedWorkspace;
+    const validators = req.headers["if-none-match"];
+    // A 304 leaves the current stamp intact. Every full workspace response advances it.
+    if (validators && sync.revision > 0) {
+      const etag = encoded.etag(JSON.stringify(envelope).slice(1));
+      if (validators.split(",").some((tag) => tag.trim().replace(/^W\//u, "") === etag)) {
+        res.statusCode = 304;
+        res.setHeader("ETag", etag);
+        res.setHeader("Vary", "Accept-Encoding");
+        res.removeHeader("Content-Type");
+        res.end();
+        return;
+      }
+    }
+    sync.revision = ++this.workspaceRevision;
+    const suffix = JSON.stringify(envelope).slice(1);
+    const body = Buffer.from(encoded.prefix + suffix, "utf8");
+    res.setHeader("ETag", encoded.etag(suffix));
+    await this.replyJson(req, res, body);
+  }
+
+  private async reply(res: ServerResponse, value: unknown, req: IncomingMessage): Promise<void> {
+    if (res.destroyed || res.writableEnded) return;
+    await this.replyJson(req, res, Buffer.from(JSON.stringify(value) ?? "", "utf8"));
+  }
+
+  private async replyJson(req: IncomingMessage, res: ServerResponse, body: Buffer): Promise<void> {
+    const path = req.url?.split("?", 1)[0];
+    if (path !== "/v1/files/download" && path !== "/v1/simulator/stream" && path !== "/v1/terminal/stream") {
+      res.setHeader("Vary", "Accept-Encoding");
+      if (body.length >= 1024 && acceptsGzip(req.headers["accept-encoding"])) {
+        const compressed = await compressJson(body, { level: 3 }).catch(() => body);
+        if (res.destroyed || res.writableEnded) return;
+        // Compression can outlast the request's authorization. Error replies
+        // must still be able to report expiry to the client.
+        const owner = this.inFlight.get(res);
+        if (owner && res.statusCode < 400) this.requireActive(owner.device);
+        if (compressed.length < body.length) {
+          res.setHeader("Content-Encoding", "gzip");
+          body = compressed;
+        }
+      }
+    }
+    res.setHeader("Content-Length", String(body.length));
+    res.end(body);
+  }
+  private async pollPreview(preview: MobilePreview, deviceId: string, body: Record<string, unknown>, res: ServerResponse) {
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    res.once("close", cancel);
+    try { return await preview.poll(deviceId, body, controller.signal); }
+    finally { res.off("close", cancel); }
+  }
+  private async importVoice(req: IncomingMessage, res: ServerResponse, device: Device): Promise<void> {
+    const library = this.options.voiceLibrary;
+    if (!library) throw new RequestError(404, "当前 Mac 不支持手机导入音色");
+    if (req.headers["content-type"] !== "audio/wav") throw new RequestError(415, "请选择 WAV 录音");
+    const header = req.headers["x-moshi-voice"];
+    if (typeof header !== "string" || header.length > 4096 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(header)) throw new RequestError(400, "音色信息无效");
+    let metadata: Record<string, unknown>;
+    try { metadata = object(JSON.parse(Buffer.from(header, "base64").toString("utf8"))); }
+    catch { throw new RequestError(400, "音色信息无效"); }
+    const label = text(metadata.label, 30); const sourceText = text(metadata.sourceText, 300); const requestId = text(metadata.requestId, 100);
+    if (Number(req.headers["content-length"] ?? 0) > VOICE_IMPORT_BYTES) throw new RequestError(413, "录音不能超过 20 MB");
+    const count = this.transferring.get(device.id) ?? 0;
+    if (count >= 2) throw new RequestError(429, "请等待当前传输完成");
+    this.transferring.set(device.id, count + 1);
+    try {
+      let size = 0; const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        this.requireActive(device); size += chunk.length;
+        if (size > VOICE_IMPORT_BYTES) throw new RequestError(413, "录音不能超过 20 MB");
+        chunks.push(chunk);
+      }
+      this.requireActive(device);
+      const audio = Buffer.concat(chunks);
+      const result = await this.once(device, { requestId, command: "mobile:voice-import", label, sourceText, audioHash: createHash("sha256").update(audio).digest("hex") }, async () => library.import(label, sourceText, audio));
+      this.requireActive(device); await this.reply(res, result, req);
+    } finally { this.transferring.set(device.id, (this.transferring.get(device.id) ?? 1) - 1); }
+  }
+  private async transfer(req: IncomingMessage, res: ServerResponse, device: Device): Promise<void> {
+    const files = this.options.files;
+    if (!files) throw new RequestError(404, "当前 Mac 不支持文件传输");
+    const url = new URL(req.url!, this.url);
+    const upload = url.pathname === "/v1/files/upload" && req.method === "POST";
+    const kind = url.searchParams.get("kind") ?? "file";
+    if (kind !== "file" && kind !== "directory") throw new RequestError(400, "文件类型无效");
+    const folder = kind === "directory";
+    if (folder && !files.supportsFolders) throw new RequestError(404, "请更新 Mac 后使用文件夹传输");
+    if (!upload && !(url.pathname === "/v1/files/download" && req.method === "GET")) throw new RequestError(404, "文件接口不存在");
+    const count = this.transferring.get(device.id) ?? 0;
+    if (count >= 2) throw new RequestError(429, "请等待当前文件传输完成");
+    const hostId = text(url.searchParams.get("hostId"));
+    const target = text(url.searchParams.get(upload ? "directory" : "path"), 4096);
+    const scope = this.projectScope(device);
+    const scopedTarget = scope && await this.scopedFilePath(scope, hostId, target);
+    this.requireActive(device);
+    const name = upload ? text(url.searchParams.get("name"), 240) : "download";
+    if (name === "." || name === ".." || /[\\/\u0000-\u001f]/u.test(name)) throw new RequestError(400, "文件名无效");
+    const limit = folder ? FOLDER_WIRE_BYTES : FOLDER_BYTES;
+    if (upload && Number(req.headers["content-length"]) > limit) throw new RequestError(413, "手机每次传输上限为 64 MB");
+    const root = join(this.options.dataDirectory, "transfers");
+    this.transferring.set(device.id, count + 1);
+    let temporary: string | undefined;
+    try {
+      await mkdir(root, { recursive: true, mode: 0o700 });
+      temporary = await mkdtemp(join(root, "transfer-"));
+      const path = join(temporary, folder ? "body" : name);
+      if (upload) {
+        if (req.headers["content-type"] !== (folder ? FOLDER_CONTENT_TYPE : "application/octet-stream")) throw new RequestError(415, "需要正确的文件传输格式");
+        const handle = await open(path, "wx", 0o600); let size = 0;
+        try {
+          for await (const chunk of req) {
+            this.requireActive(device); size += chunk.length;
+            if (size > limit) throw new RequestError(413, "手机每次传输上限为 64 MB");
+            await handle.writeFile(chunk);
+          }
+        } finally { await handle.close(); }
+        this.requireActive(device);
+        let source = path;
+        if (folder) {
+          const parent = join(temporary, "unpacked"); await mkdir(parent, { mode: 0o700 });
+          source = join(parent, name); await unpackFolder(path, source);
+          this.requireActive(device);
+        }
+        const currentScope = this.projectScope(device);
+        const directory = currentScope ? await this.scopedFilePath(currentScope, hostId, target) : target;
+        this.requireActive(device);
+        const result = await files.upload(hostId, directory, source);
+        this.requireActive(device); await this.reply(res, publicResult(result), req);
+      } else {
+        this.requireActive(device);
+        const remote = scopedTarget ?? target;
+        const result = folder ? await files.download(hostId, remote, path, "directory") : await files.download(hostId, remote, path);
+        this.requireActive(device);
+        let source = path;
+        if (folder) { source = join(temporary, "bundle"); await packFolder(path, source); this.requireActive(device); }
+        const info = await stat(source);
+        this.requireActive(device);
+        if (!info.isFile() || info.size > limit) throw new RequestError(413, "手机单文件传输上限为 64 MB");
+        res.setHeader("Content-Type", folder ? FOLDER_CONTENT_TYPE : "application/octet-stream");
+        res.setHeader("Content-Length", info.size);
+        res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(result.name)}`);
+        await this.sendDownload(source, device, res);
+      }
+    } finally {
+      const remaining = (this.transferring.get(device.id) ?? 1) - 1;
+      if (remaining > 0) this.transferring.set(device.id, remaining);
+      else this.transferring.delete(device.id);
+      if (temporary) await rm(temporary, { recursive: true, force: true });
+    }
+  }
+  private async sendDownload(path: string, device: Device, res: ServerResponse): Promise<void> {
+    this.requireActive(device);
+    const controller = new AbortController();
+    this.downloads.set(controller, device.id);
+    // Recheck each chunk, and also while backpressure prevents further reads.
+    // Bytes already delivered or buffered by the transport cannot be recalled.
+    const guard = new Transform({
+      transform: (chunk: Buffer, _encoding, callback) => {
+        try { this.requireActive(device); callback(null, chunk); }
+        catch (error) { callback(error as Error); }
+      },
+    });
+    const expiry = setInterval(() => {
+      try { this.requireActive(device); }
+      catch { controller.abort(); }
+    }, 1_000);
+    expiry.unref();
+    try { await pipeline(createReadStream(path), guard, res, { signal: controller.signal }); }
+    finally { clearInterval(expiry); this.downloads.delete(controller); }
+  }
+}

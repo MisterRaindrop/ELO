@@ -1,0 +1,23 @@
+port: 7880
+bind_addresses:
+  - 127.0.0.1
+
+rtc:
+  tcp_port: 7881
+  udp_port: 7882
+  use_external_ip: false
+  enable_loopback_candidate: true
+  stun_servers: []
+
+turn:
+  enabled: false
+
+room:
+  auto_create: true
+
+logging:
+  level: info
+  json: false
+
+# Inject LIVEKIT_KEYS at launch for a standalone server (YAML map entries: YOUR_API_KEY: YOUR_API_SECRET).
+# Moshi Hub injects a fresh random pair when it starts its managed server.

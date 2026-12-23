@@ -1,0 +1,1465 @@
+/*
+ * Search, Bots and the project tree sit on the window's native sidebar vibrancy.
+ * The sidebar uses the app's --mac-* tokens for its rows and menus.
+ */
+.session-hub,
+.sidebar-menu {
+  --sidebar-hover: var(--mac-hover, var(--mac-control));
+  --sidebar-active: var(--mac-selection);
+  --sidebar-waiting: var(--mac-orange, #ff9f0a);
+  --sidebar-waiting-text: var(--mac-orange-text, color-mix(in srgb, var(--mac-orange, #ff9f0a) 82%, var(--mac-text)));
+  --sidebar-working: var(--mac-blue, #0a84ff);
+  --sidebar-working-text: var(--mac-blue-text, var(--mac-blue, #0a84ff));
+  --sidebar-failed: var(--mac-danger, #ff6961);
+  --sidebar-failed-text: var(--mac-danger-text, var(--mac-danger, #ff6961));
+  --sidebar-done: var(--mac-accent, #30d158);
+  --sidebar-done-text: var(--mac-accent-text, var(--mac-accent-strong));
+  --sidebar-done-read: color-mix(in srgb, var(--mac-accent, #30d158) 42%, var(--mac-tertiary));
+}
+
+.session-hub {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--mac-text);
+  background: var(--mac-sidebar);
+  font-size: 13px;
+}
+
+.session-hub__header {
+  display: grid;
+  flex: 0 0 auto;
+  padding: 0 8px;
+}
+
+/* As tall as the traffic lights' band, so the app's mark sits on their line. */
+.session-hub__titlebar {
+  display: flex;
+  height: 38px;
+  align-items: center;
+  gap: 4px;
+  padding-left: 30px;
+  -webkit-app-region: drag;
+}
+
+.session-hub__brand {
+  display: flex;
+  overflow: hidden;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.session-hub__brand .app-mark {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+}
+
+.eyebrow__dev {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: #3a2600;
+  background: var(--mac-orange);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.session-hub button {
+  font: inherit;
+  -webkit-app-region: no-drag;
+}
+
+.session-hub :focus-visible,
+.sidebar-menu :focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.session-hub__header-button {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  color: var(--mac-secondary);
+  background: transparent;
+}
+
+.session-hub__header-button:hover {
+  color: var(--mac-text);
+  background: var(--sidebar-hover);
+}
+
+.session-hub__search {
+  margin-inline-start: auto;
+}
+
+.sidebar-menu kbd {
+  padding: 3px 5px;
+  border-radius: 4px;
+  color: var(--mac-tertiary);
+  background: var(--mac-control);
+  font: 500 10.5px/1 var(--mac-font);
+  white-space: nowrap;
+}
+
+/* The Projects header and its actions. */
+.sidebar-list-header {
+  display: flex;
+  height: 26px;
+  align-items: center;
+  gap: 1px;
+  padding: 0 2px 0 0;
+}
+
+.session-hub .session-hub__list :is(.daily-chat-sidebar__heading, .sidebar-section__toggle, .sidebar-list-header__toggle) {
+  display: flex;
+  min-width: 0;
+  height: 26px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-tertiary);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 26px;
+  text-align: start;
+}
+
+.session-hub .session-hub__list :is(.daily-chat-sidebar__heading, .sidebar-section__toggle, .sidebar-list-header__toggle):hover {
+  color: var(--mac-secondary);
+  background: transparent;
+}
+
+.session-hub__list :is(.daily-chat-sidebar__heading, .sidebar-section__toggle, .sidebar-list-header__toggle) > svg {
+  flex: 0 0 auto;
+}
+
+/* Align Recent with the other headings across the daily chat section's 6px inset. */
+.session-hub .session-hub__list .daily-chat-sidebar__heading {
+  width: calc(100% + 12px);
+  margin-inline: -6px;
+}
+
+/* A hairline between the Bots and the projects. */
+.sidebar-section--after-bots {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--mac-separator);
+}
+
+.sidebar-list-header__spacer {
+  flex: 1;
+}
+
+.sidebar-icon-button {
+  position: relative;
+  display: grid;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-tertiary);
+  background: transparent;
+}
+
+.sidebar-icon-button:hover,
+.sidebar-icon-button--on {
+  color: var(--mac-text);
+  background: var(--sidebar-hover);
+}
+
+.sidebar-bell-count {
+  position: absolute;
+  top: 0;
+  right: -1px;
+  display: grid;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  place-items: center;
+  border-radius: 7px;
+  color: #fff;
+  background: var(--sidebar-waiting);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.sidebar-popover-anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+/* The list */
+.session-hub__list {
+  position: relative;
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  padding: 0 8px 12px;
+}
+
+.session-hub__list [data-glide-target],
+.session-hub__list [data-glide-target]:hover {
+  background: transparent;
+}
+
+.glide--sidebar {
+  border-radius: 7px;
+}
+
+.sidebar-empty {
+  padding: 4px 10px;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+}
+
+.sidebar-empty--list {
+  margin: 4px 0 8px;
+  line-height: 1.5;
+}
+
+.sidebar-project__row {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  border-radius: 9px;
+}
+
+.sidebar-project__row:hover {
+  background: var(--sidebar-hover);
+}
+
+.sidebar-project--current > .sidebar-project__row {
+  background: var(--sidebar-active);
+}
+
+.sidebar-project__main {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 10px;
+  padding: 7px 8px 7px 10px;
+  border: 0;
+  border-radius: 9px;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+}
+
+.sidebar-project__text {
+  display: grid;
+  min-width: 0;
+}
+
+.sidebar-project__name {
+  overflow: hidden;
+  color: var(--mac-text);
+  font-size: 13.5px;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-project__host {
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font: 11.5px/16px var(--mac-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-project__meta {
+  display: flex;
+  height: 20px;
+  align-items: center;
+  gap: 5px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-project__meta > span {
+  display: inline-flex;
+}
+
+/* Hovering a project trades its count for its actions. */
+.sidebar-project__actions {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  display: none;
+  gap: 1px;
+}
+
+.sidebar-project__row:hover .sidebar-project__actions,
+.sidebar-project__row:focus-within .sidebar-project__actions {
+  display: flex;
+}
+
+.sidebar-project__row:hover .sidebar-project__meta,
+.sidebar-project__row:focus-within .sidebar-project__meta {
+  visibility: hidden;
+}
+
+.sidebar-project__sessions {
+  display: grid;
+  /* One column no wider than the sidebar: an auto column grows to a row's unwrapped name (a chat
+     titled by its first message) and scrolls the whole sidebar sideways. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  padding: 1px 0 6px 20px;
+}
+
+.sidebar-dot {
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--mac-tertiary);
+}
+
+.sidebar-dot--waiting {
+  background: var(--sidebar-waiting);
+  box-shadow: none;
+}
+
+.sidebar-dot--working,
+.sidebar-dot--busy {
+  background: var(--sidebar-working);
+  box-shadow: none;
+}
+
+.sidebar-dot--failed {
+  background: var(--sidebar-failed);
+  box-shadow: none;
+}
+
+.sidebar-dot--done,
+.sidebar-dot--active {
+  background: var(--sidebar-done);
+  box-shadow: none;
+}
+
+.sidebar-dot--completed {
+  background: var(--sidebar-done-read);
+  box-shadow: none;
+}
+
+.sidebar-host {
+  position: relative;
+}
+
+.sidebar-host--dragging {
+  opacity: 0.45;
+}
+
+.sidebar-host--drop-before::before,
+.sidebar-host--drop-after::after {
+  position: absolute;
+  z-index: 5;
+  right: 4px;
+  left: 4px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--mac-accent);
+  content: "";
+}
+
+.sidebar-host--drop-before::before {
+  top: 0;
+}
+
+.sidebar-host--drop-after::after {
+  bottom: 0;
+}
+
+.sidebar-host__error,
+.sidebar-host__notice {
+  overflow: hidden;
+  margin: 0 8px 4px 30px;
+  color: var(--mac-danger);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-host__notice {
+  color: var(--mac-tertiary);
+}
+
+/* 会话: folders (the user's, then one per machine) with their sessions, one line each */
+.sidebar-folder {
+  position: relative;
+}
+
+.sidebar-folder__row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 7px;
+}
+
+.sidebar-folder__row:hover {
+  background: var(--sidebar-hover);
+}
+
+.sidebar-folder--current > .sidebar-folder__row {
+  background: var(--sidebar-active);
+}
+
+.sidebar-folder__main {
+  display: flex;
+  min-width: 0;
+  height: 30px;
+  flex: 1;
+  align-items: center;
+  gap: 9px;
+  padding: 0 8px 0 10px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--mac-text);
+  background: transparent;
+  font-size: 13px;
+  text-align: left;
+}
+
+.sidebar-folder__icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--mac-secondary);
+}
+
+.sidebar-folder__name {
+  overflow: hidden;
+  min-width: 0;
+  flex: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-folder--offline .sidebar-folder__name {
+  color: var(--mac-tertiary);
+}
+
+/* Folded with a session inside waiting for the user. */
+.sidebar-folder__waiting {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--sidebar-waiting);
+}
+
+.sidebar-folder__count {
+  flex: 0 0 auto;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-folder__rename {
+  min-width: 0;
+  flex: 1;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  outline: 2px solid var(--mac-accent);
+  color: var(--mac-text);
+  background: var(--mac-window);
+  font: inherit;
+}
+
+/* Hovering a folder trades its count for its actions. */
+.sidebar-folder__actions {
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  display: none;
+  gap: 1px;
+}
+
+.sidebar-folder__row:hover .sidebar-folder__actions,
+.sidebar-folder__row:focus-within .sidebar-folder__actions {
+  display: flex;
+}
+
+.sidebar-folder__row:hover .sidebar-folder__count,
+.sidebar-folder__row:hover .sidebar-folder__waiting,
+.sidebar-folder__row:focus-within .sidebar-folder__count {
+  visibility: hidden;
+}
+
+.sidebar-folder__items {
+  display: grid;
+  /* One column no wider than the sidebar: an auto column grows to a row's unwrapped name (a chat
+     titled by its first message) and scrolls the whole sidebar sideways. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  padding: 1px 0 6px 18px;
+}
+
+.sidebar-folder__notice {
+  overflow: hidden;
+  margin: 0 8px 2px 36px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-folder--dragging {
+  opacity: 0.45;
+}
+
+/* A session dropped here goes into the folder. */
+.sidebar-folder--drop-into > .sidebar-folder__row {
+  background: color-mix(in srgb, var(--mac-accent) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 55%, transparent);
+}
+
+.sidebar-folder--drop-before > .sidebar-folder__row::before,
+.sidebar-folder--drop-after > .sidebar-folder__row::after {
+  position: absolute;
+  z-index: 5;
+  right: 4px;
+  left: 4px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--mac-accent);
+  content: "";
+}
+
+.sidebar-folder--drop-before > .sidebar-folder__row::before {
+  top: -1px;
+}
+
+.sidebar-folder--drop-after > .sidebar-folder__row::after {
+  bottom: -1px;
+}
+
+/* Sessions the machine keeps that are not in the Hub yet: grey, at the end of its folder. */
+.sidebar-unattached {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 3px;
+}
+
+.sidebar-unattached__title {
+  padding: 4px 8px 2px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+/* Glyph, name, note, button on one 28px line: a long name is cut short, never pushing the button
+   onto a second line over the next row; an error takes a line of its own below. */
+.sidebar-unattached__row {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: max-content minmax(0, max-content) minmax(0, 1fr) max-content;
+  grid-auto-rows: minmax(28px, auto);
+  align-items: center;
+  column-gap: 8px;
+  padding: 0 4px 0 8px;
+  color: var(--mac-tertiary);
+  font-size: 12.5px;
+}
+
+.sidebar-unattached__glyph {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+  margin: 0 1px;
+  border: 1.5px dashed currentColor;
+  border-radius: 50%;
+}
+
+.sidebar-unattached__name {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-unattached__note {
+  overflow: hidden;
+  min-width: 0;
+  font-size: 11px;
+  opacity: 0.8;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-unattached__attach {
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 10px;
+  color: var(--mac-blue);
+  background: color-mix(in srgb, var(--mac-blue) 16%, transparent);
+  font-size: 11px;
+}
+
+.sidebar-unattached__attach:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mac-blue) 26%, transparent);
+}
+
+.sidebar-unattached__attach:disabled {
+  opacity: 0.6;
+}
+
+.sidebar-unattached__more {
+  justify-self: start;
+  height: 24px;
+  margin-left: 30px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-tertiary);
+  background: transparent;
+  font-size: 11px;
+}
+
+.sidebar-unattached__more:hover {
+  color: var(--mac-secondary);
+  background: var(--sidebar-hover);
+}
+
+.sidebar-unattached__error {
+  grid-column: 1 / -1;
+  margin: 0 0 4px 22px;
+  color: var(--mac-danger);
+  font-size: 11px;
+}
+
+/* A session: one line under its folder */
+.sidebar-session-shell {
+  position: relative;
+  min-width: 0;
+}
+
+.sidebar-session-shell--pane {
+  padding-left: 14px;
+}
+
+/* Child agents share their parent's terminal, with one extra level of the tree. */
+.sidebar-subagents {
+  min-width: 0;
+  margin: 0 0 3px 15px;
+  padding-left: 7px;
+  border-left: 1px solid var(--mac-separator);
+}
+
+.sidebar-subagents--pane {
+  margin-left: 29px;
+}
+
+.sidebar-subagent,
+.sidebar-subagents__more {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  height: 25px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.sidebar-subagent:hover,
+.sidebar-subagents__more:hover {
+  color: var(--mac-text);
+  background: var(--sidebar-hover);
+}
+
+.sidebar-subagent > .agent-glyph {
+  flex-shrink: 0;
+}
+
+.sidebar-subagent__name,
+.sidebar-subagent__detail {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-subagent__detail {
+  max-width: 35%;
+  flex: 0 2 auto;
+  color: var(--mac-tertiary);
+  font: 10px var(--mac-mono);
+}
+
+.sidebar-subagent .sidebar-session__state {
+  gap: 4px;
+  font-size: 10px;
+}
+
+.sidebar-subagents__more {
+  height: 24px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+.sidebar-session-shell--dragging {
+  opacity: 0.45;
+}
+
+.sidebar-session-shell--drop-before::before,
+.sidebar-session-shell--drop-after::after {
+  position: absolute;
+  z-index: 5;
+  right: 4px;
+  left: 4px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--mac-accent);
+  content: "";
+}
+
+.sidebar-session-shell--drop-before::before {
+  top: -1px;
+}
+
+.sidebar-session-shell--drop-after::after {
+  bottom: -1px;
+}
+
+.sidebar-session {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 28px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.sidebar-session:hover {
+  color: var(--mac-text);
+  background: var(--sidebar-hover);
+}
+
+.sidebar-session--active,
+.sidebar-session--active:hover {
+  color: var(--mac-text);
+  background: var(--sidebar-active);
+  font-weight: 550;
+}
+
+.sidebar-session--task-related,
+.sidebar-session--task-related:hover {
+  color: var(--mac-text);
+  background: var(--mac-accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 45%, transparent);
+}
+
+.sidebar-session-shell--flash .sidebar-session,
+.sidebar-section__bots .bot-conversation--flash {
+  animation: sidebar-reveal-flash 1.2s ease;
+}
+
+@keyframes sidebar-reveal-flash {
+  0%,
+  60% {
+    background: color-mix(in srgb, var(--mac-accent) 26%, transparent);
+  }
+}
+
+.sidebar-session__name {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-session__tag {
+  overflow: hidden;
+  min-width: 0;
+  flex: 0 1 auto;
+  color: var(--mac-tertiary);
+  font: 11px var(--mac-mono);
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* What kind of row it is (聊天): the title gives way before it does. */
+.sidebar-session__tag--kind {
+  flex-shrink: 0;
+}
+
+.sidebar-session__bell {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--sidebar-waiting);
+}
+
+.sidebar-session__state {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.sidebar-session__state i {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.sidebar-session__state--waiting,
+.sidebar-session__state--bell {
+  color: var(--sidebar-waiting-text);
+}
+
+.sidebar-session__state--waiting i {
+  display: inline-block;
+  background: var(--sidebar-waiting);
+}
+
+.sidebar-session__state--failed {
+  color: var(--sidebar-failed-text);
+}
+
+.sidebar-session__state--failed i {
+  display: inline-block;
+  background: var(--sidebar-failed);
+}
+
+.sidebar-session__state--unread {
+  color: var(--sidebar-done-text);
+}
+
+.sidebar-session__state--completed {
+  color: color-mix(in srgb, var(--sidebar-done-text) 72%, var(--mac-tertiary));
+}
+
+.sidebar-session__state--unread i {
+  display: inline-block;
+  background: var(--sidebar-done);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sidebar-done) 28%, transparent);
+}
+
+.sidebar-session__state--completed i {
+  display: inline-block;
+  background: var(--sidebar-done-read);
+}
+
+.sidebar-session__state--connected i {
+  display: inline-block;
+  background: var(--sidebar-done);
+}
+
+.sidebar-session__state--working {
+  color: var(--sidebar-working-text);
+}
+
+.sidebar-session__state--working i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border: 1.6px solid color-mix(in srgb, var(--sidebar-working) 30%, transparent);
+  border-top-color: var(--sidebar-working);
+  background: transparent;
+  animation: sidebar-spin 0.9s linear infinite;
+}
+
+@keyframes sidebar-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* The unread result's mark: a dot that, pressed, says it was seen. */
+.sidebar-session__unread {
+  position: absolute;
+  top: 50%;
+  left: -12px;
+  width: 7px;
+  height: 7px;
+  padding: 0;
+  transform: translateY(-50%);
+  border: 0;
+  border-radius: 50%;
+  background: var(--sidebar-done);
+}
+
+/* Agent glyphs: brand SVGs, bundled PNG marks, or neutral fallback tile per agent. */
+.agent-glyph {
+  --agent-claude: var(--mac-claude, color-mix(in srgb, var(--mac-orange) 55%, var(--mac-danger)));
+  --agent-codex: var(--mac-codex, color-mix(in srgb, var(--mac-blue) 70%, #7a5cff));
+  display: grid;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 4px;
+  color: var(--mac-shell, var(--mac-secondary));
+  background: var(--mac-shell-soft, var(--mac-control));
+}
+
+.agent-glyph svg {
+  display: block;
+  width: 12px;
+  height: 12px;
+  max-width: 100%;
+  max-height: 100%;
+  flex: none;
+}
+
+.agent-glyph svg.agent-glyph__svg--full {
+  width: 100%;
+  height: 100%;
+}
+
+.agent-glyph__img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 3px;
+  display: block;
+}
+
+.agent-glyph--md {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+}
+
+.agent-glyph--md svg {
+  width: 14px;
+  height: 14px;
+}
+
+.agent-glyph--md svg.agent-glyph__svg--full {
+  width: 100%;
+  height: 100%;
+}
+
+.agent-glyph--claude {
+  color: var(--agent-claude);
+  background: var(--mac-claude-soft, color-mix(in srgb, var(--agent-claude) 14%, transparent));
+}
+
+.agent-glyph--codex {
+  color: var(--agent-codex);
+  background: var(--mac-codex-soft, color-mix(in srgb, var(--agent-codex) 14%, transparent));
+}
+
+/* Another catalog Agent: its one or two letters, on the terminal's neutral tile. */
+.agent-glyph__letters {
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1;
+}
+
+.agent-glyph--md .agent-glyph__letters {
+  font-size: 9px;
+}
+
+.agent-glyph--brand {
+  background: transparent;
+  color: var(--mac-text);
+}
+
+.agent-glyph--brand svg {
+  width: 14px;
+  height: 14px;
+}
+
+.agent-glyph--brand.agent-glyph--md {
+  width: 20px;
+  height: 20px;
+}
+
+.agent-glyph--brand.agent-glyph--md svg {
+  width: 18px;
+  height: 18px;
+}
+
+.agent-glyph__img {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  object-fit: contain;
+}
+
+.agent-glyph--md .agent-glyph__img {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+}
+
+/* The Bot group */
+.sidebar-section {
+  margin-top: 12px;
+}
+
+.sidebar-section__header {
+  position: relative;
+  display: flex;
+  height: 26px;
+  align-items: center;
+  gap: 2px;
+  padding-right: 2px;
+  border-radius: 6px;
+}
+
+.sidebar-section__toggle {
+  flex: 1;
+}
+
+.sidebar-section__title {
+  flex: 0 0 auto;
+}
+
+.sidebar-section__count {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-section__current {
+  overflow: hidden;
+  min-width: 0;
+  color: var(--mac-tertiary);
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-section__actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+.sidebar-section__actions .bot-toolbar-button {
+  width: 26px;
+  height: 24px;
+}
+
+.sidebar-section__body {
+  padding-top: 2px;
+}
+
+.sidebar-section__bots .bot-conversation-list {
+  padding: 0;
+  overflow: visible;
+}
+
+.sidebar-section__bots .bot-conversation {
+  position: relative;
+}
+
+/* The open conversation while a terminal is shown: marked, but not selected. */
+.sidebar-section__bots .bot-conversation--current {
+  box-shadow: inset 2px 0 0 var(--mac-accent);
+}
+
+/* Menus and popovers */
+.sidebar-menu {
+  position: absolute;
+  z-index: 40;
+  display: grid;
+  min-width: 220px;
+  gap: 1px;
+  padding: 5px;
+  border-radius: 11px;
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(20px);
+  font-family: var(--mac-font);
+  font-size: 12.5px;
+  animation: mac-pop-in var(--dur-pop) var(--ease-out);
+}
+
+[data-presence="closing"] .sidebar-menu {
+  animation: mac-pop-out var(--dur-pop-out) ease-out both;
+}
+
+/* Over the window, not inside the sidebar (which clips what it holds); placed from the opener. */
+.sidebar-menu--popover {
+  position: fixed;
+  z-index: 60;
+}
+
+.sidebar-menu--context {
+  position: fixed;
+  z-index: 60;
+  min-width: 204px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+}
+
+.sidebar-menu--submenu {
+  position: fixed;
+  z-index: 65;
+  min-width: 196px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+}
+
+.sidebar-menu > button,
+.sidebar-menu__sub > button {
+  display: flex;
+  width: 100%;
+  min-height: 30px;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--mac-text);
+  background: transparent;
+  font: inherit;
+  text-align: left;
+}
+
+.sidebar-menu > button:hover:not(:disabled),
+.sidebar-menu > button:focus-visible:not(:disabled),
+.sidebar-menu__sub > button:hover:not(:disabled),
+.sidebar-menu__sub > button:focus-visible:not(:disabled),
+.sidebar-menu__subtrigger--open {
+  background: var(--mac-hover, var(--mac-control));
+  box-shadow: none;
+}
+
+.sidebar-menu > button:disabled,
+.sidebar-menu__sub > button:disabled {
+  color: var(--mac-tertiary);
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.sidebar-menu > button kbd {
+  margin-left: auto;
+}
+
+.sidebar-menu > .sidebar-menu__danger {
+  color: var(--mac-danger);
+}
+
+.sidebar-menu > .sidebar-menu__danger--disabled,
+.sidebar-menu > .sidebar-menu__danger--disabled:disabled {
+  color: color-mix(in srgb, var(--mac-danger) 55%, var(--mac-tertiary));
+  opacity: 0.58;
+}
+
+.sidebar-menu__icon {
+  flex: 0 0 auto;
+  opacity: 0.85;
+}
+
+.sidebar-menu__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-menu__chevron {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--mac-tertiary);
+}
+
+.sidebar-menu__meta {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+.sidebar-menu__heading {
+  padding: 6px 9px 3px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.sidebar-menu__empty {
+  margin: 4px 9px 8px;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+}
+
+.sidebar-menu hr {
+  width: auto;
+  height: 1px;
+  margin: 5px 4px;
+  border: 0;
+  background: var(--mac-separator);
+}
+
+.sidebar-menu__check {
+  width: 14px;
+  flex: 0 0 auto;
+  color: var(--mac-accent-strong);
+  font-weight: 700;
+}
+
+.sidebar-menu__session {
+  min-width: 0;
+}
+
+.sidebar-menu--form {
+  width: 290px;
+  gap: 8px;
+  padding: 8px 10px 10px;
+}
+
+.sidebar-menu--form .sidebar-menu__heading {
+  padding: 0;
+}
+
+.sidebar-field {
+  display: grid;
+  gap: 5px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sidebar-field select,
+.sidebar-field input {
+  height: 30px;
+  min-width: 0;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--mac-text);
+  background: var(--mac-control);
+  box-shadow: inset 0 0 0 1px var(--mac-field-border);
+  font: 12.5px var(--mac-font);
+  outline: none;
+}
+
+.sidebar-field input {
+  font-family: var(--mac-mono);
+}
+
+.sidebar-field input:focus,
+.sidebar-field select:focus {
+  box-shadow: inset 0 0 0 1px var(--mac-accent), var(--mac-focus-ring);
+}
+
+.sidebar-field__error {
+  margin: 0;
+  color: var(--mac-danger);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.sidebar-menu__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.sidebar-menu__actions button {
+  height: 27px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--mac-text);
+  background: var(--mac-control);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.sidebar-menu__actions .sidebar-menu__primary {
+  color: var(--mac-on-primary, var(--mac-on-accent));
+  background: var(--mac-primary, var(--mac-accent-strong));
+}
+
+.sidebar-menu__actions button:disabled {
+  opacity: 0.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-session__state--working i,
+  .sidebar-session-shell--flash .sidebar-session {
+    animation: none;
+  }
+}
+
+/* Under a skin the sidebar sits on the skin's panel colour (skins.css), so its text follows the
+   skin too: the rows use the theme's text tokens, which are redefined here for the sidebar only. */
+.hub-layout[data-skin] .session-hub {
+  --mac-text: var(--skin-text);
+  --mac-secondary: var(--skin-muted);
+  --mac-tertiary: var(--skin-muted);
+  color: var(--skin-text);
+}
+
+/* A machine: chevron, its icon with a dot for how it is reached, its name and how sessions are kept there. */
+.sidebar-machine {
+  margin-top: 2px;
+}
+
+.sidebar-machine__main {
+  gap: 7px;
+  padding-left: 4px;
+}
+
+.sidebar-machine__chevron {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--mac-tertiary);
+}
+
+.sidebar-machine__icon {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--mac-secondary);
+}
+
+.sidebar-machine__icon i {
+  position: absolute;
+  right: -2px;
+  bottom: -1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--sidebar-bg, var(--mac-sidebar, #1f1f22));
+}
+
+.sidebar-machine__icon--online i {
+  background: var(--sidebar-done);
+}
+
+.sidebar-machine__icon--busy i {
+  background: var(--mac-blue);
+}
+
+.sidebar-machine__icon--off i {
+  background: var(--mac-tertiary);
+}
+
+.sidebar-folder .sidebar-machine__name {
+  flex: 0 1 auto;
+  font-weight: 600;
+}
+
+.sidebar-machine__meta {
+  overflow: hidden;
+  min-width: 0;
+  flex: 1 1 0;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Directories line up under the machine's icon. */
+.sidebar-machine__items {
+  padding-left: 14px;
+}
+
+.sidebar-directory + .sidebar-directory {
+  margin-top: 3px;
+}
+
+.sidebar-directory .sidebar-folder__main {
+  height: 27px;
+}
+
+.sidebar-directory__name {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 12px;
+}
+
+/* Let the draggable ancestor own gestures that start on a button's SVG or image. */
+.sidebar-folder__row[draggable="true"] svg,
+.sidebar-folder__row[draggable="true"] img,
+.sidebar-session-shell[draggable="true"] svg,
+.sidebar-session-shell[draggable="true"] img { pointer-events: none; }
+
+/* Actions take their own width when visible, so labels and metadata cannot sit underneath. */
+.sidebar-folder__row:hover > .sidebar-folder__actions,
+.sidebar-folder__row:focus-within > .sidebar-folder__actions {
+  position: static;
+  flex: 0 0 auto;
+  padding-right: 4px;
+}
+.sidebar-directory__main-branch {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  margin-right: auto;
+  color: var(--mac-tertiary, var(--mac-secondary));
+}
+.sidebar-session-shell[data-swipe-open="true"],
+.sidebar-folder__row[data-swipe-open="true"] { display: flex; align-items: center; overflow: hidden; }
+.sidebar-session-shell[data-swipe-open="true"] > .sidebar-session { flex: 1; min-width: 0; }
+.sidebar-swipe-delete {
+  flex: 0 0 auto;
+  align-self: center;
+  margin: 2px 4px 2px 2px;
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--mac-red, #e5484d);
+  color: #fff;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.sidebar-session-shell[data-swipe-open="true"] .sidebar-session__state,
+.sidebar-session-shell[data-swipe-open="true"] .sidebar-session__unread,
+.sidebar-folder__row[data-swipe-open="true"] .sidebar-folder__actions { display: none; }
+
+.sidebar-directory__name:has(+ .sidebar-directory__main-branch) { flex: 0 1 auto; }

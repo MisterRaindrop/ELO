@@ -1,0 +1,11 @@
+{"op":"resize","cols":6,"rows":3}
+{"op":"feed","bytesBase64":"b25lDQp0d28NCnRocmVlDQpmb3Vy"}
+{"op":"attach","clientId":"before"}
+{"op":"feed","bytesBase64":"G1tT"}
+{"op":"attach","clientId":"full"}
+{"op":"feed","bytesBase64":"G1syOzNyG1tT"}
+{"op":"attach","clientId":"margin"}
+{"op":"feed","bytesBase64":"G1tyG1s5OTlT"}
+{"op":"attach","clientId":"over-count"}
+{"op":"feed","bytesBase64":"YQ0KYg0KYw0KZA=="}
+{"op":"attach","clientId":"lf-still-scrolls"}

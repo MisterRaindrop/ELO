@@ -1,0 +1,425 @@
+/* 设置 › AI 提供商账户 (ProviderAccountsSettingsPage) — Orca SettingsGroup vertical column layout. */
+
+.provider-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+  min-width: 0;
+}
+
+.provider-accounts__group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* Outside header sitting cleanly above each rounded card */
+.provider-accounts__group-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 4px;
+  min-width: 0;
+}
+
+.provider-accounts__group-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--mac-text);
+}
+
+.provider-accounts__group-title > .agent-glyph {
+  flex: none;
+}
+
+.provider-accounts__group-desc {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* Rounded card below the header */
+.provider-accounts__card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--settings-line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--settings-card) 60%, transparent);
+}
+
+.provider-accounts__section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px;
+  min-width: 0;
+}
+
+.provider-accounts__accounts-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.provider-accounts__accounts-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.provider-accounts__accounts-title strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--mac-text);
+}
+
+.provider-accounts__accounts-title p {
+  margin: 0;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.provider-accounts__head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.provider-accounts__refresh-btn {
+  gap: 5px;
+  color: var(--mac-secondary);
+}
+
+.provider-accounts__refresh-btn:hover:not(:disabled) {
+  color: var(--mac-text);
+}
+
+/* Inline add account form */
+.provider-accounts__add-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--settings-line);
+  border-radius: 8px;
+  background: var(--settings-card);
+}
+
+.provider-accounts__add-form input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+/* Callout & inline switch confirmation banners */
+.provider-accounts__callout {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--settings-line);
+  border-radius: 8px;
+  background: var(--settings-ok-soft);
+}
+
+.provider-accounts__switch-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--settings-line);
+  border-radius: 8px;
+  background: var(--settings-warn-soft, var(--settings-ok-soft));
+}
+
+.provider-accounts__callout-text {
+  margin: 0;
+  color: var(--mac-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.provider-accounts__callout-code {
+  display: block;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--settings-line);
+  border-radius: 6px;
+  background: var(--settings-card);
+  color: var(--mac-text);
+  font-family: var(--mac-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.provider-accounts__callout-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Bordered inset rows (Claude / Codex / Gemini) */
+.provider-accounts__inset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.provider-accounts__inset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--settings-line);
+  border-radius: 8px;
+  background: transparent;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.provider-accounts__inset-row:hover {
+  border-color: var(--settings-ring);
+  background: color-mix(in srgb, var(--settings-hover) 45%, transparent);
+}
+
+.provider-accounts__inset-row--active {
+  border-color: color-mix(in srgb, var(--mac-text) 20%, var(--settings-line));
+  background: color-mix(in srgb, var(--settings-fill) 70%, transparent);
+}
+
+.provider-accounts__inset-row--active:hover {
+  border-color: color-mix(in srgb, var(--mac-text) 24%, var(--settings-line));
+  background: color-mix(in srgb, var(--settings-fill) 80%, transparent);
+}
+
+/* Dashed empty-state box */
+.provider-accounts__empty {
+  padding: 14px 12px;
+  border: 1px dashed var(--settings-line);
+  border-radius: 8px;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* Shared row internals */
+.provider-accounts__row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.provider-accounts__row-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.provider-accounts__row-title strong {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--mac-text);
+}
+
+.provider-accounts__row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.provider-accounts__row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* Divided rows inside Claude card (usage polling & running terminal switch policy) */
+.provider-accounts__divider-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--settings-line);
+  min-width: 0;
+}
+
+.provider-accounts__divider-row:first-child {
+  border-top: 0;
+}
+
+.provider-accounts__switch-row {
+  cursor: default;
+}
+
+.provider-accounts__pref-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.provider-accounts__pref-copy strong {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--mac-text);
+}
+
+.provider-accounts__pref-copy small {
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.provider-accounts__select {
+  min-width: 180px;
+}
+
+/* Crisp pill toggle switch for divider rows */
+.provider-accounts__switch {
+  position: relative;
+  width: 38px;
+  min-width: 38px;
+  height: 22px;
+  min-height: 22px;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  color: inherit;
+  background: var(--mac-control-hover);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+  appearance: none;
+  cursor: default;
+  transition: background-color 160ms ease;
+}
+
+.provider-accounts__switch::before {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  content: "";
+  transition: transform 160ms ease;
+}
+
+.provider-accounts__switch:checked {
+  border-color: transparent;
+  background: var(--mac-accent-strong);
+}
+
+.provider-accounts__switch:checked::before {
+  transform: translateX(16px);
+}
+
+.provider-accounts__switch:disabled {
+  opacity: 0.5;
+}
+
+.provider-accounts__switch:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+/* OpenCode & Devin command block + flat divided rows */
+.provider-accounts__cmd-code {
+  display: block;
+  margin: 0;
+  color: var(--mac-text);
+  font-family: var(--mac-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.provider-accounts__cmd-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.provider-accounts__flat-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.provider-accounts__flat-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--settings-line);
+}
+
+/* Model API providers embedded section */
+.provider-accounts__api-body {
+  padding: 16px 20px;
+  min-width: 0;
+}
+
+.provider-accounts__feedback {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.provider-accounts__feedback--ok {
+  color: var(--settings-ok-text);
+}
+
+.provider-accounts__feedback--error {
+  color: var(--mac-danger);
+}
+
+.provider-accounts__confirm-note {
+  color: var(--mac-danger);
+  font-size: 12px;
+  font-weight: 500;
+}

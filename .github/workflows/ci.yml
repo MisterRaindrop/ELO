@@ -1,0 +1,355 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    # Daily scheduled CI run (02:00 UTC / 10:00 Asia/Shanghai)
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tests_only:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint-and-security:
+    if: inputs.release_tests_only != true && (github.event_name == 'pull_request' || !github.event.deleted)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Resolve commit range and PR metadata
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            pr_event="$GITHUB_EVENT_PATH"
+            if [[ -n "$PR_BASE" && -n "$PR_HEAD" ]]; then
+              range="$PR_BASE..$PR_HEAD"
+            else
+              # The checked-out PR merge ref records both commits even if the event omits PR data.
+              range="$(git rev-parse HEAD^1)..$(git rev-parse HEAD^2)"
+              pr_number="${GITHUB_REF#refs/pull/}"
+              pr_number="${pr_number%/merge}"
+              [[ "$pr_number" =~ ^[0-9]+$ ]]
+              pr_event="$RUNNER_TEMP/moshi-ci-pr.json"
+              gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number" --jq '{pull_request: .}' > "$pr_event"
+            fi
+            echo "PR_EVENT_PATH=$pr_event" >> "$GITHUB_ENV"
+          elif [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch || "$PUSH_BEFORE" == 0000000000000000000000000000000000000000 || -z "$PUSH_BEFORE" ]]; then
+            range="$GITHUB_SHA"
+          else
+            range="${PUSH_BEFORE:?}..$GITHUB_SHA"
+          fi
+          git rev-list "$range" > "$RUNNER_TEMP/moshi-ci-commits"
+          echo "COMMIT_RANGE=$range" >> "$GITHUB_ENV"
+
+      - name: Check PR title and description
+        if: github.event_name == 'pull_request'
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { CJK_PATTERN, validateCommitMessage } from './scripts/check-commit-msg.mjs';
+
+          const { pull_request: pr } = JSON.parse(readFileSync(process.env.PR_EVENT_PATH, 'utf8'));
+          const titleError = validateCommitMessage(pr.title, { allowGitTitle: false });
+          if (titleError) {
+            console.error(`PR title: ${titleError}`);
+            process.exitCode = 1;
+          }
+          if (CJK_PATTERN.test(pr.body ?? '')) {
+            console.error('The pull request description must be in English.');
+            process.exitCode = 1;
+          }
+          JS
+
+      - name: Check commit messages
+        run: |
+          while IFS= read -r commit; do
+            if ! git show --no-patch --format=%B "$commit" | node scripts/check-commit-msg.mjs --stdin; then
+              echo "::error::Invalid commit message for $commit."
+              exit 1
+            fi
+          done < "$RUNNER_TEMP/moshi-ci-commits"
+
+      - name: Scan for secrets with Gitleaks
+        run: |
+          archive="$RUNNER_TEMP/gitleaks_8.28.0_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb "$archive" | sha256sum -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --redact=100 --no-banner --log-opts="$COMMIT_RANGE" .
+          "$RUNNER_TEMP/gitleaks" dir --redact=100 --no-banner .
+          {
+            git log --format=%B "$COMMIT_RANGE"
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              node <<'JS'
+          const { readFileSync } = require('node:fs');
+          const { pull_request: pr } = JSON.parse(readFileSync(process.env.PR_EVENT_PATH, 'utf8'));
+          console.log(pr.title);
+          console.log(pr.body ?? '');
+          JS
+            fi
+          } | "$RUNNER_TEMP/gitleaks" stdin --redact=100 --no-banner
+
+      - name: Check repository contents and production dependencies
+        run: |
+          npm run audit:clean
+          npm audit --omit=dev --audit-level=high
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Biome lint
+        run: npx biome lint --diagnostic-level=error .
+
+      - name: Check documentation
+        run: npm run check:docs
+
+      - name: Check i18n catalogs
+        run: npm run check:i18n
+
+  rust-daemon:
+    if: github.event_name == 'pull_request' || !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Install Clippy for the pinned Rust toolchain
+        run: rustup component add clippy
+
+      - name: Check Rust formatting
+        if: matrix.os == 'ubuntu-24.04'
+        # Existing Rust files need a formatting pass before this can be required.
+        continue-on-error: true
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        # Keep compiler errors blocking while the existing lint warnings are addressed.
+        run: cargo clippy --workspace --all-targets --locked ${{ runner.os == 'Windows' && '--exclude elo-uplink' || '' }}
+
+      - name: Test the Rust workspace
+        run: cargo test --workspace --locked ${{ runner.os == 'Windows' && '--exclude elo-uplink' || '' }}
+
+      - name: Check Linux musl remote-daemon targets
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          cargo check --locked --package moshi-daemon --target x86_64-unknown-linux-musl
+          cargo check --locked --package moshi-daemon --target aarch64-unknown-linux-musl
+
+      - name: Check Linux musl elo-uplink targets
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: clang
+          AR_aarch64_unknown_linux_musl: llvm-ar
+          CFLAGS_aarch64_unknown_linux_musl: --target=aarch64-linux-musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y musl-tools clang llvm
+          cargo check --locked --package elo-uplink --target x86_64-unknown-linux-musl
+          cargo check --locked --package elo-uplink --target aarch64-unknown-linux-musl
+
+  linux-musl-core:
+    if: inputs.release_tests_only != true && (github.event_name == 'pull_request' || !github.event.deleted)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Test elo-core archive and manifest checks
+        run: node --test scripts/uplink/build-core.test.mjs
+      - name: Build static Linux musl elo-core for x86_64 and aarch64
+        run: node scripts/uplink/build-core.mjs
+      - name: Verify core archives and manifest
+        working-directory: out/core
+        run: sha256sum -c SHA256SUMS
+
+  go-relay:
+    if: github.event_name == 'pull_request' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: services/moshi-relay
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: services/moshi-relay/go.sum
+
+      - name: Vet the relay
+        run: go vet ./...
+
+      - name: Test the relay
+        run: go test ./...
+
+  python-voice:
+    if: github.event_name == 'pull_request' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.11'
+
+      - name: Compile voice service scripts
+        run: find services/qwen-voice services/livekit-voice -name '*.py' -type f -exec python3 -m py_compile {} +
+
+      - name: Run Qwen voice unit tests
+        run: python3 -m unittest discover -s services/qwen-voice
+
+  typecheck-and-build:
+    if: github.event_name == 'pull_request' || !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      NODE_OPTIONS: "--max-old-space-size=6144"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check Uplink packaging and manifest integrity
+        if: matrix.os == 'ubuntu-24.04'
+        run: node --test scripts/uplink/build-uplink.test.mjs
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build the app
+        run: npm run build:app
+
+  test:
+    if: github.event_name == 'pull_request' || !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            shard: 1/2
+          - os: macos-15
+            shard: 2/2
+          - os: ubuntu-24.04
+            shard: 1/3
+          - os: ubuntu-24.04
+            shard: 2/3
+          - os: ubuntu-24.04
+            shard: 3/3
+          - os: windows-2022
+            shard: 1/4
+          - os: windows-2022
+            shard: 2/4
+          - os: windows-2022
+            shard: 3/4
+          - os: windows-2022
+            shard: 4/4
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      NODE_OPTIONS: "--max-old-space-size=6144"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install tmux (macOS)
+        if: runner.os == 'macOS'
+        run: if ! command -v tmux >/dev/null; then brew install tmux; fi
+
+      - name: Install tmux and virtual display (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v tmux >/dev/null || ! command -v xvfb-run >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y tmux xvfb xauth
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test (${{ matrix.shard }})
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a npx --no-install vitest run --configLoader runner --shard=${{ matrix.shard }}
+          else
+            npx --no-install vitest run --configLoader runner --shard=${{ matrix.shard }}
+          fi

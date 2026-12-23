@@ -1,0 +1,544 @@
+//! Host-native mobile mode. No profile, desktop services, IPC or TCP listeners.
+mod daemon;
+mod pty;
+mod terminal;
+
+use std::collections::BTreeMap;
+use std::env;
+use std::future::Future;
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::{
+    push_wake::{PushWake, WakeEvent},
+    tier_a::Agents,
+    tier_f::Files,
+};
+use elo_mobile::auth::AuthService;
+use elo_mobile::firewall::Command;
+use elo_mobile::handlers::{
+    Download, Endpoint, MobileHandlers, RequestContext, TerminalSubscription, UploadBody,
+    approvals::MobileApprovals,
+};
+use elo_mobile::persistence::DeviceStore;
+use elo_mobile::protocol::MOBILE_PROTOCOL;
+use elo_mobile::relay::{bind_uplink_uds, serve_uplink_uds};
+use elo_mobile::{MobileServer, ServerConfig};
+use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+use crate::{BoxFuture, CORE_VERSION, io_error};
+use terminal::{Action, Terminal};
+
+fn node_id(explicit: Option<String>) -> String {
+    explicit
+        .or_else(|| {
+            let path = env::home_dir()?.join(".config/elo-uplink/config.json");
+            let config: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            config["host_id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| {
+            let hostname = std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "localhost".into());
+            hostname
+                .chars()
+                .take(128)
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        })
+}
+
+pub(super) async fn serve(
+    path: PathBuf,
+    host: Option<String>,
+    always_on: bool,
+    roots: Vec<PathBuf>,
+    shutdown: impl Future<Output = ()>,
+) -> CoreResult<()> {
+    let server = UplinkHost::local(node_id(host), always_on, roots)?.server;
+    let listener = bind_uplink_uds(&path).map_err(io_error)?;
+    let (stop, rx) = watch::channel(false);
+    let serving = serve_uplink_uds(listener, server, rx);
+    tokio::pin!(serving);
+    tokio::select! {
+        result = &mut serving => result,
+        () = shutdown => {
+            stop.send_replace(true);
+            serving.await
+        }
+    }
+    .map_err(io_error)
+}
+
+/// Assemble just the host-native handlers. No pairing data is read or persisted.
+pub fn uplink_server(host_id: String, always_on: bool) -> CoreResult<MobileServer> {
+    Ok(UplinkHost::local(host_id, always_on, vec![])?.server)
+}
+
+/// Local producers hold this handle. The UDS API can answer requests but
+/// cannot enqueue approvals or choose a wake payload.
+#[derive(Clone)]
+pub struct UplinkHost {
+    pub server: MobileServer,
+    pub approvals: Arc<MobileApprovals>,
+    wake: Option<PushWake>,
+}
+
+impl UplinkHost {
+    pub fn local(host_id: String, always_on: bool, roots: Vec<PathBuf>) -> CoreResult<Self> {
+        let home = match env::home_dir().filter(|p| p.is_dir()) {
+            Some(path) => path,
+            None => env::current_dir().map_err(io_error)?,
+        };
+        let wake = PushWake::from_home(&home).ok();
+        Self::new(host_id, always_on, home, roots, wake)
+    }
+
+    pub fn new(
+        host_id: String,
+        always_on: bool,
+        home: PathBuf,
+        roots: Vec<PathBuf>,
+        wake: Option<PushWake>,
+    ) -> CoreResult<Self> {
+        if !elo_mobile::relay::valid_identifier(&host_id) {
+            return Err(CoreError::invalid_argument("invalid uplink host ID"));
+        }
+        let store = DeviceStore::in_memory().map_err(|e| CoreError::internal(e.to_string()))?;
+        let notify = wake.clone();
+        let approvals = Arc::new(MobileApprovals::default().with_pending_hook(move || {
+            if let Some(client) = &notify {
+                client.push_wake(WakeEvent::ApprovalNeeded);
+            }
+        }));
+        let home = home.canonicalize().map_err(io_error)?;
+        let server = MobileServer::new(
+            ServerConfig {
+                name: host_id.clone(),
+                version: CORE_VERSION.into(),
+                headless: true,
+                host_id: Some(host_id.clone()),
+                always_on: Some(always_on),
+                min_compatible_protocol: Some(1),
+                uplink_tier_t_only: true,
+                ..Default::default()
+            },
+            Arc::new(AuthService::new(Arc::new(store))),
+            Arc::new(HostHandlers {
+                host_id,
+                always_on,
+                terminals: Mutex::default(),
+                files: Files::new(roots, &home)?,
+                agents: Agents::new(home, approvals.clone()),
+            }),
+        );
+        Ok(Self {
+            server,
+            approvals,
+            wake,
+        })
+    }
+
+    /// Await the one-shot phone decision. Cancellation and expiry deny it.
+    pub async fn request_approval(&self, card: serde_json::Map<String, Value>) -> bool {
+        self.approvals.request(card, std::future::pending()).await
+    }
+
+    pub fn push_wake(&self, event: WakeEvent) {
+        if let Some(wake) = &self.wake {
+            wake.push_wake(event);
+        }
+    }
+}
+
+struct HostHandlers {
+    host_id: String,
+    always_on: bool,
+    terminals: Mutex<BTreeMap<String, Terminal>>,
+    files: Files,
+    agents: Agents,
+}
+
+pub(super) fn random_id() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+fn missing() -> CoreError {
+    CoreError::not_found("terminal attachment expired")
+}
+
+fn dimensions(input: &Value) -> CoreResult<(u16, u16)> {
+    let size = |key: &str| {
+        input[key]
+            .as_u64()
+            .filter(|n| (2..=500).contains(n))
+            .map(|v| v as u16)
+            .ok_or_else(|| CoreError::invalid_argument("invalid terminal size"))
+    };
+    Ok((size("columns")?, size("rows")?))
+}
+
+fn session(id: &str, name: &str, kind: &str, dir: &str) -> Value {
+    json!({"id":id, "remoteSessionID":id, "name":name, "kind":kind, "directory":dir, "state":"running"})
+}
+
+async fn tmux_sessions() -> Vec<Value> {
+    let mut cmd = tokio::process::Command::new("tmux");
+    cmd.kill_on_drop(true)
+        .args(["list-sessions", "-F", "#{session_name}\t#{session_path}"]);
+    let Ok(Ok(result)) = timeout(Duration::from_secs(2), cmd.output()).await else {
+        return Vec::new();
+    };
+    if !result.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&result.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (name, dir) = line.split_once('\t')?;
+            Some(session(&format!("tmux:{name}"), name, "tmux", dir))
+        })
+        .collect()
+}
+
+impl HostHandlers {
+    async fn sessions(&self) -> Vec<Value> {
+        let (mut sessions, daemons, agents) =
+            tokio::join!(tmux_sessions(), daemon::discover(), self.agents.sessions());
+        sessions.extend(daemons.into_iter().map(|target| target.session));
+        sessions.extend(agents);
+        let terminals = self.terminals.lock().unwrap();
+        for term in terminals.values() {
+            if term.transport == "shell" && term.live() {
+                sessions.push(session(&term.source, "Login shell", "shell", "~"));
+            }
+        }
+        for session in &mut sessions {
+            session["hostID"] = json!(self.host_id);
+        }
+        sessions
+    }
+
+    async fn prompt(&self, owner: &str, input: Value) -> CoreResult<Value> {
+        let text = input["text"]
+            .as_str()
+            .filter(|s| {
+                !s.trim().is_empty()
+                    && s.len() <= 32768
+                    && !s.chars().any(|c| c.is_control() && c != '\n')
+            })
+            .ok_or_else(|| CoreError::invalid_argument("invalid prompt"))?;
+        let target = self.agents.target(&input).await?;
+        let attached = self
+            .terminals
+            .lock()
+            .unwrap()
+            .values()
+            .find(|t| t.source == target && t.owner == owner && t.live())
+            .cloned();
+        if let Some(term) = attached {
+            term.send(Action::Write(format!("{text}\r"))).await?;
+        } else {
+            let address = if target.starts_with('%') {
+                target
+            } else {
+                let name = target.strip_prefix("tmux:").ok_or_else(missing)?;
+                if !tmux_sessions().await.iter().any(|s| s["id"] == target) {
+                    return Err(missing());
+                }
+                format!("={name}:")
+            };
+            // tmux's command parser also treats a trailing ';' in an argv
+            // element as a separator. Hex keys keep all text literal.
+            let mut cmd = tokio::process::Command::new("tmux");
+            cmd.kill_on_drop(true)
+                .args(["send-keys", "-t", &address, "-H"])
+                .args(text.bytes().map(|byte| format!("{byte:02x}")))
+                .args([";", "send-keys", "-t", &address, "Enter"]);
+            let result = timeout(Duration::from_secs(3), cmd.output())
+                .await
+                .map_err(|_| CoreError::new(ErrorCode::Timeout, "tmux timed out"))?
+                .map_err(io_error)?;
+            if !result.status.success() {
+                return Err(missing());
+            }
+        }
+        Ok(json!({"sent":true,"sessionId":input["sessionId"]}))
+    }
+
+    fn owned(&self, owner: &str, id: &str) -> CoreResult<Terminal> {
+        self.terminals
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|term| term.owner == owner)
+            .cloned()
+            .ok_or_else(missing)
+    }
+
+    async fn open(&self, owner: &str, input: Value) -> CoreResult<Value> {
+        let size = dimensions(&input)?;
+        if input.get("hostID").is_some_and(|id| id != &self.host_id) {
+            return Err(CoreError::not_found("unknown host"));
+        }
+        if ["sessionID", "tmuxSession"]
+            .iter()
+            .any(|key| input.get(*key).is_some_and(|value| !value.is_string()))
+        {
+            return Err(CoreError::invalid_argument("invalid terminal source"));
+        }
+        let requested = input["sessionID"].as_str().unwrap_or_default();
+        let tmux = input["tmuxSession"]
+            .as_str()
+            .or_else(|| requested.strip_prefix("tmux:"));
+        let source = match tmux {
+            Some(name) => format!("tmux:{name}"),
+            None => requested.to_owned(),
+        };
+        let existing = {
+            let mut terminals = self.terminals.lock().unwrap();
+            if terminals.len() >= 32 {
+                terminals.retain(|_, term| term.live());
+            }
+            let found = terminals
+                .values()
+                .find(|term| {
+                    term.owner == owner
+                        && term.live()
+                        && (term.source == source
+                            || (matches!(source.as_str(), "" | "shell" | "new")
+                                && input["generation"] == term.id))
+                })
+                .cloned();
+            if found.is_none() && terminals.len() >= 32 {
+                return Err(CoreError::new(
+                    ErrorCode::Unavailable,
+                    "terminal limit reached",
+                ));
+            }
+            found
+        };
+        if let Some(term) = existing {
+            term.send(Action::Resize(size)).await?;
+            return term.opened(&input, true);
+        }
+        let id = random_id().map_err(io_error)?;
+        let (source, transport, backend) = if source.starts_with("daemon:") {
+            let target = daemon::discover()
+                .await
+                .into_iter()
+                .find(|t| t.session["id"] == source)
+                .ok_or_else(missing)?;
+            (
+                source,
+                "moshi-daemon",
+                terminal::Backend::Daemon(target.attach(size).await.map_err(io_error)?),
+            )
+        } else {
+            let (source, transport, name) = match tmux {
+                Some(name) if !name.is_empty() && !name.chars().any(char::is_control) => {
+                    (source, "tmux", Some(name))
+                }
+                None if matches!(requested, "" | "shell" | "new") => (
+                    format!("shell:{}", random_id().map_err(io_error)?),
+                    "shell",
+                    None,
+                ),
+                _ => return Err(missing()),
+            };
+            (
+                source,
+                transport,
+                terminal::Backend::Pty(pty::Pty::open(name, size).map_err(io_error)?),
+            )
+        };
+        let mut terminals = self.terminals.lock().unwrap();
+        if terminals.len() >= 32 {
+            return Err(CoreError::new(
+                ErrorCode::Unavailable,
+                "terminal limit reached",
+            ));
+        }
+        let term = Terminal::start(id.clone(), owner.into(), source, transport, size, backend)?;
+        let result = term.opened(&input, false)?;
+        terminals.insert(id, term);
+        Ok(result)
+    }
+
+    async fn handle(&self, owner: &str, route: Endpoint, input: Value) -> CoreResult<Value> {
+        if route == Endpoint::TerminalOpen {
+            return self.open(owner, input).await;
+        }
+        let id = input["connectionID"].as_str().ok_or_else(missing)?;
+        let term = self.owned(owner, id)?;
+        match route {
+            Endpoint::TerminalPoll => return term.poll(&input).await,
+            Endpoint::TerminalScreen => return Ok(term.screen()),
+            Endpoint::TerminalResize => term.send(Action::Resize(dimensions(&input)?)).await?,
+            Endpoint::TerminalWrite => {
+                let data = input["data"]
+                    .as_str()
+                    .ok_or_else(|| CoreError::invalid_argument("terminal input"))?;
+                term.send(Action::Write(data.to_owned())).await?;
+            }
+            Endpoint::TerminalClose => {
+                self.terminals.lock().unwrap().remove(id);
+                term.close();
+            }
+            _ => return Err(missing()),
+        }
+        Ok(json!({"ok":true}))
+    }
+}
+
+impl MobileHandlers for HostHandlers {
+    fn workspace<'a, 'f>(&'a self) -> BoxFuture<'f, CoreResult<Value>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        Box::pin(async move {
+            Ok(json!({
+                "hosts":[{"id":self.host_id, "name":self.host_id, "isLocal":true, "online":true,
+                    "address":"localhost", "username":"", "port":22}],
+                "sessions": self.sessions().await,
+            }))
+        })
+    }
+
+    fn approvals(&self) -> Option<&MobileApprovals> {
+        Some(&self.agents.approvals)
+    }
+
+    fn supports(&self, command: Command) -> bool {
+        command.host_files()
+            || command.host_agent()
+            || matches!(
+                command.name(),
+                "mobile:health" | "mobile:server-info" | "mobile:sessions"
+            )
+    }
+
+    fn command<'a, 'b, 'f>(
+        &'a self,
+        ctx: RequestContext<'b>,
+        command: Command,
+        input: Value,
+    ) -> BoxFuture<'f, CoreResult<Value>>
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        Box::pin(async move {
+            match command.name() {
+                "mobile:sessions" => Ok(json!(self.sessions().await)),
+                "mobile:session-chat" => self.agents.chat(input).await,
+                "mobile:session-chat-send" => self.prompt(ctx.device_id, input).await,
+                "mobile:session-approval" => self.agents.approval(&input, false).await,
+                "mobile:session-approval-decide" => self.agents.approval(&input, true).await,
+                name if command.host_files() => self.files.command(name, input).await,
+                "mobile:health" | "mobile:server-info" => Ok(json!({
+                    "hostId":self.host_id,"alwaysOn":self.always_on,"version":CORE_VERSION,
+                    "protocol":MOBILE_PROTOCOL,"minCompatibleProtocol":1,
+                })),
+                _ => Err(CoreError::not_found("unsupported host command")),
+            }
+        })
+    }
+
+    fn supports_endpoint(&self, endpoint: Endpoint) -> bool {
+        matches!(
+            endpoint,
+            Endpoint::FileDownload
+                | Endpoint::FileUpload
+                | Endpoint::TerminalOpen
+                | Endpoint::TerminalPoll
+                | Endpoint::TerminalWrite
+                | Endpoint::TerminalResize
+                | Endpoint::TerminalClose
+                | Endpoint::TerminalScreen
+        )
+    }
+
+    fn endpoint<'a, 'b, 'f>(
+        &'a self,
+        ctx: RequestContext<'b>,
+        route: Endpoint,
+        input: Value,
+    ) -> BoxFuture<'f, CoreResult<Value>>
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        Box::pin(self.handle(ctx.device_id, route, input))
+    }
+
+    fn download<'a, 'b, 'f>(
+        &'a self,
+        _: RequestContext<'b>,
+        input: Value,
+    ) -> BoxFuture<'f, CoreResult<Download>>
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        Box::pin(self.files.download(input))
+    }
+
+    fn upload<'a, 'b, 'f>(
+        &'a self,
+        _: RequestContext<'b>,
+        input: Value,
+        body: UploadBody,
+    ) -> BoxFuture<'f, CoreResult<Value>>
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        Box::pin(self.files.upload(input, body))
+    }
+
+    fn supports_terminal_stream(&self) -> bool {
+        true
+    }
+
+    fn terminal_stream<'a, 'b, 'c, 'f>(
+        &'a self,
+        ctx: RequestContext<'b>,
+        id: &'c str,
+        cursor: u64,
+        resync: bool,
+    ) -> BoxFuture<'f, CoreResult<TerminalSubscription>>
+    where
+        'a: 'f,
+        'b: 'f,
+        'c: 'f,
+        Self: 'f,
+    {
+        Box::pin(async move { self.owned(ctx.device_id, id)?.subscribe(cursor, resync) })
+    }
+}

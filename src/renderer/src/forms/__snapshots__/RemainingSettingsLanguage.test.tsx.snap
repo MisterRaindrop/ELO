@@ -1,0 +1,12 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`cleanup keeps its original Chinese copy 1`] = `"可清理的 worktree对应的群聊或任务已删除；分支会保留，有未提交改动的不能删。没有可清理的 worktree。"`;
+
+exports[`network keeps its original Chinese copy 1`] = `
+"应用代理用于应用更新（GitHub Releases）、内置浏览器与连接器。留空以使用系统代理设置和继承的代理环境变量。配置应用代理应用代理支持 HTTP、HTTPS、SOCKS、SOCKS4、SOCKS5 和 SOCKS5h。应用代理绕过规则可选，用逗号、分号或换行符分隔主机。AI 代理用于 AI 模型接口、额度查询与本机 Agent（Claude Code、Codex、Antigravity 等）。留空则回退到上方的应用代理。配置 AI 代理AI 代理支持 HTTP、HTTPS、SOCKS、SOCKS4、SOCKS5 和 SOCKS5h；留空时自动沿用应用代理。AI 代理绕过规则可选，用逗号、分号或换行符分隔主机。将 AI 代理应用到本机终端开启后，新建的本机终端会继承上述 AI 代理与绕过规则（未填时回退应用代理）；关闭后，本机终端保持自身 Shell 环境，仅本机 Agent 与 AI 请求使用此代理。
+  http://127.0.0.1:7890
+  localhost, 127.0.0.1, *.internal
+  http://127.0.0.1:7890
+  localhost, 127.0.0.1, *.internal
+将 AI 代理应用到本机终端  "
+`;

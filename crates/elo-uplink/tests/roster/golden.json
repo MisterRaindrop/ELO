@@ -1,0 +1,86 @@
+{
+  "roster": {
+    "v": 1,
+    "space_id": "space",
+    "root_epoch": 1,
+    "version": 4294967297,
+    "issued_at": "2026-12-17T08:00:00Z",
+    "devices": [
+      {
+        "client_id": "b",
+        "grant_id": "ios",
+        "name": "📱",
+        "device_type": "ios",
+        "client_pub": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+        "allowed_targets": [
+          "core"
+        ],
+        "mobile_scope": "read-only"
+      },
+      {
+        "client_id": "a",
+        "grant_id": "z",
+        "name": "电脑",
+        "device_type": "macos",
+        "client_pub": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+        "ssh_pub": "\ufeff ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB  ",
+        "allowed_targets": [
+          "ssh",
+          "core",
+          "ssh"
+        ],
+        "mobile_scope": "full-control",
+        "host_scope": [
+          "host_2",
+          "host_1",
+          "host_2"
+        ]
+      },
+      {
+        "client_id": "a",
+        "grant_id": "a",
+        "name": "电脑",
+        "device_type": "macos",
+        "client_pub": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=",
+        "ssh_pub": "",
+        "allowed_targets": [
+          "ssh",
+          "core",
+          "ssh"
+        ],
+        "mobile_scope": "full-control",
+        "host_scope": []
+      }
+    ],
+    "hosts": [
+      {
+        "host_id": "host_2",
+        "noise_pub_key": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
+        "ssh_user": "用户",
+        "ssh_loopback_port": 4660,
+        "ssh_host_keys": [
+          " B ",
+          "A",
+          "B",
+          "",
+          "   ",
+          "🦊",
+          "\ue000"
+        ],
+        "host_key_revision": 4294967298
+      },
+      {
+        "host_id": "host_1",
+        "noise_pub_key": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
+        "ssh_user": "用户",
+        "ssh_loopback_port": 4660,
+        "ssh_host_keys": [],
+        "host_key_revision": 3,
+        "always_on": false,
+        "hostname": " gpu-1 \ufeff"
+      }
+    ]
+  },
+  "owner_pub": "/PS461hwjw8nB3FeXEDncuEMUUwBTq9qKuzppbl4tQU=",
+  "signature": "eGTNySi7DHLd7EfSAKCr+rVFtTudmck7M+oJ2tuc847OEHxD5an+iPAVXE2X6fcjCsWlUZgx6+Z6+dVLYxNCDw=="
+}

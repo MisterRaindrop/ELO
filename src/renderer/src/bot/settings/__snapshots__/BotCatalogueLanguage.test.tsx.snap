@@ -1,0 +1,5 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`agent renders zh-CN catalogue copy 1`] = `"模型跟随对话claude · Claude Opus 5.5（默认）claude · Claude Opus（最新）claude · Claude Sonnet（最新）claude · Claude Haiku（最新）思考深度跟随对话autolowmediumhighxhighmax保存"`;
+
+exports[`computer renders zh-CN catalogue copy 1`] = `"电脑Bot 在所选电脑上使用对话的项目。如果项目在别处，就使用临时工作区。跟随工作区在对话的工作区所在的电脑上干活（默认）本机在这台 Mac 上运行Loopback就是这台 Mac：命令直接在本机运行Checking host正在检查装了哪些 Agent…暂时不能用offline主机不可用不可用not-installed主机不可用不可用local-only主机不可用不可用not-allowed主机不可用不可用按 自动（Claude Code、Codex） 检查重新检查"`;

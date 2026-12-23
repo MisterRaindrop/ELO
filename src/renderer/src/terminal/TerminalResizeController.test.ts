@@ -1,0 +1,182 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TerminalResizeController } from "./TerminalResizeController";
+
+function fixture() {
+  const container = { clientWidth: 800, clientHeight: 480 };
+  const terminal = { cols: 80, rows: 24, refresh: vi.fn(), resize(columns: number, rows: number) { this.cols = columns; this.rows = rows; } };
+  let connectionId: string | null = "connection-1";
+  const fit = vi.fn(() => {
+    terminal.cols = Math.floor(container.clientWidth / 10);
+    terminal.rows = Math.floor(container.clientHeight / 20);
+  });
+  const onResize = vi.fn(), onReady = vi.fn();
+  const controller = new TerminalResizeController({
+    container, terminal, fit, connectionId: () => connectionId, onResize, onReady,
+  });
+  return { container, terminal, fit, onResize, onReady, controller,
+    setConnection(id: string | null) { connectionId = id; } };
+}
+
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => vi.useRealTimers());
+
+describe("TerminalResizeController", () => {
+  it("coalesces a continuous drag and fits xterm and the PTY to only its final dimensions", () => {
+    const test = fixture();
+    test.controller.sync();
+    test.fit.mockClear(); test.onResize.mockClear();
+    for (const width of [780, 720, 680, 540, 430]) {
+      test.container.clientWidth = width;
+      test.controller.schedule();
+      test.controller.schedule(true); // ResizeObserver plus window / visualViewport
+      vi.advanceTimersByTime(30);
+    }
+    expect(test.fit).not.toHaveBeenCalled();
+    expect(test.onResize).not.toHaveBeenCalled();
+    expect(test.terminal.cols).toBe(80);
+    vi.advanceTimersByTime(90);
+    expect(test.fit).toHaveBeenCalledOnce();
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 43, 24);
+    expect(test.terminal.refresh).toHaveBeenCalledExactlyOnceWith(0, 23);
+  });
+
+  it("replays at the snapshot width and applies a concurrent pane resize once, without reporting the temporary grid", () => {
+    const test = fixture();
+    test.controller.sync();
+    const resize = vi.spyOn(test.terminal, "resize");
+    test.onResize.mockClear();
+    const finish = test.controller.beginSnapshot(120, 40);
+    test.container.clientWidth = 430;
+    test.controller.schedule(true);
+    vi.advanceTimersByTime(120);
+    expect(test.terminal).toMatchObject({ cols: 120, rows: 40 });
+    expect(test.onResize).not.toHaveBeenCalled();
+    finish();
+    expect(resize.mock.calls).toEqual([[120, 40]]);
+    expect(test.terminal).toMatchObject({ cols: 43, rows: 24 });
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 43, 24);
+  });
+
+  it("fits straight to the final 120×40 from a wide snapshot even when the pane was 80×24", () => {
+    const test = fixture();
+    test.controller.sync();
+    const resize = vi.spyOn(test.terminal, "resize");
+    const finish = test.controller.beginSnapshot(120, 40);
+    Object.assign(test.container, { clientWidth: 1_200, clientHeight: 800 });
+    test.controller.sync(true);
+    expect(test.onResize.mock.calls).toEqual([["connection-1", 80, 24]]);
+    finish();
+    expect(resize.mock.calls).toEqual([[120, 40]]);
+    expect(test.fit).toHaveBeenCalledTimes(2);
+    expect(test.onResize.mock.calls).toEqual([["connection-1", 80, 24], ["connection-1", 120, 40]]);
+  });
+
+  it("keeps each snapshot's grid while the pane is hidden and waits for its first fit", () => {
+    const test = fixture();
+    const resize = vi.spyOn(test.terminal, "resize");
+    Object.assign(test.container, { clientWidth: 0, clientHeight: 0 });
+    const finish = test.controller.beginSnapshot(120, 40);
+    test.controller.sync(true);
+    finish();
+    expect(test.terminal).toMatchObject({ cols: 120, rows: 40 });
+    test.controller.beginSnapshot(125, 41)();
+    expect(resize.mock.calls).toEqual([[120, 40], [125, 41]]);
+    expect(test.terminal).toMatchObject({ cols: 125, rows: 41 });
+    expect(test.fit).not.toHaveBeenCalled();
+    expect(test.onResize).not.toHaveBeenCalled();
+    Object.assign(test.container, { clientWidth: 1_200, clientHeight: 800 });
+    test.controller.sync();
+    expect(test.terminal).toMatchObject({ cols: 120, rows: 40 });
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 120, 40);
+  });
+
+  it("does not notify the shell when a drag returns to the same cell grid", () => {
+    const test = fixture();
+    test.controller.sync(); test.onResize.mockClear();
+    test.container.clientWidth = 450; test.controller.schedule();
+    vi.advanceTimersByTime(60);
+    test.container.clientWidth = 800; test.controller.schedule(true);
+    vi.advanceTimersByTime(120);
+    expect(test.onResize).not.toHaveBeenCalled();
+    expect(test.terminal.refresh).toHaveBeenCalled();
+  });
+
+  it("repaints DPI, focus and theme changes without reporting unchanged dimensions", () => {
+    const test = fixture();
+    test.controller.sync(); test.onResize.mockClear();
+    test.controller.sync(true);
+    test.controller.schedule(true);
+    vi.advanceTimersByTime(120);
+    expect(test.terminal.refresh).toHaveBeenCalledTimes(2);
+    expect(test.onResize).not.toHaveBeenCalled();
+  });
+
+  it("reports the locally fitted activation grid without fitting it again for the observer echo", () => {
+    const test = fixture();
+    test.fit();
+    test.controller.reportAfterFit(800, 480);
+    test.controller.observe(800, 480);
+    vi.advanceTimersByTime(119);
+    expect(test.onResize).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 80, 24);
+    expect(test.fit).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the trailing PTY report when a renderer attaches during an activation transition", () => {
+    const test = fixture();
+    test.controller.reportAfterFit(800, 480);
+    test.container.clientWidth = 700;
+    test.controller.observe(700, 480);
+    test.controller.rendererChanged();
+    expect(test.terminal.cols).toBe(70);
+    expect(test.onResize).not.toHaveBeenCalled();
+    test.container.clientWidth = 600;
+    test.controller.observe(600, 480);
+    vi.advanceTimersByTime(120);
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 60, 24);
+  });
+
+  it("notifies a replacement connection even when the grid is unchanged", () => {
+    const test = fixture();
+    test.setConnection(null); test.controller.sync(); test.controller.sync();
+    expect(test.onReady).toHaveBeenCalledExactlyOnceWith(80, 24);
+    test.setConnection("new-connection"); test.controller.sync();
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("new-connection", 80, 24);
+  });
+
+  it("skips hidden containers and synchronizes when shown", () => {
+    const test = fixture();
+    test.container.clientWidth = 0;
+    test.controller.schedule(true); vi.advanceTimersByTime(120);
+    expect(test.fit).not.toHaveBeenCalled();
+    expect(test.onResize).not.toHaveBeenCalled();
+    test.container.clientWidth = 800; test.controller.sync(true);
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 80, 24);
+  });
+
+  it("cancels pending work on disposal", () => {
+    const test = fixture();
+    test.controller.schedule(true); test.controller.dispose();
+    vi.advanceTimersByTime(500);
+    test.controller.schedule(); test.controller.sync();
+    expect(test.fit).not.toHaveBeenCalled();
+    expect(test.onResize).not.toHaveBeenCalled();
+  });
+
+  it("uses the latest connection when a pending resize settles", () => {
+    const test = fixture();
+    test.controller.schedule(); test.setConnection("new-connection");
+    vi.advanceTimersByTime(120);
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("new-connection", 80, 24);
+  });
+
+  it("cancels a pending resize when activation or a font change fits immediately", () => {
+    const test = fixture();
+    test.controller.schedule(true); test.container.clientWidth = 600;
+    test.controller.sync(); vi.advanceTimersByTime(500);
+    expect(test.fit).toHaveBeenCalledOnce();
+    expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 60, 24);
+    expect(test.terminal.refresh).toHaveBeenCalledOnce();
+  });
+});

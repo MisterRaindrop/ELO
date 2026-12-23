@@ -1,0 +1,364 @@
+import SwiftUI
+import MoshiCore
+
+struct PreviewHubView: View {
+    var initialHostID: String = ""
+    var body: some View {
+        List {
+            NavigationLink { HostPreviewView(initialHostID: initialHostID) } label: { Label("网页预览", systemImage: "globe") }
+            NavigationLink { SimulatorPreviewView() } label: { Label("应用模拟器", systemImage: "iphone") }
+        }.navigationTitle("预览").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct SimulatorPreviewView: View {
+    private enum Target: Hashable {
+        case ios, macOS
+
+        func matches(_ device: JSONValue) -> Bool {
+            let isMac = device["kind"].string?.lowercased() == "macos" || device["platform"].string?.lowercased() == "macos"
+            return self == .macOS ? isMac : !isMac
+        }
+    }
+
+    @Environment(WorkspaceStore.self) private var store
+    @Environment(SimulatorPreviewSession.self) private var session
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var viewID = UUID()
+    @State private var target = Target.ios
+    @State private var devices: [JSONValue] = []
+    @State private var refreshing = false
+    @State private var refreshID = 0
+    @State private var listError: String?
+
+    private var loading: Bool { refreshing || session.opening }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("应用类型", selection: $target) {
+                Text("iOS 模拟器").tag(Target.ios)
+                Text("macOS 应用").tag(Target.macOS)
+            }.pickerStyle(.segmented).padding(.horizontal, 16).padding(.vertical, 8)
+
+            if let player = session.nativePlayer {
+                NativeSimulatorPlayerView(player: player)
+                    .id(ObjectIdentifier(player))
+                    .overlay {
+                        if !player.hasFrame { ProgressView("正在连接画面…").tint(.white).foregroundStyle(.white) }
+                    }
+                HStack {
+                    Button("主屏幕", systemImage: "house") { player.sendInput(["button": .string("home")]) }
+                    if let error = player.inputError { ErrorText(text: error) }
+                    Spacer()
+                }.padding()
+            } else if let url = session.bridge.url {
+                LocalPreviewWebView(url: url, cookie: session.bridge.cookieValue)
+            } else {
+                let targets = devices.filter { target.matches($0) }
+                List {
+                    ForEach(Array(targets.enumerated()), id: \.offset) { _, device in
+                        Button {
+                            if let client = store.macClient, let id = device["id"].string {
+                                session.open(deviceID: id, client: client, useNative: target == .ios,
+                                             supportsDirect: store.capabilities.contains("mobile:simulator-direct"))
+                            }
+                        } label: {
+                            Label(device["name"].string ?? (target == .ios ? "模拟器" : "应用窗口"),
+                                  systemImage: target == .ios ? "iphone" : "macwindow")
+                        }.disabled(loading)
+                    }
+                    if targets.isEmpty && !loading {
+                        if target == .macOS {
+                            ContentUnavailableView {
+                                Label("没有可预览的应用窗口", systemImage: "macwindow")
+                            } description: {
+                                Text("在支持窗口串流的 ELO 中启用 macOS 应用窗口串流，授予屏幕录制权限并打开目标窗口。")
+                            } actions: {
+                                Button("刷新列表", systemImage: "arrow.clockwise") { refreshID += 1 }
+                                    .buttonStyle(.bordered)
+                            }.listRowBackground(Color.clear).listRowSeparator(.hidden)
+                        } else {
+                            Text("先在 Mac 启动要预览的 iOS 模拟器，再刷新列表。").foregroundStyle(.secondary)
+                        }
+                    }
+                    if loading { ProgressView() }
+                    if let error = session.error ?? listError ?? session.bridge.error { ErrorText(text: error) }
+                    if target == .ios || !targets.isEmpty {
+                        Text(target == .ios
+                             ? "画面来自 Mac 上正在运行的模拟器，可点击和滑动。开启画中画后，可在其他页面继续观看。"
+                             : "画面来自 Mac 上正在运行的应用窗口。退出页面后停止传输。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }.navigationTitle("应用模拟器").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if session.hasActiveStream {
+                    if let player = session.nativePlayer {
+                        Button("画中画", systemImage: player.isPiPActive ? "pip.exit" : "pip.enter") { player.togglePiP() }
+                            .disabled(player.isPiPStarting || (!player.isPiPActive && (!player.isPiPPossible || !player.hasFrame)))
+                        Menu("预览选项", systemImage: "ellipsis.circle") {
+                            Button("切换到网页预览", systemImage: "globe") { session.switchToWebPreview() }
+                                .disabled(player.keepsStreamInBackground)
+                        }
+                    }
+                    Button("关闭预览") { session.stop() }
+                } else { Button("刷新", systemImage: "arrow.clockwise") { refreshID += 1 }.disabled(loading) }
+            }
+            .task(id: scenePhase == .background ? nil : refreshID) {
+                guard scenePhase != .background, !session.hasActiveStream else { return }
+                await refresh()
+            }
+            .onChange(of: store.macClient.map(ObjectIdentifier.init)) { _, _ in
+                devices = []
+                listError = nil
+                refreshID += 1
+            }
+            .onChange(of: target) { _, _ in
+                session.stop()
+                session.clearError()
+                refreshID += 1
+            }
+            .onAppear { session.appear(viewID) }
+            .onDisappear { session.disappear(viewID) }
+            .onChange(of: session.bridge.url) { previous, current in
+                if previous != nil, current == nil, session.hasActiveStream {
+                    session.stop(error: session.bridge.error)
+                }
+            }
+    }
+
+    private func refresh() async {
+        let request = refreshID
+        let client = store.macClient
+        refreshing = true; listError = nil
+        defer { if request == refreshID { refreshing = false } }
+        do {
+            guard let client else { throw MacError.disconnected }
+            let result = try await client.mobileFeature(.simulatorList)
+            try Task.checkCancellation()
+            guard request == refreshID, store.macClient === client else { return }
+            devices = result["devices"].array
+        } catch {
+            if !Task.isCancelled && request == refreshID && store.macClient === client {
+                listError = "无法读取预览列表：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+@Observable @MainActor
+final class SimulatorPreviewSession {
+    private struct ActiveStream {
+        let id: String
+        let client: MacClient
+    }
+
+    private(set) var bridge = HostPreviewBridge()
+    private(set) var nativePlayer: NativeSimulatorPlayer?
+    private(set) var opening = false
+    private(set) var error: String?
+    private(set) var restoreRequest: UUID?
+    var hasActiveStream: Bool { activeStream != nil }
+    var isViewVisible: Bool { visibleViewID != nil }
+
+    private var activeStream: ActiveStream?
+    @ObservationIgnored private var client: MacClient?
+    @ObservationIgnored private var scenePhase = ScenePhase.inactive
+    private var visibleViewID: UUID?
+    @ObservationIgnored private var openGeneration = UUID()
+    @ObservationIgnored private var heartbeat: Task<Void, Never>?
+    @ObservationIgnored private var openingTask: Task<Void, Never>?
+    @ObservationIgnored private var closeTask: (task: Task<Void, Never>, client: MacClient)?
+    @ObservationIgnored private var restoreCompletion: (@Sendable (Bool) -> Void)?
+    @ObservationIgnored private var restoreTimeout: Task<Void, Never>?
+
+    deinit {
+        heartbeat?.cancel()
+        restoreTimeout?.cancel()
+        restoreCompletion?(false)
+    }
+
+    func updateClient(_ client: MacClient?) {
+        guard self.client !== client else { return }
+        stop()
+        clearError()
+        self.client = client
+    }
+
+    func updateScenePhase(_ phase: ScenePhase) {
+        scenePhase = phase
+        if phase == .background { nativePlayer?.prepareForBackground() }
+        reconcileLifecycle()
+    }
+
+    func appear(_ viewID: UUID) {
+        visibleViewID = viewID
+        nativePlayer?.setInlineVisible(true)
+        reconcileLifecycle()
+    }
+
+    func disappear(_ viewID: UUID) {
+        guard visibleViewID == viewID else { return }
+        visibleViewID = nil
+        nativePlayer?.setInlineVisible(false)
+        reconcileLifecycle()
+    }
+
+    func clearError() {
+        error = nil
+        bridge.error = nil
+    }
+
+    private func beginRestore(_ completion: @escaping @Sendable (Bool) -> Void) {
+        restoreCompletion?(false)
+        restoreCompletion = completion
+        restoreRequest = UUID()
+        // A dismissed navigation destination may never acknowledge the restore.
+        restoreTimeout?.cancel()
+        restoreTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            guard let self, restoreRequest != nil else { return }
+            cancelRestore()
+            reconcileLifecycle()
+        }
+        reconcileLifecycle()
+    }
+
+    private func cancelRestore() {
+        restoreTimeout?.cancel()
+        restoreTimeout = nil
+        let completion = restoreCompletion
+        restoreCompletion = nil
+        restoreRequest = nil
+        nativePlayer?.finishPiPRestore()
+        completion?(false)
+    }
+
+    private func reconcileLifecycle() {
+        if isViewVisible, let completion = restoreCompletion {
+            restoreCompletion = nil
+            completion(true)
+        }
+        // AVKit can finish stopping PiP before the scene becomes active.
+        if restoreRequest != nil, restoreCompletion == nil, isViewVisible, scenePhase == .active,
+           let player = nativePlayer, !player.hasActivePiP {
+            cancelRestore()
+        }
+        if (opening || hasActiveStream) && shouldStopSimulatorSession(
+            scenePhaseIsBackground: scenePhase == .background,
+            isPiPActive: nativePlayer?.hasActivePiP == true,
+            isPiPStarting: nativePlayer?.hasPendingPiPStart == true,
+            isRestoringFromPiP: nativePlayer?.isRestoringFromPiP == true,
+            isViewVisible: isViewVisible
+        ) {
+            stop()
+        }
+    }
+
+    func open(deviceID: String, client: MacClient, useNative: Bool, supportsDirect: Bool) {
+        guard !opening, activeStream == nil, isViewVisible, scenePhase != .background else { return }
+        updateClient(client)
+        clearError()
+        let attempt = UUID()
+        openGeneration = attempt
+        opening = true
+        let previousOpen = openingTask
+        let previousClose = closeTask?.client === client ? closeTask?.task : nil
+        let attemptBridge = HostPreviewBridge()
+        bridge = attemptBridge
+        openingTask = Task { @MainActor in
+            defer { if openGeneration == attempt { opening = false; openingTask = nil } }
+            do {
+                if let previousOpen { await previousOpen.value }
+                if let previousClose { await previousClose.value }
+                guard openGeneration == attempt, self.client === client else { return }
+                // Let the RPC finish so a late simulatorID can be closed cleanly.
+                let result = try await client.mobileFeature(.simulatorOpen, input: [
+                    "deviceID": .string(deviceID), "requestId": .string(UUID().uuidString),
+                    "profile": .string(client.credentials.relay != nil ? "relay" : "default")])
+                guard let id = result["simulatorID"].string, !id.isEmpty else { throw MacError.invalidResponse }
+                guard openGeneration == attempt, self.client === client else {
+                    _ = try? await client.mobileFeature(.simulatorClose, input: ["simulatorID": .string(id)])
+                    return
+                }
+                activeStream = ActiveStream(id: id, client: client)
+                if useNative && supportsDirect {
+                    let player = NativeSimulatorPlayer(client: client, simulatorID: id)
+                    player.onFatalError = { [weak self] in self?.stop(error: $0) }
+                    player.onPiPLifecycleChange = { [weak self] in self?.reconcileLifecycle() }
+                    player.onPiPRestore = { [weak self] completion in
+                        if let self { beginRestore(completion) } else { completion(false) }
+                    }
+                    nativePlayer = player
+                    player.setInlineVisible(isViewVisible)
+                    player.start()
+                } else {
+                    try await attemptBridge.startSimulator(client: client, id: id, opened: result,
+                                                           supportsDirect: supportsDirect)
+                }
+                guard openGeneration == attempt, self.client === client else {
+                    attemptBridge.stop()
+                    return
+                }
+                heartbeat = Task { @MainActor [weak self] in
+                    while !Task.isCancelled {
+                        do {
+                            try await Task.sleep(for: .seconds(30))
+                            guard let self, openGeneration == attempt, self.client === client else { return }
+                            _ = try await client.mobileFeature(.simulatorKeepalive, input: ["simulatorID": .string(id)])
+                        } catch {
+                            if !Task.isCancelled, let self, openGeneration == attempt, self.client === client {
+                                stop(error: error.localizedDescription)
+                            }
+                            return
+                        }
+                    }
+                }
+            } catch {
+                if openGeneration == attempt, self.client === client {
+                    stop(error: error.localizedDescription)
+                } else {
+                    attemptBridge.stop()
+                }
+            }
+        }
+    }
+
+    func switchToWebPreview() {
+        guard let stream = activeStream, let player = nativePlayer, !player.keepsStreamInBackground, !player.isRestoringFromPiP else { return }
+        let attempt = openGeneration
+        let attemptBridge = bridge
+        player.stop()
+        nativePlayer = nil
+        opening = true
+        openingTask = Task { @MainActor in
+            defer { if openGeneration == attempt { opening = false; openingTask = nil } }
+            do {
+                try await attemptBridge.startDirectSimulator(client: stream.client, simulatorID: stream.id)
+                if openGeneration != attempt { attemptBridge.stop() }
+            } catch {
+                if openGeneration == attempt {
+                    stop(error: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func stop(error message: String? = nil) {
+        if let message { error = message }
+        cancelRestore()
+        openGeneration = UUID()
+        opening = false
+        heartbeat?.cancel(); heartbeat = nil
+        let stream = activeStream
+        activeStream = nil
+        nativePlayer?.stop()
+        nativePlayer = nil
+        bridge.stop()
+        if let stream {
+            let close = Task { _ = try? await stream.client.mobileFeature(.simulatorClose, input: ["simulatorID": .string(stream.id)]) }
+            closeTask = (close, stream.client)
+        }
+    }
+}

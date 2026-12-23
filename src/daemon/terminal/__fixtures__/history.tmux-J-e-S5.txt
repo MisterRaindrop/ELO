@@ -1,0 +1,14 @@
+row 20 [34mc20
+[39mrow 21 [35mc21
+[39mrow 22 [36mc22
+[39mrow 23 [37mc23
+[39mrow 24 [30mc24
+[39mrow 25 [31mc25
+[39mrow 26 [32mc26
+[39mrow 27 [33mc27
+[39mrow 28 [34mc28
+[39mrow 29 [35mc29
+[39mrow 30 [36mc30
+[39mlong-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-end
+[48;5;236m bg-line 
+[49m中文宽字符测试abc

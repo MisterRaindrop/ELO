@@ -1,0 +1,159 @@
+// @vitest-environment jsdom
+
+import "@testing-library/jest-dom/vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CommandPalette, matchCommands, type PaletteCommand } from "./CommandPalette";
+
+afterEach(cleanup);
+
+const copy = { title: "命令", placeholder: "搜索", empty: "没有匹配的命令" };
+
+function Harness({ commands }: { commands: PaletteCommand[] }): React.JSX.Element {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)}>打开</button>
+      <CommandPalette open={open} commands={commands} copy={copy} onClose={() => setOpen(false)} />
+    </>
+  );
+}
+
+const commandsWith = (run: (id: string) => void): PaletteCommand[] => [
+  { id: "a", label: "个人助手", detail: "Bot 对话", run: () => run("a") },
+  { id: "b", label: "pxf", detail: "终端 · host-a", run: () => run("b") },
+  { id: "c", label: "打开设置", run: () => run("c") },
+];
+
+describe("CommandPalette", () => {
+  it("opens with the search focused, moves with the arrows (wrapping), runs on Enter and gives focus back", () => {
+    const ran = vi.fn();
+    render(<Harness commands={commandsWith(ran)} />);
+    const opener = screen.getByRole("button", { name: "打开" });
+    opener.focus();
+    fireEvent.click(opener);
+
+    const input = screen.getByRole("combobox");
+    expect(input).toHaveFocus();
+    const options = screen.getAllByRole("option");
+    expect(options).toHaveLength(3);
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(screen.getAllByRole("option")[2]).toHaveAttribute("aria-selected", "true");
+    expect(input).toHaveAttribute("aria-activedescendant", screen.getAllByRole("option")[2].id);
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(screen.getAllByRole("option")[1]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(ran).toHaveBeenCalledWith("b");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(opener).toHaveFocus();
+  });
+
+  it("filters as you type, on the label and the detail, and says when nothing matches", () => {
+    render(<Harness commands={commandsWith(() => undefined)} />);
+    fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    const input = screen.getByRole("combobox");
+
+    fireEvent.change(input, { target: { value: "终端" } });
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual(["pxf终端 · host-a"]);
+    fireEvent.change(input, { target: { value: "zzz" } });
+    expect(screen.queryAllByRole("option")).toHaveLength(0);
+    expect(screen.getByText("没有匹配的命令")).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("closes on Escape and on a click outside without running anything; reopening starts fresh", () => {
+    const ran = vi.fn();
+    render(<Harness commands={commandsWith(ran)} />);
+    fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "设置" } });
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    expect(screen.getByRole("combobox")).toHaveValue("");
+    fireEvent.mouseDown(document.querySelector(".command-palette-backdrop")!);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(ran).not.toHaveBeenCalled();
+  });
+
+  it("runs a row on click and follows the pointer", () => {
+    const ran = vi.fn();
+    render(<Harness commands={commandsWith(ran)} />);
+    fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    fireEvent.mouseMove(screen.getAllByRole("option")[2]);
+    expect(screen.getAllByRole("option")[2]).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getAllByRole("option")[0]);
+    expect(ran).toHaveBeenCalledWith("a");
+  });
+
+  it("gives focus back when closed from outside, as ⌘K pressed again does", () => {
+    const commands = commandsWith(() => undefined);
+    const view = render(<><button type="button">终端</button><CommandPalette open={false} commands={commands} copy={copy} onClose={() => undefined} /></>);
+    const terminal = screen.getByRole("button", { name: "终端" });
+    terminal.focus();
+    view.rerender(<><button type="button">终端</button><CommandPalette open commands={commands} copy={copy} onClose={() => undefined} /></>);
+    expect(screen.getByRole("combobox")).toHaveFocus();
+    view.rerender(<><button type="button">终端</button><CommandPalette open={false} commands={commands} copy={copy} onClose={() => undefined} /></>);
+    expect(terminal).toHaveFocus();
+  });
+
+  it("does not scroll back to the highlight on an unrelated command snapshot", () => {
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+    const scroll = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
+    try {
+      const commands = commandsWith(() => undefined);
+      const view = render(<CommandPalette open commands={commands} copy={copy} onClose={() => undefined} />);
+      const initialScrolls = scroll.mock.calls.length;
+      view.rerender(<CommandPalette open commands={commands.map((command) => ({ ...command }))} copy={copy} onClose={() => undefined} />);
+      expect(scroll).toHaveBeenCalledTimes(initialScrolls);
+      fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+      expect(scroll).toHaveBeenCalledTimes(initialScrolls + 1);
+    } finally {
+      if (original) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", original);
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+  });
+
+  it("keeps the highlight on the same command when the list changes underneath", () => {
+    const ran = vi.fn();
+    const commands = commandsWith(ran);
+    const view = render(<CommandPalette open commands={commands} copy={copy} onClose={() => undefined} />);
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+    expect(screen.getAllByRole("option")[1]).toHaveTextContent("pxf");
+
+    // A host poll adds a session above it.
+    view.rerender(<CommandPalette open commands={[{ id: "new", label: "新会话", run: () => ran("new") }, ...commands]} copy={copy} onClose={() => undefined} />);
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    expect(ran).toHaveBeenCalledWith("b");
+  });
+
+  it("keeps showing its list while it leaves, even when the app empties the commands on close", () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: false, media: query }));
+    const commands = commandsWith(() => undefined);
+    function Emptying(): React.JSX.Element {
+      const [open, setOpen] = useState(true);
+      // As App does: no commands are built while the palette is closed.
+      return <CommandPalette open={open} commands={open ? commands : []} copy={copy} onClose={() => setOpen(false)} />;
+    }
+    render(<Emptying />);
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
+    expect(document.querySelector("[data-presence='closing']")).not.toBeNull();
+    expect(screen.queryByText("没有匹配的命令")).toBeNull();
+    expect(screen.getAllByRole("option")).toHaveLength(3);
+    vi.unstubAllGlobals();
+  });
+
+  it("matches every word, ignoring case", () => {
+    const commands = commandsWith(() => undefined);
+    expect(matchCommands(commands, "PXF host-a").map((command) => command.id)).toEqual(["b"]);
+    expect(matchCommands(commands, "pxf 229")).toEqual([]);
+    expect(matchCommands(commands, "  ")).toHaveLength(3);
+  });
+});

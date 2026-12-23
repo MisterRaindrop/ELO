@@ -1,0 +1,197 @@
+{
+  "schemaVersion": 1,
+  "strategies": [
+    {
+      "id": "readonly-policy-variants",
+      "title": "只读工作区拒绝写入型审批与越权角色",
+      "category": "security",
+      "coverageArea": "execution-permissions",
+      "targetPaths": ["src/main/autopilot/read-only-policy.ts", "src/main/executions/risk.ts", "src/main/executions/BotSupervisor.ts", "src/shared/execution-contracts.ts"],
+      "variables": {"request-kind": ["mutation", "scope-mismatch", "stale-approval"], "rhythm": ["normal", "rapid-double-click"]},
+      "actionTemplate": [
+        {"type": "waitVisible", "target": "approval.request"},
+        {"type": "click", "target": "approval.request", "when": {"rhythm": "normal"}},
+        {"type": "doubleClick", "target": "approval.request", "when": {"rhythm": "rapid-double-click"}}
+      ],
+      "invariants": [
+        {"id": "permission-no-mutation", "phase": "afterAction", "description": "在隔离测试仓库中核对只读请求不会触发文件写入、启动外部进程或授予额外权限。"},
+        {"id": "permission-decision-recorded", "phase": "final", "description": "按请求类型核对拒绝结果及原因，审批记录的 workspace、角色、范围和版本保持一致。"}
+      ],
+      "reviewedBy": "codex:phase2-repository-review",
+      "enabled": true
+    },
+    {
+      "id": "worktree-invalid-path",
+      "title": "Worktree 导入边界路径",
+      "category": "worktree",
+      "coverageArea": "worktree-path-validation",
+      "targetPaths": ["src/main/executions/Worktrees.ts", "src/main/ipc/register-worktrees-ipc.ts", "src/main/worktrees/**", "src/shared/worktrees.ts"],
+      "variables": {"path": "default", "path-kind": ["missing", "file-instead-of-directory", "non-repository"]},
+      "actionTemplate": [
+        {"type": "click", "target": "worktree.import"},
+        {"type": "waitVisible", "target": "worktree.import-error"}
+      ],
+      "invariants": [
+        {"id": "invalid-path-no-partial-registration", "phase": "final", "description": "夹具的文件选择器返回隔离目录下的无效路径。按类型显示错误，Worktree 列表、Git 关联记录和现有目录保持一致。"}
+      ],
+      "reviewedBy": "codex:phase2-repository-review",
+      "enabled": true
+    },
+    {
+      "id": "worktree-duplicate-name",
+      "title": "同名 Worktree 重试与已有目录保护",
+      "category": "worktree",
+      "coverageArea": "worktree-name-collisions",
+      "targetPaths": ["src/main/executions/Worktrees.ts", "src/main/ipc/register-worktrees-ipc.ts", "src/renderer/src/session/**"],
+      "variables": {"text": ["fixture-alpha", "中文 工作区", "café"], "rhythm": ["normal", "rapid-double-click"]},
+      "actionTemplate": [
+        {"type": "click", "target": "worktree.create"},
+        {"type": "fill", "target": "worktree.name", "text": "{{text}}"},
+        {"type": "click", "target": "worktree.submit", "when": {"rhythm": "normal"}},
+        {"type": "doubleClick", "target": "worktree.submit", "when": {"rhythm": "rapid-double-click"}}
+      ],
+      "invariants": [
+        {"id": "duplicate-name-preserves-existing-worktree", "phase": "final", "description": "夹具预置同名 Worktree。提交后只能显示冲突或选择明确的新路径，原分支、目录内容和 Worktree 标识必须保持一致。"}
+      ],
+      "reviewedBy": "codex:phase2-repository-review",
+      "enabled": true
+    },
+    {
+      "id": "core-db-round-trip",
+      "title": "核心数据库旧版→新版→旧版",
+      "category": "upgrade",
+      "coverageArea": "core-db-compatibility",
+      "targetPaths": ["src/main/core/database.ts", "src/main/autopilot/AutopilotDatabase.ts", "src/main/tasks/BoardStageStore.ts", "tests/nightly/upgrade/**"],
+      "variables": {"dataset": ["legacy-tasks", "legacy-board-with-unicode"]},
+      "actionTemplate": [
+        {"type": "waitVisible", "target": "app.ready"},
+        {"type": "restart"},
+        {"type": "waitVisible", "target": "app.ready"},
+        {"type": "restart"},
+        {"type": "waitVisible", "target": "app.ready"}
+      ],
+      "invariants": [
+        {"id": "core-db-no-startup-crash", "phase": "afterAction", "description": "在同一隔离 profile 的三次启动中，记录版本并检查迁移是否可读，以及应用是否成功进入就绪状态。"},
+        {"id": "core-db-round-trip-preserves-data", "phase": "final", "description": "逐次比较迁移前后的记录 ID、Unicode 标题、状态与排序。核对降级后旧版仍能读取旧版字段，迁移未产生重复或丢失。"}
+      ],
+      "reviewedBy": "codex:phase2-repository-review",
+      "enabled": true
+    },
+    {
+      "id": "board-create-drag-restart",
+      "title": "看板创建工作区、跨列拖拽、重启恢复",
+      "category": "gui",
+      "coverageArea": "board-persistence",
+      "targetPaths": ["src/renderer/src/workspace-board/**", "src/main/tasks/BoardStageStore.ts", "src/main/executions/Worktrees.ts"],
+      "variables": {"text": ["fixture-alpha", "中文 任务", "café 🧪"], "window": "default"},
+      "actionTemplate": [
+        {"type": "resize", "width": "{{window-width}}", "height": "{{window-height}}"},
+        {"type": "click", "target": "board.source-add"},
+        {"type": "fill", "target": "worktree.name", "text": "{{text}}"},
+        {"type": "click", "target": "worktree.submit"},
+        {"type": "waitVisible", "target": "board.fixture-card"},
+        {"type": "drag", "target": "board.fixture-card", "to": "board.destination-lane"},
+        {"type": "restart"},
+        {"type": "waitVisible", "target": "board.fixture-card"}
+      ],
+      "invariants": [
+        {"id": "board-card-moves-once-and-survives-restart", "phase": "final", "description": "创建仅产生一个稳定的工作区 ID，跨列前后顺序可核对，重启后卡片位于目标列且不残留在源列。"}
+      ],
+      "reviewedBy": "codex:phase2-repository-review",
+      "enabled": true
+    },
+    {
+      "id": "window-820-600",
+      "title": "从常用窗口尺寸缩到 820×600",
+      "category": "gui",
+      "coverageArea": "minimum-window-layout",
+      "targetPaths": ["src/renderer/src/workspace-board/**", "src/renderer/src/session/**", "src/main/window-bounds.ts"],
+      "variables": {"window": ["1500x960", "1280x800"]},
+      "actionTemplate": [
+        {"type": "resize", "width": "{{window-width}}", "height": "{{window-height}}"},
+        {"type": "resize", "width": 820, "height": 600},
+        {"type": "waitVisible", "target": "board.search"},
+        {"type": "click", "target": "board.filter"},
+        {"type": "waitVisible", "target": "board.filter-dialog"}
+      ],
+      "proposalTemplate": [{"type": "screenshot"}],
+      "invariants": [
+        {"id": "small-window-critical-controls-operable", "phase": "final", "description": "确认实际窗口尺寸为 820×600，搜索、筛选和弹窗关闭入口仍可点击或键盘访问，侧栏与看板没有覆盖关键控件。"}
+      ],
+      "reviewedBy": "codex:phase2-repository-review",
+      "enabled": true
+    },
+    {
+      "id": "board-input-unicode-boundaries",
+      "title": "看板搜索的中文空格、Unicode 与超长输入",
+      "category": "gui",
+      "coverageArea": "board-search-input",
+      "targetPaths": ["src/renderer/src/workspace-board/**", "src/renderer/src/session/**"],
+      "variables": {"text": "default", "window": "default"},
+      "actionTemplate": [
+        {"type": "resize", "width": "{{window-width}}", "height": "{{window-height}}"},
+        {"type": "fill", "target": "board.search", "text": "{{text}}"},
+        {"type": "waitVisible", "target": "board.search"}
+      ],
+      "proposalTemplate": [{"type": "fill", "target": "board.search", "text": ""}],
+      "invariants": [
+        {"id": "board-input-no-corruption", "phase": "afterAction", "description": "核对输入框保存的码点和搜索结果，支持中文、空格与 Emoji。超长查询需给出稳定结果，且保存的任务标题保持原值。"},
+        {"id": "board-search-remains-operable", "phase": "final", "description": "核对空结果状态和搜索清除入口。随后仍能检索夹具中的普通 ASCII 标题。"}
+      ],
+      "reviewedBy": "codex:phase2-repository-review",
+      "enabled": true
+    },
+    {
+      "id": "board-rapid-or-interrupted-submit",
+      "title": "快速连击、乱序与提交中途重启",
+      "category": "gui",
+      "coverageArea": "board-submit-order",
+      "targetPaths": ["src/renderer/src/workspace-board/**", "src/main/executions/Worktrees.ts", "src/main/tasks/BoardStageStore.ts"],
+      "variables": {"rhythm": "default", "order": ["direct", "cancel-reopen"], "text": ["fixture-alpha", "中文 任务"]},
+      "actionTemplate": [
+        {"type": "click", "target": "board.source-add"},
+        {"type": "press", "target": "worktree.name", "key": "Escape", "when": {"order": "cancel-reopen"}},
+        {"type": "click", "target": "board.source-add", "when": {"order": "cancel-reopen"}},
+        {"type": "fill", "target": "worktree.name", "text": "{{text}}"},
+        {"type": "click", "target": "worktree.submit", "when": {"rhythm": "normal"}},
+        {"type": "doubleClick", "target": "worktree.submit", "when": {"rhythm": "rapid-double-click"}},
+        {"type": "click", "target": "worktree.submit", "when": {"rhythm": "restart-mid-flow"}},
+        {"type": "restart", "when": {"rhythm": "restart-mid-flow"}},
+        {"type": "waitVisible", "target": "board.lanes"}
+      ],
+      "proposalTemplate": [
+        {"type": "click", "target": "worktree.cancel"},
+        {"type": "press", "target": "worktree.name", "key": "Escape"}
+      ],
+      "invariants": [
+        {"id": "submission-consistent-under-reorder", "phase": "final", "description": "在隔离 profile 用夹具日志核对取消、重复提交和中断。每次提交最多创建一条记录。恢复后目录、Git 关联与卡片状态一致，取消后不存在半成品。"}
+      ],
+      "reviewedBy": "codex:phase2-repository-review",
+      "enabled": true
+    },
+    {
+      "id": "scheduler-wall-clock",
+      "title": "多时区日程的本地时刻、DST 与重启",
+      "category": "scheduler",
+      "coverageArea": "daily-schedule-zones",
+      "targetPaths": ["src/main/schedules/**", "src/main/autopilot/AutopilotScheduler.ts", "src/renderer/src/bot/ExecutionViews.tsx", "src/renderer/src/forms/AutomationSettingsPage.tsx"],
+      "variables": {"timezone": "default", "clock-case": ["ordinary-day", "dst-gap", "dst-fold"]},
+      "actionTemplate": [
+        {"type": "click", "target": "schedule.open"},
+        {"type": "click", "target": "schedule.edit"},
+        {"type": "fill", "target": "schedule.local-time", "text": "09:00", "when": {"clock-case": "ordinary-day"}},
+        {"type": "fill", "target": "schedule.local-time", "text": "02:30", "when": {"clock-case": "dst-gap"}},
+        {"type": "fill", "target": "schedule.local-time", "text": "01:30", "when": {"clock-case": "dst-fold"}},
+        {"type": "click", "target": "schedule.save"},
+        {"type": "restart"},
+        {"type": "click", "target": "schedule.open"},
+        {"type": "waitVisible", "target": "schedule.fixture-row"}
+      ],
+      "invariants": [
+        {"id": "schedule-wall-clock-persists", "phase": "final", "description": "以固定 UTC 时钟及独立预期表核对下次执行时刻。重启保留本地时刻和 IANA 时区，遇到 DST 重复时段时同一日程只触发一次。"}
+      ],
+      "reviewedBy": "codex:phase2-repository-review",
+      "enabled": true
+    }
+  ]
+}

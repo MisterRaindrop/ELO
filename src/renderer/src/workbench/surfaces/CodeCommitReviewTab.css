@@ -1,0 +1,37 @@
+.code-commit-review { --review-stream-padding: 10px; display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--mac-text); background: var(--mac-window); font: 12px var(--mac-font); }
+.code-commit-review :where(.code-commit-review__toolbar button, .code-commit-review__file-header button, .code-commit-review__retry-btn, .code-commit-review__notice button, input[type=search]) { border: 1px solid var(--mac-separator-strong); border-radius: 5px; padding: 4px 7px; background: var(--mac-control); color: var(--mac-text); font: inherit; }
+.code-commit-review :where(button) { cursor: pointer; }
+.code-commit-review :where(button:hover) { background: var(--mac-hover); }
+.code-commit-review :where(button[aria-pressed=true]) { color: var(--mac-blue-text); background: var(--mac-blue-soft); }
+.code-commit-review :focus-visible { outline: 2px solid var(--mac-accent); outline-offset: -2px; }
+.code-commit-review__toolbar { position: sticky; top: 0; z-index: 3; flex: 0 0 auto; background: var(--mac-panel); border-bottom: 1px solid var(--mac-separator); padding: 8px 10px; }
+.code-commit-review__summary, .code-commit-review__controls { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.code-commit-review__summary { margin-bottom: 7px; }
+.code-commit-review__summary strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%; }
+.code-commit-review__summary time, .code-commit-review__summary > span { color: var(--mac-secondary); font-size: 11px; }
+.code-commit-review__controls input { min-width: 100px; flex: 1; }
+.code-commit-review__body { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+.code-commit-review__sidebar { flex: 0 0 clamp(180px, 26%, 320px); min-width: 0; overflow: auto; padding: 6px; border-right: 1px solid var(--mac-separator); background: var(--mac-panel); }
+.code-commit-review__stream { flex: 1; min-width: 0; overflow: auto; padding: var(--review-stream-padding); scroll-padding-top: 8px; }
+.code-commit-review__card { border: 1px solid var(--mac-separator-strong); border-radius: 6px; margin-bottom: 12px; scroll-margin-top: 8px; }
+.code-commit-review__file-header { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; position: sticky; top: calc(-1 * var(--review-stream-padding)); z-index: 2; background: var(--mac-panel); padding: 6px 8px; border-bottom: 1px solid var(--mac-separator); border-radius: 6px 6px 0 0; }
+.code-commit-review__file-header strong { min-width: 80px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 500 11px var(--mac-mono); }
+.code-commit-review__file-header label { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.code-commit-review__file-body { overflow-x: auto; min-height: 50px; }
+.code-commit-review__file-body p, .code-commit-review [role=alert] { padding: 10px; color: var(--mac-secondary); }
+.code-commit-review [role=alert] { color: var(--mac-danger-text); }
+.code-commit-review__diff { width: 100%; border-collapse: collapse; font: 11px/1.6 var(--mac-mono); }
+.code-commit-review__diff td { padding: 0 7px; vertical-align: top; }
+.code-commit-review__diff pre { margin: 0; font: inherit; white-space: pre; min-height: 1.6em; tab-size: 4; }
+.code-commit-review__diff .line-number { width: 1%; min-width: 35px; text-align: right; color: var(--mac-tertiary); user-select: none; border-right: 1px solid var(--mac-separator); }
+.code-commit-review__diff .line-prefix { width: 1%; user-select: none; }
+.code-commit-review__diff .is-add { background: var(--mac-accent-soft); }
+.code-commit-review__diff .is-del { background: var(--mac-danger-soft); }
+.code-commit-review__diff .is-hunk { color: var(--mac-blue-text); background: var(--mac-blue-soft); }
+.code-commit-review__diff .is-meta { color: var(--mac-secondary); }
+.code-commit-review__diff.is-split { table-layout: fixed; }
+.code-commit-review__diff.is-split td { overflow: hidden; }
+.code-commit-review__diff.is-split pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.code-commit-review__diff.is-split .line-number { width: 42px; }
+.code-commit-review__no-newline { color: var(--mac-secondary); white-space: normal; overflow-wrap: anywhere; }
+.code-commit-review__notice { background: var(--mac-orange-soft); }

@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "types": ["node", "electron-vite/node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": false,
+    "noEmit": true,
+    "paths": {
+      "@xterm/headless-daemon": ["./src/daemon/emulation/types/headless-daemon.d.ts"],
+      "@xterm/addon-serialize-daemon": ["./src/daemon/emulation/types/addon-serialize-daemon.d.ts"]
+    }
+  },
+  "include": [
+    "electron.vite.config.ts",
+    "vite.daemon.config.ts",
+    "vite.plugins.config.ts",
+    "vitest.nightly.config.ts",
+    "vitest.coverage-all.config.ts",
+    "vitest.gui.config.ts",
+    "src/main/**/*.ts",
+    "src/cli/**/*.ts",
+    "src/preload/**/*.ts",
+    "src/shared/**/*.ts",
+    "src/daemon/**/*.ts",
+    "plugins/**/*.ts",
+    "tests/**/*.ts"
+  ],
+  "exclude": ["tests/nightly/L1-specs/main-regressions.nightly.test.ts"]
+}

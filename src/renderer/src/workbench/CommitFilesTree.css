@@ -1,0 +1,20 @@
+.commit-files-tree, .commit-files-tree ul { list-style: none; padding: 0; margin: 0; }
+.commit-files-tree { min-height: 0; overflow: auto; color: var(--mac-text); font-size: 11.5px; }
+.commit-files-tree ul { padding-left: 14px; }
+.commit-files-tree__row { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 25px; padding: 3px 6px; border: 0; border-radius: 4px; background: transparent; color: inherit; text-align: left; cursor: pointer; font: inherit; }
+.commit-files-tree__row:hover { background: var(--mac-hover); }
+.commit-files-tree__row.is-active { background: var(--mac-blue-soft); }
+.commit-files-tree__row:focus-visible { outline: 1px solid var(--mac-accent); outline-offset: -1px; }
+.commit-files-tree__icon { flex: 0 0 auto; color: var(--mac-secondary); }
+.commit-files-tree__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 30px; }
+.commit-files-tree__rename { color: var(--mac-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.commit-files-tree__stats { flex: 0 0 auto; white-space: nowrap; color: var(--mac-secondary); font-family: var(--mac-mono); }
+.commit-files-tree__add { color: var(--mac-accent-text); }
+.commit-files-tree__del { color: var(--mac-danger-text); }
+.commit-files-tree__status { flex: 0 0 auto; font: 600 10px var(--mac-mono); padding: 1px 4px; border-radius: 3px; background: var(--mac-control); }
+.commit-files-tree__status--A, .commit-files-tree__status--C { color: var(--mac-accent-text); background: var(--mac-accent-soft); }
+.commit-files-tree__status--M { color: var(--mac-orange-text); background: var(--mac-orange-soft); }
+.commit-files-tree__status--D { color: var(--mac-danger-text); background: var(--mac-danger-soft); }
+.commit-files-tree__status--R { color: var(--mac-blue-text); background: var(--mac-blue-soft); }
+.commit-files-tree__icon { display: inline-flex; align-items: center; gap: 2px; }
+.commit-files-tree__icon svg { width: 14px; height: 14px; }

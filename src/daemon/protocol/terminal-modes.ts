@@ -1,0 +1,17 @@
+/*
+ * From Orca (https://github.com/stablyai/orca) 0f25432f, src/main/daemon/protocol/terminal-modes.ts.
+ * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
+ */
+export type TerminalModes = {
+  bracketedPaste: boolean
+  mouseTracking: boolean
+  mouseTrackingMode?: 'none' | 'x10' | 'vt200' | 'drag' | 'any'
+  sgrMouseMode?: boolean
+  sgrMousePixelsMode?: boolean
+  applicationCursor: boolean
+  alternateScreen: boolean
+  /** Kitty flags are restored separately after snapshot screen switches. */
+  kittyKeyboardFlags?: number
+  /** XTMODKEYS level; absent until first set, including an explicit disable. */
+  modifyOtherKeys?: number
+}

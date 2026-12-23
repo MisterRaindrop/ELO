@@ -1,0 +1,305 @@
+/* VS Code Peek References View (2-column Live Code Preview + Reference Tree) */
+.code-peek-ref {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-height: 170px;
+  background: var(--mac-window);
+  border-top: 1px solid #007acc;
+  border-bottom: 1px solid #007acc;
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.28);
+  outline: none;
+  z-index: 24;
+  user-select: none;
+}
+
+.code-peek-ref__top-resizer {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 6px;
+  cursor: ns-resize;
+  z-index: 4;
+}
+
+.code-peek-ref__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 27px;
+  padding: 0 8px 0 10px;
+  flex: 0 0 27px;
+  background: var(--mac-panel);
+  border-bottom: 1px solid var(--mac-separator);
+  font-size: 12px;
+}
+
+.code-peek-ref__title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.code-peek-ref__file-name {
+  font-weight: 600;
+  color: var(--mac-text);
+  flex: 0 0 auto;
+}
+
+.code-peek-ref__dir-path {
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.code-peek-ref__count-label {
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  flex: 0 0 auto;
+}
+
+.code-peek-ref__ms {
+  margin-left: 4px;
+  font: 500 10px/1 var(--mac-mono);
+  color: var(--mac-tertiary);
+  flex: 0 0 auto;
+}
+
+.code-peek-ref__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.code-peek-ref__btn {
+  display: inline-grid;
+  place-items: center;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.code-peek-ref__btn:hover:not(:disabled) {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.code-peek-ref__btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.code-peek-ref__btn--close {
+  font-size: 15px;
+}
+
+.code-peek-ref__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Left Pane: Live Read-Only Monaco Code Preview */
+.code-peek-ref__preview {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 180px;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--mac-window);
+}
+
+.code-peek-ref__editor-host {
+  width: 100%;
+  height: 100%;
+}
+
+.code-peek-ref__editor-host.is-hidden {
+  visibility: hidden;
+}
+
+.code-peek-ref__preview-state {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  color: var(--mac-tertiary);
+}
+
+/* Warm Amber-Orange Highlight inside Left Monaco Editor (VS Code Peek style) */
+.code-peek-ref__editor-line-active {
+  background: rgba(10, 132, 255, 0.11);
+}
+
+.code-peek-ref__editor-token {
+  background: rgba(234, 150, 62, 0.22);
+  border-radius: 2px;
+}
+
+.code-peek-ref__editor-token-active {
+  background: rgba(234, 150, 62, 0.38);
+  outline: 1px solid rgba(234, 150, 62, 0.65);
+  border-radius: 2px;
+}
+
+/* Draggable vertical divider */
+.code-peek-ref__v-sash {
+  width: 3px;
+  flex: 0 0 3px;
+  background: var(--mac-separator);
+  cursor: ew-resize;
+  transition: background 120ms ease;
+}
+
+.code-peek-ref__v-sash:hover {
+  background: #007acc;
+}
+
+/* Right Pane: VS Code Compact References Tree */
+.code-peek-ref__tree {
+  flex: 0 0 auto;
+  min-width: 190px;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--mac-panel);
+  padding: 3px 0 6px;
+}
+
+.code-peek-ref__group {
+  display: flex;
+  flex-direction: column;
+}
+
+.code-peek-ref__group-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  height: 23px;
+  padding: 0 8px 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--mac-text);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.code-peek-ref__group-head:hover {
+  background: var(--mac-hover);
+}
+
+.code-peek-ref__caret {
+  width: 11px;
+  flex: 0 0 11px;
+  font-size: 10px;
+  color: var(--mac-tertiary);
+  text-align: center;
+}
+
+.code-peek-ref__group-name {
+  font-weight: 560;
+  color: var(--mac-text);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.code-peek-ref__group-dir {
+  color: var(--mac-tertiary);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.code-peek-ref__group-count {
+  margin-left: auto;
+  padding: 0 5px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: 99px;
+  background: var(--mac-control);
+  color: var(--mac-secondary);
+  font: 550 10px/15px var(--mac-mono);
+  flex: 0 0 auto;
+}
+
+.code-peek-ref__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  height: 22px;
+  padding: 0 8px 0 24px;
+  border: 0;
+  background: transparent;
+  color: var(--mac-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.code-peek-ref__row--flat {
+  padding-left: 10px;
+}
+
+.code-peek-ref__row:hover {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
+
+.code-peek-ref__row.is-active {
+  background: rgba(10, 132, 255, 0.24);
+  color: var(--mac-text);
+}
+
+.code-peek-ref__snippet {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 11.5px/1.35 var(--mac-mono);
+}
+
+.code-peek-ref__mark {
+  background: rgba(234, 150, 62, 0.36);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.code-peek-ref__ln {
+  flex: 0 0 auto;
+  font: 500 10px/1 var(--mac-mono);
+  color: var(--mac-tertiary);
+  opacity: 0;
+  transition: opacity 90ms ease;
+}
+
+.code-peek-ref__row:hover .code-peek-ref__ln,
+.code-peek-ref__row.is-active .code-peek-ref__ln {
+  opacity: 0.85;
+}

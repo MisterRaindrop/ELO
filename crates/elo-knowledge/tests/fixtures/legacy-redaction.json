@@ -1,0 +1,54 @@
+[
+  {
+    "text": "token=keepValue password=hunter2 export GITHUB_TOKEN=abc123xyz789",
+    "expected": "token=keepValue password=[已脱敏:password:4c46ab0e] export GITHUB_TOKEN=[已脱敏:env-secret:ac25706b]"
+  },
+  {
+    "text": "password: \"p@ss word\"; token = getToken()",
+    "expected": "password: \"[已脱敏:password:3dcd1745]\"; token = getToken()"
+  },
+  {
+    "text": "ProjectFalcon and projectfalcon: dev@example.com, git@github.com, 10.0.0.42, 8.8.8.8",
+    "expected": "[已脱敏:custom:50c60f0a] and [已脱敏:custom:50c60f0a]: [已脱敏:email:88098b49], git@github.com, [已脱敏:private-ip:31858da1], 8.8.8.8"
+  },
+  {
+    "text": "git clone https://alice:hunter2pass@example.com/repo.git",
+    "expected": "git clone https://alice:[已脱敏:url-password:c9a1ec40]@example.com/repo.git"
+  },
+  {
+    "text": "Authorization: Bearer abcDEF123456ghiJKL789",
+    "expected": "Authorization: Bearer [已脱敏:bearer:8e0a7b42]"
+  },
+  {
+    "text": "value ghp_Zq8vT3kLm9Np2Rs5Wx7Yb4Cd6Ef1Gh0Jk3Lm",
+    "expected": "value [已脱敏:github-token:98055eed]"
+  },
+  {
+    "text": "value q8Z3vN7wL2xK9mB4tR6yH1cJ5dF0gS8a.",
+    "expected": "value [已脱敏:high-entropy:09b1d048]."
+  },
+  {
+    "text": "git rev 1ead324a9c4f0b2e8d7c6b5a4f3e2d1c0b9a8f7e",
+    "expected": "git rev 1ead324a9c4f0b2e8d7c6b5a4f3e2d1c0b9a8f7e"
+  },
+  {
+    "text": "data:image/png;base64,ABcdABcdABcdABcdABcdABcdABcdABcdABcdABcdABcdABcdABcdABcdABcdABcdABcdABcdABcdABcd",
+    "expected": "data:image/png;base64,[已省略:80字符]"
+  },
+  {
+    "text": "Private key\n-----BEGIN RSA PRIVATE KEY-----\nsynthetic-body\n-----END RSA PRIVATE KEY-----",
+    "expected": "Private key\n[已脱敏:rsa-private-key:0b8863ca]"
+  },
+  {
+    "text": "Existing [已脱敏:password:abcdef12] and [已省略:100字符]",
+    "expected": "Existing [已脱敏:password:abcdef12] and [已省略:100字符]"
+  },
+  {
+    "text": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@laptop",
+    "expected": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@laptop"
+  },
+  {
+    "text": "TOKEN=$GITHUB_TOKEN path=/home/me/some_long_identifier_name",
+    "expected": "TOKEN=$GITHUB_TOKEN path=/home/me/some_long_identifier_name"
+  }
+]

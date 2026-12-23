@@ -1,0 +1,202 @@
+name: Moshi
+options:
+  bundleIdPrefix: com.misterraindrop
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "26.0"
+  developmentLanguage: en
+  createIntermediateGroups: true
+  # XcodeGen validates config paths before it runs preGenCommand.
+  disabledValidations: [missingConfigFiles]
+  preGenCommand: |
+    printf '%s\n' 'CODE_SIGN_STYLE = Automatic' 'ELO_BUNDLE_ID_PREFIX = com.misterraindrop' '#include? "Local.xcconfig"' > .signing.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.8.1"
+    CURRENT_PROJECT_VERSION: "24"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MOSHI_APP_GROUP: group.$(ELO_BUNDLE_ID_PREFIX).moshi.shared
+  configs:
+    Debug:
+      MOSHI_APP_GROUP: group.$(ELO_BUNDLE_ID_PREFIX).moshi.dev.shared
+    Dev2:
+      MOSHI_APP_GROUP: group.$(ELO_BUNDLE_ID_PREFIX).moshi.dev2.shared
+    Dev3:
+      MOSHI_APP_GROUP: group.$(ELO_BUNDLE_ID_PREFIX).moshi.dev3.shared
+    Release:
+      MOSHI_APP_GROUP: group.$(ELO_BUNDLE_ID_PREFIX).moshi.shared
+configs:
+  Debug: debug
+  Dev2: debug
+  Dev3: debug
+  Release: release
+configFiles:
+  Debug: .signing.xcconfig
+  Dev2: .signing.xcconfig
+  Dev3: .signing.xcconfig
+  Release: .signing.xcconfig
+packages:
+  Ghostty:
+    path: Packages/Ghostty
+  MoshiCore:
+    path: Packages/MoshiCore
+targets:
+  Moshi:
+    type: application
+    platform: iOS
+    sources:
+      - Moshi
+      - Shared
+      - path: MoshiWidgets/MoshiControlIntents.swift
+      - path: MoshiShareExtension/SharePayloadExtractor.swift
+    dependencies:
+      - package: Ghostty
+        product: GhosttyTerminal
+      - package: MoshiCore
+      - target: MoshiWidgets
+      - target: MoshiShareExtension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios
+        MOSHI_URL_SCHEME: moshi
+        APS_ENVIRONMENT: production
+        CODE_SIGN_ENTITLEMENTS: Moshi/Moshi.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MOSHI_HOST_APP"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Moshi/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: ELO
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Connect to ELO on your Mac over Tailscale to sync tasks and access terminals."
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_EMIT_LOC_STRINGS: YES
+      configs:
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.dev
+          INFOPLIST_KEY_CFBundleDisplayName: ELO Dev
+          MOSHI_URL_SCHEME: moshi-dev
+          APS_ENVIRONMENT: development
+          ASSETCATALOG_COMPILER_APPICON_NAME: AppIconDev
+        Dev2:
+          PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.dev2
+          INFOPLIST_KEY_CFBundleDisplayName: ELO Dev2
+          MOSHI_URL_SCHEME: moshi-dev2
+          APS_ENVIRONMENT: development
+        Dev3:
+          PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.dev3
+          INFOPLIST_KEY_CFBundleDisplayName: ELO Dev3
+          MOSHI_URL_SCHEME: moshi-dev3
+          APS_ENVIRONMENT: development
+          ASSETCATALOG_COMPILER_APPICON_NAME: AppIconDev3
+  MoshiWidgets:
+    type: app-extension
+    platform: iOS
+    sources: [MoshiWidgets, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.widgets
+        CODE_SIGN_ENTITLEMENTS: MoshiWidgets/MoshiWidgets.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: ELO Status
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+      configs:
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.dev.widgets
+        Dev2:
+          PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.dev2.widgets
+        Dev3:
+          PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.dev3.widgets
+    info:
+      path: MoshiWidgets/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  MoshiShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: MoshiShareExtension
+        excludes:
+          - Info.plist
+          - MoshiShareExtension.entitlements
+      - path: Shared/MoshiShareInbox.swift
+      - path: Shared/MoshiDeepLink.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.share
+        CODE_SIGN_ENTITLEMENTS: MoshiShareExtension/MoshiShareExtension.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: MoshiShareExtension/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Send to ELO
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+      configs:
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.dev.share
+        Dev2:
+          PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.dev2.share
+        Dev3:
+          PRODUCT_BUNDLE_IDENTIFIER: $(ELO_BUNDLE_ID_PREFIX).moshi.ios.dev3.share
+  MoshiTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [MoshiTests]
+    dependencies:
+      - target: Moshi
+      - package: MoshiCore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+  MoshiUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [MoshiUITests]
+    dependencies:
+      - target: Moshi
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Moshi:
+    build:
+      targets:
+        Moshi: all
+    test:
+      targets: [MoshiTests, MoshiUITests]
+  MoshiDev:
+    build:
+      targets:
+        Moshi: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets: [MoshiTests]
+    archive:
+      config: Debug
+  MoshiDev2:
+    build:
+      targets:
+        Moshi: all
+    run:
+      config: Dev2
+    archive:
+      config: Dev2
+  MoshiDev3:
+    build:
+      targets:
+        Moshi: all
+    run:
+      config: Dev3
+    archive:
+      config: Dev3

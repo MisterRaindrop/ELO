@@ -1,0 +1,277 @@
+import Foundation
+
+public struct DailyChatSummary: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let driver: String
+    public let binding: JSONValue
+    public let status: String
+    public let pinned: Bool
+    public let pinnedAt: String?
+    public let updatedAt: String
+    public let lastReplySeq: Int
+    public let readReplySeq: Int?
+    public let unread: Bool
+    public let hasPendingPrompt: Bool
+    public let permission: String?
+    public let promotedTargets: [DailyChatTarget]?
+
+    public static func displayOrder(_ lhs: Self, _ rhs: Self) -> Bool {
+        if lhs.pinned != rhs.pinned { return lhs.pinned }
+        let left = lhs.pinned ? lhs.pinnedAt ?? "" : lhs.updatedAt
+        let right = rhs.pinned ? rhs.pinnedAt ?? "" : rhs.updatedAt
+        return left == right ? lhs.id < rhs.id : left > right
+    }
+
+    public var modelLabel: String {
+        [binding["provider"].string ?? driver, binding["model"].string]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    public var providerKey: String { (binding["provider"].string ?? driver).lowercased() }
+
+    public var shortModelLabel: String {
+        binding["model"].string.map(AgentTranscript.shortModelName) ?? modelLabel
+    }
+}
+
+public struct DailyChatTarget: Codable, Identifiable, Equatable, Sendable {
+    public let kind: String
+    public let targetId: String
+    public let hostId: String
+    public let cwd: String
+    public let label: String?
+    public var id: String { targetId }
+}
+
+public struct DailyChatImage: Codable, Equatable, Sendable {
+    public let name: String
+    public let mimeType: String
+    public let data: String
+
+    public init(name: String, mimeType: String, data: String) {
+        self.name = name
+        self.mimeType = mimeType
+        self.data = data
+    }
+
+    public var payload: JSONValue { ["name": .string(name), "mimeType": .string(mimeType), "data": .string(data)] }
+}
+
+public struct DailyChatModelOption: Codable, Identifiable, Equatable, Sendable {
+    public struct Capabilities: Codable, Equatable, Sendable {
+        public let supportsImages: Bool
+        public let supportsEffort: Bool
+        public let supportedEfforts: [String]
+    }
+
+    public let id: String
+    public let driver: String
+    public let providerLabel: String
+    public let label: String
+    public let status: String
+    public let unavailableReason: String?
+    public let binding: JSONValue
+    public let isDefault: Bool?
+    public let capabilities: Capabilities
+    public var isSelectable: Bool { status == "ready" || status == "candidate" }
+    public var statusLabel: String {
+        switch status {
+        case "ready": "可用"
+        case "candidate": "待验证"
+        case "unconfigured": "未配置"
+        default: "不可用"
+        }
+    }
+
+    public func matches(_ target: JSONValue) -> Bool {
+        ["kind", "provider", "model", "accountId", "endpointFingerprint"].allSatisfy { binding[$0] == target[$0] }
+    }
+
+    public func binding(effort: String) -> JSONValue {
+        guard case .object(var fields) = binding, binding["kind"].string == "cli" else { return binding }
+        fields["effort"] = .string(capabilities.supportedEfforts.contains(effort) ? effort : "auto")
+        return .object(fields)
+    }
+}
+
+public struct DailyChatEvent: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let kind: String
+    public let text: String
+    public let name: String?
+    public let callID: String?
+    public let model: String?
+    public let failed: Bool?
+    public let turnActivity: JSONValue?
+}
+
+public enum DailyChatFeedBlock: Identifiable, Hashable, Sendable {
+    case user(DailyChatEvent)
+    case assistant(DailyChatEvent)
+    case workGroup(id: String, events: [DailyChatEvent])
+    case notice(DailyChatEvent)
+
+    public var id: String {
+        switch self {
+        case .user(let event), .assistant(let event), .notice(let event): event.id
+        case .workGroup(let id, _): id
+        }
+    }
+
+    public static func group(_ events: [DailyChatEvent]) -> [DailyChatFeedBlock] {
+        var blocks: [DailyChatFeedBlock] = []
+        var work: [DailyChatEvent] = []
+
+        func flushWork() {
+            guard let first = work.first else { return }
+            blocks.append(.workGroup(id: "work-\(first.id)", events: work))
+            work = []
+        }
+
+        for event in events {
+            switch event.kind {
+            case "thinking", "tool", "result":
+                work.append(event)
+                continue
+            default:
+                flushWork()
+            }
+
+            switch event.kind {
+            case "user": blocks.append(.user(event))
+            case "assistant": blocks.append(.assistant(event))
+            default: blocks.append(.notice(event))
+            }
+        }
+        flushWork()
+        return blocks
+    }
+}
+
+public struct DailyChatPrompt: Codable, Identifiable, Hashable, Sendable {
+    public struct Option: Codable, Identifiable, Hashable, Sendable {
+        public let id: String
+        public let label: String
+        public let description: String?
+        public let recommended: Bool?
+    }
+
+    public let id: String
+    public let kind: String
+    public let title: String
+    public let detail: String?
+    public let options: [Option]
+    public let multiSelect: Bool?
+    public let allowsText: Bool?
+}
+
+public struct DailyChatPage: Codable, Equatable, Sendable {
+    public struct Snapshot: Codable, Equatable, Sendable {
+        public let agent: String
+        public let model: String?
+        public let status: String
+        public let reason: String?
+        public let cannotSend: String?
+        public let events: [DailyChatEvent]
+        public let prompt: DailyChatPrompt?
+    }
+
+    public let chatId: String
+    public let snapshotVersion: Int
+    public let snapshot: Snapshot
+    public let earlierCursor: String?
+    public let recoveryTurnId: String?
+    public let activeTurnId: String?
+    public let lastReplySeq: Int?
+    public let workingDirectory: String?
+    public let imagesByEvent: [String: [DailyChatImage]]?
+}
+
+public enum DailyChatPollResponse: Decodable, Equatable, Sendable {
+    case unchanged(chatId: String, snapshotVersion: Int, lastReplySeq: Int)
+    case updated(DailyChatPage)
+
+    private enum CodingKeys: String, CodingKey {
+        case unchanged, chatId, snapshotVersion, lastReplySeq
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        if try values.decodeIfPresent(Bool.self, forKey: .unchanged) == true {
+            self = .unchanged(
+                chatId: try values.decode(String.self, forKey: .chatId),
+                snapshotVersion: try values.decode(Int.self, forKey: .snapshotVersion),
+                lastReplySeq: try values.decode(Int.self, forKey: .lastReplySeq)
+            )
+        } else {
+            self = .updated(try DailyChatPage(from: decoder))
+        }
+    }
+}
+
+public struct DailyChatTimeline: Sendable {
+    public private(set) var page: DailyChatPage?
+    public private(set) var earlierCursor: String?
+    public private(set) var history: [DailyChatEvent] = []
+    public private(set) var images: [String: [DailyChatImage]] = [:]
+
+    public init() {}
+
+    public var events: [DailyChatEvent] {
+        let latest = page?.snapshot.events ?? []
+        return history.isEmpty ? latest : history + latest
+    }
+    public var cachedImageEventIDs: [String] { images.keys.sorted() }
+
+    public mutating func update(_ next: DailyChatPage) {
+        if let previous = page {
+            guard previous.chatId == next.chatId, previous.snapshotVersion <= next.snapshotVersion else { return }
+            let nextIDs = Set(next.snapshot.events.lazy.map(\.id))
+            history.removeAll { nextIDs.contains($0.id) }
+            if let firstOverlap = previous.snapshot.events.firstIndex(where: { nextIDs.contains($0.id) }) {
+                history.append(contentsOf: previous.snapshot.events[..<firstOverlap])
+            } else if !previous.snapshot.events.isEmpty {
+                // A disjoint latest page may have skipped more than one window while the phone was away.
+                // Re-anchor history on the new latest page so the gap can be paged from its cursor.
+                history = []
+                earlierCursor = next.earlierCursor
+            }
+            if history.isEmpty && earlierCursor != nil { earlierCursor = next.earlierCursor }
+        } else { earlierCursor = next.earlierCursor }
+        page = next
+        mergeImages(next.imagesByEvent, latest: next.snapshot.events)
+    }
+
+    @discardableResult public mutating func prepend(_ older: DailyChatPage, cursor: String) -> Bool {
+        guard let page, older.chatId == page.chatId, older.snapshotVersion == page.snapshotVersion,
+              earlierCursor == cursor else { return false }
+        var existing = Set(history.lazy.map(\.id))
+        existing.formUnion(page.snapshot.events.lazy.map(\.id))
+        let added = older.snapshot.events.filter { existing.insert($0.id).inserted }
+        if !added.isEmpty { history = added + history }
+        earlierCursor = older.earlierCursor
+        mergeImages(older.imagesByEvent, latest: page.snapshot.events)
+        return true
+    }
+
+    private mutating func mergeImages(_ items: [String: [DailyChatImage]]?, latest: [DailyChatEvent]) {
+        // Polls can omit attachments the caller already has for these events.
+        if let items, !items.isEmpty { images.merge(items) { _, incoming in incoming } }
+        guard !images.isEmpty else { return }
+        // Keep the newest attachment payloads within a bounded memory budget.
+        var remaining = 12_000_000
+        var keep = Set<String>()
+        // Walk the two windows directly. Most polls find all images in the latest page.
+        scan: for window in [latest, history] {
+            for event in window.reversed() {
+                guard let attachments = images[event.id] else { continue }
+                remaining -= attachments.reduce(0) { $0 + $1.data.utf8.count }
+                if remaining < 0 { break scan }
+                keep.insert(event.id)
+                if keep.count == images.count { return }
+            }
+        }
+        images = images.filter { keep.contains($0.key) }
+    }
+}

@@ -1,0 +1,308 @@
+import SwiftUI
+import MoshiCore
+
+enum AppTab: Hashable {
+    case feed, chat, bot, system
+}
+
+enum WorkspaceCreationKind: String, CaseIterable, Identifiable, Hashable {
+    case host, folder, worktree, session
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .host: "主机"
+        case .folder: "文件夹"
+        case .worktree: "Worktree"
+        case .session: "会话"
+        }
+    }
+}
+
+struct SessionCreationPrefill: Hashable {
+    let hostID: String?
+    let directory: String?
+    let prompt: String
+}
+
+enum PrimaryRoute: Hashable {
+    case server(hostID: String)
+    case project(projectID: String, hostID: String)
+    case worktree(worktreeID: String, hostID: String)
+    case workspaces(hostID: String?)
+    case automations
+    case createWorkspace(kind: WorkspaceCreationKind, session: SessionCreationPrefill? = nil)
+    case sessionDetail(sessionID: String)
+    case terminal(sessionID: String, siblingIDs: [String], messageID: String? = nil, openChat: Bool = false)
+    case chat(conversationID: String)
+    case dailyChat(chatID: String?)
+    case workbench(WorkbenchTool)
+}
+
+@Observable @MainActor final class NavigationCoordinator {
+    var selectedTab: AppTab = .feed
+    var feedPath: [PrimaryRoute] = []
+    var chatPath: [PrimaryRoute] = []
+    var botPath: [PrimaryRoute] = []
+    var systemPath: [SystemRoute] = []
+    var drawerOpen = false
+    /// Temporary single-host override on Home; clearing restores persisted multi-host selection.
+    var soloHostID: String? = nil
+    var homeShowsBoard = false
+    var boardColumn: SessionBoardColumn = .waiting
+    var homeQuery = ""
+
+    var showsBottomBar: Bool {
+        switch selectedTab {
+        case .feed: feedPath.isEmpty
+        case .chat: chatPath.isEmpty
+        case .bot: botPath.isEmpty
+        case .system: systemPath.isEmpty
+        }
+    }
+
+    var currentHostID: String? {
+        guard selectedTab == .feed else { return nil }
+        for route in feedPath.reversed() {
+            switch route {
+            case .server(let hostID): return hostID
+            case .project(_, let hostID): return hostID
+            case .worktree(_, let hostID): return hostID
+            case .workspaces(let hostID): if let hostID { return hostID }
+            default: continue
+            }
+        }
+        return nil
+    }
+
+    func openDrawer() {
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+            drawerOpen = true
+        }
+    }
+
+    func closeDrawer() {
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
+            drawerOpen = false
+        }
+    }
+
+    func selectTab(_ tab: AppTab) {
+        drawerOpen = false
+        selectedTab = tab
+    }
+
+    func push(_ route: PrimaryRoute) {
+        drawerOpen = false
+        if case .dailyChat = route {
+            selectedTab = .chat
+            chatPath.append(route)
+            return
+        }
+        switch selectedTab {
+        case .bot:
+            if case .chat = route {
+                botPath.append(route)
+            } else {
+                selectedTab = .feed
+                feedPath.append(route)
+            }
+        case .system, .chat:
+            selectedTab = .feed
+            feedPath.append(route)
+        case .feed:
+            feedPath.append(route)
+        }
+    }
+
+    func openServer(_ hostID: String) {
+        push(.server(hostID: hostID))
+    }
+
+    func openProject(_ projectID: String, hostID: String) {
+        push(.project(projectID: projectID, hostID: hostID))
+    }
+
+    func openWorktree(_ worktreeID: String, hostID: String) {
+        push(.worktree(worktreeID: worktreeID, hostID: hostID))
+    }
+
+    func openWorkspaces(hostID: String? = nil) {
+        push(.workspaces(hostID: hostID))
+    }
+
+    func openAutomations() {
+        push(.automations)
+    }
+
+    func openCreateWorkspace(_ kind: WorkspaceCreationKind = .host, session: SessionCreationPrefill? = nil) {
+        push(.createWorkspace(kind: kind, session: session))
+    }
+
+    /// Keep hidden IDs in their persisted order, after the visible list.
+    private func mergedOrder(_ visible: [String], existing: [String]) -> [String] {
+        let included = Set(visible)
+        return visible + existing.filter { !included.contains($0) }
+    }
+
+    private func movedOrder(_ visible: [String], existing: [String], id: String, target: String, after: Bool) -> [String]? {
+        guard id != target else { return nil }
+        var order = mergedOrder(visible, existing: existing)
+        guard let from = order.firstIndex(of: id) else { return nil }
+        order.remove(at: from)
+        guard let to = order.firstIndex(of: target) else { return nil }
+        order.insert(id, at: after ? to + 1 : to)
+        return order
+    }
+
+    func moveHosts(visibleHostIDs: [String], from source: IndexSet, to destination: Int, store: WorkspaceStore) {
+        var reordered = visibleHostIDs
+        reordered.move(fromOffsets: source, toOffset: destination)
+        let existing = store.preferences.hostOrder ?? store.snapshot.hosts.map(\.id)
+        let merged = mergedOrder(reordered, existing: existing)
+        if merged != existing { store.preferences.hostOrder = merged }
+    }
+
+    func moveHost(_ hostID: String, relativeTo targetID: String, placeAfter: Bool, visibleHostIDs: [String], store: WorkspaceStore) {
+        let existing = store.preferences.hostOrder ?? store.snapshot.hosts.map(\.id)
+        if let order = movedOrder(visibleHostIDs, existing: existing, id: hostID, target: targetID, after: placeAfter), order != existing {
+            store.preferences.hostOrder = order
+        }
+    }
+
+    private func updateOrder(_ key: WritableKeyPath<Preferences, [String: [String]]?>, parent: String,
+                             store: WorkspaceStore, change: ([String]) -> [String]?) {
+        var map = store.preferences[keyPath: key] ?? [:]
+        guard let next = change(map[parent] ?? []), next != map[parent] else { return }
+        map[parent] = next
+        store.preferences[keyPath: key] = map
+    }
+
+    func moveFolders(hostID: String, visibleProjectIDs: [String], from source: IndexSet, to destination: Int, store: WorkspaceStore) {
+        var reordered = visibleProjectIDs
+        reordered.move(fromOffsets: source, toOffset: destination)
+        updateOrder(\.folderOrderByHost, parent: hostID, store: store) { mergedOrder(reordered, existing: $0) }
+    }
+
+    func moveFolder(hostID: String, projectID: String, relativeTo targetID: String, placeAfter: Bool, visibleProjectIDs: [String], store: WorkspaceStore) {
+        updateOrder(\.folderOrderByHost, parent: hostID, store: store) {
+            movedOrder(visibleProjectIDs, existing: $0, id: projectID, target: targetID, after: placeAfter)
+        }
+    }
+
+    func moveWorktrees(projectID: String, visibleWorktreeIDs: [String], from source: IndexSet, to destination: Int, store: WorkspaceStore) {
+        var reordered = visibleWorktreeIDs
+        reordered.move(fromOffsets: source, toOffset: destination)
+        updateOrder(\.worktreeOrderByProject, parent: projectID, store: store) { mergedOrder(reordered, existing: $0) }
+    }
+
+    func moveWorktree(projectID: String, worktreeID: String, relativeTo targetID: String, placeAfter: Bool, visibleWorktreeIDs: [String], store: WorkspaceStore) {
+        updateOrder(\.worktreeOrderByProject, parent: projectID, store: store) {
+            movedOrder(visibleWorktreeIDs, existing: $0, id: worktreeID, target: targetID, after: placeAfter)
+        }
+    }
+
+    func openPendingBoard() {
+        drawerOpen = false
+        selectedTab = .feed
+        feedPath = []
+        homeShowsBoard = true
+        boardColumn = .waiting
+    }
+
+    func openTerminal(_ sessionID: String, siblings: [String] = [], messageID: String? = nil, openChat: Bool = false) {
+        let ids = siblings.isEmpty ? [sessionID] : siblings
+        push(.terminal(sessionID: sessionID, siblingIDs: ids, messageID: messageID, openChat: openChat))
+    }
+
+    func searchDestination(for hit: GlobalSearchHit, topology: WorkspaceTopology) -> PrimaryRoute? {
+        if let id = hit.sessionId, let item = topology.sessionsByID[id] {
+            if hit.messageId == nil, !item.isOpenable { return .sessionDetail(sessionID: id) }
+            let siblings = topology.siblings(for: id).map(\.id)
+            return .terminal(sessionID: id, siblingIDs: siblings.isEmpty ? [id] : siblings, messageID: hit.messageId)
+        }
+        guard let hostID = hit.hostId else { return nil }
+        if let path = hit.directory, !path.isEmpty,
+           let project = topology.projectsByHost[hostID]?.first(where: { project in
+               project.worktrees.contains { $0.path == path }
+           }) {
+            return .project(projectID: project.id, hostID: hostID)
+        }
+        if let item = topology.sessions.first(where: { $0.session.hostID == hostID && $0.session.directory == hit.directory }) {
+            return route(for: item, topology: topology)
+        }
+        return .server(hostID: hostID)
+    }
+
+    func openSessionDetail(_ sessionID: String) {
+        push(.sessionDetail(sessionID: sessionID))
+    }
+
+    func openSession(_ resolved: ResolvedSession, topology: WorkspaceTopology) {
+        push(route(for: resolved, topology: topology))
+    }
+
+    /// The page a session opens: its terminal when it can be reached, else its details.
+    func route(for resolved: ResolvedSession, topology: WorkspaceTopology) -> PrimaryRoute {
+        if resolved.isOpenable, resolved.worktree != nil {
+            let siblings = topology.siblings(for: resolved.id).map(\.id)
+            return .terminal(sessionID: resolved.id, siblingIDs: siblings.isEmpty ? [resolved.id] : siblings)
+        }
+        return .sessionDetail(sessionID: resolved.id)
+    }
+
+    /// Leaves whatever is open and shows one server's sessions.
+    func showServer(_ hostID: String) {
+        drawerOpen = false
+        selectedTab = .feed
+        feedPath = [.server(hostID: hostID)]
+    }
+
+    func effectiveHostIDs(store: WorkspaceStore) -> Set<String>? {
+        guard soloHostID != nil || store.preferences.selectedServerIDs != nil else { return nil }
+        let validIDs = Set(store.snapshot.hosts.lazy.map(\.id))
+        if let soloHostID, validIDs.contains(soloHostID) {
+            return [soloHostID]
+        }
+        guard let saved = store.preferences.selectedServerIDs else { return nil }
+        let filtered = Set(saved).intersection(validIDs)
+        guard !filtered.isEmpty, filtered.count < validIDs.count else { return nil }
+        return filtered
+    }
+
+    func selectedHostIDsForSheet(store: WorkspaceStore) -> Set<String> {
+        selectedHosts(in: Set(store.snapshot.hosts.lazy.map(\.id)), saved: store.preferences.selectedServerIDs)
+    }
+
+    func selectedHosts(in all: Set<String>, saved: [String]?) -> Set<String> {
+        guard let saved else { return all }
+        let filtered = all.intersection(saved)
+        return filtered.isEmpty ? all : filtered
+    }
+
+    func toggleHostSelection(_ hostID: String, store: WorkspaceStore) {
+        let all = Set(store.snapshot.hosts.lazy.map(\.id))
+        guard all.contains(hostID) else { return }
+        var next = selectedHosts(in: all, saved: store.preferences.selectedServerIDs)
+        if next.contains(hostID) {
+            guard next.count > 1 else { return }
+            next.remove(hostID)
+        } else {
+            next.insert(hostID)
+        }
+        soloHostID = nil
+        store.preferences.selectedServerIDs = next.count == all.count ? nil : Array(next).sorted()
+    }
+
+    func selectAllHosts(store: WorkspaceStore) {
+        soloHostID = nil
+        if store.preferences.selectedServerIDs != nil { store.preferences.selectedServerIDs = nil }
+    }
+
+    func setSoloHost(_ hostID: String) {
+        soloHostID = hostID
+    }
+
+    func clearSoloHost() {
+        soloHostID = nil
+    }
+}

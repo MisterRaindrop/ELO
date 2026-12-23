@@ -1,0 +1,19 @@
+/*
+ * From Orca (https://github.com/stablyai/orca) 0f25432f, src/shared/terminal/protocol/escape/terminal-alternate-screen-split.ts.
+ * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
+ */
+const ALTERNATE_SCREEN_ENTRY = '\x1b[?1049h'
+
+/** Splits a serialized image at its last alt-screen entry; null when it never enters alt. */
+export function splitAtAlternateScreenEntry(
+  ansi: string
+): { normalAnsi: string; alternateAnsi: string } | null {
+  const start = ansi.lastIndexOf(ALTERNATE_SCREEN_ENTRY)
+  if (start === -1) {
+    return null
+  }
+  return {
+    normalAnsi: ansi.slice(0, start),
+    alternateAnsi: ansi.slice(start + ALTERNATE_SCREEN_ENTRY.length)
+  }
+}

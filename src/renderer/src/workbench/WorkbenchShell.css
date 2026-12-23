@@ -1,0 +1,2692 @@
+.workbench-shell {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  /* The tool rail sits at the window's right edge, the tool panel just inside it. */
+  grid-template-columns: minmax(0, 1fr) 42px;
+  grid-template-areas: "editor activity";
+  overflow: hidden;
+  color: var(--mac-text);
+  background: var(--mac-window);
+}
+
+.workbench-shell--with-sidebar.workbench-shell--sidebar-left {
+  grid-template-columns: var(--workbench-sidebar-width) minmax(0, 1fr) 42px;
+  grid-template-areas: "sidebar editor activity";
+}
+
+.workbench-shell--with-sidebar.workbench-shell--sidebar-right {
+  grid-template-columns: minmax(0, 1fr) var(--workbench-sidebar-width) 42px;
+  grid-template-areas: "editor sidebar activity";
+}
+
+.workbench-shell--activity-hidden {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "editor";
+}
+
+.workbench-shell--activity-hidden.workbench-shell--with-sidebar.workbench-shell--sidebar-left {
+  grid-template-columns: var(--workbench-sidebar-width) minmax(0, 1fr);
+  grid-template-areas: "sidebar editor";
+}
+
+.workbench-shell--activity-hidden.workbench-shell--with-sidebar.workbench-shell--sidebar-right {
+  grid-template-columns: minmax(0, 1fr) var(--workbench-sidebar-width);
+  grid-template-areas: "editor sidebar";
+}
+
+.workbench-shell--empty {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "empty";
+}
+
+.workbench-shell--empty > .workbench-empty {
+  width: 100%;
+  height: 100%;
+  grid-area: empty;
+}
+
+.workbench-activity {
+  z-index: 8;
+  display: flex;
+  grid-area: activity;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 0;
+  border-left: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+}
+
+.workbench-activity button,
+.workbench-tabs__action,
+.workbench-sidebar header button {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mac-radius);
+  color: var(--mac-secondary);
+  background: transparent;
+  cursor: default;
+}
+
+/* The tool rail: quiet icons, the open tool in plain text colour on the selection fill. */
+.workbench-activity button {
+  width: 32px;
+  height: 32px;
+  color: var(--mac-tertiary);
+}
+
+.workbench-activity button:hover,
+.workbench-tabs__action:hover,
+.workbench-sidebar header button:hover {
+  color: var(--mac-text);
+  background: var(--mac-hover);
+}
+
+.workbench-activity button.active {
+  color: var(--mac-text);
+  background: var(--mac-selection);
+}
+
+.workbench-activity svg,
+.workbench-sidebar__empty svg {
+  width: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.6;
+}
+
+.workbench-flip {
+  display: inline-grid;
+  place-items: center;
+  transform: scaleX(-1);
+}
+
+.workbench-activity__spacer {
+  flex: 1;
+}
+
+.workbench-activity-reveal {
+  position: absolute;
+  z-index: 30;
+  top: 8px;
+  right: 0;
+  display: grid;
+  width: 18px;
+  height: 30px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 8px 0 0 8px;
+  color: var(--mac-secondary);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(20px);
+  cursor: default;
+  transition: width 120ms ease;
+}
+
+.workbench-activity-reveal:hover {
+  width: 24px;
+  color: var(--mac-text);
+}
+
+.workbench-sidebar {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  grid-area: sidebar;
+  grid-template-rows: 39px auto minmax(0, 1fr);
+  overflow: hidden;
+  border-right: 1px solid var(--mac-separator);
+  border-left: 1px solid var(--mac-separator);
+  background: var(--mac-panel);
+}
+
+.workbench-sidebar[hidden] {
+  display: none;
+}
+
+.workbench-sidebar--voice {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.workbench-sidebar__voice {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.workbench-sidebar__resizer {
+  position: absolute;
+  z-index: 20;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  outline: none;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.workbench-sidebar__resizer--left {
+  right: -4px;
+}
+
+.workbench-sidebar__resizer--right {
+  left: -4px;
+}
+
+.workbench-sidebar__resizer::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 1px;
+  background: transparent;
+  content: "";
+}
+
+.workbench-sidebar__resizer:hover::after,
+.workbench-sidebar__resizer:focus-visible::after {
+  background: var(--mac-accent);
+}
+
+.workbench-sidebar header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 0 14px;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.workbench-sidebar__path {
+  display: grid;
+  gap: 3px;
+  padding: 12px 13px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.workbench-sidebar__path-heading {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.workbench-sidebar__path strong {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mac-text);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-sidebar__path-heading button {
+  display: inline-flex;
+  height: 24px;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-text);
+  background: var(--mac-card);
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: default;
+}
+
+.workbench-sidebar__path-heading button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mac-text) 5%, var(--mac-card));
+}
+
+.workbench-sidebar__path-heading button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.workbench-sidebar__path-heading button svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.5;
+}
+
+.workbench-sidebar__path-text {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  cursor: text;
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  user-select: text;
+  -webkit-user-select: text;
+  white-space: nowrap;
+}
+
+.workbench-sidebar__copy-status {
+  color: var(--mac-accent-strong);
+  font-size: 11px;
+}
+
+.workbench-sidebar__copy-status--error { color: var(--mac-danger); }
+
+
+.workbench-sidebar__open-error {
+  color: var(--mac-danger);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.workbench-sidebar__empty {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 9px;
+  padding: 24px;
+  color: var(--mac-tertiary);
+  text-align: center;
+}
+
+.workbench-sidebar__empty svg {
+  width: 30px;
+  color: var(--mac-tertiary);
+}
+
+.workbench-sidebar__empty strong {
+  color: var(--mac-secondary);
+  font-size: 13px;
+}
+
+.workbench-sidebar__empty p {
+  max-width: 220px;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.remote-browser,
+.git-sidebar {
+  position: relative;
+  display: grid;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.remote-browser {
+  grid-template-areas: 
+    "toolbar"
+    "message"
+    "content";
+}
+
+.remote-browser__toolbar {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  grid-area: toolbar;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.remote-browser__toolbar label {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 4px;
+}
+
+.remote-browser__toolbar label > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+.remote-browser__toolbar input {
+  min-width: 0;
+  height: 26px;
+  margin: 0 4px;
+  padding: 0 8px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: 7px;
+  outline: none;
+  color: var(--mac-text);
+  background: var(--mac-window);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.remote-browser__toolbar input:focus {
+  border-color: color-mix(in srgb, var(--mac-accent) 70%, transparent);
+  box-shadow: var(--mac-focus-ring);
+}
+
+.remote-browser__toolbar button {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-secondary);
+  background: transparent;
+  cursor: default;
+}
+
+.remote-browser__toolbar button:hover:not(:disabled) {
+  color: var(--mac-text);
+  background: var(--mac-control-hover);
+}
+
+.remote-browser__toolbar button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.remote-browser__entries {
+  min-height: 0;
+  grid-area: content;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 6px 12px;
+}
+
+/* Finder list-view rows: compact, with a rounded inset selection. */
+.remote-browser__entry {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  grid-template-columns: 38px minmax(0, 1fr) auto max-content;
+  align-items: center;
+  gap: 3px;
+  min-height: 26px;
+  padding: 1px 8px 1px calc(2px + var(--remote-entry-depth, 0) * 16px);
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-text);
+  background: transparent;
+  font-size: 13px;
+  text-align: left;
+  cursor: default;
+}
+
+.remote-browser__entry.selected,
+.remote-browser__entry.selected:hover {
+  color: var(--mac-text);
+  background: var(--mac-selection);
+}
+
+.remote-browser__entry.selected :is(.remote-browser__entry-icon, .remote-browser__directory-toggle, small, .remote-browser__entry-action) {
+  color: inherit;
+}
+
+.remote-browser__entry.selected .remote-browser__directory-toggle svg {
+  fill: color-mix(in srgb, currentColor 22%, transparent);
+}
+
+.remote-browser__directory-toggle {
+  display: flex;
+  width: 38px;
+  height: 22px;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  color: var(--mac-orange);
+  background: transparent;
+  cursor: default;
+}
+
+.remote-browser__directory-toggle svg {
+  width: 20px;
+  height: 16px;
+  fill: color-mix(in srgb, var(--mac-orange) 16%, transparent);
+  stroke: currentColor;
+  stroke-linejoin: round;
+  stroke-width: 1.35;
+}
+
+.remote-browser__chevron {
+  width: 12px;
+  flex: 0 0 12px;
+  color: var(--mac-secondary);
+  font-size: 15px;
+  line-height: 1;
+  text-align: center;
+}
+
+.remote-browser__tree-message {
+  padding: 6px 10px 6px calc(48px + var(--remote-entry-depth, 0) * 15px);
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+.remote-browser__tree-message--error {
+  color: var(--mac-danger);
+}
+
+.remote-browser__entry-actions {
+  display: flex;
+  grid-column: 4;
+  gap: 2px;
+}
+
+.remote-browser__entry-action {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: transparent;
+  background: transparent;
+  cursor: default;
+}
+
+.remote-browser__entry:hover .remote-browser__entry-action,
+.remote-browser__entry:focus-within .remote-browser__entry-action {
+  color: var(--mac-secondary);
+}
+
+.remote-browser__entry-action:hover {
+  color: var(--mac-accent-strong) !important;
+  background: color-mix(in srgb, var(--mac-accent) 10%, transparent);
+}
+
+.remote-browser__entry-action--delete:hover {
+  color: var(--mac-danger) !important;
+  background: color-mix(in srgb, var(--mac-danger) 10%, transparent);
+}
+
+.remote-browser__drop-target {
+  position: absolute;
+  z-index: 40;
+  inset: 8px;
+  display: grid;
+  place-items: center;
+  border: 2px dashed color-mix(in srgb, var(--mac-accent) 70%, transparent);
+  border-radius: 9px;
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  pointer-events: none;
+}
+
+.remote-browser__transfer {
+  position: absolute;
+  z-index: 35;
+  right: 8px;
+  bottom: 8px;
+  left: 8px;
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--mac-accent) 20%, transparent);
+  border-radius: 8px;
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34);
+  font-size: 11px;
+}
+
+.remote-browser__transfer span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-browser__transfer button {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  color: var(--mac-secondary);
+  background: transparent;
+  cursor: default;
+}
+
+.remote-browser__transfer--error {
+  border-color: color-mix(in srgb, var(--mac-danger) 25%, transparent);
+  color: var(--mac-danger);
+  background: var(--mac-menu);
+}
+
+.remote-browser__limit {
+  margin: 4px 8px 6px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  color: var(--mac-orange);
+  background: color-mix(in srgb, var(--mac-orange) 8%, transparent);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.remote-browser__entry:hover {
+  background: var(--mac-hover);
+}
+
+.remote-browser__entry:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--mac-accent) 55%, transparent);
+}
+
+.remote-browser__entry > span:nth-child(2) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-browser__entry small {
+  color: var(--mac-secondary);
+}
+
+.remote-browser__entry-icon {
+  display: grid;
+  place-items: center;
+  color: var(--mac-blue);
+}
+
+.remote-browser__entry-icon--directory {
+  color: var(--mac-orange);
+  font-size: 13px;
+}
+
+.remote-browser__status,
+.remote-browser__error {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 7px;
+  min-height: 84px;
+  padding: 20px 14px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  line-height: 1.55;
+  text-align: center;
+}
+
+.remote-browser__status {
+  grid-area: content;
+}
+
+.remote-browser__status strong {
+  color: var(--mac-secondary);
+}
+
+.remote-browser__error {
+  grid-area: message;
+  align-content: start;
+  min-height: 0;
+  color: var(--mac-danger);
+  background: color-mix(in srgb, var(--mac-danger) 7%, transparent);
+  text-align: left;
+}
+
+.git-sidebar {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  align-self: stretch;
+  flex-direction: column;
+  justify-self: stretch;
+}
+
+.git-sidebar > .remote-browser__toolbar {
+  width: 100%;
+  flex: 0 0 auto;
+  grid-area: auto;
+}
+
+.git-sidebar__directory-field {
+  position: relative;
+  min-width: 0;
+  flex: 1;
+}
+
+.git-sidebar__directory-field label {
+  width: 100%;
+}
+
+.git-sidebar__directory-options {
+  position: absolute;
+  z-index: 30;
+  top: 34px;
+  right: 0;
+  left: 0;
+  display: grid;
+  max-height: 220px;
+  overflow: auto;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--mac-radius-md);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+}
+
+.remote-browser__toolbar .git-sidebar__directory-options button {
+  display: block;
+  width: 100%;
+  height: auto;
+  padding: 7px 8px;
+  overflow: hidden;
+  color: var(--mac-secondary);
+  background: transparent;
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-browser__toolbar .git-sidebar__directory-options button:hover,
+.remote-browser__toolbar .git-sidebar__directory-options button[aria-selected="true"] {
+  color: var(--mac-text);
+  background: color-mix(in srgb, var(--mac-accent) 10%, transparent);
+}
+
+.git-sidebar__use-explorer {
+  overflow: hidden;
+  padding: 7px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-secondary);
+  background: color-mix(in srgb, var(--mac-accent) 4%, transparent);
+  font-size: 11px;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.git-sidebar__use-explorer:hover {
+  color: var(--mac-accent-strong);
+}
+
+.git-sidebar__use-explorer span {
+  font-family: var(--mac-mono);
+}
+
+.git-sidebar__content {
+  width: 100%;
+  min-height: 0;
+  flex: 1 1 auto;
+  grid-row: auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.git-sidebar__repo {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.git-sidebar__repo strong,
+.git-sidebar__repo span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-sidebar__repo strong {
+  color: var(--mac-text);
+  font-size: 12px;
+}
+
+.git-sidebar__repo span {
+  color: var(--mac-accent-strong);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.git-sidebar__repo small {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-sidebar__branch-picker {
+  display: grid;
+  gap: 5px;
+  padding: 9px 12px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+.git-sidebar__branch-picker select,
+.git-graph-viewer__toolbar select {
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-text);
+  background: var(--mac-card);
+  font: inherit;
+  cursor: pointer;
+}
+
+.git-graph-viewer__toolbar select {
+  max-width: 230px;
+  font-size: 10px;
+}
+
+.git-sidebar section h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0;
+  padding: 12px 12px 6px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.git-sidebar section h3 span {
+  display: grid;
+  min-width: 18px;
+  height: 18px;
+  place-items: center;
+  border-radius: var(--mac-radius-xs);
+  color: var(--mac-secondary);
+  background: var(--mac-control);
+}
+
+.git-sidebar section > p {
+  margin: 0;
+  padding: 10px 12px 16px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+.git-sidebar__changes,
+.git-sidebar__changes ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.git-sidebar__changes button {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  min-height: 29px;
+  grid-template-columns: 10px 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px 5px 10px;
+  border: 0;
+  color: var(--mac-text);
+  background: transparent;
+  font-size: 12px;
+  text-align: left;
+  cursor: default;
+}
+
+.git-sidebar__changes button:hover {
+  color: var(--mac-text);
+  background: var(--mac-hover);
+}
+
+.git-sidebar__change-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-sidebar__change-caret {
+  color: var(--mac-secondary);
+  font-size: 14px;
+  line-height: 1;
+  text-align: center;
+}
+
+.git-sidebar__change-icon {
+  width: 14px;
+  height: 14px;
+  overflow: visible;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.25;
+}
+
+.git-sidebar__change-icon--folder {
+  width: 16px;
+  color: var(--mac-orange);
+}
+
+.git-sidebar__change-icon--file {
+  width: 12px;
+  color: var(--mac-secondary);
+}
+
+.git-sidebar__changes button b {
+  color: var(--mac-orange-text);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.git-sidebar__history {
+  padding: 2px 0 14px;
+}
+
+.git-sidebar__history > button {
+  display: grid;
+  width: 100%;
+  grid-template-columns: 20px minmax(0, 1fr);
+  gap: 4px;
+  padding: 6px 12px 6px 8px;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+  cursor: default;
+}
+
+.git-sidebar__history > button:hover,
+.git-sidebar__history > button:focus-visible {
+  outline: none;
+  background: var(--mac-hover);
+}
+
+.git-sidebar__history i {
+  position: relative;
+  display: block;
+}
+
+.git-sidebar__history i::before {
+  position: absolute;
+  top: 3px;
+  left: 7px;
+  width: 6px;
+  height: 6px;
+  border: 2px solid var(--mac-accent);
+  border-radius: 50%;
+  content: "";
+}
+
+.git-sidebar__history i::after {
+  position: absolute;
+  top: 11px;
+  bottom: -10px;
+  left: 10px;
+  width: 1px;
+  background: color-mix(in srgb, var(--mac-accent) 32%, transparent);
+  content: "";
+}
+
+.git-sidebar__history > button:last-child i::after {
+  display: none;
+}
+
+.git-sidebar__history > button > div {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.git-sidebar__history strong,
+.git-sidebar__history span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-sidebar__open-graph {
+  display: grid;
+  width: calc(100% - 16px);
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  margin: 8px;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: var(--mac-radius);
+  color: var(--mac-secondary);
+  background: var(--mac-card);
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong);
+  text-align: left;
+  cursor: default;
+}
+
+.git-sidebar__open-graph:hover {
+  color: var(--mac-text);
+  background: color-mix(in srgb, var(--mac-text) 5%, var(--mac-card));
+}
+
+.git-sidebar__open-graph > span {
+  color: var(--mac-accent);
+  font-size: 18px;
+}
+
+.git-sidebar__open-graph strong {
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-sidebar__open-graph small {
+  display: grid;
+  min-width: 20px;
+  height: 20px;
+  place-items: center;
+  border-radius: var(--mac-radius-xs);
+  background: var(--mac-control);
+  font-size: 11px;
+}
+
+.git-sidebar__history strong {
+  color: var(--mac-text);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.git-sidebar__history span {
+  color: var(--mac-tertiary);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.review-sidebar {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  grid-template-areas: 
+    "target"
+    "composer"
+    "comments"
+    "send";
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  overflow: hidden;
+}
+
+.review-sidebar__target {
+  display: grid;
+  grid-area: target;
+  gap: 4px;
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.review-sidebar__target > span {
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.review-sidebar__target strong,
+.review-sidebar__target small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-sidebar__target strong {
+  color: var(--mac-text);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.review-sidebar__target small,
+.review-sidebar__target p {
+  margin: 0;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.review-sidebar__composer {
+  grid-area: composer;
+  padding: 8px 10px 9px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.review-composer {
+  display: grid;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--mac-separator);
+  border-radius: 7px;
+  background: var(--mac-card);
+}
+
+.review-composer__header {
+  display: flex;
+  min-width: 0;
+  height: 27px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-secondary);
+  background: var(--mac-control);
+}
+
+.review-composer__header svg {
+  width: 11px;
+  height: 11px;
+  flex: 0 0 11px;
+  fill: none;
+  stroke: var(--mac-secondary);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.25;
+}
+
+.review-composer__header strong {
+  overflow: hidden;
+  font-size: 11px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-composer__body {
+  padding: 6px;
+}
+
+.review-composer textarea {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  min-height: 50px;
+  max-height: 150px;
+  resize: vertical;
+  padding: 7px 8px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 5px;
+  outline: none;
+  color: var(--mac-text);
+  background: var(--mac-window);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.review-composer textarea::placeholder {
+  color: var(--mac-tertiary);
+}
+
+.review-composer textarea:focus {
+  border-color: color-mix(in srgb, var(--mac-accent) 48%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mac-accent) 8%, transparent);
+}
+
+.review-sidebar button,
+.workbench-side-diff__comment button,
+.review-composer button {
+  border: 1px solid var(--mac-separator);
+  border-radius: 5px;
+  color: var(--mac-text);
+  background: var(--mac-card);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: default;
+}
+
+.review-sidebar button:hover:not(:disabled),
+.workbench-side-diff__comment button:hover:not(:disabled),
+.review-composer button:hover:not(:disabled) {
+  color: var(--mac-text);
+  border-color: color-mix(in srgb, var(--mac-accent) 30%, transparent);
+}
+
+.review-sidebar button:disabled,
+.review-composer button:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.review-composer__body > footer {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.review-composer__body > footer small {
+  margin-right: auto;
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-composer__body > footer button {
+  padding: 4px 7px;
+}
+
+.review-composer__body > footer .review-composer__submit {
+  border-color: transparent;
+  color: var(--mac-on-primary);
+  background: var(--mac-primary);
+  font-weight: 600;
+}
+
+.review-composer__body > footer .review-composer__submit:hover:not(:disabled) {
+  color: var(--mac-on-primary);
+  border-color: transparent;
+  background: var(--mac-primary-hover);
+}
+
+.review-sidebar__comments {
+  grid-area: comments;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 7px 8px 20px;
+}
+
+.review-sidebar__empty {
+  margin: 0;
+  padding: 12px 8px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.review-comment {
+  display: block;
+  overflow: hidden;
+  margin: 0 0 7px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 7px;
+  background: var(--mac-card);
+}
+
+.review-comment--filled,
+.review-comment--submitted {
+  border-color: color-mix(in srgb, var(--mac-blue) 18%, transparent);
+}
+
+.review-comment--resolved {
+  opacity: 0.68;
+}
+
+.review-comment > header {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-control);
+  text-transform: none;
+}
+
+.review-comment > header strong {
+  overflow: hidden;
+  color: var(--mac-text);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-comment > header span {
+  color: var(--mac-accent-strong);
+  font-size: 11px;
+}
+
+.review-comment > code {
+  display: block;
+  overflow: hidden;
+  margin: 7px 8px 0;
+  padding: 4px 6px;
+  border-radius: 3px;
+  color: var(--mac-secondary);
+  background: var(--mac-window);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-comment > p {
+  margin: 0;
+  padding: 8px;
+  color: var(--mac-text);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.review-comment > footer,
+.workbench-side-diff__comment footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.review-comment > footer button,
+.workbench-side-diff__comment footer button {
+  padding: 2px 5px;
+  border-color: transparent;
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 11px;
+}
+
+.review-comment > footer {
+  padding: 0 7px 6px;
+}
+
+.review-sidebar__send {
+  display: grid;
+  grid-area: send;
+  gap: 4px;
+  padding: 7px 9px 8px;
+  border-top: 1px solid var(--mac-separator);
+  background: var(--mac-card);
+}
+
+.review-sidebar__send > button {
+  display: grid;
+  min-width: 0;
+  min-height: 29px;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  color: var(--mac-text);
+  background: color-mix(in srgb, var(--mac-accent) 8%, transparent);
+  font-size: 11px;
+}
+
+.review-sidebar__send svg {
+  width: 12px;
+  fill: none;
+  stroke: var(--mac-accent-strong);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.6;
+}
+
+.review-sidebar__send > button span {
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-sidebar__send > button b {
+  display: grid;
+  min-width: 15px;
+  height: 15px;
+  place-items: center;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--mac-accent) 13%, transparent);
+  font-size: 11px;
+}
+
+.review-sidebar__message {
+  margin: 0;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.review-sidebar__message--success {
+  color: var(--mac-accent-strong);
+}
+
+.review-sidebar__message--error {
+  color: var(--mac-danger);
+}
+
+.workbench-editor {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  grid-area: editor;
+  overflow: hidden;
+}
+
+.workbench-panes {
+  display: grid;
+  width: 100%;
+  height: 100%;
+}
+
+.workbench-panes--single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.workbench-panes--vertical {
+  grid-template-columns: minmax(0, var(--workbench-split)) minmax(0, 1fr);
+}
+
+.workbench-pane {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  grid-template-rows: 39px minmax(0, 1fr);
+  overflow: hidden;
+  background: var(--mac-window);
+}
+
+.workbench-pane + .workbench-pane {
+  border-left: 1px solid var(--mac-separator);
+}
+
+.workbench-tabs {
+  position: relative;
+  z-index: 5;
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-window);
+  scrollbar-width: none;
+}
+
+/* Tabs as in the redesign: quiet text, a faint fill on hover, the open tab outlined on a fill. */
+.workbench-tab {
+  display: flex;
+  height: 30px;
+  min-width: 112px;
+  max-width: 240px;
+  align-items: center;
+  border: 0;
+  border-radius: var(--mac-radius);
+  color: var(--mac-secondary);
+  background: transparent;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.workbench-tab:hover {
+  color: var(--mac-text);
+  background: var(--mac-hover);
+}
+
+.workbench-tab.active {
+  color: var(--mac-text);
+  background: var(--mac-fill);
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong);
+}
+
+.workbench-tab__main {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 7px;
+  padding: 0 4px 0 8px;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  font-size: 12.5px;
+  cursor: default;
+}
+
+.workbench-tab__rename {
+  min-width: 0;
+  flex: 1;
+  margin: 3px 2px 3px 8px;
+  padding: 2px 6px;
+  border: 1px solid var(--mac-accent, #30d158);
+  border-radius: 5px;
+  outline: none;
+  color: inherit;
+  background: var(--mac-window, transparent);
+  font: inherit;
+  font-size: 12px;
+}
+
+.workbench-tab__main > span:nth-child(2) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-tab__main > span:first-child {
+  flex: 0 0 auto;
+  color: var(--mac-tertiary);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.workbench-tab.active .workbench-tab__main > span:first-child {
+  color: var(--mac-secondary);
+}
+
+.workbench-tab__main small {
+  display: grid;
+  min-width: 16px;
+  height: 16px;
+  place-items: center;
+  border-radius: var(--mac-radius-xs);
+  color: var(--mac-tertiary);
+  background: var(--mac-control);
+  font-size: 10.5px;
+}
+
+.workbench-tab--stack {
+  flex: 0 0 184px;
+  width: 184px;
+  min-width: 184px;
+  max-width: 184px;
+  overflow: hidden;
+}
+
+.workbench-tab__stack-preview {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 0;
+  overflow: hidden;
+  color: inherit !important;
+}
+
+.workbench-tab__stack-head {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  min-width: 0;
+  height: 23px;
+  flex: 1 1 0;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  overflow: hidden;
+  border: 1px solid var(--mac-separator-strong);
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-secondary);
+  background: var(--mac-card);
+  box-shadow: 3px 0 8px rgba(0, 0, 0, 0.16);
+}
+
+.workbench-tab__stack-head + .workbench-tab__stack-head {
+  z-index: 2;
+  min-width: 34px;
+  flex: 0 1 38px;
+  margin-left: -7px;
+  padding-left: 11px;
+}
+
+.workbench-tab__stack-head[data-stack-index="2"] {
+  z-index: 1;
+  min-width: 29px;
+  flex-basis: 32px;
+}
+
+.workbench-tab__stack-head b {
+  flex: 0 0 auto;
+  color: var(--mac-tertiary);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.workbench-tab__stack-head em {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11px;
+  font-style: normal;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+
+.workbench-tab__close {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  margin-right: 5px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: transparent;
+  background: transparent;
+  cursor: default;
+}
+
+.workbench-tab:hover .workbench-tab__close,
+.workbench-tab.active .workbench-tab__close,
+.workbench-tab__close:focus-visible {
+  color: var(--mac-tertiary);
+}
+
+.workbench-tab__close:hover {
+  color: var(--mac-text);
+  background: var(--mac-control-hover);
+}
+
+.workbench-tab__close svg {
+  width: 9px;
+  height: 9px;
+}
+
+.workbench-tabs__spacer {
+  min-width: 5px;
+  flex: 1;
+}
+
+.workbench-tabs__action {
+  position: sticky;
+  right: 3px;
+  flex: 0 0 32px;
+  align-self: center;
+}
+
+.workbench-tabs__layout-icon {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.workbench-pane__content {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.workbench-terminal-layer {
+  position: absolute;
+  z-index: 4;
+  top: 39px;
+  bottom: 0;
+  visibility: hidden;
+  min-width: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* Only the terminal is open: its pane head is the header, so the tab row steps aside. */
+.workbench-shell--terminal-only .workbench-pane {
+  grid-template-rows: 0 minmax(0, 1fr);
+}
+
+.workbench-shell--terminal-only .workbench-tabs {
+  display: none;
+}
+
+.workbench-shell--terminal-only .workbench-terminal-layer {
+  top: 0;
+}
+
+.workbench-terminal-layer.active {
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.workbench-terminal-layer .terminal-workspace {
+  height: 100%;
+}
+
+.workbench-terminal-cache {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  visibility: hidden;
+}
+
+.workbench-empty {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  padding: 30px;
+  color: var(--mac-tertiary);
+  text-align: center;
+}
+
+.workbench-empty > span {
+  display: grid;
+  width: 60px;
+  height: 60px;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  color: var(--mac-accent);
+  background: var(--mac-accent-soft);
+  font-size: 26px;
+}
+
+.workbench-empty h2 {
+  margin: 16px 0 4px;
+  color: var(--mac-text);
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.workbench-empty p {
+  max-width: 430px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.workbench-empty--pane {
+  height: 100%;
+}
+
+.workbench-document-placeholder,
+.workbench-document {
+  display: grid;
+  height: 100%;
+  grid-template-rows: 44px minmax(0, 1fr);
+  color: var(--editor-fg, var(--mac-text));
+  background: var(--editor-bg, var(--mac-window));
+}
+
+.workbench-document > header {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid var(--editor-border, var(--mac-separator));
+  background: var(--editor-gutter-bg, transparent);
+}
+
+.workbench-document > header > div:first-child {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+}
+
+.workbench-document > header strong,
+.workbench-document > header small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-document > header strong {
+  font-size: 12px;
+}
+
+.workbench-document > header small {
+  color: var(--mac-tertiary);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.workbench-document > header > span {
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.workbench-document__view-switch {
+  display: flex;
+  flex: none;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--mac-radius);
+  background: var(--mac-control);
+}
+
+.workbench-document__view-switch button {
+  padding: 4px 9px;
+  border: 0;
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.workbench-document__view-switch button[aria-pressed="true"] {
+  color: var(--mac-text);
+  background: var(--mac-card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--mac-separator-strong);
+}
+
+.workbench-document > header > button {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-secondary);
+  background: transparent;
+  cursor: default;
+}
+
+.workbench-document > header > button:hover {
+  color: var(--mac-accent-strong);
+  background: color-mix(in srgb, var(--mac-accent) 9%, transparent);
+}
+
+.workbench-document__body {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.workbench-document__message {
+  display: grid;
+  min-height: 100%;
+  place-items: center;
+  padding: 28px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  text-align: center;
+}
+
+.workbench-document__message[role="alert"] {
+  color: var(--mac-danger);
+}
+
+.workbench-document__notice {
+  padding: 7px 14px;
+  color: var(--mac-orange);
+  background: color-mix(in srgb, var(--mac-orange) 8%, transparent);
+  font-size: 11px;
+}
+
+.workbench-code {
+  box-sizing: border-box;
+  min-width: 100%;
+  min-height: 100%;
+  width: max-content;
+  margin: 0;
+  padding: 16px 18px 60px;
+  color: var(--editor-fg, var(--mac-text));
+  background: var(--editor-bg, var(--mac-window));
+  font-family: var(--mac-mono);
+  font-size: 13px;
+  line-height: 1.62;
+  tab-size: 2;
+  white-space: pre;
+}
+
+/* The line a terminal path pointed at. */
+.workbench-code__target {
+  display: inline-block;
+  min-width: 100%;
+  margin: 0 -18px;
+  padding: 0 18px;
+  color: inherit;
+  background: color-mix(in srgb, var(--editor-accent, var(--mac-accent, #d97706)) 22%, transparent);
+  box-shadow: inset 3px 0 0 var(--editor-accent, var(--mac-accent, #d97706));
+}
+
+.workbench-code--diff {
+  color: var(--editor-fg, var(--mac-text));
+}
+
+.git-graph-viewer {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  grid-template-rows: 48px minmax(0, 1fr);
+  color: var(--mac-text);
+  background: var(--mac-window);
+}
+
+.git-graph-viewer__toolbar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-card);
+}
+
+.git-graph-viewer__toolbar > div {
+  display: grid;
+  min-width: 120px;
+  gap: 2px;
+}
+
+.git-graph-viewer__toolbar strong,
+.git-graph-viewer__toolbar small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-graph-viewer__toolbar strong {
+  color: var(--mac-text);
+  font-size: 12px;
+}
+
+.git-graph-viewer__toolbar small,
+.git-graph-viewer__limit {
+  color: var(--mac-tertiary);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.git-graph-viewer__branch {
+  max-width: 260px;
+  padding: 5px 8px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--mac-accent) 20%, transparent);
+  border-radius: 6px;
+  color: var(--mac-accent-strong);
+  background: color-mix(in srgb, var(--mac-accent) 6%, transparent);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-graph-viewer__limit {
+  margin-left: auto;
+}
+
+.git-graph-viewer__toolbar > button {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-secondary);
+  background: transparent;
+  cursor: default;
+}
+
+.git-graph-viewer__toolbar > button:hover {
+  color: var(--mac-accent-strong);
+  background: color-mix(in srgb, var(--mac-accent) 9%, transparent);
+}
+
+.git-graph-viewer__body {
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: scroll;
+  overscroll-behavior: contain;
+}
+
+.git-graph-viewer__columns,
+.git-graph-viewer__working,
+.git-graph-viewer__row {
+  display: grid;
+  min-width: 760px;
+  grid-template-columns: var(--git-graph-column-width, 90px) minmax(280px, 1fr) 128px 150px 84px;
+  align-items: center;
+}
+
+.git-graph-viewer__columns {
+  position: sticky;
+  z-index: 8;
+  top: 0;
+  height: 30px;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-secondary);
+  background: var(--mac-card);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.git-graph-viewer__columns span,
+.git-graph-viewer__working > *:not(svg),
+.git-graph-viewer__row > *:not(svg) {
+  min-width: 0;
+  padding: 0 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-graph-viewer__working {
+  height: 34px;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-secondary);
+  font-size: 11px;
+}
+
+.git-graph-viewer__row {
+  width: 100%;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 11px;
+  text-align: left;
+  cursor: default;
+}
+
+.git-graph-viewer__row:hover,
+.git-graph-viewer__row.selected {
+  color: var(--mac-text);
+  background: var(--mac-selection);
+}
+
+.git-graph-viewer__row.selected {
+  box-shadow: inset 2px 0 var(--mac-accent);
+}
+
+.git-graph-viewer__graph {
+  display: block;
+  height: 40px;
+  max-width: 100%;
+  overflow: hidden;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2;
+}
+
+.git-graph-viewer__graph circle {
+  stroke-width: 2;
+}
+
+.git-graph-viewer__subject {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.git-graph-viewer__subject strong {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-graph-viewer__refs {
+  display: flex;
+  min-width: 0;
+  flex: 0 1 auto;
+  gap: 3px;
+}
+
+.git-graph-viewer__refs b {
+  max-width: 150px;
+  padding: 2px 5px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--mac-blue) 38%, transparent);
+  border-radius: 4px;
+  color: var(--mac-blue);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-graph-viewer__row time,
+.git-graph-viewer__row code,
+.git-graph-viewer__working time {
+  color: var(--mac-tertiary);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.git-graph-viewer__selection {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+.git-graph-viewer__load-more {
+  display: block;
+  min-width: 180px;
+  margin: 14px auto 24px;
+  padding: 8px 18px;
+  border: 1px solid color-mix(in srgb, var(--mac-blue) 30%, transparent);
+  border-radius: 7px;
+  color: var(--mac-blue);
+  background: color-mix(in srgb, var(--mac-blue) 6%, transparent);
+  font-size: 11px;
+  cursor: default;
+}
+
+.git-graph-viewer__load-more:hover:not(:disabled) {
+  color: var(--mac-text);
+  background: color-mix(in srgb, var(--mac-blue) 13%, transparent);
+}
+
+.git-graph-viewer__load-more:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.git-graph-detail {
+  display: grid;
+  min-width: 0;
+  max-height: 360px;
+  grid-template-columns: minmax(300px, 1fr) minmax(300px, 0.9fr);
+  overflow: auto;
+  border-bottom: 1px solid color-mix(in srgb, var(--mac-blue) 26%, transparent);
+  background: var(--mac-card);
+  box-shadow: inset 2px 0 var(--mac-blue);
+}
+
+.git-graph-detail-row {
+  display: grid;
+  min-width: 760px;
+  grid-template-columns: var(--git-graph-column-width, 90px) minmax(0, 1fr);
+  align-items: stretch;
+}
+
+.git-graph-detail-row__lanes {
+  position: relative;
+  min-height: 100%;
+  background: var(--mac-window);
+}
+
+.git-graph-detail-row__lanes span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 1px;
+  transform: translateX(-1px);
+}
+
+.workbench-panes--vertical .git-graph-detail {
+  width: 100%;
+  min-width: 0;
+  max-height: 520px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.workbench-panes--vertical .git-graph-detail__metadata {
+  border-right: 0;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.git-graph-detail__message {
+  grid-column: 1 / -1;
+  padding: 22px;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  text-align: center;
+}
+
+.git-graph-detail__message.error {
+  color: var(--mac-danger);
+}
+
+.git-graph-detail__metadata {
+  min-width: 0;
+  padding: 13px 15px 22px;
+  border-right: 1px solid var(--mac-separator);
+}
+
+.git-graph-detail__metadata p {
+  color: var(--mac-orange);
+  font-size: 11px;
+}
+
+.git-graph-detail__metadata pre {
+  margin: 0;
+  overflow: auto;
+  color: var(--mac-text);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+.git-graph-detail__files {
+  min-width: 0;
+  padding: 10px 8px 20px;
+  overflow: auto;
+}
+
+.git-graph-detail__files h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0;
+  padding: 2px 7px 8px;
+  color: var(--mac-secondary);
+  font-size: 11px;
+}
+
+.git-graph-detail__files h3 span {
+  display: grid;
+  min-width: 20px;
+  height: 18px;
+  place-items: center;
+  border-radius: 5px;
+  background: var(--mac-selection);
+}
+
+.git-graph-detail__files > p {
+  padding: 8px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+.git-commit-tree,
+.git-commit-tree ul {
+  margin: 0;
+  padding: 0 0 0 13px;
+  list-style: none;
+}
+
+.git-commit-tree {
+  padding-left: 0;
+}
+
+.git-commit-tree li > div,
+.git-commit-tree li > button {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 11px;
+  text-align: left;
+}
+
+.git-commit-tree li > button {
+  cursor: default;
+}
+
+.git-commit-tree li > button:hover {
+  color: var(--mac-text);
+  background: var(--mac-selection);
+}
+
+.git-commit-tree li > button > span:nth-child(2),
+.git-commit-tree li > button small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-commit-tree li > button small {
+  color: var(--mac-tertiary);
+}
+
+.git-commit-tree__status {
+  display: grid;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  place-items: center;
+  border-radius: 4px;
+  color: var(--mac-accent-strong);
+  background: color-mix(in srgb, var(--mac-accent) 8%, transparent);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.git-commit-tree__status--d {
+  color: var(--mac-danger);
+  background: color-mix(in srgb, var(--mac-danger) 8%, transparent);
+}
+
+.git-commit-tree__status--m,
+.git-commit-tree__status--r {
+  color: var(--mac-orange);
+  background: color-mix(in srgb, var(--mac-orange) 8%, transparent);
+}
+
+.workbench-side-diff {
+  min-width: 760px;
+  min-height: 100%;
+  color: var(--editor-fg, var(--mac-text));
+  background: var(--editor-bg, var(--mac-window));
+  font-family: var(--mac-mono);
+  font-size: 12px;
+}
+
+.workbench-side-diff__meta {
+  margin: 0;
+  padding: 10px 14px;
+  overflow: auto;
+  border-bottom: 1px solid var(--editor-border, var(--mac-separator));
+  color: var(--editor-muted, var(--mac-secondary));
+  background: var(--editor-gutter-bg, var(--mac-card));
+  font-size: 11px;
+  white-space: pre;
+}
+
+.workbench-side-diff__columns {
+  position: sticky;
+  z-index: 4;
+  top: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 1px solid var(--editor-border, var(--mac-separator));
+  color: var(--editor-muted, var(--mac-secondary));
+  background: var(--editor-gutter-bg, var(--mac-card));
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.workbench-side-diff__columns span {
+  padding: 6px 42px;
+}
+
+.workbench-side-diff__columns span + span {
+  border-left: 1px solid var(--editor-border, var(--mac-separator));
+}
+
+.workbench-side-diff__row {
+  display: grid;
+  grid-template-columns: 38px minmax(320px, 1fr) 38px minmax(320px, 1fr);
+  min-height: 20px;
+}
+
+.workbench-side-diff__number {
+  position: relative;
+  padding: 2px 6px;
+  color: var(--editor-muted, var(--mac-tertiary));
+  background: var(--editor-gutter-bg, var(--mac-card));
+  text-align: right;
+  user-select: none;
+}
+
+.workbench-side-diff__number > button {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  display: grid;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--mac-accent) 42%, transparent);
+  border-radius: 4px;
+  opacity: 0;
+  color: var(--mac-accent-strong);
+  background: var(--mac-card);
+  font: inherit;
+  line-height: 1;
+  cursor: default;
+}
+
+.workbench-side-diff__row:hover .workbench-side-diff__number > button,
+.workbench-side-diff__number > button:focus-visible {
+  opacity: 1;
+}
+
+.workbench-side-diff__row code {
+  display: block;
+  min-width: 0;
+  padding: 2px 8px;
+  overflow: hidden;
+  border-left: 1px solid var(--editor-border, var(--mac-separator));
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.workbench-side-diff__row code.added {
+  color: inherit;
+  background: var(--editor-added-bg, color-mix(in srgb, var(--mac-accent) 18%, transparent));
+}
+
+.workbench-side-diff__row code.removed {
+  color: inherit;
+  background: var(--editor-removed-bg, color-mix(in srgb, var(--mac-danger) 18%, transparent));
+}
+
+.workbench-side-diff__row code.empty {
+  background: repeating-linear-gradient(135deg, var(--mac-control) 0 4px, transparent 4px 8px);
+}
+
+.workbench-side-diff__hunk {
+  padding: 4px 12px;
+  color: var(--editor-hunk-fg, var(--mac-blue));
+  background: var(--editor-hunk-bg, color-mix(in srgb, var(--mac-blue) 11%, transparent));
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.workbench-side-diff__comment,
+.workbench-side-diff__composer {
+  display: grid;
+  grid-template-columns: 38px minmax(320px, 1fr) 38px minmax(320px, 1fr);
+  padding: 5px 0;
+  border-bottom: 1px solid var(--mac-separator);
+  background: color-mix(in srgb, var(--mac-accent) 2%, transparent);
+}
+
+.workbench-side-diff__comment--before > div,
+.workbench-side-diff__composer--before > .review-composer {
+  grid-column: 2;
+}
+
+.workbench-side-diff__comment--after > div,
+.workbench-side-diff__composer--after > .review-composer {
+  grid-column: 4;
+}
+
+.workbench-side-diff__comment > div {
+  display: grid;
+  gap: 5px;
+  margin: 0 7px;
+  padding: 7px 8px 6px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 7px;
+  background: var(--mac-card);
+}
+
+.workbench-side-diff__composer > .review-composer {
+  margin: 0 7px;
+}
+
+.workbench-side-diff__comment header {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.workbench-side-diff__comment header strong {
+  color: var(--mac-secondary);
+  font-family: inherit;
+  font-size: 11px;
+}
+
+.workbench-side-diff__comment header small {
+  color: var(--mac-accent-strong);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.workbench-side-diff__comment p {
+  margin: 0;
+  color: var(--mac-text);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.workbench-markdown {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 26px 34px 80px;
+  color: var(--mac-text);
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.workbench-markdown h1,
+.workbench-markdown h2,
+.workbench-markdown h3,
+.workbench-markdown h4,
+.workbench-markdown h5,
+.workbench-markdown h6 {
+  color: var(--mac-text);
+  line-height: 1.35;
+}
+
+.workbench-markdown h1 {
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--mac-separator);
+  font-size: 25px;
+}
+
+.workbench-markdown h2 {
+  margin-top: 28px;
+  font-size: 19px;
+}
+
+.workbench-markdown h3,
+.workbench-markdown h4 {
+  margin-top: 22px;
+  font-size: 15px;
+}
+
+.workbench-markdown code {
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: var(--mac-accent-strong);
+  background: var(--mac-selection);
+  font-family: var(--mac-mono);
+  font-size: 0.92em;
+}
+
+.workbench-markdown pre {
+  min-height: 0;
+  width: auto;
+  margin: 14px 0;
+  padding: 13px 15px;
+  overflow: auto;
+  border: 1px solid var(--mac-separator);
+  border-radius: 8px;
+  background: var(--mac-card);
+}
+
+.workbench-markdown pre code {
+  padding: 0;
+  color: inherit;
+  background: transparent;
+}
+
+.workbench-markdown :is(ul, ol) {
+  padding-left: 24px;
+}
+
+.workbench-markdown a {
+  color: var(--mac-accent-text);
+}
+
+.workbench-markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.workbench-markdown :is(th, td) {
+  padding: 6px 10px;
+  border: 1px solid var(--mac-separator-strong);
+}
+
+.workbench-markdown__image {
+  color: var(--mac-tertiary);
+  font-size: 0.9em;
+}
+
+.workbench-markdown blockquote {
+  margin: 14px 0;
+  padding: 3px 14px;
+  border-left: 3px solid var(--mac-accent);
+  color: var(--mac-secondary);
+}
+
+.workbench-document-placeholder__title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.workbench-document-placeholder__title > span {
+  color: var(--mac-blue);
+  font-size: 11px;
+}
+
+.workbench-document-placeholder__title > div {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.workbench-document-placeholder__title strong,
+.workbench-document-placeholder__title small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-document-placeholder__title strong {
+  font-size: 12px;
+}
+
+.workbench-document-placeholder__title small {
+  color: var(--mac-tertiary);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+}
+
+.workbench-menu {
+  position: fixed;
+  z-index: 100;
+  display: grid;
+  width: 230px;
+  max-height: 360px;
+  overflow: auto;
+  padding: 5px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(30px);
+}
+
+.workbench-menu button {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-text);
+  background: transparent;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: default;
+}
+
+.workbench-menu button:hover {
+  background: var(--mac-hover);
+}
+
+.workbench-menu__stack {
+  display: grid;
+}
+
+.workbench-menu__member {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 28px;
+}
+
+.workbench-menu__member > button:first-child {
+  min-width: 0;
+}
+
+.workbench-menu__member-close {
+  justify-content: center !important;
+  padding: 0 !important;
+}
+
+.workbench-menu__stack small {
+  padding: 6px 9px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+.workbench-menu hr {
+  width: 100%;
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--mac-separator);
+}
+
+/*
+ * Light appearance: the --mac-* tokens carry the neutral light palette, so only what the tokens do
+ * not cover stays here: header bands that need a grey step on white, and diff colours.
+ */
+[data-theme="light"] :is(.git-graph-viewer__toolbar, .git-graph-viewer__columns, .workbench-side-diff__columns, .workbench-side-diff__meta, .workbench-side-diff__number) {
+  background: var(--mac-panel);
+}
+
+[data-theme="light"] .workbench-side-diff__row code.added {
+  color: #1f4a2b;
+  background: rgba(31, 157, 71, 0.16);
+}
+
+[data-theme="light"] .workbench-side-diff__row code.removed {
+  color: #6b2a2f;
+  background: rgba(210, 58, 48, 0.13);
+}

@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a reproducible problem in ELO.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please write this report in English. Remove credentials and private details from logs and screenshots. Use the security policy to report vulnerabilities privately.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest sequence that triggers the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ELO version
+      placeholder: "0.18.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system and architecture
+      placeholder: macOS 15, Apple Silicon
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs or screenshots
+      description: Share only the relevant, redacted portions.

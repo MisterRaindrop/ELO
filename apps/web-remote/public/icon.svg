@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="elo-bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1d2230" />
+      <stop offset="100%" stop-color="#0e1015" />
+    </linearGradient>
+    <linearGradient id="elo-accent" x1="32" y1="30" x2="96" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58e67e" />
+      <stop offset="100%" stop-color="#22b44c" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#elo-bg)" stroke="rgba(255,255,255,0.14)" stroke-width="2" />
+  <rect x="26" y="34" width="76" height="12" rx="6" fill="url(#elo-accent)" />
+  <rect x="26" y="58" width="54" height="12" rx="6" fill="#f2f2f4" fill-opacity="0.92" />
+  <rect x="26" y="82" width="76" height="12" rx="6" fill="#f2f2f4" fill-opacity="0.72" />
+  <circle cx="96" cy="64" r="7" fill="#30d158" />
+</svg>

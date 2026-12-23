@@ -1,0 +1,208 @@
+.activity-rail {
+  box-sizing: border-box;
+  display: flex;
+  width: var(--rail-width, 46px);
+  min-height: 0;
+  flex: 0 0 auto;
+  flex-direction: column;
+  border-right: 1px solid var(--mac-separator);
+  background: var(--skin-panel, var(--mac-sidebar));
+}
+
+.hub-layout[data-skin] .activity-rail {
+  --activity-rail-hover: color-mix(in srgb, var(--skin-text) 8%, transparent);
+  --activity-rail-selection: color-mix(in srgb, var(--skin-accent) 20%, transparent);
+  border-right-color: var(--skin-border);
+  backdrop-filter: blur(var(--skin-blur));
+}
+
+.activity-rail__traffic-spacer {
+  height: 38px;
+  flex: 0 0 auto;
+  -webkit-app-region: drag;
+}
+
+.activity-rail__primary,
+.activity-rail__footer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 0;
+  -webkit-app-region: no-drag;
+}
+
+.activity-rail__primary {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.activity-rail__footer {
+  flex: 0 0 auto;
+  padding-bottom: 6px;
+}
+
+.activity-rail__button {
+  position: relative;
+  box-sizing: border-box;
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mac-radius, 8px);
+  color: var(--skin-muted, var(--mac-secondary));
+  background: transparent;
+  -webkit-app-region: no-drag;
+}
+
+.activity-rail__button:hover {
+  color: var(--skin-text, var(--mac-text));
+  background: var(--activity-rail-hover, var(--mac-hover, var(--mac-control)));
+}
+
+.activity-rail__button:is([aria-current="page"], [aria-pressed="true"], [aria-expanded="true"]) {
+  color: var(--skin-text, var(--mac-text));
+  background: var(--activity-rail-selection, var(--mac-selection));
+}
+
+.activity-rail__button:focus-visible,
+.activity-rail__popover:focus-visible,
+.activity-rail__popover > button:focus-visible {
+  outline: 2px solid var(--skin-accent, var(--mac-accent-strong));
+  outline-offset: 1px;
+}
+
+.activity-rail__line-icon {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.activity-rail__divider {
+  width: 24px;
+  height: 1px;
+  flex: 0 0 auto;
+  margin: 4px 0;
+  border: 0;
+  background: var(--skin-border, var(--mac-separator));
+}
+
+.activity-rail__badge {
+  position: absolute;
+  top: 0;
+  right: -2px;
+  box-sizing: border-box;
+  display: grid;
+  min-width: 13px;
+  height: 13px;
+  place-items: center;
+  padding: 0 3px;
+  border-radius: 7px;
+  color: #fff;
+  background: color-mix(in srgb, var(--mac-blue) 85%, #000);
+  font-size: 9px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.activity-rail__popover {
+  position: fixed;
+  z-index: 60;
+  box-sizing: border-box;
+  display: grid;
+  align-content: start;
+  gap: 1px;
+  overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--skin-border, transparent);
+  border-radius: var(--mac-radius-lg, 12px);
+  color: var(--skin-text, var(--mac-text));
+  background: var(--skin-card, var(--mac-menu));
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(20px);
+  font-family: var(--mac-font);
+  font-size: 12.5px;
+  animation: mac-pop-in var(--dur-pop) var(--ease-out);
+  transform-origin: bottom left;
+  -webkit-app-region: no-drag;
+}
+
+[data-presence="closing"] .activity-rail__popover {
+  pointer-events: none;
+  animation: mac-pop-out var(--dur-pop-out) ease-out both;
+}
+
+.activity-rail__popover > button {
+  display: flex;
+  min-height: 30px;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: var(--mac-radius, 8px);
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+}
+
+.activity-rail__popover > button:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--skin-text, var(--mac-text)) 8%, transparent);
+}
+
+.activity-rail__popover > button:focus-visible {
+  outline-offset: -2px;
+}
+
+.activity-rail__popover > button kbd {
+  margin-left: auto;
+}
+
+.activity-rail__popover kbd {
+  color: var(--skin-muted, var(--mac-secondary));
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.activity-rail__popover-heading {
+  padding: 6px 9px 3px;
+  color: var(--skin-muted, var(--mac-tertiary));
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.activity-rail__shortcuts {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0 9px 4px;
+}
+
+.activity-rail__shortcuts > div {
+  display: grid;
+  min-height: 26px;
+  grid-template-columns: 96px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.activity-rail__shortcuts dd {
+  margin: 0;
+  color: var(--skin-muted, var(--mac-secondary));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity-rail__popover,
+  [data-presence="closing"] .activity-rail__popover {
+    animation: none;
+  }
+}

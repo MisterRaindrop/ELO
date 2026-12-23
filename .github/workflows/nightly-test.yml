@@ -1,0 +1,109 @@
+name: Nightly tests
+
+on:
+  # Local-first mode. GitHub Actions runs only on request.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nightly-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Nightly L1, L2 and L4 (${{ matrix.timezone }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { timezone: Asia/Shanghai, artifact: shanghai }
+          - { timezone: UTC, artifact: utc }
+          - { timezone: America/New_York, artifact: new-york }
+    env:
+      TZ: ${{ matrix.timezone }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - run: npm ci
+
+      - name: Find a successful default-branch ancestor
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          candidates=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly-test.yml/runs" \
+            -f branch="$DEFAULT_BRANCH" -f status=success -F per_page=50 --jq '.workflow_runs[].head_sha')
+          while IFS= read -r sha; do
+            if [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" != "$GITHUB_SHA" ]] &&
+              git merge-base --is-ancestor "$sha" "$GITHUB_SHA" 2>/dev/null; then
+              echo "sha=$sha" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done <<< "$candidates"
+
+      - name: Run nightly suites and triage
+        env:
+          LAST_GREEN: ${{ steps.baseline.outputs.sha }}
+        run: |
+          set -euo pipefail
+          raw=$(mktemp -d "$RUNNER_TEMP/nightly-raw.XXXXXX")
+          baseline="$raw/baseline"
+          cleanup() {
+            if [[ -d "$baseline" ]]; then git worktree remove --force "$baseline" || true; fi
+            rm -rf -- "$raw"
+          }
+          trap cleanup EXIT
+          suites=(tests/nightly/L1-specs tests/nightly/infra tests/nightly/upgrade tests/nightly/L4-pipeline tests/nightly/regressions)
+          run_suites() {
+            npx --no-install vitest run --configLoader runner -c vitest.nightly.config.ts \
+              "${suites[@]}" --reporter=json --outputFile="$1" > "$1.log" 2>&1
+          }
+          status=0
+          run_suites "$raw/initial.json" || status=$?
+          if [[ ! -s "$raw/initial.json" ]]; then
+            echo "::error::Vitest did not produce a report"
+            exit 1
+          fi
+          args=(--report "$raw/initial.json" --head "$GITHUB_SHA" --output-dir "$RUNNER_TEMP/nightly-report")
+          if (( status != 0 )); then
+            for attempt in 1 2 3; do
+              run_suites "$raw/rerun-$attempt.json" || true
+              if [[ -s "$raw/rerun-$attempt.json" ]]; then args+=(--rerun "$raw/rerun-$attempt.json"); fi
+            done
+            if [[ -n "$LAST_GREEN" ]] && git worktree add --detach "$baseline" "$LAST_GREEN" > "$raw/baseline.log" 2>&1; then
+              (
+                cd "$baseline"
+                if npm ci > "$raw/baseline-install.log" 2>&1; then run_suites "$raw/last-green.json" || true; fi
+              )
+              if [[ -s "$raw/last-green.json" ]]; then
+                args+=(--last-green "$LAST_GREEN" --last-green-report "$raw/last-green.json")
+              fi
+            fi
+          fi
+          node scripts/autotest/triage.mjs "${args[@]}"
+          exit "$status"
+
+      - name: Upload only redacted reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: nightly-report-${{ matrix.artifact }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nightly-report/nightly-report.*
+          if-no-files-found: error
+          retention-days: 14

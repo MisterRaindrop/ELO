@@ -1,0 +1,31 @@
+# Maintainer: ELO Maintainers
+pkgname=elo-bin
+# REPLACE_ON_RELEASE with a published Linux AppImage version and its SHA256 below.
+pkgver=0.25.0
+pkgrel=1
+pkgdesc='Workspace for AI coding agents, terminals, and remote sessions'
+arch=('x86_64')
+url='https://github.com/MisterRaindrop/ELO'
+license=('Apache-2.0')
+depends=('fuse2' 'gtk3' 'nss' 'alsa-lib' 'libxss')
+provides=('elo')
+conflicts=('elo')
+_appimage="ELO-${pkgver}-x64.AppImage"
+source=("${url}/releases/download/v${pkgver}/${_appimage}")
+noextract=("$_appimage")
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000') # REPLACE_ON_RELEASE
+options=('!strip')
+
+package() {
+  install -Dm755 "$srcdir/$_appimage" "$pkgdir/opt/elo/ELO.AppImage"
+  install -d "$pkgdir/usr/bin" "$pkgdir/usr/share/applications"
+  ln -s /opt/elo/ELO.AppImage "$pkgdir/usr/bin/elo-desktop"
+  cat > "$pkgdir/usr/share/applications/elo.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=ELO
+Exec=/usr/bin/elo-desktop
+Terminal=false
+Categories=Development;
+DESKTOP
+}

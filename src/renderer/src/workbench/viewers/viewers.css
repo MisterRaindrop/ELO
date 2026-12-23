@@ -1,0 +1,669 @@
+/* ELO Lightweight Rich File Viewers — PDF, CSV/TSV Table, and Image Diff
+ * Aligned with Moshi Hub --mac-* design tokens for dark & light themes.
+ */
+
+.elo-viewer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--mac-window, #1e1e20);
+  color: var(--mac-text, #e8e8ed);
+  font-size: 12.5px;
+  user-select: text;
+  overflow: hidden;
+}
+
+.elo-viewer__toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 38px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--mac-separator, rgba(127, 127, 127, 0.2));
+  background: var(--mac-panel, rgba(255, 255, 255, 0.03));
+  flex: 0 0 auto;
+  user-select: none;
+}
+
+.elo-viewer__group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.elo-viewer__spacer {
+  flex: 1 1 auto;
+}
+
+.elo-viewer__sep {
+  width: 1px;
+  height: 16px;
+  background: var(--mac-separator, rgba(127, 127, 127, 0.24));
+  flex: 0 0 auto;
+}
+
+.elo-viewer__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--mac-control, rgba(127, 127, 127, 0.14));
+  color: var(--mac-text, #e8e8ed);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.elo-viewer__btn:hover:not(:disabled) {
+  background: var(--mac-control-hover, rgba(127, 127, 127, 0.22));
+}
+
+.elo-viewer__btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.elo-viewer__btn--icon {
+  min-width: 26px;
+  padding: 0 6px;
+}
+
+.elo-viewer__btn--active {
+  background: var(--mac-accent-soft, rgba(10, 132, 255, 0.18));
+  color: var(--mac-accent-text, var(--mac-accent, #0a84ff));
+  border-color: var(--mac-accent-soft, rgba(10, 132, 255, 0.35));
+  font-weight: 550;
+}
+
+.elo-viewer__btn--primary {
+  background: var(--mac-primary, #0a84ff);
+  color: var(--mac-on-primary, #ffffff);
+  font-weight: 550;
+}
+
+.elo-viewer__btn--primary:hover:not(:disabled) {
+  background: var(--mac-primary-hover, #0070e0);
+}
+
+.elo-viewer__btn--ghost {
+  background: transparent;
+  color: var(--mac-secondary, #a1a1aa);
+}
+
+.elo-viewer__btn--ghost:hover:not(:disabled) {
+  background: var(--mac-hover, rgba(127, 127, 127, 0.14));
+  color: var(--mac-text, #e8e8ed);
+}
+
+.elo-viewer__btn--danger {
+  color: var(--mac-danger-text, var(--mac-danger, #ff6961));
+}
+
+.elo-viewer__btn--danger:hover:not(:disabled) {
+  background: var(--mac-danger-soft, rgba(255, 69, 58, 0.16));
+}
+
+.elo-viewer__select,
+.elo-viewer__input {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--mac-separator-strong, rgba(127, 127, 127, 0.26));
+  border-radius: 6px;
+  background: var(--mac-field, var(--mac-window, rgba(0, 0, 0, 0.12)));
+  color: var(--mac-text, #e8e8ed);
+  font-size: 12px;
+  outline: none;
+}
+
+.elo-viewer__select:focus,
+.elo-viewer__input:focus {
+  border-color: var(--mac-accent, #0a84ff);
+}
+
+.elo-viewer__input--search {
+  width: 170px;
+  min-width: 110px;
+}
+
+.elo-viewer__checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--mac-secondary, #a1a1aa);
+  cursor: pointer;
+}
+
+.elo-viewer__checkbox input {
+  margin: 0;
+  accent-color: var(--mac-accent, #0a84ff);
+}
+
+.elo-viewer__readout {
+  min-width: 44px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  color: var(--mac-text, #e8e8ed);
+}
+
+.elo-viewer__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 550;
+  background: var(--mac-control, rgba(127, 127, 127, 0.16));
+  color: var(--mac-secondary, #a1a1aa);
+  white-space: nowrap;
+}
+
+.elo-viewer__badge--warn {
+  background: rgba(255, 159, 10, 0.16);
+  color: var(--mac-orange-text, var(--mac-orange, #ff9f0a));
+}
+
+.elo-viewer__badge--diff {
+  background: rgba(255, 69, 58, 0.16);
+  color: var(--mac-danger-text, var(--mac-danger, #ff6961));
+}
+
+.elo-viewer__badge--ok {
+  background: rgba(48, 209, 88, 0.16);
+  color: var(--mac-accent-text, #30d158);
+}
+
+.elo-viewer__segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--mac-control, rgba(127, 127, 127, 0.14));
+  gap: 2px;
+}
+
+.elo-viewer__segmented .elo-viewer__btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--mac-secondary, #a1a1aa);
+  border: 0;
+}
+
+.elo-viewer__segmented .elo-viewer__btn--active {
+  background: var(--mac-card, var(--mac-window, #2c2c2e));
+  color: var(--mac-text, #e8e8ed);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+
+.elo-viewer__empty {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px;
+  text-align: center;
+  color: var(--mac-secondary, #a1a1aa);
+}
+
+.elo-viewer__empty h4 {
+  margin: 0;
+  font-size: 14px;
+  color: var(--mac-text, #e8e8ed);
+}
+
+.elo-viewer__empty p {
+  margin: 0;
+  max-width: 420px;
+  line-height: 1.5;
+}
+
+/* ==================== PDF Viewer ==================== */
+
+.elo-pdf__viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  background: var(--mac-canvas, rgba(0, 0, 0, 0.14));
+  padding: 16px;
+  outline: none;
+}
+
+.elo-pdf__stage {
+  position: relative;
+  margin: 0 auto;
+  min-width: 100%;
+  min-height: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+
+.elo-pdf__frame-wrap {
+  position: relative;
+  background: #ffffff;
+  border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
+  overflow: hidden;
+  transform-origin: top left;
+}
+
+.elo-pdf__frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #ffffff;
+}
+
+/* ==================== CSV / TSV Table Viewer ==================== */
+
+.elo-csv__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  position: relative;
+}
+
+.elo-csv__table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.elo-csv__table th,
+.elo-csv__table td {
+  border-right: 1px solid var(--mac-separator, rgba(127, 127, 127, 0.18));
+  border-bottom: 1px solid var(--mac-separator, rgba(127, 127, 127, 0.18));
+  padding: 0;
+  vertical-align: middle;
+  text-align: left;
+  max-width: 360px;
+}
+
+.elo-csv__table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--mac-panel, #252528);
+  color: var(--mac-text, #e8e8ed);
+  font-weight: 600;
+  user-select: none;
+}
+
+.elo-csv__gutter-th,
+.elo-csv__gutter-td {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: 48px;
+  min-width: 48px;
+  max-width: 48px;
+  background: var(--mac-panel, #252528);
+  color: var(--mac-secondary, #a1a1aa);
+  text-align: center !important;
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+}
+
+.elo-csv__table thead th.elo-csv__gutter-th {
+  z-index: 4;
+}
+
+.elo-csv__gutter-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 4px;
+}
+
+.elo-csv__row-delete {
+  opacity: 0;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-danger-text, var(--mac-danger, #ff6961));
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.elo-csv__table tbody tr:hover .elo-csv__row-delete,
+.elo-csv__row-delete:focus-visible {
+  opacity: 1;
+}
+
+.elo-csv__row-delete:hover {
+  background: var(--mac-danger-soft, rgba(255, 69, 58, 0.16));
+}
+
+.elo-csv__th-inner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 96px;
+}
+
+.elo-csv__sort-btn {
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.elo-csv__sort-btn:hover {
+  background: var(--mac-hover, rgba(127, 127, 127, 0.12));
+}
+
+.elo-csv__th-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.elo-csv__sort-indicator {
+  font-size: 10.5px;
+  color: var(--mac-accent-text, var(--mac-accent, #0a84ff));
+  flex: 0 0 auto;
+}
+
+.elo-csv__col-menu-trigger {
+  width: 22px;
+  height: 22px;
+  margin-right: 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mac-secondary, #a1a1aa);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.elo-csv__col-menu-trigger:hover {
+  background: var(--mac-hover, rgba(127, 127, 127, 0.16));
+  color: var(--mac-text, #e8e8ed);
+}
+
+.elo-csv__col-menu {
+  position: absolute;
+  top: 100%;
+  right: 4px;
+  z-index: 20;
+  min-width: 156px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--mac-separator-strong, rgba(127, 127, 127, 0.28));
+  background: var(--mac-card, #232326);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.elo-csv__col-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--mac-text, #e8e8ed);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.elo-csv__col-menu-item:hover:not(:disabled) {
+  background: var(--mac-hover, rgba(127, 127, 127, 0.16));
+}
+
+.elo-csv__col-menu-item:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.elo-csv__col-menu-item--danger {
+  color: var(--mac-danger-text, var(--mac-danger, #ff6961));
+}
+
+.elo-csv__cell {
+  min-height: 28px;
+  padding: 5px 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  cursor: text;
+}
+
+.elo-csv__cell--readonly {
+  cursor: default;
+}
+
+.elo-csv__table tbody tr:nth-child(even) td:not(.elo-csv__gutter-td) {
+  background: rgba(127, 127, 127, 0.035);
+}
+
+.elo-csv__table tbody tr:hover td:not(.elo-csv__gutter-td) {
+  background: var(--mac-hover, rgba(127, 127, 127, 0.09));
+}
+
+.elo-csv__cell-input {
+  width: 100%;
+  min-width: 80px;
+  height: 28px;
+  padding: 4px 7px;
+  border: 2px solid var(--mac-accent, #0a84ff);
+  border-radius: 0;
+  background: var(--mac-window, #1e1e20);
+  color: var(--mac-text, #e8e8ed);
+  font: inherit;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.elo-csv__cell-link {
+  color: var(--mac-accent-text, var(--mac-accent, #3b9eff));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-all;
+}
+
+.elo-csv__cell-link:hover {
+  opacity: 0.85;
+}
+
+.elo-csv__raw {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  margin: 0;
+  padding: 14px 16px;
+  border: 0;
+  background: var(--mac-window, #1e1e20);
+  color: var(--mac-text, #e8e8ed);
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow: auto;
+  white-space: pre;
+  box-sizing: border-box;
+}
+
+/* ==================== Image & Image Diff Viewer ==================== */
+
+.elo-img__viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--mac-canvas, rgba(0, 0, 0, 0.14));
+}
+
+.elo-img__checker {
+  background-color: #d4d4d8;
+  background-image:
+    linear-gradient(45deg, #a1a1aa 25%, transparent 25%),
+    linear-gradient(-45deg, #a1a1aa 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #a1a1aa 75%),
+    linear-gradient(-45deg, transparent 75%, #a1a1aa 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.elo-img__single-frame {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid var(--mac-separator-strong, rgba(127, 127, 127, 0.28));
+  overflow: hidden;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.22);
+}
+
+.elo-img__media {
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.elo-img__side-by-side {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  width: 100%;
+  max-width: 1400px;
+  align-items: start;
+}
+
+.elo-img__pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.elo-img__pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mac-secondary, #a1a1aa);
+}
+
+.elo-img__pane-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 160px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--mac-separator, rgba(127, 127, 127, 0.22));
+  overflow: auto;
+}
+
+.elo-img__overlay-stage {
+  position: relative;
+  display: inline-block;
+  border-radius: 6px;
+  border: 1px solid var(--mac-separator-strong, rgba(127, 127, 127, 0.28));
+  overflow: hidden;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.22);
+  user-select: none;
+}
+
+.elo-img__overlay-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.elo-img__swipe-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--mac-accent, #0a84ff);
+  cursor: ew-resize;
+  transform: translateX(-50%);
+  z-index: 4;
+}
+
+.elo-img__swipe-knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: var(--mac-accent, #0a84ff);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.elo-img__slider-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--mac-secondary, #a1a1aa);
+}
+
+.elo-img__slider-group input[type="range"] {
+  width: 110px;
+  accent-color: var(--mac-accent, #0a84ff);
+}
+
+.elo-img__pixel-canvas {
+  display: block;
+  image-rendering: pixelated;
+}

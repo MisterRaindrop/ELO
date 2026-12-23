@@ -1,0 +1,870 @@
+/*
+ * Connectors: 设置 › 连接器 and a Bot's 连接器 tab. The tab sits in the Bot editor, outside the
+ * settings page, so it maps the settings tokens itself. The access confirm uses fixed colours: a skin
+ * can't restyle this security prompt.
+ */
+.bot-connectors {
+  --settings-card: var(--mac-card, #202023);
+  --settings-fill: var(--mac-fill, var(--mac-control, rgba(255, 255, 255, 0.05)));
+  --settings-hover: var(--mac-hover, var(--mac-control, rgba(255, 255, 255, 0.08)));
+  --settings-line: var(--mac-separator, rgba(255, 255, 255, 0.1));
+  --settings-ring: var(--mac-separator-strong, var(--mac-field-border, rgba(255, 255, 255, 0.16)));
+  --settings-radius-sm: var(--mac-radius-sm, 6px);
+  --settings-radius: var(--mac-radius, 8px);
+  --settings-radius-md: var(--mac-radius-md, 10px);
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+  font-size: 12.5px;
+}
+
+.connectors-settings,
+.bot-connectors {
+  min-width: 0;
+}
+
+.connectors-settings .settings-box,
+.bot-connectors .settings-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.bot-connectors .settings-box {
+  border-radius: var(--settings-radius-md);
+  background: var(--settings-fill);
+}
+
+.bot-connectors .settings-row {
+  display: flex;
+  min-height: 36px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--settings-line);
+}
+
+.bot-connectors .settings-row small,
+.bot-connectors .display-settings__skin-switch small {
+  display: block;
+  color: var(--mac-tertiary, var(--mac-secondary));
+  font-size: 11.5px;
+}
+
+.bot-connectors .display-settings__skin-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bot-connectors .display-settings__skin-switch > span,
+.connectors-settings .settings-row.connector-row > span:first-child,
+.bot-connectors .settings-row.connector-row > span:first-child {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+}
+
+.connector-card {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+}
+
+.connector-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.connector-subtitle {
+  margin: 6px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.connector-subtitle small {
+  color: var(--mac-tertiary, var(--mac-secondary));
+  font-weight: 400;
+}
+
+.connector-note {
+  margin: 0;
+}
+
+.connector-error {
+  margin: 0;
+  color: var(--mac-danger, #ff6961);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.connector-warn {
+  color: var(--mac-orange-text, var(--mac-orange, #ff9f0a)) !important;
+}
+
+.connector-muted {
+  color: var(--mac-tertiary, var(--mac-secondary));
+}
+
+.connector-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--mac-secondary);
+  background: var(--mac-control-hover, rgba(127, 127, 127, 0.16));
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.connector-pill--granted {
+  color: var(--mac-accent-text, var(--mac-accent-strong, #2a9d4a));
+}
+
+.connector-pill--declined {
+  color: var(--mac-danger, #ff6961);
+}
+
+.connector-codes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.connector-codes code,
+.connector-hook__url,
+.connector-secret-field code {
+  overflow-wrap: anywhere;
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  user-select: all;
+}
+
+.connector-port {
+  width: 90px;
+}
+
+.connector-list,
+.connector-hooks,
+.connector-calls,
+.connector-requests ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.connector-list li {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.connector-list li small {
+  color: var(--mac-tertiary, var(--mac-secondary));
+}
+
+.connector-list li > button {
+  margin-left: auto;
+}
+
+.connector-inline-form {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.connector-inline-form input,
+.connector-inline-form select {
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+.connector-row-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.connector-who-row .settings-segmented {
+  flex: none;
+}
+
+.connector-request {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--settings-line, rgba(127, 127, 127, 0.2));
+}
+
+.connector-request:last-child {
+  border-bottom: 0;
+}
+
+.connector-request__text {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+}
+
+.connector-request__text small {
+  color: var(--mac-tertiary, var(--mac-secondary));
+}
+
+.connector-request__excerpt {
+  overflow: hidden;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connector-hook {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--settings-radius, 8px);
+  background: var(--settings-card, rgba(127, 127, 127, 0.08));
+  box-shadow: inset 0 0 0 0.5px var(--settings-line, rgba(127, 127, 127, 0.2));
+}
+
+.connector-hook__head {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.connector-hook__name {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+}
+
+.connector-hook__name small {
+  color: var(--mac-tertiary, var(--mac-secondary));
+}
+
+.connector-hook__body {
+  display: grid;
+  gap: 6px;
+}
+
+.connector-hook__danger {
+  justify-content: flex-end;
+}
+
+.connector-danger-text {
+  color: var(--mac-danger, #ff6961) !important;
+}
+
+.connector-filters {
+  display: grid;
+  gap: 6px;
+}
+
+.connector-clause {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) auto minmax(0, 2fr) auto;
+  gap: 6px;
+}
+
+.connector-field {
+  display: grid;
+  gap: 2px;
+}
+
+.connector-field span {
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+}
+
+.connector-call__line {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+}
+
+.connector-call__line small {
+  flex-basis: 100%;
+  color: var(--mac-secondary);
+}
+
+.connector-call--woke .connector-pill {
+  color: var(--mac-accent-text, var(--mac-accent-strong, #2a9d4a));
+}
+
+.connector-call--refused .connector-pill,
+.connector-call--limited .connector-pill {
+  color: var(--mac-danger, #ff6961);
+}
+
+.connector-call__preview {
+  max-height: 180px;
+  overflow: auto;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mac-control, rgba(127, 127, 127, 0.1));
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.connector-orgs {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.connector-orgs small,
+.connector-check small {
+  color: var(--mac-tertiary, var(--mac-secondary));
+}
+
+.connector-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Dialogs: the secret, and the access confirm. */
+.connector-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.connector-dialog,
+.connector-access-confirm {
+  display: grid;
+  width: min(520px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  gap: 10px;
+  padding: 18px 20px;
+  border-radius: 12px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
+}
+
+.connector-dialog {
+  color: var(--mac-text);
+  background: var(--mac-window, #1e1e20);
+}
+
+.connector-dialog h2,
+.connector-access-confirm h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.connector-dialog footer,
+.connector-access-confirm footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.connector-secret-field {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.connector-secret-field > span {
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+/* Fixed palette: the security surface keeps skins from restyling it. */
+.connector-access-confirm {
+  color: #1d1d1f;
+  background: #ffffff;
+}
+
+.connector-access-confirm header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.connector-access-confirm__tile {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  place-items: center;
+  border-radius: 10px;
+  font-weight: 700;
+}
+
+.connector-access-confirm--high .connector-access-confirm__tile {
+  color: #c62828;
+  background: rgba(198, 40, 40, 0.14);
+}
+
+.connector-access-confirm--medium .connector-access-confirm__tile {
+  color: #a15c00;
+  background: rgba(180, 100, 0, 0.14);
+}
+
+.connector-access-confirm__who {
+  overflow: hidden;
+  margin: 2px 0 0;
+  color: #6e6e73;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connector-access-confirm__warning {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.connector-access-confirm--high .connector-access-confirm__warning {
+  color: #8e1b1b;
+}
+
+.connector-access-confirm--medium .connector-access-confirm__warning {
+  color: #7a4500;
+}
+
+.connector-access-confirm__rows {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+.connector-access-confirm__rows li.is-warn {
+  color: #c62828;
+}
+
+.connector-access-confirm__trust {
+  margin: 0;
+  color: #6e6e73;
+  font-size: 12px;
+}
+
+.connector-access-confirm footer button {
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid #d2d2d7;
+  border-radius: 8px;
+  color: #1d1d1f;
+  background: #f5f5f7;
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.connector-access-confirm footer button.connector-danger {
+  border-color: #c62828;
+  color: #ffffff;
+  background: #c62828;
+}
+
+@media (prefers-color-scheme: dark) {
+  .connector-access-confirm {
+    color: #f5f5f7;
+    background: #2c2c2e;
+  }
+
+  .connector-access-confirm__who,
+  .connector-access-confirm__trust {
+    color: #a1a1a6;
+  }
+
+  .connector-access-confirm--high .connector-access-confirm__warning,
+  .connector-access-confirm__rows li.is-warn {
+    color: #ff8a80;
+  }
+
+  .connector-access-confirm--medium .connector-access-confirm__warning {
+    color: #ffcc80;
+  }
+
+  .connector-access-confirm footer button {
+    border-color: #48484a;
+    color: #f5f5f7;
+    background: #3a3a3c;
+  }
+}
+
+/* ---- Chat connectors: Slack, Discord, Linear ---- */
+.chat-connectors {
+  display: grid;
+  gap: 4px;
+}
+
+.connector-list--stacked li {
+  display: grid;
+  gap: 6px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--mac-separator, rgba(127, 127, 127, 0.18));
+}
+
+.connector-list--stacked li:last-child {
+  border-bottom: 0;
+}
+
+.connector-line {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.connector-line > select {
+  max-width: 200px;
+  margin-left: auto;
+}
+
+.connector-line > button:last-child {
+  flex: none;
+}
+
+.connector-owner {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.connector-pairing {
+  color: var(--mac-accent-text, var(--mac-accent-strong, #2a9d4a)) !important;
+  font-weight: 600;
+  user-select: all;
+}
+
+.connector-pill--connected {
+  color: var(--mac-accent-text, var(--mac-accent-strong, #2a9d4a));
+}
+
+.connector-pill--error,
+.connector-pill--thread-failed {
+  color: var(--mac-danger, #ff6961);
+}
+
+.connector-pill--reconnecting,
+.connector-pill--thread-held {
+  color: var(--mac-orange-text, var(--mac-orange, #ff9f0a));
+}
+
+.connector-setup {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.connector-setup > summary {
+  cursor: pointer;
+  color: var(--mac-accent-text, var(--mac-accent, #0a84ff));
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.connector-steps {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0;
+  padding-left: 20px;
+  color: var(--mac-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.connector-manifest {
+  display: grid;
+  gap: 6px;
+}
+
+.connector-manifest pre {
+  max-height: 180px;
+  margin: 0;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--mac-control-hover, rgba(127, 127, 127, 0.12));
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  user-select: all;
+}
+
+/* One inset list for the channels attached to this Bot. */
+.bot-connector-channels {
+  min-width: 0;
+  border: 1px solid var(--settings-line);
+  border-radius: 8px;
+  background: var(--settings-card);
+  container-type: inline-size;
+}
+
+.bot-connector-channel {
+  position: relative;
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px 12px 40px;
+  color: var(--mac-text);
+}
+.bot-connector-channels > * + * { border-top: 1px solid var(--settings-line); }
+.bot-connector-channel h3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 0 -26px;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+}
+.bot-connector-channel h3 > svg { width: 16px; height: 16px; flex: none; color: var(--mac-secondary); }
+.bot-connector-channel__hint, .bot-connector-channel .settings-hint, .bot-connector-control small {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.bot-connector-control {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
+}
+.bot-connector-control + .bot-connector-control { border-top: 1px solid var(--settings-line); padding-top: 8px; }
+.bot-connector-control > span { display: grid; min-width: 0; gap: 2px; }
+.bot-connector-control strong { font-size: 12.5px; font-weight: 500; }
+.bot-connector-control select { min-width: 0; max-width: 55%; }
+.bot-connector-channel .connector-line > button:last-child { margin-left: auto; }
+.bot-connector-channel .connector-hook { padding: 8px 0; border-radius: 0; background: transparent; box-shadow: none; }
+.bot-connector-channel .connector-hook + .connector-hook { border-top: 1px solid var(--settings-line); }
+.bot-webhook-create { align-items: center; }
+.bot-webhook-create select { flex: 0 1 96px; }
+.bot-webhook-create input { flex: 1 1 110px; }
+.bot-webhook-create .settings-button { height: 28px; }
+.bot-connector-channel .connector-setup { display: block; margin: 0; min-width: 0; }
+.bot-connector-channel .connector-setup:not([open]) { height: 0; margin-top: -8px; }
+.bot-connector-channel:has(.connector-setup) h3 { padding-inline-end: 110px; }
+.bot-connector-channel .connector-setup > summary {
+  position: absolute;
+  top: 9px;
+  right: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  border: 1px solid var(--settings-line);
+  border-radius: 5px;
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 500;
+  list-style: none;
+}
+.bot-connector-channel .connector-setup > summary::-webkit-details-marker { display: none; }
+.bot-connector-channel .connector-setup > summary::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+.bot-connector-channel .connector-setup[open] > summary::after { transform: translateY(-1px) rotate(45deg); }
+.bot-connector-channel .connector-setup > summary:hover { background: var(--settings-hover); color: var(--mac-text); }
+.bot-connector-channel .connector-setup > summary:focus-visible,
+.bot-connector-control input:focus-visible { outline: 2px solid var(--mac-accent-strong); outline-offset: 2px; }
+.bot-connector-channel .connector-steps { margin: 0 0 10px; padding: 8px 0 0 18px; border-top: 1px solid var(--settings-line); }
+.bot-connector-channel .connector-manifest { margin-bottom: 10px; }
+@container (max-width: 370px) {
+  .bot-webhook-create .settings-button { margin-left: auto; }
+  .bot-connector-channel { padding-inline-start: 34px; }
+}
+
+/* ---- Extended connectors: Lark / Feishu, Telegram, Jira Cloud ---- */
+.extended-connectors {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 8px;
+}
+
+.extended-connectors__box {
+  display: grid;
+  gap: 12px;
+}
+
+.extended-connectors__tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--settings-line, var(--mac-separator, rgba(127, 127, 127, 0.2)));
+}
+
+.extended-connectors__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--settings-line, var(--mac-separator, rgba(127, 127, 127, 0.22)));
+  border-radius: var(--settings-radius, 8px);
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.extended-connectors__tab:hover {
+  color: var(--mac-text);
+  background: var(--settings-hover, rgba(127, 127, 127, 0.1));
+}
+
+.extended-connectors__tab.is-active {
+  border-color: var(--mac-accent-strong, #0a84ff);
+  color: var(--mac-text);
+  background: var(--mac-accent-soft, rgba(10, 132, 255, 0.14));
+  font-weight: 600;
+}
+
+.extended-connectors__panel {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.extended-connectors__form {
+  display: grid;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--settings-line, var(--mac-separator, rgba(127, 127, 127, 0.18)));
+}
+
+.extended-connectors__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 680px) {
+  .extended-connectors__grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.extended-connectors__field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.extended-connectors__label {
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.extended-connectors__webhook {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--settings-radius, 8px);
+  background: var(--settings-card, rgba(127, 127, 127, 0.08));
+  box-shadow: inset 0 0 0 0.5px var(--settings-line, rgba(127, 127, 127, 0.2));
+}
+
+.extended-connectors__webhook > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.extended-connectors__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.extended-connectors__chip {
+  gap: 4px;
+  padding-right: 4px;
+}
+
+.extended-connectors__chip-remove {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  color: inherit;
+  background: transparent;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.extended-connectors__chip-remove:hover {
+  background: rgba(127, 127, 127, 0.2);
+}
+
+.extended-connectors__inline-toggle {
+  display: inline-flex;
+  align-items: center;
+}
+
+.extended-connectors__status-ok {
+  margin: 0;
+  color: var(--mac-accent-text, var(--mac-accent-strong, #2a9d4a));
+  font-size: 12px;
+}
+

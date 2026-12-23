@@ -1,0 +1,315 @@
+import { useLayoutEffect, useRef, useState, type CSSProperties, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import {
+  ipcChannels,
+  type HostRecord,
+  type Language,
+  type NewSessionEffort,
+  type NewSessionPermission,
+  type SessionRecord,
+  type TerminalChunk,
+  type TerminalExitListener,
+  type TerminalSplitDirection,
+  type TerminalSplitLayout,
+} from "../../../shared/contracts";
+import { isStructuredChatAgentId, type StructuredChatAgentId } from "../../../shared/agent-catalog";
+import { isKeptSession, isLocalHost } from "../../../shared/session-keeper";
+import { TakeoverBanner, type useTakeoverGuard } from "../bot/takeover-guard";
+import type { DisplaySettings } from "../display-settings";
+import type { TerminalActivityTracker } from "../session";
+import { sessionAgent, sessionDirectory, type TerminalNotes } from "../session/projects";
+import { runtimeLabel } from "../session/SessionHub";
+import { AgentGlyph, ChatIcon, CloseIcon, HomeIcon, PlugIcon, SplitDownIcon, SplitIcon } from "../shell/icons";
+import { SessionTerminalView } from "./SessionTerminalView";
+import { isTransientTerminalError } from "./terminal-reconnect";
+import { leafIds, paneRects, type PaneDirection } from "../terminal/split-layout";
+import { TerminalSessionDropLayer } from "../terminal/TerminalSessionDropLayer";
+import { paneStyle, TerminalSplitDividers } from "../terminal/TerminalSplitDividers";
+import type { TerminalSkinAppearance } from "../terminal/terminal-skin";
+import type { SurfaceOpenIntent } from "../workbench/surfaces/RightSurfacePanel";
+import {
+  type AppCopyStrings,
+  type WorkspaceMode,
+} from "./workspace-helpers";
+
+export interface TerminalWorkspacePaneProps {
+  openedSessions: SessionRecord[];
+  sessionsById: ReadonlyMap<string, SessionRecord>;
+  sessionNames: ReadonlyMap<string, string>;
+  hostsById: ReadonlyMap<string, HostRecord>;
+  paneTabs: Record<string, string>;
+  terminalLayouts: Record<string, TerminalSplitLayout>;
+  setTerminalLayouts: Dispatch<SetStateAction<Record<string, TerminalSplitLayout>>>;
+  mode: WorkspaceMode;
+  activeTerminalSessionId?: string;
+  endedSessions: ReadonlySet<string>;
+  setEndedSessions: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  connectionIds: Record<string, string>;
+  connectionIdsRef: MutableRefObject<Record<string, string>>;
+  setConnectionIds: (update: (current: Record<string, string>) => Record<string, string>) => void;
+  terminalErrors: Record<string, string>;
+  setTerminalErrors: Dispatch<SetStateAction<Record<string, string>>>;
+  terminalNotes: TerminalNotes;
+  foundDirectories: Record<string, string>;
+  switching: ReadonlySet<string>;
+  settingsOpen: boolean;
+  onContinueInChat?: (
+    session: SessionRecord,
+    options?: {
+      targetAgentType?: StructuredChatAgentId;
+      model?: string;
+      effort?: NewSessionEffort | "auto";
+      permission?: NewSessionPermission;
+    },
+  ) => void | Promise<void>;
+  displaySettings: DisplaySettings;
+  colorScheme: "dark" | "light";
+  language: Language;
+  copy: AppCopyStrings;
+  splitTerminalPane: (direction: TerminalSplitDirection, paneId?: string) => Promise<void>;
+  requestClosePane: (paneId?: string) => void;
+  discardGoneSession: (session: SessionRecord) => void;
+  takeoverGuard: ReturnType<typeof useTakeoverGuard>;
+  parkedTerminals: Record<string, string>;
+  terminalsToRestore: MutableRefObject<Set<string>>;
+  terminalSubscriptionGenerations: MutableRefObject<Map<string, number>>;
+  terminalPasteCapabilities: MutableRefObject<Map<string, () => boolean>>;
+  terminalContextReaders: MutableRefObject<Map<string, () => string>>;
+  openingSessions: MutableRefObject<Set<string>>;
+  hostTerminalChanges: MutableRefObject<Map<string, number>>;
+  connectionGenerations: MutableRefObject<Map<string, number>>;
+  terminalOwnerMounted: MutableRefObject<boolean>;
+  sessionCatalogRef: MutableRefObject<SessionRecord[]>;
+  pendingTerminalStartups: MutableRefObject<Map<string, string>>;
+  layoutDragging: MutableRefObject<boolean>;
+  activityTracker: TerminalActivityTracker;
+  clearTerminalNotes: (sessionId: string) => void;
+  invoke: <T>(channel: string, payload?: unknown) => Promise<T>;
+  triggerSurfaceIntent: (next: Omit<SurfaceOpenIntent, "nonce">, options?: { allowFallbackScope?: boolean }) => void;
+  openFileAtLine: (hostId: string, path: string, line?: number, column?: number) => void;
+  terminalSkinAppearance?: TerminalSkinAppearance;
+  subscribeData: (listener: (chunk: TerminalChunk) => void, connectionId: string | null) => () => void;
+  subscribeExit: (listener: TerminalExitListener) => () => void;
+  retireTerminalConnection: (sessionId: string, connectionId: string) => void;
+  frontTerminalSessionId?: string;
+  frontLayout?: TerminalSplitLayout;
+  loading: boolean;
+  detachPane: (sessionId: string) => boolean;
+  canDropSessionOnPane: (sessionId: string, paneId: string, side: PaneDirection) => boolean;
+  dropSessionOnPane: (sessionId: string, paneId: string, side: PaneDirection) => void;
+}
+
+export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.JSX.Element {
+  const actions = useRef(props);
+  const [retryRequest, setRetryRequest] = useState<{ sessionId: string }>();
+  useLayoutEffect(() => { actions.current = props; }, [props]);
+  const {
+    openedSessions, sessionsById, sessionNames, hostsById, paneTabs, terminalLayouts, setTerminalLayouts, mode, activeTerminalSessionId,
+    endedSessions, connectionIds, terminalErrors, setTerminalErrors, terminalNotes, foundDirectories,
+    onContinueInChat, displaySettings, colorScheme, language, copy: t, splitTerminalPane, requestClosePane,
+    discardGoneSession, takeoverGuard, parkedTerminals, terminalsToRestore, terminalSubscriptionGenerations,
+    layoutDragging, terminalSkinAppearance, subscribeData, subscribeExit,
+    frontTerminalSessionId, frontLayout, loading,
+    detachPane, canDropSessionOnPane, dropSessionOnPane,
+  } = props;
+  return (
+    <>
+      {openedSessions.map((session) => {
+        // A pane of a split tab shows with its tab, placed by the split; one pane may be
+        // expanded over the whole tab.
+        const tabId = paneTabs[session.id] ?? session.id;
+        const layout = terminalLayouts[tabId];
+        const expandedPane = layout?.expandedLeafId;
+        const active = mode === "terminal" && tabId === activeTerminalSessionId && (!expandedPane || expandedPane === session.id);
+        const paneRect = layout && active && !expandedPane ? paneRects(layout.root)[session.id] : undefined;
+        const paneFocused = !layout || (expandedPane ?? layout.activeLeafId) === session.id;
+        const takeFocus = active && paneFocused && !props.settingsOpen && frontTerminalSessionId === tabId;
+        const switching = props.switching.has(`terminal:${session.id}`);
+        const focusPane = layout
+          ? (): void => setTerminalLayouts((current) => {
+            const latest = current[tabId];
+            return !latest || latest.activeLeafId === session.id
+              ? current
+              : { ...current, [tabId]: { ...latest, activeLeafId: session.id } };
+          })
+          : undefined;
+        // Removed elsewhere (ended on its host, deleted on the phone): the last screen stays
+        // to read, nothing asks tmux about it any more. Hosts that go offline keep theirs.
+        const gone = endedSessions.has(session.id) || !sessionsById.has(session.id);
+        const connectionId = connectionIds[session.id] ?? null;
+        const paneHost = hostsById.get(session.hostId);
+        const error = terminalErrors[session.id];
+        const reconnectPaused = gone || (!!error && !isTransientTerminalError(error));
+        const paneDirectory = sessionDirectory(session, terminalNotes, foundDirectories);
+        const agent = sessionAgent(session);
+        const canContinueInChat = Boolean(onContinueInChat && !gone && isKeptSession(session) && isStructuredChatAgentId(agent));
+        return (
+          <section
+            className={`terminal-workspace terminal-workspace--cached${active ? " terminal-workspace--active" : ""}${paneRect ? " terminal-workspace--pane" : ""}${paneRect && paneFocused ? " terminal-workspace--pane-focused" : ""}`}
+            key={session.id}
+            aria-hidden={!active}
+            style={{ ...(paneRect ? paneStyle(paneRect, displaySettings.terminalDividerThickness) : {}), "--mh-terminal-inactive-opacity": 1 - displaySettings.terminalInactivePaneDim } as CSSProperties}
+            onMouseEnter={() => {
+              if (displaySettings.terminalFocusFollowsMouse && paneRect && !paneFocused) focusPane?.();
+            }}
+            onMouseDownCapture={focusPane}
+            onFocusCapture={focusPane}
+          >
+            <header className="pane-head">
+              <AgentGlyph agent={agent} />
+              <strong className="pane-head__name">{sessionNames.get(session.id) ?? session.remoteSessionId}</strong>
+              <span className="pane-head__host" title={paneHost ? `${paneHost.username}@${paneHost.address}` : undefined}>
+                {paneHost && isLocalHost(paneHost, window.moshi?.localUser)
+                  ? <span role="img" aria-label={t.localHost}><HomeIcon size={11} /></span>
+                  : <span role="img" aria-label={t.remoteHost}><PlugIcon size={11} /></span>}
+                {paneHost?.displayName ?? session.hostId}
+              </span>
+              {paneDirectory ? <span className="pane-head__path" title={paneDirectory}>{paneDirectory}</span> : null}
+              <span className="pane-head__spacer" />
+              <div className="terminal-workspace__pane-actions">
+                <small>{gone ? (language === "zh-CN" ? "已结束" : "Ended") : runtimeLabel(session, language, Boolean(connectionId))}</small>
+                {canContinueInChat ? (
+                  <button
+                    type="button"
+                    title={language === "zh-CN" ? "在聊天里继续 (⇧⌘J)" : "Continue in chat (⇧⌘J)"}
+                    aria-label={language === "zh-CN" ? "在聊天里继续" : "Continue in chat"}
+                    disabled={switching}
+                    aria-busy={switching || undefined}
+                    onClick={() => void onContinueInChat?.(session)}
+                  >
+                    <ChatIcon size={14} />
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  title={t.splitRight}
+                  aria-label={language === "zh-CN" ? "向右分屏" : "Split right"}
+                  disabled={gone}
+                  onClick={() => void splitTerminalPane("vertical", session.id)}
+                >
+                  <SplitIcon size={14} />
+                </button>
+                <button
+                  type="button"
+                  title={t.splitDown}
+                  aria-label={language === "zh-CN" ? "向下分屏" : "Split down"}
+                  disabled={gone}
+                  onClick={() => void splitTerminalPane("horizontal", session.id)}
+                >
+                  <SplitDownIcon size={14} />
+                </button>
+                {layout ? (
+                  <button
+                    type="button"
+                    title={t.closePane}
+                    aria-label={language === "zh-CN" ? "关闭分格" : "Close pane"}
+                    onClick={() => requestClosePane(session.id)}
+                  >
+                    <CloseIcon size={13} />
+                  </button>
+                ) : null}
+              </div>
+            </header>
+            {gone ? (
+              <div className="terminal-error terminal-error--gone" role="status">
+                <span>{language === "zh-CN" ? "这个会话已不存在：它在别处被结束或移除了。下面是它最后的画面。" : "This session no longer exists: it was ended or removed elsewhere. Its last screen is below."}</span>
+                <button type="button" onClick={() => discardGoneSession(session)}>{language === "zh-CN" ? "关闭" : "Close"}</button>
+              </div>
+            ) : error ? (
+              <div className="terminal-error" role={reconnectPaused ? "alert" : "status"}>
+                <span>{error}{!reconnectPaused && !connectionId && (language === "zh-CN" ? " · 正在自动重连…" : " · Reconnecting…")}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (connectionId && props.connectionIdsRef.current[session.id] === connectionId) {
+                      props.retireTerminalConnection(session.id, connectionId);
+                      void props.invoke(ipcChannels.terminalClose, { connectionId }).catch(() => undefined);
+                    }
+                    setTerminalErrors((current) => {
+                      const next = { ...current };
+                      delete next[session.id];
+                      return next;
+                    });
+                    setRetryRequest({ sessionId: session.id });
+                  }}
+                >
+                  {language === "zh-CN" ? "重试连接" : "Retry connection"}
+                </button>
+              </div>
+            ) : null}
+            {takeoverGuard.takeover(session.id) ? (
+              <TakeoverBanner
+                execution={takeoverGuard.warning(session.id) ?? takeoverGuard.takeover(session.id)!}
+                warning={Boolean(takeoverGuard.warning(session.id))}
+                error={takeoverGuard.error(session.id)}
+                pausing={takeoverGuard.pausing(session.id)}
+                onPause={() => takeoverGuard.pause(session.id)}
+                onContinue={() => takeoverGuard.continueTyping(session.id)}
+              />
+            ) : null}
+            {parkedTerminals[session.id] ? <div className="terminal-parked" aria-hidden="true" /> : (
+              <SessionTerminalView
+                sessionId={session.id}
+                hostId={session.hostId}
+                connectionId={connectionId}
+                subscriptionGeneration={connectionId ? terminalSubscriptionGenerations.current.get(connectionId) : undefined}
+                restoreFromMirror={terminalsToRestore.current.has(session.id)}
+                fileLinkCwd={terminalNotes[session.id]?.cwd ?? session.cwd}
+                canSplit={!gone && active}
+                reconnectPaused={reconnectPaused}
+                retryRequest={retryRequest?.sessionId === session.id ? retryRequest : undefined}
+                hasHistory={isKeptSession(session) && !gone}
+                active={active}
+                takeFocus={takeFocus}
+                colorScheme={colorScheme}
+                displaySettings={displaySettings}
+                language={language}
+                subscribeData={subscribeData}
+                subscribeExit={subscribeExit}
+                terminalSkinAppearance={terminalSkinAppearance}
+                actions={actions}
+              />
+            )}
+          </section>
+        );
+      })}
+      {frontTerminalSessionId && frontLayout && !frontLayout.expandedLeafId ? (() => {
+        const rects = paneRects(frontLayout.root);
+        // A pane whose session went before Moshi started has no record left to show.
+        const lost = loading ? [] : leafIds(frontLayout.root).filter((id) =>
+          !sessionsById.has(id) && !sessionNames.has(id));
+        return (
+          <>
+            {lost.map((id) => (
+              <section key={`lost:${id}`} className="terminal-workspace terminal-workspace--active terminal-workspace--pane" style={paneStyle(rects[id], displaySettings.terminalDividerThickness)}>
+                <header><div><strong>{language === "zh-CN" ? "会话已不存在" : "Session gone"}</strong></div></header>
+                <div className="terminal-error terminal-error--gone" role="status">
+                  <span>{language === "zh-CN" ? "这个分格的会话已不存在：它在别处被结束或移除了。" : "This pane's session no longer exists: it was ended or removed elsewhere."}</span>
+                  <button type="button" onClick={() => detachPane(id)}>{language === "zh-CN" ? "关闭" : "Close"}</button>
+                </div>
+              </section>
+            ))}
+            <TerminalSplitDividers
+              thickness={displaySettings.terminalDividerThickness}
+              root={frontLayout.root}
+              onChange={(root, done) => {
+                layoutDragging.current = !done;
+                setTerminalLayouts((current) => {
+                  const latest = current[frontTerminalSessionId];
+                  return latest ? { ...current, [frontTerminalSessionId]: { ...latest, root } } : current;
+                });
+              }}
+            />
+          </>
+        );
+      })() : null}
+      {frontTerminalSessionId ? (
+        <TerminalSessionDropLayer
+          tabId={frontTerminalSessionId}
+          layout={frontLayout}
+          canDrop={canDropSessionOnPane}
+          onDrop={dropSessionOnPane}
+        />
+      ) : null}
+    </>
+  );
+}

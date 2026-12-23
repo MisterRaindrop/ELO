@@ -1,0 +1,209 @@
+.agent-cli-update__popover {
+  position: fixed;
+  z-index: 80;
+  bottom: 34px;
+  left: 8px;
+  display: flex;
+  flex-direction: column;
+  width: 420px;
+  max-width: calc(100vw - 16px);
+  max-height: min(560px, calc(100vh - 50px));
+  overflow: hidden;
+  border: 1px solid var(--mac-separator-strong, var(--mac-separator));
+  border-radius: var(--mac-radius-lg, 12px);
+  outline: none;
+  color: var(--mac-text);
+  background: var(--mac-menu, var(--mac-elevated));
+  box-shadow: var(--mac-shadow-popover);
+  -webkit-backdrop-filter: blur(22px) saturate(1.5);
+  backdrop-filter: blur(22px) saturate(1.5);
+  font: 12px var(--mac-font);
+}
+
+.agent-cli-update__header,
+.agent-cli-update__row-main,
+.agent-cli-update__actions,
+.agent-cli-update__inline,
+.agent-cli-update__dialog-agent,
+.agent-cli-update__dialog-command,
+.agent-cli-update__footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-cli-update__header {
+  min-height: 42px;
+  justify-content: space-between;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.agent-cli-update__header h2 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.agent-cli-update__groups {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 7px;
+}
+
+.agent-cli-update__host + .agent-cli-update__host {
+  border-top: 1px solid var(--mac-separator);
+}
+
+.agent-cli-update__host h3 {
+  margin: 9px 7px 3px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.agent-cli-update__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-cli-update__row {
+  padding: 6px 7px;
+}
+
+.agent-cli-update__row + .agent-cli-update__row {
+  border-top: 1px solid var(--mac-separator);
+}
+
+.agent-cli-update__identity {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 7px;
+  min-width: 0;
+}
+
+.agent-cli-update__identity strong {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.agent-cli-update__versions {
+  color: var(--mac-secondary);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.agent-cli-update__stale {
+  color: var(--mac-tertiary);
+  font-size: 10px;
+}
+
+.agent-cli-update__button,
+.agent-cli-update__chip {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 0;
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-secondary);
+  background: var(--mac-control);
+  font: 500 11.5px/1.2 var(--mac-font);
+  white-space: nowrap;
+}
+
+.agent-cli-update__button { padding: 5px 8px; }
+.agent-cli-update__chip { padding: 3px 6px; }
+.agent-cli-update__button:disabled { opacity: 0.65; }
+
+.agent-cli-update__button--accent {
+  color: var(--mac-accent-text, var(--mac-accent));
+  background: var(--mac-accent-soft);
+}
+
+.agent-cli-update__chip--failed {
+  color: var(--mac-danger-text, var(--mac-danger));
+  background: var(--mac-danger-soft);
+}
+
+.agent-cli-update__chip--unknown {
+  color: var(--mac-orange-text, var(--mac-orange));
+  background: var(--mac-orange-soft);
+}
+
+.agent-cli-update__button:not(:disabled),
+button.agent-cli-update__chip {
+  cursor: pointer;
+}
+
+button.agent-cli-update__chip {
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+}
+
+.agent-cli-update__chip-caret {
+  opacity: 0.78;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.agent-cli-update__button:hover:not(:disabled),
+button.agent-cli-update__chip:hover {
+  background: color-mix(in srgb, currentColor 12%, var(--mac-control));
+}
+
+.agent-cli-update__button:focus-visible,
+.agent-cli-update__chip:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.agent-cli-update__inline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.agent-cli-update__command,
+.agent-cli-update__excerpt {
+  display: block;
+  margin: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--mac-separator);
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-secondary);
+  background: var(--mac-panel, var(--mac-window));
+  font: 11.5px/1.5 var(--mac-mono, monospace);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.agent-cli-update__row > .agent-cli-update__command { margin: 6px 0 1px 22px; }
+
+.dialog-card.agent-cli-update__dialog {
+  width: min(490px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  outline: none;
+}
+
+.agent-cli-update__dialog > header { display: grid; gap: 4px; }
+.agent-cli-update__dialog-agent { margin: 6px 0 0; }
+.agent-cli-update__dialog-agent > span:last-child { overflow-wrap: anywhere; }
+.agent-cli-update__summary { margin: 0; overflow-wrap: anywhere; }
+.agent-cli-update__dialog-command .agent-cli-update__command { flex: 1 1 auto; min-width: 0; }
+.agent-cli-update__excerpt { max-height: min(190px, 35vh); overflow: auto; }
+.agent-cli-update__footer { justify-content: flex-end; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .agent-cli-update__spinner { animation: agent-cli-update-spin 0.9s linear infinite; }
+
+  @keyframes agent-cli-update-spin {
+    to { transform: rotate(360deg); }
+  }
+}

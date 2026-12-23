@@ -1,0 +1,32 @@
+{
+  "name": "@elo/plugin-sdk",
+  "version": "0.1.0",
+  "description": "SDK for ELO plugin manifests, workers, MCP tools, and panels",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./manifest": { "types": "./dist/manifest.d.ts", "import": "./dist/manifest.js" },
+    "./worker": { "types": "./dist/worker.d.ts", "import": "./dist/worker.js" },
+    "./panel": { "types": "./dist/panel.d.ts", "import": "./dist/panel.js" },
+    "./testing": { "types": "./dist/testing.d.ts", "import": "./dist/testing.js" }
+  },
+  "files": ["dist", "NOTICE"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run --dir src",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.2",
+    "vitest": "^4.1.12"
+  },
+  "publishConfig": { "access": "public" }
+}

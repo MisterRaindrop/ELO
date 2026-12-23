@@ -1,0 +1,262 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { HostRecord } from "../../shared/contracts";
+import type { ChatImage } from "../../shared/structured-chat";
+import { ChatMessageQueue, MAX_QUEUED_MESSAGES } from "./chat-queue";
+import type { ChatConnection, ChatSink, ChatTurnOutcome, ConnectionLaunch } from "./connection";
+import { StructuredChatService, type StructuredChatServiceOptions } from "./structured-chat-service";
+import { StructuredChatStore } from "./structured-chat-store";
+
+const tempDirs: string[] = [];
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "moshi-chat-queue-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const localHost: HostRecord = {
+  id: "local-mac",
+  displayName: "This Mac",
+  address: "127.0.0.1",
+  sshPort: 22,
+  username: "tester",
+  authKind: "ssh-agent",
+  preferredTransport: "ssh",
+  createdAt: "2026-01-01T00:00:00Z",
+  updatedAt: "2026-01-01T00:00:00Z",
+};
+
+class FakeConnection implements ChatConnection {
+  ended = false;
+  readonly sent: Array<{ text: string; images: readonly ChatImage[] }> = [];
+  onSend?: (text: string) => void | "steer" | Promise<void | "steer">;
+  closed = false;
+
+  constructor(readonly launch: ConnectionLaunch, readonly sink: ChatSink) {
+    sink.activity("idle");
+  }
+
+  async send(text: string, images: readonly ChatImage[]): Promise<void | "steer"> {
+    this.sent.push({ text, images });
+    this.sink.activity("working");
+    return await this.onSend?.(text);
+  }
+
+  async interrupt(): Promise<void> {
+    this.sink.activity("idle");
+    this.sink.turnEnded?.({ kind: "interrupted" });
+  }
+
+  finishTurn(outcome: ChatTurnOutcome = { kind: "completed" }): void {
+    this.sink.activity("idle");
+    this.sink.turnEnded?.(outcome);
+  }
+
+  close(): void {
+    if (this.ended) return;
+    this.closed = true;
+    this.ended = true;
+    this.sink.ended(undefined);
+  }
+
+  kill(): void {
+    this.close();
+  }
+}
+
+describe("ChatMessageQueue", () => {
+  it("supports FIFO enqueue/shift, reorder, in-place edit, remove, combineAll, and pause/resume", () => {
+    let tick = 1_000;
+    const queue = new ChatMessageQueue(() => new Date(tick++));
+    const a = queue.enqueue("first");
+    const b = queue.enqueue("second", [{ name: "a.png", mimeType: "image/png", data: "AA==" }]);
+    const c = queue.enqueue("third");
+
+    expect(queue.size).toBe(3);
+    expect(queue.snapshot()).toEqual([
+      { id: a.id, text: "first", imageCount: 0, createdAt: a.createdAt },
+      { id: b.id, text: "second", imageCount: 1, createdAt: b.createdAt },
+      { id: c.id, text: "third", imageCount: 0, createdAt: c.createdAt },
+    ]);
+
+    expect(queue.reorder(c.id, 0)).toBe(true);
+    expect(queue.items.map((item) => item.text)).toEqual(["third", "first", "second"]);
+
+    expect(queue.edit(a.id, "first edited")?.text).toBe("first edited");
+    expect(() => queue.edit(c.id, "   ")).toThrow("请输入消息");
+    expect(queue.edit(b.id, "")?.text).toBe(""); // allowed because b has an attached image
+
+    expect(queue.remove(c.id)?.id).toBe(c.id);
+    expect(queue.items.map((item) => item.id)).toEqual([a.id, b.id]);
+
+    queue.pause("上一轮出错");
+    expect(queue.isPaused).toBe(true);
+    expect(queue.pauseReason).toBe("上一轮出错");
+    expect(queue.shift()).toBeUndefined();
+    expect(queue.shift({ ignorePause: true })?.id).toBe(a.id);
+
+    queue.resume();
+    expect(queue.isPaused).toBe(false);
+    expect(queue.pauseReason).toBeUndefined();
+
+    queue.enqueue("fourth");
+    const combined = queue.combineAll();
+    expect(combined).toEqual({
+      text: "fourth",
+      images: [{ name: "a.png", mimeType: "image/png", data: "AA==" }],
+      count: 2,
+    });
+    expect(queue.isEmpty).toBe(true);
+  });
+
+  it("enforces MAX_QUEUED_MESSAGES", () => {
+    const queue = new ChatMessageQueue();
+    for (let i = 0; i < MAX_QUEUED_MESSAGES; i += 1) {
+      queue.enqueue(`msg ${i}`);
+    }
+    expect(() => queue.enqueue("overflow")).toThrow("队列已满");
+  });
+});
+
+describe("StructuredChatService queue, checkpoints, and auto-failover", () => {
+  function setup(options: {
+    checkpoints?: StructuredChatServiceOptions["checkpoints"];
+    accountFailover?: StructuredChatServiceOptions["accountFailover"];
+  } = {}) {
+    const dir = tempDir();
+    const store = new StructuredChatStore({ dataDirectory: dir });
+    const connections: FakeConnection[] = [];
+    const service = new StructuredChatService({
+      store,
+      host: async (id) => (id === localHost.id ? localHost : undefined),
+      isLocal: () => true,
+      records: { run: vi.fn(async () => ({ stdout: "", stderr: "", exitCode: 0 })) },
+      localEnvironment: async () => ({ PATH: "/usr/bin" }),
+      findExecutable: async () => "/usr/bin/true",
+      activeAccountId: async () => "system",
+      accountEnv: async (_agent, _host, accountId) =>
+        accountId && accountId !== "system" ? { env: { CODEX_HOME: `/tmp/profiles/${accountId}` }, unset: [] } : undefined,
+      connect: (_agent, launch, sink) => {
+        const conn = new FakeConnection(launch, sink);
+        connections.push(conn);
+        return conn;
+      },
+      patchIntervalMs: 0,
+      runtimeSettings: () => ({ idleStopMinutes: 0, inheritShellEnvironment: true, autoName: true, queueFollowUps: true }),
+      ...(options.checkpoints ? { checkpoints: options.checkpoints } : {}),
+      ...(options.accountFailover ? { accountFailover: options.accountFailover } : {}),
+    });
+    return { dir, store, service, connections };
+  }
+
+  it("queues messages while working, drains FIFO on completion, and pauses on failure", async () => {
+    const { dir, service, connections } = setup();
+    const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "codex", prompt: "turn 1" });
+    expect(connections).toHaveLength(1);
+    expect(connections[0]!.sent.map((m) => m.text)).toEqual(["turn 1"]);
+
+    // While working, default queueFollowUps=true enqueues messages instead of steering.
+    await service.send({ chatId: chat.id, text: "queued 1" });
+    await service.send({ chatId: chat.id, text: "queued 2" });
+    let snap = (await service.snapshot({ chatId: chat.id })).snapshot;
+    expect(snap.queuedMessages?.map((m) => m.text)).toEqual(["queued 1", "queued 2"]);
+    expect(snap.supportsSteer).toBe(true);
+    expect(connections[0]!.sent).toHaveLength(1);
+
+    // Reorder & edit queued items.
+    const secondId = snap.queuedMessages![1]!.id;
+    await service.queueReorder({ chatId: chat.id, id: secondId, toIndex: 0 });
+    await service.queueEdit({ chatId: chat.id, id: secondId, text: "queued 2 edited" });
+    snap = (await service.snapshot({ chatId: chat.id })).snapshot;
+    expect(snap.queuedMessages?.map((m) => m.text)).toEqual(["queued 2 edited", "queued 1"]);
+
+    // Completing turn 1 automatically drains FIFO ("queued 2 edited").
+    connections[0]!.finishTurn({ kind: "completed" });
+    await vi.waitFor(() => expect(connections[0]!.sent.map((m) => m.text)).toEqual(["turn 1", "queued 2 edited"]));
+
+    // Failure auto-pauses the remaining queue ("queued 1") so it doesn't run into a broken turn.
+    connections[0]!.finishTurn({ kind: "failed", message: "boom" });
+    snap = (await service.snapshot({ chatId: chat.id })).snapshot;
+    expect(snap.queuePaused).toBe(true);
+    expect(snap.queuedMessages?.map((m) => m.text)).toEqual(["queued 1"]);
+    expect(connections[0]!.sent).toHaveLength(2);
+
+    // Resuming drains the paused item immediately since the chat is idle.
+    await service.queueResume({ chatId: chat.id });
+    await vi.waitFor(() => expect(connections[0]!.sent.map((m) => m.text)).toEqual(["turn 1", "queued 2 edited", "queued 1"]));
+    await service.closeAll(0);
+  });
+
+  it("allows direct steer on Codex when mode is steer or queueFollowUps is false", async () => {
+    const { dir, service, connections } = setup();
+    const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "codex", prompt: "turn 1" });
+    connections[0]!.onSend = () => "steer";
+
+    await service.send({ chatId: chat.id, text: "steer msg", mode: "steer" });
+    expect(connections[0]!.sent.map((m) => m.text)).toEqual(["turn 1", "steer msg"]);
+    const snap = (await service.snapshot({ chatId: chat.id })).snapshot;
+    expect(snap.queuedMessages).toBeUndefined();
+    await service.closeAll(0);
+  });
+
+  it("captures shadow checkpoints best-effort before each user turn without failing non-git sends", async () => {
+    const createCheckpoint = vi.fn()
+      .mockResolvedValueOnce({ checkpoint: { id: "cp-1", sessionId: "s", hostId: "local-mac", directory: "/tmp", repositoryRoot: "/tmp", label: "t", createdAt: 1, treeHash: "a".repeat(40), branch: "main", summary: "0 files modified" } })
+      .mockRejectedValueOnce(new Error("not a git repository"));
+
+    const { dir, store, service, connections } = setup({ checkpoints: { create: createCheckpoint } });
+    const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "codex", prompt: "turn with git" });
+    let snap = (await service.snapshot({ chatId: chat.id })).snapshot;
+    const firstUser = snap.events.find((e) => e.kind === "user");
+    expect(firstUser?.checkpointId).toBe("cp-1");
+    const savedSidecar = await store.readTurnCheckpoints(chat.id);
+    expect(savedSidecar[0]?.checkpointId).toBe("cp-1");
+
+    // Second turn fails checkpoint capture (non-git folder), yet send succeeds normally.
+    connections[0]!.finishTurn({ kind: "completed" });
+    await service.send({ chatId: chat.id, text: "turn without git" });
+    snap = (await service.snapshot({ chatId: chat.id })).snapshot;
+    const users = snap.events.filter((e) => e.kind === "user");
+    expect(users).toHaveLength(2);
+    expect(users[1]!.checkpointId).toBeUndefined();
+    await service.closeAll(0);
+  });
+
+  it("auto-fails over to an alternate account on usage_limit, re-pins accountId, and falls back when exhausted", async () => {
+    const accountFailover = vi.fn()
+      .mockResolvedValueOnce({ accountId: "work-2", label: "Work Account 2" })
+      .mockResolvedValueOnce(undefined);
+
+    const { dir, store, service, connections } = setup({ accountFailover });
+    const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "codex", prompt: "implement feature" });
+    connections[0]!.sink.session("thread-old-123456");
+
+    // Hit usage limit on system account -> switches to work-2!
+    connections[0]!.finishTurn({ kind: "usage_limit", message: "rate limited", resetsAt: Date.now() + 60_000 });
+    await vi.waitFor(() => expect(connections).toHaveLength(2));
+
+    expect(connections[0]!.closed).toBe(true);
+    expect(connections[1]!.launch.env?.CODEX_HOME).toBe("/tmp/profiles/work-2");
+    expect(connections[1]!.launch.resume).toBeUndefined();
+    expect(connections[1]!.sent[0]?.text).toContain("Handoff Compaction");
+
+    const updatedRecord = await store.get(chat.id);
+    expect(updatedRecord?.accountId).toBe("work-2");
+    const snap = (await service.snapshot({ chatId: chat.id })).snapshot;
+    expect(snap.events.some((e) => e.kind === "notice" && e.text.includes("Work Account 2"))).toBe(true);
+
+    // Hit usage limit on work-2 with no remaining healthy accounts -> falls back to recovery bar.
+    connections[1]!.finishTurn({ kind: "usage_limit", message: "rate limited again", resetsAt: Date.now() + 60_000 });
+    await vi.waitFor(async () => {
+      const nextSnap = (await service.snapshot({ chatId: chat.id })).snapshot;
+      expect(nextSnap.recovery?.kind).toBe("usage_limit");
+    });
+    await service.closeAll(0);
+  });
+});

@@ -1,0 +1,202 @@
+import { useEffect, useRef } from "react";
+import type { TerminalSplitDirection } from "../../../shared/contracts";
+import { shownOnScreen } from "../activity/terminal-exposure";
+import type { PaneDirection } from "../terminal/split-layout";
+
+export interface PaneShortcutActions {
+  splitTerminalPane(direction: TerminalSplitDirection): Promise<void>;
+  requestClosePane(): void;
+  focusTerminalPane(direction: PaneDirection): void;
+  toggleExpandedPane(): void;
+  frontTabSplit: boolean;
+  toggleChat?(): void;
+  closeFrontChatTab(): void;
+}
+
+export interface UseAppShortcutsOptions {
+  paneActions: PaneShortcutActions;
+  boardShown: boolean;
+  toggleBoard(): void;
+  closeBoard(): void;
+  openSearchPage(): void;
+  openNewDailyChat(): void;
+  requestRuntimeCenter(toggle?: boolean): void;
+  togglePalette(): void;
+}
+
+const ARROW_DIRECTIONS: Record<string, PaneDirection> = {
+  ArrowLeft: "left",
+  ArrowRight: "right",
+  ArrowUp: "up",
+  ArrowDown: "down",
+};
+
+export type PaneShortcutCommand =
+  | { kind: "split"; direction: TerminalSplitDirection }
+  | { kind: "close-pane" }
+  | { kind: "focus-pane"; direction: PaneDirection }
+  | { kind: "toggle-expand" }
+  | { kind: "toggle-chat" };
+
+function isMonacoEditorElement(value: EventTarget | null): boolean {
+  return value instanceof Element && Boolean(value.closest(".monaco-editor, .monaco-editor .inputarea, textarea.inputarea"));
+}
+
+/** Whether the global command-palette chord may handle this key event. */
+export function shouldHandleCommandPalette(
+  event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "shiftKey" | "altKey" | "isComposing" | "keyCode" | "key" | "target">,
+): boolean {
+  if (!event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) return false;
+  if (isMonacoEditorElement(event.target) || isMonacoEditorElement(document.activeElement)) return false;
+  return event.key.toLowerCase() === "k";
+}
+
+export function matchPaneShortcut(
+  event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "isComposing" | "code" | "key">,
+  frontTabSplit: boolean,
+  canToggleChat: boolean,
+): PaneShortcutCommand | undefined {
+  if (!event.metaKey || event.ctrlKey || event.isComposing) return undefined;
+  if (!event.altKey && event.code === "KeyD") {
+    return { kind: "split", direction: event.shiftKey ? "horizontal" : "vertical" };
+  }
+  if (!event.altKey && !event.shiftKey && event.code === "KeyW") {
+    return { kind: "close-pane" };
+  }
+  if (frontTabSplit && event.altKey && !event.shiftKey && ARROW_DIRECTIONS[event.key]) {
+    return { kind: "focus-pane", direction: ARROW_DIRECTIONS[event.key] };
+  }
+  if (frontTabSplit && !event.altKey && event.shiftKey && event.key === "Enter") {
+    return { kind: "toggle-expand" };
+  }
+  if (!event.altKey && event.shiftKey && event.code === "KeyJ" && canToggleChat) {
+    return { kind: "toggle-chat" };
+  }
+  return undefined;
+}
+
+export function useAppShortcuts({
+  paneActions,
+  boardShown,
+  toggleBoard,
+  closeBoard,
+  openSearchPage,
+  openNewDailyChat,
+  requestRuntimeCenter,
+  togglePalette,
+}: UseAppShortcutsOptions): void {
+  const paneActionsRef = useRef(paneActions);
+  paneActionsRef.current = paneActions;
+
+  useEffect(() => {
+    // Orca's pane keys, taken before the terminal sees them: ⌘D / ⌘⇧D split right / down, ⌘W
+    // closes, ⌘⇧⏎ expands, ⌘⇧J switches the pane between chat and terminal. Moving between panes
+    // is ⌘⌥ and an arrow (⌘[ ⌘] stay back / forward).
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (!event.metaKey || event.ctrlKey || event.isComposing) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const structured = target?.closest(".structured-chat-pane");
+      if (!structured && !target?.closest(".workbench-terminal-layer, .workspace__titlebar")) return;
+      const actions = paneActionsRef.current;
+      const matched = matchPaneShortcut(event, actions.frontTabSplit, Boolean(actions.toggleChat));
+      if (!matched) return;
+      // A chat or titlebar must never send split/close actions to a terminal underneath.
+      if (matched.kind !== "toggle-chat" && !(structured && matched.kind === "close-pane")
+        && !target?.closest(".workbench-terminal-layer")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      switch (matched.kind) {
+        case "split":
+          void actions.splitTerminalPane(matched.direction);
+          break;
+        case "close-pane":
+          if (structured) actions.closeFrontChatTab();
+          else actions.requestClosePane();
+          break;
+        case "focus-pane":
+          actions.focusTerminalPane(matched.direction);
+          break;
+        case "toggle-expand":
+          actions.toggleExpandedPane();
+          break;
+        case "toggle-chat":
+          actions.toggleChat?.();
+          break;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
+
+  // ⇧⌘B toggles the Workspace Board from anywhere except modal dialogs.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.repeat || !event.metaKey || !event.shiftKey || event.ctrlKey || event.altKey || event.isComposing || event.code !== "KeyB") return;
+      if (document.querySelector("[aria-modal='true']")) return;
+      event.preventDefault();
+      toggleBoard();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [toggleBoard]);
+
+  // Esc folds the board away, unless something on it (a field, a dialog) takes the key first.
+  useEffect(() => {
+    if (!boardShown) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
+      if (document.querySelector("[aria-modal='true'], .dialog-backdrop, .close-pane-backdrop, .command-palette-backdrop, .bot-modal-backdrop")) return;
+      event.preventDefault();
+      closeBoard();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [boardShown, closeBoard]);
+
+  // ⇧⌘F, from anywhere but a dialog (⌘F alone stays the terminal's find).
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (!event.metaKey || !event.shiftKey || event.ctrlKey || event.altKey || event.isComposing || event.code !== "KeyF") return;
+      if (document.querySelector("[aria-modal='true']")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      openSearchPage();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [openSearchPage]);
+
+  // ⌥⌘R runtime center, ⌘N new daily chat, ⌘K command palette.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (!event.metaKey || event.ctrlKey || event.shiftKey || event.isComposing) return;
+      // ⌥ changes event.key (⌥R types ®), so ⌥⌘R is matched by the physical key.
+      if (event.altKey && event.code === "KeyR") {
+        event.preventDefault();
+        event.stopPropagation();
+        requestRuntimeCenter(true);
+        return;
+      }
+      if (event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "n") {
+        if (event.repeat || event.defaultPrevented
+          || document.activeElement?.closest(".xterm, .workspace__content--terminal")
+          || [...document.querySelectorAll("[aria-modal='true'], .dialog-backdrop, .command-palette-backdrop")].some(shownOnScreen)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        openNewDailyChat();
+        return;
+      }
+      if (!shouldHandleCommandPalette(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      togglePalette();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [openNewDailyChat, requestRuntimeCenter, togglePalette]);
+}

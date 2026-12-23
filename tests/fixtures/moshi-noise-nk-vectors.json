@@ -1,0 +1,151 @@
+{
+  "source": "https://github.com/getpaseo/paseo/blob/793b16c0df93ef378d95edeaab281ea19ab4c975/packages/relay/src/noise/fixtures/nk-25519-chachapoly-sha256.json",
+  "vectors": [
+    {
+      "init_prologue": "4a6f686e2047616c74",
+      "init_ephemeral": "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+      "init_remote_static": "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+      "resp_static": "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+      "resp_ephemeral": "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+      "messages": [
+        {
+          "payload": "4c756477696720766f6e204d69736573",
+          "ciphertext": "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79448134d00711fdb390a0d178fa008f6d47d2891e5ea18ae136c3b4c23ac384efb0"
+        },
+        {
+          "payload": "4d757272617920526f746862617264",
+          "ciphertext": "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088438ea16e3701bc0d77744f117bee22451c9afa7f4cdbbcff00c04a8ee0913c88"
+        },
+        {
+          "payload": "462e20412e20486179656b",
+          "ciphertext": "a62de29ce27cb80245d440d986ed816c156e9d757d7008df2198b0"
+        },
+        {
+          "payload": "4361726c204d656e676572",
+          "ciphertext": "174a35f11c689f4530d7208618e0564ae12f2f50ba8eb4df5382ff"
+        },
+        {
+          "payload": "4a65616e2d426170746973746520536179",
+          "ciphertext": "337e475ebb8eae60f91974c4e455a5af38d1d8628d1803b160d60442874b0a1777"
+        },
+        {
+          "payload": "457567656e2042f6686d20766f6e2042617765726b",
+          "ciphertext": "047e80e060b7bb08b53c5a23dfe9920cae135b9d1dc6302fc475003062723700366346ac9d"
+        }
+      ],
+      "source": "https://raw.githubusercontent.com/rweather/noise-c/master/tests/vector/cacophony.txt"
+    },
+    {
+      "init_prologue": "50726f6c6f677565313233",
+      "init_ephemeral": "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+      "init_remote_static": "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+      "resp_static": "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+      "resp_ephemeral": "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+      "messages": [
+        {
+          "payload": "4c756477696720766f6e204d69736573",
+          "ciphertext": "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79448134d00711fdb390a0d178fa008f6d47f49a76e297aa164052a3d842aa8ff7d8"
+        },
+        {
+          "payload": "4d757272617920526f746862617264",
+          "ciphertext": "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088438ea16e3701bc0d77744f117bee22451628b075da65d4114bd343e2d93006c4"
+        },
+        {
+          "payload": "462e20412e20486179656b",
+          "ciphertext": "a62de29ce27cb80245d440d986ed816c156e9d757d7008df2198b0"
+        },
+        {
+          "payload": "4361726c204d656e676572",
+          "ciphertext": "174a35f11c689f4530d7208618e0564ae12f2f50ba8eb4df5382ff"
+        },
+        {
+          "payload": "4a65616e2d426170746973746520536179",
+          "ciphertext": "337e475ebb8eae60f91974c4e455a5af38d1d8628d1803b160d60442874b0a1777"
+        },
+        {
+          "payload": "457567656e2042f6686d20766f6e2042617765726b",
+          "ciphertext": "047e80e060b7bb08b53c5a23dfe9920cae135b9d1dc6302fc475003062723700366346ac9d"
+        }
+      ],
+      "handshake_hash": "d5c4ce9ffe8bcd940aa50f842a5d4d90d3f7163f4b3916deb87a5d747712d718",
+      "source": "https://raw.githubusercontent.com/rweather/noise-c/master/tests/vector/noise-c-basic.txt"
+    }
+  ],
+  "moshi": {
+    "serverId": "moshi-fixture",
+    "kind": "interactive",
+    "offered": 7,
+    "selected": 5,
+    "prologue": "6d6f7368692d72656c61792d653265652f31006d6f7368692d6669787475726500696e746572616374697665",
+    "handshakeHash": "58cf5a38699211e4e55e8a45b4c74a599150ca2938044804bbc918c296be4676",
+    "init": "0101ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944cc46e1dcd1d2fcad9dec2ecd7213b75367a7",
+    "response": "020195ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843c2d1eba46143486ff2cda2a144051c761b34",
+    "frames": [
+      {
+        "type": 1,
+        "streamId": 1,
+        "value": 131072,
+        "frame": "010000000100020000",
+        "wire": "03e103c2ddcd5cf2633c9602921f0aefa6911c044dcf37fabe86"
+      },
+      {
+        "type": 8,
+        "streamId": 1,
+        "value": 131072,
+        "frame": "080000000100020000",
+        "wire": "035c2b479d3d25f82b575b66a9d23d80df8851130ddd60b31efa"
+      },
+      {
+        "type": 2,
+        "streamId": 1,
+        "value": 0,
+        "payload": "474554202f20485454502f312e310d0a0d0a",
+        "frame": "020000000100000000474554202f20485454502f312e310d0a0d0a",
+        "wire": "037b1b263097cccf108d3742e4a15ad68615c14205f4ac3c9c7b74c9f553b596bcd86f7e8432bf6b5734b752"
+      },
+      {
+        "type": 2,
+        "streamId": 1,
+        "value": 0,
+        "payload": "485454502f312e3120323030204f4b0d0a0d0a",
+        "frame": "020000000100000000485454502f312e3120323030204f4b0d0a0d0a",
+        "wire": "03430be7850f97f9fedd192e01e0a88360fe440cdf46f2b021ef6c5335d91fba626c68f517698f0b12271c62ea"
+      },
+      {
+        "type": 3,
+        "streamId": 1,
+        "value": 19,
+        "frame": "030000000100000013",
+        "wire": "03d05879f03702023eae9879d07a771125d8a183b0d3be438c3b"
+      },
+      {
+        "type": 4,
+        "streamId": 1,
+        "value": 0,
+        "frame": "040000000100000000",
+        "wire": "03e254813c862ef6aaef96aa45ca3687e462fe6c68bba9eda9cb"
+      },
+      {
+        "type": 6,
+        "streamId": 0,
+        "value": 4660,
+        "frame": "060000000000001234",
+        "wire": "03003963e3be4de02229689711319a5cb0df4ad58670c5705b39"
+      },
+      {
+        "type": 7,
+        "streamId": 0,
+        "value": 4660,
+        "frame": "070000000000001234",
+        "wire": "03a11e66a50941b4de35a9ee372a2dfd2b2a8bf4075bad7cac33"
+      },
+      {
+        "type": 5,
+        "streamId": 1,
+        "value": 4001,
+        "frame": "050000000100000fa1",
+        "wire": "03868ba1998e8760e829ec8aff4cd856563be01654ead8840c91"
+      }
+    ]
+  }
+}

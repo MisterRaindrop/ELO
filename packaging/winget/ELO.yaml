@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: MisterRaindrop.ELO
+# REPLACE_ON_RELEASE with the version, URL and SHA256 of a published x64 installer.
+PackageVersion: 0.25.0
+PackageLocale: en-US
+Publisher: MisterRaindrop
+PublisherUrl: https://github.com/MisterRaindrop
+PackageName: ELO
+PackageUrl: https://github.com/MisterRaindrop/ELO
+License: Apache-2.0
+LicenseUrl: https://www.apache.org/licenses/LICENSE-2.0
+ShortDescription: Workspace for AI coding agents, terminals, and remote sessions
+InstallerType: nullsoft
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/MisterRaindrop/ELO/releases/download/v0.25.0/ELO-0.25.0-x64.exe
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000" # REPLACE_ON_RELEASE
+ManifestType: singleton
+ManifestVersion: 1.6.0

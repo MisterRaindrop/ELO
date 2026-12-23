@@ -1,0 +1,237 @@
+import SwiftUI
+import MoshiCore
+
+/// Interactive single/multi-choice card parsed via `ApprovalChoices.numberedPrompt`.
+struct ApprovalChoicePromptCard: View {
+    let prompt: ApprovalChoices.NumberedPrompt
+    let onSubmit: (String) -> Void
+    @Environment(\.moshiPalette) private var palette
+    @State private var selected: Set<String> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "checklist")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.need)
+                Text(prompt.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(2)
+            }
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(prompt.options) { option in
+                        let picked = selected.contains(option.id)
+                        Button {
+                            Haptics.select()
+                            if prompt.multiSelect {
+                                if picked { selected.remove(option.id) } else { selected.insert(option.id) }
+                            } else {
+                                onSubmit(option.id)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(option.id)
+                                    .font(.caption2.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(picked ? palette.onAccent : palette.need)
+                                Text(option.label)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(picked ? palette.onAccent : palette.ink)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(picked ? palette.accent : palette.fill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(picked ? .clear : palette.line, lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+
+            if prompt.multiSelect && !selected.isEmpty {
+                Button("发送已选 (\(selected.count))") {
+                    let ordered = prompt.options.map(\.id).filter { selected.contains($0) }
+                    onSubmit(ordered.joined(separator: ", "))
+                    selected.removeAll()
+                }
+                .buttonStyle(PrimaryCapsuleStyle())
+            }
+        }
+        .padding(11)
+        .background(palette.card, in: .rect(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(palette.needLine, lineWidth: 0.75))
+    }
+}
+
+struct PlanCard: View {
+    let plan: AgentPlan
+    @Environment(\.moshiPalette) private var palette
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Text("计划").font(.caption.weight(.bold)).foregroundStyle(palette.secondary)
+                GeometryReader { geometry in
+                    Capsule().fill(palette.track).overlay(alignment: .leading) {
+                        Capsule().fill(palette.diffBadge).frame(width: geometry.size.width * CGFloat(plan.doneCount) / CGFloat(max(1, plan.items.count)))
+                    }
+                }.frame(height: 4)
+                Text("\(plan.doneCount) / \(plan.items.count)").font(.caption.monospacedDigit().weight(.semibold)).foregroundStyle(palette.secondary)
+            }
+            ForEach(Array(plan.items.enumerated()), id: \.offset) { _, item in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Group {
+                        switch item.status {
+                        case .done: Image(systemName: "checkmark.square.fill").foregroundStyle(palette.diffBadge)
+                        case .active: Image(systemName: "square.dotted").foregroundStyle(palette.runDot)
+                        case .pending: Image(systemName: "square").foregroundStyle(palette.faint)
+                        }
+                    }.font(.subheadline)
+                    Text(item.text).font(.subheadline).strikethrough(item.status == .done)
+                        .foregroundStyle(item.status == .done ? palette.secondary : palette.ink)
+                }
+            }
+        }
+        .padding(12).background(palette.card, in: .rect(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(palette.line, lineWidth: 0.5))
+        .accessibilityElement(children: .combine).accessibilityLabel("计划，完成 \(plan.doneCount) / \(plan.items.count)")
+    }
+}
+
+struct AgentWorkingRow: View {
+    var interrupt: (() -> Void)?
+    @Environment(\.moshiPalette) private var palette
+    @State private var pulse = false
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("✻").foregroundStyle(palette.claude).opacity(pulse ? 0.35 : 1)
+                .onAppear { withAnimation(.easeInOut(duration: 0.9).repeatForever()) { pulse = true } }
+            Text("正在处理").font(.caption).foregroundStyle(palette.secondary)
+            if let interrupt {
+                Button(action: interrupt) {
+                    Label("停止", systemImage: "stop.fill").font(.caption.weight(.semibold)).padding(.horizontal, 10).frame(height: 26)
+                        .foregroundStyle(.white).background(Color(hex: 0xd93a2f), in: Capsule())
+                }.buttonStyle(.plain)
+                    .accessibilityHint("向原终端发送 Esc，中断当前这一轮").accessibilityIdentifier("sessionChat.interrupt")
+            }
+        }
+    }
+}
+
+struct AgentWaitingBanner: View {
+    var returnToTerminal: () -> Void
+    @Environment(\.moshiPalette) private var palette
+    @Environment(\.eloLanguage) private var lang
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle().fill(palette.needDot).frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(lang.t("Agent needs your confirmation", zh: "Agent 正在等你确认")).font(.subheadline.weight(.semibold))
+                Text(lang.t("The prompt is shown in the terminal and will continue automatically once answered.", zh: "确认提示显示在终端里，处理后会自动继续。")).font(.caption2).foregroundStyle(palette.secondary)
+            }
+            Spacer(minLength: 4)
+            Button(lang.t("Open Terminal", zh: "去终端处理"), action: returnToTerminal).font(.footnote.weight(.semibold))
+                .padding(.horizontal, 12).frame(height: 32).foregroundStyle(palette.onAccent).background(palette.accent, in: Capsule())
+                .buttonStyle(.plain).accessibilityIdentifier("sessionChat.waiting.terminal")
+        }
+        .padding(12).background(palette.needBackground, in: .rect(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(palette.needLine))
+    }
+}
+
+/// A pending permission request with its command, answered in place when the
+/// Mac recognises the prompt; anything else is sent back to the terminal.
+/// The chat and the terminal both float it above their input.
+struct AgentApprovalCard: View {
+    let approval: JSONValue
+    let deciding: Bool
+    let error: String?
+    var decide: (Bool) -> Void
+    var returnToTerminal: (() -> Void)?
+    /// Drawn over the terminal: uses the terminal's colors.
+    var overTerminal = false
+    /// Puts the card away so the terminal underneath can be seen.
+    var dismiss: (() -> Void)?
+    @Environment(\.moshiPalette) private var palette
+    @Environment(\.eloLanguage) private var lang
+    @State private var showPrompt = false
+    var body: some View {
+        let tool = approval["tool"].string ?? ""
+        let input = approval["input"].string ?? ""
+        let summary = AgentToolSummary(name: tool, input: input)
+        let canAnswer = approval["canAnswer"].bool
+        let text = overTerminal ? palette.floatingText : palette.ink
+        let secondary = overTerminal ? palette.floatingSecondary : palette.secondary
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(palette.needDot).frame(width: 8, height: 8).accessibilityHidden(true)
+                Text(tool.isEmpty
+                     ? lang.t("Needs your confirmation", zh: "等你确认")
+                     : tool == "AskUserQuestion"
+                     ? lang.t("Agent is asking you", zh: "Agent 在问你")
+                     : lang.t("Wants to use \(tool)", zh: "想使用 \(tool)"))
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(text)
+                Spacer(minLength: 4)
+                if summary.kind == .edit && summary.added + summary.removed > 0 {
+                    Text("+\(summary.added) −\(summary.removed)").font(.caption.monospaced().weight(.semibold)).foregroundStyle(secondary)
+                }
+                if let returnToTerminal, !overTerminal {
+                    Button(lang.t("Terminal", zh: "终端"), systemImage: "terminal", action: returnToTerminal).labelStyle(.iconOnly).font(.caption)
+                        .foregroundStyle(secondary).accessibilityLabel(lang.t("Open in Terminal", zh: "去终端处理"))
+                }
+                if let dismiss {
+                    Button(lang.t("Dismiss", zh: "收起"), systemImage: "xmark", action: dismiss).labelStyle(.iconOnly).font(.caption.weight(.semibold))
+                        .foregroundStyle(secondary).frame(width: 28, height: 28).contentShape(Rectangle())
+                        .accessibilityLabel(lang.t("Dismiss card", zh: "收起卡片")).accessibilityIdentifier("approval.dismiss")
+                }
+            }
+            if !summary.detail.isEmpty {
+                Text(summary.kind == .command ? "$ " + summary.detail : summary.detail)
+                    .font(.footnote.monospaced()).lineLimit(4).textSelection(.enabled).foregroundStyle(text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.vertical, 9)
+                    .background(overTerminal ? palette.floatingButton : palette.fill, in: .rect(cornerRadius: 10))
+                    .accessibilityIdentifier("approval.detail")
+            }
+            if let prompt = approval["prompt"].string, !prompt.isEmpty {
+                DisclosureGroup(lang.t("Terminal Prompt", zh: "终端里的提示"), isExpanded: $showPrompt) {
+                    Text(prompt).font(.caption2.monospaced()).foregroundStyle(secondary).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.font(.caption).foregroundStyle(secondary)
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(palette.bad).accessibilityIdentifier("approval.error") }
+            if canAnswer {
+                HStack(spacing: 8) {
+                    Button { Haptics.warning(); decide(false) } label: {
+                        Text(lang.t("Deny", zh: "拒绝")).frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(palette.bad)
+                            .background(overTerminal ? palette.floatingButton : palette.fill, in: Capsule())
+                    }.buttonStyle(.plain).accessibilityIdentifier("approval.deny")
+                    // The card over the terminal follows the terminal's colors, which can be dark in a light app.
+                    Button { Haptics.success(); decide(true) } label: {
+                        Group { if deciding { ProgressView().tint(overTerminal ? palette.terminalBackground : palette.onAccent) } else { Text(lang.t("Approve", zh: "批准")) } }
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .foregroundStyle(overTerminal ? palette.terminalBackground : palette.onAccent)
+                            .background(overTerminal ? palette.floatingText : palette.accent, in: Capsule())
+                    }.buttonStyle(.plain).accessibilityLabel(lang.t("Allow once", zh: "允许一次")).accessibilityIdentifier("approval.allow")
+                }.font(.body.weight(.semibold)).disabled(deciding)
+            } else if let returnToTerminal {
+                HStack {
+                    Text(lang.t("This prompt requires selecting an option in the terminal.", zh: "这个提示需要在终端里选择。")).font(.caption).foregroundStyle(secondary)
+                    Spacer(minLength: 4)
+                    if !overTerminal {
+                        Button(lang.t("Open Terminal", zh: "去终端处理"), action: returnToTerminal).font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 12).frame(height: 30).foregroundStyle(palette.onAccent).background(palette.accent, in: Capsule())
+                            .buttonStyle(.plain).accessibilityIdentifier("sessionChat.waiting.terminal")
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(overTerminal ? palette.floatingCard : palette.card, in: .rect(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(overTerminal ? palette.floatingLine : palette.line))
+        .shadow(color: .black.opacity(overTerminal ? 0.18 : 0.08), radius: 14, y: 6)
+        .accessibilityElement(children: .contain).accessibilityIdentifier("approval.card")
+    }
+}

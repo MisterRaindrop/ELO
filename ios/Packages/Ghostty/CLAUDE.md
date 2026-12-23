@@ -1,0 +1,858 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+SPM package wrapping Ghostty terminal emulator C library for Apple platforms (macOS 13+, iOS 15+, Mac Catalyst 15+, visionOS 1+). Swift tools 6.2, Swift 6 language mode, with the upcoming features `NonisolatedNonsendingByDefault`, `InferIsolatedConformances`, `MemberImportVisibility` and `ExistentialAny` on every target (the `swiftSettings` list, kept identical in all three manifests — see Manifest Sync). `MemberImportVisibility` means a file imports every module whose members it uses (`Combine` for `@Published`, `CoreGraphics` for `CGRect`), not just whatever a sibling file pulled in. Four library products:
+
+- **GhosttyKit** — minimal re-export of the libghostty C API (`@_exported import libghostty`)
+- **GhosttyTerminal** — Swift wrapper: native views, SwiftUI integration, input handling, display link, host-managed I/O
+- **GhosttyTheme** — 485 terminal color themes from iTerm2-Color-Schemes (MIT License, depends on GhosttyTerminal)
+- **ShellCraftKit** — sandboxed shell emulation framework (depends on GhosttyTerminal)
+
+Binary target: pre-built `libghostty` XCFramework. Dependency: DisplayLink ^3.0.1.
+
+## No GPL Files (hard rule — review every PR for it)
+
+This package is MIT and its resource bundle (`GhosttyKit_GhosttyTerminal.bundle`)
+lands inside every host app, so a GPL file here is a GPL redistribution
+obligation for every downstream. **Nothing GPL-licensed may enter the
+repository, in any form** — not as a resource, not as a string literal, not
+"just for the exec backend".
+
+The concrete thing this rule keeps out is upstream Ghostty's bash and zsh
+shell integration (`bash/ghostty.bash`, `zsh/.zshenv`,
+`zsh/ghostty-integration`). Those three files derive from Kitty and carry a
+GPLv3 header. PR #40 was refused for exactly that; two days later PR #43,
+titled as a clipboard change, brought the same files back under
+`Resources/Ghostty/shell-integration` in its second summary bullet and was
+merged unread. Every package release from 1.4.0 through 1.5.0 shipped them;
+those tags and releases were withdrawn after 1.5.0.
+
+What the bundle holds today, and all it may hold:
+
+- `Resources/Ghostty/shell-integration/bash/ghostty.bash` and
+  `zsh/.zshenv` + `zsh/ghostty-integration` — **our own MIT rewrite**, not
+  upstream's. They speak the same environment contract as libghostty's
+  `termio/shell_integration.zig` (bash: `--posix` + `ENV`,
+  `GHOSTTY_BASH_INJECT` / `_RCFILE` / `_ENV` / `_UNEXPORT_HISTFILE`; zsh:
+  `ZDOTDIR` + `GHOSTTY_ZSH_ZDOTDIR`) and emit OSC 133 A/B/C/D, OSC 7, OSC 2
+  (feature `title`) and DECSCUSR (feature `cursor`). Other
+  `GHOSTTY_SHELL_FEATURES` entries are ignored. bash and zsh only — no fish,
+  elvish or nushell; upstream's copies of those are MIT but were dropped so
+  the bundle is exactly what we maintain. macOS's `/bin/bash` 3.2 ignores
+  `ENV` under `--posix`, so injection needs bash 4+ there; a 3.2 user
+  sources `ghostty.bash` from `.bashrc` instead.
+- `bash/bash-preexec.sh` — vendored from rcaloras/bash-preexec, MIT, with
+  `LICENSE-bash-preexec.md` next to it.
+- `Resources/terminfo/` — the `xterm-ghostty` entry compiled from Ghostty's
+  `src/terminfo/ghostty.zig` (MIT; audited 2026-09-01 against ncurses'
+  `terminfo.src`, which publishes the same entry under its MIT-style
+  notice).
+
+`Script/check-licenses.sh` enforces it: it greps every tracked file for GPL
+license text and requires `shell-integration/` to hold exactly the five
+files above. pr.yml and release.yml run it, and
+`GhosttyRuntimeResourcesTests` asserts the same on the built bundle. When
+reviewing a PR, read the manifest diff and the full file list, not the title
+— run the script on the branch. When bumping Ghostty, never "refresh" the
+integration from upstream; re-read the upstream `shell_integration.zig`
+contract and adjust our scripts if it changed.
+
+The rule covers the binary too, and LGPL with it. Upstream links its
+bundled GNU libintl (LGPL-2.1+) into every Darwin build, and libghostty.a
+carried it through 2.2.2026101501 (issue #88); statically linked, it puts a
+relinking obligation on every host app. `Script/build-ghostty.sh` passes
+`-Di18n=false` (every gettext call is comptime-gated, `src/os/i18n.zig`;
+the package ships no message catalogs, so those calls only ever returned
+their msgid) and `Patches/ghostty/0021-no-libintl.sh` makes upstream's link
+follow that option. The one libintl job that reached users — converting
+Apple's preferred languages into gettext names for `LANGUAGE`, which an
+exec-backend shell inherits, on macOS and on jailbroken iOS alike — is
+ours in Swift: `TerminalLocaleEnvironment` (`Configuration/`) sets `LANG`
+and `LANGUAGE` before `ghostty_init` the way upstream's `setLangFromCocoa`
+did, so Ghostty finds `LANG` set and skips its own export, and
+`TerminalLocaleName` converts each tag. It reproduces libintl's
+`_libintl_locale_name_canonicalize` byte for byte (verified against the
+last libintl we linked on 249,952 tags, every expectation in
+`TerminalLocaleNameTests` read off it); its tables are Apple's legacy
+language names, the seven-byte script tags and the script modifiers. A
+host that calls `ghostty_init` through GhosttyKit alone gets the raw
+BCP-47 tags in `LANGUAGE`. `check-licenses.sh` only sees the
+tree, so the archive is checked separately: `Script/verify-xcframework.sh`
+refuses any slice that defines a `libintl_` symbol, and source-build.yml
+does the same per slice. When bumping Ghostty, check `SharedDeps.zig` for a
+new bundled C dependency and its license before the first release on it.
+
+## Build & Test Commands
+
+```bash
+# Build the SPM package
+swift build
+
+# Run tests
+swift test
+
+# Multi-destination build verification (macOS, iOS, iOS Simulator, Mac Catalyst,
+# and visionOS + visionOS Simulator when the host Xcode has the xros SDK)
+./Script/test.sh
+
+# Build full XCFramework from Ghostty source (requires zig)
+./build.sh
+./build.sh --platforms macos,ios --source /path/to/ghostty --skip-tests
+
+# On a Mac with Xcode 27, install the Metal toolchain component first:
+#   xcodebuild -downloadComponent MetalToolchain
+# (an SDK overlay script under Script/support/ was for Zig 0.15.2; 0.16
+# links its build runner against that SDK unaided, so it was removed)
+
+# Generate Package.swift from Package.swift.template (release.yml runs this)
+./Script/build-manifest.sh <xcframework_zip> <download_url>
+
+# Regenerate GhosttyTheme Swift files from iTerm2-Color-Schemes
+./Script/generate-themes.sh
+
+# Compile Localization/Localizable.xcstrings into the shipped .lproj tables
+# (--check: fail when they are stale; pr.yml runs it)
+./Script/generate-localizations.sh
+
+# Refuse GPL license text anywhere in the tree (pr.yml and release.yml run it)
+./Script/check-licenses.sh
+```
+
+## Architecture
+
+```
+GhosttyKit (C API re-export)
+  └─ libghostty.a (Zig → static lib) + ghostty.h
+
+GhosttyTerminal (Swift wrapper, ~70 files)
+  ├─ Configuration/    Config structs, themes, color schemes, ghostty.conf rendering, GhosttyRuntimeResources, TerminalLocaleEnvironment
+  ├─ Controller/       TerminalController — app lifecycle, config, surface creation, C callbacks
+  ├─ Debug/            TerminalDebugLog — category-gated logging to a host-settable sink
+  ├─ InMemory/         Sandbox-safe I/O backend (no PTY), TerminalSessionBackend, C callback bridge
+  ├─ Metrics/          Grid size, viewport dimensions, input/scroll modifiers
+  ├─ Platform/AppKit/  macOS NSView: key events, NSTextInputClient IME, drop, CAMetalLayer, public input
+  ├─ Platform/Shared/  Pasteboard reading, file staging, shell escaping, key tables, IME state, foreground pid
+  ├─ Platform/UIKit/   iOS UIView: UITextInput, keyboard, touch/gesture, drop, pinch zoom, IME, input accessory bar
+  ├─ Resources/        Our MIT bash/zsh shell integration + Ghostty terminfo (exec backend; see "No GPL Files"), Localization/<lang>.lproj string tables
+  ├─ State/            ObservableObject TerminalViewState (SwiftUI state container)
+  ├─ Surface/          TerminalSurface, coordinator + display link, SwiftUI TerminalSurfaceView, delegates, TerminalKey/TerminalKeyPress
+  └─ View/             TerminalView typealias + platform representables
+
+GhosttyTheme (485 terminal color themes)
+  ├─ GhosttyThemeDefinition     — theme data model (name, colors, palette)
+  ├─ GhosttyThemeCatalog        — static catalog, search, lookup by name
+  ├─ +TerminalConfiguration     — bridge to TerminalConfiguration/TerminalTheme, isDark helper
+  └─ Themes/                    — auto-generated Swift files (Themes_A-Z, Themes_Symbols, ThemeCatalog_Generated) from iTerm2-Color-Schemes
+
+ShellCraftKit (6 files)
+  ├─ Definition/       ShellDefinition + ShellCommandBuilder, ShellCommand struct, defaultSandboxShell
+  └─ Session/          ShellSession + Bridge + Engine
+```
+
+Key types: `TerminalViewState` (ObservableObject, SwiftUI entry point), `TerminalSurfaceView` (SwiftUI view), `TerminalView` (platform typealias: UITerminalView / AppTerminalView), `TerminalController`, `TerminalSurfaceOptions` / `TerminalSessionBackend`, `InMemoryTerminalSession`, `TerminalKey` / `TerminalKeyPress` (key path for hosts), `TerminalPasteboardContent` / `TerminalFileStaging` (clipboard and drop payloads), `GhosttyThemeDefinition`, `GhosttyThemeCatalog`.
+
+### Platform Branching
+
+**The order is the rule: `canImport(UIKit)` is always asked first.** Mac
+Catalyst imports UIKit *and* AppKit, so a chain that leads with AppKit sends
+Catalyst down the AppKit branch. Write guards in exactly these shapes:
+
+```swift
+// Both platforms have code.
+#if canImport(UIKit)
+    ...
+#elseif canImport(AppKit)
+    ...
+#endif
+
+// UIKit only, with a Catalyst exclusion. `targetEnvironment(...)` is never
+// the head of a chain — Catalyst is a UIKit platform, so it is only ever a
+// nested check inside the UIKit branch.
+#if canImport(UIKit)
+    #if !targetEnvironment(macCatalyst)
+        ...
+    #endif
+#endif
+
+// AppKit only. When the UIKit branch would be empty, invert instead of
+// leaving it there.
+#if !canImport(UIKit) && canImport(AppKit)
+    ...
+#endif
+
+// visionOS is a UIKit platform with a few APIs missing (`UIScreen`,
+// `inputAccessoryView`, `UIImpactFeedbackGenerator`, `UIGlassEffect`,
+// `inputAssistantItem`). Like `targetEnvironment`, `os(visionOS)` is only
+// ever a nested check inside the UIKit branch, wrapped tightly around the
+// one call that does not exist there — never a whole-file fork.
+#if canImport(UIKit)
+    #if !os(visionOS)
+        ...
+    #endif
+#endif
+```
+
+Two omissions keep the noise down:
+
+- An **empty branch is omitted**, never written out. An empty
+  `#elseif canImport(AppKit)` is dropped; an empty leading UIKit branch
+  becomes `#if !canImport(UIKit) && canImport(AppKit)`.
+- **No `canImport` chain carries an `#else` / `#error` arm.** The
+  unsupported-platform assertion lives once, in
+  `Platform/PlatformSupport.swift`, and every other file simply compiles to
+  nothing there. A nested `targetEnvironment(macCatalyst)`, `os(visionOS)`,
+  or `os(iOS)` check may have an `#else`; that is a branch within a
+  platform, not a platform fallback.
+
+Swift spells the middle branch **`#elseif`**. C's `#elif` parses as an
+expression and fails with "consecutive statements on a line must be separated
+by ';'" pointing at the directive — an entire guard sweep once shipped broken
+that way, so grep for it before pushing.
+
+### Host-Managed I/O
+
+All example apps run in App Sandbox. Use `GHOSTTY_SURFACE_IO_BACKEND_HOST_MANAGED` for non-PTY I/O: `TerminalSurfaceOptions.backend = .inMemory(session)` selects it (`TerminalController+Surface.swift`); the default `.exec` is a PTY and uses the bundled `Resources/` (`GhosttyRuntimeResources` exports `GHOSTTY_RESOURCES_DIR` before `ghostty_init`; the shell integration in there is ours, see "No GPL Files"). Never disable sandbox or spawn subprocesses.
+
+### iOS Input Architecture (UITextInput)
+
+`UITerminalView` conforms to `UITextInput` (which includes `UIKeyInput`) to receive both software keyboard and hardware keyboard input on iOS/Catalyst. The input chain:
+
+1. **Hardware keys** → `pressesBegan`/`pressesEnded` in `+Keyboard.swift` → `handleKeyPress` builds `ghostty_input_key_s` (HID usage translated to an AppKit keycode by `TerminalHardwareKeyRouter.appKitKeyCodeForUIKit`) → `surface.sendKeyEvent()`. Sets `hardwareKeyboard.keyHandled = true` (`HardwareKeyboardState`) to suppress the duplicate `insertText`/`deleteBackward` that UIKit would otherwise deliver. Ctrl combos never reach `pressesBegan` — the text-input system consumes them first, on iPadOS and Catalyst alike — so `keyCommands` registers a `UIKeyCommand` for every Ctrl+letter/digit/symbol with `wantsPriorityOverSystemBehavior`; `handleControlKeyCommand` sends it as a `TerminalKeyPress` on the key path, and `claimKeyCommandDelivery` dedupes per runloop turn against systems that deliver both the command and the press. Escape takes the same route for a different reason, on iPadOS and Catalyst alike: UIKit's system behaviour for a hardware Escape on a `UITextInput` first responder ends editing — the view resigns, the keyboard drops on iOS, and on Catalyst every later key goes nowhere until the next click — so `escapeKeyCommands` claims it under every non-Cmd modifier set and `handleEscapeKeyCommand` sends `.escape` to the surface; the commands are withheld while text is marked, since then the key is the input method's (it cancels the composition). Return under Shift, Option or Control (`modifiedReturnKeyCommands`, withheld the same way) is claimed too: on Catalyst the text input system otherwise takes it and hands it on as `insertText("\n")`, whose `sendReturnKey()` carries no modifiers, so Shift+Enter reached the program as a plain Enter. With the commands registered the press reaches `pressesBegan`; `handleReturnKeyCommand` sends `.enter` with the command's modifiers when the command is what arrives. A press sends no text that starts with a C0 or DEL character (`TerminalInputText.keyEventText`, Ghostty's own `keyEventText` rule): with `"\r"` as its text and Shift consumed, the kitty encoder drops Shift (`effectiveMods`), so Return, Tab, Escape and Backspace are built by the encoder from the key and its modifiers. On iOS (not Catalyst) a printable press under a composing input mode (`TerminalIMEComposition.shouldDeferKey`) is loaned to the input method as a `DeferredInputMethodKey`; any UITextInput mutation claims it (`claimPendingInputMethodKeys`), and an unclaimed one is forwarded to the text input system or replayed to the surface. A press the surface ignores — Caps Lock, a bare modifier, a language key — is forwarded as well: the text input system switches the input source on Caps Lock, and only a press that reaches it does so. Forwarding goes straight to `UIApplication.shared.pressesBegan/Ended/Cancelled` (`forwardPressesToTextInputSystem`), where UIKit hands an external keyboard's press to the text input system (`_handleKeyboardPressEvent:`) — **never `super`**: `super` walks the responder chain, and in a SwiftUI host that walk passes SwiftUI's `UIKitKeyPressResponder`, whose forward on iPadOS 26.0 returns to the hosting view below it; the press circled container → hosting view → key-press responder until the main thread's stack overflowed (`EXC_BAD_ACCESS`, "Thread stack size exceeded due to excessive recursion"). UIKit sends one `pressesBegan` for a held key and nothing after it, so the view repeats the most recent key itself (`startKeyRepeat`: `GHOSTTY_ACTION_REPEAT` after an initial delay, then at an interval), ended by its release, a new key down (a non-modifier press, a key command through `sendInputKey`, or on Catalyst text the text input system hands over with no press), `resignFirstResponder`, backgrounding, or keys going elsewhere (`isTakingHardwareKeys`: the key window of a `foregroundActive` scene — on the Mac the view stays its window's first responder while another window or app has the keyboard, and the release goes there). On iOS the text input system repeats only keys that reach it, and ours never do, so every key repeats here, at `TerminalKeyRepeat.initialDelay` / `interval`. On Mac Catalyst it repeats every key that types text itself, as `insertText` / `deleteBackward`, but spends the repeats of a held arrow, Home or F5 on moves through the UITextInput document, which holds no text, so none of them reaches the terminal. Only a key that types no text (`TerminalKeyRepeat.typesText`) repeats here on Catalyst — one generated on top of the system's would type every held character twice — at the user's Key Repeat setting, read off AppKit's `NSEvent` (`keyRepeatDelay` / `keyRepeatInterval`, through the runtime: Catalyst cannot import AppKit) so an arrow keeps step with a letter; `TerminalKeyRepeat.timing` falls back to the iOS values when that read fails. `TerminalKeyRepeat.repeats` leaves out modifiers, Cmd combos, a key the system repeats, and every key that is also a registered `UIKeyCommand` (the Ctrl combos, Escape, a modified Return): on a system that delivers both, the press may have lost its claim, and a repeat of it would double the command.
+2. **Software keyboard** → UIKit calls `insertText(_:)` / `deleteBackward()` via UIKeyInput. `TerminalSoftwareKeyCommitRouter.route` (`Shared/TerminalInputText.swift`) reads the `hardwareKeyboard.keyHandled` flag to drop a hardware duplicate and turns a lone unmarked `"\n"`/`"\r"` into a synthetic Return key event (`sendSyntheticKey(usage: 0x28)` on iOS, `sendReturnKey()` on Catalyst). Other text is re-encoded as a key event (`sendTypedText`), **not** handed to `surface.paste(text:)` — see "Key Path vs Text Path" below.
+3. **Input accessory bar** (iOS only, excludes Catalyst) → `TerminalInputAccessoryView` provides a toolbar above the software keyboard with Esc, Tab, arrow keys, modifier keys (Ctrl/Alt/Cmd), symbol keys, and Paste. The layout is `UITerminalView.inputAccessoryItems: [TerminalInputAccessoryItem]` (`defaultItems`; an empty array removes the bar). A text key is `.symbol(text)`, or `.symbol(text, presentation:)` (the `presentedSymbol` case) to draw it as something other than what it sends: `TerminalInputAccessoryItemPresentation.text` shows a label on one line in a capsule that widens to fit, `.image` fills a round button with a picture (an SF Symbol image is centered as a glyph instead), named by its `accessibilityLabel`. Modifier keys support **sticky states**: tap to arm (consumed after next key), double-tap to lock (persists until toggled off). Sticky modifier state is tracked by `TerminalStickyModifierState`; `+PublicSticky.swift` exposes it (`toggleStickyModifier`, `stickyActivation(for:)`, `resetStickyModifiers`, `setStickyModifierChangeHandler`) for hosts that draw their own bar. Actions are dispatched via `UITerminalView+InputAccessory.swift` (`handleInputBarKey`: keys go through `sendSyntheticKey`, symbols through `handleStickyTextInput`, Paste through `pasteFromPasteboard`). Button colors are configurable via `TerminalInputAccessoryStyle` (regular/active background and foreground), exposed as `UITerminalView.inputAccessoryStyle`. A clean direct-touch tap sends its click, then calls `toggleSoftwareKeyboard()` — an `open func` declared in the class body (not an extension) precisely so a host's `makePlatformView` subclass can override it; a keyboard lock overrides it to do nothing, and the tap's click still lands on the program. `softwareKeyboard.isVisible` counts the bar alone as visible: iOS 27 collapses the keys to the bar when hardware-keyboard input starts and posts `keyboardDidHide` with the bar's frame still on screen (`keyboardEndFrameIsOnScreen`), and a tap must then put the bar away, not re-acquire focus. On an iPad with iOS 18, `keyboardLayoutGuide` leaves the bar out and settles at the keys' own top, so a host that pins the terminal to the guide loses its last rows under the bar; `Example/MobileGhosttyApp/ViewController.swift` also holds the bottom edge above the docked frame from `keyboardWillChangeFrame`, which includes the bar.
+4. **IME / marked text** → `setMarkedText` / `unmarkText` delegate to `TerminalTextInputHandler`, which keeps the composition in a `TerminalMarkedTextState` and calls `surface.preedit()` for inline composition preview. Committed text goes through `insertText`. Sticky modifiers are respected during IME composition (`handleStickyMarkedText` / `handleStickyCommittedText`).
+5. **Text positioning** → `TerminalTextPosition` / `TerminalTextRange` (UITextPosition/UITextRange subclasses) provide minimal cursor geometry. On iOS the document starts with one empty anchor position ahead of the marked text (`TerminalTextInputHandler.document`, a `TerminalInputDocument`), and every position UIKit sees is in those coordinates: UIKit stops a held software-keyboard Delete whenever `-[UIResponder _selectionAtDocumentStart]` (selection start == `beginningOfDocument`) is true, and with an empty document at a prompt that was always, so a held Delete sent one backspace. The anchor reads as no text; selection, `text(in:)` and geometry all convert through `TerminalInputDocument`, never by hand. `caretRect`/`firstRect` use `surface.imePoint()` for IME candidate window placement.
+
+Hosts drive the same paths through `+PublicInput.swift`: `sendKey(_:)` (commits an open composition, applies armed sticky modifiers), `paste(text:)`, `acquireProgrammaticFocus()`, `performBindingAction`, `jumpToPrompt(by:)`, `scrollToRow`, and read `fontSize` (see "Font Size").
+
+Files in `Platform/UIKit/`:
+
+- `UITerminalView.swift` — main view, `canBecomeFirstResponder`, coordinator setup, per-concern state storage, `setSurfaceVisible`, selection copy menu (context menu / edit menu), keyboard show/hide observers
+- `UITerminalView+UITextInput.swift` — full UITextInput conformance (UIKeyInput, marked text, positions, geometry), `TextInputBridgeState`
+- `UITerminalView+Keyboard.swift` — hardware key handling via UIPress, Ctrl `UIKeyCommand`s, input-method key deferral, modifier translation; `HardwareKeyboardState`, `SoftwareKeyboardState`
+- `InputAccessory/UITerminalView+InputAccessory.swift` — input accessory bar integration (iOS only), key actions, sticky modifier dispatch, `sendSyntheticKey` / `sendControlByte` / `sendModifiedTextKey`
+- `UITerminalView+Interaction.swift` — tap-to-click and keyboard toggle, touch scrolling, momentum scroll via CADisplayLink, scroll-wheel recognizer, indirect-pointer selection, long-press menu, copy/paste actions; `PointerInteractionState`, `MomentumScrollState`
+- `UITerminalView+Drop.swift` — drag and drop: files staged to paths, text and links as text (see "Key Path vs Text Path")
+- `UITerminalView+PinchZoom.swift` — pinch changes font size via `increase_font_size` / `decrease_font_size` bindings (iOS only); `FontZoomState` (the gesture's scale only — the size itself is tracked by the coordinator, see "Font Size")
+- `UITerminalView+PublicInput.swift` — public `acquireProgrammaticFocus`, `paste(text:)`, `sendKey`, `performBindingAction`, `jumpToPrompt(by:)`, `scrollToRow`, `fontSize`
+- `InputAccessory/UITerminalView+PublicSticky.swift` — public sticky-modifier API (`TerminalPublicStickyModifier` / `TerminalPublicStickyActivation`) for hosts with their own accessory UI (iOS only)
+- `UITerminalView+Snapshot.swift` — public `snapshotImage()`: render-server snapshot (`drawHierarchy`) of the surface, Metal layer included; the AppKit twin (`AppTerminalView+Snapshot.swift`, `cacheDisplay`) is best-effort for Metal content. Reached from state via `TerminalViewState.attachedPlatformView`
+- `UITerminalView+Lifecycle.swift` — application active/background observers, display scale, sublayer frames (held at `core.syncedViewSize`, not the bounds, while a resize throttle has the surface at an older size — a layer stretched to the new bounds shows the old frame scaled and the engine's derived `contentsScale` fights the post-render correction every tick), focus, color scheme; `FocusBridgeState`
+- `InputAccessory/TerminalInputAccessoryView.swift` — input accessory bar UIView (blur background, scrollable button layout)
+- `InputAccessory/TerminalInputAccessoryStyle.swift` — configurable button colors for the accessory bar (regular/active background and foreground)
+- `InputAccessory/TerminalInputBarKey.swift` — public `TerminalInputAccessoryItem` (bar layout, `defaultItems`) and internal `TerminalInputBarKey` (esc, tab, arrows, symbols, paste)
+- `InputAccessory/TerminalStickyModifierState.swift` — modifier key state machine (inactive/armed/locked, double-tap locking)
+- `TerminalTextInputHandler@UIKit.swift` — IME state machine (marked text, preedit bridge, sticky modifier support), `sendTypedText`
+- `TerminalTextPosition.swift` — TerminalTextPosition / TerminalTextRange subclasses
+
+Files in `Platform/Shared/` (both platforms; the Foundation-only ones have unit tests in `Tests/GhosttyKitTest`):
+
+- `TerminalFileStaging.swift` — staged files for pastes and drops: `directory`, `staleFileAge`, `stage`, `fileType(among:)`, cleanup (see "Key Path vs Text Path")
+- `TerminalPasteboardContent.swift` — pasteboard reading: `text(string:urls:)` rule, `hasContent`, `text(from:)`, `fileURLs(in:)` (UIKit reads `public.file-url` items that `hasURLs`/`urls` do not report), `files(from:)`
+- `TerminalShellEscape.swift` — backslash-escapes a path for a live prompt
+- `TerminalHardwareKeyRouter.swift` — HID usage / AppKit keycode / `ghostty_input_key_e` tables, `unidentifiedAppKitKeyCode`
+- `TerminalIMEComposition.swift` — which input modes compose (zh/ja/ko) and whether a hardware key belongs to the input method
+- `TerminalInputText.swift` — function-key text filtering, `keyEventText`, `lineCount`, `TerminalSoftwareKeyCommitRouter`
+- `TerminalMarkedTextState.swift` — marked text + selected range struct used by both `TerminalTextInputHandler`s
+- `TerminalInputDocument.swift` — UITextInput document positions (empty anchor + marked text) ↔ marked-text offsets
+- `TerminalKeyRepeat.swift` — which held hardware keys the view repeats (iOS and Mac Catalyst), and the repeat timing
+- `TerminalFontSize.swift` — a surface's font size under Ghostty's own rules (steps, clamps, reset, config reload); `TerminalFontSizeAction.swift` — the four font-size actions from a binding-action string or a Cmd key's characters (see "Font Size")
+- `TerminalMainActor.swift` — `terminalRunOnMain` for C callbacks
+- `TerminalView+Process.swift` — `foregroundPid` / `ttyName` on `TerminalView`
+
+The macOS equivalent uses `NSTextInputClient` in `AppTerminalView+NSTextInputClient.swift` with a parallel `TerminalTextInputHandler@AppKit.swift`.
+
+### Key Path vs Text Path (read before touching input)
+
+libghostty has two ways to get characters into a surface, and they are **not**
+interchangeable:
+
+| | C API | ghostty core | shell sees |
+| --- | --- | --- | --- |
+| key path | `ghostty_surface_key` | `keyEvent` → `keyCallback` → key encoder | keystrokes, per terminal mode (legacy / modifyOtherKeys / Kitty) |
+| text path | `ghostty_surface_text` | `textCallback` → `completeClipboardPaste` | **a paste**, wrapped in `ESC[200~ … ESC[201~` when the app enabled bracketed paste (mode 2004) |
+
+Upstream says it outright, on `ghostty_surface_text` in
+`src/apprt/embedded.zig` (the shipped `ghostty.h` documents no functions —
+its own header comment points at the Zig sources):
+*"Send raw text to the terminal. This is treated like a paste so this isn't
+useful for sending escape sequences. For that, individual key input should be
+used."*
+
+**Typing goes on the key path. Only a paste — clipboard content, or what a
+drop delivers — goes on the text path.**
+
+Hosts get the same split. `sendKey(_:)` is the key path: `TerminalKey`
+(`Surface/TerminalKey.swift`) has one case per `ghostty_input_key_e` plus the
+US-layout table (`usLayoutCharacters`); `TerminalKeyPress`
+(`Surface/TerminalKeyPress.swift`) adds `TerminalInputModifiers` and derives
+`text` / `unshiftedCodepoint` from that table; `TerminalSurface.sendKey`
+(same file) sends press then release and returns false for a key with no
+macOS keycode (`hasPlatformKeycode`). It is re-exposed on `TerminalViewState`
+and on both views in `+PublicInput.swift` — the UIKit one commits an open
+composition and spends armed sticky modifiers first, the AppKit one commits
+the composition. `paste(text:)` on the same three is the text path, and it is
+the only name that path answers to: 2.0.0 removed
+`TerminalViewState.send(_:)`, `AppTerminalView.sendText(_:)` and the
+`TerminalSurface.sendText(_:)` primitive they wrapped, because hosts read
+those names as "type this" and sent `"ls\r"` through a paste.
+`TerminalSurface.paste(text:)` is the primitive the other two call.
+
+Getting this backwards does not fail loudly — it produces symptoms that look
+like rendering or cursor bugs, because the shell is the thing that behaves
+differently:
+
+- zsh renders a pasted region using `zle_highlight`'s `paste:standout`, so a
+  character typed through the text path sits there **reverse-video** until the
+  next edit redraws the line. It reads as a block cursor stuck on the last
+  character with the real cursor blinking a cell ahead. `zle_highlight=(paste:none)`
+  in the affected session makes it vanish — that is the one-line confirmation
+  that a paste, not the renderer, is at fault.
+- Return sent as text lands in the edit buffer as a literal newline under
+  bracketed paste instead of accepting the line (fixed in `f8c1bde`, which is
+  why `TerminalSoftwareKeyCommitRouter.route` in `Shared/TerminalInputText.swift`
+  turns a lone unmarked `insertText("\n")` / `"\r"` into a synthetic Return
+  key event).
+- A host that tries to rewrite the outbound byte stream to add modifiers hits
+  the bracketed-paste markers wrapped around every `paste(text:)` call, which is
+  why the sticky-modifier state machine is exposed instead
+  (`UITerminalView+PublicSticky.swift`).
+
+Neither the AppKit path nor the sample app can catch a regression here:
+
+- AppKit types through `keyDown`, accumulating `insertText` output into the key
+  event (`startCollectingText` / `finishCollectingText` in
+  `TerminalTextInputHandler@AppKit.swift`), so it never touches the text path
+  for typed characters; only an `insertText` outside a key event — an IME
+  commit from the candidate window — reaches `paste(text:)`.
+- `Example/MobileGhosttyApp` drives a ShellCraftKit simulated shell, which has
+  no bracketed paste at all. **Only a real shell over a pty shows the bug**, so
+  verify iOS input against one (`zsh` on device), not against the sample app.
+
+Where this lives today, in `Platform/UIKit`:
+
+- `TerminalTextInputHandler@UIKit.swift` → `sendTypedText(_:)` — typing, IME
+  commits, dictation, autocorrect replacements. Builds a `ghostty_input_key_s`
+  with `keycode = 0xFFFF`, deliberately outside the AppKit virtual-keycode
+  table, so ghostty resolves the physical key to `.unidentified` and encodes
+  from `text` alone (no mods; `unshifted_codepoint` is the text's first
+  scalar). The legacy encoder writes unmodified printable text directly; the
+  Kitty encoder treats an unmapped key carrying UTF-8 as a pure text event.
+  Text containing newlines falls back to the text path — whatever produced
+  it, a shell must not read those lines as Return presses.
+- `UITerminalView+Interaction.swift` → `paste(_:)` / `pasteFromPasteboard()` —
+  clipboard only. The override is **load-bearing**: `UIResponder`'s default
+  paste for a `UIKeyInput` conformer calls `insertText(_:)`, which would send
+  a pasted multi-line command through the key path and run it line by line.
+  It performs ghostty's `paste_from_clipboard` binding instead, so every
+  paste — edit menu, the accessory bar's Paste button, hardware Cmd+V — is
+  one pipeline: `readClipboard` in `TerminalController+Callbacks.swift`
+  resolves the pasteboard and completes the request, and paste protection
+  can ask (see Clipboard Confirmation) before an unsafe paste lands.
+  `canPerformAction` gates it on `TerminalPasteboardContent.hasContent()`.
+
+`readClipboard` reads through `TerminalPasteboardContent.text()` on both
+platforms, and both apply upstream's `getOpinionatedStringContents` rule
+(`text(string:urls:)`, shared and unit-tested in
+`TerminalPasteboardContentTests`): URLs first — a file URL as its
+shell-escaped path, any other verbatim — then the string. The order is
+load-bearing: a file copied in Finder or Files carries its URL *and* its
+display name as the string, and UIKit once took the string first, so a
+copied screenshot pasted "Screenshot … AM" instead of a path. AppKit gets the
+URLs from `readObjects(forClasses: [NSURL.self])`. UIKit gets `public.url`
+items from `hasURLs` / `urls`, but those do not report `public.file-url`,
+which is what a file copied in Finder (Catalyst) or Files lands as — the
+reader saw no URL and either pasted the display name or staged a copy of the
+file instead of its path — so `fileURLs(in:)` reads that representation off
+every item (as `URL`, `Data`, or `String`) whenever the general list holds no
+file URL, and `hasContent` asks for the type too. The reader has no side
+effects, because the same callback serves a program's OSC 52 read. Image or
+document data with no path (a screenshot, a file copied out of Files — what
+a phone's clipboard holds far more often than a desktop's) is the host
+button's business alone: `pasteFromPasteboard` calls
+`TerminalPasteboardContent.files`, which stages it through
+`TerminalFileStaging` and sends the escaped paths on the text path. Only the
+standard clipboard is read or written; selection clipboard traffic
+(`copy-on-select`) is dropped so a drag never replaces the user's pasteboard.
+
+Drops (`UITerminalView+Drop.swift`, a `UIDropInteraction`, iOS and Catalyst)
+go the same way: items with a stageable type (`TerminalFileStaging.fileType(among:)`
+— images first, then any non-dynamic data that is not text, a link, or a
+folder) are staged and their escaped paths sent on the text path; otherwise
+the dropped URLs (a folder, a link — `text(string:urls:)` again, so a folder
+pastes as its escaped path) or strings are sent as text. A drop never
+becomes keystrokes, and paste protection is not consulted for it — a drop is
+the user's own act, like the accessory bar's Paste button.
+
+AppKit drops (`AppTerminalView+Drop.swift`, registered in `commonInit`) take
+the same road: file URLs paste as escaped paths, image data with no file
+(PNG, JPEG, GIF, WebP; TIFF is converted to PNG) is staged, links and text
+paste as text. `acceptsFileDrops = false` turns files off for a host whose
+shell runs on another machine; links and text still drop.
+
+`TerminalFileStaging` (`Platform/Shared`, no UIKit or AppKit dependency so
+`swift test` covers it on macOS in `TerminalFileStagingTests`) owns the
+staged files: `directory` (default `<tmp>/ghostty-paste`;
+`TerminalPasteboardContent.fileDirectory` forwards to it), `staleFileAge`
+(24 h), the two writers (`stage(_:completion:)` for item providers,
+`stage(data:name:type:completion:)` for raw bytes — both complete on the main
+queue with the escaped, space-joined paths), the naming (`fileName`,
+`uniqueURL`), the world-readable write (`store`, 0644 — the shell may not be
+the app's user), and the two cleanups. A staged file belongs to the shell
+that got its path and nothing in the library knows when that shell is done,
+so cleanup is time-based by default (`prepareDirectory` creates the
+directory 0755 and sweeps stale files before every paste or drop;
+`removeStaleFiles()` on demand) and total only on the host's say-so:
+`removeAllFiles()` when its last shell ends or the app quits with its shells.
+
+Synthetic key events (`sendControlByte`, `sendModifiedTextKey` in
+`UITerminalView+InputAccessory.swift`) must carry `unshifted_codepoint`. The
+legacy encoder recovers the letter from the keycode, so shells never notice
+its absence; the kitty encoder keys `CSI <cp>;<mods>u` off it and silently
+drops the press without it — Ctrl+C never reached codex until it was set.
+
+When adding an input entry point, decide which of the two it is first, and say
+so in the code — "it's just text" is the mistake this section exists to prevent.
+
+### iOS Touch and Pointer Input
+
+- A short direct-touch tap is a
+  left click first (`sendTapClick`: mouse position, press, release) and a
+  keyboard toggle second, in both directions. A mouse-tracking TUI gets the
+  press before the keyboard's resize; the shell sees click-to-move at its
+  prompt. With inline selection on (the iOS default) the single-tap
+  recognizer in `+TouchGestures` sends it, after clearing a selection or
+  menu (see "iOS Touch Text Selection"). With it off, `touchesEnded` in
+  `+Interaction` does, from a tap candidate in `SoftwareKeyboardState`:
+  armed by a lone finger down, disarmed by a second finger, movement past
+  `tapCandidateSlop` (10 pt), a recognized pan/pinch, or a press longer
+  than `tapCandidateMaxDuration` (0.35 s, so a hold never toggles the
+  keyboard).
+- Indirect-pointer touches (`handleIndirectPointerTouches`, iOS and
+  Catalyst) are mouse events: a click makes the view first responder and
+  sends position and button with `TerminalInputModifiers` (not zero). A
+  `UIHoverGestureRecognizer` sends `sendMousePos` while no button is down
+  so DEC 1003 apps (tmux dividers) see the pointer before a click. Ghostty
+  decides whether that position becomes application input. A right click
+  inside a selection opens the copy menu only when
+  `surface.isMouseCaptured` is false; a captured secondary click is sent
+  to Ghostty immediately. Press/release pairing lives in
+  `TerminalPointerButtonSession`: cancel and leaving the window release
+  only a button whose press was sent. On Catalyst `touchesBegan` also
+  calls `becomeFirstResponder`.
+- Three pan recognizers coexist: direct touches scroll with momentum
+  (`MomentumScrollState`, a `CADisplayLink`), indirect-pointer drags select
+  (`handleIndirectPointerSelectionGesture`), and wheel/trackpad scroll
+  events drive `handleScrollWheelGesture` on iOS and Catalyst alike.
+  `TerminalScrollWheelGestureRecognizer` accepts scroll events only
+  (`allowedScrollTypesMask` plus `shouldReceive(_:)`): a scroll event is
+  neither a touch nor a pointer drag, so without it a mouse scrolls nothing
+  on iOS, and with it a finger or a pointer drag never lands on it. Every
+  scroll is sent with `precision: true`: UIKit delivers a discrete wheel
+  notch as a point translation, not a line count, and ghostty's
+  non-precision path would read it as lines times the scroll multiplier.
+  The wheel path sends the last pointer position (view points; Ghostty
+  applies content scale) before `sendMouseScroll` so a captured TUI can
+  associate the wheel with the cell under the pointer. Pointer mods come
+  from a live hover recognizer, else `GCKeyboard.coalesced` on iOS, else
+  last `UIKey` flags, else `CGEvent` on Catalyst. `GHOSTTY_ACTION_MOUSE_SHAPE`
+  drives a `UIPointerInteraction` on iOS and Catalyst alike (region-scoped,
+  so nothing resets it when the pointer leaves; `applyMouseShape` calls
+  `invalidate()` so a change lands while the pointer is inside) — never a
+  global `NSCursor`. Hosts inject the same events through public
+  `sendMousePos` / `sendMouseButton` / `sendMouseScroll` / `isMouseCaptured`
+  on `TerminalSurface`, both platform views, and `TerminalViewState`. The
+  hover recognizer must run simultaneously with the others and must not
+  cancel touches. Do not wrap the view in a host `ScrollView` that steals
+  wheel or pan events.
+- A pinch (`+PinchZoom`, iOS only) steps the font size through the
+  `increase_font_size:1` / `decrease_font_size:1` bindings, one step per
+  0.1 of scale, and stops at `minFontSize`…`maxFontSize` (4…64), checked
+  against the tracked size (see "Font Size"). Cmd+`=`/`-`/`0` on a
+  hardware keyboard are Ghostty's own keybinds on every platform.
+
+### Font Size
+
+The C API has no font-size getter: `font_size` exists only in the
+creation-time `ghostty_surface_config_s`, and `ghostty_surface_size_s`
+carries grid, pixel and cell sizes. So the wrapper tracks the size itself
+and reports it through `TerminalSurfaceFontSizeDelegate`
+(`terminalDidChangeFontSize`), `TerminalViewState.fontSize` (published
+through `publishSoon`, key `.fontSize`) and the views' read-only
+`fontSize`. A host that remembers zoom app-wide hands the value to the
+*next* surface's `TerminalSurfaceOptions.fontSize`; writing it into the
+live surface's own options rebuilds it.
+
+- `TerminalFontSize` (`Platform/Shared`, unit-tested in
+  `TerminalFontSizeTests`) mirrors `Surface.zig` rule for rule: increase
+  and decrease clamp the step to 0…255 and the result to 1…255,
+  `set_font_size` clamps its argument, `reset_font_size` returns to the
+  config's `font-size` (never to the creation option), and each sets or
+  clears Ghostty's `font_size_adjusted`; a config reload moves the size
+  only while that flag is clear. The pinch's 4…64 is the gesture's limit,
+  not Ghostty's.
+- It lives in the coordinator (`TerminalSurfaceCoordinator+FontSize`),
+  not in a view, because the rebuild, the config reload, the delegate and
+  the surface all meet there, and AppKit, Catalyst and iOS share it.
+  `startFontSizeTracking` starts every new surface at the option or the
+  controller's `configuredFontSize` and always reports it; teardown clears
+  it. Otherwise the delegate hears only a size that moved.
+- Every font-size action reaches it through `TerminalSurface`, the one
+  funnel for both platforms: `performBindingAction` parses the action
+  string (`TerminalFontSizeAction(bindingAction:)`), so a host's call on a
+  view, on `TerminalViewState` or on the raw surface counts, and so does
+  the pinch; `sendKeyEvent` recognizes Cmd+`=`/`+`/`-`/`_`/`0` from the
+  key's text and unshifted codepoint and counts it only when
+  `ghostty_surface_key_is_binding` says the key is bound — under the kitty
+  keyboard protocol an unbound Cmd key is encoded for the program and
+  reported handled too. A keybind that a custom config moves to another
+  key is not seen.
+- `TerminalController.configuredFontSize` is read back from the effective
+  ghostty config (`ghostty_config_get` "font-size"), never assumed:
+  `TerminalConfiguration.default` sets 10 on iOS and Mac Catalyst and 14
+  elsewhere, and Ghostty's default applies when a config sets none. The
+  controller takes a new config *before* `ghostty_app_update_config`, so
+  the `CONFIG_CHANGE` each surface reports from inside that call
+  (`TerminalCallbackBridge.onConfigChange`) reads the new value.
+- `TerminalSurfaceOptions.fontSize` is applied through `set_font_size` as
+  well as the config's `font_size` (`TerminalController.holdFontSize`):
+  `font_size` alone leaves the adjusted flag clear, and every reload — a
+  theme change, a light/dark switch — snapped the surface back to the
+  config's size.
+
+### Clipboard Confirmation
+
+Ghostty asks the host before a protected clipboard operation: an OSC 52 read
+(`clipboard-read = ask`, the default), an OSC 52 write when
+`clipboard-write = ask`, and a paste that paste protection flagged (newlines
+into a program without bracketed paste). `TerminalViewState` conforms to
+`TerminalSurfaceClipboardConfirmationDelegate` and forwards to
+`onClipboardConfirmationRequest`; while that hook is `nil` a program's read or
+write is denied silently and a paste the user started is allowed. A host that
+wants programs to read the clipboard, or a say on unsafe pastes, sets it and
+presents the request. The request is a `TerminalClipboardConfirmationRequest`
+(`contents`, `kind: TerminalClipboardRequestKind` — `.paste`, `.osc52Read`,
+`.osc52Write`) answered once with `respond(allow:)`; dropping it unanswered
+denies. `TerminalCallbackBridge.handleClipboardConfirmation` denies outright
+when the delegate does not adopt the protocol. The C side is the
+`confirm_read_clipboard_cb` runtime callback (`TerminalController+Config.swift`
+→ `TerminalCallbacks.confirmReadClipboard`) for reads and pastes, and the
+write-clipboard callback for `.osc52Write`; tests in
+`Tests/GhosttyKitTest/Clipboard/TerminalClipboardConfirmationTests.swift`.
+
+### Selection Region
+
+`TerminalSurface.selectionRegion()` (re-exposed as `selectionRegion` on both
+views and `TerminalViewState`) says where Ghostty's own selection lies:
+`TerminalSelectionRegion`, its corners as `TerminalViewportCell`s, the
+terminal grid they count in, `isRectangle` and which edge was clipped by
+the viewport; nil with no selection or none in view. It reads
+`ghostty_surface_selection_viewport`, which `Patches/ghostty/0020` adds.
+Do not rebuild it from `ghostty_surface_read_selection`: that one's
+`offset_start` / `offset_len` are linear offsets counted in the terminal's
+own column count, which lags `ghostty_surface_size` while a resize is on
+its way (issue #75 measured 53 against 37), and it has no rectangle flag.
+`contains(_:)` is Ghostty's `Selection.contains`; the views'
+`viewportCell(at:)` / `selectionContains(_:)` map a point in their own
+coordinates through `TerminalSelectionGrid`, which an AppKit host asks in
+`mouseDown` before `super` to drag the selected text out. The iOS inline
+touch selection is an overlay, not Ghostty's selection, and is not reported.
+
+### iOS Touch Text Selection
+
+Inline touch selection is the iOS default: `UITerminalView.usesInlineTextSelection`
+starts true, and `+TouchGestures`, `+TouchSelection` and `+TouchMenu` own
+direct-touch selection. Long press (0.7 s) presents a
+native `UIEditMenuInteraction`; double/triple taps select a word/row, and a
+single tap clears selection or dismisses its menu; otherwise it sends the
+terminal click before toggling the keyboard, including in mouse-captured TUIs.
+One-finger pans extend an active selection around a fixed endpoint; two-finger
+pans scroll local history using `scrollToRow`, without reporting mouse events.
+`TouchSelectionState` owns this state. Selection reads exact screen cells and
+paints an overlay; it never synthesizes mouse drags. Copy clears the selection.
+A drag past the top or bottom edge scrolls the viewport a row per tick
+(`startTouchSelectionScrolling`); when the selection goes — copied, tapped
+away, invalidated by output — `dismissTouchSelection` puts the viewport back
+where the selection began (`viewportBeforeSelection`, the bottom when it began
+there), but only while it still sits on the row the drag left it
+(`autoscrolledOffset`): a viewport the user scrolled since stays put, and the
+scroll gestures dismiss with `restoringViewport: false`. Left in history, the
+terminal's live rows were off screen after every selection that dragged up.
+Every UIKit copy — the touch selection, the menu's Copy over Ghostty's own
+(pointer) selection, and ⌘C over either, which is taken before Ghostty's
+binding sees it — goes through `TerminalCopyText.clean`: trailing blanks off
+every line, and at most the selection's start column of leading spaces off
+every line after the first. A TUI that lays out its own lines (Claude Code)
+pads each row to paint its background, starts the next with a gutter, and
+moves between rows with the cursor, so no soft-wrap mark exists to join them
+by; read verbatim, every copied line carried that padding. The overlay draws
+each row only over its occupied cells (`textCells(inRow:)`, cached per row in
+`TouchSelectionState.rowTextCells` and dropped at each re-validation), so
+what is highlighted is what a copy keeps.
+UIKit owns menu folding, overflow and expansion. Preserve its supplied AutoFill
+menu; override the independent `touchMenuItems(for:)` and
+`touchSelectionMenuItems(for:)` methods before/after selection. Like the AppKit
+menu hook, each returns default actions that the host can localize by identifier
+(`terminal.copy`, `terminal.paste`, `terminal.select`, `terminal.selectAll`) and
+extend. The contexts carry `systemMenuItems`, and the default return values include
+those system menus after the terminal actions. The host's final return value is
+presented as-is; the wrapper does not append AutoFill again. Preserve returned
+elements unchanged; the host owns grouping, ordering and separators. Paste remains
+on `pasteFromPasteboard`. While a selection is active the menu targets the
+whole highlight plus both handles (`touchMenuTargetRect`, the edit-menu
+delegate's `targetRectFor`), so UIKit places it clear of the selection —
+pointed at the touch it covered the lower handle and nothing could drag it.
+While a finger drags a handle or a one-finger pan extends the selection, the
+system loupe (`UITextLoupeSession`, iOS 17+, not visionOS) magnifies the moving
+endpoint (`+TouchSelectionLoupe`); the endpoint is the bound the drag carried
+away from `pivot`. `usesTouchSelectionLoupe` turns it off and
+`touchSelectionLoupeCaretRect(forEndpointCell:isStart:)` shapes the caret it
+tracks; both are `open` in the class body. The default menu titles (Copy,
+Paste, Select, Select All, and AppKit's Copy) come from
+`Resources/Localization/<lang>.lproj/Localizable.strings` through
+`String(localized:bundle: .module)`,
+in the 18 languages `TerminalLocalizationTests` lists; a new title gets every
+one of them. A host app must declare its localizations or set
+`CFBundleAllowMixedLocalizations` for the titles to follow the user's
+language: otherwise the system resolves the package bundle to the app's own
+languages, English alone (both examples set the key). The tables are
+compiled from `Localization/Localizable.xcstrings` by
+`Script/generate-localizations.sh` and committed; edit the catalog, run the
+script, commit both (pr.yml fails on stale tables). **Never put an
+`.xcstrings` file back into a target**: swiftbuild compiles it with
+`xcstringstool`, which only Xcode.app carries, so the package stopped
+building on the Command Line Tools (#81). SwiftPM's native build system
+lowercases the folder names (`zh-hans.lproj`); Foundation matches languages
+case-insensitively, and so does the test. The example UI tests cover
+the gesture and menu contracts.
+
+Setting `usesInlineTextSelection = false` opts out of touch selection
+entirely: the tap recognizers are disabled, the long-press recognizer never
+begins (`gestureRecognizerShouldBegin`), the scroll pan takes one finger,
+and a single tap is the tap-candidate click and keyboard toggle in
+`touchesEnded`. There is no fallback UI. Mac Catalyst keeps its pointer
+selection path; the property stays false there and setting it does nothing.
+
+The earlier long-press flow that handed a viewport snapshot to a host sheet
+was removed, a breaking change: `TerminalTextSelectionRequest`,
+`TerminalSurfaceTextSelectionRequestDelegate`,
+`TerminalViewState.onTextSelectionRequest` and the internal
+`TerminalSelectionAnchor` no longer exist. `TerminalSurface.quicklookWord()`
+and `InMemoryTerminalSession.readViewportText()` remain.
+
+In iPhone UI tests, synthesize ordinary terminal taps as explicitly short presses and verify `hasKeyboardFocus` before `typeText`; a loaded hosted runner can stretch `tap()` long enough to miss the tap recognizers' timing. Keep the ordinary XCTest tap and typing path on iPad, where short presses do not reliably publish keyboard focus through accessibility.
+
+### Manifest Sync
+
+Generated configs live in `TerminalController.managedConfigDirectory`
+(`<tmp>/<host bundle identifier>/ghostty-config-<UUID>.conf`, with the
+process name as the fallback for an unbundled host). Controllers remove their
+files on replacement and destruction. A host can clear the directory before
+creating controllers and on termination to recover leftovers from force-quits;
+never clear it during a live controller's use. The old loose files in shared
+tmp have no host identity, so the library does not sweep them across apps.
+
+When changing SwiftPM products, targets, or test dependencies, update all three together:
+
+- `Package.swift` — production manifest (remote XCFramework URL + checksum)
+- `Package.local.swift` — local development (path-based binary target,
+  `BinaryTarget/GhosttyKit.xcframework`)
+- `Package.swift.template` — CI template with `__DOWNLOAD_URL__` / `__CHECKSUM__` placeholders
+
+`Script/build-manifest.sh <zip> <url>` renders `Package.swift` from the
+template (release.yml and `build.sh --download-url` both call it), so an edit
+made only to `Package.swift` is lost at the next release. release.yml also
+copies `Package.local.swift` over `Package.swift` to run the test matrix, so
+the two must describe the same targets.
+
+### Release Versioning
+
+Two release tracks, decoupled since 1.4.0:
+
+- **`upstream.<sha12>` tags own the XCFramework.** Ghostty is pinned to a
+  *commit*, not a release: `Ghostty.ref` (repo root, one line, a full
+  lowercase sha) names it, and the "Build Upstream XCFramework" workflow
+  (build.yml, dispatch-only) checks the sha resolves exactly on
+  ghostty-org/ghostty, builds all targets with Zig, and publishes
+  `GhosttyKit.xcframework.zip` on the `upstream.<first 12 hex of the sha>`
+  release (it exits early if that tag already exists). Upstream tags
+  rarely, and a release pin kept us off the fixes on main while still
+  taking upstream's regressions with each bump; a commit pin is what we
+  can actually choose. There is no `Ghostty.version` any more — the
+  `upstream.1.3.1`, `upstream.1.3.1-2` and `upstream.1.3.1-3` releases
+  predate the switch and stay as they are. Patches in `Patches/ghostty/`
+  target the pinned commit; the "Source Build" workflow (source-build.yml)
+  rebuilds every target on a PR that touches `Ghostty.ref`, `Patches/`,
+  `Script/apply-patches.sh`, `Script/build-ghostty.sh`,
+  `Script/prepare-zig-lib.sh`, or `Script/support/`. When bumping, keep the Zig version pinned in build.yml
+  *and* source-build.yml (0.16.0 today) in sync with the pinned upstream's
+  `minimum_zig_version` (build.zig.zon) — and re-diff `Patches/zig/` against
+  the new std, since `prepare-zig-lib.sh` looks the patch up by exact Zig
+  version. **`Ghostty.build`** is the asset revision for one pinned
+  commit: `Script/storage-tag.sh` turns sha + build into the storage tag
+  (`upstream.<sha12>` for build 1 or no file, `upstream.<sha12>-2` from 2
+  on), and both build.yml and release.yml read it from there. Bump it when
+  the patch stack or the target set changes without a Ghostty bump —
+  build.yml exits early on an existing tag, so nothing else republishes
+  the asset; delete it again on the next `Ghostty.ref` bump. A new pin's
+  storage tag does not exist until build.yml has run for it, and
+  release.yml refuses to cut a package until it does. The visionOS slices (xros, xrsimulator) build against a
+  patched Zig std only when `Patches/zig/` carries a patch for the Zig on
+  PATH (`Script/prepare-zig-lib.sh` — a copy under the build cache
+  exported as `ZIG_LIB_DIR`; the toolchain itself is never edited); Zig
+  0.16.0 needs none. Zig 0.16 also renamed Mac Catalyst from
+  `*-ios-macabi` to `*-maccatalyst`, its own OS tag — `0016-maccatalyst.sh`
+  and `0017-zig-pkg-apple-targets.sh` give it the iOS arms in Ghostty and
+  in the Zig packages (libxev, aro) under `<source>/zig-pkg/`.
+- **Bare semver tags (1.4.0+) are Swift package releases** and follow their
+  own sequence, independent of upstream's. Since 2.2.2026100302 the
+  version is `<major.minor>.<UTC YYYYMMDD><NN>` (`2.2.2026100401`): the
+  patch is the release date plus that day's two-digit revision, 01 first,
+  so a `from:` pin takes every weekly release, a day can hold several
+  releases without borrowing tomorrow's date, and major.minor moves only
+  when someone passes a version by hand. From 1.5.2 through 2.2.20261003
+  the patch was the bare date (`1.5.20260903`), and a second release on
+  one day took the latest patch + 1, so those can read a day or two ahead
+  of the calendar; release.yml counts a bare-date patch as that day's 01.
+  Every version from now on keeps all ten digits: a bare date would sort
+  below an earlier day's dated revision. The "Release Package"
+  workflow (release.yml, dispatch; `package_version` optional, derived
+  from the latest tag when empty) never runs Zig: it refuses a version
+  that is not newer than the latest semver tag, requires the storage
+  release from `Script/storage-tag.sh` to exist, renders `Package.swift`
+  against its asset, runs `Script/test.sh` and `swift test` through
+  `Package.local.swift`, commits the manifest, tags, and runs
+  `Script/verify-release.sh <package_tag> <upstream_tag>` to check the
+  manifest's URL and checksum against the asset the tag serves. A
+  Swift-only change releases in minutes. **The "Weekly Upstream" workflow
+  (weekly.yml, Monday 02:00 UTC or dispatch) chains the whole thing**: it
+  pins `Ghostty.ref` to upstream main's head (dropping `Ghostty.build`),
+  pushes that commit, then dispatches build.yml and release.yml in turn
+  through `Script/dispatch-workflow.sh`, which waits for each run and
+  fails with it — a pin that does not build stops the chain with main
+  pointing at it and a red run to fix (usually a new `-vN` patch variant,
+  see `Patches/ghostty/README.md`, or a Zig bump when upstream's
+  `minimum_zig_version` moved). The release step is skipped when main has
+  not moved since the latest package tag.
+  **Never push a bare semver tag by hand**: nothing but release.yml checks
+  a manifest against its asset before tagging, and a hand-pushed tag gets
+  no GitHub release (1.4.8, 1.4.9 and 1.4.12 were pushed that way; their
+  releases were created after the fact once their manifests had been
+  verified). `Script/audit-releases.sh` walks every 1.4.0+ tag and
+  reports one with no release, no upstream URL/checksum, or a checksum
+  its `upstream.*` asset does not carry — run it after any release
+  activity, and before deleting a storage or upstream release.
+- `storage.<package-version>` is the pre-1.4.0 legacy layout; those
+  releases were built from upstream *main* snapshots (e.g. storage.1.3.2 ←
+  ghostty commit 35e1a016, 2026-07), not from the similarly numbered
+  upstream tags.
+- Before deleting a storage or upstream release, repoint every live manifest that references it to an available compatible asset; otherwise package resolution fails before any build starts.
+- Do not publish arm64e slices until the Zig compiler supports Apple's complete arm64e pointer-authentication ABI; never synthesize an architecture by rewriting Mach-O metadata or patching selected ABI boundaries.
+
+## Swift Code Style
+
+- **Per-concern view state structs**: the platform views (`UITerminalView` /
+  `AppTerminalView`) keep no loose stored properties. Each concern's mutable
+  state is a struct defined in the `+Xxx` extension file that owns the
+  behavior (UIKit: `HardwareKeyboardState` and `SoftwareKeyboardState` in
+  `+Keyboard`, `PointerInteractionState` and `MomentumScrollState` in
+  `+Interaction`, `FontZoomState` in `+PinchZoom`, `FocusBridgeState` in
+  `+Lifecycle`, `TextInputBridgeState` in `+UITextInput`; AppKit:
+  `KeyEchoState` and `PointerSelectionState` in `+Input`, `FocusBridgeState`
+  in `+Lifecycle`); the root class declares only `var xxx: XxxState = .init()`
+  lines — the storage must live in the class because extensions cannot add
+  stored properties. Lazy objects that need `self` (`inputHandler`,
+  `terminalInputAccessory`) and reference-type helpers
+  (`TerminalStickyModifierState`) stay in the class; constants are
+  `static let`s in the extension that uses them; anything derivable from
+  other state is a computed var, never stored.
+- **4-space indentation**, opening brace on same line
+- PascalCase types, camelCase properties/methods
+- PascalCase files for types, `+` for extensions (e.g., `AppTerminalView+Input.swift`)
+- **ObservableObject/@Published** for SwiftUI state that must support iOS 15 / Mac Catalyst 15
+- **Swift concurrency**: async/await, Task, actor, @MainActor
+- Early returns, guard statements, single responsibility per type/extension
+- Value types over reference types, composition over inheritance
+- Dependency injection over singletons
+- Avoid protocol-oriented design unless necessary
+- Split files frequently — keep files small and focused (~40-100 lines typical)
+- Don't extract methods unnecessarily — avoid premature abstraction
+
+## Shell Script Style
+
+- Failure handling: `set -euo pipefail` in every script
+- Two shebang/prefix conventions exist, by lineage: the build and release
+  pipeline (`build.sh`, `Script/build*.sh`, `merge-xcframework.sh`,
+  `test*.sh`, `verify-*.sh`) is `#!/bin/bash` with `[*]` progress and `[!]`
+  failure; the repo-maintenance scripts (`apply-patches.sh`,
+  `generate-themes.sh`, `audit-releases.sh`) are `#!/bin/zsh` with `[+]`
+  success and `[-]` failure. Match the file you are editing; use zsh and
+  `[+]`/`[-]` for a new standalone script
+- Scripts `cd "$(dirname "$0")/.."` to the repo root first; most then
+  refuse to run unless the `.root` marker file is there
+- Minimal comments, no color output, assume tools available
+- Don't add if-checks when pipefail handles failures
+
+## GhosttyKit Design Requirements
+
+### Wrapper Design
+
+- GhosttyTerminal must expose **all** functionality from `ghostty.h`
+- Clean Swift APIs mapping to C API: config, app lifecycle, surfaces, input, clipboard, inspector, splits, mouse, IME, text selection
+- Proper Swift patterns: enums for C enums, structs for C structs, closures for callbacks
+- Known gaps today: the inspector is compiled out of the shipped library
+  (`Patches/ghostty/0007-disable-inspector.sh`), so `ghostty_inspector_*`
+  and `ghostty_surface_inspector` are deliberately unbound; the
+  `ghostty_surface_split*` family, `ghostty_app_key*`,
+  `ghostty_config_load_cli_args` / `ghostty_config_load_default_files` /
+  `ghostty_config_load_recursive_files` (the controller only calls
+  `ghostty_config_load_file` on its rendered config; `ghostty_config_get`
+  is bound for `background` alone — `TerminalController.backgroundColor`),
+  and `ghostty_surface_quicklook_font` have no Swift wrapper yet
+
+### Example App Requirements
+
+- Two apps: `Example/GhosttyTerminalApp` (macOS 13+, AppKit,
+  `Entitlement.entitlements` = app-sandbox + user-selected read-only) and
+  `Example/MobileGhosttyApp` (iOS 16+, iPhone and iPad, Catalyst enabled,
+  sandboxed by the platform); each has a `*UITests` target, and ui-tests.yml
+  runs them on PRs as four jobs (iPhone and iPad simulators, Mac Catalyst,
+  macOS AppKit). The simulator jobs run `Script/test-ui-simulator.sh
+  <iPhone|iPad> <result-prefix>` — run the same script locally. It creates a
+  throwaway simulator and pins its settings first (English, the US QWERTY
+  keyboard alone, no autocorrection, prediction, smart punctuation or
+  slide-to-type tip; and "Paste from Other Apps" allowed through the
+  simulator's TCC database, since the paste prompt is a remote alert XCTest
+  cannot tap), because a Chinese host or a Pinyin keyboard changes
+  the keys and menu titles the tests look for; the tests also launch the
+  app with `-AppleLanguages (en)`. It runs the suite with inline selection
+  off (`LIBGHOSTTY_INLINE_SELECTION=0`, which launches the app with
+  `--no-inline-selection`), then on, then each test that presses XCTest's hardware keyboard
+  (`HARDWARE_KEY_TESTS`) alone on a fresh boot: after one hardware key
+  press the software keyboard stays hidden for the rest of the boot, and
+  every later software-keyboard test fails. A new test that calls
+  `typeKey` belongs in that list. Long presses use `longPressDuration` (1.2 s): at 0.8 s, so close to the
+  recognizer's 0.7 s, a loaded iPad runner ended one as a single tap. An
+  iPad simulator can start with only the accessory bar up, as if a hardware
+  keyboard were attached, until XCTest first types; `requireSoftwareKeyboard`
+  types a space and deletes it to bring the keys up, because a tap toggles
+  the focused terminal's keyboard away. On the Mac (AppKit and Catalyst) a
+  drag is `click(forDuration:thenDragTo:)`: since Xcode 27,
+  `press(forDuration:thenDragTo:)` plays a touch digitizer gesture there, so
+  it resizes no window and selects nothing. iOS touch drags keep `press`.
+  Whether the AppKit app hid is asked of `NSRunningApplication.isHidden`,
+  not `isHittable`: a hidden app's hit test lands on the app behind it, and
+  with another terminal there XCTest fails resolving the hit
+- Apps run in **App Sandbox** (`ENABLE_APP_SANDBOX = YES` in both projects)
+  — must NOT spawn subprocesses (non-negotiable)
+- Use simulated terminal IO with the real GhosttyTerminal surface/view layer:
+  both apps drive ShellCraftKit's `defaultSandboxShell` through a
+  `ShellSession` and hand `backend: .inMemory(shellSession.terminalSession)`
+  to the surface, which the controller maps to
+  `GHOSTTY_SURFACE_IO_BACKEND_HOST_MANAGED`; never `.exec`, and never
+  disable the sandbox for a PTY workaround
+- Keep the simulated shell in ShellCraftKit, separate from the
+  GhosttyTerminal integration in the view controllers

@@ -1,0 +1,780 @@
+/*
+ * The app frame around the views: the main area's place in the window, its title bar (session tabs,
+ * new session, split, tool panel), each terminal pane's head, the board sheet that slides from the
+ * sidebar's edge, the 任务 page, and the status bar across the window's bottom. Colours are the
+ * app's --mac-* tokens (with the newer ones falling back to existing ones).
+ */
+.hub-layout > :is(.workspace, .plugin-workspace, .tasks-page, .bot-workspace, .daily-chat-workspace) {
+  grid-row: 1;
+  grid-column: 3;
+  height: 100%;
+  min-height: 0;
+}
+
+.hub-layout > .daily-chat-workspace:not([hidden]) {
+  display: flex;
+  min-width: 0;
+}
+
+.daily-chat-workspace > .daily-chat {
+  flex: 1;
+}
+
+.tasks-page {
+  display: grid;
+  min-width: 0;
+  grid-template-rows: 42px minmax(0, 1fr);
+  overflow: hidden;
+  background: var(--mac-window);
+}
+
+.tasks-page[hidden] {
+  display: none;
+}
+
+.hub-layout > .plugin-workspace {
+  grid-template-rows: 42px minmax(0, 1fr);
+}
+
+/* Title bar of every main-area page */
+.workspace__titlebar {
+  z-index: 5;
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px 0 10px;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-window);
+  -webkit-app-region: drag;
+  transition: padding-left 220ms var(--ease-out);
+}
+
+.hub-layout--sidebar-hidden .workspace__titlebar {
+  padding-left: 84px;
+}
+
+.workspace__titlebar button {
+  font: inherit;
+  -webkit-app-region: no-drag;
+}
+
+.workspace__titlebar :focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.workspace__sidebar-toggle,
+.workspace__titlebar-button {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  color: var(--mac-secondary);
+  background: transparent;
+  -webkit-app-region: no-drag;
+}
+
+.workspace__sidebar-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.workspace__sidebar-toggle:hover,
+.workspace__titlebar-button:hover:not(:disabled),
+.workspace__titlebar-button--on {
+  color: var(--mac-text);
+  background: var(--mac-hover, var(--mac-control));
+}
+
+.workspace__titlebar-button:disabled {
+  opacity: 0.4;
+}
+
+.workspace__titlebar-spacer {
+  flex: 1;
+}
+
+.page-title {
+  overflow: hidden;
+  margin-left: 4px;
+  color: var(--mac-text);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.page-title__count {
+  color: var(--mac-tertiary);
+  font-size: 12px;
+}
+
+/* Session tabs */
+.workspace__tabs {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.workspace__tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.workspace-tab {
+  display: flex;
+  max-width: 240px;
+  height: 30px;
+  flex: 0 1 auto;
+  min-width: 0;
+  align-items: center;
+  padding: 0 4px 0 0;
+  border-radius: 8px;
+  color: var(--mac-secondary);
+  -webkit-app-region: no-drag;
+}
+
+.workspace-tab:hover {
+  background: var(--mac-hover, var(--mac-control));
+}
+
+.workspace-tab--active,
+.workspace-tab--active:hover {
+  color: var(--mac-text);
+  background: var(--mac-fill, var(--mac-control));
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong, var(--mac-separator));
+}
+
+.workspace-tab__main {
+  display: flex;
+  min-width: 0;
+  height: 100%;
+  align-items: center;
+  gap: 7px;
+  padding: 0 4px 0 7px;
+  border: 0;
+  border-radius: 8px;
+  color: inherit;
+  background: transparent;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.workspace-tab__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.workspace-tab__split {
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--mac-tertiary);
+  background: var(--mac-control);
+  font-size: 10.5px;
+}
+
+.workspace-tab__waiting {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--mac-orange);
+}
+
+.workspace-tab__close {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 5px;
+  color: var(--mac-tertiary);
+  background: transparent;
+  opacity: 0;
+}
+
+.workspace-tab:hover .workspace-tab__close,
+.workspace-tab--active .workspace-tab__close,
+.workspace-tab__close:focus-visible {
+  opacity: 1;
+}
+
+.workspace-tab__close:hover {
+  color: var(--mac-text);
+  background: var(--mac-control-hover);
+}
+
+/* A terminal pane's head: session, host, directory, linked task, then its actions. */
+.terminal-workspace > header.pane-head {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 0 6px 0 10px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.terminal-workspace > header.pane-head .pane-head__name {
+  overflow: hidden;
+  flex: 0 1 auto;
+  min-width: 40px;
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+}
+
+.terminal-workspace > header.pane-head .pane-head__host {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  color: var(--mac-tertiary);
+  font: 500 11px/1 var(--mac-mono);
+}
+
+.terminal-workspace > header.pane-head .pane-head__path {
+  overflow: hidden;
+  min-width: 0;
+  flex: 0 1 auto;
+  color: var(--mac-tertiary);
+  font: 11.5px var(--mac-mono);
+  text-overflow: ellipsis;
+}
+
+.pane-head__spacer {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.terminal-workspace > header.pane-head .pane-head__task {
+  display: inline-flex;
+  max-width: 220px;
+  height: 22px;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--mac-secondary);
+  background: var(--mac-fill, var(--mac-control));
+  font-size: 11.5px;
+}
+
+.pane-head__task i {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 2px;
+  background: var(--mac-tertiary);
+}
+
+.terminal-workspace > header.pane-head small {
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+.terminal-workspace > header.pane-head .terminal-workspace__pane-actions {
+  flex: 0 0 auto;
+}
+
+.terminal-workspace > header.pane-head .terminal-workspace__pane-actions small {
+  margin-right: 4px;
+}
+
+/* The board: a sheet over the main area, sliding out from the sidebar's edge. */
+.board-sheet {
+  position: absolute;
+  z-index: 9;
+  top: 0;
+  right: 0;
+  bottom: 26px;
+  left: calc(var(--sidebar-width, 290px) + 1px);
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+  background: var(--mac-panel, var(--mac-window));
+  box-shadow: inset 1px 0 0 var(--mac-separator), 14px 0 40px rgba(0, 0, 0, 0.12);
+  animation: board-sheet-in 340ms var(--ease-out);
+}
+
+.hub-layout--sidebar-hidden .board-sheet {
+  left: 0;
+}
+
+[data-presence="closing"] .board-sheet {
+  animation: board-sheet-out 200ms var(--ease-out) both;
+}
+
+@keyframes board-sheet-in {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+@keyframes board-sheet-out {
+  to {
+    clip-path: inset(0 100% 0 0);
+  }
+}
+
+.workspace-board-sheet > .wb-root {
+  min-height: 0;
+}
+
+/* The 任务 page */
+.page-scroll {
+  min-height: 0;
+  overflow: auto;
+}
+
+.page-inner {
+  max-width: 940px;
+  margin: 0 auto;
+  padding: 28px 36px 60px;
+}
+
+.page-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 18px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.page-heading > div {
+  flex: 1;
+}
+
+.page-heading h1 {
+  margin: 0;
+  color: var(--mac-text);
+  font-size: 22px;
+  font-weight: 650;
+}
+
+.page-heading p {
+  margin: 5px 0 0;
+  color: var(--mac-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.page-button {
+  display: inline-flex;
+  height: 30px;
+  align-items: center;
+  gap: 7px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--mac-text);
+  background: var(--mac-elevated);
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong, var(--mac-field-border));
+  font: 550 12.5px var(--mac-font);
+}
+
+.page-button:hover {
+  background: var(--mac-control-hover);
+}
+
+.page-button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong, var(--mac-field-border)), var(--mac-focus-ring);
+}
+
+.page-filter {
+  display: flex;
+  width: min(340px, 100%);
+  height: 32px;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--mac-tertiary);
+  background: var(--mac-elevated);
+  box-shadow: inset 0 0 0 1px var(--mac-field-border);
+}
+
+.page-filter:focus-within {
+  box-shadow: inset 0 0 0 1px var(--mac-accent-strong, var(--mac-accent)), var(--mac-focus-ring);
+}
+
+.page-filter input {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  outline: 0;
+  color: var(--mac-text);
+  background: transparent;
+  font: 13px var(--mac-font);
+}
+
+.page-empty {
+  color: var(--mac-tertiary);
+  font-size: 13px;
+}
+
+.task-list {
+  margin-bottom: 16px;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--mac-elevated);
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+}
+
+.task-list__stage {
+  display: flex;
+  height: 40px;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-text);
+  background: var(--mac-fill, var(--mac-control));
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.task-list__stage i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.task-list__stage small {
+  color: var(--mac-tertiary);
+  font-weight: 400;
+}
+
+.task-list__row {
+  display: grid;
+  width: 100%;
+  min-height: 44px;
+  grid-template-columns: 4px minmax(0, 1fr) minmax(0, 190px) 110px 72px;
+  align-items: center;
+  gap: 14px;
+  padding: 6px 14px 6px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-text);
+  background: transparent;
+  font: 13px var(--mac-font);
+  text-align: left;
+}
+
+.task-list__row:last-child {
+  border-bottom: 0;
+}
+
+.task-list__row:hover {
+  background: var(--mac-hover, var(--mac-control));
+}
+
+.task-list__row:focus-visible {
+  outline: none;
+  box-shadow: inset var(--mac-focus-ring);
+}
+
+.task-list__priority {
+  width: 3px;
+  height: 18px;
+  border-radius: 2px;
+  background: var(--mac-separator);
+}
+
+.task-list__priority--high {
+  background: var(--mac-danger);
+}
+
+.task-list__priority--medium {
+  background: var(--mac-orange);
+}
+
+.task-list__title {
+  overflow: hidden;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-list__row--done .task-list__title {
+  color: var(--mac-tertiary);
+  text-decoration: line-through;
+}
+
+.task-list__session {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.task-list__session > span:not(.agent-glyph) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-list__session small {
+  color: var(--mac-tertiary);
+  font: 11px var(--mac-mono);
+}
+
+.task-list__progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-list__bar {
+  height: 4px;
+  flex: 1;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--mac-control);
+}
+
+.task-list__bar i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--mac-accent);
+}
+
+.task-list__updated {
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  text-align: right;
+}
+
+/* The status bar across the window's bottom */
+.status-bar {
+  position: relative;
+  z-index: 12;
+  display: flex;
+  min-width: 0;
+  height: 26px;
+  grid-row: 2;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px;
+  overflow: hidden;
+  border-top: 1px solid var(--mac-separator);
+  color: var(--mac-secondary);
+  background: var(--mac-panel, var(--mac-window));
+  font: 11.5px var(--mac-font);
+  white-space: nowrap;
+}
+
+.status-bar__item {
+  display: inline-flex;
+  height: 21px;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--mac-secondary);
+  background: transparent;
+  font: inherit;
+}
+
+button.status-bar__item:hover:not(:disabled) {
+  color: var(--mac-text);
+  background: var(--mac-hover, var(--mac-control));
+}
+
+button.status-bar__item:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.status-bar__item .agent-glyph {
+  width: 15px;
+  height: 15px;
+}
+
+/* Additional catalog agent glyph variants */
+.agent-glyph--antigravity {
+  color: var(--mac-purple, #bf8cff);
+  background: color-mix(in srgb, var(--mac-purple, #bf8cff) 15%, transparent);
+}
+
+.agent-glyph--cursor {
+  color: color-mix(in srgb, var(--mac-accent) 60%, var(--mac-blue));
+  background: color-mix(in srgb, color-mix(in srgb, var(--mac-accent) 60%, var(--mac-blue)) 15%, transparent);
+}
+
+.agent-glyph--gemini {
+  color: var(--mac-blue);
+  background: var(--mac-blue-soft, color-mix(in srgb, var(--mac-blue) 15%, transparent));
+}
+
+.status-bar__agents {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 2px;
+}
+
+.status-bar__agent--active {
+  color: var(--mac-text);
+  background: var(--mac-selection);
+}
+
+.status-bar__agent--none,
+.status-bar__agent--unknown {
+  opacity: 0.6;
+}
+
+.status-bar__agent--more {
+  padding: 0 5px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-bar__quota-pill {
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+.status-bar__quota-pill--ok {
+  color: var(--mac-accent-text, var(--mac-accent));
+  background: var(--mac-accent-soft);
+}
+
+.status-bar__quota-pill--warn {
+  color: var(--mac-orange-text, var(--mac-orange));
+  background: var(--mac-orange-soft);
+}
+
+.status-bar__quota-pill--danger {
+  color: var(--mac-danger-text, var(--mac-danger));
+  background: var(--mac-danger-soft);
+}
+
+.status-bar__item--warn,
+button.status-bar__item--warn:hover:not(:disabled) {
+  color: var(--mac-orange-text, color-mix(in srgb, var(--mac-orange) 82%, var(--mac-text)));
+}
+
+.status-bar__icon--spinning svg {
+  animation: status-bar-spin 0.9s linear infinite;
+}
+
+@keyframes status-bar-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.status-bar__spacer {
+  flex: 1;
+}
+
+.status-bar__separator {
+  width: 1px;
+  height: 12px;
+  margin: 0 4px;
+  background: var(--mac-separator);
+}
+
+.status-bar__core i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mac-accent);
+}
+
+.status-bar__core--error i {
+  background: var(--mac-danger);
+}
+
+.status-bar__pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mac-orange);
+  animation: status-bar-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes status-bar-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* Skins paint the frame's panels like the rest of the chrome. */
+.hub-layout[data-skin] :is(.workspace__titlebar, .status-bar, .tasks-page) {
+  /* On the skin's panel colour, text inside follows the skin rather than the theme. */
+  --mac-text: var(--skin-text);
+  --mac-secondary: var(--skin-muted);
+  --mac-tertiary: var(--skin-muted);
+  border-color: var(--skin-border);
+  color: var(--skin-text);
+  background: var(--skin-panel);
+  backdrop-filter: blur(var(--skin-blur));
+}
+
+.hub-layout[data-skin] .board-sheet {
+  background: var(--skin-base);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace__titlebar {
+    transition: none;
+  }
+
+  .board-sheet,
+  [data-presence="closing"] .board-sheet {
+    animation: none;
+  }
+
+  .status-bar__icon--spinning svg,
+  .status-bar__pulse {
+    animation: none;
+  }
+}
+
+/* The session button has a fixed height. Its parent still owns swipe and drop indicators. */
+.sidebar-session-shell > .sidebar-session {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 28px;
+}

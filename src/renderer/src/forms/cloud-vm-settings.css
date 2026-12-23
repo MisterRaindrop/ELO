@@ -1,0 +1,290 @@
+/* Styles for Cloud VM / DevContainer recipes & Agent Auto-Hibernation settings panels. */
+
+.cloud-vm-section,
+.hibernation-section {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cloud-vm-recipes {
+  display: grid;
+  gap: 8px;
+}
+
+.cloud-vm-recipe-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--settings-radius-md, 10px);
+  background: var(--settings-fill, rgba(127, 127, 127, 0.08));
+  box-shadow: inset 0 0 0 1px var(--settings-line, rgba(127, 127, 127, 0.18));
+}
+
+.cloud-vm-recipe-card--selected {
+  box-shadow: inset 0 0 0 1.5px var(--mac-accent, #0a84ff);
+}
+
+.cloud-vm-recipe-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cloud-vm-recipe-card__title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cloud-vm-recipe-card__title strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cloud-vm-recipe-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cloud-vm-recipe-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.cloud-vm-template-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cloud-vm-template-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--mac-text);
+  background: var(--mac-control, rgba(127, 127, 127, 0.14));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.cloud-vm-template-btn:hover {
+  background: var(--mac-control-hover, rgba(127, 127, 127, 0.22));
+}
+
+.cloud-vm-template-btn[aria-pressed="true"] {
+  color: #fff;
+  background: var(--mac-accent, #0a84ff);
+}
+
+.cloud-vm-lifecycle-grid {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cloud-vm-lifecycle-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--settings-radius-sm, 7px);
+  background: var(--settings-fill, rgba(127, 127, 127, 0.08));
+  font-size: 12px;
+}
+
+.cloud-vm-lifecycle-row__phase {
+  color: var(--mac-secondary);
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: lowercase;
+}
+
+.cloud-vm-lifecycle-row__cmd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--mac-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--mac-text);
+}
+
+.cloud-vm-lifecycle-row__missing {
+  color: var(--mac-tertiary);
+  font-style: italic;
+}
+
+.cloud-vm-snippet {
+  display: grid;
+  gap: 8px;
+}
+
+.cloud-vm-snippet__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cloud-vm-snippet__pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 260px;
+  overflow: auto;
+  border-radius: var(--settings-radius-md, 10px);
+  background: var(--settings-fill, rgba(127, 127, 127, 0.08));
+  box-shadow: inset 0 0 0 1px var(--settings-line, rgba(127, 127, 127, 0.18));
+  font-family: var(--mac-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre;
+  color: var(--mac-text);
+}
+
+.cloud-vm-doctor {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--settings-radius-md, 10px);
+  background: var(--settings-fill, rgba(127, 127, 127, 0.08));
+  box-shadow: inset 0 0 0 1px var(--settings-line, rgba(127, 127, 127, 0.18));
+}
+
+.cloud-vm-doctor__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.cloud-vm-doctor__list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cloud-vm-doctor__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.cloud-vm-doctor__check {
+  font-family: var(--mac-mono);
+  font-weight: 600;
+}
+
+.cloud-vm-doctor__msg {
+  color: var(--mac-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* Agent Auto-Hibernation settings */
+.hibernation-idle-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.hibernation-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hibernation-preset-chip {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  color: var(--mac-text);
+  background: var(--mac-control, rgba(127, 127, 127, 0.14));
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.hibernation-preset-chip:hover:not(:disabled) {
+  background: var(--mac-control-hover, rgba(127, 127, 127, 0.22));
+}
+
+.hibernation-preset-chip[aria-pressed="true"] {
+  color: #fff;
+  background: var(--mac-accent, #0a84ff);
+}
+
+.hibernation-preset-chip:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.hibernation-guards {
+  display: grid;
+  gap: 8px;
+}
+
+.hibernation-guards__list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+@media (max-width: 720px) {
+  .hibernation-guards__list {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hibernation-guard-item {
+  display: grid;
+  gap: 2px;
+  padding: 9px 11px;
+  border-radius: var(--settings-radius-sm, 8px);
+  background: var(--settings-fill, rgba(127, 127, 127, 0.08));
+  box-shadow: inset 0 0 0 1px var(--settings-line, rgba(127, 127, 127, 0.16));
+  font-size: 12px;
+}
+
+.hibernation-guard-item strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mac-text);
+}
+
+.hibernation-guard-item span {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--mac-secondary);
+}

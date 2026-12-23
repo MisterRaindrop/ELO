@@ -1,0 +1,21 @@
+{
+  "comment": "Node that runs the Moshi daemon on remote Linux hosts. Hashes from https://nodejs.org/dist/v24.22.3/SHASUMS256.txt; change all of them together.",
+  "version": "24.22.3",
+  "napi": 8,
+  "glibcFloor": "2.28",
+  "glibcxxFloor": "3.4.25",
+  "headers": {
+    "file": "node-v24.22.3-headers.tar.gz",
+    "sha256": "bc93bde109befc916a62348caae708a48f9550150d786398fea2d773607c18da"
+  },
+  "linux": {
+    "x64": {
+      "file": "node-v24.22.3-linux-x64.tar.gz",
+      "sha256": "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2"
+    },
+    "arm64": {
+      "file": "node-v24.22.3-linux-arm64.tar.gz",
+      "sha256": "261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8"
+    }
+  }
+}

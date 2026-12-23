@@ -1,0 +1,1197 @@
+pub use terminal_host::init_history;
+
+#[cfg(unix)]
+pub(crate) mod agent_relay;
+mod ephemeral;
+#[cfg(unix)]
+mod mcp_relay;
+mod router;
+mod screen;
+mod terminal_host;
+
+use crate::endpoint::{Paths, PeerStream};
+use crate::history::{Journal, owner::Claimant};
+use crate::protocol::{
+    self, EPHEMERAL_PTY_CAPABILITY, Hello, Identity, Request, SCREEN_CAPABILITY, VERSION, stream_v2,
+};
+use crate::session::HistoryBatch;
+use crate::session::{Session, process};
+use crate::transport::{Stream, event};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{self, BufReader};
+use std::net::Shutdown;
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
+
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+const TRANSPORT_LIMIT: usize = 256;
+const REQUEST_WORKERS: usize = 32;
+const PROCESS_WORKERS: usize = 3;
+const PROCESS_QUEUE: usize = 64;
+type ProcessJob = Box<dyn FnOnce() + Send>;
+
+fn process_workers() -> mpsc::SyncSender<ProcessJob> {
+    let (tx, rx) = mpsc::sync_channel::<ProcessJob>(PROCESS_QUEUE);
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..PROCESS_WORKERS {
+        let rx = Arc::clone(&rx);
+        if let Err(error) = std::thread::Builder::new()
+            .name("daemon-process-info".into())
+            .spawn(move || {
+                loop {
+                    // Release the receiver before doing any work. Dropping the server
+                    // closes the channel and wakes the waiting workers.
+                    let next = rx.lock().unwrap().recv();
+                    let Ok(job) = next else { break };
+                    job();
+                }
+            })
+        {
+            eprintln!("could not start processInfo worker: {error}");
+        }
+    }
+    tx
+}
+
+pub struct Config {
+    pub home: PathBuf,
+    pub runtime_argument: String,
+
+    pub shell: Option<String>,
+    pub terminal_env: BTreeMap<String, String>,
+    pub paths: Paths,
+    pub identity: Identity,
+    pub token: String,
+    pub restore: bool,
+    pub relay_only: bool,
+    pub adoption: Duration,
+    pub history_flush: Duration,
+    pub agent_check: Duration,
+}
+
+struct Client {
+    generation: u64,
+    leased: Arc<AtomicBool>,
+    control: PeerStream,
+    connection_generation: Option<String>,
+    authority: bool,
+    stream: Option<(u64, Arc<Stream>)>,
+    // False retains exit delivery while suspending PTY output until the next attach.
+    attached: HashMap<String, bool>,
+}
+
+struct State {
+    sessions: HashMap<String, Session>,
+    attached_counts: HashMap<String, usize>,
+    screens: HashMap<String, screen::ScreenState>,
+    screen_history: VecDeque<screen::HistorySnapshot>,
+    clients: HashMap<String, Client>,
+    mcp_connections: usize,
+    retired: bool,
+    displaced: bool,
+    adopted: bool,
+    idle_after_disconnect: bool,
+    idle_since: Option<Instant>,
+    had_connection: bool,
+    stopping: Option<(bool, Instant)>,
+}
+
+pub struct Server {
+    config: Config,
+    claimant: Claimant,
+    state: Mutex<State>,
+    recovery: Mutex<()>,
+    main_thread: std::thread::Thread,
+    next_socket: AtomicU64,
+    transports: AtomicUsize,
+    request_workers: AtomicUsize,
+    process_jobs: mpsc::SyncSender<ProcessJob>,
+    process_cache: process::InfoCache,
+    ephemeral: Arc<ephemeral::EphemeralHost>,
+    #[cfg(unix)]
+    mcp_relay: Arc<mcp_relay::McpRelay>,
+    #[cfg(unix)]
+    agent_relay: Option<Arc<agent_relay::AgentRelayHost>>,
+    started: Instant,
+}
+
+impl Server {
+    pub fn new(config: Config) -> Arc<Self> {
+        let claimant = Claimant {
+            pid: config.identity.pid,
+            nonce: config.identity.launch_nonce.clone(),
+            started_at_ms: config.identity.started_at_ms,
+        };
+        #[cfg(unix)]
+        let agent_relay = if config.relay_only {
+            None
+        } else {
+            match agent_relay::AgentRelayHost::start(&config.paths) {
+                Ok(host) => Some(host),
+                Err(error) => {
+                    eprintln!("agent relay start failed: {error}");
+                    None
+                }
+            }
+        };
+        Arc::new(Self {
+            #[cfg(unix)]
+            mcp_relay: mcp_relay::McpRelay::new(&config.paths, &config.identity),
+            #[cfg(unix)]
+            agent_relay,
+            config,
+            claimant,
+            recovery: Mutex::new(()),
+            main_thread: std::thread::current(),
+            next_socket: AtomicU64::new(1),
+            transports: AtomicUsize::new(0),
+            request_workers: AtomicUsize::new(0),
+            process_jobs: process_workers(),
+            process_cache: Default::default(),
+            ephemeral: Arc::default(),
+            started: Instant::now(),
+            state: Mutex::new(State {
+                sessions: HashMap::new(),
+                attached_counts: HashMap::new(),
+                screens: HashMap::new(),
+                screen_history: VecDeque::new(),
+                clients: HashMap::new(),
+                mcp_connections: 0,
+                retired: false,
+                displaced: false,
+                adopted: false,
+                idle_after_disconnect: false,
+                idle_since: None,
+                had_connection: false,
+                stopping: None,
+            }),
+        })
+    }
+
+    pub fn accept(self: &Arc<Self>, socket: PeerStream) {
+        if self.transports.fetch_add(1, Ordering::Relaxed) >= TRANSPORT_LIMIT {
+            self.transports.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let server = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name("daemon-connection".into())
+            .spawn(move || {
+                if let Err(error) = server.connection(socket)
+                    && error.kind() == io::ErrorKind::InvalidData
+                {
+                    eprintln!("daemon connection: {error}");
+                }
+                server.transports.fetch_sub(1, Ordering::Relaxed);
+            })
+            .is_err()
+        {
+            self.transports.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn connection(self: &Arc<Self>, mut socket: PeerStream) -> io::Result<()> {
+        socket.set_nonblocking(false)?;
+        socket.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+        socket.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+        let mut reader = BufReader::new(socket.try_clone()?);
+        let frame = match protocol::read_hello(&mut reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(()),
+            Err(error) if crate::transport::is_timeout(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let hello = serde_json::from_value::<Hello>(frame)
+            .ok()
+            .filter(|hello| hello.kind == "hello");
+        let rejected = match hello.as_ref() {
+            None => Some("Expected hello"),
+            Some(hello) if hello.version != f64::from(VERSION) => Some("Protocol version mismatch"),
+            Some(hello) if !protocol::token_matches(&hello.token, &self.config.token) => {
+                Some("Invalid token")
+            }
+            Some(hello)
+                if !matches!(hello.role.as_str(), "control" | "stream")
+                    && !(cfg!(unix) && hello.role == "mcp") =>
+            {
+                Some("Invalid role")
+            }
+            _ => None,
+        };
+        if let Some(error) = rejected {
+            return protocol::send(
+                &mut socket,
+                &json!({"type":"hello", "ok":false, "error":error}),
+            );
+        }
+        let hello = hello.unwrap();
+        let generation = self.next_socket.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap();
+        if state.stopping.is_some() {
+            drop(state);
+            return protocol::send(
+                &mut socket,
+                &json!({"type":"hello", "ok":false,
+                "error":"Daemon temporarily unavailable; reconnect", "retryable":true}),
+            );
+        }
+        let mut ready = json!({"type":"hello", "ok":true, "daemon":self.config.identity});
+        #[cfg(unix)]
+        if hello.role == "mcp" {
+            state.mcp_connections += 1;
+            drop(state);
+            ready["capabilities"] = json!([protocol::MCP_REVERSE_CAPABILITY]);
+            let result = protocol::send(&mut socket, &ready)
+                .and_then(|()| self.mcp_relay.upstream(generation, socket, reader));
+            self.state.lock().unwrap().mcp_connections -= 1;
+            return result;
+        }
+        let authority = hello
+            .capabilities
+            .iter()
+            .any(|cap| cap == SCREEN_CAPABILITY);
+        if authority {
+            ready["capabilities"] = json!([SCREEN_CAPABILITY]);
+        }
+        let id = hello.client_id;
+        if hello.role == "stream" {
+            let Some(client) = state.clients.get_mut(&id) else {
+                drop(state);
+                return protocol::send(
+                    &mut socket,
+                    &json!({"type":"hello", "ok":false, "error":"Stream before control"}),
+                );
+            };
+            if client.connection_generation != hello.connection_generation
+                || client.stream.is_some()
+            {
+                drop(state);
+                return protocol::send(
+                    &mut socket,
+                    &json!({"type":"hello", "ok":false, "error":"Stream does not match its control connection"}),
+                );
+            }
+            let binary = hello
+                .capabilities
+                .iter()
+                .any(|cap| cap == stream_v2::CAPABILITY);
+            let authority = authority && client.authority;
+            ready["capabilities"] = json!(
+                [
+                    (binary, stream_v2::CAPABILITY),
+                    (authority, SCREEN_CAPABILITY)
+                ]
+                .into_iter()
+                .filter_map(|(enabled, cap)| enabled.then_some(cap))
+                .collect::<Vec<_>>()
+            );
+            let stream = Arc::new(Stream::new(socket.try_clone()?, binary, authority));
+            let control_generation = client.generation;
+            client.stream = Some((generation, Arc::clone(&stream)));
+            state.adopted = true;
+            state.idle_after_disconnect = false;
+            drop(state);
+            let result = (|| {
+                protocol::send(&mut socket, &ready)?;
+                socket.set_read_timeout(None)?;
+                let watcher = Arc::clone(self);
+                let watcher_id = id.clone();
+                let inbound = Arc::clone(&stream);
+                std::thread::Builder::new()
+                    .name("daemon-stream-watch".into())
+                    .spawn(move || {
+                        if let Err(error) = read_stream(&mut reader, &inbound) {
+                            eprintln!("daemon stream: {error}");
+                        }
+                        watcher.disconnect(&watcher_id, control_generation, Some(generation));
+                    })?;
+                stream.write_loop()
+            })();
+            self.disconnect(&id, control_generation, Some(generation));
+            result
+        } else {
+            if !self.config.relay_only {
+                ready["capabilities"] = if authority {
+                    json!([SCREEN_CAPABILITY, EPHEMERAL_PTY_CAPABILITY])
+                } else {
+                    json!([EPHEMERAL_PTY_CAPABILITY])
+                };
+            }
+            let writer = Arc::new(Mutex::new(socket.try_clone()?));
+            let previous = state.clients.insert(
+                id.clone(),
+                Client {
+                    generation,
+                    leased: Arc::new(AtomicBool::new(true)),
+                    control: socket.try_clone()?,
+                    connection_generation: hello.connection_generation,
+                    authority,
+                    stream: None,
+                    attached: HashMap::new(),
+                },
+            );
+            if let Some(previous) = &previous {
+                for session in previous.attached.keys() {
+                    state.remove_attachment(session);
+                }
+            }
+            state.had_connection = true;
+            drop(state);
+            if let Some(previous) = previous {
+                self.close_client(previous, false);
+            }
+            let result = (|| {
+                protocol::send(&mut *writer.lock().unwrap(), &ready)?;
+                socket.set_read_timeout(None)?;
+                self.control_loop(&id, generation, &writer, &mut reader)
+            })();
+            self.disconnect(&id, generation, None);
+            result
+        }
+    }
+
+    fn control_loop(
+        self: &Arc<Self>,
+        client: &str,
+        generation: u64,
+        writer: &Arc<Mutex<PeerStream>>,
+        reader: &mut BufReader<PeerStream>,
+    ) -> io::Result<()> {
+        loop {
+            let frame = match protocol::read_frame(reader) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(()),
+                Err(e)
+                    if e.kind() == io::ErrorKind::InvalidData
+                        && e.to_string() != "NDJSON line too long" =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let request: Request = serde_json::from_value(frame).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid control request")
+            })?;
+            if ephemeral::handles(&request.method) && !self.config.relay_only {
+                let result = self.ephemeral_request(client, generation, &request, writer);
+                let (result, output) = match result {
+                    Ok((payload, output)) => (Ok(payload), output),
+                    Err(error) => (Err(error), None),
+                };
+                let response = respond(writer, &request.id, result);
+                if let Some(output) = output {
+                    output.send();
+                }
+                response?;
+                continue;
+            }
+            let notify = request.id.starts_with("notify_");
+            if notify && !matches!(request.method.as_str(), "write" | "resize") {
+                continue;
+            }
+            if request.method == "processInfo" && !self.config.relay_only {
+                if let Err(error) = self.queue_process_info(client, generation, &request, writer) {
+                    respond(writer, &request.id, Err(error))?;
+                }
+                continue;
+            }
+            if !self.config.relay_only
+                && matches!(request.method.as_str(), "guardedWrite" | "restoreOrphans")
+            {
+                if self.request_workers.fetch_add(1, Ordering::Relaxed) >= REQUEST_WORKERS {
+                    self.request_workers.fetch_sub(1, Ordering::Relaxed);
+                    respond(
+                        writer,
+                        &request.id,
+                        Err(protocol::Error::coded("Daemon is busy", "EBUSY")),
+                    )?;
+                    continue;
+                }
+                let server = Arc::clone(self);
+                let client = client.to_owned();
+                let writer = Arc::clone(writer);
+                if std::thread::Builder::new()
+                    .name("daemon-request".into())
+                    .spawn(move || {
+                        let result = server.route(&client, generation, &request);
+                        let _ = respond(&writer, &request.id, result);
+                        server.request_workers.fetch_sub(1, Ordering::Relaxed);
+                    })
+                    .is_err()
+                {
+                    self.request_workers.fetch_sub(1, Ordering::Relaxed);
+                    return Err(io::Error::other("could not start request worker"));
+                }
+            } else {
+                let result = self.route(client, generation, &request);
+                let shutdown = if request.method == "shutdown" && result.is_ok() {
+                    Some(
+                        request
+                            .payload
+                            .as_ref()
+                            .is_some_and(|payload| payload["killTerminals"] == true),
+                    )
+                } else {
+                    None
+                };
+                let response = if notify {
+                    Ok(())
+                } else {
+                    respond(writer, &request.id, result)
+                };
+                if let Some(kill) = shutdown {
+                    self.stop(kill);
+                }
+                response?;
+            }
+        }
+    }
+
+    fn ephemeral_request(
+        &self,
+        id: &str,
+        generation: u64,
+        request: &Request,
+        writer: &Arc<Mutex<PeerStream>>,
+    ) -> protocol::Result<(Value, Option<ephemeral::StartOutput>)> {
+        let state = self.state.lock().unwrap();
+        let client = state
+            .clients
+            .get(id)
+            .filter(|client| client.generation == generation && state.stopping.is_none())
+            .ok_or_else(|| {
+                protocol::Error::coded("Ephemeral owner connection is closing", "EPTYCLOSED")
+            })?;
+        let leased = Arc::clone(&client.leased);
+        let create = request.method == "ephemeral_create";
+        let accepting = state.accepting();
+        drop(state);
+        if create {
+            self.ephemeral.create(
+                id,
+                generation,
+                &leased,
+                accepting,
+                request.payload.as_ref().unwrap_or(&Value::Null),
+                writer,
+            )
+        } else {
+            self.ephemeral
+                .request(generation, &leased, request)
+                .map(|result| (result, None))
+        }
+    }
+
+    fn disconnect(&self, id: &str, generation: u64, stream: Option<u64>) {
+        let mut state = self.state.lock().unwrap();
+        if state.clients.get(id).is_some_and(|client| {
+            client.generation == generation
+                && stream.is_none_or(|generation| {
+                    client
+                        .stream
+                        .as_ref()
+                        .is_some_and(|(seq, _)| *seq == generation)
+                })
+        }) {
+            let client = state.clients.remove(id).unwrap();
+            state
+                .screen_history
+                .retain(|page| page.generation != generation);
+            for session in client.attached.keys() {
+                state.remove_attachment(session);
+            }
+            if client.stream.is_some()
+                && !state.clients.values().any(|other| other.stream.is_some())
+            {
+                state.idle_after_disconnect = state.adopted;
+            }
+            drop(state);
+            self.close_client(client, false);
+        }
+    }
+
+    pub fn displace(&self) {
+        self.state.lock().unwrap().displaced = true;
+    }
+
+    // Always acquire this writer *outside* state. Creation, periodic flush,
+    // shutdown and PTY exit can race, but only for the same terminal.
+    fn flush_history(&self, id: &str) {
+        let writer = {
+            let state = self.state.lock().unwrap();
+            let Some(session) = state.sessions.get(id).filter(|s| s.history_dirty()) else {
+                return;
+            };
+            Arc::clone(&session.journal)
+        };
+        let mut journal = writer.lock().unwrap();
+        if let Err(error) = self.write_history(id, &writer, &mut journal) {
+            eprintln!("flush terminal {id}: {error}");
+        }
+    }
+
+    fn write_history(
+        &self,
+        id: &str,
+        writer: &Arc<Mutex<Option<Journal>>>,
+        journal: &mut Option<Journal>,
+    ) -> io::Result<()> {
+        let mut force = false;
+        let mut lines = usize::MAX;
+        loop {
+            let (batch, dir, claim) = {
+                let mut state = self.state.lock().unwrap();
+                let Some(session) = state
+                    .sessions
+                    .get_mut(id)
+                    .filter(|s| Arc::ptr_eq(&s.journal, writer))
+                else {
+                    return Ok(());
+                };
+                let Some(batch) = session.take_history(force, lines) else {
+                    return Ok(());
+                };
+                (batch, session.dir.clone(), session.claim.clone())
+            };
+            if claim.is_some_and(|claim| !claim.holds()) {
+                return Ok(());
+            }
+            force = true;
+            let snapshot = match batch {
+                HistoryBatch::Append(records) => {
+                    if journal.as_mut().is_some_and(|j| j.append(&records).is_ok()) {
+                        return Ok(());
+                    }
+                    // A full or damaged log requires a fresh snapshot. Include
+                    // any bytes received since we took the failed batch.
+                    continue;
+                }
+                HistoryBatch::Checkpoint(export) => export(),
+            };
+            let at = protocol::timestamp();
+            let result = match journal.as_ref() {
+                Some(active) => active.rotate(snapshot, at),
+                None => Journal::checkpoint(&dir, snapshot, at),
+            };
+            match result {
+                Ok(next) => {
+                    *journal = Some(next);
+                    return Ok(());
+                }
+                Err(error)
+                    if error.to_string() == "checkpoint exceeds Node history byte limit"
+                        && lines > 0 =>
+                {
+                    lines = if lines == usize::MAX { 5000 } else { lines / 2 };
+                }
+                Err(error) => {
+                    // Rename may have succeeded before fsync failed. Reconcile
+                    // the disk generation and retry a full snapshot next time.
+                    *journal = None;
+                    if let Some(session) = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .sessions
+                        .get_mut(id)
+                        .filter(|s| Arc::ptr_eq(&s.journal, writer))
+                    {
+                        session.retry_checkpoint();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn flush_all(&self) {
+        let ids: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .filter(|s| s.history_dirty())
+            .map(|s| s.id.clone())
+            .collect();
+        for id in ids {
+            self.flush_history(&id);
+        }
+    }
+
+    pub fn stop(&self, kill: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.stopping.is_some() {
+            return;
+        }
+        state.stopping = Some((kill, Instant::now() + Duration::from_secs(5)));
+        self.main_thread.unpark();
+        self.ephemeral.stop();
+        if !kill {
+            drop(state);
+            self.flush_all();
+            state = self.state.lock().unwrap();
+        }
+        for session in state.sessions.values_mut() {
+            if kill {
+                if let Err(error) = terminal_host::end_history(session, None) {
+                    eprintln!("mark terminal {} ended: {error}", session.id);
+                }
+            }
+            session.kill();
+        }
+    }
+
+    pub fn tick(&self, flush: bool, check_agents: bool) -> bool {
+        #[cfg(unix)]
+        self.mcp_relay.tick();
+        // Tick the isolated Agent Relay outside `self.state` so relay lock contention can never
+        // stall terminal PTY operations.
+        #[cfg(unix)]
+        let agent_relay_idle = self
+            .agent_relay
+            .as_ref()
+            .is_none_or(|host| host.tick(Instant::now()));
+        #[cfg(not(unix))]
+        let agent_relay_idle = true;
+        if flush && self.state.lock().unwrap().stopping.is_none() {
+            self.flush_all();
+        }
+        let mut state = self.state.lock().unwrap();
+        let probes: Vec<_> = if state.stopping.is_none() {
+            state
+                .sessions
+                .values()
+                .filter(|session| session.killing.is_none())
+                .filter_map(|session| {
+                    let (seq, pid) = session.resume_probe()?;
+                    Some((session.id.clone(), session.identity.clone(), seq, pid))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut shell_prompts = HashMap::new();
+        if !probes.is_empty() {
+            drop(state);
+            for (id, identity, seq, pid) in probes {
+                if process::is_shell(&process::process_name(pid)) {
+                    shell_prompts.insert(id, (identity, seq));
+                }
+            }
+            state = self.state.lock().unwrap();
+        }
+        let now = Instant::now();
+        let ephemeral_idle = self.ephemeral.tick(now);
+        let stopping = state.stopping;
+        let mut roster_changes = Vec::new();
+        for session in state.sessions.values_mut() {
+            if !session.escalated && session.killing.is_some_and(|deadline| now >= deadline) {
+                session.pty.signal(crate::session::FORCE_KILL);
+                session.escalated = true;
+            }
+            if stopping.is_none() && session.killing.is_none() {
+                let shell_at = shell_prompts
+                    .get(&session.id)
+                    .filter(|(identity, _)| *identity == session.identity)
+                    .map(|(_, seq)| *seq);
+                session.tick_resume(&self.config.home, &self.claimant, shell_at);
+                if check_agents && session.check_agent(&self.config.home, true) {
+                    roster_changes.push(session.id.clone());
+                }
+            }
+        }
+        for id in roster_changes {
+            state.broadcast_roster(&id);
+        }
+        if let Some((_, deadline)) = stopping {
+            if now >= deadline {
+                for session in state.sessions.values() {
+                    session.pty.signal(crate::session::FORCE_KILL);
+                }
+                return true;
+            }
+            return state.sessions.is_empty()
+                && ephemeral_idle
+                && agent_relay_idle
+                && state.streams_drained();
+        }
+        let idle = state.sessions.is_empty()
+            && ephemeral_idle
+            && agent_relay_idle
+            && (state.retired
+                || state.displaced
+                || state.idle_after_disconnect && self.transports.load(Ordering::Relaxed) == 0
+                || !state.had_connection
+                    && state.mcp_connections == 0
+                    && self.started.elapsed() >= self.config.adoption);
+        if idle {
+            let since = *state.idle_since.get_or_insert(now);
+            return since.elapsed() > Duration::from_millis(250) && state.streams_drained()
+                || since.elapsed() >= Duration::from_secs(2);
+        }
+        state.idle_since = None;
+        false
+    }
+
+    pub fn close(&self) {
+        #[cfg(unix)]
+        if let Some(host) = &self.agent_relay {
+            host.close();
+        }
+        #[cfg(unix)]
+        self.mcp_relay.close();
+        let clients = std::mem::take(&mut self.state.lock().unwrap().clients);
+        for (_, client) in clients {
+            self.close_client(client, true);
+        }
+    }
+
+    fn close_client(&self, client: Client, force: bool) {
+        let draining = self.ephemeral.revoke(client.generation, &client.leased);
+        client.close(force || !draining);
+    }
+}
+
+fn read_stream(reader: &mut BufReader<PeerStream>, stream: &Stream) -> io::Result<()> {
+    if !stream.binary {
+        return io::copy(reader, &mut io::sink()).map(|_| ());
+    }
+    while let Some(frame) = stream_v2::read(reader)? {
+        if frame.kind != stream_v2::Kind::CreditAck {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unexpected inbound stream frame",
+            ));
+        }
+        // Credit-based flow control is reserved for a future negotiation.
+    }
+    Ok(())
+}
+
+fn respond(
+    writer: &Mutex<PeerStream>,
+    id: &str,
+    result: protocol::Result<Value>,
+) -> io::Result<()> {
+    let value = match result {
+        Ok(payload) => json!({"id":id, "ok":true, "payload":payload}),
+        Err(error) => error.reply(id),
+    };
+    let line = protocol::encode(&value)
+        .or_else(|_| protocol::encode(&protocol::Error::new("NDJSON line too long").reply(id)))?;
+    use std::io::Write;
+    writer.lock().unwrap().write_all(&line)
+}
+
+impl Client {
+    fn close(self, force: bool) {
+        if let Some((_, stream)) = self.stream {
+            stream.close();
+        }
+        // Wake the reader and let an ephemeral worker drain to a half-closed
+        // peer. The worker holds the last writer until its exit event is sent.
+        let _ = self.control.shutdown(if force {
+            Shutdown::Both
+        } else {
+            Shutdown::Read
+        });
+    }
+}
+
+impl State {
+    fn accepting(&self) -> bool {
+        !self.retired && !self.displaced && self.stopping.is_none()
+    }
+
+    fn session(&self, id: &str) -> protocol::Result<&Session> {
+        self.sessions
+            .get(id)
+            .ok_or_else(|| protocol::Error::missing(id))
+    }
+
+    fn session_mut(&mut self, id: &str) -> protocol::Result<&mut Session> {
+        self.sessions
+            .get_mut(id)
+            .ok_or_else(|| protocol::Error::missing(id))
+    }
+
+    fn info(&self, session: &Session) -> Value {
+        session.info(
+            self.attached_counts
+                .get(&session.id)
+                .copied()
+                .unwrap_or_default(),
+        )
+    }
+
+    fn add_attachment(&mut self, id: &str) {
+        *self.attached_counts.entry(id.to_owned()).or_default() += 1;
+    }
+
+    fn remove_attachment(&mut self, id: &str) {
+        let Some(count) = self.attached_counts.get_mut(id) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.attached_counts.remove(id);
+        }
+    }
+
+    fn next_seq(&mut self, id: &str) -> u64 {
+        self.sessions.get_mut(id).map_or(0, |session| {
+            session.stream_seq += 1;
+            session.stream_seq
+        })
+    }
+
+    fn broadcast(&mut self, id: &str, value: &Value, attached_only: bool) {
+        let seq = self.next_seq(id);
+        for client in self.clients.values() {
+            if (!attached_only || client.attached.contains_key(id))
+                && let Some((_, stream)) = &client.stream
+            {
+                stream.control(id, seq, value);
+            }
+        }
+    }
+
+    fn broadcast_options(&mut self, id: &str) {
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let mut frame = event(id, "options");
+        frame["options"] = json!(session.options);
+        self.broadcast(id, &frame, false);
+    }
+
+    fn broadcast_roster(&mut self, id: &str) {
+        let Some(session) = self.sessions.get(id) else {
+            return;
+        };
+        let mut frame = event(id, "subagents");
+        let (observed_at, subagents) = session.subagent_snapshot();
+        frame["subagents"] = subagents;
+        frame["observedAtMs"] = json!(observed_at);
+        self.broadcast(id, &frame, false);
+    }
+
+    fn streams_drained(&self) -> bool {
+        self.clients.values().all(|client| {
+            client
+                .stream
+                .as_ref()
+                .is_none_or(|(_, stream)| stream.drained())
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod history_tests {
+    use super::*;
+    use crate::{emulation::TerminalEmulator, history};
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::Instant;
+
+    fn test_server(root: &tempfile::TempDir) -> Arc<Server> {
+        let runtime = root.path().to_str().unwrap();
+        let paths = Paths::new(runtime, "flush").unwrap();
+        init_history(&paths).unwrap();
+        Server::new(Config {
+            home: root.path().into(),
+            runtime_argument: runtime.into(),
+            shell: Some("/bin/sh".into()),
+            terminal_env: Default::default(),
+            paths,
+            identity: Identity {
+                pid: std::process::id(),
+                started_at_ms: protocol::now_ms(),
+                launch_nonce: "history-test".into(),
+                daemon_version: "flush".into(),
+                protocol_version: protocol::VERSION,
+                capabilities: protocol::CAPABILITIES,
+                engine: "rust",
+            },
+            token: "test".into(),
+            restore: false,
+            relay_only: false,
+            adoption: Duration::from_secs(5),
+            history_flush: Duration::from_secs(1),
+            agent_check: Duration::from_secs(1),
+        })
+    }
+
+    #[test]
+    fn slow_process_info_does_not_block_write_resize_or_attach_on_the_same_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        let (socket, peer) = PeerStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(peer.try_clone().unwrap());
+        let send = |frame| protocol::send(&mut &peer, &frame).unwrap();
+        let mut read = || protocol::read_frame(&mut reader).unwrap().unwrap();
+        server.accept(socket);
+        send(json!({"type":"hello","version":1,"token":"test","clientId":"ctl","role":"control"}));
+        assert_eq!(read()["ok"], true);
+        send(json!({"type":"create","id":"start","payload":{
+            "id":"term","cols":80,"rows":12,"command":"exec /bin/cat"
+        }}));
+        let pid = read()["payload"]["pid"].as_u64().unwrap() as u32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.state.lock().unwrap().sessions["term"]
+            .pty
+            .foreground()
+            != Some(pid)
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Hold the real single-flight result unpublished until both replies
+        // arrive. This cannot accidentally pass because the OS scan was fast.
+        let flight = server.process_cache.flight(pid, Some(pid));
+        flight.get_or_init(|| {
+            for i in 0..18 {
+                send(json!({"type":"processInfo","id":i.to_string(),"payload":{"id":"term"}}));
+            }
+            let start = Instant::now();
+            send(json!({"type":"write","id":"w","payload":{"id":"term","data":"x"}}));
+            send(json!({"type":"resize","id":"notify_size","payload":{"id":"term","cols":90,"rows":12}}));
+            send(json!({"type":"attach","id":"a","payload":{"id":"term","scrollbackRows":0}}));
+            let write = read();
+            let attach = read();
+            let elapsed = start.elapsed();
+            assert_eq!(write["id"], "w");
+            assert_eq!(write["payload"]["written"], true);
+            assert_eq!(attach["id"], "a");
+            assert_eq!(attach["payload"]["info"]["cols"], 90);
+            assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+            assert_eq!(Arc::strong_count(&flight), 19);
+            server.process_cache.read(pid, Some(pid))
+        });
+        let mut replies = std::collections::HashSet::new();
+        for _ in 0..18 {
+            let reply = read();
+            assert_eq!(reply["payload"]["pid"], pid);
+            assert!(replies.insert(reply["id"].as_str().unwrap().parse::<usize>().unwrap()));
+        }
+        assert_eq!(replies, (0..18).collect());
+        server.stop(true);
+        while !server.tick(false, false) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.close();
+    }
+
+    #[test]
+    fn paused_output_queues_nothing_and_reattaches_at_a_fresh_cut() {
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        let (socket, _peer) = PeerStream::pair().unwrap();
+        let (control, _requests) = PeerStream::pair().unwrap();
+        // No writer thread: a single queued frame would keep drained() false.
+        let stream = Arc::new(Stream::new(socket, true, true));
+        {
+            let mut state = server.state.lock().unwrap();
+            let params = json!({"id":"term","cols":80,"rows":12,"command":"exec /bin/cat"});
+            assert!(
+                server
+                    .create(&mut state, params.as_object().unwrap())
+                    .is_ok()
+            );
+            state.clients.insert(
+                "viewer".into(),
+                Client {
+                    generation: 1,
+                    leased: Arc::new(AtomicBool::new(true)),
+                    control,
+                    connection_generation: None,
+                    authority: true,
+                    stream: Some((1, stream.clone())),
+                    attached: HashMap::from([("term".into(), true)]),
+                },
+            );
+            state.attached_counts.insert("term".into(), 1);
+        }
+        let call = |method: &str, payload| {
+            server
+                .route(
+                    "viewer",
+                    1,
+                    &Request {
+                        id: "request".into(),
+                        method: method.into(),
+                        payload: Some(payload),
+                    },
+                )
+                .ok()
+                .unwrap()
+        };
+        stream.data("term", 1, "queued before parking");
+        assert!(!stream.drained());
+        call("detach", json!({"id":"term","pauseOutput":true}));
+        assert!(stream.drained());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for i in 0..12 {
+            let marker = format!("paused-row-{i:02}");
+            call("write", json!({"id":"term","data":format!("{marker}\n")}));
+            while !call("screenText", json!({"id":"term"}))["text"]
+                .as_str()
+                .unwrap()
+                .contains(&marker)
+            {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(stream.drained());
+        }
+        let result = call(
+            "attach",
+            json!({"id":"term","attachmentId":"resume","scrollbackRows":0}),
+        );
+        assert!(
+            result["snapshot"]["snapshotAnsi"]
+                .as_str()
+                .unwrap()
+                .contains("paused-row-11")
+        );
+        assert_eq!(result["info"]["attachedClients"], 1);
+        assert!(!stream.drained()); // Ordered attach barrier
+        assert!(server.state.lock().unwrap().clients["viewer"].attached["term"]);
+        stream.close();
+        server.stop(true);
+        while !server.tick(false, false) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn attachment_counts_update_incrementally() {
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        let mut state = server.state.lock().unwrap();
+        let request = json!({"id":"term","cols":80,"rows":12,"command":"exec /bin/cat"});
+        server
+            .create(&mut state, request.as_object().unwrap())
+            .unwrap_or_else(|error| panic!("create failed: {}", error.reply("test")));
+        state.add_attachment("term");
+        state.add_attachment("term");
+        assert_eq!(state.info(&state.sessions["term"])["attachedClients"], 2);
+        state.remove_attachment("term");
+        assert_eq!(state.info(&state.sessions["term"])["attachedClients"], 1);
+        state.remove_attachment("term");
+        assert_eq!(state.info(&state.sessions["term"])["attachedClients"], 0);
+        drop(state);
+        server.stop(true);
+        while !server.tick(false, false) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.close();
+    }
+
+    #[test]
+    fn blocked_checkpoint_allows_other_pty_io_and_preserves_the_next_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        let dir = {
+            let mut state = server.state.lock().unwrap();
+            for id in ["slow", "live"] {
+                let request = json!({"id":id,"cols":80,"rows":24,"command":"exec /bin/cat"});
+                assert!(
+                    server
+                        .create(&mut state, request.as_object().unwrap())
+                        .is_ok()
+                );
+            }
+            let slow = state.sessions.get_mut("slow").unwrap();
+            slow.output(b"before-cut ", false);
+            slow.dir.clone()
+        };
+        // Hold the first journal open at its generation-header read. Opening the
+        // writer proves the flush is already in disk I/O, without a timing guess.
+        let fifo = dir.join("output.log");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path is a live, nul-terminated string in our private directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let other = server.clone();
+        let flush = std::thread::spawn(move || other.flush_history("slow"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let gate = loop {
+            match OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(writer) => break writer,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("journal did not reach its disk read: {e}"),
+            }
+        };
+        {
+            let mut state = loop {
+                match server.state.try_lock() {
+                    Ok(state) => break state,
+                    Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("flush must release global state: {error}"),
+                }
+            };
+            assert!(
+                state
+                    .sessions
+                    .get_mut("live")
+                    .unwrap()
+                    .write(b"active-pty\n".to_vec())
+            );
+            state
+                .sessions
+                .get_mut("slow")
+                .unwrap()
+                .output(b"after-cut", false);
+        }
+        while !server.state.lock().unwrap().sessions["live"]
+            .emulator
+            .capture(0, false)
+            .contains("active-pty")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the other PTY did not deliver output"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(gate);
+        flush.join().unwrap();
+        let first = history::read_checkpoint(&dir).unwrap().unwrap();
+        assert!(first.snapshot.snapshot_ansi.contains("before-cut"));
+        assert!(!first.snapshot.snapshot_ansi.contains("after-cut"));
+        server.flush_history("slow");
+        let restored = history::restore(&dir).unwrap();
+        assert!(
+            restored
+                .emulator
+                .export_snapshot()
+                .snapshot_ansi
+                .contains("before-cut after-cut")
+        );
+        server.stop(false);
+        while !server.tick(false, false) {
+            assert!(Instant::now() < deadline, "PTY shutdown stalled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(history::restore(&dir).is_ok());
+    }
+}

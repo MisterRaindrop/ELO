@@ -1,0 +1,152 @@
+/* The sidebar Bot group's search and options. */
+.bot-sidebar-tool {
+  position: relative;
+  color: var(--bot-secondary);
+}
+
+.bot-sidebar-tool--on,
+.bot-sidebar-tool[aria-expanded="true"] {
+  color: var(--bot-text);
+  background: var(--bot-fill);
+}
+
+.bot-sidebar-tool__badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 12px;
+  height: 12px;
+  padding: 0 3px;
+  border-radius: 6px;
+  color: var(--bot-on-accent);
+  background: var(--bot-accent);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 12px;
+}
+
+.bot-sidebar-menu-anchor {
+  display: inline-flex;
+}
+
+.bot-sidebar-menu {
+  position: fixed;
+  z-index: 1200;
+  box-sizing: border-box;
+  max-width: min(260px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.bot-sidebar-options__menu {
+  --bot-separator: var(--mac-separator);
+  width: 230px;
+  padding: 5px;
+  border-radius: var(--mac-radius-lg, 12px);
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(30px);
+  /* A fade keeps the measured bounds accurate throughout the opening animation. */
+  animation: bot-fade-in var(--dur-pop) var(--ease-out);
+}
+
+.bot-sidebar-options__label {
+  padding: 4px 8px 2px;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.bot-sidebar-options__menu button {
+  display: flex;
+  width: 100%;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  background: transparent;
+  font-size: 13px;
+  text-align: left;
+}
+
+.bot-sidebar-options__menu button:hover {
+  color: var(--mac-on-accent);
+  background: var(--mac-accent);
+}
+
+.bot-sidebar-options__menu button small {
+  display: block;
+  color: var(--mac-secondary);
+  font-size: 11px;
+}
+
+.bot-sidebar-options__menu button:hover small {
+  color: inherit;
+}
+
+.bot-sidebar-options__check {
+  width: 12px;
+  flex: none;
+}
+
+.bot-sidebar-search {
+  display: flex;
+  height: 28px;
+  align-items: center;
+  margin: 2px 6px 6px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--bot-fill);
+}
+
+.bot-sidebar-search:focus-within {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--bot-accent) 30%, transparent);
+}
+
+.bot-sidebar-search input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  color: var(--bot-text);
+  background: transparent;
+  font-size: 12px;
+}
+
+.bot-sidebar-mark {
+  border-radius: 2px;
+  color: inherit;
+  background: color-mix(in srgb, var(--bot-accent) 28%, transparent);
+}
+
+/* A row's second line while its Bot works: what runs, or what waits on the user. */
+.bot-sidebar-line {
+  color: var(--bot-secondary);
+}
+
+.bot-sidebar-line--waiting {
+  color: var(--bot-waiting-text);
+}
+
+.bot-conversation-shell[data-bot-dragging] {
+  opacity: 0.45;
+}
+
+.bot-conversation-shell[data-bot-drop-edge]::after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--bot-accent);
+  pointer-events: none;
+}
+
+.bot-conversation-shell[data-bot-drop-edge="before"]::after { top: 0; }
+.bot-conversation-shell[data-bot-drop-edge="after"]::after { bottom: 0; }

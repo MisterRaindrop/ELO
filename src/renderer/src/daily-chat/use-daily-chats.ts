@@ -1,0 +1,340 @@
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { reasoningEfforts, type ReasoningEffort } from "../../../shared/bot-contracts";
+import {
+  compareDailyChatSummaries, dailyChatChannels, type DailyChatInvokeContract, type DailyChatModelOption,
+  type DailyChatPermission, type DailyChatSnapshotPatch, type DailyChatSummary, type DailyChatSummaryPatch,
+} from "../../../shared/daily-chat";
+
+type Channel = keyof DailyChatInvokeContract;
+type Listener<Patch> = (listener: (patch: Patch) => void) => () => void;
+type DailyChatSubscriptions = {
+  onDailyChatSummaryPatch?: Listener<DailyChatSummaryPatch>;
+  onDailyChatSnapshotPatch?: Listener<DailyChatSnapshotPatch>;
+};
+
+export type DailyChatClient = DailyChatSubscriptions & {
+  [Key in keyof typeof dailyChatChannels]: (
+    request: DailyChatInvokeContract[(typeof dailyChatChannels)[Key]]["request"],
+  ) => Promise<DailyChatInvokeContract[(typeof dailyChatChannels)[Key]]["response"]>;
+};
+
+export function dailyChatError(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error))
+    .replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, "");
+}
+
+/** Body portals are outside the layout element that owns the skin variables. */
+export function dailyChatOverlaySkin(anchor: Element | null): CSSProperties | undefined {
+  const layout = anchor?.closest(".hub-layout[data-skin]");
+  if (!layout) return undefined;
+  const skin = getComputedStyle(layout);
+  return {
+    "--mac-text": skin.getPropertyValue("--skin-text"),
+    "--mac-secondary": skin.getPropertyValue("--skin-muted"),
+    "--mac-elevated": skin.getPropertyValue("--skin-card"),
+    "--mac-menu": skin.getPropertyValue("--skin-card"),
+    "--mac-separator": skin.getPropertyValue("--skin-border"),
+    "--mac-field-border": skin.getPropertyValue("--skin-border"),
+  } as CSSProperties;
+}
+
+function invoke<Key extends Channel>(channel: Key) {
+  return async (request: DailyChatInvokeContract[Key]["request"]): Promise<DailyChatInvokeContract[Key]["response"]> => {
+    try {
+      const bridge = globalThis.window?.moshi;
+      if (!bridge) throw new Error("ELO IPC is unavailable");
+      return await bridge.invoke<DailyChatInvokeContract[Key]["response"]>(channel, request);
+    } catch (error) {
+      throw new Error(dailyChatError(error));
+    }
+  };
+}
+
+function subscribe<Key extends keyof DailyChatSubscriptions>(
+  key: Key,
+  listener: Parameters<NonNullable<DailyChatSubscriptions[Key]>>[0],
+): () => void {
+  const bridge = globalThis.window?.moshi as DailyChatSubscriptions | undefined;
+  const subscription = bridge?.[key] as ((callback: typeof listener) => () => void) | undefined;
+  return typeof subscription === "function" ? subscription.call(bridge, listener) : () => {};
+}
+
+export const dailyChatClient: DailyChatClient = {
+  list: invoke(dailyChatChannels.list),
+  models: invoke(dailyChatChannels.models),
+  snapshot: invoke(dailyChatChannels.snapshot),
+  createAndSend: invoke(dailyChatChannels.createAndSend),
+  send: invoke(dailyChatChannels.send),
+  stop: invoke(dailyChatChannels.stop),
+  recover: invoke(dailyChatChannels.recover),
+  answer: invoke(dailyChatChannels.answer),
+  rename: invoke(dailyChatChannels.rename),
+  pin: invoke(dailyChatChannels.pin),
+  markRead: invoke(dailyChatChannels.markRead),
+  delete: invoke(dailyChatChannels.delete),
+  promotePreview: invoke(dailyChatChannels.promotePreview),
+  promoteExecute: invoke(dailyChatChannels.promoteExecute),
+  onDailyChatSummaryPatch: (listener) => subscribe("onDailyChatSummaryPatch", listener),
+  onDailyChatSnapshotPatch: (listener) => subscribe("onDailyChatSnapshotPatch", listener),
+};
+
+const defaultsKey = "moshi-hub.daily-chat.defaults.v1";
+
+export interface DailyChatDefaults {
+  modelId?: string;
+  effort: ReasoningEffort;
+}
+
+function readDefaults(): DailyChatDefaults {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(defaultsKey) ?? "null") as Partial<DailyChatDefaults> | null;
+    return {
+      modelId: typeof saved?.modelId === "string" ? saved.modelId : undefined,
+      effort: saved?.effort && reasoningEfforts.includes(saved.effort) ? saved.effort : "auto",
+    };
+  } catch {
+    return { effort: "auto" };
+  }
+}
+
+export interface DailyChatDraft {
+  draftText: string;
+  images: readonly { id: string; file: File }[];
+  modelId?: string;
+  effort: ReasoningEffort;
+  permission: DailyChatPermission;
+  sending: boolean;
+  clientMessageId?: string;
+  error?: string;
+}
+
+function createDrafts() {
+  const drafts = new Map<string, DailyChatDraft>();
+  const listeners = new Set<() => void>();
+  return {
+    get: (id: string) => drafts.get(id),
+    set(id: string, draft?: DailyChatDraft): void {
+      if (draft) drafts.set(id, draft);
+      else drafts.delete(id);
+      listeners.forEach((listener) => listener());
+    },
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+
+interface SummaryState {
+  chats: DailyChatSummary[];
+  summaryVersion?: number;
+  loading: boolean;
+  error?: string;
+}
+
+const initialSummary: SummaryState = { chats: [], loading: true };
+
+function summaryPosition(sorted: readonly DailyChatSummary[], chat: DailyChatSummary): number {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (compareDailyChatSummaries(sorted[middle]!, chat) < 0) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+function createSummarySync(client: DailyChatClient, publish: (state: SummaryState) => void) {
+  const chats = new Map<string, DailyChatSummary>();
+  let ordered: DailyChatSummary[] = [];
+  const pending = new Map<number, DailyChatSummaryPatch>();
+  let version: number | undefined;
+  let versionHint = -1;
+  let refreshing = false;
+  let stopped = false;
+
+  const emit = (error?: string): void => {
+    publish({ chats: ordered, summaryVersion: version, loading: refreshing && version === undefined, error });
+  };
+  const replace = (list: DailyChatSummary[], nextVersion: number): void => {
+    chats.clear();
+    for (const chat of list) chats.set(chat.id, chat);
+    ordered = Array.from(chats.values()).sort(compareDailyChatSummaries);
+    version = nextVersion;
+    for (const queued of pending.keys()) if (queued <= nextVersion) pending.delete(queued);
+  };
+  const applyPending = (): void => {
+    if (version === undefined) return;
+    let patch = pending.get(version + 1);
+    if (!patch) return;
+    const next = ordered.slice();
+    const remove = (id: string): void => {
+      const previous = chats.get(id);
+      if (!previous) return;
+      next.splice(summaryPosition(next, previous), 1);
+      chats.delete(id);
+    };
+    while (patch) {
+      if (patch.removeId !== undefined) remove(patch.removeId);
+      const chat = patch.upsert;
+      if (chat) {
+        const previous = chats.get(chat.id);
+        if (previous && compareDailyChatSummaries(previous, chat) === 0) {
+          next[summaryPosition(next, previous)] = chat;
+        } else {
+          remove(chat.id);
+          next.splice(summaryPosition(next, chat), 0, chat);
+        }
+        chats.set(chat.id, chat);
+      }
+      version = patch.summaryVersion;
+      pending.delete(version);
+      patch = pending.get(version + 1);
+    }
+    ordered = next;
+  };
+  const highestPending = (): number => Math.max(versionHint > (version ?? -1) ? versionHint : -1, ...pending.keys());
+  const reload = async (): Promise<void> => {
+    if (refreshing || stopped) return;
+    const wanted = highestPending();
+    refreshing = true;
+    if (version === undefined) emit();
+    try {
+      const result = await client.list();
+      if (stopped) return;
+      if (version === undefined || result.summaryVersion >= version) replace(result.chats, result.summaryVersion);
+      applyPending();
+      refreshing = false;
+      emit();
+      // A gap discovered while the request was in flight can require one newer baseline.
+      if (highestPending() > wanted) void reload();
+    } catch (error) {
+      refreshing = false;
+      if (!stopped) emit(dailyChatError(error));
+    }
+  };
+
+  return {
+    accept(patch: DailyChatSummaryPatch): void {
+      if (stopped || (version !== undefined && patch.summaryVersion <= version)) return;
+      if (patch.fullList) replace(patch.fullList, patch.summaryVersion);
+      else pending.set(patch.summaryVersion, patch);
+      applyPending();
+      if (version !== undefined) emit();
+      if (highestPending() >= 0) void reload();
+    },
+    confirmVersion(confirmed: number): void {
+      if (stopped || (version !== undefined && confirmed <= version)) return;
+      // A no-op or delayed mutation can report a version owned by another chat's patch.
+      versionHint = Math.max(versionHint, confirmed);
+      void reload();
+    },
+    reload,
+    stop(): void { stopped = true; },
+  };
+}
+
+interface ModelState {
+  models?: DailyChatModelOption[];
+  modelsLoading: boolean;
+  modelsError?: string;
+}
+
+const initialModels: ModelState = { modelsLoading: false };
+
+function createModelCache(client: DailyChatClient) {
+  let state = initialModels;
+  let pending: { request: Promise<DailyChatModelOption[]>; refresh: boolean } | undefined;
+  let queuedRefresh: Promise<DailyChatModelOption[]> | undefined;
+  const listeners = new Set<() => void>();
+  const publish = (next: ModelState): void => {
+    state = next;
+    listeners.forEach((listener) => listener());
+  };
+  const load = (refresh = false): Promise<DailyChatModelOption[]> => {
+    if (pending) {
+      if (!refresh || pending.refresh) return pending.request;
+      queuedRefresh ??= pending.request.catch(() => {}).then(() => {
+        queuedRefresh = undefined;
+        return load(true);
+      });
+      return queuedRefresh;
+    }
+    if (state.models && !refresh) return Promise.resolve(state.models);
+    const request = Promise.resolve().then(() => client.models(refresh ? { refresh: true } : undefined)).then((result) => {
+      publish({ models: result.models, modelsLoading: false });
+      return result.models;
+    }, (error: unknown) => {
+      publish({ ...state, modelsLoading: false, modelsError: dailyChatError(error) });
+      throw error;
+    }).finally(() => { pending = undefined; });
+    pending = { request, refresh };
+    publish({ models: state.models, modelsLoading: true });
+    return request;
+  };
+  return {
+    load,
+    getSnapshot: () => state,
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+
+export function useDailyChats(client: DailyChatClient = dailyChatClient) {
+  const [summary, setSummary] = useState(initialSummary);
+  const [defaults, setDefaults] = useState(readDefaults);
+  const [drafts] = useState(createDrafts);
+  const sync = useRef<ReturnType<typeof createSummarySync>>(undefined);
+  const modelCache = useMemo(() => createModelCache(client), [client]);
+  const models = useSyncExternalStore(modelCache.subscribe, modelCache.getSnapshot);
+
+  useEffect(() => {
+    const source = createSummarySync(client, setSummary);
+    sync.current = source;
+    const stopListening = client.onDailyChatSummaryPatch?.(source.accept);
+    void source.reload();
+    return () => {
+      source.stop();
+      stopListening?.();
+      sync.current = undefined;
+    };
+  }, [client]);
+
+  const updateDefaults = useCallback((next: DailyChatDefaults): void => {
+    setDefaults(next);
+    try { window.localStorage.setItem(defaultsKey, JSON.stringify(next)); } catch { /* Storage is optional. */ }
+  }, []);
+  const reload = useCallback(() => sync.current?.reload() ?? Promise.resolve(), []);
+
+  const operations = useMemo(() => {
+    async function mutate<Result extends { summaryVersion: number }>(
+      request: () => Promise<Result>,
+    ): Promise<Result> {
+      const source = sync.current;
+      const result = await request();
+      source?.confirmVersion(result.summaryVersion);
+      return result;
+    }
+
+    return {
+      createAndSend: (request: Parameters<DailyChatClient["createAndSend"]>[0]) => mutate(() => client.createAndSend(request)),
+      rename: (chatId: string, title: string) => mutate(() => client.rename({ chatId, title })),
+      pin: (chatId: string, pinned: boolean) => mutate(() => client.pin({ chatId, pinned })),
+      markRead: (chatId: string, readReplySeq: number) => mutate(() => client.markRead({ chatId, readReplySeq })),
+      delete: (chatId: string) => mutate(() => client.delete({ chatId })),
+      promotePreview: (request: Parameters<DailyChatClient["promotePreview"]>[0]) => client.promotePreview(request),
+      async promoteExecute(request: Parameters<DailyChatClient["promoteExecute"]>[0]) {
+        const source = sync.current;
+        const result = await client.promoteExecute(request);
+        if (result.handoffSent) source?.confirmVersion(result.summaryVersion);
+        return result;
+      },
+    };
+  }, [client]);
+  return { ...summary, ...models, client, defaults, drafts, updateDefaults, loadModels: modelCache.load, reload, ...operations };
+}
+
+export type DailyChats = ReturnType<typeof useDailyChats>;

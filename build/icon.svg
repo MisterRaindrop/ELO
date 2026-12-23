@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0.12" y1="0" x2="0.88" y2="1">
+      <stop offset="0%" stop-color="#17192E"/>
+      <stop offset="52%" stop-color="#0B0C18"/>
+      <stop offset="100%" stop-color="#05060C"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.48" cy="0.46" r="0.50">
+      <stop offset="0%" stop-color="#7B61FF" stop-opacity="0.30"/>
+      <stop offset="55%" stop-color="#2CD8F5" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#05060C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="outerRing" x1="0.12" y1="0.10" x2="0.88" y2="0.90">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="28%" stop-color="#BFB5FF"/>
+      <stop offset="65%" stop-color="#6B5BFF"/>
+      <stop offset="100%" stop-color="#28D7F5"/>
+    </linearGradient>
+    <linearGradient id="innerBand" x1="0.86" y1="0.12" x2="0.14" y2="0.88">
+      <stop offset="0%" stop-color="#74F6FF"/>
+      <stop offset="48%" stop-color="#567BFF"/>
+      <stop offset="100%" stop-color="#3A2CA6"/>
+    </linearGradient>
+    <clipPath id="ringClip">
+      <path d="M512 198 A314 314 0 1 1 511.9 198 Z M512 362 A150 150 0 1 0 512.1 362 Z" fill-rule="evenodd"/>
+    </clipPath>
+  </defs>
+
+  <rect x="44" y="44" width="936" height="936" rx="224" fill="url(#bg)"/>
+  <rect x="44" y="44" width="936" height="936" rx="224" fill="url(#glow)"/>
+  <rect x="46" y="46" width="932" height="932" rx="222" fill="none" stroke="url(#rim)" stroke-width="4"/>
+
+  <g clip-path="url(#ringClip)">
+    <circle cx="512" cy="512" r="318" fill="url(#outerRing)"/>
+    <circle cx="564" cy="552" r="274" fill="url(#innerBand)" opacity="0.68"/>
+    <line x1="168" y1="814" x2="856" y2="210" stroke="#080912" stroke-width="38"/>
+  </g>
+
+  <circle cx="512" cy="512" r="313" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="3"/>
+  <circle cx="512" cy="512" r="150" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="4"/>
+</svg>

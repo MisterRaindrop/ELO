@@ -1,0 +1,45 @@
+ELO (Agentic Development Environment)
+Copyright 2026 ELO Contributors
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file at the root of this repository for the full license text.
+
+Repository: https://github.com/MisterRaindrop/ELO
+
+================================================================================
+Upstream Attribution Notices
+================================================================================
+
+This product includes software and design adaptations derived from the
+following upstream projects:
+
+1. Orca (https://github.com/stablyai/orca)
+   Licensed under the MIT License.
+   Copyright (c) 2026 Lovecast Inc.
+
+   Parts of ELO's floating workspace, terminal daemon and cold-restore agent
+   resume, plugin worker/host protocol, structured chat, Git AI actions,
+   session search, worktree management, bots, connectors, and usage statistics
+   are adapted from Orca. See THIRD_PARTY_NOTICES.md and
+   packages/plugin-sdk/NOTICE for detailed attributions and the full MIT
+   license text.
+
+2. Expo serve-sim (https://github.com/expo/serve-sim)
+   Licensed under the Apache License, Version 2.0.
+   Derived from the original serve-sim project
+   (https://github.com/EvanBacon/serve-sim).
+   Original work copyright 2026 Evan Bacon, with modifications by Expo and
+   other contributors.
+
+   See build/simulator-preview/NOTICE and Resources/simulator-preview for the
+   upstream attribution notice and accompanying license files.
+
+================================================================================
+Additional Third-Party Components
+================================================================================
+
+For the complete inventory of bundled and linked third-party dependencies,
+including JavaScript/TypeScript packages, Rust workspace crates, Go relay
+modules, vendored iOS packages, runtime binaries, and applicable license
+notices (including MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0, Unicode-3.0, and
+commercial SDK disclosures), see THIRD_PARTY_NOTICES.md.

@@ -1,0 +1,248 @@
+/* The new-session page's new-worktree menus: start from, task and branch names. */
+.new-session__menu-input {
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  margin-top: 4px;
+  padding: 0 8px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: var(--mac-radius-sm, 6px);
+  outline: none;
+  color: var(--mac-text);
+  background: var(--mac-control);
+  font-size: 12px;
+}
+
+.new-session__menu-input:focus {
+  box-shadow: var(--mac-focus-ring);
+}
+
+.new-session__menu-input[aria-invalid="true"] {
+  border-color: var(--mac-danger);
+}
+
+.new-session__menu--worktree {
+  width: 300px;
+  padding: 8px 10px;
+}
+
+.new-session__menu-commit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 6px;
+  padding: 0 4px 4px;
+}
+
+.new-session__menu-commit .new-session__menu-note {
+  grid-column: 1 / -1;
+  padding: 0 5px;
+}
+
+.new-session__menu-disclosure {
+  margin: 2px 0;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 11.5px;
+}
+
+.new-session__menu-disclosure:hover {
+  background: var(--mac-control-hover);
+}
+
+.new-session__menu-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px 2px;
+  font-size: 12px;
+}
+
+/* Multi-Repo Worktree Picker */
+.multi-repo-picker {
+  display: grid;
+  gap: 8px;
+  padding: 8px 6px 4px;
+}
+
+.multi-repo-picker__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.multi-repo-picker__title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.multi-repo-picker__title {
+  color: var(--mac-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.multi-repo-picker__count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--mac-control);
+  color: var(--mac-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.multi-repo-picker__actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.multi-repo-picker__btn {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--mac-field-border, var(--mac-border));
+  border-radius: var(--mac-radius-sm, 6px);
+  background: var(--mac-control);
+  color: var(--mac-text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.multi-repo-picker__btn:hover:not(:disabled) {
+  background: var(--mac-control-hover);
+}
+
+.multi-repo-picker__btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.multi-repo-picker__btn--import {
+  color: var(--mac-accent-strong, var(--mac-text));
+  border-color: color-mix(in srgb, var(--mac-accent, #3b82f6) 35%, var(--mac-field-border, var(--mac-border)));
+}
+
+.multi-repo-picker__search-input {
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--mac-field-border, var(--mac-border));
+  border-radius: var(--mac-radius-sm, 6px);
+  background: var(--mac-control);
+  color: var(--mac-text);
+  font-size: 12px;
+  outline: none;
+}
+
+.multi-repo-picker__search-input:focus {
+  box-shadow: var(--mac-focus-ring);
+}
+
+.multi-repo-picker__hint,
+.multi-repo-picker__empty {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.multi-repo-picker__list {
+  display: grid;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.multi-repo-picker__item {
+  border: 1px solid var(--mac-border);
+  border-radius: 7px;
+  background: var(--mac-control);
+}
+
+.multi-repo-picker__item--selected {
+  border-color: color-mix(in srgb, var(--mac-accent, #3b82f6) 45%, var(--mac-border));
+  background: color-mix(in srgb, var(--mac-accent, #3b82f6) 8%, var(--mac-control));
+}
+
+.multi-repo-picker__row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+
+.multi-repo-picker__info {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.multi-repo-picker__row-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.multi-repo-picker__name {
+  color: var(--mac-text);
+  font-size: 12px;
+  font-weight: 560;
+}
+
+.multi-repo-picker__badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.multi-repo-picker__branch {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--mac-window, var(--mac-card));
+  color: var(--mac-secondary);
+  font-family: var(--mac-mono, monospace);
+  font-size: 10.5px;
+}
+
+.multi-repo-picker__badge {
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.multi-repo-picker__badge--submodule {
+  background: color-mix(in srgb, var(--mac-accent, #3b82f6) 14%, transparent);
+  color: var(--mac-accent-strong, var(--mac-text));
+}
+
+.multi-repo-picker__badge--dirty {
+  background: color-mix(in srgb, var(--mac-orange, #f59e0b) 16%, transparent);
+  color: var(--mac-orange-text, #d97706);
+}
+
+.multi-repo-picker__path {
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font-family: var(--mac-mono, monospace);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -1,0 +1,256 @@
+import Foundation
+
+public struct AgentTranscriptEntry: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let kind: String
+    public var text: String {
+        didSet { previewFilePath = Self.findPreviewPath(name: name, text: text) }
+    }
+    public let name: String
+    public let callID: String
+    public var model: String
+    public var result: String?
+    public var failed: Bool
+    public private(set) var previewFilePath: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, text, name, callID, model, result, failed
+    }
+
+    public init(_ value: JSONValue) {
+        id = value["id"].string ?? ""; kind = value["kind"].string ?? "notice"
+        text = value["text"].string ?? ""; name = value["name"].string ?? ""
+        callID = value["callID"].string ?? ""; model = value["model"].string ?? ""
+        failed = value["failed"].bool
+        previewFilePath = Self.findPreviewPath(name: name, text: text)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        kind = try values.decode(String.self, forKey: .kind)
+        text = try values.decode(String.self, forKey: .text)
+        name = try values.decode(String.self, forKey: .name)
+        callID = try values.decode(String.self, forKey: .callID)
+        model = try values.decode(String.self, forKey: .model)
+        result = try values.decodeIfPresent(String.self, forKey: .result)
+        failed = try values.decode(Bool.self, forKey: .failed)
+        previewFilePath = Self.findPreviewPath(name: name, text: text)
+    }
+
+    private static let filePreviewTools: Set<String> = [
+        "read", "read_file", "edit", "multiedit", "write", "write_file", "replace", "notebookedit",
+    ]
+
+    private static func findPreviewPath(name: String, text: String) -> String? {
+        guard filePreviewTools.contains(name.lowercased()) else { return nil }
+        if let input = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) {
+            // Structured paths preserve Unicode and spaces in filenames.
+            if let file = input["file_path"].string ?? input["path"].string ?? input["notebook_path"].string {
+                return TerminalFilePathDetector.isSupportedTextFile(file) ? file : nil
+            }
+            return input.string.flatMap { TerminalFilePathDetector.extractPaths(from: $0, limit: 1).first }
+        }
+        return TerminalFilePathDetector.extractPaths(from: text, limit: 1).first
+    }
+}
+
+/// A bounded projection of the host's JSONL log. Identity changes replace the
+/// projection; duplicate pages and tool completion never duplicate messages.
+public struct AgentTranscript: Equatable, Sendable {
+    public private(set) var entries: [AgentTranscriptEntry] = []
+    public private(set) var identity = ""
+    public private(set) var cursor = ""
+    public private(set) var state = "unknown"
+    public private(set) var agent = ""
+    public private(set) var sequence = 0
+    public private(set) var hasMore = false
+    public private(set) var truncated = false
+    /// Nil for a legacy forward-only reader. Zero means the first record is loaded.
+    public private(set) var beforeOffset: Int?
+    public var hasOlder: Bool { (beforeOffset ?? 0) > 0 }
+    // Aligned with entries for seekable logs only. Several bubbles can share one JSONL record.
+    private var recordOffsets: [Int] = []
+    private static let liveLimit = 2_000
+    /// History mode may retain more than the live window, but it still needs a
+    /// hard bound while an Agent keeps streaming new records.
+    public static let maxPreservedHistoryRecords = 8_000
+    public private(set) var currentModel = ""
+    public init() {}
+
+    public init(previewEntries: [AgentTranscriptEntry], identity: String) {
+        entries = previewEntries
+        self.identity = identity
+    }
+
+    /// Compact model label for the chat composer, e.g. `claude-opus-5-5` -> `Opus 5.5`, `gpt-6.2-sol` -> `6.2 Sol`.
+    public static func shortModelName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var base = trimmed
+        // Strip trailing YYYYMMDD date stamp if present (e.g. claude-sonnet-4-5-20250929).
+        if let range = base.range(of: #"-\d{8}$"#, options: .regularExpression) {
+            base.removeSubrange(range)
+        }
+        let lower = base.lowercased()
+        if lower.hasPrefix("claude-") {
+            let rest = String(base.dropFirst("claude-".count))
+            let parts = rest.split(separator: "-").map(String.init)
+            if let family = parts.first, !family.isEmpty {
+                let title = family.prefix(1).uppercased() + family.dropFirst()
+                let tail = parts.dropFirst()
+                if tail.isEmpty { return title }
+                if tail.allSatisfy({ $0.allSatisfy(\.isNumber) }) {
+                    return "\(title) \(tail.joined(separator: "."))"
+                }
+                return ([title] + tail).joined(separator: " ")
+            }
+        }
+        if lower.hasPrefix("gpt-") {
+            let rest = String(base.dropFirst("gpt-".count))
+            let parts = rest.split(separator: "-").map { part -> String in
+                let s = String(part)
+                return s.first?.isLetter == true ? s.prefix(1).uppercased() + s.dropFirst() : s
+            }
+            if !parts.isEmpty { return parts.joined(separator: " ") }
+        }
+        if lower.hasPrefix("gemini-") {
+            let rest = String(base.dropFirst("gemini-".count))
+            let parts = rest.split(separator: "-").map { part -> String in
+                let s = String(part)
+                return s.first?.isLetter == true ? s.prefix(1).uppercased() + s.dropFirst() : s
+            }
+            if !parts.isEmpty { return "Gemini " + parts.joined(separator: " ") }
+        }
+        return base
+    }
+
+    public mutating func apply(_ page: JSONValue) throws {
+        try apply(page, preservingHistory: false)
+    }
+
+    /// The live cursor and pane state always belong to the most recent forward
+    /// read. A history response can arrive after a newer poll or a /clear.
+    public mutating func apply(_ page: JSONValue, preservingHistory: Bool) throws {
+        guard page["available"].bool, let nextIdentity = page["identity"].string else {
+            throw MacError.server(page["reason"].string ?? "此会话尚未提供原生聊天记录，请使用终端。")
+        }
+        let mode = page["mode"].string
+        let before = page["beforeOffset"].number.flatMap { Int(exactly: $0) }
+        if mode == "older" {
+            guard nextIdentity == identity, !page["reset"].bool, let start = beforeOffset,
+                  let before, before >= 0, before < start else { return }
+            prepend(page["events"].array, before: before)
+            return
+        }
+        guard let nextCursor = page["cursor"].string else { throw MacError.invalidResponse }
+        if nextIdentity != identity || page["reset"].bool || mode == "tail" {
+            self = AgentTranscript()
+            if let before, before >= 0 { beforeOffset = before }
+        }
+        identity = nextIdentity
+        cursor = nextCursor
+        state = page["state"].string ?? "unknown"
+        agent = page["agent"].string ?? ""
+        sequence = page["sequence"].number.flatMap { Int(exactly: $0) } ?? 0
+        hasMore = page["hasMore"].bool
+        append(page["events"].array)
+        guard entries.count > Self.liveLimit else { return }
+        var cut = entries.count - Self.liveLimit
+        if beforeOffset != nil {
+            if preservingHistory {
+                guard entries.count > Self.maxPreservedHistoryRecords else { return }
+                cut = entries.count - Self.maxPreservedHistoryRecords
+            }
+            // Never discard half a multi-event record or create a gap in history.
+            while cut > 0 && recordOffsets[cut - 1] == recordOffsets[cut] { cut -= 1 }
+            if cut == 0 {
+                // A single unusually large JSONL record can expand into more
+                // than the hard limit. Keep the bound in that case, even if
+                // it means re-reading that record at the next older boundary.
+                guard preservingHistory else { return }
+                cut = entries.count - Self.maxPreservedHistoryRecords
+            }
+            guard cut > 0 else { return }
+            beforeOffset = recordOffsets[cut]
+            recordOffsets.removeFirst(cut)
+        } else {
+            truncated = true
+        }
+        entries.removeFirst(cut)
+    }
+
+    private mutating func append(_ events: [JSONValue]) {
+        guard !events.isEmpty else { return }
+        var known = Set<String>(minimumCapacity: entries.count + events.count)
+        var latestToolByCallID: [String: Int] = [:]
+        for (index, entry) in entries.enumerated() {
+            known.insert(entry.id)
+            if entry.kind == "tool", !entry.callID.isEmpty { latestToolByCallID[entry.callID] = index }
+        }
+        for value in events {
+            guard let id = value["id"].string, !id.isEmpty, !known.contains(id) else { continue }
+            var entry = AgentTranscriptEntry(value)
+            if entry.kind == "metadata" { if !entry.model.isEmpty { currentModel = entry.model }; continue }
+            if entry.kind == "result", !entry.callID.isEmpty,
+               let index = latestToolByCallID[entry.callID] {
+                if entries[index].result != entry.text || entries[index].failed != entry.failed {
+                    entries[index].result = entry.text; entries[index].failed = entry.failed
+                }
+            } else {
+                known.insert(id)
+                if entry.kind == "tool", !entry.callID.isEmpty { latestToolByCallID[entry.callID] = entries.endIndex }
+                if entry.kind == "assistant" {
+                    if entry.model.isEmpty { entry.model = currentModel }
+                    else { currentModel = entry.model }
+                }
+                if let beforeOffset {
+                    let offset = value["offset"].number.flatMap { Int(exactly: $0) } ?? beforeOffset
+                    recordOffsets.append(max(beforeOffset, offset))
+                }
+                entries.append(entry)
+            }
+        }
+    }
+
+    private mutating func prepend(_ events: [JSONValue], before: Int) {
+        beforeOffset = before
+        guard !events.isEmpty else { return }
+        var older = AgentTranscript()
+        older.beforeOffset = before
+        older.append(events)
+        if currentModel.isEmpty { currentModel = older.currentModel }
+
+        // Resolve an orphan result at the seam only against a preceding call.
+        // A newer tool with the same callID shadows the older one.
+        var calls: [String: Int] = [:]
+        let existing = Set(entries.map(\.id))
+        var merged: [AgentTranscriptEntry] = []
+        var offsets: [Int] = []
+        merged.reserveCapacity(older.entries.count + entries.count)
+        offsets.reserveCapacity(merged.capacity)
+        for (index, entry) in older.entries.enumerated() where !existing.contains(entry.id) {
+            if entry.kind == "tool", !entry.callID.isEmpty { calls[entry.callID] = merged.count }
+            merged.append(entry)
+            offsets.append(older.recordOffsets[index])
+        }
+        var inheritedModel = older.currentModel
+        for (index, value) in entries.enumerated() {
+            var entry = value
+            if entry.kind == "result", let tool = calls[entry.callID] {
+                merged[tool].result = entry.text
+                merged[tool].failed = entry.failed
+                continue
+            }
+            if entry.kind == "tool" { calls.removeValue(forKey: entry.callID) }
+            if entry.kind == "assistant" {
+                if entry.model.isEmpty { entry.model = inheritedModel }
+                else { inheritedModel = entry.model }
+            }
+            merged.append(entry)
+            offsets.append(recordOffsets[index])
+        }
+        entries = merged
+        recordOffsets = offsets
+    }
+}

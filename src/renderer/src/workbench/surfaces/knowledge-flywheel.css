@@ -1,0 +1,315 @@
+/* Knowledge Base x PR Review Flywheel UI styles */
+
+.kb-distill {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.kb-distill__trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.kb-distill__drawer {
+  width: min(380px, 100%);
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--mac-separator, rgba(128, 128, 128, 0.24));
+  background: var(--mac-card, var(--mac-window, #1e1e1e));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  font-size: 12px;
+  text-align: left;
+}
+
+.kb-distill__drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kb-distill__drawer-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--mac-text);
+}
+
+.kb-distill__close {
+  border: 0;
+  background: transparent;
+  color: var(--mac-secondary);
+  cursor: pointer;
+  font-size: 14px;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.kb-distill__close:hover {
+  background: rgba(128, 128, 128, 0.16);
+}
+
+.kb-distill__counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--mac-secondary);
+}
+
+.kb-distill__count-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.14);
+}
+
+.kb-distill__candidates {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.kb-distill__candidate {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.08);
+}
+
+.kb-distill__candidate-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.kb-distill__candidate-title {
+  font-weight: 600;
+  color: var(--mac-text);
+  overflow-wrap: anywhere;
+}
+
+.kb-distill__candidate-summary {
+  color: var(--mac-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.kb-distill__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.kb-distill__summary {
+  display: grid;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(34, 197, 94, 0.1);
+  border: 1px solid rgba(34, 197, 94, 0.25);
+}
+
+.kb-distill__summary-banner {
+  font-weight: 600;
+  color: #16a34a;
+}
+
+.kb-distill__summary-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--mac-text);
+}
+
+.kb-distill__draft-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.kb-distill__draft-item {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mac-window, rgba(128, 128, 128, 0.1));
+}
+
+.kb-distill__draft-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.kb-distill__error {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mac-danger-soft, rgba(239, 68, 68, 0.14));
+  color: var(--mac-danger-text, #ef4444);
+  font-size: 11.5px;
+}
+
+/* Badges shared across Distill and Recall */
+.kb-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.kb-badge--category {
+  background: rgba(59, 130, 246, 0.16);
+  color: #3b82f6;
+}
+
+.kb-badge--sev-high {
+  background: rgba(239, 68, 68, 0.16);
+  color: #ef4444;
+}
+
+.kb-badge--sev-medium {
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+.kb-badge--sev-low {
+  background: rgba(34, 197, 94, 0.16);
+  color: #16a34a;
+}
+
+/* Knowledge Recall Banner */
+.kb-recall-banner {
+  display: grid;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(59, 130, 246, 0.26);
+  background: rgba(59, 130, 246, 0.07);
+  font-size: 11.5px;
+}
+
+.kb-recall-banner__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kb-recall-banner__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mac-text);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.kb-recall-banner__count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  background: rgba(59, 130, 246, 0.18);
+  color: var(--mac-accent, #3b82f6);
+}
+
+.kb-recall-banner__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.kb-recall-banner__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.kb-recall-banner__item {
+  display: grid;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.18);
+  background: var(--mac-window, rgba(0, 0, 0, 0.1));
+}
+
+.kb-recall-banner__item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.kb-recall-banner__item-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: var(--mac-text);
+}
+
+.kb-recall-banner__summary {
+  margin: 0;
+  color: var(--mac-secondary);
+  line-height: 1.4;
+}
+
+.kb-recall-banner__files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.kb-recall-banner__file-chip {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.14);
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10.5px;
+  color: var(--mac-secondary);
+}
+
+.kb-recall-banner__rule {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.12);
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--mac-text);
+}

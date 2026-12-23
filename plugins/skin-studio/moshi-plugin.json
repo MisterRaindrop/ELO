@@ -1,0 +1,24 @@
+{
+  "manifestVersion": 1,
+  "id": "skin-studio",
+  "publisher": "moshi",
+  "name": "自定义外观",
+  "nameEn": "Custom appearance",
+  "version": "1.0.0",
+  "description": "四季主题皮肤（春樱、夏萤、秋叶、冬雪）、静/动态壁纸、氛围粒子和终端跟随皮肤。启用后即可从下方打开外观工作室。",
+  "descriptionEn": "Seasonal skins (spring, summer, autumn, winter), custom still/animated wallpapers, atmosphere particles, and terminal skin tinting. Enable to open the Skin Studio below.",
+  "engines": { "moshi": ">=0.9.0" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "dist/skin-studio-worker.mjs",
+  "contributes": {
+    "panels": [],
+    "commands": [
+      { "id": "studio.open", "title": "打开外观工作室", "titleEn": "Open Skin Studio" }
+    ],
+    "settings": [],
+    "schedules": [],
+    "mcpTools": []
+  },
+  "capabilities": []
+}

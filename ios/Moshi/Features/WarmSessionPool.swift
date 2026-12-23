@@ -1,0 +1,692 @@
+import Foundation
+import Observation
+import OSLog
+import SwiftUI
+import UIKit
+import MoshiCore
+
+/// Owns session work for the lifetime of the cache entry, including when no
+/// terminal screen is mounted. There is one foreground session in the switcher.
+@MainActor final class WarmSessionPool {
+    static let shared = WarmSessionPool(cache: .shared)
+    private static let log = Logger(subsystem: "com.misterraindrop.moshi", category: "terminal")
+
+    @MainActor private final class Entry {
+        let id: String
+        let terminal = LiveTerminalModel()
+        let agent = AgentSessionModel()
+        var nextSessionID: String?
+        var chatVisible = false
+        var hasActivated = false
+        var terminalLease: UUID?
+        var terminalEnded = false
+        var waitForSnapshotAfter: Date?
+        var livePollSucceeded = false
+        var transportNetworkChange: Int?
+        var observedNetworkChange: Int
+        var target: TerminalSession?
+        var surface: NativeTerminalSurface?
+        var transport: ManagedTransport?
+        var terminalTask: Task<Void, Never>?
+        var agentTask: Task<Void, Never>?
+
+        init(id: String, observedNetworkChange: Int) {
+            self.id = id
+            self.observedNetworkChange = observedNetworkChange
+        }
+    }
+
+    private struct DeviceScope: Hashable {
+        let fingerprint: String
+        let deviceID: String
+
+        init(_ client: MacClient) {
+            fingerprint = client.credentials.fingerprint
+            deviceID = client.credentials.deviceID
+        }
+    }
+
+    private let capacity: Int
+    private let cache: SessionInstantCache?
+    private let networkChange: () -> Int
+    private let makeTransport: (MacClient) -> any LiveTerminalTransport
+    private var entries: [String: Entry] = [:]
+    private var recency: [String] = []
+    private var activeEntry: Entry?
+    private var activeSessionID: String? { activeEntry?.id }
+    private var client: MacClient?
+    private var instanceID: String?
+    private var scopeGeneration = UUID()
+    private weak var store: WorkspaceStore?
+    private var isBound = false
+    private var observationID = UUID()
+    private var lifecycleObservers: [any NSObjectProtocol] = []
+    private var suspended = false
+    private var underMemoryPressure = false
+    private var terminalLeases: [UUID: DeviceScope] = [:]
+    private var prewarmIDs: [String] = []
+    private var tracksRecentSessions = false
+    private var networkChangeTask: Task<Void, Never>?
+
+    init(capacity: Int = 5, cache: SessionInstantCache? = nil, networkChange: @escaping () -> Int = { VoiceNetwork.shared.changes },
+         makeTransport: @escaping (MacClient) -> any LiveTerminalTransport = { $0 }) {
+        precondition(capacity > 0)
+        self.capacity = capacity
+        self.cache = cache
+        self.networkChange = networkChange
+        self.makeTransport = makeTransport
+    }
+
+    isolated deinit {
+        removeAllEntries()
+        for observer in lifecycleObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    func models(for sessionID: String, client: MacClient?, instanceID: String?)
+        -> (terminal: LiveTerminalModel, agent: AgentSessionModel) {
+        updateScope(client: client, instanceID: instanceID)
+        let entry = entry(for: sessionID)
+        return (entry.terminal, entry.agent)
+    }
+
+    /// Called once at app startup so the first workspace snapshot can warm before navigation.
+    func observeRecentSessions(in store: WorkspaceStore) {
+        tracksRecentSessions = true
+        bind(to: store)
+        synchronize(with: store)
+    }
+
+    /// Session IDs must be ordered newest first.
+    func prewarm(sessionIDs: [String], store: WorkspaceStore) {
+        bind(to: store)
+        prewarmIDs = sessionIDs
+        synchronize(with: store)
+    }
+
+    /// No networking or Ghostty initialization on the destination's synchronous path.
+    func peekModels(for sessionID: String, store: WorkspaceStore)
+        -> (terminal: LiveTerminalModel, agent: AgentSessionModel) {
+        bind(to: store)
+        updateScope(client: store.macClient, instanceID: store.remoteInstanceID)
+        // SwiftUI constructs the destination again on unrelated store changes.
+        if let activeEntry, activeEntry.id == sessionID { return (activeEntry.terminal, activeEntry.agent) }
+        let entry = entry(for: sessionID, preserveForActivation: true)
+        return (entry.terminal, entry.agent)
+    }
+
+    /// Call on appearance and again after a Mac scope change. Keep the returned
+    /// models in the screen and pass its terminal model back on disappearance.
+    func activate(sessionID: String, store: WorkspaceStore)
+        -> (terminal: LiveTerminalModel, agent: AgentSessionModel) {
+        activate(sessionID: sessionID, store: store, nextSessionID: nil)
+    }
+
+    func activate(sessionID: String, store: WorkspaceStore, nextSessionID: String?)
+        -> (terminal: LiveTerminalModel, agent: AgentSessionModel) {
+        bind(to: store)
+        updateScope(client: store.macClient, instanceID: store.remoteInstanceID)
+        if let previous = activeEntry, previous.id != sessionID { deactivate(terminal: previous.terminal) }
+        let entry = entry(for: sessionID, preserveForActivation: true)
+        let entering = entry !== activeEntry
+        entry.terminalEnded = false
+        entry.nextSessionID = nextSessionID
+        if !entry.hasActivated { entry.agent.wake() }
+        entry.hasActivated = true
+        activeEntry = entry
+        if store.session(sessionID) == nil { waitForSnapshot(in: entry) }
+        synchronize(with: store)
+        if entering, entry.terminal.connected { entry.terminal.syncSize() }
+        return (entry.terminal, entry.agent)
+    }
+
+    func deactivate(terminal: LiveTerminalModel) {
+        guard let entry = activeEntry, entry.terminal === terminal else { return }
+        entry.nextSessionID = nil
+        entry.chatVisible = false
+        activeEntry = nil
+        networkChangeTask?.cancel()
+        // Closing a shell screen still ends its live PTY. tmux can keep running headless.
+        if entries[entry.id] == nil { releaseSurface(in: entry) }
+        else if entry.target?.kind == .shell { removeEntry(entry.id) }
+        Task { [weak self, scopeGeneration] in
+            // A replacement activation already synchronized its own work.
+            guard let self, self.scopeGeneration == scopeGeneration, activeEntry == nil, let store else { return }
+            synchronize(with: store)
+        }
+    }
+
+    func setChatVisible(_ visible: Bool, terminal: LiveTerminalModel) {
+        guard let entry = activeEntry, entry.terminal === terminal, entry.chatVisible != visible else { return }
+        entry.chatVisible = visible
+        if visible {
+            entry.agent.wake()
+            if let store { synchronize(with: store) }
+        }
+    }
+
+    func reconnectTerminal(_ terminal: LiveTerminalModel) {
+        guard let entry = activeEntry, entry.terminal === terminal, let store else { return }
+        // The screen's network observer and reconnect button currently share this entry point.
+        if entries[entry.id] != nil, entry.observedNetworkChange != networkChange() {
+            handleNetworkChange(for: terminal)
+            return
+        }
+        reconnect(sessionID: entry.id, store: store)
+    }
+
+    func reconnect(sessionID: String, store: WorkspaceStore) {
+        bind(to: store)
+        updateScope(client: store.macClient, instanceID: store.remoteInstanceID)
+        guard store.session(sessionID) != nil else {
+            if let activeEntry, activeEntry.id == sessionID { waitForSnapshot(in: activeEntry) }
+            return
+        }
+        networkChangeTask?.cancel()
+        if activeSessionID != sessionID {
+            _ = activate(sessionID: sessionID, store: store)
+            return
+        }
+        let entry = entry(for: sessionID, preserveForActivation: true)
+        entry.terminalEnded = false
+        entry.waitForSnapshotAfter = nil
+        stopTerminal(in: entry, preservingAttachment: entry.target?.kind == .tmux)
+        synchronize(with: store)
+    }
+
+    func handleNetworkChange(for terminal: LiveTerminalModel) {
+        guard let entry = activeEntry, entry.terminal === terminal, !suspended else { return }
+        entry.observedNetworkChange = networkChange()
+        networkChangeTask?.cancel()
+        networkChangeTask = Task { [weak self, weak entry] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self, let entry, entry === activeEntry, !suspended, let store,
+                  !entry.terminalEnded, entry.waitForSnapshotAfter == nil else { return }
+            let stale = entry.transportNetworkChange.map { $0 != networkChange() } ?? false
+            // A run on the current path already handles transient failures and retains its backoff.
+            guard stale || (entry.terminalTask == nil && !entry.terminal.connected) else { return }
+            networkChangeTask = nil
+            reconnect(sessionID: entry.id, store: store)
+        }
+    }
+
+    /// Reuse the live Ghostty grid and scrollback when SwiftUI mounts a new holder.
+    func terminalSurface(for terminal: LiveTerminalModel) -> NativeTerminalSurface {
+        let entry = entry(for: terminal)
+        if let surface = entry?.surface { return surface }
+        let surface = NativeTerminalSurface(frame: .zero)
+        surface.accessibilityIdentifier = "liveTerminal"
+        surface.bind(to: terminal)
+        terminal.view = surface
+        entry?.surface = surface
+        return surface
+    }
+
+    func retainsTerminalSurface(_ surface: NativeTerminalSurface, for terminal: LiveTerminalModel) -> Bool {
+        entry(for: terminal)?.surface === surface
+    }
+
+    func allowsClipboardWrites(for terminal: LiveTerminalModel) -> Bool {
+        guard let entry = entry(for: terminal) else { return true }
+        return entry === activeEntry && !suspended
+    }
+
+    func suspendAll() {
+        guard !suspended else { return }
+        suspended = true
+        networkChangeTask?.cancel()
+        for entry in entries.values {
+            stopTerminal(in: entry, preservingAttachment: entry.target?.kind == .tmux)
+            stopAgent(in: entry)
+            entry.terminal.status = "已暂停"
+        }
+        cache?.flush()
+    }
+
+    func resumeAll() {
+        guard suspended else { return }
+        suspended = false
+        underMemoryPressure = false
+        if let store { synchronize(with: store) }
+    }
+
+    /// Release offscreen grids, transcripts and leases together. Do not undo
+    /// this on the next workspace update. Resume warming next foreground.
+    func handleMemoryWarning() {
+        underMemoryPressure = true
+        for id in recency where id != activeSessionID { removeEntry(id) }
+    }
+
+    func prune(validSessionIDs: Set<String>) {
+        prune(keeping: validSessionIDs.contains)
+    }
+
+    private func prune(keeping valid: (String) -> Bool) {
+        for id in recency where !valid(id) {
+            if id == activeSessionID && store?.lastSyncedAt == nil { continue }
+            removeEntry(id, preserveActive: true)
+        }
+    }
+
+    func reset() {
+        removeAllEntries()
+        client = nil
+        instanceID = nil
+    }
+
+    private func entry(for id: String, preserveForActivation: Bool = false) -> Entry {
+        let entry = entries[id] ?? (activeEntry?.id == id ? activeEntry : nil) ?? makeEntry(id)
+        if entries[id] == nil { entries[id] = entry }
+        if recency.last != id {
+            recency.removeAll { $0 == id }
+            recency.append(id)
+        }
+        trimToCapacity(protecting: preserveForActivation ? id : nil)
+        return entry
+    }
+
+    private func entry(for terminal: LiveTerminalModel) -> Entry? {
+        if let activeEntry, activeEntry.terminal === terminal { return activeEntry }
+        return entries.values.first { $0.terminal === terminal }
+    }
+
+    private func makeEntry(_ id: String) -> Entry {
+        let entry = Entry(id: id, observedNetworkChange: networkChange())
+        if let cache, let client {
+            let key = SessionInstantCache.Key(pairingKey: client.credentials.pairingCacheKey, sessionID: id)
+            let cached = cache.read(key)
+            entry.terminal.hydratePreview(cached.terminalText)
+            entry.terminal.hydrateResumeState(cached.terminalResume)
+            if let chat = cached.chat { entry.agent.hydratePreview(chat) }
+            entry.terminal.saveViewportPreview = { [weak cache] in cache?.storeTerminal($0, for: key) }
+            entry.terminal.saveTerminalResume = { [weak cache] in cache?.storeTerminalResume($0, for: key) }
+            entry.agent.saveTranscriptPreview = { [weak cache] in cache?.storeChat($0, for: key) }
+        }
+        return entry
+    }
+
+    private var limit: Int {
+        if underMemoryPressure { return 1 }
+        // Older bridges reserve four PTY slots per phone.
+        if let store, let client, store.macClient === client,
+           !store.capabilities.contains("mobile:warm-terminal-pool") {
+            return min(capacity, 4)
+        }
+        return capacity
+    }
+
+    private func trimToCapacity(protecting id: String? = nil) {
+        while entries.count > limit,
+              let oldest = recency.first(where: { $0 != id && $0 != activeSessionID }) {
+            removeEntry(oldest)
+        }
+    }
+
+    private func bind(to store: WorkspaceStore) {
+        guard self.store !== store else { return }
+        if isBound {
+            reset()
+            prewarmIDs = []
+        }
+        isBound = true
+        self.store = store
+        observationID = UUID()
+        observeStore(store, id: observationID)
+
+        guard lifecycleObservers.isEmpty else { return }
+        if UIApplication.shared.applicationState == .background { suspendAll() }
+        lifecycleObservers = [
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+            ) { [weak self] _ in MainActor.assumeIsolated { self?.handleMemoryWarning() } },
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+            ) { [weak self] _ in MainActor.assumeIsolated { self?.suspendAll() } },
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+            ) { [weak self] _ in MainActor.assumeIsolated { self?.resumeAll() } },
+        ]
+    }
+
+    private func observeStore(_ store: WorkspaceStore, id: UUID) {
+        withObservationTracking {
+            _ = store.macClient
+            _ = store.remoteInstanceID
+            _ = store.snapshot.sessions
+            _ = store.lastSyncedAt
+            _ = store.capabilities
+            if tracksRecentSessions { _ = RecentSessions.shared.ids }
+        } onChange: { [weak self, weak store] in
+            Task { @MainActor in
+                guard let self, let store, self.observationID == id else { return }
+                // Observation fires before the write. Coalesce the snapshot and scope changes.
+                self.observeStore(store, id: id)
+                self.synchronize(with: store)
+            }
+        }
+    }
+
+    private func synchronize(with store: WorkspaceStore) {
+        updateScope(client: store.macClient, instanceID: store.remoteInstanceID)
+        let sessions = store.snapshot.sessions
+        let index = Dictionary(sessions.indices.lazy.map { (sessions[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
+        prune { index[$0] != nil }
+        if let activeEntry, entries[activeEntry.id] == nil, let waitedAt = activeEntry.waitForSnapshotAfter,
+           let syncedAt = store.lastSyncedAt, syncedAt > waitedAt, index[activeEntry.id] != nil {
+            _ = entry(for: activeEntry.id, preserveForActivation: true)
+        }
+        trimToCapacity()
+        guard !suspended else { return }
+
+        let recentIDs: [String]
+        if underMemoryPressure {
+            recentIDs = []
+        } else if tracksRecentSessions, prewarmIDs.isEmpty, store.macClient != nil, !store.capabilities.isEmpty {
+            let remembered = RecentSessions.shared.ids
+            if remembered.isEmpty {
+                recentIDs = store.topology.sessions.filter { $0.column == .running && $0.isOpenable }.map(\.id)
+            } else {
+                recentIDs = remembered
+            }
+        } else {
+            recentIDs = prewarmIDs
+        }
+        let online = Set(store.snapshot.hosts.lazy.filter(\.online).map(\.id))
+        func eligible(_ id: String) -> Bool {
+            guard id != activeSessionID, let position = index[id] else { return false }
+            let session = sessions[position]
+            return session.kind == .tmux && online.contains(session.hostID)
+        }
+        var seen = Set<String>()
+        var preferred: [String] = []
+        let recentLimit = limit - (activeSessionID == nil ? 0 : 1)
+        // Retain the most recent return target before warming the next
+        // sibling. Both compete within the existing direct/relay budgets.
+        var candidates: [String] = []
+        if let next = activeEntry?.nextSessionID, !underMemoryPressure {
+            if let previous = recency.reversed().first(where: { entries[$0]?.hasActivated == true && eligible($0) }) {
+                candidates.append(previous)
+            }
+            candidates.append(next)
+        }
+        for id in candidates + recentIDs {
+            guard preferred.count < recentLimit else { break }
+            guard eligible(id), seen.insert(id).inserted else { continue }
+            preferred.append(id)
+        }
+        // Reserve the whole selection before inserting misses. Inserting a
+        // single new candidate must not evict and rebuild another selected grid.
+        let misses = preferred.count { entries[$0] == nil }
+        while entries.count + misses > limit,
+              let victim = recency.first(where: { !seen.contains($0) && $0 != activeSessionID }) {
+            removeEntry(victim)
+        }
+        for id in preferred.reversed() where entries[id] == nil { _ = entry(for: id) }
+        var scheduled = Set<String>()
+        let runOrder = ([activeSessionID].compactMap { $0 } + preferred + recency.reversed())
+            .filter { scheduled.insert($0).inserted }
+        let relay = client?.credentials.relay != nil
+        let warmLimit = min(limit - 1, relay ? 1 : 3)
+        let warmIDs = Set(runOrder.filter(eligible).prefix(warmLimit))
+        for entry in entries.values where entry !== activeEntry && !warmIDs.contains(entry.id) { stopTerminal(in: entry) }
+        let mayStartWarm = !relay || (store.lastSyncedAt != nil && (activeEntry == nil || foregroundLiveReady))
+        for id in runOrder {
+            if let entry = entries[id], let position = index[id] {
+                updateRuns(for: entry, session: sessions[position], store: store,
+                           canStartTerminal: entry === activeEntry || (mayStartWarm && warmIDs.contains(id)),
+                           terminalBudget: 1 + warmLimit)
+            }
+        }
+    }
+
+    private var foregroundLiveReady: Bool {
+        activeEntry?.livePollSucceeded == true && activeEntry?.terminal.connected == true
+    }
+
+    private func updateScope(client: MacClient?, instanceID: String?) {
+        if client !== self.client {
+            removeAllEntries()
+            self.client = client
+            self.instanceID = instanceID
+        } else if let instanceID, instanceID != self.instanceID {
+            if self.instanceID != nil { removeAllEntries() }
+            self.instanceID = instanceID
+        }
+    }
+
+    private func removeAllEntries() {
+        scopeGeneration = UUID()
+        networkChangeTask?.cancel()
+        if let activeEntry, entries[activeEntry.id] == nil { releaseSurface(in: activeEntry) }
+        for id in recency { removeEntry(id) }
+        activeEntry = nil
+    }
+
+    private func removeEntry(_ id: String, preserveActive: Bool = false) {
+        guard let entry = entries.removeValue(forKey: id) else { return }
+        recency.removeAll { $0 == id }
+        stopTerminal(in: entry)
+        stopAgent(in: entry)
+        if entry === activeEntry {
+            if preserveActive {
+                waitForSnapshot(in: entry)
+                return
+            }
+            activeEntry = nil
+        }
+        releaseSurface(in: entry)
+    }
+
+    private func waitForSnapshot(in entry: Entry) {
+        if entry.waitForSnapshotAfter == nil { entry.waitForSnapshotAfter = store?.lastSyncedAt ?? .distantPast }
+        entry.terminal.waitForWorkspaceSnapshot()
+    }
+
+    private func releaseSurface(in entry: Entry) {
+        if let surface = entry.surface {
+            surface.stop()
+            if entry.terminal.view === surface { entry.terminal.view = nil }
+            entry.surface = nil
+        }
+    }
+
+    private func updateRuns(for entry: Entry, session: TerminalSession, store: WorkspaceStore,
+                            canStartTerminal: Bool, terminalBudget: Int) {
+        if let target = entry.target, target.hostID != session.hostID || target.kind != session.kind {
+            // A terminal and transcript belong to the original target.
+            removeEntry(entry.id)
+            return
+        }
+        entry.target = session
+        guard !suspended, let client, store.macClient === client else { return }
+        if let waitedAt = entry.waitForSnapshotAfter, let syncedAt = store.lastSyncedAt, syncedAt > waitedAt {
+            entry.waitForSnapshotAfter = nil
+            entry.terminalEnded = false
+        }
+        let scope = DeviceScope(client)
+        let used = terminalLeases.values.filter { $0 == scope }.count
+        let budget = terminalBudget - (activeEntry == nil ? 1 : 0)
+        if canStartTerminal, entry.terminalLease == nil, !entry.terminalEnded, entry.waitForSnapshotAfter == nil, used < budget {
+            startTerminal(in: entry, session: session, client: client, store: store, scope: scope)
+        }
+        if session.kind == .tmux && store.capabilities.contains("mobile:session-chat") {
+            let foregroundHasPriority = client.credentials.relay != nil && activeEntry != nil && !foregroundLiveReady
+            if entry.agentTask == nil, !foregroundHasPriority || (entry === activeEntry && entry.chatVisible) {
+                startAgent(in: entry, store: store, client: client)
+            }
+        } else {
+            stopAgent(in: entry)
+        }
+    }
+
+    private func startTerminal(in entry: Entry, session: TerminalSession, client: MacClient,
+                               store: WorkspaceStore, scope: DeviceScope) {
+        let transport = ManagedTransport(base: makeTransport(client))
+        let lease = UUID()
+        terminalLeases[lease] = scope
+        entry.terminalLease = lease
+        entry.transport = transport
+        entry.livePollSucceeded = false
+        entry.transportNetworkChange = networkChange()
+        entry.terminal.prefersBinaryStream = store.capabilities.isEmpty || store.capabilities.contains("mobile:terminal-stream")
+        entry.terminal.keepRemoteAttachmentOnCancel = false
+        entry.terminal.onDiagnostic = { [weak entry] line in
+            entry?.livePollSucceeded = false
+            Self.log.notice("\(line, privacy: .public)")
+        }
+        entry.terminal.onLivePollSucceeded = { [weak self, weak entry, weak store] in
+            guard let self, let entry, entry.terminalLease == lease else { return }
+            entry.transportNetworkChange = self.networkChange()
+            guard !entry.livePollSucceeded else { return }
+            entry.livePollSucceeded = true
+            if entry === self.activeEntry, let store { self.synchronize(with: store) }
+        }
+        entry.terminalTask = Task { [weak self, weak entry, terminal = entry.terminal, weak store] in
+            var waitForSnapshotAfter: Date?
+            if !Task.isCancelled, let store {
+                self?.prepareSurface(for: terminal, store: store)
+                await terminal.runRecovering(client: transport, session: session)
+                if !Task.isCancelled, terminal.waitingForWorkspaceSnapshot {
+                    waitForSnapshotAfter = store.lastSyncedAt ?? .distantPast
+                }
+            }
+            if !transport.isDetached { await transport.finish() }
+            if let self, self.terminalLeases.removeValue(forKey: lease) != nil {
+                entry?.terminalEnded = !Task.isCancelled
+                if !Task.isCancelled, let waitForSnapshotAfter { entry?.waitForSnapshotAfter = waitForSnapshotAfter }
+                entry?.livePollSucceeded = false
+                entry?.terminalLease = nil
+                entry?.terminalTask = nil
+                entry?.transport = nil
+                // A run that exits on its own must not immediately reopen the same PTY.
+                if let store = self.store, self.client === store.macClient { self.synchronize(with: store) }
+            }
+        }
+    }
+
+    private func prepareSurface(for terminal: LiveTerminalModel, store: WorkspaceStore) {
+        let surface = terminalSurface(for: terminal)
+        guard surface.superview == nil, surface.surface == nil else { return }
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
+        guard let bounds = scene?.coordinateSpace.bounds, !bounds.isEmpty else { return }
+        let theme = store.preferences.resolvedTheme
+        let dark = theme == .dark || (theme == .system && scene?.traitCollection.userInterfaceStyle == .dark)
+        let palette = Palette(dark: dark, terminalDark: dark || store.preferences.terminalAlwaysDark == true)
+        surface.frame = bounds.insetBy(dx: 8, dy: 0)
+        surface.renderingVisible = false
+        surface.applyAppearance(font: store.preferences.terminalFont, size: store.preferences.terminalSize,
+                                foreground: UIColor(palette.terminalText), background: UIColor(palette.terminalBackground))
+        surface.prepareDetachedInMemorySurface()
+        if let grid = surface.surfaceGridDimensions {
+            terminal.resize(columns: grid.columns, rows: grid.rows)
+        }
+    }
+
+    private func stopTerminal(in entry: Entry, preservingAttachment: Bool = false) {
+        entry.terminal.flushTerminalResume()
+        guard let run = entry.terminalTask, !run.isCancelled, let transport = entry.transport else { return }
+        entry.livePollSucceeded = false
+        if preservingAttachment {
+            entry.terminal.keepRemoteAttachmentOnCancel = true
+            transport.detachWithoutClosing()
+        }
+        run.cancel()
+        if !preservingAttachment { Task { await transport.finish() } }
+    }
+
+    private func startAgent(in entry: Entry, store: WorkspaceStore, client: MacClient) {
+        let connection = store.connectionGeneration
+        entry.agentTask = Task { [weak self, weak entry, scopeGeneration] in
+            guard !Task.isCancelled, let agent = entry?.agent, let target = entry?.target else { return }
+            await agent.run(store: store, sessionID: target.id, isCurrent: {
+                guard let self, self.scopeGeneration == scopeGeneration,
+                      store.macClient === client, store.connectionGeneration == connection else { return false }
+                if let current = store.remoteInstanceID, let known = self.instanceID, current != known { return false }
+                return store.session(target.id)?.hostID == target.hostID && store.session(target.id)?.kind == .tmux
+            }, allowsActions: { [weak entry] in entry?.hasActivated == true },
+               catchUp: { [weak entry] in entry?.chatVisible == true })
+        }
+    }
+
+    private func stopAgent(in entry: Entry) {
+        entry.agentTask?.cancel()
+        entry.agentTask = nil
+    }
+
+}
+
+/// LiveTerminalModel closes in a deferred task. Also track the close here so a
+/// replacement waits for the Mac's PTY slot and a late open can be closed.
+@MainActor private final class ManagedTransport: LiveTerminalTransport {
+    private let base: any LiveTerminalTransport
+    nonisolated let supportsBinaryTerminalStream: Bool
+    private var opening: Task<TerminalOpened, Error>?
+    private var connectionID: String?
+    private var closing: Task<Void, Never>?
+    private(set) var isDetached = false
+
+    init(base: any LiveTerminalTransport) {
+        self.base = base
+        supportsBinaryTerminalStream = base.supportsBinaryTerminalStream
+    }
+
+    func openTerminal(hostID: String, sessionID: String, columns: Int, rows: Int) async throws -> TerminalOpened {
+        try await openTerminal(hostID: hostID, sessionID: sessionID, columns: columns, rows: rows,
+                               requestID: UUID().uuidString, attachmentId: nil, lastCursor: nil, generation: nil)
+    }
+
+    func openTerminal(hostID: String, sessionID: String, columns: Int, rows: Int, requestID: String,
+                      attachmentId: String?, lastCursor: Int?, generation: String?) async throws -> TerminalOpened {
+        await closing?.value
+        try Task.checkCancellation()
+        let open = Task {
+            let response = try await base.openTerminal(hostID: hostID, sessionID: sessionID, columns: columns, rows: rows,
+                requestID: requestID, attachmentId: attachmentId, lastCursor: lastCursor, generation: generation)
+            connectionID = response.connectionId
+            return response
+        }
+        opening = open
+        defer { opening = nil }
+        return try await open.value
+    }
+
+    func pollTerminal(_ connectionID: String, cursor: Int) async throws -> TerminalOutput {
+        try await pollTerminal(connectionID, cursor: cursor, immediate: false)
+    }
+
+    func pollTerminal(_ connectionID: String, cursor: Int, immediate: Bool) async throws -> TerminalOutput {
+        try await base.pollTerminal(connectionID, cursor: cursor, immediate: immediate)
+    }
+
+    func openTerminalStream(_ connectionID: String, cursor: Int, resync: Bool) async throws -> AsyncThrowingStream<TerminalStreamEvent, any Error> {
+        try await base.openTerminalStream(connectionID, cursor: cursor, resync: resync)
+    }
+
+    func writeTerminal(_ connectionID: String, data: String) async throws {
+        try await base.writeTerminal(connectionID, data: data)
+    }
+
+    func resizeTerminal(_ connectionID: String, columns: Int, rows: Int) async throws {
+        try await base.resizeTerminal(connectionID, columns: columns, rows: rows)
+    }
+
+    func closeTerminal(_ connectionID: String) async {
+        guard !isDetached else { return }
+        if self.connectionID == connectionID {
+            self.connectionID = nil
+            closing = Task { [base] in await base.closeTerminal(connectionID) }
+        }
+        await closing?.value
+    }
+
+    func finish() async {
+        if let opening { _ = try? await opening.value }
+        if let connectionID { await closeTerminal(connectionID) }
+        await closing?.value
+    }
+
+    func detachWithoutClosing() {
+        isDetached = true
+        opening?.cancel()
+    }
+}

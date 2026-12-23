@@ -1,0 +1,31 @@
+# Title prefixes override paths. Failure types then determine whether repair is allowed.
+priority: [title, path, failure_type]
+titles:
+  "[P0]": P0
+  "[P1]": P1
+  "[P2]": P2
+paths:
+  P0:
+    - src/main/executions/{risk,read-only,auto-mode,Worktrees,state-machine}.ts
+    - src/main/core/database.ts
+    - src/daemon/endpoint/daemon-socket-endpoint-path.ts
+    - src/shared/secret-policy.ts
+  P1:
+    - src/main/executions/{BotSupervisor,ExecutionStore,BotMessageQueue,CrossReviewer}.ts
+    - src/main/schedules/**
+    - src/main/connectors/**
+    - src/shared/webhook-matcher.ts
+    - src/main/hooks/**
+    - src/main/agents/**
+    - src/main/daemon/**
+    - src/main/remote-daemon/**
+    - src/main/updater/**
+    - src/main/tasks/**
+  report_only:
+    - src/renderer/**
+    - src/main/{voice,skins,usage-stats,floating-workspace}/**
+failure_types:
+  infra: [ENOSPC, ETIMEDOUT, ECONNRESET, runner lost, listen EPERM, EAI_AGAIN, ENOMEM, EADDRINUSE]
+  flaky: [1/3, 2/3]
+  preexisting: [fails_on_last_green]
+default: P2

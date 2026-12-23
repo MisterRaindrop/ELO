@@ -1,0 +1,69 @@
+/* 设置 › Git (GitSettingsPage). */
+
+.git-settings {
+  display: grid;
+  gap: 10px;
+}
+
+.git-settings__recipe .settings-row {
+  border-bottom: 0;
+}
+
+.git-settings__template {
+  display: grid;
+  gap: 6px;
+  padding: 0 16px 14px;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+}
+
+.settings-box > .git-settings__template:only-child {
+  padding-top: 12px;
+}
+
+.git-settings__template > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  line-height: 1.5;
+}
+
+.git-settings__template textarea,
+.git-settings__template input {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--mac-mono);
+  font-size: 12px;
+  resize: vertical;
+}
+
+.git-settings__template small {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.git-settings__template code {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--settings-fill);
+  font-family: var(--mac-mono);
+}
+
+.git-settings__inline {
+  display: grid;
+  gap: 3px;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.git-settings__inline input {
+  width: 150px;
+}
+
+.git-settings__error {
+  color: var(--mac-danger);
+}

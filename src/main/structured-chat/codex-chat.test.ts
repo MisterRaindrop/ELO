@@ -1,0 +1,553 @@
+// Codex structured chat against a fake `codex app-server` speaking JSON-RPC on stdio, replaying
+// notifications Orca recorded from codex-cli 0.158.0.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fstatSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { HostRecord } from "../../shared/contracts";
+import { probeBubblewrapAsync } from "../sandbox/BubblewrapSandbox";
+import { probeSeatbeltAsync } from "../sandbox/SeatbeltSandbox";
+import { CodexChat, codexLaunchSettings } from "./codex-chat";
+import type { ConnectionLaunch } from "./connection";
+import { codexCase, FakeCodex, recordingSink, until } from "./structured-chat-test-support";
+
+vi.mock("../sandbox/SeatbeltSandbox", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../sandbox/SeatbeltSandbox")>(),
+  probeSeatbeltAsync: vi.fn(async () => false),
+}));
+vi.mock("../sandbox/BubblewrapSandbox", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../sandbox/BubblewrapSandbox")>(),
+  probeBubblewrapAsync: vi.fn(),
+}));
+
+const HOST = { id: "box", displayName: "Box", address: "10.0.0.2", sshPort: 22, username: "dev" } as HostRecord;
+const open: CodexChat[] = [];
+afterEach(() => { for (const chat of open.splice(0)) chat.close(0); });
+
+function startCodex(launch: Partial<ConnectionLaunch> = {}, configure?: (fake: FakeCodex) => void, fakeOptions: { stalled?: boolean } = {}) {
+  const sink = recordingSink();
+  const fakes: FakeCodex[] = [];
+  const chat = new CodexChat({
+    host: HOST, local: true, cwd: "/srv/app", executable: "/opt/bin/codex", env: { PATH: "/usr/bin" },
+    ...launch,
+    process: { spawnLocal: (command, args) => {
+      const fake = new FakeCodex(command, args, fakeOptions);
+      if (launch.dailyPolicy) {
+        const onFrame = fake.onFrame;
+        fake.onFrame = (frame) => {
+          if (frame.method === "config/read") {
+            fake.send({ id: frame.id, result: { config: { mcp_servers: { fixture: { enabled: true } } } } });
+          } else if (frame.method === "thread/start" || frame.method === "thread/resume") {
+            fake.send({ id: frame.id, result: {
+              thread: { id: frame.params.threadId ?? fake.threadId },
+              model: "gpt-fake",
+              sandbox: { type: frame.params.sandbox === "workspace-write" ? "workspaceWrite" : "readOnly" },
+              approvalPolicy: frame.params.approvalPolicy,
+              approvalsReviewer: frame.params.approvalsReviewer,
+            } });
+          } else onFrame?.(frame);
+        };
+      }
+      configure?.(fake);
+      fakes.push(fake);
+      return fake.asChild();
+    } },
+  }, sink);
+  open.push(chat);
+  return { chat, sink, fake: () => fakes[0] };
+}
+
+const rows = (sink: ReturnType<typeof recordingSink>) => sink.timeline.events;
+
+describe("Codex OS sandbox launch", () => {
+  const get = async () => ({ mode: "read-only", networkAccess: "none", autoApplyProjectContract: false }) as const;
+
+  it.each([true, false])("ends before spawning when the required sandbox is unavailable (local=%s)", async (local) => {
+    const sink = recordingSink();
+    const spawnLocal = vi.fn();
+    const spawnStream = vi.fn();
+    const chat = new CodexChat({
+      host: HOST, local, cwd: process.cwd(), process: { spawnLocal, remote: { spawnStream } },
+    }, sink, { sandboxSettingsStore: { get } });
+    await until(() => chat.ended);
+    expect(sink.endings).toEqual([expect.stringContaining(local ? "No compatible OS sandbox backend" : "Required OS sandbox is unavailable")]);
+    expect(spawnLocal).not.toHaveBeenCalled();
+    expect(spawnStream).not.toHaveBeenCalled();
+  });
+
+  it("uses wrapped argv, environment, and inherited seccomp FD, and releases the FD on exit", async ({ onTestFinished }) => {
+    const cwd = mkdtempSync(join(tmpdir(), "elo-codex-sandbox-"));
+    onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+    vi.mocked(probeSeatbeltAsync).mockResolvedValueOnce(false);
+    vi.mocked(probeBubblewrapAsync).mockResolvedValueOnce("/trusted/bwrap");
+    const sink = recordingSink();
+    const fake = new FakeCodex("/trusted/bwrap", []);
+    const spawnLocal = vi.fn<NonNullable<ConnectionLaunch["process"]["spawnLocal"]>>(() => fake.asChild());
+    const chat = new CodexChat({
+      host: HOST, local: true, cwd, executable: "/opt/bin/codex", env: { PATH: "/usr/bin" }, process: { spawnLocal },
+    }, sink, { sandboxSettingsStore: { get } });
+    open.push(chat);
+    await until(() => spawnLocal.mock.calls.length > 0);
+    const [command, args, options] = spawnLocal.mock.calls[0];
+    expect(command).toBe("/trusted/bwrap");
+    expect(args.slice(-5)).toEqual(["--seccomp", "3", "--", "/opt/bin/codex", "app-server"]);
+    expect(options.env).toEqual({ PATH: "/usr/bin", TMPDIR: "/tmp" });
+    expect(options.stdio).toEqual(["pipe", "pipe", "pipe", expect.any(Number)]);
+    const fd = (options.stdio as unknown[])[3] as number;
+    expect(fstatSync(fd).isFile()).toBe(true);
+    await until(() => sink.starts === 1);
+    fake.exit(1);
+    await until(() => chat.ended);
+    expect(() => fstatSync(fd)).toThrow("EBADF");
+  });
+});
+
+describe("Codex structured chat", () => {
+  it("starts app-server and a thread with the new-session page's options", async () => {
+    const { sink, fake } = startCodex({ model: "gpt-5.5", effort: "high", permission: "read-only" });
+    await until(() => !!fake());
+    expect(fake().command).toBe("/opt/bin/codex");
+    expect(fake().args).toEqual(["app-server", "-c", "model_reasoning_effort=high"]);
+    const initialize = await fake().next((frame) => frame.method === "initialize");
+    expect(initialize.params.clientInfo).toMatchObject({ name: "ELO", title: "ELO" });
+    await fake().next((frame) => frame.method === "initialized");
+    const start = await fake().next((frame) => frame.method === "thread/start");
+    expect(start.params).toEqual({ cwd: "/srv/app", sandbox: "read-only", approvalPolicy: "on-request", model: "gpt-5.5" });
+    await until(() => sink.activities.at(-1) === "idle");
+    expect(sink.activities).toEqual(["starting", "idle"]);
+    expect(sink.sessions).toEqual([fake().threadId]);
+    expect(sink.models).toEqual(["gpt-fake"]);
+  });
+
+  it("says it is running once app-server has opened the thread", async () => {
+    const { sink, fake } = startCodex();
+    await until(() => !!fake());
+    await until(() => sink.starts === 1);
+    expect(sink.sessions).toEqual([fake().threadId]);
+  });
+
+  it("refuses a message while Codex has not read the ones before past the limit", async () => {
+    // app-server stopped reading before it even answered the handshake.
+    const { chat, sink, fake } = startCodex({ maxPendingInputBytes: 10_000 }, undefined, { stalled: true });
+    await until(() => !!fake());
+    const first = chat.send("x".repeat(6_000), []).catch((error: unknown) => error);
+    await expect(chat.send("y".repeat(6_000), [])).rejects.toThrow("还没读完前面的消息");
+    expect(sink.starts).toBe(0);
+    chat.close(0);
+    await first;
+  });
+
+  it("maps every permission to the thread's sandbox and approval policy", () => {
+    expect(codexLaunchSettings({ permission: "auto" }).thread).toEqual({ sandbox: "workspace-write", approvalPolicy: "on-request" });
+    expect(codexLaunchSettings({ permission: "full" }).thread).toEqual({ sandbox: "danger-full-access", approvalPolicy: "never" });
+    expect(codexLaunchSettings({ permission: "default" })).toEqual({ args: ["app-server"], thread: {} });
+  });
+
+  it("uses read-only and never on a resumed daily thread and declines unexpected approvals", async () => {
+    const resume = "00000000-0000-7000-8000-000000000050";
+    const { sink, fake } = startCodex({ dailyPolicy: "read-only", permission: "full", resume });
+    await until(() => !!fake());
+    const request = await fake().next((frame) => frame.method === "thread/resume");
+    expect(request.params).toMatchObject({
+      threadId: resume, sandbox: "read-only", approvalPolicy: "never", approvalsReviewer: "user",
+      config: { mcp_servers: { fixture: { enabled: false } } },
+    });
+    const command = await fake().request("item/commandExecution/requestApproval", { command: "ls", availableDecisions: ["accept", "decline"] });
+    const files = await fake().request("item/fileChange/requestApproval", { changes: [{ path: "notes.md" }] });
+    const permissions = await fake().request("item/permissions/requestApproval", { permissions: { network: true } });
+    const mcp = await fake().request("mcpServer/elicitation/request", { _meta: { codex_approval_kind: "mcp_tool_call" } });
+    expect([command.result, files.result, permissions.result, mcp.result]).toEqual([
+      { decision: "decline" }, { decision: "decline" }, { permissions: {}, scope: "turn" }, { action: "decline", content: null, _meta: null },
+    ]);
+    expect(sink.prompts.size).toBe(0);
+  });
+
+  it("uses workspace-write and on-request, offering only single-action daily approvals", async () => {
+    const cwd = process.cwd();
+    const { sink, fake } = startCodex({ dailyPolicy: "approve-each", permission: "full", cwd });
+    await until(() => !!fake());
+    const request = await fake().next((frame) => frame.method === "thread/start");
+    expect(request.params).toMatchObject({
+      sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user", runtimeWorkspaceRoots: [cwd],
+    });
+    expect(fake().args).toEqual(expect.arrayContaining([
+      "sandbox_workspace_write.writable_roots=[]", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "sandbox_workspace_write.exclude_slash_tmp=true",
+    ]));
+
+    const approval = fake().request("item/commandExecution/requestApproval", {
+      command: "touch notes.md", cwd, availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
+    });
+    await until(() => sink.prompts.size === 1);
+    expect(sink.prompts.current!.prompt.options.map(({ id }) => id)).toEqual(["accept", "decline", "cancel"]);
+    expect(() => sink.prompts.current!.answer(["acceptForSession"], undefined)).toThrow("请选择一项");
+    sink.prompts.current!.answer(["accept"], undefined);
+    expect((await approval).result).toEqual({ decision: "accept" });
+
+    const sessionOnly = await fake().request("item/commandExecution/requestApproval", { command: "ls", cwd, availableDecisions: ["acceptForSession"] });
+    expect(sessionOnly.result).toEqual({ decision: "decline" });
+    expect(sink.prompts.size).toBe(0);
+
+    fake().notify("item/started", { item: { id: "patch-local", type: "fileChange", changes: [{ path: "notes.md", kind: { type: "add" } }] } });
+    const patch = fake().request("item/fileChange/requestApproval", { itemId: "patch-local" });
+    await until(() => sink.prompts.size === 1);
+    expect(sink.prompts.current!.prompt.detail).toBe("notes.md");
+    sink.prompts.current!.answer(["decline"], undefined);
+    expect((await patch).result).toEqual({ decision: "decline" });
+  });
+
+  it("declines daily approvals for external paths, symlinks and expanded permissions", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "moshi-codex-daily-"));
+    try {
+      symlinkSync(process.cwd(), join(cwd, "outside"), "dir");
+      const { sink, fake } = startCodex({ dailyPolicy: "approve-each", cwd });
+      await until(() => !!fake());
+      await fake().next((frame) => frame.method === "thread/start");
+      const approvals = [
+        ["item/commandExecution/requestApproval", { cwd: `${cwd}-sibling`, command: "ls" }],
+        ["item/commandExecution/requestApproval", { cwd, command: "cat file", commandActions: [{ type: "read", path: join(process.cwd(), "file") }] }],
+        ["item/commandExecution/requestApproval", { cwd, command: "ls", additionalPermissions: { fileSystem: { write: [process.cwd()] } } }],
+        ["item/fileChange/requestApproval", { changes: [{ path: "../notes.md" }] }],
+        ["item/fileChange/requestApproval", { changes: [{ path: "outside/new.md" }] }],
+        ["item/fileChange/requestApproval", { changes: [{ path: "in.md", kind: { type: "update", move_path: join(process.cwd(), "out.md") } }] }],
+        ["item/fileChange/requestApproval", { grantRoot: cwd, changes: [{ path: "notes.md" }] }],
+        ["item/fileChange/requestApproval", { itemId: "unknown" }],
+      ] as const;
+      for (const [method, params] of approvals) {
+        expect((await fake().request(method, params)).result).toEqual({ decision: "decline" });
+      }
+      const permissions = await fake().request("item/permissions/requestApproval", { permissions: { fileSystem: { write: [process.cwd()] } } });
+      expect(permissions.result).toEqual({ permissions: {}, scope: "turn" });
+      expect(sink.prompts.size).toBe(0);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to send a daily turn when Codex reports a broader sandbox", async () => {
+    const { chat, fake } = startCodex({ dailyPolicy: "read-only" }, (server) => {
+      const onFrame = server.onFrame;
+      server.onFrame = (frame) => {
+        if (frame.method === "thread/start") {
+          server.send({ id: frame.id, result: { thread: { id: server.threadId }, sandbox: { type: "dangerFullAccess" }, approvalPolicy: "never" } });
+        } else onFrame?.(frame);
+      };
+    });
+    await expect(chat.send("hello", [])).rejects.toThrow("Codex 没有应用日常 Chat 的权限策略");
+    expect(fake().received.some((frame) => frame.method === "turn/start")).toBe(false);
+  });
+
+  it("shows a recorded turn and a streamed reply, without repeating the user's message", async () => {
+    const { chat, sink, fake } = startCodex();
+    await until(() => !!fake());
+    fake().onTurn = () => {
+      for (const frame of codexCase("0.158.0-control")) {
+        if (frame.method === "item/completed" && frame.params.item.type === "agentMessage") {
+          // As it streams before the item completes.
+          fake().notify("item/agentMessage/delta", { turnId: fake().turnId, itemId: "msg_5", delta: "po" });
+          fake().notify("item/agentMessage/delta", { turnId: fake().turnId, itemId: "msg_5", delta: "ng" });
+        }
+        fake().send({ method: frame.method, params: { ...frame.params, threadId: fake().threadId } });
+      }
+    };
+    await chat.send("ping", []);
+    const turn = await fake().next((frame) => frame.method === "turn/start");
+    expect(turn.params).toEqual({ threadId: fake().threadId, input: [{ type: "text", text: "ping", text_elements: [] }] });
+    await until(() => sink.activities.at(-1) === "idle" && rows(sink).length > 0);
+    expect(rows(sink)).toEqual([{ id: "codex:msg_5", kind: "assistant", text: "pong" }]);
+  });
+
+  it("says how each turn ended, with the usage limit's reset from the last rate-limit update", async () => {
+    const { chat, sink, fake } = startCodex();
+    await until(() => !!fake());
+    const endings = [
+      { status: "completed" },
+      { status: "failed", error: { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" } },
+      { status: "failed", error: { message: "stream disconnected" } },
+      { status: "interrupted" },
+    ];
+    fake().onTurn = () => {
+      const turn = { id: fake().turnId, ...endings.shift() };
+      fake().send({ method: "account/rateLimits/updated", params: { rateLimits: { primary: { usedPercent: 100, resetsAt: 1_800_000_000 } } } });
+      fake().notify("turn/completed", { turn });
+    };
+    for (const text of ["a", "b", "c", "d"]) {
+      await chat.send(text, []);
+      await until(() => sink.outcomes.length === ["a", "b", "c", "d"].indexOf(text) + 1);
+    }
+    expect(sink.outcomes).toEqual([
+      { kind: "completed" },
+      { kind: "usage_limit", message: "You've hit your usage limit.", resetsAt: 1_800_000_000_000 },
+      { kind: "failed", message: "stream disconnected" },
+      { kind: "interrupted" },
+    ]);
+  });
+
+  it("pairs a command with its output, and a file change with its diff", async () => {
+    const { chat, sink, fake } = startCodex();
+    const receipts = vi.fn();
+    sink.turnActivity = receipts;
+    await until(() => !!fake());
+    fake().onTurn = () => {
+      const turnId = fake().turnId;
+      const command = { type: "commandExecution", id: "exec-1", command: "/bin/zsh -lc 'ls'", cwd: "/srv/app", status: "inProgress", aggregatedOutput: null, exitCode: null };
+      fake().notify("turn/started", { turn: { id: turnId, status: "inProgress" } });
+      fake().notify("item/started", { turnId, item: command });
+      fake().notify("item/commandExecution/outputDelta", { turnId, itemId: "exec-1", delta: "a.txt\n" });
+      fake().notify("item/completed", { turnId, item: { ...command, status: "failed", aggregatedOutput: "a.txt\nls: b: No such file\n", exitCode: 1 } });
+      const change = { type: "fileChange", id: "patch-1", status: "inProgress", changes: [{ path: "/srv/app/a.txt", kind: { type: "update" }, diff: "@@ -1 +1 @@\n-a\n+b" }] };
+      fake().notify("item/started", { turnId, item: change });
+      fake().notify("item/completed", { turnId, item: { ...change, status: "completed" } });
+      fake().notify("turn/completed", { turn: { id: turnId, status: "completed" } });
+    };
+    await chat.send("list", []);
+    await until(() => sink.activities.at(-1) === "idle" && rows(sink).length === 4);
+    expect(rows(sink).map((row) => [row.kind, row.name ?? "", row.callID, row.failed ?? false])).toEqual([
+      ["tool", "shell", "exec-1", false], ["result", "", "exec-1", true],
+      ["tool", "apply_patch", "patch-1", false], ["result", "", "patch-1", false],
+    ]);
+    expect(JSON.parse(rows(sink)[0].text)).toEqual({ command: "/bin/zsh -lc 'ls'", cwd: "/srv/app" });
+    expect(rows(sink)[1].text).toBe("a.txt\nls: b: No such file\n");
+    expect(rows(sink)[3].text).toContain("+b");
+    expect(receipts).toHaveBeenCalledWith(`codex:${fake().turnId}`, expect.objectContaining({ edits: [
+      { path: "a.txt", patch: "@@ -1 +1 @@\n-a\n+b", added: 1, removed: 1 },
+    ] }));
+  });
+
+  it("answers an approval with the decision chosen, to the request that asked", async () => {
+    const { chat, sink, fake } = startCodex({ permission: "auto" });
+    await until(() => !!fake());
+    let answer: Record<string, any> | undefined;
+    fake().onTurn = async () => {
+      fake().notify("turn/started", { turn: { id: fake().turnId, status: "inProgress" } });
+      answer = await fake().request("item/commandExecution/requestApproval", {
+        itemId: "exec-2", command: "rm -rf build", cwd: "/srv/app", reason: "clean the build", availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
+      });
+    };
+    await chat.send("clean", []);
+    await until(() => sink.prompts.size === 1);
+    const prompt = sink.prompts.current!.prompt;
+    expect(prompt).toMatchObject({ kind: "permission", title: "运行这条命令？" });
+    expect(prompt.detail).toContain("rm -rf build");
+    expect(prompt.options.map((option) => option.id)).toEqual(["accept", "acceptForSession", "decline", "cancel"]);
+    expect(() => sink.prompts.current!.answer(["maybe"], undefined)).toThrow();
+    sink.prompts.current!.answer(["acceptForSession"], undefined);
+    await until(() => answer !== undefined);
+    expect(answer).toEqual({ id: "req-1", result: { decision: "acceptForSession" } });
+    expect(sink.prompts.size).toBe(0);
+  });
+
+  it("in 完全访问 approves what Codex still asks, but never answers its questions", async () => {
+    const { chat, sink, fake } = startCodex({ permission: "full" });
+    await until(() => !!fake());
+    const start = await fake().next((frame) => frame.method === "thread/start");
+    expect(start.params).toMatchObject({ sandbox: "danger-full-access", approvalPolicy: "never" });
+    const answers: Array<Record<string, any>> = [];
+    fake().onTurn = async () => {
+      answers.push(await fake().request("item/commandExecution/requestApproval", { itemId: "e", command: "rm -rf build", availableDecisions: ["accept", "decline"] }));
+      answers.push(await fake().request("item/permissions/requestApproval", { itemId: "p", permissions: { network: true } }));
+      answers.push(await fake().request("item/tool/requestUserInput", { itemId: "q", questions: [{ id: "q1", question: "Which?", options: [{ label: "A" }] }] }));
+    };
+    await chat.send("go", []);
+    await until(() => answers.length === 2 && sink.prompts.size === 1);
+    expect(answers.map((answer) => answer.result)).toEqual([{ decision: "accept" }, { permissions: { network: true }, scope: "turn" }]);
+    expect(sink.prompts.current!.prompt).toMatchObject({ kind: "question", title: "Which?" });
+    sink.prompts.current!.answer(["option-0"], undefined);
+    await until(() => answers.length === 3);
+    expect(answers[2].result).toEqual({ answers: { q1: { answers: ["A"] } } });
+  });
+
+  it("asks requestUserInput questions in turn and replies once with every answer", async () => {
+    const { chat, sink, fake } = startCodex();
+    await until(() => !!fake());
+    let answer: Record<string, any> | undefined;
+    fake().onTurn = async () => {
+      answer = await fake().request("item/tool/requestUserInput", { itemId: "ask-1", questions: [
+        { id: "env", header: "Env", question: "Which environment?", options: [{ label: "staging" }, { label: "prod" }] },
+        { id: "note", header: "Note", question: "Anything else?", isOther: true, options: [] },
+      ] });
+    };
+    await chat.send("deploy", []);
+    await until(() => sink.prompts.size === 1);
+    expect(sink.prompts.current!.prompt).toMatchObject({ kind: "question", title: "Which environment?", allowsText: false });
+    expect(() => sink.prompts.current!.answer([], "qa")).toThrow();
+    sink.prompts.current!.answer(["option-1"], undefined);
+    expect(sink.prompts.current!.prompt).toMatchObject({ title: "Anything else?", allowsText: true });
+    sink.prompts.current!.answer([], "after lunch");
+    await until(() => answer !== undefined);
+    expect(answer!.result).toEqual({ answers: { env: { answers: ["prod"] }, note: { answers: ["after lunch"] } } });
+  });
+
+  it("withdraws its prompts when closing, so no answer is taken that could not reach Codex", async () => {
+    const { chat, sink, fake } = startCodex();
+    await until(() => !!fake());
+    fake().onTurn = () => {
+      fake().send({ id: 5, method: "item/commandExecution/requestApproval", params: { threadId: fake().threadId, turnId: fake().turnId, itemId: "x", command: "ls" } });
+    };
+    await chat.send("go", []);
+    await until(() => sink.prompts.size === 1);
+    const pending = sink.prompts.current!;
+    chat.close(5_000);
+    expect(sink.prompts.size).toBe(0);
+    expect(() => pending.answer(["accept"], undefined)).toThrow("没有送到");
+    expect(fake().received.some((frame) => frame.id === 5)).toBe(false);
+    // Quitting while it closes: the signal goes now.
+    chat.close(0);
+    await until(() => fake().signals.includes("SIGTERM"));
+  });
+
+  it("drops a prompt Codex settled on its own", async () => {
+    const { chat, sink, fake } = startCodex();
+    await until(() => !!fake());
+    fake().onTurn = () => {
+      fake().send({ id: 77, method: "item/fileChange/requestApproval", params: { threadId: fake().threadId, turnId: fake().turnId, itemId: "p", changes: [{ path: "/srv/app/x" }] } });
+      setTimeout(() => fake().notify("serverRequest/resolved", { requestId: 77 }), 20);
+    };
+    await chat.send("edit", []);
+    await until(() => sink.prompts.size === 1);
+    await until(() => sink.prompts.size === 0);
+  });
+
+  it("interrupts the running turn and says so", async () => {
+    const { chat, sink, fake } = startCodex();
+    await until(() => !!fake());
+    const recorded = codexCase("0.158.0-interrupt");
+    fake().onTurn = () => {
+      for (const frame of recorded.filter((entry) => entry.method !== "turn/completed")) fake().send({ method: frame.method, params: { ...frame.params, threadId: fake().threadId } });
+    };
+    fake().onInterrupt = () => {
+      const end = recorded.find((entry) => entry.method === "turn/completed")!;
+      fake().notify("turn/completed", { turn: { ...end.params.turn } });
+    };
+    fake().turnId = recorded.find((entry) => entry.method === "turn/started")!.params.turn.id;
+    await chat.send("long task", []);
+    await until(() => sink.activities.at(-1) === "working");
+    await chat.interrupt();
+    const interrupt = await fake().next((frame) => frame.method === "turn/interrupt");
+    expect(interrupt.params).toEqual({ threadId: fake().threadId, turnId: fake().turnId });
+    await until(() => sink.activities.at(-1) === "idle");
+    expect(sink.notices).toEqual(["已中断这一轮。"]);
+  });
+
+  it("steers the running turn with a message sent while it works", async () => {
+    const { chat, sink, fake } = startCodex();
+    await until(() => !!fake());
+    fake().onTurn = () => fake().notify("turn/started", { turn: { id: fake().turnId, status: "inProgress" } });
+    await chat.send("first", []);
+    await until(() => sink.activities.at(-1) === "working");
+    await chat.send("and also this", [{ name: "a.png", mimeType: "image/png", data: "iVBORw0KGgo=" }]);
+    const steer = await fake().next((frame) => frame.method === "turn/steer");
+    expect(steer.params).toEqual({ threadId: fake().threadId, expectedTurnId: fake().turnId, input: [
+      { type: "text", text: "and also this", text_elements: [] }, { type: "image", url: "data:image/png;base64,iVBORw0KGgo=" },
+    ] });
+  });
+
+  it("sends two quick messages as one turn and a steer, not two turns", async () => {
+    const { chat, fake } = startCodex();
+    await until(() => !!fake());
+    // The steered one says so: no turn of its own ends (the chat's running-turn mark counts on it).
+    expect(await Promise.all([chat.send("one", []), chat.send("two", [])])).toEqual([undefined, "steer"]);
+    expect(fake().received.filter((frame) => frame.method === "turn/start" || frame.method === "turn/steer").map((frame) => frame.method)).toEqual(["turn/start", "turn/steer"]);
+  });
+
+  it("shows a recorded failure once, from the error and the failed turn", async () => {
+    const { chat, sink, fake } = startCodex();
+    await until(() => !!fake());
+    fake().onTurn = () => {
+      for (const frame of codexCase("0.158.0-bad-model")) fake().send({ method: frame.method, params: { ...frame.params, threadId: fake().threadId } });
+    };
+    await chat.send("hi", []);
+    await until(() => sink.activities.at(-1) === "idle" && sink.notices.length > 0);
+    expect(sink.notices).toHaveLength(1);
+    expect(sink.notices[0]).toContain("model is not supported");
+  });
+
+  it("resumes the thread it was given, and refuses a different one", async () => {
+    const resumed = startCodex({ resume: "019a0000-0000-7000-8000-000000000001" });
+    await until(() => !!resumed.fake());
+    const resume = await resumed.fake().next((frame) => frame.method === "thread/resume");
+    expect(resume.params).toMatchObject({ threadId: "019a0000-0000-7000-8000-000000000001", cwd: "/srv/app", excludeTurns: true });
+    await until(() => resumed.sink.sessions.length === 1);
+    expect(resumed.sink.sessions).toEqual(["019a0000-0000-7000-8000-000000000001"]);
+
+    const missing = startCodex({ resume: "019a0000-0000-7000-8000-000000000002" }, (fake) => {
+      fake.resumeError = "no rollout found for thread id 019a0000-0000-7000-8000-000000000002";
+    });
+    await until(() => !!missing.fake());
+    await until(() => missing.sink.endings.length === 1, 4_000);
+    expect(missing.sink.endings[0]).toContain("没能接着这段对话");
+    expect(missing.fake().received.some((frame) => frame.method === "thread/start")).toBe(false);
+  });
+
+  it("starts a new thread when the one to resume was never saved", async () => {
+    const { sink, fake } = startCodex({ resume: "019a0000-0000-7000-8000-000000000003", resumeOptional: true }, (fake) => {
+      fake.resumeError = "no rollout found for thread id 019a0000-0000-7000-8000-000000000003";
+    });
+    await until(() => !!fake());
+    await fake().next((frame) => frame.method === "thread/start");
+    await until(() => sink.sessions.length === 1);
+    expect(sink.sessions).toEqual([fake().threadId]);
+  });
+
+  it("ends with the reason when app-server exits, and refuses to send afterwards", async () => {
+    const { chat, sink, fake } = startCodex();
+    await until(() => !!fake());
+    await until(() => sink.activities.at(-1) === "idle");
+    fake().stderr.write("thread panicked\n");
+    fake().exit(101);
+    await until(() => sink.endings.length === 1);
+    expect(sink.endings[0]).toContain("状态 101");
+    expect(sink.endings[0]).toContain("thread panicked");
+    await expect(chat.send("x", [])).rejects.toThrow("Codex 已停止");
+  });
+
+  it("notices a malformed line and keeps going", async () => {
+    const { chat, sink, fake } = startCodex();
+    await until(() => !!fake());
+    await until(() => sink.activities.at(-1) === "idle");
+    fake().stdout.write("{not json\n");
+    fake().onTurn = () => fake().notify("item/completed", { turnId: fake().turnId, item: { type: "agentMessage", id: "m", text: "still here" } });
+    await chat.send("hi", []);
+    await until(() => rows(sink).some((row) => row.text === "still here"));
+    expect(sink.notices.some((text) => text.includes("{not json"))).toBe(true);
+  });
+
+  it("does not resurrect an Auto approval prompt if the classifier resolves after turn completion", async () => {
+    let resolveReview!: (value: { allow: boolean; reason: string }) => void;
+    const reviewAction = vi.fn(() => new Promise<{ allow: boolean; reason: string }>((resolve) => {
+      resolveReview = resolve;
+    }));
+    const { chat, sink, fake } = startCodex({
+      permission: "auto",
+      reviewAutoAction: reviewAction,
+    });
+    await until(() => !!fake());
+    fake().onTurn = () => {
+      fake().notify("turn/started", { turn: { id: fake().turnId, status: "inProgress" } });
+      fake().send({
+        id: 88,
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: fake().threadId,
+          turnId: fake().turnId,
+          itemId: "exec-stale",
+          command: "rm -rf /tmp/stale",
+          cwd: "/srv/app",
+          availableDecisions: ["accept", "decline"],
+        },
+      });
+    };
+    await chat.send("clean up", []);
+    await until(() => reviewAction.mock.calls.length === 1);
+    expect(sink.prompts.size).toBe(0);
+
+    // Turn finishes before the classifier returns.
+    fake().notify("turn/completed", { turn: { id: fake().turnId, status: "completed" } });
+    await until(() => sink.activities.at(-1) === "idle");
+
+    // Classifier later resolves with a refusal / handoff — must NOT resurface a stale prompt.
+    resolveReview({ allow: false, reason: "late deny" });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(sink.prompts.size).toBe(0);
+    expect(fake().received.some((frame) => frame.id === 88)).toBe(false);
+  });
+});

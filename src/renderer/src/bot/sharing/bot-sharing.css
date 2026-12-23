@@ -1,0 +1,352 @@
+/* Bot export and import dialogs, the Bot's computer and sharing in its settings, and a group room's
+   machines line; colours from bot-workspace.css. */
+
+.bot-share {
+  width: min(620px, calc(100vw - 48px));
+}
+
+.bot-share .bot-share__body {
+  display: grid;
+  gap: 10px;
+  max-height: min(68vh, 640px);
+  overflow-y: auto;
+}
+
+.bot-share__lead,
+.bot-share__untrusted {
+  margin: 0;
+  color: var(--bot-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.bot-share__untrusted {
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: var(--bot-waiting-text);
+  background: var(--bot-waiting-soft);
+}
+
+.bot-share__alert {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: var(--bot-danger);
+  background: rgba(255, 105, 97, 0.12);
+  font-size: 12px;
+}
+
+.bot-share .bot-share__group {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.bot-share .bot-share__group legend {
+  margin-bottom: 2px;
+  padding: 0;
+  color: var(--bot-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.bot-share .bot-share__check {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.bot-share .bot-share__check > span {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+
+.bot-share .bot-share__check small,
+.bot-share .bot-share__check code + small {
+  overflow-wrap: anywhere;
+  color: var(--bot-secondary);
+  font-size: 11px;
+}
+
+.bot-share .bot-share__field {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.bot-share .bot-share__field > span:first-child {
+  color: var(--bot-secondary);
+  font-size: 11px;
+}
+
+.bot-share__files,
+.bot-share__flags,
+.bot-share__lines,
+.bot-share__left-out ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.bot-share__files summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: default;
+}
+
+.bot-share__files summary small {
+  color: var(--bot-secondary);
+  font-size: 11px;
+}
+
+.bot-share pre,
+.bot-share .bot-share__text {
+  max-height: 220px;
+  margin: 4px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--bot-fill);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bot-share__flags li {
+  color: var(--bot-waiting-text);
+}
+
+.bot-share__flags li[data-kind="secret"] {
+  color: var(--bot-danger);
+}
+
+.bot-share__lines {
+  padding-left: 26px;
+  color: var(--bot-secondary);
+}
+
+.bot-share__lines li::before {
+  content: "· ";
+}
+
+.bot-share__left-out,
+.bot-share__note {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.bot-share__left-out li {
+  color: var(--bot-secondary);
+}
+
+.bot-share__avatar {
+  width: 96px;
+  height: 96px;
+  margin-top: 4px;
+  border-radius: 12px;
+  object-fit: cover;
+}
+
+.bot-share__avatar--small {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+}
+
+.bot-share__skill {
+  display: grid;
+  gap: 2px;
+}
+
+.bot-share__skill details summary {
+  padding-left: 26px;
+  color: var(--bot-accent);
+  font-size: 11px;
+}
+
+.bot-import__actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.bot-import__found {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.bot-import__found ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bot-share .bot-import__source {
+  display: grid;
+  width: 100%;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 0.5px solid var(--bot-field-border);
+  border-radius: 8px;
+  color: var(--bot-text);
+  background: var(--bot-fill);
+  text-align: left;
+}
+
+.bot-share .bot-import__source:hover:not(:disabled) {
+  background: var(--bot-fill-hover);
+}
+
+.bot-share .bot-import__source small {
+  overflow-wrap: anywhere;
+  color: var(--bot-secondary);
+  font-size: 11px;
+}
+
+/* The Bot's computer and sharing, in its settings. */
+.bot-computer-picker {
+  display: grid;
+  gap: 10px;
+  min-inline-size: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  color: var(--mac-text);
+}
+.bot-computer-picker > legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  clip-path: inset(50%);
+  overflow: hidden;
+}
+.bot-computer-picker__hint,
+.bot-computer-picker__footer small,
+.bot-computer-picker__copy small {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.bot-computer-picker__list {
+  border: 1px solid var(--settings-line, var(--mac-separator));
+  border-radius: 8px;
+  background: var(--settings-card, var(--mac-card));
+  overflow: hidden;
+}
+.bot-computer-picker__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+.bot-computer-picker__list > * + * { border-top: 1px solid var(--settings-line, var(--mac-separator)); }
+.bot-computer-picker__row:hover:not([data-unavailable]),
+.bot-computer-picker__row:has(:checked) { background: var(--settings-hover, var(--mac-control-hover)); }
+.bot-computer-picker__row input[type="radio"] {
+  appearance: none;
+  box-sizing: border-box;
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--mac-field-border);
+  border-radius: 50%;
+  background: var(--settings-card, var(--mac-card));
+}
+.bot-computer-picker__row input[type="radio"]:checked { border: 5px solid var(--mac-accent-strong); }
+.bot-computer-picker__row input:focus-visible { outline: 2px solid var(--mac-accent-strong); outline-offset: 2px; }
+.bot-computer-picker__copy { flex: 1; min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere; }
+.bot-computer-picker__copy strong { font-size: 13px; font-weight: 600; }
+.bot-computer-picker__group { padding: 6px 12px; background: var(--settings-fill, var(--mac-control)); color: var(--mac-secondary); font-size: 11px; font-weight: 550; }
+.bot-computer-picker__row[data-unavailable] { color: var(--mac-secondary); cursor: default; }
+.bot-computer-picker__row[data-unavailable] input { opacity: .55; }
+.bot-computer-picker__tag { padding: 2px 6px; border-radius: 4px; background: var(--settings-fill, var(--mac-control)); color: var(--mac-secondary); font-size: 11px; }
+.bot-computer-picker__footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+
+.bot-editor .bot-sharing-section__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bot-editor .bot-sharing-section__row button {
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--bot-accent);
+  background: transparent;
+  font-size: 12px;
+}
+
+.bot-editor .bot-sharing-section__row button:hover:not(:disabled) {
+  background: var(--bot-fill-hover);
+}
+
+.bot-shared-from {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin: 0;
+  color: var(--bot-secondary);
+  font-size: 11px;
+}
+
+.bot-shared-from__where {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-shared-from__rest {
+  flex: 0 0 auto;
+}
+
+/* A group room's line of where each member works. */
+.bot-group-machines {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.bot-group-machines__chip {
+  display: inline-flex;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  color: var(--bot-secondary);
+  background: var(--bot-fill);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-group-machines__chip strong {
+  color: var(--bot-text);
+  font-weight: 600;
+}

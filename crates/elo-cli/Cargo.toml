@@ -1,0 +1,35 @@
+[package]
+name = "elo-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+default-run = "elo"
+
+[[bin]]
+name = "elo"
+path = "src/main.rs"
+
+[[bin]]
+name = "moshi"
+path = "src/bin/moshi.rs"
+
+[dependencies]
+elo-protocol.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio.workspace = true
+time.workspace = true
+url.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.cargo]
+# Keep the scaffold's dependency list in sync with the frozen workspace lockfile.
+unused_dependencies = "allow"

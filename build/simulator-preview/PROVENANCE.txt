@@ -1,0 +1,4 @@
+Expo serve-sim 0.10.2
+https://registry.npmjs.org/@expo/serve-sim/-/serve-sim-0.10.2.tgz
+sha512-JjymGleV+im4Ml80OBwTdQITVYRyAnO8dK6imjmn5NBqKReBxKfoU7zdebyJ1vYJ0jz1sMJKI6R3B0Gq9C7NUQ==
+Apache-2.0; LICENSE and NOTICE retained.

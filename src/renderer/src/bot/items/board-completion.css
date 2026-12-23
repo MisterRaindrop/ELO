@@ -1,0 +1,53 @@
+.board-completion {
+  min-width: 0;
+  margin: 8px 12px;
+  padding: 10px;
+  border: 1px solid var(--mac-separator-strong);
+  border-radius: 8px;
+  background: var(--mac-card);
+  font-size: 12px;
+}
+
+.bot-items-panel__board-completions {
+  flex-shrink: 0;
+  max-height: 45%;
+  overflow-y: auto;
+}
+
+.board-completion p {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+
+.board-completion__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.board-completion__actions button {
+  border: 1px solid var(--mac-separator-strong);
+  border-radius: 5px;
+  padding: 4px 8px;
+  background: var(--mac-control);
+  color: var(--mac-text);
+  cursor: pointer;
+}
+
+.board-completion__actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.board-completion [role="alert"] {
+  margin: 8px 0 0;
+  color: var(--mac-danger-text);
+}
+
+.activity-row--board {
+  flex-wrap: wrap;
+}
+
+.activity-row--board > .board-completion {
+  flex: 1 1 100%;
+}

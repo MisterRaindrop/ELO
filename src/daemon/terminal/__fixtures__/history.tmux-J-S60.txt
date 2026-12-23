@@ -1,0 +1,33 @@
+row 01 c1
+row 02 c2
+row 03 c3
+row 04 c4
+row 05 c5
+row 06 c6
+row 07 c7
+row 08 c8
+row 09 c9
+row 10 c10
+row 11 c11
+row 12 c12
+row 13 c13
+row 14 c14
+row 15 c15
+row 16 c16
+row 17 c17
+row 18 c18
+row 19 c19
+row 20 c20
+row 21 c21
+row 22 c22
+row 23 c23
+row 24 c24
+row 25 c25
+row 26 c26
+row 27 c27
+row 28 c28
+row 29 c29
+row 30 c30
+long-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-end
+ bg-line 
+中文宽字符测试abc

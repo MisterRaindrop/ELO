@@ -1,0 +1,9 @@
+{"op":"resize","cols":12,"rows":3}
+{"op":"feed","bytesBase64":"YmVmb3Jl"}
+{"op":"checkpoint","dir":"repair"}
+{"op":"feed","bytesBase64":"LW5leHQ="}
+{"op":"damageCheckpoint","dir":"repair","metadataCwd":"/tmp/from-meta"}
+{"op":"checkpoint"}
+{"op":"feed","bytesBase64":"DQphZnRlchtdNzUwMTs/Bw=="}
+{"op":"restoreFromDisk","dir":"repair","exactLog":true,"generation":2}
+{"op":"attach","clientId":"after-repair"}

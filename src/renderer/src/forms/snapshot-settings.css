@@ -1,0 +1,148 @@
+/* Window SnapShots settings section styles */
+
+.snapshot-settings {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.snapshot-permissions {
+  display: grid;
+  gap: 8px;
+}
+
+.snapshot-permissions__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.snapshot-permissions__pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.snapshot-perm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 550;
+  background: var(--settings-fill, rgba(127, 127, 127, 0.1));
+  box-shadow: inset 0 0 0 1px var(--settings-line, rgba(127, 127, 127, 0.18));
+  color: var(--mac-text);
+}
+
+.snapshot-perm-pill__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.snapshot-perm-pill--granted .snapshot-perm-pill__dot {
+  background: #22c55e;
+}
+
+.snapshot-perm-pill--denied .snapshot-perm-pill__dot {
+  background: #ef4444;
+}
+
+.snapshot-perm-pill--not-determined .snapshot-perm-pill__dot {
+  background: #f59e0b;
+}
+
+.snapshot-perm-pill--unsupported .snapshot-perm-pill__dot {
+  background: #9ca3af;
+}
+
+.snapshot-perm-pill__status {
+  color: var(--mac-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.snapshot-permissions__guidance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--settings-radius-sm, 8px);
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--mac-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.snapshot-permissions__deeplink {
+  flex: none;
+  white-space: nowrap;
+}
+
+.snapshot-shortcut-note {
+  margin: -4px 0 4px;
+  padding: 7px 10px;
+  border-radius: var(--settings-radius-sm, 8px);
+  background: var(--settings-fill, rgba(127, 127, 127, 0.08));
+  box-shadow: inset 0 0 0 1px var(--settings-line, rgba(127, 127, 127, 0.14));
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.snapshot-shortcut-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.snapshot-shortcut-custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.snapshot-shortcut-custom input {
+  width: 168px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--mac-field-border, rgba(127, 127, 127, 0.28));
+  background: var(--mac-field, transparent);
+  color: var(--mac-text);
+  font-family: var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+}
+
+.snapshot-test-block {
+  display: grid;
+  gap: 10px;
+}
+
+.snapshot-test-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.snapshot-settings__error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--settings-radius-sm, 8px);
+  background: var(--mac-danger-soft, rgba(239, 68, 68, 0.14));
+  color: var(--mac-danger-text, #ef4444);
+  font-size: 12px;
+}

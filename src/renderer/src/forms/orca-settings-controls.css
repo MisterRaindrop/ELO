@@ -1,0 +1,398 @@
+/* Orca-style grouped settings controls shared by Terminal, Appearance, and Chat pages. */
+.orca-settings-stack {
+  display: grid;
+  gap: 24px;
+}
+
+.orca-settings-group {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.orca-settings-group__head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.orca-settings-group__title {
+  margin: 0;
+  color: var(--mac-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.orca-settings-group__desc {
+  margin: 3px 0 0;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.orca-settings-group__body {
+  display: grid;
+  overflow: hidden;
+  border-radius: var(--settings-radius-lg, 12px);
+  background: var(--settings-card, var(--mac-card));
+  box-shadow: inset 0 0 0 1px var(--settings-ring, var(--mac-field-border));
+}
+
+.orca-settings-row {
+  display: flex;
+  min-height: 54px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--settings-line, var(--mac-separator));
+}
+
+.orca-settings-row--top {
+  align-items: flex-start;
+}
+
+.orca-settings-row:last-child {
+  border-bottom: 0;
+}
+
+.orca-settings-row__copy {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 3px;
+}
+
+.orca-settings-row__copy strong {
+  color: var(--mac-text);
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.orca-settings-row__copy small {
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.orca-settings-row__control {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.orca-settings-block {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--settings-line, var(--mac-separator));
+}
+
+.orca-settings-block:last-child {
+  border-bottom: 0;
+}
+
+/* Pill switch inside Orca rows */
+.orca-switch {
+  position: relative;
+  width: 38px;
+  min-width: 38px;
+  height: 22px;
+  min-height: 22px;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--mac-control-hover);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+  appearance: none;
+  cursor: pointer;
+  transition: background-color 150ms ease;
+}
+
+.orca-switch::before {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  content: "";
+  transition: transform 150ms ease;
+}
+
+.orca-switch:checked {
+  background: var(--mac-accent-strong);
+}
+
+.orca-switch:checked::before {
+  transform: translateX(16px);
+}
+
+.orca-switch:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.orca-switch:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+/* Number stepper (- [ input ] + suffix) */
+.orca-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.orca-stepper__btn {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--settings-radius-sm, 6px);
+  color: var(--mac-text);
+  background: var(--settings-fill, var(--mac-control));
+  box-shadow: inset 0 0 0 1px var(--settings-ring, var(--mac-field-border));
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.orca-stepper__btn:hover:not(:disabled) {
+  background: var(--settings-hover, var(--mac-control-hover));
+}
+
+.orca-stepper__btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.orca-stepper input[type="number"] {
+  width: 68px;
+  min-height: 28px;
+  padding: 2px 8px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.orca-stepper__suffix {
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* 3-card slider grid (Scroll speed) */
+.orca-slider-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .orca-slider-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.orca-slider-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--settings-radius-md, 10px);
+  background: var(--settings-fill, var(--mac-control));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+}
+
+.orca-slider-card__top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.orca-slider-card__top strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.orca-slider-card__top small {
+  display: block;
+  margin-top: 2px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.orca-slider-card__badge {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 5px;
+  color: var(--mac-text);
+  background: var(--settings-card, var(--mac-card));
+  box-shadow: inset 0 0 0 1px var(--settings-line, var(--mac-separator));
+  font: 500 11px/1.3 var(--mac-mono, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.orca-slider-card input[type="range"] {
+  width: 100%;
+  margin: 0;
+}
+
+.orca-slider-card__bounds {
+  display: flex;
+  justify-content: space-between;
+  color: var(--mac-tertiary);
+  font: 10.5px/1 var(--mac-mono, monospace);
+}
+
+/* Collapsible Advanced disclosure */
+.orca-disclosure {
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+}
+
+.orca-disclosure__trigger {
+  display: flex;
+  width: 100%;
+  min-height: 44px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  border: 0;
+  color: var(--mac-secondary);
+  background: transparent;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+}
+
+.orca-disclosure__trigger:hover {
+  color: var(--mac-text);
+  background: var(--settings-hover, var(--mac-control-hover));
+}
+
+.orca-disclosure__chevron {
+  display: inline-block;
+  font-size: 10px;
+  transition: transform 140ms ease;
+}
+
+.orca-disclosure__chevron--open {
+  transform: rotate(90deg);
+}
+
+.orca-disclosure__content {
+  border-top: 1px solid var(--settings-line, var(--mac-separator));
+}
+
+.orca-settings-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px 8px;
+  background: color-mix(in srgb, var(--settings-fill, var(--mac-control)) 45%, transparent);
+  border-bottom: 1px solid var(--settings-line, var(--mac-separator));
+}
+
+.orca-settings-subhead h4 {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.orca-settings-error {
+  margin: 4px 0 0;
+  color: var(--mac-danger);
+  font-size: 12px;
+}
+
+.orca-settings-warn {
+  margin: 4px 0 0;
+  color: var(--settings-warn-text, var(--mac-orange));
+  font-size: 12px;
+}
+
+.orca-inline-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.orca-contrast-panel {
+  display: grid;
+  gap: 10px;
+  padding: 12px 16px 14px;
+  border-bottom: 1px solid var(--settings-line, var(--mac-separator));
+  background: color-mix(in srgb, var(--settings-fill, var(--mac-control)) 35%, transparent);
+}
+
+.orca-contrast-panel:last-child {
+  border-bottom: 0;
+}
+
+.orca-contrast-slider-row {
+  display: grid;
+  gap: 6px;
+}
+
+.orca-contrast-slider-row input[type="range"] {
+  width: 100%;
+  margin: 0;
+}
+
+.orca-contrast-slider-labels {
+  display: flex;
+  justify-content: space-between;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+.orca-font-autocomplete {
+  position: relative;
+  width: min(260px, 100%);
+}
+
+.orca-font-autocomplete input {
+  width: 100%;
+  padding-right: 28px;
+}
+
+.orca-font-autocomplete__clear {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--mac-tertiary);
+  background: transparent;
+  font-size: 13px;
+  transform: translateY(-50%);
+  cursor: pointer;
+}
+
+.orca-font-autocomplete__clear:hover {
+  color: var(--mac-text);
+  background: var(--settings-hover, var(--mac-control-hover));
+}

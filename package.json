@@ -1,0 +1,323 @@
+{
+  "name": "moshi-hub",
+  "version": "0.25.0",
+  "description": "A cross-platform workspace for AI coding agents, terminals, remote tmux sessions, and task coordination.",
+  "author": "MisterRaindrop",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MisterRaindrop/ELO.git"
+  },
+  "homepage": "https://github.com/MisterRaindrop/ELO#readme",
+  "bugs": {
+    "url": "https://github.com/MisterRaindrop/ELO/issues"
+  },
+  "private": true,
+  "type": "module",
+  "main": "./out/main/index.js",
+  "engines": {
+    "node": ">=24.0.0",
+    "npm": ">=10.0.0"
+  },
+  "scripts": {
+    "predev": "node ./scripts/ensure-node-pty-helper.cjs",
+    "dev": "electron-vite dev",
+    "predev:v3": "node ./scripts/ensure-node-pty-helper.cjs",
+    "dev:v3": "MOSHI_HUB_DEV_SLOT=2 electron-vite dev",
+    "dev:v5": "MOSHI_HUB_DEV_SLOT=5 electron-vite dev",
+    "dev:local-voice": "MOSHI_HUB_DEV_SLOT=6 electron-vite dev",
+    "dev:local-voice:stack": "bash ./scripts/dev-local-voice-stack.sh",
+    "voice:livekit": "bash ./scripts/run-local-livekit.sh",
+    "voice:speaker:setup": "bash ./scripts/setup-local-speaker.sh",
+    "dev:v4": "node scripts/dev-v4.mjs",
+    "preview:themes": "node scripts/preview-themes.mjs",
+    "build": "npm run typecheck && npm run build:app",
+    "build:app": "electron-vite build",
+    "postinstall": "node ./scripts/fix-node-pty-permissions.cjs && node ./scripts/patch-xterm-daemon.cjs",
+    "build:icon": "bash ./scripts/build-icon.sh",
+    "build:remote-daemon": "node ./scripts/remote-daemon/build-remote-daemon.mjs",
+    "build:local-daemon": "node ./scripts/build-local-rust-daemon.mjs",
+    "build:rust-binaries": "node ./scripts/build-local-rust-binaries.mjs",
+    "build:win-daemon": "node ./scripts/build-windows-rust-daemon.mjs",
+    "prepackage:mac": "node ./scripts/fix-node-pty-permissions.cjs && node ./scripts/check-node-pty-leaks.cjs && bash ./scripts/build-mobile-pairing-qr.sh && python3 scripts/prepare-simulator-preview.py --ensure",
+    "package:mac": "install-electron && npm run build && npm run build:remote-daemon -- --release && npm run build:rust-binaries && node scripts/prepare-local-voice-runtime.cjs && node scripts/remote-daemon/check-remote-daemon.mjs && electron-builder --mac dmg zip --arm64 --publish never -c.electronDist=node_modules/electron/dist -c.mac.identity=null -c.mac.notarize=false",
+    "package:mac:signed": "bash ./scripts/release-mac.sh never",
+    "package:linux": "npm run build && npm run build:rust-binaries && electron-builder --linux AppImage deb --publish never",
+    "package:win": "npm run build && npm run build:win-daemon -- --arch x64 && electron-builder --win nsis --x64 --publish never",
+    "release:mac": "bash ./scripts/release-mac.sh draft",
+    "release:oneclick": "bash ./scripts/oneclick-release-mac.sh",
+    "package:voice-test": "npm run build && node scripts/prepare-local-voice-runtime.cjs && node scripts/package-voice-test.cjs",
+    "install:mac": "bash ./scripts/install-macos.sh",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run --configLoader runner",
+    "test:coverage": "vitest run --configLoader runner --coverage && node scripts/autotest/summarize-coverage.mjs --input coverage/coverage-summary.json",
+    "test:coverage:all": "vitest run --configLoader runner -c vitest.coverage-all.config.ts --coverage && node scripts/autotest/summarize-coverage.mjs --input coverage/combined/coverage-summary.json",
+    "test:nightly": "vitest run --configLoader runner -c vitest.nightly.config.ts",
+    "test:nightly:coverage": "vitest run --configLoader runner -c vitest.nightly.config.ts --coverage && node scripts/autotest/summarize-coverage.mjs --input coverage/nightly/coverage-summary.json",
+    "test:nightly:code": "vitest run --configLoader runner -c vitest.nightly.config.ts tests/nightly/L1-specs tests/nightly/infra",
+    "test:nightly:upgrade": "vitest run --configLoader runner -c vitest.nightly.config.ts tests/nightly/upgrade",
+    "test:nightly:pipeline": "vitest run --configLoader runner -c vitest.nightly.config.ts tests/nightly/L4-pipeline",
+    "test:nightly:gui": "vitest run --configLoader runner -c vitest.gui.config.ts",
+    "measure:bundle": "node scripts/autotest/measure-bundle.mjs --markdown",
+    "autotest:nightly:local": "node scripts/autotest/run-local-nightly.mjs",
+    "autotest:plan": "node scripts/autotest/plan-from-diff.mjs",
+    "autotest:explore": "node scripts/autotest/explore-agent.mjs",
+    "autotest:explore:live": "node --env-file-if-exists=.env.autotest scripts/autotest/explore-agent.mjs --adapter tests/harness/live-electron-adapter.mjs",
+    "autotest:triage": "node scripts/autotest/triage.mjs",
+    "autotest:guard": "node scripts/autotest/guard-diff.mjs",
+    "test:pty-leaks": "node ./scripts/check-node-pty-leaks.cjs",
+    "audit:clean": "node ./scripts/audit-package.cjs --repo",
+    "check:commit-msg": "node ./scripts/check-commit-msg.mjs",
+    "check:docs": "node ./scripts/check-docs.mjs",
+    "check:i18n": "node ./scripts/check-i18n.mjs",
+    "lint": "biome lint --diagnostic-level=error .",
+    "format": "biome format --write .",
+    "hooks:install": "git config core.hooksPath .githooks",
+    "prepare:simulator": "python3 scripts/prepare-simulator-preview.py"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.305",
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "@noble/ciphers": "^2.4.0",
+    "@noble/curves": "^2.4.0",
+    "@xterm/addon-serialize": "^0.13.0",
+    "@xterm/addon-serialize-daemon": "npm:@xterm/addon-serialize@0.15.0-beta.330",
+    "@xterm/headless": "^5.5.0",
+    "@xterm/headless-daemon": "npm:@xterm/headless@6.1.0-beta.334",
+    "@xterm/xterm": "^5.5.0",
+    "builder-util-runtime": "9.7.0",
+    "electron-updater": "^6.8.11",
+    "livekit-server-sdk": "^2.19.1",
+    "node-pty": "^1.1.0",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@testing-library/jest-dom": "^6.8.0",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^24.3.0",
+    "@types/react": "^19.1.10",
+    "@types/react-dom": "^19.1.7",
+    "@types/ws": "^8.18.2",
+    "@vitejs/plugin-react": "^5.0.2",
+    "@vitest/coverage-v8": "^4.1.12",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-image": "^0.8.0",
+    "@xterm/addon-ligatures": "^0.9.0",
+    "@xterm/addon-search": "^0.15.0",
+    "@xterm/addon-webgl": "^0.18.0",
+    "electron": "^44.2.0",
+    "electron-builder": "^26.15.3",
+    "electron-vite": "^4.0.0",
+    "fast-check": "^4.11.0",
+    "jsdom": "^26.1.0",
+    "livekit-client": "^2.22.3",
+    "mermaid": "^11.17.2",
+    "monaco-editor": "^0.58.0",
+    "playwright": "^1.65.2",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.3",
+    "vitest": "^4.1.12"
+  },
+  "build": {
+    "appId": "com.misterraindrop.moshihub",
+    "productName": "ELO",
+    "artifactName": "ELO-${version}-${arch}.${ext}",
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/node-pty/**/*",
+      "out/main/moshi-cli.js",
+      "out/daemon/**/*",
+      "out/plugins/**/*"
+    ],
+    "files": [
+      "out/**/*",
+      "!out/remote-daemon/**",
+      "!out/remote-daemon-cache/**",
+      "!**/node_modules/**/*.test.*",
+      "!**/node_modules/**/*.map",
+      "!**/node_modules/**/*.d.{ts,cts,mts}",
+      "package.json",
+      "LICENSE",
+      "THIRD_PARTY_NOTICES.md",
+      "!**/node_modules/@anthropic-ai/claude-agent-sdk-*/**",
+      "!**/node_modules/@anthropic-ai/sdk/**",
+      "!out/.remote-daemon-*/**",
+      "!out/.remote-daemon-publish-*/**",
+      "!out/.remote-daemon-publish-*.lock"
+    ],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "afterPack": "scripts/after-pack.cjs",
+    "afterSign": "scripts/after-sign.cjs",
+    "electronLanguages": [
+      "en",
+      "zh_CN"
+    ],
+    "generateUpdatesFilesForAllChannels": true,
+    "mac": {
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "ELO uses the microphone when you start a voice discussion."
+      },
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.icns",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.inherit.plist",
+      "notarize": true,
+      "minimumSystemVersion": "13.0",
+      "files": [
+        "package.json",
+        "!node_modules/node-pty/prebuilds/!(darwin-${arch}){,/**}",
+        "!node_modules/node-pty/build/!(Release){,/**}",
+        "!node_modules/node-pty/build/Release/!(pty.node|spawn-helper){,/**}"
+      ],
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "build/mobile-pairing-qr",
+          "to": "mobile-pairing-qr"
+        },
+        {
+          "from": "build/simulator-preview",
+          "to": "simulator-preview"
+        },
+        {
+          "from": "build/runtime/uv",
+          "to": "qwen-runtime/uv"
+        },
+        {
+          "from": "build/runtime/livekit-server",
+          "to": "local-voice/livekit-server"
+        },
+        {
+          "from": "build/runtime/livekit-voice",
+          "to": "local-voice/livekit-voice"
+        },
+        {
+          "from": "build/runtime/licenses",
+          "to": "local-voice/licenses"
+        }
+      ]
+    },
+    "linux": {
+      "files": [
+        "!node_modules/node-pty/prebuilds/!(linux-${arch}){,/**}"
+      ],
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "build/icons",
+      "category": "Development",
+      "maintainer": "ELO Maintainers",
+      "executableName": "moshi-hub"
+    },
+    "win": {
+      "files": [
+        "!node_modules/node-pty/prebuilds/!(win32-${arch}){,/**}"
+      ],
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    },
+    "dmg": {
+      "title": "ELO ${version}",
+      "contents": [
+        {
+          "x": 140,
+          "y": 220
+        },
+        {
+          "x": 420,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "MisterRaindrop",
+      "repo": "ELO",
+      "releaseType": "draft",
+      "vPrefixedTagName": true
+    },
+    "extraResources": [
+      {
+        "from": "out/remote-daemon",
+        "to": "remote-daemon",
+        "filter": [
+          "manifest.json",
+          "SHA256SUMS",
+          "*.tar.gz"
+        ]
+      },
+      {
+        "from": "services/qwen-voice",
+        "to": "qwen-voice",
+        "filter": [
+          "*.py",
+          "!test_*.py",
+          "requirements.txt"
+        ]
+      },
+      {
+        "from": "resources/skills",
+        "to": "skills"
+      }
+    ]
+  },
+  "overrides": {
+    "dompurify": ">=3.5.1",
+    "tar": ">=8.0.2",
+    "@xterm/addon-serialize-daemon": {
+      "@xterm/xterm": "$@xterm/xterm"
+    }
+  }
+}

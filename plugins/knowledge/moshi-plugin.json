@@ -1,0 +1,131 @@
+{
+  "manifestVersion": 1,
+  "id": "knowledge",
+  "publisher": "moshi",
+  "name": "知识库",
+  "nameEn": "Knowledge base",
+  "version": "0.1.0",
+  "description": "收集各台主机上 Claude、Codex 的对话（脱敏后存进原始层），沉淀经验、工作总结和 skill（知识层，经验和 skill 审核后入库），通过 MCP 给 Agent 按需查询。",
+  "descriptionEn": "Collect redacted Claude and Codex conversations from your computers. Keep experience, reports and skills in a knowledge base, with experience and skills reviewed before saving. Agents can query it through MCP.",
+  "engines": { "moshi": ">=0.9.0" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "dist/knowledge-worker.mjs",
+  "idleShutdownMs": 120000,
+  "contributes": {
+    "panels": [
+      { "id": "wiki", "title": "知识库", "titleEn": "Knowledge base", "icon": "book", "entry": "dist/wiki/index.html", "ui": "html", "placement": "global-sidebar" }
+    ],
+    "commands": [
+      { "id": "collect.now", "title": "知识库：立即收集对话", "titleEn": "Knowledge: collect conversations now" },
+      { "id": "review.open", "title": "知识库：打开待审核", "titleEn": "Knowledge: open pending review" },
+      { "id": "report.generate", "title": "知识库：生成工作总结", "titleEn": "Knowledge: generate report" },
+      { "id": "skills.discover", "title": "知识库：发现重复流程", "titleEn": "Knowledge: find repeated workflows" }
+    ],
+    "settings": [
+      { "key": "collectHosts", "title": "收集哪些主机", "titleEn": "Computers to collect from", "type": "hostList", "default": [] },
+      { "key": "collectSinceDays", "title": "只收集最近几天改动过的对话（0 表示全部）", "titleEn": "Collect conversations changed in the last N days (0 for all)", "type": "number", "default": 0, "minimum": 0 },
+      { "key": "rawDiskCapGb", "title": "原始层磁盘上限 (GB)", "titleEn": "Raw data disk limit (GB)", "type": "number", "default": 20, "minimum": 1 },
+      { "key": "knowledgeRemote", "title": "知识层 Git 仓库", "titleEn": "Knowledge Git repository", "type": "string", "default": "", "placeholder": "git@github.com:me/elo-knowledge.git" },
+      { "key": "redactContacts", "title": "邮箱和内网 IP 也脱敏", "titleEn": "Also redact email and private IP addresses", "type": "boolean", "default": true },
+      { "key": "redactAlways", "title": "总是脱敏的词（每行一个）", "titleEn": "Always redact these words (one per line)", "type": "stringList", "default": [] },
+      { "key": "redactNever", "title": "永不脱敏的词（每行一个）", "titleEn": "Never redact these words (one per line)", "type": "stringList", "default": [] },
+      { "key": "searchIncludePending", "title": "搜索时包含待审核草稿（降权标注，不写入正式库）", "titleEn": "Include pending drafts in search (demoted and labeled, never committed)", "type": "boolean", "default": false }
+    ],
+    "schedules": [
+      { "id": "collect", "title": "增量收集", "titleEn": "Collect updates", "kind": "interval", "intervalMinutes": 10, "command": "collect.now", "misfire": "run-once" },
+      { "id": "skill-candidates", "title": "发现重复流程", "titleEn": "Find repeated workflows", "kind": "weekly", "weekday": 1, "localTime": "09:00", "command": "skills.discover", "misfire": "run-once" }
+    ],
+    "skills": [
+      {
+        "slug": "kb-lookup",
+        "path": "skills/kb-lookup",
+        "name": "查经验",
+        "nameEn": "Look Up Prior Work",
+        "description": "按目录或关键词查找已审核的经验、Skill 和总结，也能检索历史会话来核对做过的工作。",
+        "descriptionEn": "Find reviewed lessons, skills, and reports by browsing the index or searching keywords. Search past sessions for supporting context.",
+        "requiresTools": [
+          "kb_index",
+          "kb_search_knowledge",
+          "kb_read_entry",
+          "kb_search"
+        ],
+        "remoteSupported": true
+      },
+      {
+        "slug": "kb-distill",
+        "path": "skills/kb-distill",
+        "name": "提炼经验",
+        "nameEn": "Distill a Lesson",
+        "description": "把当前会话中验证过的做法与踩过的坑整理成经验草稿，提交知识库审核。",
+        "descriptionEn": "Turn a verified solution and the pitfalls encountered in a session into a lesson draft for review in the knowledge base.",
+        "requiresTools": [
+          "kb_propose_entry"
+        ],
+        "remoteSupported": true
+      },
+      {
+        "slug": "kb-make-skill",
+        "path": "skills/kb-make-skill",
+        "name": "做成 Skill",
+        "nameEn": "Turn a Workflow into a Skill",
+        "description": "把重复执行的流程整理成可复用的 Skill，记录前提、命令、占位符和验收步骤后提交审核。",
+        "descriptionEn": "Turn a repeated workflow into a reusable skill with prerequisites, commands, placeholders, and verification steps, then submit it for review.",
+        "requiresTools": [
+          "kb_propose_entry"
+        ],
+        "remoteSupported": true
+      },
+      {
+        "slug": "kb-handover",
+        "path": "skills/kb-handover",
+        "name": "交接",
+        "nameEn": "Hand Over Work",
+        "description": "用交接文档记录工作目标、验证结果和未完成事项，保存到知识库供后续会话接手。",
+        "descriptionEn": "Save a handover document with the goal, verification results, and remaining tasks so another session can pick up the work.",
+        "requiresTools": [
+          "kb_save_document",
+          "kb_get_document"
+        ],
+        "remoteSupported": true
+      },
+      {
+        "slug": "kb-summary",
+        "path": "skills/kb-summary",
+        "name": "工作总结",
+        "nameEn": "Summarize Work",
+        "description": "按时间范围生成日报、周报或阶段总结，并把总结保存到本机知识库。",
+        "descriptionEn": "Generate a daily, weekly, or custom-period work summary and save it to the local knowledge base.",
+        "requiresTools": [
+          "kb_generate_report",
+          "kb_list_sessions"
+        ],
+        "remoteSupported": false
+      }
+    ],
+    "mcpTools": [
+      { "name": "kb_list_sessions", "readOnly": true, "remote": "read", "description": "List dated session summaries, with optional time range, host, and project filters.", "inputSchema": { "type": "object", "properties": { "from": { "type": "integer", "description": "Start of the time range, as a Unix timestamp in milliseconds." }, "to": { "type": "integer", "description": "End of the time range, as a Unix timestamp in milliseconds." }, "hostId": { "type": "string", "description": "Filter by host ID." }, "project": { "type": "string", "description": "Filter by project." }, "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of results." } } } },
+      { "name": "kb_search", "readOnly": true, "remote": "read", "description": "Search collected session records, knowledge entries, or both.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string", "description": "Search text." }, "kind": { "type": "string", "enum": ["raw", "knowledge", "both"], "description": "Layer to search. Defaults to both." }, "from": { "type": "integer", "description": "Start of the time range, as a Unix timestamp in milliseconds." }, "to": { "type": "integer", "description": "End of the time range, as a Unix timestamp in milliseconds." }, "hostId": { "type": "string", "description": "Filter raw results by host ID." }, "project": { "type": "string", "description": "Filter results by project." }, "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum number of results." } }, "required": ["query"] } },
+      { "name": "kb_read_session", "readOnly": true, "remote": "read", "description": "Read a character-limited excerpt from a collected session.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "description": "Session ID from kb_list_sessions or kb_search." }, "aroundIndex": { "type": "integer", "minimum": 0, "description": "Record index to center the excerpt on." }, "maxChars": { "type": "integer", "minimum": 200, "maximum": 50000, "description": "Maximum excerpt length in characters." } }, "required": ["id"] } },
+      { "name": "kb_get_document", "readOnly": true, "remote": "read", "description": "Read a document collected from a session or saved directly to the raw layer.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "description": "Document ID." }, "maxChars": { "type": "integer", "minimum": 200, "maximum": 200000, "description": "Maximum number of characters to return." } }, "required": ["id"] } },
+      { "name": "kb_list_documents", "readOnly": true, "remote": "read", "description": "List documents in the raw layer, including collected session artifacts and saved handovers.", "inputSchema": { "type": "object", "properties": { "origin": { "type": "string", "enum": ["collected", "saved"], "description": "Filter by how the document was added." }, "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum number of results." }, "offset": { "type": "integer", "minimum": 0, "description": "Number of results to skip." } } } },
+      { "name": "kb_save_document", "readOnly": false, "remote": "write", "description": "Redact and save a document in the raw layer.", "inputSchema": { "type": "object", "properties": { "name": { "type": "string", "description": "Filename." }, "content": { "type": "string", "description": "Document content in Markdown or plain text." }, "sessionId": { "type": "string", "description": "ID of the session that produced the document." } }, "required": ["name", "content"] } },
+      { "name": "kb_index", "readOnly": true, "remote": "read", "description": "Browse a paginated index of knowledge entries with IDs, types, titles, keywords, and projects.", "inputSchema": { "type": "object", "properties": { "kind": { "type": "string", "enum": ["experience", "skill", "report"], "description": "Filter by entry type." }, "project": { "type": "string", "description": "Filter by a substring of the project name." }, "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum number of results." }, "offset": { "type": "integer", "minimum": 0, "description": "Number of results to skip." } } } },
+      { "name": "kb_search_knowledge", "readOnly": true, "remote": "read", "description": "Search the knowledge layer for lessons, skills, and work reports.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string", "description": "Search text." }, "kind": { "type": "string", "enum": ["experience", "skill", "report"], "description": "Filter by entry type." }, "project": { "type": "string", "description": "Filter by project." }, "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum number of results." } }, "required": ["query"] } },
+      { "name": "kb_read_entry", "readOnly": true, "remote": "read", "description": "Read a knowledge entry or, if draft search is enabled, a pending draft. Use offsetChars to continue reading a long entry.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "description": "Knowledge entry ID or path, or draft:<uuid> for a pending draft." }, "offsetChars": { "type": "integer", "minimum": 0, "description": "Character offset in the entry body." }, "maxChars": { "type": "integer", "minimum": 200, "maximum": 8000, "description": "Maximum number of body characters to return." } }, "required": ["id"] } },
+      { "name": "kb_propose_entry", "readOnly": false, "remote": "write", "description": "Submit a lesson or skill draft for review. On the local host, provide sessionId to generate the draft. Provide id to propose an update to an existing entry.", "inputSchema": { "type": "object", "properties": { "kind": { "type": "string", "enum": ["experience", "skill"], "description": "Type of draft to submit." }, "title": { "type": "string", "description": "Draft title." }, "body": { "type": "string", "description": "Draft body in Markdown." }, "name": { "type": "string", "description": "Skill name." }, "id": { "type": "string", "description": "ID of the knowledge entry to update." }, "project": { "type": "string", "description": "Project identifier, such as github.com/owner/repo." }, "sessionId": { "type": "string", "description": "Session ID to draft from or cite as a source." }, "sources": { "type": "array", "items": { "type": "string" }, "description": "Source session IDs." }, "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags for the draft." }, "keywords": { "type": "array", "items": { "type": "string" }, "description": "Search terms in relevant languages, error codes, or aliases." } }, "required": ["kind"] } },
+      { "name": "kb_generate_report", "readOnly": false, "remote": "never", "description": "Generate and save a work report from session summaries for a time range. The report is written directly to the knowledge layer.", "inputSchema": { "type": "object", "properties": { "from": { "type": "integer", "description": "Start of the time range, as a Unix timestamp in milliseconds." }, "to": { "type": "integer", "description": "Exclusive end of the time range, as a Unix timestamp in milliseconds." } }, "required": ["from", "to"] } }
+    ]
+  },
+  "capabilities": [
+    { "kind": "hosts:read" },
+    { "kind": "remote:read", "paths": ["~/.claude/projects/**", "~/.codex/sessions/**"] },
+    { "kind": "agent:read" },
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" },
+    { "kind": "model:complete" },
+    { "kind": "notifications:show" },
+    { "kind": "mcp:provide" }
+  ]
+}

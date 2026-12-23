@@ -1,0 +1,151 @@
+package main
+
+import (
+	"bytes"
+	"io"
+	"testing"
+	"time"
+)
+
+func TestReadPacketWaitsForWriterToDrainBurst(t *testing.T) {
+	for index, name := range []string{"global", "server", "pair"} {
+		t.Run(name, func(t *testing.T) {
+			budgets := [3]*memoryBudget{{limit: 1 << 20}, {limit: 1 << 20}, {limit: 1 << 20}}
+			full := budgets[index]
+			full.limit = 4096
+			payload := bytes.Repeat([]byte("x"), 4096)
+			inFlight, err := readPacket(bytes.NewReader(payload), 4096, budgets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inFlight.release()
+
+			type result struct {
+				packet *packet
+				err    error
+			}
+			finished := make(chan result, 1)
+			go func() {
+				p, err := readPacket(bytes.NewReader(payload), 4096, budgets)
+				finished <- result{p, err}
+			}()
+			waitFor(t, time.Second, func() bool {
+				full.mu.Lock()
+				defer full.mu.Unlock()
+				return full.notify != nil
+			})
+			select {
+			case got := <-finished:
+				t.Fatalf("packet finished before the writer drained: %v", got.err)
+			default:
+			}
+			for _, budget := range budgets {
+				budget.mu.Lock()
+				used := budget.used
+				budget.mu.Unlock()
+				if used != 4096 {
+					t.Fatalf("waiter held budget bytes: %d", used)
+				}
+			}
+			inFlight.release()
+			select {
+			case got := <-finished:
+				if got.err != nil {
+					t.Fatal(got.err)
+				}
+				defer got.packet.release()
+				body, err := io.ReadAll(got.packet.reader())
+				if err != nil || !bytes.Equal(body, payload) {
+					t.Fatalf("resumed read returned %d bytes, err = %v", len(body), err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("packet did not resume when the writer drained")
+			}
+		})
+	}
+}
+
+func TestReadPacketTimesOutAndReleasesPartialReservation(t *testing.T) {
+	budget := &memoryBudget{limit: 8192}
+	if !budget.reserve(4096) {
+		t.Fatal("could not simulate in-flight writer")
+	}
+	defer budget.release(4096)
+	const timeout = 30 * time.Millisecond
+	reader := packetReader{Reader: bytes.NewReader(make([]byte, 8192)), budgetWait: timeout}
+	start := time.Now()
+	if p, err := readPacket(reader, 8192, [3]*memoryBudget{budget}); p != nil || err != errBudget {
+		t.Fatalf("expected errBudget from stalled writer, got packet %v and error %v", p, err)
+	}
+	if elapsed := time.Since(start); elapsed < timeout || elapsed > time.Second {
+		t.Fatalf("stall lasted %s, expected at least %s and less than 1s", elapsed, timeout)
+	}
+	if budget.used != 4096 {
+		t.Fatalf("partial packet leaked reservations: %d bytes used", budget.used)
+	}
+}
+
+func TestReadPacketCancellationReleasesPartialReservation(t *testing.T) {
+	budgets := [3]*memoryBudget{{limit: 1 << 20}, {limit: 1 << 20}, {limit: 4096}}
+	done := make(chan struct{})
+	reader := packetReader{Reader: bytes.NewReader(make([]byte, 8192)), done: done}
+	finished := make(chan error, 1)
+	go func() {
+		p, err := readPacket(reader, 8192, budgets)
+		if p != nil {
+			p.release()
+		}
+		finished <- err
+	}()
+	waitFor(t, time.Second, func() bool {
+		pair := budgets[2]
+		pair.mu.Lock()
+		defer pair.mu.Unlock()
+		return pair.notify != nil
+	})
+	close(done)
+	select {
+	case err := <-finished:
+		if err != io.ErrClosedPipe {
+			t.Fatalf("canceled packet returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled packet did not return")
+	}
+	for _, budget := range budgets {
+		if budget.used != 0 {
+			t.Fatalf("canceled packet left %d bytes reserved", budget.used)
+		}
+	}
+}
+
+func TestReserveWaitWakesAllWaitersAndHonorsCancellation(t *testing.T) {
+	budget := &memoryBudget{limit: 2}
+	if !budget.reserve(2) {
+		t.Fatal("could not fill the budget")
+	}
+	done := make(chan struct{})
+	canceled := make(chan bool, 1)
+	go func() { canceled <- budget.reserveWait(2, time.Now().Add(time.Second), done) }()
+	waitFor(t, time.Second, func() bool {
+		budget.mu.Lock()
+		defer budget.mu.Unlock()
+		return budget.notify != nil
+	})
+	close(done)
+	if <-canceled {
+		t.Fatal("canceled waiter reserved bytes")
+	}
+
+	reserved := make(chan bool, 2)
+	for range 2 {
+		go func() { reserved <- budget.reserveWait(1, time.Now().Add(time.Second), nil) }()
+	}
+	budget.release(2)
+	for range 2 {
+		if !<-reserved {
+			t.Fatal("waiter missed released capacity")
+		}
+	}
+	budget.release(2)
+}

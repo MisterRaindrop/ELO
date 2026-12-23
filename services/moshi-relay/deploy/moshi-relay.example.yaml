@@ -1,0 +1,57 @@
+listen_addr: "0.0.0.0:8443"
+tls:
+  mode: "self-signed"
+  public_ips: ["192.0.2.1"]
+  cert_dir: "/var/lib/moshi-relay/tls"
+  min_version: "1.3"
+  # behind-proxy requires a loopback listen_addr unless this is explicitly enabled.
+  allow_plaintext_non_loopback: false
+trusted_proxy_cidrs: []
+limits:
+  # Omit these to use the mode defaults. Explicit values always win.
+  # v1 only uses 512 / 32. Enabling uplink uses 2048 / 256.
+  # max_tcp_conns: 2048
+  # max_tcp_conns_per_ip: 256
+  max_client_conns_per_server: 32
+  max_client_conns_per_device: 8
+  tls_handshake_timeout_sec: 10
+  read_header_timeout_sec: 10
+  max_header_bytes: 8192
+  global_memory_budget_bytes: 33554432
+  per_server_memory_budget_bytes: 4194304
+  per_pair_queued_bytes: 262144
+  ws_read_limit_bytes: 65535
+  ip_rate_limit_per_min: 30
+# Replace the example IP and provision each Mac with a separate random secret.
+# Store only sha256:<64 lowercase hex characters> under server_secret_hash.
+servers: []
+
+# Optional v2 host relay. Keep SQLite and the marker on persistent local storage.
+# With tls.mode: behind-proxy, bind loopback and replace the empty trusted
+# proxy list above with the actual proxy CIDRs, e.g. ["127.0.0.1/32"].
+# uplink:
+#   enabled: true
+#   sqlite_path: "/var/lib/moshi-relay/relay.db"
+#   instance_meta_path: "/var/lib/moshi-relay/instance.meta"
+#   max_hosts_per_space: 256
+#   max_clients_per_space: 64
+#   max_pairs_per_host: 64
+#   max_pairs_per_client: 64
+#   max_pairs_per_space: 1024
+#   control_rate_limit_per_min: 30
+#   dial_rate_limit_per_min: 256
+#   space_control_rate_limit_per_min: 1200
+#   space_dial_rate_limit_per_min: 4096
+#   pair_write_timeout_sec: 20
+#   pair_budget_wait_sec: 20
+#   drain_timeout_sec: 15
+#   staging_ttl_sec: 86400
+
+# Optional self-hosted APNs for uplink v2. Mount the .p8 key read-only.
+# apns:
+#   key_path: "/run/secrets/AuthKey_ABC1234567.p8"
+#   key_id: "ABC1234567"
+#   team_id: "TEAM123456"
+#   topics: ["com.example.elo"]
+#   production_endpoint: "https://api.push.apple.com"
+#   sandbox_endpoint: "https://api.sandbox.push.apple.com"

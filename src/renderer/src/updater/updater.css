@@ -1,0 +1,236 @@
+.update-dialog {
+  width: min(480px, 100%);
+}
+
+.update-dialog__eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.update-dialog__body {
+  display: grid;
+  gap: 12px;
+}
+
+.update-dialog__versions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: var(--mac-control);
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-dialog__versions strong {
+  color: var(--mac-text);
+  font-weight: 600;
+}
+
+.update-dialog__copy {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.update-dialog__error {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 7px;
+  color: var(--mac-danger);
+  background: var(--mac-danger-soft);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.update-dialog__notes {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--mac-control);
+}
+
+.update-dialog__notes strong {
+  color: var(--mac-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.update-dialog__notes pre {
+  margin: 0;
+  max-height: 140px;
+  overflow: auto;
+  color: var(--mac-text);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.update-dialog__confirm {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--mac-orange-soft, rgba(255, 189, 89, 0.12));
+  color: var(--mac-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.update-dialog__confirm strong {
+  color: var(--mac-orange-text, #ffbd59);
+  font-size: 12.5px;
+}
+
+.update-dialog__confirm ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.update-dialog__confirm p {
+  margin: 0;
+  color: var(--mac-secondary);
+}
+
+.update-dialog__footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.update-dialog__footer .update-button--stop {
+  margin-right: auto;
+  color: var(--mac-danger);
+}
+
+.update-progress--paused .update-progress__fill {
+  background: var(--mac-tertiary);
+  transition: none;
+}
+
+.update-progress {
+  display: grid;
+  gap: 6px;
+}
+
+.update-progress__track {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--mac-control);
+}
+
+.update-progress__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--mac-accent-strong);
+  transition: width 180ms ease-out;
+}
+
+.update-progress__meta {
+  display: flex;
+  justify-content: space-between;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-settings {
+  display: grid;
+  gap: 14px;
+}
+
+.update-settings__title-line {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-settings__meta {
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-settings__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  gap: 8px;
+}
+
+.update-settings__token-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-settings__token-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.app-update-status {
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.app-update-status--downloaded,
+button.app-update-status--downloaded:hover:not(:disabled) {
+  color: var(--mac-green-text, light-dark(#267445, #66b384));
+}
+
+.app-update-status--error,
+button.app-update-status--error:hover:not(:disabled) {
+  color: var(--mac-danger);
+}
+
+/* Sidebar bottom pill (Orca-style unobtrusive ready indicator) */
+.session-hub__update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 10px 4px;
+  padding: 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--mac-accent-strong) 25%, transparent);
+  border-radius: 8px;
+  color: var(--mac-text);
+  background: var(--mac-accent-soft);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-hub__update-banner:hover {
+  filter: brightness(1.06);
+}
+
+.session-hub__update-banner strong {
+  overflow: hidden;
+  color: var(--mac-accent-strong);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-hub__update-banner span {
+  flex: 0 0 auto;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}

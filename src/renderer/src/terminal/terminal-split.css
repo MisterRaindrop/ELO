@@ -1,0 +1,235 @@
+/* A split tab: panes placed by the split tree, 3px lines between them, a 16px grab area (Orca's sizes). */
+.terminal-workspace.terminal-workspace--pane {
+  grid-template-rows: 28px minmax(0, 1fr);
+  height: auto;
+}
+
+.terminal-workspace--pane > header {
+  padding: 0 6px 0 12px;
+}
+
+/* The focused pane of a split is outlined in the accent, over its head and screen alike. */
+.terminal-workspace--pane::after {
+  position: absolute;
+  z-index: 7;
+  inset: 0;
+  box-shadow: inset 0 0 0 1px transparent;
+  content: "";
+  pointer-events: none;
+  transition: box-shadow 140ms ease;
+}
+
+.terminal-workspace--pane-focused::after {
+  box-shadow: inset 0 0 0 1px var(--mac-accent);
+}
+
+.terminal-workspace--pane > :not(header) {
+  opacity: var(--mh-terminal-inactive-opacity, 0.9);
+  transition: opacity 140ms ease;
+}
+
+.terminal-workspace--pane-focused > :not(header) {
+  opacity: 1;
+}
+
+.terminal-workspace__pane-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.terminal-workspace__pane-actions button {
+  display: grid;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-tertiary);
+  background: transparent;
+  cursor: default;
+}
+
+.terminal-workspace__pane-actions button:hover,
+.terminal-workspace__pane-actions button:focus-visible {
+  color: var(--mac-text);
+  background: var(--mac-hover);
+  outline: none;
+}
+
+.terminal-workspace__pane-actions button:focus-visible {
+  box-shadow: var(--mac-focus-ring);
+}
+
+.terminal-workspace__pane-actions button:disabled {
+  opacity: 0.4;
+}
+
+.terminal-workspace__pane-actions svg {
+  width: 14px;
+  height: 14px;
+}
+
+.terminal-split-dividers {
+  position: absolute;
+  z-index: 3;
+  inset: 0;
+  pointer-events: none;
+}
+
+.terminal-split-divider {
+  position: absolute;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.terminal-split-divider::after {
+  position: absolute;
+  background: var(--mac-separator);
+  content: "";
+  transition: background 120ms ease;
+}
+
+.terminal-split-divider:hover::after,
+.terminal-split-divider:active::after {
+  background: var(--mac-accent);
+}
+
+.terminal-split-divider--vertical {
+  width: 16px;
+  margin-left: -8px;
+  cursor: col-resize;
+}
+
+.terminal-split-divider--vertical::after {
+  top: 0;
+  bottom: 0;
+  left: calc((16px - var(--mh-terminal-divider-thickness, 3px)) / 2);
+  width: var(--mh-terminal-divider-thickness, 3px);
+}
+
+.terminal-split-divider--horizontal {
+  height: 16px;
+  margin-top: -8px;
+  cursor: row-resize;
+}
+
+.terminal-split-divider--horizontal::after {
+  top: calc((16px - var(--mh-terminal-divider-thickness, 3px)) / 2);
+  right: 0;
+  left: 0;
+  height: var(--mh-terminal-divider-thickness, 3px);
+}
+
+/* A session dragged from the sidebar over the tab in front: the layer takes the drag only while one
+   is under way, over the panes and their lines. */
+.terminal-session-drop-layer {
+  position: absolute;
+  z-index: 10;
+  inset: 0;
+  pointer-events: none;
+}
+
+.terminal-session-drop-layer--active {
+  pointer-events: auto;
+}
+
+/* The half of the pane the session would take, drawn as Orca's pane drop preview. */
+.terminal-session-drop-preview {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid rgba(59, 130, 246, 0.5);
+  border-radius: 4px;
+  background: rgba(59, 130, 246, 0.2);
+  pointer-events: none;
+}
+
+body.terminal-split-dragging,
+body.terminal-split-dragging * {
+  cursor: row-resize !important;
+  user-select: none;
+}
+
+body.terminal-split-dragging--vertical,
+body.terminal-split-dragging--vertical * {
+  cursor: col-resize !important;
+}
+
+.close-pane-backdrop {
+  position: fixed;
+  z-index: 60;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--mac-backdrop);
+}
+
+.close-pane-dialog {
+  display: grid;
+  width: min(420px, calc(100vw - 32px));
+  gap: 10px;
+  padding: 18px 18px 14px;
+  border-radius: var(--mac-radius-xl);
+  color: var(--mac-text);
+  background: var(--mac-elevated);
+  box-shadow: var(--mac-shadow-sheet);
+}
+
+.close-pane-dialog h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.close-pane-dialog p {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.close-pane-dialog__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.close-pane-dialog__actions > span {
+  flex: 1;
+}
+
+.close-pane-dialog__actions button {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--mac-radius);
+  color: var(--mac-text);
+  background: var(--mac-card);
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.close-pane-dialog__actions button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mac-text) 5%, var(--mac-card));
+}
+
+.close-pane-dialog__actions .close-pane-dialog__primary,
+.close-pane-dialog__actions .close-pane-dialog__primary:hover:not(:disabled) {
+  color: var(--mac-on-primary);
+  background: var(--mac-primary);
+  box-shadow: none;
+}
+
+.close-pane-dialog__actions .close-pane-dialog__danger {
+  color: var(--mac-danger);
+  box-shadow: inset 0 0 0 1px var(--mac-danger-soft);
+  background: transparent;
+}
+
+.close-pane-dialog__actions button:disabled {
+  opacity: 0.55;
+}

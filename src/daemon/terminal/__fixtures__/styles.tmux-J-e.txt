@@ -1,0 +1,10 @@
+plain line
+[1mbold[0m normal [2mdim[0m back [31mred[39m [91mbright
+[38;5;244mgrey256[39m [38;2;10;20;30mrgb[39m [44mbluebg[49m [7mrev[0m [3;4mit-ul
+[0;1m[31mboldred[0m[31mjustred[39m end   wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwXyyyyyyyyyyyyyyyyyyyy
+  › [2mType here
+
+
+
+
+

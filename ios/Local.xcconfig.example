@@ -1,0 +1,6 @@
+// Copy to Local.xcconfig and replace the placeholder with your Apple Team ID.
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+CODE_SIGN_STYLE = Automatic
+
+// Optional. Use a unique reverse-DNS prefix for the app and widget bundle IDs.
+// ELO_BUNDLE_ID_PREFIX = com.example.elo

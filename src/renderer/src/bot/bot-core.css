@@ -1,0 +1,624 @@
+/* A Bot's profile (soul, memory, journal, skills) and the new-Bot flow; colours from bot-workspace.css. */
+
+.bot-editor .bot-core {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.bot-core [role="tabpanel"] {
+  display: grid;
+  gap: 8px;
+}
+
+.bot-core__hint,
+.bot-core__meta {
+  margin: 0;
+  color: var(--bot-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.bot-core__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bot-core__actions,
+.bot-core__inline {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.bot-core__error {
+  margin: 0;
+  color: var(--bot-danger);
+  font-size: 11px;
+}
+
+.bot-core button {
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--bot-accent);
+  background: transparent;
+  font-size: 12px;
+}
+
+.bot-core button:hover:not(:disabled) {
+  background: var(--bot-fill-hover);
+}
+
+.bot-core button:disabled {
+  color: var(--bot-tertiary);
+}
+
+.bot-core button.primary {
+  color: var(--bot-on-primary);
+  background: var(--bot-primary);
+}
+
+.bot-core .bot-segmented button {
+  height: 24px;
+  color: var(--bot-secondary);
+}
+
+.bot-core .bot-segmented button.active {
+  color: var(--bot-text);
+}
+
+.bot-core textarea {
+  padding: 8px 9px;
+  resize: vertical;
+  font-family: var(--mac-mono-font, ui-monospace, "SF Mono", Menlo, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.bot-core select,
+.bot-core input {
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--bot-field-border);
+  border-radius: 5px;
+  color: var(--bot-text);
+  background: var(--bot-card);
+  font-size: 12px;
+}
+
+.bot-core select {
+  max-width: 96px;
+}
+
+.bot-core-memory__topic {
+  display: grid;
+  gap: 4px;
+}
+
+.bot-core-memory__topic h4,
+.bot-core-memory__topic summary,
+.bot-core-history h4,
+.bot-core-tidy h4 {
+  margin: 0;
+  color: var(--bot-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.bot-core-memory__topic summary {
+  cursor: default;
+}
+
+.bot-core-history,
+.bot-core-tidy--review {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bot-fill);
+}
+
+.bot-core-history ol,
+.bot-core-history ul,
+.bot-core-tidy ul,
+.bot-core-journal ol {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.bot-core-history header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bot-core-history header small {
+  color: var(--bot-tertiary);
+  font-size: 11px;
+}
+
+.bot-core-history li[data-undone] {
+  opacity: 0.6;
+}
+
+.bot-core-history li li,
+.bot-core-tidy__lines li {
+  overflow-wrap: anywhere;
+  color: var(--bot-secondary);
+}
+
+.bot-core-tidy label {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.bot-core-tidy__lines {
+  padding-left: 22px !important;
+}
+
+.bot-core-tidy details {
+  color: var(--bot-secondary);
+  font-size: 11px;
+}
+
+.bot-core-journal li {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.bot-core-journal time {
+  color: var(--bot-tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bot-core-journal li > span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.bot-core-journal strong {
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+
+.bot-core-journal small {
+  color: var(--bot-secondary);
+  font-size: 11px;
+}
+
+.bot-core-journal__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.bot-core-journal__links a {
+  color: var(--bot-accent);
+  text-decoration: none;
+}
+
+.bot-core-skills code,
+.bot-new-bot__skill code {
+  font-family: var(--mac-mono-font, ui-monospace, "SF Mono", Menlo, monospace);
+  font-size: 12px;
+}
+
+.bot-core-skills__editor input {
+  height: 26px;
+  font-family: var(--mac-mono-font, ui-monospace, "SF Mono", Menlo, monospace);
+}
+
+/* The gallery and create form share their dialog chrome. */
+.bot-modal-backdrop.bot-new-bot-backdrop {
+  padding: 12px;
+}
+
+.bot-new-bot-backdrop[hidden] {
+  display: none;
+}
+
+.bot-new-bot-surface {
+  --new-bot-inset: 20px;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 1px solid var(--bot-separator);
+  border-radius: var(--mac-radius-xl, 14px);
+  background: var(--bot-elevated);
+  box-shadow: var(--bot-shadow);
+  font-size: 13px;
+  animation: bot-sheet-in var(--dur-sheet) var(--ease-out);
+}
+
+.bot-new-bot-surface [hidden] {
+  display: none;
+}
+
+.bot-new-bot-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px var(--new-bot-inset);
+  border-bottom: 1px solid var(--bot-separator);
+}
+
+.bot-new-bot-header h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.bot-new-bot-header .bot-close-button {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+}
+
+.bot-new-bot-surface .bot-new-bot-button {
+  min-height: 30px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid var(--bot-field-border);
+  border-radius: 6px;
+  color: var(--bot-text);
+  background: var(--bot-fill);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.bot-new-bot-surface .bot-new-bot-button--quiet {
+  border-color: transparent;
+  color: var(--bot-secondary);
+  background: transparent;
+}
+
+.bot-new-bot-surface .bot-new-bot-button:not(:disabled):hover {
+  color: var(--bot-text);
+  background: var(--bot-fill-hover);
+}
+
+.bot-new-bot-surface .bot-new-bot-button.primary {
+  border-color: transparent;
+  color: var(--bot-on-primary);
+  background: var(--bot-primary);
+}
+
+.bot-new-bot-surface .bot-new-bot-button.primary:not(:disabled):hover {
+  color: var(--bot-on-primary);
+  background: var(--bot-primary-hover);
+}
+
+.bot-new-bot-surface button:disabled {
+  opacity: 0.42;
+}
+
+.bot-new-bot-surface :is(input:not([type="checkbox"]), textarea, select) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--bot-field-border);
+  border-radius: 6px;
+  color: var(--bot-text);
+  background: var(--bot-card);
+  font: inherit;
+}
+
+.bot-new-bot-surface :is(input:not([type="checkbox"]), textarea, select):focus {
+  border-color: var(--bot-accent);
+  outline: 0;
+  box-shadow: 0 0 0 2px var(--bot-accent-soft);
+}
+
+/* Create Bot */
+.bot-create-dialog {
+  display: grid;
+  width: min(640px, 94vw);
+  max-height: 86vh;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.bot-create-dialog__body {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 16px;
+  padding: 16px var(--new-bot-inset) 20px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.bot-create-dialog label {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+
+.bot-create-dialog input:not([type="checkbox"]),
+.bot-create-dialog select {
+  height: 32px;
+  padding: 0 9px;
+}
+
+.bot-create-dialog textarea {
+  padding: 8px 9px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.bot-new-bot__label {
+  color: var(--bot-secondary);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.bot-new-bot__identity {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 52px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.bot-new-bot__animal {
+  display: grid;
+  padding: 0;
+  border: 0;
+  border-radius: 28%;
+  background: transparent;
+}
+
+.bot-new-bot__identity .bot-avatar--large {
+  width: 52px;
+  height: 52px;
+}
+
+.bot-new-bot__name {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.bot-name-suggestion {
+  display: flex;
+  min-width: 0;
+  min-height: 16px;
+}
+
+.bot-create-dialog .bot-name-suggestion button {
+  padding: 0;
+  border: 0;
+  color: var(--bot-secondary);
+  background: transparent;
+  font-size: 11px;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.bot-create-dialog .bot-name-suggestion button:hover {
+  color: var(--bot-text);
+}
+
+.bot-name-suggestion kbd {
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--bot-fill);
+  font-family: inherit;
+  font-size: 10px;
+}
+
+.bot-new-bot__animals {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 35px));
+  gap: 6px;
+}
+
+.bot-new-bot__animals button {
+  display: grid;
+  aspect-ratio: 1;
+  place-items: center;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 28%;
+  background: var(--bot-fill);
+}
+
+.bot-new-bot__animals button[aria-pressed="true"] {
+  box-shadow: 0 0 0 2px var(--bot-accent);
+}
+
+.bot-new-bot__animals img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.bot-new-bot__setup {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--bot-separator);
+  border-radius: 8px;
+  background: var(--bot-fill);
+  overflow-wrap: anywhere;
+}
+
+.bot-new-bot__setup h3,
+.bot-new-bot__setup p {
+  margin: 0;
+  font-size: 12px;
+}
+
+.bot-new-bot__readiness {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+
+.bot-new-bot__setup-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 10px 12px;
+}
+
+.bot-new-bot__setup-fields :is(label, input, select) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.bot-new-bot__pick-folder {
+  align-self: end;
+  justify-self: start;
+}
+
+.bot-new-bot__workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--bot-separator);
+}
+
+.bot-new-bot__workspace p {
+  min-width: 0;
+  color: var(--bot-secondary);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.bot-new-bot__skills {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.bot-new-bot__skills legend {
+  margin-bottom: 6px;
+  padding: 0;
+}
+
+.bot-create-dialog .bot-new-bot__skill {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+}
+
+.bot-create-dialog .bot-new-bot__skill input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  padding: 0;
+  margin: 2px 0 0;
+  accent-color: var(--bot-accent);
+}
+
+.bot-create-dialog .bot-new-bot__skill input:focus-visible {
+  outline: 2px solid var(--bot-accent);
+  outline-offset: 2px;
+}
+
+.bot-new-bot__skill-text {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.bot-new-bot__skill code {
+  color: var(--bot-secondary);
+  font-size: 11px;
+}
+
+.bot-create-advanced {
+  min-width: 0;
+  border-top: 1px solid var(--bot-separator);
+}
+
+.bot-create-advanced summary {
+  padding: 8px 0 0;
+  color: var(--bot-secondary);
+  font-size: 12px;
+}
+
+.bot-create-advanced label {
+  margin-top: 8px;
+}
+
+.bot-create-advanced textarea {
+  font-family: var(--mac-mono-font, ui-monospace, "SF Mono", Menlo, monospace);
+  font-size: 12px;
+}
+
+.bot-create-advanced > small {
+  display: block;
+  margin-top: 5px;
+}
+
+.bot-create-dialog__footer {
+  display: grid;
+  gap: 6px;
+  padding: 10px var(--new-bot-inset) 12px;
+  border-top: 1px solid var(--bot-separator);
+  overflow-wrap: anywhere;
+}
+
+.bot-create-dialog__actions,
+.bot-create-dialog__actions > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bot-create-dialog__actions {
+  justify-content: space-between;
+}
+
+@media (max-width: 520px) {
+  .bot-new-bot-surface {
+    --new-bot-inset: 14px;
+  }
+
+  .bot-new-bot__setup-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bot-new-bot__animals {
+    grid-template-columns: repeat(8, minmax(0, 35px));
+  }
+}

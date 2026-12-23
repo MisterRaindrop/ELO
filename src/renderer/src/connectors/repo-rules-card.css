@@ -1,0 +1,47 @@
+.repo-rules-card {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  padding: 16px;
+  color: var(--mac-text, #e8e8ed);
+  background: var(--mac-card, #202023);
+  border: 1px solid var(--mac-separator, #ffffff16);
+  border-radius: var(--mac-radius-md, 10px);
+  font-size: 12px;
+}
+.repo-rules-card__header, .repo-rules-card__rule-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.repo-rules-card h3, .repo-rules-card h4 { margin: 0; font-size: 13px; font-weight: 600; }
+.repo-rules-card__header p, .repo-rules-card__empty, .repo-rules-card__hint { margin: 5px 0 0; color: var(--mac-secondary, #9c9ca5); line-height: 1.6; }
+.repo-rules-card__header > div, .repo-rules-card__rule-heading > span { min-width: 0; }
+.repo-rules-card__connections, .repo-rules-card__triggers, .repo-rules-card__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.repo-rules-card__connections, .repo-rules-card__meta, .repo-rules-card__rule-heading small { color: var(--mac-secondary, #9c9ca5); font-size: 11px; overflow-wrap: anywhere; }
+.repo-rules-card__connections { gap: 16px; }
+.repo-rules-card__connected { color: var(--mac-green-text, #66b384); }
+.repo-rules-card__list { display: grid; gap: 10px; padding: 0; margin: 0; list-style: none; }
+.repo-rules-card__list > li { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--mac-separator, #ffffff16); border-radius: 8px; }
+.repo-rules-card__rule-heading strong { font-size: 12.5px; overflow-wrap: anywhere; }
+.repo-rules-card__rule-heading small { display: block; margin-top: 4px; }
+.repo-rules-card__triggers > span { padding: 3px 7px; border-radius: 5px; color: var(--mac-secondary, #b6b6bf); background: var(--mac-fill, #ffffff0c); font-size: 10.5px; }
+.repo-rules-card button { padding: 5px 10px; border: 1px solid var(--mac-field-border, #ffffff24); border-radius: 6px; background: var(--mac-control, #ffffff0c); color: inherit; font: inherit; cursor: pointer; white-space: nowrap; }
+.repo-rules-card button:hover:not(:disabled) { background: var(--mac-hover, #ffffff14); }
+.repo-rules-card button:disabled { opacity: .45; cursor: default; }
+.repo-rules-card button:focus-visible, .repo-rules-card input:focus-visible, .repo-rules-card select:focus-visible { outline: 2px solid var(--mac-accent, #6c9fff); outline-offset: 2px; }
+.repo-rules-card button.repo-rules-card__primary { background: var(--mac-accent, #3168ca); color: #fff; }
+.repo-rules-card button.repo-rules-card__delete, .repo-rules-card__error { color: var(--mac-danger, #ff827c); }
+.repo-rules-card__error, .repo-rules-card__status { margin: 0; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; }
+.repo-rules-card__status { color: var(--mac-secondary, #b6b6bf); }
+.repo-rules-card__form { display: grid; gap: 12px; padding-top: 14px; border-top: 1px solid var(--mac-separator, #ffffff16); }
+.repo-rules-card__form fieldset { display: grid; gap: 12px; min-width: 0; padding: 0; border: 0; margin: 0; }
+.repo-rules-card__fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.repo-rules-card__fields > label { display: grid; gap: 6px; min-width: 0; }
+.repo-rules-card__wide { grid-column: 1 / -1; }
+.repo-rules-card__fields input, .repo-rules-card__fields select { box-sizing: border-box; width: 100%; min-width: 0; padding: 7px 9px; border: 1px solid var(--mac-field-border, #ffffff24); border-radius: 6px; background: var(--mac-field, #151518); color: inherit; font: inherit; }
+.repo-rules-card__form fieldset.repo-rules-card__trigger-options { display: flex; flex-wrap: wrap; gap: 10px 16px; }
+.repo-rules-card__trigger-options legend { margin-bottom: 8px; }
+.repo-rules-card__trigger-options label, .repo-rules-card__switch { display: inline-flex; align-items: center; gap: 7px; }
+.repo-rules-card input[type="checkbox"] { accent-color: var(--mac-accent, #6c9fff); margin: 0; }
+.repo-rules-card__switch { flex-shrink: 0; }
+@media (max-width: 480px) {
+  .repo-rules-card__header, .repo-rules-card__rule-heading { align-items: flex-start; flex-wrap: wrap; }
+  .repo-rules-card__fields { grid-template-columns: 1fr; }
+}

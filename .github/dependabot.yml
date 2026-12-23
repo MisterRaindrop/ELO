@@ -1,0 +1,22 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: '/'
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: cargo
+    # The root workspace includes /crates/moshi-daemon and owns its Cargo.lock.
+    directory: '/'
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: gomod
+    directory: '/services/moshi-relay'
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: '/'
+    schedule:
+      interval: weekly

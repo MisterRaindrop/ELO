@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose an improvement to ELO.
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: Please write this request in English and remove any private information from examples.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Describe what you are trying to do and where the current workflow gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Explain what you would expect to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and workarounds
+      description: Share any approaches you have already tried.

@@ -1,0 +1,36 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`automation preserves Chinese product text 1`] = `
+"Bot 自动推进到点后按普通对话方式进入队列；每次仍经过方案、批准和验收。计划属于某个 Bot 对话。先建一个 Bot 对话，再给它加自动推进计划。插件定时任务插件自带的定时任务；插件停用时不运行。增量收集知识库 · 上次 11/24 10:00（成功）立即运行发现重复流程知识库 · 上次 11/24 10:00（成功）立即运行
+知识库 · 增量收集  
+知识库 · 发现重复流程  "
+`;
+
+exports[`knowledge preserves Chinese product text 1`] = `
+"打开知识库经验、工作总结、skill 和待审核的条目都在这里。知识库WikiMCPSkills知识库 v0.1.0收集各台主机上 Claude、Codex 的对话（脱敏后存进原始层），沉淀经验、工作总结和 skill（知识层，经验和 skill 审核后入库），通过 MCP 给 Agent 按需查询。启用后台程序：运行中重启后台程序命令知识库：立即收集对话知识库：打开待审核知识库：生成工作总结知识库：发现重复流程设置收集哪些主机还没有添加主机。只收集最近几天改动过的对话（0 表示全部）原始层磁盘上限 (GB)知识层 Git 仓库邮箱和内网 IP 也脱敏总是脱敏的词（每行一个）永不脱敏的词（每行一个）搜索时包含待审核草稿（降权标注，不写入正式库）保存设置定时任务增量收集 · 上次 2026/11/24 10:00:00（成功）立即运行发现重复流程 · 上次 2026/11/24 10:00:00（成功）立即运行▶提供给 Agent 的 MCP 工具（11）kb_list_sessions · 只读kb_search · 只读kb_read_session · 只读kb_get_document · 只读kb_list_documents · 只读kb_save_document · 会写入kb_index · 只读kb_search_knowledge · 只读kb_read_entry · 只读kb_propose_entry · 会写入kb_generate_report · 会写入▶权限声明（9）读取主机列表（不含地址和凭据）读取主机上声明过的路径： ~/.claude/projects/**读取 Agent 会话信息自己的数据目录自己的钥匙串密钥自己的设置项调用「插件用的模型」（设置 → AI 提供商账户）显示系统通知向 Agent 提供 MCP 工具
+知识库  
+启用知识库  
+只收集最近几天改动过的对话（0 表示全部）  
+原始层磁盘上限 (GB)  
+知识层 Git 仓库  git@github.com:me/elo-knowledge.git
+邮箱和内网 IP 也脱敏  
+总是脱敏的词（每行一个）  
+永不脱敏的词（每行一个）  
+搜索时包含待审核草稿（降权标注，不写入正式库）  "
+`;
+
+exports[`plugins preserves Chinese product text 1`] = `
+"全部 2已启用 2未启用 0全部外观与主题知识与工作流WikiMCPSkills跨主机对话收集 · 脱敏知识沉淀已启用知识库v0.1.0收集各台主机上 Claude、Codex 的对话（脱敏后存进原始层），沉淀经验、工作总结和 skill（知识层，经验和 skill 审核后入库），通过 MCP 给 Agent 按需查询。4 个命令2 个定时任务11 个 MCP 工具8 项设置工作流配置Codex · Gemini · 本地已启用语音助手使用 Codex、Gemini Live 或本地语音通话，并管理会话权限与运行时。工作流配置
+插件状态筛选  
+搜索插件  搜索插件、命令或 MCP 工具…
+插件分类  
+知识库  
+查看 知识库 详情  
+ 启用知识库 
+启用知识库  
+语音助手  
+查看 语音助手 详情  
+ 启用语音助手 
+启用语音助手  
+配置语音助手  "
+`;

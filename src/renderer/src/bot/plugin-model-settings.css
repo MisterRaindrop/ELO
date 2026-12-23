@@ -1,0 +1,37 @@
+.plugin-model-settings__providers, .plugin-model-settings__model-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.plugin-model-settings__providers .active { color: var(--settings-ok); border-color: var(--settings-ok); }
+.plugin-model-settings__panel { border: 1px solid var(--settings-line); border-radius: 10px; padding: 0 16px; }
+.plugin-model-settings__panel > section, .plugin-model-settings__panel > details { padding: 16px 0; }
+.plugin-model-settings__panel > section + section, .plugin-model-settings__panel > details { border-top: 1px solid var(--settings-line); }
+.plugin-model-settings__panel h3 { font-size: 13px; margin: 0 0 10px; }
+.plugin-model-settings__panel dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; font-size: 12px; margin: 0; }
+.plugin-model-settings__panel dd { margin: 0; overflow-wrap: anywhere; }
+.plugin-model-settings__panel dt { color: var(--mac-secondary); }
+.plugin-model-settings__panel summary { cursor: pointer; font-size: 13px; }
+.plugin-model-settings__panel details[open] summary { margin-bottom: 14px; }
+.plugin-model-picker { position: relative; flex: 1; min-width: 200px; }
+.plugin-model-picker__trigger { display: flex; justify-content: space-between; gap: 10px; width: 100%; text-align: left; height: auto; min-height: 26px; }
+.plugin-model-picker__trigger > span:first-child { overflow-wrap: anywhere; min-width: 0; }
+.plugin-model-picker__menu { position: absolute; z-index: 2; left: 0; right: 0; padding: 8px; border: 1px solid var(--settings-line); border-radius: 6px; background: var(--settings-card); box-shadow: 0 6px 20px #0003; }
+.plugin-model-picker__menu input { box-sizing: border-box; width: 100%; padding: 6px 8px; border: 1px solid var(--settings-line); background: var(--settings-bg); color: var(--mac-text); border-radius: 4px; }
+.plugin-model-picker__menu [role="listbox"] { max-height: 240px; overflow-y: auto; }
+.plugin-model-picker__menu [role="option"] { display: block; width: 100%; padding: 8px; border: 0; background: transparent; color: var(--mac-text); text-align: left; overflow-wrap: anywhere; cursor: pointer; border-radius: 4px; }
+.plugin-model-picker__menu [role="option"]:hover, .plugin-model-picker__menu [role="option"]:focus-visible, .plugin-model-picker__menu [aria-selected="true"] { background: var(--settings-hover); }
+.plugin-model-picker__menu small { display: block; color: var(--mac-secondary); }
+
+.activity-ai-settings__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.activity-ai-settings__switch { position: relative; width: 34px; height: 20px; flex: 0 0 auto; margin-top: 2px; padding: 0; border: 0; border-radius: 999px; background: color-mix(in srgb, var(--mac-tertiary) 45%, transparent); cursor: pointer; transition: background 140ms ease; }
+.activity-ai-settings__switch--on { background: var(--settings-ok, #30d158); }
+.activity-ai-settings__switch-thumb { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 140ms ease; }
+.activity-ai-settings__switch--on .activity-ai-settings__switch-thumb { transform: translateX(14px); }
+.activity-ai-settings__row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 12px; border-top: 1px solid var(--settings-line); }
+.activity-ai-settings__label { font-size: 13px; font-weight: 500; color: var(--mac-text); white-space: nowrap; }
+.activity-ai-settings__select { min-width: 220px; height: 30px; padding: 0 10px; border: 1px solid var(--settings-line); border-radius: 7px; background: var(--settings-bg); color: var(--mac-text); font-size: 12.5px; cursor: pointer; }
+.activity-ai-settings__page { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--settings-line) 65%, transparent); }
+.activity-ai-settings__field-label { font-size: 12.5px; font-weight: 500; color: var(--mac-secondary); }
+.activity-ai-settings__follow-info { margin: 0; font-size: 12.5px; color: var(--mac-text); }
+.activity-ai-settings__status { margin: 0; font-size: 12px; color: var(--mac-secondary); }
+.activity-ai-settings__status--ready { color: var(--settings-ok, #30d158); }
+.activity-ai-settings__status--warn { color: var(--mac-orange-text, #ff9f0a); }
+.activity-ai-settings__model-input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--settings-line); border-radius: 6px; background: var(--settings-bg); color: var(--mac-text); font-size: 12px; }
+.activity-ai-settings__hint { margin: 0; font-size: 11.5px; color: var(--mac-secondary); }

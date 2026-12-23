@@ -1,0 +1,1244 @@
+/*
+ * Design tokens. `:root` is the dark appearance and [data-theme="light"] overrides it; both follow
+ * the approved Orca-style redesign: neutral greys, hairline separators, one green accent for state
+ * and selection, and near-black (light) / near-white (dark) primary buttons.
+ *
+ * The window is transparent with native sidebar vibrancy (see src/main/index.ts). --mac-sidebar is
+ * a mostly opaque tint over that material, so the sidebar reads as the flat side panel of the
+ * design with only a trace of the desktop behind it; panels inside the window that need the same
+ * grey without vibrancy use the opaque --mac-panel. Content panes paint --mac-window.
+ *
+ * Names are a contract with every view and skin: add tokens, never rename one.
+ */
+:root {
+  --mac-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+  --mac-mono: "SF Mono", ui-monospace, Menlo, monospace;
+  /* Motion: one curve; exits are shorter than entries; no overshoot anywhere. */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --dur-press: 160ms;
+  --dur-pop: 150ms;
+  --dur-pop-out: 100ms;
+  --dur-sheet: 200ms;
+  --dur-sheet-out: 140ms;
+  /* Corner radii: rows and small controls, buttons and fields, cards, panels, popovers and sheets. */
+  --mac-radius-xs: 5px;
+  --mac-radius-sm: 6px;
+  --mac-radius: 8px;
+  --mac-radius-md: 10px;
+  --mac-radius-lg: 12px;
+  --mac-radius-xl: 14px;
+
+  /* Accent (state, selection, focus) and status colours. *-soft is a tinted fill; *-text reads on it. */
+  --mac-accent: #30d158;
+  --mac-accent-strong: #2a9d4a;
+  --mac-accent-soft: rgba(48, 209, 88, 0.15);
+  --mac-accent-text: #7ee69a;
+  --mac-on-accent: #ffffff;
+  --mac-blue: #0a84ff;
+  --mac-blue-soft: rgba(10, 132, 255, 0.17);
+  --mac-blue-text: #7cb8ff;
+  --mac-orange: #ff9f0a;
+  --mac-orange-soft: rgba(255, 159, 10, 0.16);
+  --mac-orange-text: #ffc266;
+  --mac-danger: #ff6961;
+  --mac-danger-soft: rgba(255, 105, 97, 0.15);
+  --mac-danger-text: #ff8a84;
+  /* Behind white text (a destructive button), where --mac-danger is too light to read on. */
+  --mac-danger-fill: #ff453a;
+  /* A Bot at work (its dot); yellow is the Bot views' "busy". */
+  --mac-yellow: #ffd60a;
+  --mac-purple: #bf8cff;
+  /* Agent marks: Claude, Codex and a plain shell. */
+  --mac-claude: #e2865f;
+  --mac-claude-soft: rgba(226, 134, 95, 0.15);
+  --mac-codex: #9fb4ff;
+  --mac-codex-soft: rgba(159, 180, 255, 0.14);
+  --mac-shell: #a5adb7;
+  --mac-shell-soft: rgba(255, 255, 255, 0.07);
+  /* The main action of a view (新建任务, 允许, 发送): near-white on dark, near-black on light. */
+  --mac-primary: #f2f2f4;
+  --mac-primary-hover: #ffffff;
+  --mac-on-primary: #121214;
+
+  /* Surfaces, from the back: side panels, the window, cards, sheets, menus. */
+  --mac-panel: #151517;
+  --mac-window: #1b1b1d;
+  --mac-sidebar: rgba(21, 21, 23, 0.88);
+  --mac-toolbar: rgba(27, 27, 29, 0.86);
+  --mac-card: #202023;
+  --mac-elevated: #2a2a2e;
+  --mac-menu: rgba(42, 42, 46, 0.96);
+  --mac-fill: rgba(255, 255, 255, 0.04);
+  --mac-control: rgba(255, 255, 255, 0.07);
+  --mac-control-hover: rgba(255, 255, 255, 0.11);
+  --mac-hover: rgba(255, 255, 255, 0.05);
+  --mac-selection: rgba(255, 255, 255, 0.09);
+  --mac-separator: rgba(255, 255, 255, 0.07);
+  --mac-separator-strong: rgba(255, 255, 255, 0.12);
+  --mac-field-border: rgba(255, 255, 255, 0.12);
+
+  /* Text. Tertiary keeps 4.5:1 on every surface, a selected row included, while fainter than secondary. */
+  --mac-text: rgba(255, 255, 255, 0.92);
+  --mac-secondary: rgba(235, 235, 245, 0.7);
+  --mac-tertiary: rgba(235, 235, 245, 0.55);
+
+  --mac-shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.075), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --mac-shadow-popover: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 14px 40px rgba(0, 0, 0, 0.55);
+  --mac-shadow-sheet: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 24px 70px rgba(0, 0, 0, 0.55);
+  --mac-focus-ring: 0 0 0 3px rgba(48, 209, 88, 0.32);
+  --mac-backdrop: rgba(0, 0, 0, 0.4);
+  font-family: var(--mac-font);
+  color: var(--mac-text);
+  background: transparent;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+[data-reduce-effects="true"] *,
+[data-reduce-effects="true"] *::before,
+[data-reduce-effects="true"] *::after {
+  animation-duration: 0.001ms !important;
+  transition-duration: 0.001ms !important;
+  backdrop-filter: none !important;
+}
+
+:root[data-performance-mode="true"] {
+  background: var(--mac-window, #141416);
+  --mac-sidebar: #18181b;
+  --mac-toolbar: #161618;
+  --mac-menu: #1e1e22;
+}
+
+:root[data-performance-mode="true"][data-theme="light"] {
+  background: var(--mac-window, #f5f5f7);
+  --mac-sidebar: #f0f0f2;
+  --mac-toolbar: #f7f7f8;
+  --mac-menu: #ffffff;
+}
+
+[data-performance-mode="true"] *,
+[data-performance-mode="true"] *::before,
+[data-performance-mode="true"] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+[data-theme="light"] {
+  --mac-accent: #1f9d47;
+  --mac-accent-strong: #16803a;
+  --mac-accent-soft: rgba(31, 157, 71, 0.12);
+  --mac-accent-text: #136f32;
+  --mac-blue: #0a6fe0;
+  --mac-blue-soft: rgba(10, 111, 224, 0.1);
+  --mac-blue-text: #0a5cbc;
+  --mac-orange: #dd7a00;
+  --mac-orange-soft: rgba(221, 122, 0, 0.12);
+  --mac-orange-text: #9a5500;
+  --mac-danger: #d23a30;
+  --mac-danger-soft: rgba(210, 58, 48, 0.1);
+  --mac-danger-text: #b42d24;
+  --mac-danger-fill: #d23a30;
+  --mac-yellow: #d9a400;
+  --mac-purple: #8a4fd8;
+  --mac-claude: #c15a31;
+  --mac-claude-soft: rgba(201, 100, 66, 0.11);
+  --mac-codex: #4b5fd1;
+  --mac-codex-soft: rgba(75, 95, 209, 0.1);
+  --mac-shell: #6b6f78;
+  --mac-shell-soft: rgba(0, 0, 0, 0.06);
+  --mac-primary: #18181b;
+  --mac-primary-hover: #2c2c31;
+  --mac-on-primary: #ffffff;
+  --mac-panel: #f5f5f6;
+  --mac-window: #ffffff;
+  --mac-sidebar: rgba(245, 245, 246, 0.9);
+  --mac-toolbar: rgba(255, 255, 255, 0.86);
+  --mac-card: #ffffff;
+  --mac-elevated: #ffffff;
+  --mac-menu: rgba(255, 255, 255, 0.97);
+  --mac-fill: rgba(0, 0, 0, 0.04);
+  --mac-control: rgba(0, 0, 0, 0.055);
+  --mac-control-hover: rgba(0, 0, 0, 0.085);
+  --mac-hover: rgba(0, 0, 0, 0.045);
+  --mac-selection: rgba(0, 0, 0, 0.075);
+  --mac-separator: rgba(0, 0, 0, 0.08);
+  --mac-separator-strong: rgba(0, 0, 0, 0.13);
+  --mac-field-border: rgba(0, 0, 0, 0.13);
+  --mac-text: #121214;
+  --mac-secondary: rgba(60, 60, 67, 0.85);
+  --mac-tertiary: rgba(60, 60, 67, 0.75);
+  --mac-shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.05);
+  --mac-shadow-popover: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 12px 32px rgba(0, 0, 0, 0.13);
+  --mac-shadow-sheet: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 24px 70px rgba(0, 0, 0, 0.18);
+  --mac-focus-ring: 0 0 0 3px rgba(31, 157, 71, 0.26);
+  --mac-backdrop: rgba(0, 0, 0, 0.18);
+  color: var(--mac-text);
+  background: transparent;
+}
+
+/* Editor surface theme overrides (Settings › Appearance › Light/Dark editor theme). */
+:root[data-editor-theme="github-light"] {
+  --editor-bg: #ffffff;
+  --editor-gutter-bg: #f6f8fa;
+  --editor-fg: #1f2328;
+  --editor-muted: #59636e;
+  --editor-border: #d0d7de;
+  --editor-accent: #0969da;
+  --editor-added-bg: rgba(46, 160, 67, 0.16);
+  --editor-removed-bg: rgba(248, 81, 73, 0.16);
+  --editor-hunk-bg: rgba(9, 105, 218, 0.1);
+  --editor-hunk-fg: #0969da;
+}
+
+:root[data-editor-theme="one-light"] {
+  --editor-bg: #fafafa;
+  --editor-gutter-bg: #f0f0f1;
+  --editor-fg: #383a42;
+  --editor-muted: #696c77;
+  --editor-border: #e5e5e6;
+  --editor-accent: #4078f2;
+  --editor-added-bg: rgba(80, 161, 79, 0.16);
+  --editor-removed-bg: rgba(228, 86, 73, 0.16);
+  --editor-hunk-bg: rgba(64, 120, 242, 0.11);
+  --editor-hunk-fg: #4078f2;
+}
+
+:root[data-editor-theme="solarized-light"] {
+  --editor-bg: #fdf6e3;
+  --editor-gutter-bg: #eee8d5;
+  --editor-fg: #586e75;
+  --editor-muted: #839496;
+  --editor-border: #ddd6c1;
+  --editor-accent: #268bd2;
+  --editor-added-bg: rgba(133, 153, 0, 0.18);
+  --editor-removed-bg: rgba(220, 50, 47, 0.16);
+  --editor-hunk-bg: rgba(38, 139, 210, 0.12);
+  --editor-hunk-fg: #268bd2;
+}
+
+:root[data-editor-theme="one-dark"] {
+  --editor-bg: #282c34;
+  --editor-gutter-bg: #21252b;
+  --editor-fg: #abb2bf;
+  --editor-muted: #7f848e;
+  --editor-border: #3e4451;
+  --editor-accent: #61afef;
+  --editor-added-bg: rgba(152, 195, 121, 0.18);
+  --editor-removed-bg: rgba(224, 108, 117, 0.18);
+  --editor-hunk-bg: rgba(97, 175, 239, 0.14);
+  --editor-hunk-fg: #61afef;
+}
+
+:root[data-editor-theme="tokyo-night"] {
+  --editor-bg: #1a1b26;
+  --editor-gutter-bg: #16161e;
+  --editor-fg: #c0caf5;
+  --editor-muted: #737aa2;
+  --editor-border: #292e42;
+  --editor-accent: #7aa2f7;
+  --editor-added-bg: rgba(158, 206, 106, 0.18);
+  --editor-removed-bg: rgba(247, 118, 142, 0.18);
+  --editor-hunk-bg: rgba(122, 162, 247, 0.15);
+  --editor-hunk-fg: #7aa2f7;
+}
+
+:root[data-editor-theme="dracula"] {
+  --editor-bg: #282a36;
+  --editor-gutter-bg: #21222c;
+  --editor-fg: #f8f8f2;
+  --editor-muted: #8b94bd;
+  --editor-border: #44475a;
+  --editor-accent: #bd93f9;
+  --editor-added-bg: rgba(80, 250, 123, 0.16);
+  --editor-removed-bg: rgba(255, 85, 85, 0.18);
+  --editor-hunk-bg: rgba(189, 147, 249, 0.16);
+  --editor-hunk-fg: #bd93f9;
+}
+
+:root[data-editor-theme="catppuccin-mocha"] {
+  --editor-bg: #1e1e2e;
+  --editor-gutter-bg: #181825;
+  --editor-fg: #cdd6f4;
+  --editor-muted: #9399b2;
+  --editor-border: #313244;
+  --editor-accent: #89b4fa;
+  --editor-added-bg: rgba(166, 227, 161, 0.16);
+  --editor-removed-bg: rgba(243, 139, 168, 0.18);
+  --editor-hunk-bg: rgba(137, 180, 250, 0.15);
+  --editor-hunk-fg: #89b4fa;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+/*
+ * A native app's chrome: the arrow cursor, and no text selected when a control is clicked or
+ * double-clicked. Messages, documents and fields stay selectable.
+ */
+button,
+summary,
+label,
+[role="button"],
+[role="tab"],
+[role="option"],
+[role="menuitem"],
+[role="menuitemradio"],
+[role="menuitemcheckbox"] {
+  cursor: default;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Icons and images in controls are not dragged out as files. */
+button img,
+button svg,
+[role="button"] img {
+  -webkit-user-drag: none;
+}
+
+/* Times and counts that change in place keep their width, so the text around them does not shift. */
+time,
+.sidebar-section__count,
+.host-group__sync,
+.bot-conversation__title small,
+.bot-thread-chip__count,
+.bot-thread-row__meta,
+.bot-thread-card__meta {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Focus rings are for the keyboard; a click does not leave one behind. */
+:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.app-shell {
+  min-height: 100vh;
+}
+
+.hub-layout {
+  display: grid;
+  grid-template-columns: var(--sidebar-width, 290px) 1px minmax(0, 1fr);
+  /* The status bar runs across the window's bottom, under the sidebar and the main area. */
+  grid-template-rows: minmax(0, 1fr) 26px;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+}
+
+.hub-layout--sidebar-hidden {
+  grid-template-columns: 0 0 minmax(0, 1fr);
+}
+
+/* The sidebar keeps its width while hidden and slides out over the content, so only transforms
+   move during the slide. The content column changes width once: at the start when hiding, and at
+   the end when showing (App holds the hidden columns while data-sidebar-motion is "showing"). */
+.hub-sidebar-shell {
+  position: relative;
+  z-index: 11;
+  display: flex;
+  grid-row: 1;
+  grid-column: 1;
+  width: var(--sidebar-width, 290px);
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  transform: translateX(0);
+}
+
+.hub-sidebar-shell .session-hub {
+  flex: 1 1 var(--sidebar-panel-width, 244px);
+  min-width: 0;
+}
+
+.hub-layout--sidebar-hidden .hub-sidebar-shell {
+  pointer-events: none;
+  visibility: hidden;
+  transform: translateX(calc(-1 * var(--sidebar-width, 290px) - 1px));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* No fade: an opacity change would stop the sidebar's own blur while it moves. */
+  .hub-sidebar-shell {
+    transition: transform 220ms var(--ease-out), visibility 0s;
+  }
+
+  .hub-layout--sidebar-hidden .hub-sidebar-shell {
+    transition: transform 220ms var(--ease-out), visibility 0s 220ms;
+  }
+
+  .hub-layout[data-sidebar-motion="showing"] {
+    grid-template-columns: 0 0 minmax(0, 1fr);
+  }
+
+  /* The content rides along with the sidebar edge; the column beyond the window is clipped. */
+  .hub-layout[data-sidebar-motion="hiding"] > :is(.workspace, .plugin-workspace, .tasks-page, .bot-workspace) {
+    animation: hub-content-follow-out 220ms var(--ease-out);
+  }
+
+  .hub-layout[data-sidebar-motion="showing"] > :is(.workspace, .plugin-workspace, .tasks-page, .bot-workspace) {
+    animation: hub-content-follow-in 220ms var(--ease-out) forwards;
+  }
+}
+
+@keyframes hub-content-follow-out {
+  from {
+    transform: translateX(calc(var(--sidebar-width, 290px) + 1px));
+  }
+}
+
+@keyframes hub-content-follow-in {
+  to {
+    transform: translateX(calc(var(--sidebar-width, 290px) + 1px));
+  }
+}
+
+.hub-layout--resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
+/* A hairline divider with a wider invisible grab area, like NSSplitView. */
+.hub-resizer {
+  position: relative;
+  z-index: 12;
+  grid-row: 1;
+  grid-column: 2;
+  width: 1px;
+  height: 100%;
+  cursor: col-resize;
+  outline: none;
+  background: var(--mac-separator);
+  opacity: 1;
+  transition: opacity 120ms ease;
+}
+
+.hub-layout--sidebar-hidden .hub-resizer {
+  pointer-events: none;
+  opacity: 0;
+}
+
+.hub-resizer::before {
+  position: absolute;
+  inset: 0 -4px;
+  background: transparent;
+  content: "";
+}
+
+.hub-resizer::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--mac-accent) 55%, transparent);
+  opacity: 0;
+  content: "";
+  transition: opacity 150ms ease, background 150ms ease;
+}
+
+.hub-resizer:hover::after,
+.hub-resizer:focus-visible::after {
+  opacity: 1;
+}
+
+.hub-layout--resizing .hub-resizer::after {
+  opacity: 1;
+  background: color-mix(in srgb, var(--mac-accent) 85%, transparent);
+}
+
+.workspace {
+  display: grid;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  grid-template-rows: 42px minmax(0, 1fr);
+  overflow: hidden;
+  background: var(--mac-window);
+}
+
+/* Hidden (still mounted) while a Bot conversation is shown. */
+.workspace[hidden] {
+  display: none;
+}
+
+.workspace__content {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.workspace__content--terminal {
+  overflow: hidden;
+}
+
+.workspace__workbench {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.workspace__workbench--dock-right {
+  flex-direction: row;
+}
+
+.workspace__workbench--dock-left {
+  flex-direction: row-reverse;
+}
+
+.workspace__workbench--dock-bottom {
+  flex-direction: column;
+}
+
+.workspace__workbench--dock-top {
+  flex-direction: column-reverse;
+}
+
+.workspace__workbench--dock-floating {
+  flex-direction: row;
+}
+
+.workspace__workbench-main {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.workspace__workbench--dock-top > .workspace__workbench-main,
+.workspace__workbench--dock-bottom > .workspace__workbench-main {
+  width: 100%;
+  height: auto;
+  flex: 1 1 0%;
+}
+
+.workspace__workbench--dock-floating > .workspace__workbench-main {
+  width: 100%;
+  height: 100%;
+  flex: 1 1 100%;
+}
+
+.app-error {
+  position: fixed;
+  z-index: 90;
+  right: 20px;
+  bottom: 20px;
+  display: grid;
+  max-width: 420px;
+  gap: 3px;
+  padding: 12px 14px;
+  border-radius: var(--mac-radius-lg);
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  font-size: 12px;
+  box-shadow: var(--mac-shadow-popover), inset 3px 0 0 var(--mac-danger);
+  backdrop-filter: saturate(180%) blur(30px);
+}
+
+/* The toast dismisses on click; hint at that like a macOS notification. */
+.app-error {
+  cursor: default;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.app-error:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--mac-shadow-sheet), inset 3px 0 0 var(--mac-danger);
+}
+
+.app-error strong {
+  color: var(--mac-danger);
+}
+
+.app-error span {
+  color: var(--mac-secondary);
+}
+
+.terminal-workspace {
+  display: grid;
+  height: 100%;
+  grid-template-rows: 40px minmax(0, 1fr);
+  background: var(--mac-window);
+}
+
+.terminal-workspace--cached {
+  display: none;
+}
+
+.terminal-workspace--active {
+  display: grid;
+}
+
+/* A terminal's head: its name in bold, host and agent quiet, on the card colour above the screen. */
+.terminal-workspace > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--mac-separator);
+  background: var(--mac-card);
+  white-space: nowrap;
+}
+
+.terminal-workspace > header > div {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+/* A long name or host gives way with an ellipsis rather than running under the pane's buttons. */
+.terminal-workspace > header > div:first-child {
+  overflow: hidden;
+}
+
+.terminal-workspace > header > div:first-child > :is(span, strong) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.terminal-workspace > header > div + div {
+  flex: none;
+}
+
+.terminal-workspace > header span,
+.terminal-workspace > header small {
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.terminal-workspace > header strong {
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+/* The linked task: a small chip; hover answers in the plain text colour. */
+.terminal-workspace__task {
+  display: flex;
+  min-width: 0;
+  max-width: min(42vw, 460px);
+  height: 22px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-secondary);
+  background: var(--mac-control);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: default;
+}
+
+.terminal-workspace__task > span:nth-child(2) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-workspace__task:hover,
+.terminal-workspace__task:focus-visible {
+  color: var(--mac-text);
+  background: var(--mac-control-hover);
+  outline: none;
+}
+
+.terminal-workspace__task:focus-visible {
+  box-shadow: var(--mac-focus-ring);
+}
+
+.terminal-workspace__task small {
+  flex: 0 0 auto;
+  color: var(--mac-tertiary);
+}
+
+.terminal-error {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 62px 16px;
+  padding: 9px 11px;
+  border-radius: var(--mac-radius-md);
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover), inset 3px 0 0 var(--mac-danger);
+  font-size: 12px;
+}
+
+.terminal-error button {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-text);
+  background: var(--mac-card);
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: default;
+}
+
+.terminal-error button:hover {
+  background: color-mix(in srgb, var(--mac-text) 5%, var(--mac-card));
+}
+
+.terminal-empty {
+  display: grid;
+  height: 100%;
+  place-content: center;
+  justify-items: center;
+  color: var(--mac-secondary);
+  text-align: center;
+}
+
+.terminal-empty > div {
+  display: grid;
+  width: 56px;
+  height: 56px;
+  place-items: center;
+  border-radius: var(--mac-radius-xl);
+  color: var(--mac-secondary);
+  background: var(--mac-control);
+  font-size: 26px;
+}
+
+.terminal-empty h2 {
+  margin: 16px 0 4px;
+  color: var(--mac-text);
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.terminal-empty p {
+  margin: 0 0 16px;
+  font-size: 12px;
+}
+
+.terminal-empty button {
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--mac-radius);
+  color: var(--mac-on-primary);
+  background: var(--mac-primary);
+  font-weight: 550;
+  cursor: default;
+}
+
+.terminal-empty button:hover {
+  background: var(--mac-primary-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hub-layout,
+  .hub-sidebar-shell,
+  .hub-resizer,
+  .hub-resizer::after {
+    transition: none;
+  }
+}
+
+/* "Bot 接管中" marker over a taken-over terminal (v0.7, B-6). */
+.takeover-banner {
+  position: absolute;
+  z-index: 3;
+  top: 46px;
+  right: 16px;
+  display: flex;
+  max-width: min(560px, calc(100% - 32px));
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--mac-radius);
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.takeover-banner--warning {
+  box-shadow: var(--mac-shadow-popover), inset 3px 0 0 var(--mac-orange);
+  pointer-events: auto;
+}
+
+.takeover-banner__dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--mac-orange);
+}
+
+.takeover-banner small {
+  overflow: hidden;
+  opacity: 0.7;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.takeover-banner__actions {
+  display: flex;
+  gap: 6px;
+}
+
+.takeover-banner__actions button {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-text);
+  background: var(--mac-control-hover);
+  font-size: 12px;
+}
+
+/* ---------------------------------------------------------------- motion shared by every view */
+
+/* A menu or sheet kept on screen while it leaves (see Presence.tsx). */
+.presence {
+  display: contents;
+}
+
+[data-presence="closing"] * {
+  pointer-events: none;
+}
+
+[data-presence="closing"] :is(.bot-popover, .host-context-menu) {
+  animation: mac-pop-out var(--dur-pop-out) ease-out both !important;
+}
+
+[data-presence="closing"] :is(.dialog-backdrop, .bot-modal-backdrop, .bot-context-backdrop) {
+  animation: mac-fade-out var(--dur-sheet-out) ease-out both !important;
+}
+
+[data-presence="closing"] :is(.dialog-card, .bot-contact-modal, .bot-editor, .bot-picker-dialog, .bot-small-dialog, .bot-runtime-center) {
+  animation: mac-sheet-out var(--dur-sheet-out) ease-out both !important;
+}
+
+@keyframes mac-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+@keyframes mac-pop-out {
+  to {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+@keyframes mac-sheet-out {
+  to {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+@keyframes mac-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes mac-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+/* One selection highlight that slides to the picked row (see Glide.tsx); the row under it drops its own. */
+.glide {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  opacity: 0;
+  pointer-events: none;
+  background: var(--mac-selection);
+  transition:
+    transform var(--dur-sheet) var(--ease-out),
+    width var(--dur-sheet) var(--ease-out),
+    height var(--dur-sheet) var(--ease-out),
+    opacity 120ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glide {
+    transition: opacity 120ms ease;
+  }
+}
+
+/* Pressing a control answers at once. Sidebar session rows are left out: they slide sideways to reveal actions. */
+@media (prefers-reduced-motion: no-preference) {
+  button:is(.icon-button, .sidebar-section__toggle, .session-hub__collapse, .bot-toolbar-button, .bot-thread-chip, .bot-thread-bar__toggle, .bot-conversation, .bot-composer__permission, .bot-composer__model, .bot-composer__effort, .bot-message__actions button) {
+    transition: transform var(--dur-press) var(--ease-out), background-color 120ms ease, color 120ms ease;
+  }
+
+  button:is(.icon-button, .sidebar-section__toggle, .session-hub__collapse, .bot-toolbar-button, .bot-thread-chip, .bot-thread-bar__toggle, .bot-conversation, .bot-composer__permission, .bot-composer__model, .bot-composer__effort, .bot-message__actions button):not(:disabled):active {
+    transform: scale(0.97);
+  }
+}
+
+/* ---------------------------------------------------------------- ⌘K command palette */
+
+.command-palette-backdrop {
+  position: fixed;
+  z-index: 200;
+  inset: 0;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 12vh;
+  background: var(--mac-backdrop);
+  /* Fade the colour, not opacity: an opacity animation here would make the palette's blur see only this layer. */
+  animation: command-palette-backdrop-in var(--dur-pop) ease-out both;
+}
+
+.command-palette {
+  display: grid;
+  width: min(560px, calc(100vw - 40px));
+  max-height: min(460px, 70vh);
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+  border-radius: var(--mac-radius-xl);
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-sheet);
+  font-family: var(--mac-font);
+  -webkit-backdrop-filter: blur(30px) saturate(1.6);
+  backdrop-filter: blur(30px) saturate(1.6);
+  animation: command-palette-in var(--dur-sheet) var(--ease-out) both;
+}
+
+.command-palette__input {
+  width: 100%;
+  padding: 14px 16px;
+  border: 0;
+  border-bottom: 1px solid var(--mac-separator);
+  color: var(--mac-text);
+  background: transparent;
+  font: 15px var(--mac-font);
+  outline: none;
+}
+
+.command-palette__input::placeholder {
+  color: var(--mac-tertiary);
+}
+
+.command-palette__list {
+  position: relative;
+  display: grid;
+  align-content: start;
+  padding: 6px;
+  overflow: auto;
+}
+
+/* The highlighted command: the selection fill, as rows elsewhere; the text keeps its colours. */
+.command-palette__highlight {
+  position: absolute;
+  top: 0;
+  right: 6px;
+  left: 6px;
+  border-radius: var(--mac-radius);
+  background: var(--mac-selection);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform var(--dur-pop) var(--ease-out), height var(--dur-pop) var(--ease-out);
+}
+
+.command-palette__item {
+  position: relative;
+  display: flex;
+  min-height: 34px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  font-size: 13px;
+  cursor: default;
+}
+
+.command-palette__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-palette__detail {
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-palette__item kbd {
+  margin-left: auto;
+  padding: 3px 5px;
+  border-radius: var(--mac-radius-xs);
+  color: var(--mac-tertiary);
+  background: var(--mac-control);
+  font: 500 10.5px/1 var(--mac-font);
+}
+
+.command-palette__item--active {
+  color: var(--mac-text);
+}
+
+.command-palette__item--active .command-palette__detail {
+  color: var(--mac-secondary);
+}
+
+.command-palette__empty {
+  margin: 0;
+  padding: 12px 10px;
+  color: var(--mac-tertiary);
+  font-size: 13px;
+}
+
+[data-presence="closing"] .command-palette-backdrop {
+  animation: command-palette-backdrop-out 120ms ease-out both;
+}
+
+@keyframes command-palette-backdrop-in {
+  from {
+    background-color: transparent;
+  }
+}
+
+@keyframes command-palette-backdrop-out {
+  to {
+    background-color: transparent;
+  }
+}
+
+[data-presence="closing"] .command-palette {
+  animation: mac-pop-out 120ms ease-out both;
+}
+
+@keyframes command-palette-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.97);
+  }
+}
+
+/* ---------------------------------------------------------------- stacked toasts */
+
+.toaster {
+  position: fixed;
+  z-index: 150;
+  right: 16px;
+  bottom: 38px;
+  width: min(392px, calc(100vw - 32px));
+  height: 0;
+  font-family: var(--mac-font);
+}
+
+.toast {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  transform-origin: bottom center;
+  transition: transform 320ms var(--ease-out), opacity 320ms ease;
+}
+
+.toast__card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px 11px 13px;
+  border: 1px solid color-mix(in srgb, var(--mac-text) 11%, transparent);
+  border-radius: 12px;
+  color: var(--mac-text);
+  background: color-mix(in srgb, var(--mac-menu) 92%, transparent);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36), 0 1px 0 inset color-mix(in srgb, var(--mac-text) 7%, transparent);
+  font-size: 12.5px;
+  line-height: 1.45;
+  -webkit-backdrop-filter: blur(24px) saturate(1.7);
+  backdrop-filter: blur(24px) saturate(1.7);
+  animation: toast-in 320ms var(--ease-out) both;
+}
+
+.toast__card i,
+.toast__dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--mac-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mac-accent) 18%, transparent);
+}
+
+.toast__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.toast__title {
+  color: var(--mac-text);
+  font-weight: 580;
+  letter-spacing: -0.01em;
+}
+
+.toast__text small,
+.toast__detail {
+  display: block;
+  max-height: 6.5em;
+  overflow-y: auto;
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.toast__card button,
+.toast__dismiss {
+  margin-left: auto;
+  flex: none;
+  align-self: flex-start;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--mac-text) 10%, transparent);
+  border-radius: 7px;
+  color: var(--mac-secondary);
+  background: color-mix(in srgb, var(--mac-text) 6%, transparent);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.toast__card button:hover,
+.toast__dismiss:hover {
+  color: var(--mac-text);
+  background: color-mix(in srgb, var(--mac-text) 14%, transparent);
+  border-color: color-mix(in srgb, var(--mac-text) 16%, transparent);
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .command-palette,
+  .toast__card {
+    animation-name: mac-fade;
+  }
+
+  [data-presence="closing"] .command-palette {
+    animation-name: mac-fade-out;
+  }
+
+  .command-palette__highlight {
+    transition: none;
+  }
+
+  .toast {
+    transition: opacity 320ms ease;
+  }
+}
+
+/* Trackpad back / forward: an arrow at the edge the fingers move away from, filling as they travel. */
+.swipe-nav-indicator {
+  position: fixed;
+  z-index: 3000;
+  top: 50%;
+  left: 14px;
+  display: grid;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--mac-secondary);
+  background: var(--mac-elevated);
+  box-shadow: var(--mac-shadow-popover);
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(calc(-60px + 60px * var(--swipe-progress, 0)), -50%) scale(calc(0.7 + 0.3 * var(--swipe-progress, 0)));
+  transition: opacity 160ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.swipe-nav-indicator[data-direction="forward"] {
+  right: 14px;
+  left: auto;
+  transform: translate(calc(60px - 60px * var(--swipe-progress, 0)), -50%) scale(calc(0.7 + 0.3 * var(--swipe-progress, 0))) rotate(180deg);
+}
+
+.swipe-nav-indicator svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2.4;
+}
+
+.swipe-nav-indicator--shown {
+  opacity: calc(0.35 + 0.65 * var(--swipe-progress, 0));
+}
+
+.swipe-nav-indicator--ready {
+  color: #fff;
+  background: var(--mac-accent-strong);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .swipe-nav-indicator,
+  .swipe-nav-indicator[data-direction="forward"] {
+    transition: opacity 160ms ease;
+  }
+}
+
+/* P1-3: Large sidebar session lists skip off-screen layout & paint work. */
+.sidebar-session-shell {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 34px;
+}

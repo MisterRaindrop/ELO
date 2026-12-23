@@ -1,0 +1,83 @@
+import React from "react";
+import ReactDOM from "react-dom/client";
+import { loadDisplaySettings, resolveColorScheme } from "./display-settings";
+import "./styles.css";
+import "./skins/skins.css";
+
+export function WorkspaceLoadRecovery(): React.JSX.Element {
+  const english = document.documentElement.lang === "en";
+  return (
+    <main
+      role="alert"
+      aria-live="assertive"
+      style={{
+        alignItems: "center",
+        background: "var(--mac-window, #1b1b1d)",
+        color: "var(--mac-text, rgba(255, 255, 255, 0.92))",
+        display: "flex",
+        flexDirection: "column",
+        fontFamily: "var(--mac-font, -apple-system, BlinkMacSystemFont, sans-serif)",
+        gap: "14px",
+        justifyContent: "center",
+        minHeight: "100vh",
+        padding: "32px",
+        textAlign: "center",
+      }}
+    >
+      <h1 style={{ fontSize: "18px", fontWeight: 600, margin: 0 }}>
+        {english ? "Failed to load workspace" : "工作区加载失败"}
+      </h1>
+      <button
+        type="button"
+        onClick={() => window.location.reload()}
+        style={{
+          background: "var(--mac-primary, #f2f2f4)",
+          border: 0,
+          borderRadius: "var(--mac-radius-sm, 6px)",
+          color: "var(--mac-on-primary, #121214)",
+          cursor: "pointer",
+          font: "inherit",
+          fontWeight: 600,
+          padding: "8px 16px",
+        }}
+      >
+        {english ? "Reload" : "重新加载"}
+      </button>
+    </main>
+  );
+}
+
+const StandaloneCodePopoutApp = React.lazy(() => import("./workbench/surfaces/StandaloneCodePopoutApp")
+  .then(({ StandaloneCodePopoutApp }) => ({ default: StandaloneCodePopoutApp })));
+
+const initialSettings = loadDisplaySettings();
+const initialColorScheme = resolveColorScheme(
+  initialSettings.appearance,
+  typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-color-scheme: dark)").matches
+    : true,
+);
+document.documentElement.dataset.theme = initialColorScheme;
+document.documentElement.style.colorScheme = initialColorScheme;
+
+const isCodePopout =
+  typeof window !== "undefined" && window.location.hash.startsWith("#surface-popout=");
+
+function mount(view: React.ReactNode): void {
+  ReactDOM.createRoot(document.getElementById("root")!).render(<React.StrictMode>{view}</React.StrictMode>);
+}
+
+if (isCodePopout) {
+  mount(
+    <React.Suspense fallback={<div className="standalone-code-popout" aria-busy="true" />}>
+      <StandaloneCodePopoutApp />
+    </React.Suspense>,
+  );
+} else {
+  void import("./App")
+    .then(({ App }) => mount(<App />))
+    .catch((error: unknown) => {
+      console.error("Failed to load workspace", error);
+      mount(<WorkspaceLoadRecovery />);
+    });
+}

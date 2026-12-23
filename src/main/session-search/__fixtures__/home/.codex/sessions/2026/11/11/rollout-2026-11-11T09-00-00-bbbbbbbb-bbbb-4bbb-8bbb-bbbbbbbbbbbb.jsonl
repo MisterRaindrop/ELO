@@ -1,0 +1,2 @@
+{"timestamp":"2026-11-11T09:00:00.000Z","type":"session_meta","payload":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","cwd":"/srv/api","source":{"subagent":{"other":"guardian"}}}}
+{"timestamp":"2026-11-11T09:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"GUARDIAN_NOISE review this command"}]}}

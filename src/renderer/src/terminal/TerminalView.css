@@ -1,0 +1,586 @@
+.terminal-view-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Use the same window surface and spacing as .sidebar-menu--context. */
+.terminal-context-menu {
+  position: fixed;
+  z-index: 60;
+  display: grid;
+  box-sizing: border-box;
+  min-width: min(244px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  gap: 1px;
+  padding: 5px;
+  border-radius: 11px;
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(20px);
+  font: 12.5px/1.4 var(--mac-font);
+  user-select: none;
+}
+
+.terminal-context-menu > button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 7px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+
+.terminal-context-menu > button:hover:not(:disabled),
+.terminal-context-menu > button:focus:not(:disabled) {
+  outline: none;
+  background: var(--mac-hover, var(--mac-control));
+}
+
+.terminal-context-menu > button:disabled {
+  color: var(--mac-tertiary);
+  opacity: 0.55;
+}
+
+.terminal-context-menu svg {
+  flex: 0 0 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.terminal-context-menu kbd {
+  margin-left: auto;
+  padding-left: 16px;
+  color: var(--mac-secondary);
+  font: inherit;
+  white-space: nowrap;
+}
+
+.terminal-context-menu__divider {
+  height: 1px;
+  margin: 4px 8px;
+  background: var(--mac-separator);
+}
+
+.terminal-view {
+  position: relative;
+  /* Keep xterm's canvases and IME below the pane controls. */
+  isolation: isolate;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--mh-terminal-background, #111113) calc(var(--mh-terminal-bg-opacity, 1) * 100%), transparent);
+}
+
+.terminal-view-shell--hide-cursor .terminal-view,
+.terminal-view-shell--hide-cursor .terminal-view * {
+  cursor: none !important;
+}
+
+.terminal-view__recent-images {
+  position: absolute;
+  z-index: 4;
+  top: 8px;
+  left: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: calc(100% - 120px);
+}
+
+.terminal-view__recent-image-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--mh-terminal-foreground) 22%, transparent);
+  border-radius: 6px;
+  color: var(--mh-terminal-foreground);
+  background: color-mix(in srgb, var(--mh-terminal-background) 90%, transparent);
+  font-size: 11px;
+}
+
+.terminal-view__recent-image-chip button {
+  padding: 0 2px;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  opacity: 0.7;
+  cursor: pointer;
+}
+
+.terminal-view__recent-image-chip button:hover {
+  opacity: 1;
+}
+
+.terminal-view__selection-layer {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  pointer-events: none;
+}
+
+.terminal-view__selection-layer > div {
+  position: absolute;
+  background: color-mix(in srgb, var(--mh-terminal-foreground) 32%, transparent);
+}
+
+.terminal-view__paste-error {
+  position: absolute;
+  z-index: 4;
+  left: 12px;
+  bottom: 12px;
+  max-width: min(460px, calc(100% - 24px));
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, #f49b83 45%, transparent);
+  border-radius: 8px;
+  color: #ffd6cb;
+  background: #35201f;
+  cursor: pointer;
+}
+
+.terminal-view__notice {
+  position: absolute;
+  z-index: 4;
+  left: 12px;
+  bottom: 12px;
+  max-width: min(460px, calc(100% - 24px));
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, #8fd19e 40%, transparent);
+  border-radius: 8px;
+  color: #d8f3dc;
+  background: #1d2b21;
+  pointer-events: none;
+}
+
+.terminal-view__history-open {
+  position: absolute;
+  z-index: 3;
+  top: 12px;
+  right: 20px;
+  padding: 5px 9px;
+  border: 1px solid color-mix(in srgb, var(--mh-terminal-foreground) 24%, transparent);
+  border-radius: 6px;
+  color: var(--mh-terminal-foreground);
+  background: color-mix(in srgb, var(--mh-terminal-background) 88%, transparent);
+  opacity: 0.7;
+  cursor: pointer;
+}
+
+.terminal-view__history-open:hover,
+.terminal-view__history-open:focus-visible { opacity: 1; }
+
+.terminal-view__history {
+  position: absolute;
+  z-index: 6;
+  inset: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid color-mix(in srgb, var(--mh-terminal-foreground) 22%, transparent);
+  border-radius: 10px;
+  color: var(--mh-terminal-foreground);
+  background: var(--mh-terminal-background);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+}
+
+.terminal-view__history header,
+.terminal-view__history footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.terminal-view__history header > div { display: flex; flex-direction: column; gap: 3px; }
+.terminal-view__history span,
+.terminal-view__history small { opacity: 0.72; }
+
+.terminal-view__history textarea {
+  box-sizing: border-box;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--mh-terminal-foreground) 18%, transparent);
+  border-radius: 7px;
+  color: var(--mh-terminal-foreground);
+  background: var(--mh-terminal-background);
+  font-family: var(--mh-terminal-font-family, monospace);
+  font-size: var(--mh-terminal-font-size, 13px);
+  line-height: 1.45;
+  resize: none;
+  white-space: pre;
+}
+
+.terminal-view__history button {
+  padding: 5px 9px;
+  border: 1px solid color-mix(in srgb, var(--mh-terminal-foreground) 25%, transparent);
+  border-radius: 6px;
+  color: var(--mh-terminal-foreground);
+  background: transparent;
+  cursor: pointer;
+}
+
+.terminal-view__history-earlier { align-self: center; }
+/* The Agent's record has long answers and output: wrap them instead of scrolling sideways. */
+.terminal-view__history textarea.terminal-view__history-record { white-space: pre-wrap; }
+
+.terminal-view__history button:disabled { opacity: 0.45; cursor: default; }
+
+/* A drag that reached the edge of a tmux screen continues over a read-only copy
+   of its history, laid exactly over the terminal: no frame, no separate page. */
+.terminal-view__history--selection {
+  inset: 0;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.terminal-view__history--selection pre {
+  box-sizing: border-box;
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0 4px;
+  overflow: auto;
+  font-family: var(--mh-terminal-font-family, monospace);
+  font-size: var(--mh-terminal-font-size, 13px);
+  line-height: normal;
+  white-space: pre;
+  user-select: text;
+  cursor: text;
+  outline: none;
+}
+
+/* While history loads the live screen stays visible underneath. */
+.terminal-view__history--pending {
+  background: transparent;
+  pointer-events: none;
+}
+
+.terminal-view__history--pending p {
+  position: absolute;
+  top: 46px;
+  right: 16px;
+  margin: 0;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--mh-terminal-background);
+}
+
+.terminal-view__history-actions {
+  align-self: flex-end;
+  flex: none;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 4px 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--mh-terminal-foreground) 20%, transparent);
+  border-radius: 8px;
+  background: var(--mh-terminal-background);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+  opacity: 0.8;
+  pointer-events: auto;
+}
+
+.terminal-view__history-actions:hover,
+.terminal-view__history-actions:focus-within { opacity: 1; }
+
+.terminal-view-shell--skin {
+  background: var(--mh-terminal-skin-surface);
+}
+
+.terminal-view-shell--skin .xterm-rows {
+  text-shadow: 0 1px 2px var(--mh-terminal-ime-background);
+}
+
+.terminal-view-shell--skin .xterm-rows [data-skin-clear-bg]:not(.xterm-cursor):not(.xterm-decoration-top) {
+  /* True-color ANSI backgrounds are inline styles; only classified cells win. */
+  background-color: transparent !important;
+}
+
+.terminal-view-shell--skin .xterm-rows [data-skin-readable-fg]:not(.xterm-cursor):not(.xterm-decoration-top) {
+  color: var(--mh-terminal-foreground) !important;
+}
+
+.terminal-view__latest {
+  position: absolute;
+  right: 20px;
+  bottom: 18px;
+  display: grid;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(20px);
+  cursor: default;
+}
+
+.terminal-view__latest:hover {
+  color: var(--mac-accent-strong);
+}
+
+/* Floating banner, like a macOS notification. */
+.terminal-view__reconnect-notice {
+  position: absolute;
+  z-index: 5;
+  right: 18px;
+  bottom: 18px;
+  left: 18px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px 9px 14px;
+  border: 0;
+  border-radius: 12px;
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover), inset 3px 0 0 var(--mac-orange);
+  backdrop-filter: saturate(180%) blur(30px);
+  font-size: 12px;
+}
+
+.terminal-view__reconnect-notice strong {
+  color: var(--mac-orange);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.terminal-view__reconnect-notice span {
+  min-width: 0;
+  color: var(--mac-secondary);
+}
+
+.terminal-view__reconnect-notice button {
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--mac-on-accent);
+  background: var(--mac-accent-strong);
+  font-weight: 500;
+  cursor: default;
+}
+
+.terminal-view__reconnect-notice button:hover,
+.terminal-view__reconnect-notice button:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.terminal-view .xterm {
+  text-rendering: auto;
+  font-kerning: none;
+  font-variant-ligatures: none;
+  /* Inherit into both rendered rows and xterm's character measurement helpers. */
+  text-spacing-trim: space-all;
+  text-autospace: no-autospace;
+  height: 100%;
+  padding: var(--mh-terminal-padding, 12px);
+  box-sizing: border-box;
+}
+
+.terminal-view .xterm .xterm-helpers {
+  right: 0;
+  left: 0;
+  width: auto;
+  height: 100%;
+  /* The IME needs room to wrap, while pointer gestures belong to the cells below. */
+  pointer-events: none;
+}
+
+/* Fallback when attachImeCompositionLayout is not attached (e.g. standalone previews/tests). */
+.terminal-view .xterm .xterm-helpers:not([data-mh-ime-overlay="true"]) .composition-view.active {
+  right: 0;
+  box-sizing: border-box;
+  width: auto;
+  height: auto !important;
+  min-height: 1em;
+  max-height: 8em;
+  padding: 0 2px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  color: var(--mh-terminal-foreground, #dcdce0);
+  background: var(--mh-terminal-ime-background, var(--mh-terminal-background, #111113));
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Keep xterm's native composition view single-line and invisible when the full-width overlay is active
+   so xterm's CompositionHelper computes a compact single-row textarea anchor for the native IME. */
+.terminal-view .xterm .xterm-helpers[data-mh-ime-overlay="true"] .composition-view.active {
+  right: auto;
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.terminal-view .xterm .mh-composition-overlay {
+  display: none;
+  position: absolute;
+  z-index: 2;
+  right: 0;
+  left: 0;
+  box-sizing: border-box;
+  width: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  background: transparent;
+  text-indent: var(--mh-ime-cursor-left, 0px);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  pointer-events: none;
+}
+
+.terminal-view .xterm .mh-composition-overlay.active {
+  display: block;
+}
+
+.terminal-view .xterm .mh-composition-text {
+  display: inline;
+  color: var(--mh-terminal-foreground, #dcdce0);
+  background: var(--mh-terminal-ime-background, var(--mh-terminal-background, #111113));
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+/* When lifted above the bottom row to avoid overflow clipping, render as a clean surface band. */
+.terminal-view .xterm .mh-composition-overlay[data-clamped="true"] {
+  padding: 2px 4px;
+  border-top: 1px solid color-mix(in srgb, var(--mh-terminal-foreground, #dcdce0) 18%, transparent);
+  background: var(--mh-terminal-ime-background, var(--mh-terminal-background, #111113));
+  box-shadow: 0 -4px 12px rgb(0 0 0 / 24%);
+}
+
+.terminal-view .xterm-viewport {
+  scrollbar-color: rgba(128, 128, 128, 0.4) transparent;
+  scrollbar-width: thin;
+}
+
+.terminal-view .xterm-viewport::-webkit-scrollbar {
+  width: 10px;
+}
+
+.terminal-view .xterm-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.terminal-view .xterm-viewport::-webkit-scrollbar-thumb {
+  min-height: 36px;
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.4);
+  background-clip: padding-box;
+}
+
+.terminal-view-shell--scrollbar-active .xterm-viewport {
+  scrollbar-color: rgba(128, 128, 128, 0.7) transparent;
+}
+
+.terminal-view-shell--scrollbar-active .xterm-viewport::-webkit-scrollbar-thumb,
+.terminal-view .xterm-viewport::-webkit-scrollbar-thumb:hover,
+.terminal-view .xterm-viewport::-webkit-scrollbar-thumb:active {
+  background-color: rgba(128, 128, 128, 0.7);
+}
+
+.terminal-view__latest svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Find in terminal: under the history button, in the terminal's own colors. */
+.terminal-search {
+  position: absolute;
+  z-index: 5;
+  top: 44px;
+  right: 20px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100% - 40px);
+  padding: 4px;
+  border: 1px solid color-mix(in srgb, var(--mh-terminal-foreground) 24%, transparent);
+  border-radius: 8px;
+  color: var(--mh-terminal-foreground);
+  background: color-mix(in srgb, var(--mh-terminal-background) 94%, var(--mh-terminal-foreground));
+  box-shadow: 0 6px 18px rgb(0 0 0 / 28%);
+  font: 12px/1.2 var(--mh-terminal-font-family);
+}
+
+.terminal-search input {
+  width: 200px;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid color-mix(in srgb, var(--mh-terminal-foreground) 20%, transparent);
+  border-radius: 5px;
+  outline: none;
+  color: inherit;
+  background: var(--mh-terminal-background);
+  font: inherit;
+}
+
+.terminal-search input:focus { border-color: color-mix(in srgb, #f59e0b 70%, transparent); }
+.terminal-search input[aria-invalid="true"] { border-color: #f49b83; }
+
+.terminal-search__status {
+  min-width: 52px;
+  padding: 0 4px;
+  text-align: right;
+  opacity: 0.7;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-search button {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 5px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  opacity: 0.75;
+  cursor: pointer;
+}
+
+.terminal-search button:hover,
+.terminal-search button:focus-visible { opacity: 1; background: color-mix(in srgb, var(--mh-terminal-foreground) 12%, transparent); }
+.terminal-search button.active { opacity: 1; color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }

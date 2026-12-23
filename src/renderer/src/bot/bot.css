@@ -1,0 +1,115 @@
+/* Provider catalogue additions to the Bot workspace composer. */
+.bot-composer__model-mark--codex {
+  border-color: var(--bot-fill-hover);
+  border-top-color: var(--bot-secondary);
+}
+
+.bot-composer__model-mark--antigravity { --bot-provider-color: #a17bf0; }
+.bot-composer__model-mark--gemini { --bot-provider-color: #6386e9; }
+.bot-composer__model-mark--opencode { --bot-provider-color: #8f80bd; }
+.bot-composer__model-mark--deepseek { --bot-provider-color: #4d7de2; }
+.bot-composer__model-mark--openai { --bot-provider-color: #4d9a85; }
+.bot-composer__model-mark--custom { --bot-provider-color: #b68a4f; }
+
+.bot-composer__model-mark:is(
+  .bot-composer__model-mark--antigravity,
+  .bot-composer__model-mark--gemini,
+  .bot-composer__model-mark--opencode,
+  .bot-composer__model-mark--deepseek,
+  .bot-composer__model-mark--openai,
+  .bot-composer__model-mark--custom
+) {
+  border-color: color-mix(in srgb, var(--bot-provider-color) 30%, transparent);
+  border-top-color: var(--bot-provider-color);
+}
+
+.bot-composer__choice-menu--model {
+  width: min(310px, calc(100vw - 32px));
+  max-height: min(480px, calc(100vh - 190px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.bot-composer__model-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  color: var(--bot-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.bot-composer__model-account {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 1px 6px;
+  border: 1px solid var(--bot-separator);
+  border-radius: 999px;
+  background: var(--bot-fill);
+  font-size: 10px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-composer__choice-menu--model button:disabled {
+  color: var(--bot-secondary);
+  cursor: default;
+  background: transparent;
+}
+
+.bot-composer__model-unavailable {
+  color: var(--bot-secondary);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* Turn cards share the timeline's gutter, including inside a focused task thread. */
+.bot-messages .bot-turn-card {
+  margin: 0 0 14px;
+}
+
+.bot-messages .bot-turn-card__avatar .bot-avatar {
+  width: 24px;
+  height: 24px;
+}
+
+.bot-messages .bot-turn-card .bot-message__quote-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--bot-secondary);
+  opacity: 1;
+}
+
+/* The footer already supplies the horizontal gutter. Keep the queue above the input. */
+.bot-composer > .bot-queue-tray {
+  margin: 0 0 8px;
+}
+
+/* Override the composer's input reset for the tray's inline editor. */
+.bot-composer .bot-queue-tray__editor textarea {
+  min-height: 68px;
+  max-height: 180px;
+  padding: 7px 9px;
+  border: 1px solid var(--bot-field-border);
+  resize: vertical;
+  background: var(--bot-window);
+  font: inherit;
+}
+
+.bot-composer .bot-queue-tray__editor textarea:focus-visible {
+  outline: 2px solid var(--bot-accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 480px) {
+  .bot-messages .bot-turn-card { padding: 10px; }
+  .bot-messages .bot-turn-card__status { flex-wrap: wrap; }
+  .bot-composer > .bot-queue-tray .bot-queue-tray__list { max-height: min(220px, 28vh); }
+}

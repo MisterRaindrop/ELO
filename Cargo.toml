@@ -1,0 +1,101 @@
+[workspace]
+members = [
+    "crates/moshi-daemon",
+    "crates/elo-protocol",
+    "crates/elo-cli",
+    "crates/elo-core-runtime",
+    "crates/elo-core-infra",
+    "crates/elo-core-net",
+    "crates/elo-knowledge",
+    "crates/elo-agent-hub",
+    "crates/elo-workspace",
+    "crates/elo-terminal-delivery",
+    "crates/elo-core-db",
+    "crates/elo-bots",
+    "crates/elo-connectors-mcp",
+    "crates/elo-autopilot",
+    "crates/elo-agents",
+    "crates/elo-mobile",
+    "crates/elo-relay-transport",
+    "crates/elo-uplink",
+    "crates/elo-voice-control",
+    "crates/elo-core",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6"
+flate2 = "1.1"
+hex = "0.4"
+hmac = "0.12"
+libc = "0.2"
+percent-encoding = "2"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream", "gzip", "http2"] }
+rusqlite = { version = "0.37", features = ["bundled", "vtab", "functions", "backup", "unlock_notify"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+snow = "0.9"
+subtle = "2.6"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ts-rs = { version = "11", features = ["serde-compat"] }
+unicode-width = "0.2"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+http-body-util = "0.1"
+httpdate = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+ipnet = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+security-framework = "3"
+semver = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+# Internal workspace crates
+elo-relay-transport = { path = "crates/elo-relay-transport" }
+elo-protocol = { path = "crates/elo-protocol" }
+elo-core-runtime = { path = "crates/elo-core-runtime" }
+elo-core-infra = { path = "crates/elo-core-infra" }
+elo-core-net = { path = "crates/elo-core-net" }
+elo-knowledge = { path = "crates/elo-knowledge" }
+elo-agent-hub = { path = "crates/elo-agent-hub" }
+elo-workspace = { path = "crates/elo-workspace" }
+elo-terminal-delivery = { path = "crates/elo-terminal-delivery" }
+elo-core-db = { path = "crates/elo-core-db" }
+elo-bots = { path = "crates/elo-bots" }
+elo-connectors-mcp = { path = "crates/elo-connectors-mcp" }
+elo-autopilot = { path = "crates/elo-autopilot" }
+elo-agents = { path = "crates/elo-agents" }
+elo-mobile = { path = "crates/elo-mobile" }
+elo-voice-control = { path = "crates/elo-voice-control" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

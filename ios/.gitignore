@@ -1,0 +1,19 @@
+.DS_Store
+.build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xcresult/
+.swiftpm/
+*.xcarchive/
+*.ipa
+Distribution/output/
+MoshiUITests/BridgeFixture.json
+
+# Reproducible binary dependency; fetched with scripts/prepare-ghostty.py.
+Packages/Ghostty/BinaryTarget/
+MoshiTests/DeviceNetworkProbe.json
+MoshiUITests/*Fixture.json
+
+/Local.xcconfig
+/.signing.xcconfig

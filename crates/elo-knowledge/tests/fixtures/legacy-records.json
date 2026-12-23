@@ -1,0 +1,20 @@
+[
+  {
+    "ts": 1776077400000,
+    "role": "user",
+    "text": "编译成功 cargo 🦀",
+    "source": {
+      "path": "/legacy/.claude/projects/-repo/session.jsonl",
+      "line": 1
+    }
+  },
+  {
+    "ts": 1776077400001,
+    "role": "assistant",
+    "text": "验证结果 success 100% \"quoted text\"",
+    "source": {
+      "path": "/legacy/.claude/projects/-repo/session.jsonl",
+      "line": 2
+    }
+  }
+]

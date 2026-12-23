@@ -1,0 +1,130 @@
+// @vitest-environment jsdom
+import { cleanup, render } from "@testing-library/react";
+import ReactMarkdown from "react-markdown";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MCP_APP_MIME_TYPE } from "../../../shared/mcp-apps";
+import { ChatMarkdownContent } from "../chat/ChatMarkdownContent";
+import { RichText } from "./ExecutionViews";
+
+vi.mock("react-markdown", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react-markdown")>();
+  return { ...actual, default: vi.fn(actual.default) };
+});
+
+const parsed = () => vi.mocked(ReactMarkdown).mock.calls.map(([props]) => props.children);
+
+afterEach(() => {
+  cleanup();
+  vi.mocked(ReactMarkdown).mockClear();
+});
+
+describe("streaming RichText", () => {
+  it("reuses completed GFM blocks and preserves the selected text through the final full parse", () => {
+    const prefix = [
+      "## Results", "", "**First** line", "second [line](https://example.org)", "",
+      "- [x] one", "", "- [ ] two", "", "| a | b |", "|---|---|", "| 1 | 2 |", "",
+      "```ts", "const a = 1;", "", "const b = 2;", "```", "",
+    ].join("\n");
+    const { container, rerender } = render(<RichText text={prefix} streaming />);
+    const strong = container.querySelector("strong")!;
+    const range = document.createRange();
+    range.selectNodeContents(strong);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    rerender(<RichText text={prefix + "tail"} streaming />);
+    rerender(<RichText text={prefix + "tail ~~done~~"} streaming />);
+    expect(parsed()).toEqual([prefix, "\ntail", "\ntail ~~done~~"]);
+    expect(container.querySelector("p br")).toBeTruthy();
+    expect(container.querySelector("a")?.getAttribute("target")).toBe("_blank");
+    expect(container.querySelectorAll("li input")).toHaveLength(2);
+    expect(container.querySelectorAll("table td")).toHaveLength(2);
+    expect(container.querySelector("pre code")?.textContent).toContain("1;\n\nconst b");
+    expect(container.querySelector("del")?.textContent).toBe("done");
+    const html = container.innerHTML;
+    rerender(<RichText text={prefix + "tail ~~done~~"} />);
+    expect(parsed().at(-1)).toBe(prefix + "tail ~~done~~");
+    expect(container.innerHTML).toBe(html);
+    expect(container.querySelector("strong")).toBe(strong);
+    expect(selection.toString()).toBe("First");
+  });
+
+  it("only reparses the growing block, including its nested paragraphs, until it closes", () => {
+    const prefix = "intro\n\n";
+    const list = "1. first\n\n   second\n\n2. last";
+    const { rerender } = render(<RichText text={prefix} streaming />);
+    rerender(<RichText text={prefix + list} streaming />);
+    rerender(<RichText text={prefix + list + "\n\nnext"} streaming />);
+    rerender(<RichText text={prefix + list + "\n\nnext word"} streaming />);
+    expect(parsed()).toEqual([prefix, "\n\n" + list, "\n\n" + list + "\n\nnext", "\n\nnext word"]);
+    rerender(<RichText text="replacement" streaming />);
+    expect(parsed().at(-1)).toBe("replacement");
+  });
+
+  it.each([
+    ["link", "[guide][doc]", "[doc]: https://example.org", "a[href='https://example.org']"],
+    ["nested link", "[guide][doc]", "> [doc]: /read", "a[href='/read']"],
+    ["footnote", "Read[^1]", "[^1]: note", "section[data-footnotes]"],
+  ])("resolves a late %s definition against the entire document", (_, first, definition, selector) => {
+    const prefix = first + "\n\nMore.\n\n";
+    const { container, rerender } = render(<RichText text={prefix} streaming />);
+    rerender(<RichText text={prefix + definition} streaming />);
+    expect(parsed().at(-1)).toBe(prefix + definition);
+    expect(container.querySelector(selector)).toBeTruthy();
+    rerender(<RichText text={prefix + definition + "\n\nEnd"} streaming />);
+    expect(container.querySelector(selector)).toBeTruthy();
+  });
+
+  it.each([
+    ["partial interrupts", "plain\n#", "word\n---", "x\n\nnext"],
+    ["table", "A | B\n---", "|---\n1 | 2\n#", "literal\n\nnext"],
+    ["table delimiter changes", "line\n2. x\n|--|", "more", "\nend"],
+    ["fences", "start\n\n~~~~js\na\n\n", "~~~\n\nmore\n~~~~", "still code\n~~~~\n\nnext"],
+    ["loose lists", "1. a\n\n2", ". b\n\n   nested\n\n", "3. c\n\nnext"],
+    ["indented code", "start\n\n    example\n\n", "    more\n\n2", ") item"],
+    ["quotes", "> foo\n>\n> bar\n#", "text\n\n", "> baz"],
+    ["quote interrupting a paragraph", "first\n> 2. item\n", "more", "\n\nlast"],
+    ["line endings", "\uFEFFhi\r\n\r", "\n\tcode\r\n\r\n", "你好\r\nend"],
+  ])("matches a one-shot render at every update for %s", (_, ...chunks) => {
+    const { container, rerender } = render(<></>);
+    let text = "";
+    for (const chunk of chunks) {
+      text += chunk;
+      rerender(<><RichText text={text} streaming /><RichText text={text} /></>);
+      expect(container.children[0].innerHTML).toBe(container.children[1].innerHTML);
+    }
+  });
+
+  it("keeps both visual cards and the MCP app mounted while the trailing Markdown streams", () => {
+    const app = JSON.stringify({
+      _meta: { ui: { title: "Weather", resourceUri: "ui://weather/report" } },
+      content: [{ type: "resource", resource: { uri: "ui://weather/report", mimeType: MCP_APP_MIME_TYPE, text: "<p>Sunny</p>" } }],
+    });
+    const prefix = [
+      "Intro", "```elo-visual title=First", "<p>one</p>", "```",
+      "```mcp-app", app, "```", "```html-visual title=Last", "<p>two</p>", "```",
+      "Stable text", "",
+    ].join("\n");
+    const view = (suffix: string) => <ChatMarkdownContent content={prefix + suffix}
+      renderMarkdown={(md, key) => <RichText key={key} text={md} streaming />} />;
+    const { container, rerender } = render(view("\n**end"));
+    const frames = [...container.querySelectorAll("iframe")];
+    expect(frames.map((frame) => frame.title)).toEqual(["First", "Weather", "Last"]);
+    expect(frames.every((frame) => frame.getAttribute("sandbox") === "allow-scripts")).toBe(true);
+    rerender(view("\n**end**"));
+    expect(container.querySelectorAll("iframe")).toHaveLength(3);
+    container.querySelectorAll("iframe").forEach((frame, index) => expect(frame).toBe(frames[index]));
+    expect(container.querySelector("strong")?.textContent).toBe("end");
+    expect(parsed().at(-1)).toBe("\n\n**end**");
+  });
+
+  it("evicts the least recently used complete reply by total characters and skips oversized replies", () => {
+    const [a, b, c, d] = ["a", "b", "c", "d"].map((char) => char.repeat(300_000));
+    const huge = "e".repeat(1_000_001);
+    vi.mocked(ReactMarkdown).withImplementation(() => <></>, () => {
+      const { rerender } = render(<RichText text={a} />);
+      for (const text of [b, c, a, d, a, b, huge, a, huge]) rerender(<RichText text={text} />);
+    });
+    expect(parsed().map((text) => text?.[0])).toEqual(["a", "b", "c", "d", "b", "e", "e"]);
+  });
+});

@@ -1,0 +1,2755 @@
+/*
+ * 设置 → Agent 环境与分发. Colours are the --mac-* tokens, read through the settings page's
+ * --settings-* aliases with a fallback each, so the page also holds outside .settings-screen.
+ * Cards, switch rows and disclosures are the shared Orca controls; only what they lack is here.
+ *
+ * The root must stay free of transform, filter and containment: the confirm sheet is a fixed
+ * child of it and has to cover the window, not the page.
+ */
+.settings-core.agent-access-settings {
+  --aa-card: var(--settings-card, var(--mac-card));
+  --aa-fill: var(--settings-fill, var(--mac-fill, var(--mac-control)));
+  --aa-hover: var(--settings-hover, var(--mac-hover, var(--mac-control)));
+  --aa-line: var(--settings-line, var(--mac-separator));
+  --aa-ring: var(--settings-ring, var(--mac-separator-strong, var(--mac-field-border)));
+  --aa-radius: var(--settings-radius-lg, var(--mac-radius-lg, 12px));
+  --aa-ok: var(--settings-ok-text, var(--mac-accent-text, var(--mac-accent-strong)));
+  --aa-info: var(--settings-blue-text, var(--mac-blue-text, var(--mac-blue)));
+  --aa-warn: var(--settings-warn-text, var(--mac-orange-text, var(--mac-orange)));
+  /* Text starts here in every row: a 28px lead (Agent mark or disclosure triangle) and its gap. */
+  --aa-lead: 28px;
+  --aa-lead-gap: 12px;
+  --aa-row-inset: 16px;
+  gap: 38px;
+}
+
+/* ── the page's four areas ──────────────────────────────── */
+.agent-access-settings__section {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+}
+
+/* A second card in the same area starts a little lower than the heading sits above the first. */
+.agent-access-settings__section > .orca-settings-group + .orca-settings-group,
+.agent-access-settings__section > .orca-settings-group + .agent-access-settings__advanced {
+  margin-top: 10px;
+}
+
+.agent-access-settings__section-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.agent-access-settings__section-copy {
+  min-width: 0;
+}
+
+.agent-access-settings__section-head h2 {
+  margin: 0;
+  color: var(--mac-text);
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.012em;
+  line-height: 1.35;
+}
+
+.agent-access-settings__section-head p {
+  max-width: 660px;
+  margin: 4px 0 0;
+  color: var(--mac-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.agent-access-settings__section-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Under an area's heading a card's own title is a sub-heading, and is set like one. */
+.agent-access-settings__section .orca-settings-group__title {
+  font-size: 13px;
+}
+
+.agent-access-settings__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ── status dot and badge ───────────────────────────────── */
+.agent-access-settings__dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  color: var(--mac-tertiary);
+  background: currentColor;
+}
+
+.agent-access-settings__dot[data-tone="ok"] {
+  color: var(--mac-accent);
+}
+
+.agent-access-settings__dot[data-tone="info"] {
+  color: var(--mac-blue);
+}
+
+.agent-access-settings__dot[data-tone="warn"] {
+  color: var(--mac-orange);
+}
+
+.agent-access-settings__dot[data-tone="error"] {
+  color: var(--mac-danger);
+}
+
+.agent-access-settings__dot[data-tone="off"] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px currentColor;
+}
+
+.agent-access-settings__badge {
+  flex: none;
+}
+
+.agent-access-settings__badge .agent-access-settings__dot {
+  width: 6px;
+  height: 6px;
+}
+
+/* ── without a hub: one line saying so, and the way to try again ── */
+.agent-access-settings__hero {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 20px;
+  padding: 16px 18px;
+  border-radius: var(--aa-radius);
+  background: var(--aa-card);
+  box-shadow: inset 0 0 0 1px var(--aa-ring);
+}
+
+.agent-access-settings__hero-fallback {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 320px;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.agent-access-settings__hero-fallback > .agent-access-settings__dot {
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+}
+
+.agent-access-settings__hero-fallback strong {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.agent-access-settings__hero-fallback p {
+  margin: 2px 0 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.agent-access-settings__hero-fallback p[data-tone="error"] {
+  color: var(--mac-danger);
+}
+
+.agent-access-settings__hero-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.agent-access-settings__hero > .agent-access-settings__notice {
+  flex: 1 1 100%;
+  padding-top: 12px;
+  border-top: 1px solid var(--aa-line);
+}
+
+/* ── actions ────────────────────────────────────────────── */
+.agent-access-settings__action {
+  position: relative;
+}
+
+.agent-access-settings__action-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The label keeps its room while the spinner stands in for it, so nothing beside the button shifts. */
+.agent-access-settings__action[data-running] {
+  cursor: progress;
+}
+
+.agent-access-settings__action[data-running] .agent-access-settings__action-label {
+  visibility: hidden;
+}
+
+.agent-access-settings__spinner {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  border: 1.5px solid color-mix(in srgb, currentColor 24%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: agent-access-spin 0.7s linear infinite;
+}
+
+@keyframes agent-access-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.agent-access-settings .orca-settings-group__desc code,
+.agent-access-settings__section-head code {
+  color: var(--mac-secondary);
+  font: 11.5px/1.45 var(--mac-mono);
+}
+
+/* Several actions of one row. The quiet ones lead; the one that changes something ends the line. */
+.agent-access-settings__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.agent-access-settings__row > .agent-access-settings__actions {
+  justify-self: end;
+  margin-top: 6px;
+}
+
+/* ── host matrix: one grid, so every figure lines up down the card ── */
+.agent-access-settings__hosts {
+  overflow: hidden;
+  border-radius: var(--aa-radius);
+  background: var(--aa-card);
+  box-shadow: inset 0 0 0 1px var(--aa-ring);
+  /* The card answers to its own width: the page beside the settings list is anything from 510 to 860px. */
+  container-type: inline-size;
+}
+
+.agent-access-settings__hosts-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(5, max-content);
+  column-gap: 22px;
+}
+
+.agent-access-settings__hosts-head,
+.agent-access-settings__host {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  padding-inline: 16px;
+}
+
+.agent-access-settings__hosts-head {
+  min-height: 34px;
+  border-bottom: 1px solid var(--aa-line);
+  color: var(--mac-tertiary);
+  background: color-mix(in srgb, var(--aa-fill) 55%, transparent);
+  font-size: 11.5px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+}
+
+.agent-access-settings__host {
+  min-height: 60px;
+  padding-block: 11px;
+  border-bottom: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__host:last-child {
+  border-bottom: 0;
+}
+
+.agent-access-settings__host-id {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--aa-lead-gap);
+}
+
+.agent-access-settings__host-mark {
+  display: grid;
+  width: var(--aa-lead);
+  height: var(--aa-lead);
+  flex: none;
+  place-items: center;
+  border-radius: 7px;
+  color: var(--mac-secondary);
+  background: var(--aa-fill);
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+}
+
+.agent-access-settings__host[data-offline] .agent-access-settings__host-mark {
+  color: var(--mac-tertiary);
+}
+
+.agent-access-settings__host-copy {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+/* Short of room, the tag takes the next line before the name gives up a letter. */
+.agent-access-settings__host-title {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 8px;
+}
+
+.agent-access-settings__host-title > .settings-chip {
+  flex: none;
+}
+
+/* Two spans: the head of the name gives way first, its last segment stays whole. */
+.agent-access-settings__host-name {
+  display: flex;
+  min-width: 0;
+  color: var(--mac-text);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.agent-access-settings__host-name > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-access-settings__host-name > span + span {
+  flex: none;
+  white-space: pre;
+}
+
+.agent-access-settings__host-sub {
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-access-settings__host-sub--mono {
+  font: 11.5px/1.5 var(--mac-mono);
+  user-select: text;
+}
+
+/* What is wrong with the channel is the one thing in this card that may take a second line. */
+.agent-access-settings__host-sub[data-tone="error"] {
+  color: var(--mac-danger);
+  white-space: normal;
+}
+
+.agent-access-settings__host-count {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.agent-access-settings__host-count strong {
+  color: var(--mac-text);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Nothing counted yet (未检查, —): a word in place of a figure, and set as one. */
+.agent-access-settings__host-count[data-tone="off"] strong {
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.agent-access-settings__host-count .agent-access-settings__dot {
+  width: 6px;
+  height: 6px;
+}
+
+.agent-access-settings__host-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  justify-self: end;
+}
+
+.agent-access-settings__hosts-note {
+  margin: 0;
+  padding: 10px 16px;
+  border-top: 1px solid var(--aa-line);
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* Narrower: the status moves under the name it belongs to, and the figures keep their columns. */
+@container (max-width: 700px) {
+  .agent-access-settings__hosts-grid {
+    grid-template-columns: minmax(0, 1fr) repeat(4, max-content);
+    column-gap: 16px;
+  }
+
+  /* Still read out as a column header; only its place in the grid is given up. */
+  .agent-access-settings__hosts-head > :nth-child(2) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .agent-access-settings__host-id {
+    grid-area: 1 / 1;
+  }
+
+  .agent-access-settings__host-status {
+    grid-area: 2 / 1;
+    margin-top: 6px;
+    padding-left: calc(var(--aa-lead) + var(--aa-lead-gap));
+  }
+
+  .agent-access-settings__host > :nth-child(3) { grid-area: 1 / 2 / span 2; }
+  .agent-access-settings__host > :nth-child(4) { grid-area: 1 / 3 / span 2; }
+  .agent-access-settings__host > :nth-child(5) { grid-area: 1 / 4 / span 2; }
+  .agent-access-settings__host > :nth-child(6) { grid-area: 1 / 5 / span 2; }
+}
+
+/* Narrowest: name and figures on one line, status and action on the next. The address waits for a wider window. */
+@container (max-width: 600px) {
+  .agent-access-settings__hosts-grid {
+    grid-template-columns: minmax(0, 1fr) repeat(3, max-content);
+  }
+
+  .agent-access-settings__hosts-head > :nth-child(6) {
+    position: absolute;
+  }
+
+  .agent-access-settings__host > :nth-child(3) { grid-area: 1 / 2; }
+  .agent-access-settings__host > :nth-child(4) { grid-area: 1 / 3; }
+  .agent-access-settings__host > :nth-child(5) { grid-area: 1 / 4; }
+
+  .agent-access-settings__host > :nth-child(6) {
+    grid-area: 2 / 2 / auto / -1;
+    align-self: center;
+    margin-top: 6px;
+  }
+
+  /* What is wrong with the channel is still said; what is merely true of it is not. */
+  .agent-access-settings__host-sub:not([data-tone="error"]) {
+    display: none;
+  }
+
+  .agent-access-settings__host-title > .settings-chip {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+/* ── rows: one grid per list, so status and action line up down the card ── */
+/*
+ * A row is a subgrid with its own inset, and a subgrid's padding is taken out of its edge tracks.
+ * The lead track is therefore the lead plus that inset; the auto tracks grow by it on their own.
+ */
+.agent-access-settings__rows {
+  display: grid;
+  grid-template-columns: calc(var(--aa-lead) + var(--aa-row-inset)) minmax(0, 1fr) auto auto;
+  column-gap: var(--aa-lead-gap);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  container-type: inline-size;
+}
+
+.agent-access-settings__row {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: start;
+  padding: 12px var(--aa-row-inset);
+  border-bottom: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__row:last-child {
+  border-bottom: 0;
+}
+
+/* Mark, status and action sit centred on the row's first two lines, however tall its notes make it. */
+.agent-access-settings__row > .agent-glyph {
+  width: var(--aa-lead);
+  height: var(--aa-lead);
+  margin-top: 5px;
+  border-radius: 7px;
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+}
+
+.agent-access-settings__row > .agent-glyph svg {
+  width: 16px;
+  height: 16px;
+}
+
+.agent-access-settings__row[data-state="cli_missing"] > .agent-glyph {
+  opacity: 0.45;
+}
+
+.agent-access-settings__row > .agent-access-settings__badge {
+  justify-self: start;
+  margin: 9px 4px 0 8px;
+}
+
+.agent-access-settings__row > .agent-access-settings__action {
+  justify-self: end;
+  margin-top: 6px;
+}
+
+/* In the narrowest window status and action stack at the right edge, and the text gets the width one of them took. */
+@container (max-width: 560px) {
+  /* The first line is only as tall as the status; whatever the text needs beyond it goes to the second. */
+  .agent-access-settings__row {
+    grid-template-rows: auto 1fr;
+  }
+
+  .agent-access-settings__row > .agent-glyph,
+  .agent-access-settings__row > .agent-access-settings__row-main {
+    grid-row: 1 / span 2;
+  }
+
+  .agent-access-settings__row > .agent-access-settings__badge {
+    grid-column: 3 / -1;
+    grid-row: 1;
+    justify-self: end;
+    margin-right: 0;
+  }
+
+  .agent-access-settings__row > .agent-access-settings__action {
+    grid-column: 3 / -1;
+    grid-row: 2;
+    align-self: start;
+    margin-top: 8px;
+  }
+}
+
+.agent-access-settings__row-main {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.agent-access-settings__row-title {
+  display: flex;
+  min-width: 0;
+  min-height: 20px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.agent-access-settings__row-title strong {
+  color: var(--mac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-access-settings__path {
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font: 11.5px/1.5 var(--mac-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.agent-access-settings__row-note,
+.agent-access-settings__row-desc,
+.agent-access-settings__row-detail,
+.agent-access-settings__row-entry {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.agent-access-settings__row-note {
+  margin-top: 4px;
+  color: var(--mac-secondary);
+}
+
+.agent-access-settings__row-note[data-tone="warn"] {
+  color: var(--aa-warn);
+}
+
+.agent-access-settings__row-note[data-tone="error"] {
+  color: var(--mac-danger);
+}
+
+.agent-access-settings__row-note[data-tone="off"] {
+  color: var(--mac-tertiary);
+}
+
+.agent-access-settings__row-entry {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 2px;
+  color: var(--mac-tertiary);
+}
+
+.agent-access-settings__row-entry span {
+  flex: none;
+}
+
+.agent-access-settings__row-entry code,
+.agent-access-settings__slug,
+.agent-access-settings__tools code {
+  padding: 1px 6px;
+  border-radius: var(--mac-radius-xs, 5px);
+  color: var(--mac-secondary);
+  background: var(--aa-fill);
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+  font: 11px/1.55 var(--mac-mono);
+}
+
+.agent-access-settings__slug {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.agent-access-settings__row-entry code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.agent-access-settings__row-detail {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font: 11.5px/1.5 var(--mac-mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.agent-access-settings__row .agent-access-settings__notice {
+  margin-top: 4px;
+}
+
+/* ── Skill rows: the name is the disclosure, its triangle in the lead column ── */
+.agent-access-settings__row--skill > .agent-access-settings__row-main,
+.agent-access-settings__row--remote > .agent-access-settings__row-main {
+  grid-column: span 2;
+}
+
+.agent-access-settings__twist {
+  display: inline-grid;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  grid-template-columns: var(--aa-lead) minmax(0, auto);
+  align-items: center;
+  column-gap: var(--aa-lead-gap);
+  margin: -2px 0;
+  padding: 0 6px 0 0;
+  border: 0;
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-tertiary);
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+
+.agent-access-settings__twist strong {
+  overflow-wrap: anywhere;
+}
+
+.agent-access-settings__twist .orca-disclosure__chevron {
+  justify-self: center;
+}
+
+.agent-access-settings__twist:hover {
+  color: var(--mac-text);
+  background: var(--aa-hover);
+}
+
+.agent-access-settings__twist:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.agent-access-settings__row-body {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+  padding-left: calc(var(--aa-lead) + var(--aa-lead-gap));
+}
+
+.agent-access-settings__row-body:empty {
+  display: none;
+}
+
+.agent-access-settings__row-desc {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--mac-secondary);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* A hint, not an alarm: a plain chip whose dot alone is tinted. */
+.agent-access-settings__needs-write {
+  justify-self: start;
+  margin-top: 2px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--aa-ring);
+}
+
+.agent-access-settings__needs-write::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mac-orange);
+  content: "";
+}
+
+.agent-access-settings__placements {
+  display: grid;
+  margin: 6px 0 2px;
+  padding: 2px 12px;
+  border-radius: var(--settings-radius, var(--mac-radius, 8px));
+  background: var(--aa-fill);
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+  font-size: 12px;
+}
+
+.agent-access-settings__placements > div {
+  display: grid;
+  grid-template-columns: minmax(96px, 150px) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__placements > div:last-child {
+  border-bottom: 0;
+}
+
+.agent-access-settings__placements dt {
+  color: var(--mac-secondary);
+}
+
+.agent-access-settings__placements dt span {
+  margin-left: 6px;
+  color: var(--mac-tertiary);
+}
+
+.agent-access-settings__placements dd {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 0;
+}
+
+.agent-access-settings__placements dd > code {
+  min-width: 0;
+  color: var(--mac-text);
+  font: 11.5px/1.5 var(--mac-mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.agent-access-settings__placements small {
+  flex: 1 1 100%;
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.agent-access-settings__placement-state {
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+[data-ok="true"] > dd > .agent-access-settings__placement-state {
+  color: var(--aa-ok);
+}
+
+[data-ok="true"] > dd > .agent-access-settings__placement-state::before {
+  margin-right: 3px;
+  content: "✓";
+}
+
+.agent-access-settings__tools {
+  gap: 6px;
+}
+
+/* ── inside a card: outcomes, the unsupported note, empty lists ── */
+.agent-access-settings__notice {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.agent-access-settings__notice[data-tone="ok"] {
+  color: var(--aa-ok);
+}
+
+.agent-access-settings__notice[data-tone="error"] {
+  color: var(--mac-danger);
+}
+
+.agent-access-settings__strip {
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--aa-line);
+  background: var(--aa-fill);
+}
+
+.agent-access-settings__strip:last-child {
+  border-bottom: 0;
+}
+
+.agent-access-settings__callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+}
+
+.agent-access-settings__callout strong {
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.agent-access-settings__callout p {
+  margin: 3px 0 0;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.agent-access-settings__empty {
+  margin: 0;
+  padding: 14px 16px;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* ── remote host expanded detail panel (full-width, flat single-frame hierarchy) ── */
+.agent-access-settings__remote-panel {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 14px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--settings-radius-md, var(--mac-radius-md, 10px));
+  background: var(--aa-fill);
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+}
+
+.agent-access-settings__remote-env {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.agent-access-settings__remote-env-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.agent-access-settings__remote-env-copy strong {
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.agent-access-settings__remote-env-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.agent-access-settings__remote-env-meta code {
+  padding: 1px 6px;
+  border-radius: var(--mac-radius-xs, 5px);
+  color: var(--mac-secondary);
+  background: var(--aa-card);
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+  font: 11px/1.55 var(--mac-mono);
+}
+
+.agent-access-settings__remote-env-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Skills of one host: status and action each in a column, so they read down the list. */
+.agent-access-settings__remote-skills {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
+  column-gap: 8px;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-access-settings__remote-skill-row {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  padding: 9px 2px;
+  border-top: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__remote-skill-row:first-child {
+  border-top: 0;
+}
+
+.agent-access-settings__remote-skill-row > .agent-access-settings__remote-cli-lead {
+  margin-right: 4px;
+}
+
+.agent-access-settings__remote-skill-row > .agent-access-settings__badge {
+  justify-self: start;
+}
+
+.agent-access-settings__remote-skill-row > .agent-access-settings__action {
+  justify-self: end;
+}
+
+/* Where an Agent's mark stands in the CLI rows above: the same 16px, so the names start on one line. */
+.agent-access-settings__remote-skill-mark {
+  display: grid;
+  width: 16px;
+  height: 20px;
+  flex: none;
+  place-items: center;
+  color: var(--mac-tertiary);
+}
+
+.agent-access-settings__remote-skill-title {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.agent-access-settings__remote-skill-title strong {
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.agent-access-settings__remote-skill-title .agent-access-settings__needs-write {
+  margin-top: 0;
+}
+
+.agent-access-settings__remote-block {
+  display: grid;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__remote-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.agent-access-settings__remote-block-head strong {
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.agent-access-settings__remote-switches {
+  display: grid;
+}
+
+.agent-access-settings__remote-switches .orca-settings-row {
+  padding-inline: 2px;
+}
+
+.agent-access-settings__remote-clis {
+  display: grid;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-access-settings__remote-cli-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 2px;
+  border-top: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__remote-cli-row:first-child {
+  border-top: 0;
+}
+
+.agent-access-settings__remote-cli-lead {
+  display: flex;
+  flex: 1 1 200px;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.agent-access-settings__remote-cli-info {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 2px;
+}
+
+.agent-access-settings__remote-cli-info strong {
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.agent-access-settings__remote-cli-controls {
+  display: inline-flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ── global instructions: the source, then the files it goes into ── */
+.agent-access-settings__placement {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.agent-access-settings__editor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--aa-line);
+  background: color-mix(in srgb, var(--aa-fill) 45%, transparent);
+}
+
+.agent-access-settings__scope-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.agent-access-settings__scope-picker > span {
+  flex: none;
+  white-space: nowrap;
+}
+
+.agent-access-settings .agent-access-settings__scope-select {
+  min-width: 170px;
+  max-width: 280px;
+  min-height: 28px;
+  padding: 3px 28px 3px 10px;
+  border: 0;
+  border-radius: var(--settings-radius-sm, 6px);
+  color: var(--mac-text);
+  background-color: var(--aa-card);
+  box-shadow: inset 0 0 0 1px var(--aa-ring);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.agent-access-settings .agent-access-settings__scope-select:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 70%, transparent), var(--mac-focus-ring);
+}
+
+.agent-access-settings__editor-hint {
+  margin: 0;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--aa-line);
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* The text is the card: no field inside a card, just the page to write on. */
+.agent-access-settings .agent-access-settings__editor-text {
+  display: block;
+  width: 100%;
+  min-height: 172px;
+  margin: 0;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: 0;
+  resize: vertical;
+  color: var(--mac-text);
+  background: transparent;
+  box-shadow: none;
+  font: 12.5px/1.65 var(--mac-mono);
+  tab-size: 2;
+}
+
+.agent-access-settings .agent-access-settings__editor-text::placeholder,
+.agent-access-settings .agent-access-settings__override textarea::placeholder {
+  color: var(--mac-tertiary);
+  opacity: 0.8;
+}
+
+.agent-access-settings .agent-access-settings__editor-text:focus {
+  border: 0;
+  box-shadow: none;
+}
+
+/* Focus is drawn on the card the text fills, where a ring has room to be one. */
+.agent-access-settings .orca-settings-group__body:has(> .agent-access-settings__editor-text:focus-visible) {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mac-accent) 70%, transparent), var(--mac-focus-ring);
+}
+
+.agent-access-settings__editor-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px 8px 16px;
+  border-top: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__editor-meta {
+  display: flex;
+  min-height: 26px;
+  align-items: center;
+  gap: 12px;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-access-settings__dirty {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--aa-warn);
+}
+
+.agent-access-settings__dirty::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mac-orange);
+  content: "";
+}
+
+.agent-access-settings__overrides {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px 16px;
+}
+
+.agent-access-settings__override {
+  display: grid;
+  gap: 6px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.agent-access-settings .agent-access-settings__override textarea {
+  width: 100%;
+  min-height: 66px;
+  padding: 8px 10px;
+  resize: vertical;
+  font: 12px/1.6 var(--mac-mono);
+  font-weight: 400;
+}
+
+/* Whose files the rows below are: this Mac's, or one remote host's. */
+.agent-access-settings__group-head {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--aa-line);
+  background: color-mix(in srgb, var(--aa-fill) 55%, transparent);
+}
+
+.agent-access-settings__group-head:not(:first-child) {
+  border-top: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__group-head strong {
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.agent-access-settings__empty--foot {
+  border-top: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__empty--foot:first-child,
+.agent-access-settings__targets:empty + .agent-access-settings__empty--foot {
+  border-top: 0;
+}
+
+/*
+ * The lists of this card (this Mac, its managed accounts, each remote host) share one grid, so
+ * status and actions line up from the first row to the last. Everything between the card and a
+ * row passes the columns on.
+ */
+.agent-access-settings__targets {
+  display: grid;
+  grid-template-columns: calc(var(--aa-lead) + var(--aa-row-inset)) minmax(0, 1fr) auto auto;
+  column-gap: var(--aa-lead-gap);
+  container-type: inline-size;
+}
+
+.agent-access-settings__targets:empty {
+  display: none;
+}
+
+.agent-access-settings__targets > *,
+.agent-access-settings__targets .orca-disclosure__trigger {
+  grid-column: 1 / -1;
+}
+
+.agent-access-settings__targets .agent-access-settings__rows,
+.agent-access-settings__targets .orca-disclosure,
+.agent-access-settings__targets .orca-disclosure__content {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+
+/* A subgrid has to keep handing the widths of its contents up; containment would cut that off. */
+.agent-access-settings__targets .agent-access-settings__rows {
+  container-type: normal;
+}
+
+/* The first list needs no rule above it; one that follows another list or a group does. */
+.agent-access-settings__targets > .orca-disclosure:first-child {
+  border-top: 0;
+}
+
+.agent-access-settings__targets > .agent-access-settings__rows + .agent-access-settings__rows {
+  border-top: 1px solid var(--aa-line);
+}
+
+/* Too narrow for three buttons beside the text: they take the line under it. */
+@container (max-width: 640px) {
+  .agent-access-settings__targets .agent-access-settings__row {
+    grid-template-rows: auto auto;
+  }
+
+  .agent-access-settings__targets .agent-access-settings__row > :is(.agent-glyph, .agent-access-settings__row-main) {
+    grid-row: 1;
+  }
+
+  .agent-access-settings__targets .agent-access-settings__row > .agent-access-settings__actions {
+    grid-column: 2 / -1;
+    grid-row: 2;
+    justify-self: start;
+    justify-content: flex-start;
+    margin-top: 8px;
+  }
+
+  /* A borderless button's label, not its padding, lines up with the text above it. */
+  .agent-access-settings__targets .agent-access-settings__actions > .settings-button--ghost:first-child {
+    margin-left: -10px;
+  }
+}
+
+/* ── advanced: manual HTTP setup and the token ──────────── */
+/* The disclosure is this card's only row, so the rule it draws above itself would double the card's edge. */
+.agent-access-settings__advanced .orca-settings-group__body > .orca-disclosure {
+  border-top: 0;
+}
+
+.agent-access-settings__manual {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+  padding: 14px 16px 16px;
+}
+
+.agent-access-settings__manual-intro {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.agent-access-settings__manual-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-access-settings__url {
+  margin-left: 6px;
+  color: var(--mac-secondary);
+  font: 11.5px/1.5 var(--mac-mono);
+  user-select: text;
+}
+
+.agent-access-settings__snippet {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+}
+
+.agent-access-settings__snippet-head {
+  display: flex;
+  min-height: 26px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.agent-access-settings__snippet pre {
+  min-width: 0;
+  margin: 0;
+  padding: 9px 11px;
+  overflow-x: auto;
+  border-radius: var(--settings-radius, var(--mac-radius, 8px));
+  color: var(--mac-text);
+  background: var(--aa-fill);
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+  font: 11.5px/1.6 var(--mac-mono);
+  white-space: pre;
+  user-select: text;
+}
+
+.agent-access-settings__token {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__token > span {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.agent-access-settings__token strong {
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.agent-access-settings__token small {
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* The pointer to provider accounts is this card's only row: no rule above it. */
+.agent-access-settings .display-settings__section > .settings-row:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+/* ── loading ────────────────────────────────────────────── */
+.agent-access-settings__bone {
+  display: block;
+  width: 120px;
+  max-width: 100%;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--mac-control-hover);
+  animation: agent-access-breathe 1.4s ease-in-out infinite;
+}
+
+.agent-access-settings__bone--figure {
+  width: 34px;
+  height: 12px;
+}
+
+.agent-access-settings__bone--hint {
+  margin-top: 4px;
+}
+
+.agent-access-settings__bone--mark {
+  width: var(--aa-lead);
+  height: var(--aa-lead);
+  margin-top: 5px;
+  border-radius: 7px;
+}
+
+.agent-access-settings__bone--title {
+  width: 132px;
+  height: 12px;
+  margin: 5px 0 6px;
+}
+
+@keyframes agent-access-breathe {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+/* ── confirm sheet ──────────────────────────────────────── */
+.agent-access-settings__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--mac-backdrop);
+  animation: mac-fade var(--dur-sheet, 200ms) ease-out;
+}
+
+.agent-access-settings__confirm {
+  display: grid;
+  width: min(440px, 100%);
+  max-height: 100%;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  padding: 22px 22px 18px;
+  border-radius: var(--mac-radius-xl, 14px);
+  color: var(--mac-text);
+  background: var(--mac-elevated);
+  box-shadow: var(--mac-shadow-sheet);
+  animation: mac-pop-in var(--dur-sheet, 200ms) var(--ease-out, ease-out);
+}
+
+.agent-access-settings__confirm h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.005em;
+  line-height: 1.4;
+}
+
+.agent-access-settings__confirm--wide {
+  width: min(780px, 100%);
+}
+
+/* A long preview scrolls inside the sheet; the inset keeps a focus ring at its edge from being cut. */
+.agent-access-settings__confirm-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 0;
+  align-content: start;
+  gap: 10px;
+  margin-inline: -4px;
+  padding: 2px 4px;
+  overflow-y: auto;
+  color: var(--mac-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.agent-access-settings__confirm-body p {
+  margin: 0;
+}
+
+.agent-access-settings__facts {
+  display: grid;
+  margin: 2px 0 0;
+  padding: 2px 12px;
+  border-radius: var(--mac-radius, 8px);
+  background: var(--mac-fill, var(--mac-control));
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.agent-access-settings__facts > div {
+  display: grid;
+  grid-template-columns: minmax(72px, auto) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 14px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.agent-access-settings__facts > div:last-child {
+  border-bottom: 0;
+}
+
+.agent-access-settings__facts dt {
+  color: var(--mac-tertiary);
+}
+
+.agent-access-settings__facts dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--mac-text);
+  overflow-wrap: anywhere;
+}
+
+.agent-access-settings__facts code {
+  font: 11.5px/1.5 var(--mac-mono);
+  user-select: text;
+}
+
+.agent-access-settings__confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.agent-access-settings__confirm-actions > .settings-button {
+  min-width: 76px;
+}
+
+/* On the raised sheet the card-coloured button would sink; this one sits on it like a control. */
+.agent-access-settings__confirm-actions > .settings-button:not(.agent-access-settings__destructive, .settings-button--primary) {
+  background: var(--mac-control-hover);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+}
+
+.agent-access-settings__confirm-actions > .settings-button:not(.agent-access-settings__destructive, .settings-button--primary):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mac-text) 6%, var(--mac-control-hover));
+}
+
+.agent-access-settings__confirm-actions > .agent-access-settings__destructive {
+  color: #ffffff;
+  background: var(--mac-danger-fill, var(--mac-danger));
+  box-shadow: none;
+}
+
+.agent-access-settings__confirm-actions > .agent-access-settings__destructive:hover {
+  background: color-mix(in srgb, var(--mac-danger-fill, var(--mac-danger)) 88%, #000000);
+}
+
+.agent-access-settings__confirm-actions > .settings-button:focus-visible {
+  box-shadow: var(--mac-focus-ring);
+}
+
+/* ── text under review: a block to be written, or a custom Skill's body ── */
+.agent-access-settings__panes {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+
+.agent-access-settings__panes[data-compare] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.agent-access-settings__pane {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  gap: 6px;
+  margin: 0;
+}
+
+.agent-access-settings__pane figcaption {
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.agent-access-settings__pane pre,
+.agent-access-settings__pane-more pre {
+  min-width: 0;
+  max-height: min(300px, 38vh);
+  margin: 0;
+  padding: 9px 12px;
+  overflow: auto;
+  border-radius: var(--mac-radius, 8px);
+  color: var(--mac-text);
+  background: var(--mac-fill, var(--mac-control));
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+  font: 11.5px/1.65 var(--mac-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  tab-size: 2;
+  user-select: text;
+}
+
+.agent-access-settings__pane pre:focus-visible,
+.agent-access-settings__pane-more pre:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--mac-separator), var(--mac-focus-ring);
+}
+
+/* Lines carry their own inset, so a marked line is tinted from edge to edge. */
+.agent-access-settings__panes pre {
+  padding-inline: 0;
+}
+
+.agent-access-settings__pane-line {
+  position: relative;
+  display: block;
+  padding-inline: 12px;
+}
+
+.agent-access-settings__pane-line[data-empty] {
+  color: var(--mac-tertiary);
+  font-family: var(--mac-font);
+}
+
+[data-compare] .agent-access-settings__pane-line {
+  padding-left: 28px;
+}
+
+/* A sign as well as a tint: the difference must not rest on colour alone. */
+.agent-access-settings__pane-line[data-changed]::before {
+  position: absolute;
+  left: 11px;
+  color: var(--mac-secondary);
+  content: "+";
+}
+
+[data-side="current"] .agent-access-settings__pane-line[data-changed] {
+  background: var(--mac-danger-soft);
+}
+
+[data-side="current"] .agent-access-settings__pane-line[data-changed]::before {
+  content: "−";
+}
+
+[data-side="expected"] .agent-access-settings__pane-line[data-changed] {
+  background: var(--mac-accent-soft);
+}
+
+.agent-access-settings__pane-more summary {
+  display: inline-flex;
+  min-height: 24px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px;
+  margin-left: -6px;
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: default;
+}
+
+/* The app's own disclosure triangle, in place of the one the list-item display would have drawn. */
+.agent-access-settings__pane-more summary::before {
+  font-size: 10px;
+  content: "▶";
+  transition: transform 140ms ease;
+}
+
+.agent-access-settings__pane-more[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.agent-access-settings__pane-more summary::-webkit-details-marker {
+  display: none;
+}
+
+.agent-access-settings__pane-more summary:hover {
+  color: var(--mac-text);
+}
+
+.agent-access-settings__pane-more summary:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.agent-access-settings__pane-more pre {
+  margin-top: 6px;
+}
+
+.agent-access-settings__review {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+
+.agent-access-settings__review > p {
+  margin: 0;
+}
+
+.agent-access-settings__review .agent-access-settings__row-entry {
+  margin-top: 0;
+}
+
+/* ── provisioning wizard: precheck, pick, receipts ──────── */
+.agent-access-settings__wizard {
+  display: grid;
+  width: min(660px, 100%);
+  max-height: 100%;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+  border-radius: var(--mac-radius-xl, 14px);
+  color: var(--mac-text);
+  background: var(--mac-elevated);
+  box-shadow: var(--mac-shadow-sheet);
+  animation: mac-pop-in var(--dur-sheet, 200ms) var(--ease-out, ease-out);
+}
+
+.agent-access-settings__wizard-head {
+  display: grid;
+  gap: 14px;
+  padding: 18px 16px 14px 22px;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.agent-access-settings__wizard-title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.agent-access-settings__wizard-title h2 {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.005em;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-access-settings__wizard-title .settings-icon-button:disabled {
+  opacity: 0.4;
+}
+
+.agent-access-settings__steps {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 0;
+  padding: 0;
+  color: var(--mac-tertiary);
+  font-size: 12px;
+  font-weight: 550;
+  list-style: none;
+}
+
+.agent-access-settings__steps li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+/* The rule between two steps belongs to the later one, so it wraps with it. */
+.agent-access-settings__steps li + li::before {
+  width: 20px;
+  height: 1px;
+  margin-right: 3px;
+  background: var(--mac-separator-strong, var(--mac-field-border));
+  content: "";
+}
+
+.agent-access-settings__step-mark {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  place-items: center;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong, var(--mac-field-border));
+  font-size: 10.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.agent-access-settings__steps li[data-state="current"] {
+  color: var(--mac-text);
+}
+
+.agent-access-settings__steps li[data-state="current"] .agent-access-settings__step-mark {
+  color: var(--mac-on-primary, var(--mac-window));
+  background: var(--mac-primary, var(--mac-text));
+  box-shadow: none;
+}
+
+.agent-access-settings__steps li[data-state="done"] {
+  color: var(--mac-secondary);
+}
+
+.agent-access-settings__steps li[data-state="done"] .agent-access-settings__step-mark {
+  color: var(--mac-accent-text, var(--mac-accent-strong));
+  background: var(--mac-accent-soft);
+  box-shadow: none;
+}
+
+.agent-access-settings__wizard-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 200px;
+  align-content: start;
+  gap: 12px;
+  padding: 18px 22px 20px;
+  overflow-y: auto;
+  outline: none;
+}
+
+.agent-access-settings__wizard-heading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 620;
+  line-height: 1.4;
+}
+
+/* Beside the heading the spinner is part of the line, not laid over a button's label. */
+.agent-access-settings__wizard-heading .agent-access-settings__spinner {
+  position: static;
+  flex: none;
+  margin: 0;
+  color: var(--mac-secondary);
+}
+
+.agent-access-settings__wizard-lead,
+.agent-access-settings__wizard-note,
+.agent-access-settings__wizard-tally {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.agent-access-settings__wizard-lead {
+  color: var(--mac-secondary);
+}
+
+.agent-access-settings__wizard-note {
+  color: var(--mac-tertiary);
+  font-size: 12px;
+}
+
+.agent-access-settings__wizard-body > .agent-access-settings__row-note {
+  margin-top: 0;
+}
+
+.agent-access-settings__wizard-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 22px 16px;
+  border-top: 1px solid var(--mac-separator);
+}
+
+.agent-access-settings__wizard-foot > .agent-access-settings__confirm-actions {
+  margin: 0 0 0 auto;
+}
+
+.agent-access-settings__wizard-tally {
+  min-width: 0;
+  flex: 1 1 220px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-access-settings__wizard-tally[data-tone="warn"] {
+  color: var(--aa-warn);
+}
+
+.agent-access-settings__plan-group {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+}
+
+.agent-access-settings__plan-group h4 {
+  margin: 6px 0 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.agent-access-settings__plan-group > .agent-access-settings__row-note {
+  margin-top: 0;
+}
+
+.agent-access-settings__plan-rows,
+.agent-access-settings__receipts {
+  display: grid;
+  margin: 0;
+  padding: 0 12px;
+  border-radius: var(--mac-radius-md, 10px);
+  background: var(--mac-fill, var(--mac-control));
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+  list-style: none;
+}
+
+.agent-access-settings__plan-row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.agent-access-settings__plan-row:last-child {
+  border-bottom: 0;
+}
+
+/* The box, or the tick that stands where a box would be when there is nothing left to do. */
+.agent-access-settings__plan-check {
+  display: grid;
+  width: 18px;
+  height: 20px;
+  place-items: center;
+  color: var(--mac-tertiary);
+}
+
+.agent-access-settings__plan-check input,
+.agent-access-settings__plan-ack input {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  margin: 0;
+}
+
+.agent-access-settings__plan-main {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.agent-access-settings__plan-main > .agent-glyph {
+  margin-top: 2px;
+}
+
+.agent-access-settings__plan-copy {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 3px;
+}
+
+.agent-access-settings__plan-title {
+  display: flex;
+  min-width: 0;
+  min-height: 20px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.agent-access-settings__plan-title strong {
+  color: var(--mac-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-access-settings__plan-row:is([data-mode="done"], [data-mode="blocked"]) .agent-access-settings__plan-title strong {
+  color: var(--mac-secondary);
+  font-weight: 550;
+}
+
+.agent-access-settings__plan-title .agent-access-settings__needs-write {
+  margin-top: 0;
+}
+
+/* A custom Skill's body, read before it is sent: set off by a rule, not boxed inside the list. */
+.agent-access-settings__plan-review {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  margin: 6px 0 2px;
+  padding-left: 12px;
+  border-left: 2px solid var(--mac-orange);
+  color: var(--mac-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.agent-access-settings__plan-ack {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--mac-text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.agent-access-settings__plan-ack input {
+  margin-top: 2px;
+}
+
+.agent-access-settings__receipts {
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  column-gap: 10px;
+}
+
+.agent-access-settings__receipts li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: start;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--mac-separator);
+}
+
+.agent-access-settings__receipts li:last-child {
+  border-bottom: 0;
+}
+
+.agent-access-settings__receipt-kind {
+  justify-content: center;
+}
+
+.agent-access-settings__receipt-main {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+
+.agent-access-settings__receipt-main strong {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.agent-access-settings__receipt-main .agent-access-settings__row-note {
+  margin-top: 0;
+}
+
+@media (max-width: 720px) {
+  .agent-access-settings__panes[data-compare] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.agent-access-settings .orca-disclosure__trigger {
+  cursor: default;
+}
+
+.agent-access-settings .orca-disclosure__trigger:focus-visible,
+.agent-access-settings .settings-core__button:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+[data-reduce-effects="true"] .agent-access-settings__bone {
+  animation: none;
+}
+
+[data-reduce-effects="true"] .agent-access-settings__spinner {
+  display: none;
+}
+
+[data-reduce-effects="true"] .agent-access-settings__action[data-running] .agent-access-settings__action-label {
+  visibility: visible;
+  opacity: 0.72;
+}
+
+[data-reduce-effects="true"] .agent-access-settings__action[data-running] {
+  box-shadow: inset 0 0 0 1px var(--mac-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-access-settings__backdrop,
+  .agent-access-settings__confirm,
+  .agent-access-settings__wizard,
+  .agent-access-settings__bone {
+    animation: none;
+  }
+
+  /* No spin: the label stays, dimmed, while the action runs. */
+  .agent-access-settings__spinner {
+    display: none;
+  }
+
+  .agent-access-settings__action[data-running] .agent-access-settings__action-label {
+    visibility: visible;
+    opacity: 0.55;
+  }
+}
+
+/* ── ELO MCP live diagnostics & Custom MCP catalog ──────── */
+.agent-access-settings__diagnostics {
+  display: grid;
+  gap: 14px;
+  padding: 14px 16px;
+}
+
+.agent-access-settings__diag-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-access-settings__diag-block {
+  display: grid;
+  gap: 8px;
+}
+
+.agent-access-settings__diag-block > strong {
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.agent-access-settings__diag-tools,
+.agent-access-settings__diag-remotes,
+.agent-access-settings__custom-target-list,
+.agent-access-settings__custom-secret-chips {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-access-settings__diag-tools li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 8px;
+  padding: 6px 10px;
+  border-radius: var(--settings-radius, var(--mac-radius, 8px));
+  background: var(--aa-fill);
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+  font-size: 12px;
+}
+
+.agent-access-settings__diag-tools li > code {
+  color: var(--mac-text);
+  font: 11.5px/1.4 var(--mac-mono);
+}
+
+.agent-access-settings__diag-tools li > span:not(.settings-chip) {
+  color: var(--mac-secondary);
+}
+
+.agent-access-settings__diag-remote-row,
+.agent-access-settings__custom-target-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border-radius: var(--settings-radius, var(--mac-radius, 8px));
+  background: var(--aa-fill);
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+}
+
+.agent-access-settings__diag-remote-info,
+.agent-access-settings__custom-target-lead,
+.agent-access-settings__custom-target-end {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.agent-access-settings__custom-targets {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.agent-access-settings__custom-targets-head {
+  color: var(--mac-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.agent-access-settings__custom-target-copy {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.agent-access-settings__custom-target-copy strong {
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.agent-access-settings__custom-modal {
+  width: min(680px, 100%);
+}
+
+.agent-access-settings__custom-form {
+  display: contents;
+}
+
+.agent-access-settings__custom-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.agent-access-settings__custom-field {
+  display: grid;
+  gap: 5px;
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.agent-access-settings__custom-field > span {
+  color: var(--mac-text);
+  font-weight: 550;
+}
+
+.agent-access-settings__custom-field > small {
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.agent-access-settings__custom-field input[type="text"],
+.agent-access-settings__custom-field input[type="url"],
+.agent-access-settings__custom-field textarea,
+.agent-access-settings__custom-secret-row input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid var(--aa-ring);
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-text);
+  background: var(--aa-fill);
+  font: 12.5px/1.45 var(--mac-mono);
+}
+
+.agent-access-settings__custom-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.agent-access-settings__custom-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--aa-line);
+  border-radius: var(--settings-radius, var(--mac-radius, 8px));
+  background: var(--aa-fill);
+}
+
+.agent-access-settings__custom-checks legend {
+  padding: 0 4px;
+  color: var(--mac-text);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.agent-access-settings__custom-checks label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mac-text);
+  font-size: 12.5px;
+}
+
+.agent-access-settings__custom-secrets {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--settings-radius, var(--mac-radius, 8px));
+  background: var(--aa-fill);
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+}
+
+.agent-access-settings__custom-secrets-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--mac-text);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.agent-access-settings__custom-secret-chips li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-access-settings__custom-secret-chips code {
+  color: var(--mac-text);
+  font: 11.5px/1.4 var(--mac-mono);
+}
+
+.agent-access-settings__custom-secret-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 600px) {
+  .agent-access-settings__custom-grid,
+  .agent-access-settings__custom-secret-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ── top-level category tabs (MCP / Skills / Global instructions) ── */
+.agent-access-settings__tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--settings-radius, var(--mac-radius, 10px));
+  background: var(--aa-fill);
+  box-shadow: inset 0 0 0 1px var(--aa-ring);
+  justify-self: start;
+}
+
+.agent-access-settings__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: calc(var(--settings-radius, var(--mac-radius, 10px)) - 3px);
+  color: var(--mac-secondary);
+  background: transparent;
+  font: 12.5px/1 inherit;
+  font-weight: 550;
+  cursor: default;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.agent-access-settings__tab:hover {
+  color: var(--mac-text);
+}
+
+.agent-access-settings__tab[data-active="true"] {
+  color: var(--mac-text);
+  background: var(--aa-card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14), inset 0 0 0 1px var(--aa-line);
+}
+
+.agent-access-settings__tab:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.agent-access-settings__tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  color: var(--aa-info);
+  background: color-mix(in srgb, var(--mac-blue) 14%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-access-settings__skill-placements-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.agent-access-settings__skill-placements-inline code {
+  color: var(--mac-tertiary);
+  font: 11px/1.45 var(--mac-mono);
+}
+
+/* ── Master-Detail selectable host rows & VS Code marketplace styling ── */
+.agent-access-settings__host[data-selectable="true"] {
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+.agent-access-settings__host[data-selectable="true"]:hover {
+  background: var(--aa-hover);
+}
+
+.agent-access-settings__host[data-selected="true"] {
+  background: color-mix(in srgb, var(--mac-blue) 9%, transparent);
+  box-shadow: inset 3px 0 0 var(--mac-blue);
+}
+
+.agent-access-settings__host[data-selectable="true"]:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--mac-blue);
+}
+
+.agent-access-settings__host-detail {
+  display: grid;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--aa-radius);
+  background: var(--aa-card);
+  box-shadow: inset 0 0 0 1px var(--aa-ring);
+}
+
+.agent-access-settings__context-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--aa-line);
+  background: color-mix(in srgb, var(--aa-fill) 58%, transparent);
+}
+
+.agent-access-settings__host-detail-body {
+  display: grid;
+  min-width: 0;
+  gap: 18px;
+  padding: 16px;
+}
+
+.agent-access-settings__host-detail-body .agent-access-settings__section {
+  gap: 10px;
+}
+
+.agent-access-settings__host-detail-body .agent-access-settings__section-head h2 {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.agent-access-settings__host-detail-body .agent-access-settings__section-head p {
+  font-size: 12px;
+}
+
+.agent-access-settings__context-host {
+  display: grid;
+  gap: 2px;
+}
+
+.agent-access-settings__context-label {
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-weight: 550;
+}
+
+.agent-access-settings__context-host-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-access-settings__context-host-name strong {
+  color: var(--mac-text);
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.agent-access-settings__group-divider {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--aa-line);
+  border-bottom: 1px solid var(--aa-line);
+  color: var(--mac-tertiary);
+  background: color-mix(in srgb, var(--aa-fill) 65%, transparent);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.agent-access-settings__group-divider:first-child {
+  border-top: 0;
+}
+
+.agent-access-settings__row[data-dimmed="true"] {
+  opacity: 0.56;
+  filter: grayscale(0.45);
+  transition: opacity 140ms ease, filter 140ms ease;
+}
+
+.agent-access-settings__row[data-dimmed="true"]:hover,
+.agent-access-settings__row[data-dimmed="true"]:focus-within {
+  opacity: 0.94;
+  filter: grayscale(0.08);
+}
+
+.agent-access-settings__market-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--aa-line);
+}
+
+.agent-access-settings__market-search {
+  flex: 1 1 200px;
+  min-width: 160px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--aa-ring);
+  border-radius: var(--mac-radius-sm, 7px);
+  color: var(--mac-text);
+  background: var(--aa-fill);
+  font: 12.5px/1 inherit;
+}
+
+.agent-access-settings__market-search:focus {
+  outline: none;
+  border-color: var(--mac-blue);
+  background: var(--aa-card);
+}
+
+.agent-access-settings__market-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--aa-line);
+  background: color-mix(in srgb, var(--aa-fill) 45%, transparent);
+}
+
+.agent-access-settings__market-pills-label {
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+}
+
+.agent-access-settings__market-pills-end {
+  margin-left: auto;
+}
+
+.agent-access-settings__market-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--aa-ring);
+  border-radius: 999px;
+  color: var(--mac-secondary);
+  background: var(--aa-card);
+  font: 11.5px/1 inherit;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.agent-access-settings__market-pill:hover {
+  color: var(--mac-text);
+  background: var(--aa-hover);
+}
+
+.agent-access-settings__market-pill[data-active="true"] {
+  color: var(--mac-on-primary, var(--mac-window));
+  background: var(--mac-primary, var(--mac-text));
+  border-color: transparent;
+}
+
+.agent-access-settings__market-more {
+  width: 92px;
+  min-width: 0;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 22px 0 10px;
+  border: 1px solid var(--aa-ring);
+  border-radius: 999px;
+  color: var(--mac-secondary);
+  background: var(--aa-card) no-repeat right 8px center / 10px 10px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238e8e93' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
+  font: 11.5px/22px inherit;
+  font-weight: 550;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+
+.agent-access-settings__market-more:hover {
+  color: var(--mac-text);
+  background-color: var(--aa-hover);
+}
+
+.agent-access-settings__market-more:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.agent-access-settings__market-modal-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--settings-radius, var(--mac-radius, 8px));
+  background: var(--aa-fill);
+  box-shadow: inset 0 0 0 1px var(--aa-line);
+}
+
+.agent-access-settings__market-modal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.agent-access-settings__market-applies {
+  color: var(--mac-tertiary);
+  font-size: 11px;
+}
+
+.agent-access-settings__market-modal-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-access-settings__compact-switch {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--aa-ring);
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.agent-access-settings__compact-switch::after {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+  content: "";
+  transition: transform 140ms ease;
+}
+
+.agent-access-settings__compact-switch[data-checked="true"] {
+  background: var(--mac-accent, #22c55e);
+}
+
+.agent-access-settings__compact-switch[data-checked="true"]::after {
+  transform: translateX(14px);
+}
+
+.agent-access-settings__compact-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.agent-access-settings__targets-divider {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--aa-line);
+  border-bottom: 1px solid var(--aa-line);
+  background: color-mix(in srgb, var(--aa-fill) 52%, transparent);
+}
+
+.agent-access-settings__targets-divider-copy {
+  display: grid;
+  gap: 2px;
+}
+
+.agent-access-settings__targets-divider-copy strong {
+  color: var(--mac-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.agent-access-settings__targets-divider-copy span {
+  color: var(--mac-secondary);
+  font-size: 12px;
+}

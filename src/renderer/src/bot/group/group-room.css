@@ -1,0 +1,314 @@
+/* Group rooms: the approval dock and Stop above the composer, the reply mark and its quick replies,
+   a reply's quote, a peer answer line, and the members dialog. Colours are the Bot views' tokens. */
+
+.bot-group-room-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 16px;
+}
+
+.bot-group-room-bar:empty {
+  display: none;
+}
+
+.bot-group-dock {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--bot-separator);
+  border-radius: 10px;
+  background: var(--bot-elevated);
+}
+
+.bot-group-dock__who {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--bot-secondary);
+  font-size: 11px;
+}
+
+.bot-group-dock__who select {
+  max-width: 60%;
+  border: 1px solid var(--bot-field-border);
+  border-radius: 6px;
+  color: var(--bot-text);
+  background: var(--bot-fill);
+  font: inherit;
+}
+
+.bot-group-dock__who small {
+  overflow: hidden;
+  color: var(--bot-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-group-dock__request {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bot-group-dock__request code {
+  overflow: hidden;
+  color: var(--bot-text);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-group-dock__risk {
+  flex: none;
+  color: var(--bot-tertiary);
+  font-size: 11px;
+}
+
+.bot-group-dock__risk--high,
+.bot-group-dock__risk--hard_floor {
+  color: var(--bot-danger);
+}
+
+.bot-group-dock__actions {
+  display: flex;
+  gap: 6px;
+}
+
+.bot-group-dock__actions button,
+.bot-group-stop,
+.bot-group-reply__quick button {
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--bot-text);
+  background: var(--bot-fill);
+  font-size: 12px;
+}
+
+.bot-group-dock__actions button:hover,
+.bot-group-stop:hover,
+.bot-group-reply__quick button:hover {
+  background: var(--bot-fill-hover);
+}
+
+.bot-group-dock__actions button.primary {
+  color: var(--bot-on-primary);
+  background: var(--bot-primary);
+}
+
+.bot-group-dock__actions button.danger {
+  color: var(--bot-danger);
+}
+
+.bot-group-dock__actions button:disabled,
+.bot-group-reply__quick button:disabled {
+  opacity: 0.45;
+}
+
+.bot-group-stop {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-end;
+  gap: 6px;
+}
+
+.bot-group-stop__square {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.bot-group-reply {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 3px 7px 2px;
+}
+
+.bot-group-reply__mark {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  min-width: 0;
+  align-self: flex-start;
+  border-radius: 6px;
+  background: var(--bot-fill);
+  font-size: 11px;
+}
+
+.bot-group-reply__quote {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 4px 2px 8px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--bot-secondary);
+  background: transparent;
+  font: inherit;
+}
+
+.bot-group-reply__quote:hover {
+  background: var(--bot-fill-hover);
+}
+
+.bot-group-reply__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--bot-accent);
+}
+
+/* Who is being answered stays whole on one line; the excerpt after it gives way. */
+.bot-group-reply__who {
+  flex: none;
+  white-space: nowrap;
+}
+
+.bot-group-reply__excerpt {
+  overflow: hidden;
+  color: var(--bot-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-group-reply__hide {
+  flex: none;
+  padding: 0 6px;
+  border: 0;
+  color: var(--bot-secondary);
+  background: transparent;
+  font-size: 13px;
+}
+
+.bot-group-reply__quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bot-message__quote-action {
+  margin-left: 8px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--bot-tertiary);
+  background: transparent;
+  font: inherit;
+  opacity: 0;
+}
+
+.bot-message:hover .bot-message__quote-action,
+.bot-message__quote-action:focus-visible {
+  opacity: 1;
+}
+
+.bot-message__quote-action:hover {
+  color: var(--bot-text);
+  background: var(--bot-fill);
+}
+
+.bot-message__reply-quote {
+  display: flex;
+  gap: 6px;
+  max-width: 100%;
+  margin-bottom: 4px;
+  padding: 2px 8px;
+  border: 0;
+  border-left: 2px solid var(--bot-accent);
+  border-radius: 4px;
+  color: var(--bot-secondary);
+  background: var(--bot-fill);
+  font-size: 11px;
+  text-align: left;
+}
+
+.bot-message__reply-excerpt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-message--flash > div,
+.bot-message--flash.bot-system-message {
+  animation: bot-message-flash 1.4s ease-out;
+}
+
+@keyframes bot-message-flash {
+  0%, 40% { background: var(--bot-accent-soft); }
+  100% { background: transparent; }
+}
+
+.bot-group-peer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: 80%;
+  margin: 4px auto 16px;
+  color: var(--bot-tertiary);
+  font-size: 11px;
+}
+
+.bot-group-peer__head {
+  flex: none;
+  color: var(--bot-secondary);
+}
+
+.bot-group-peer__answer {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bot-group-members__list {
+  display: grid;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.bot-group-members__row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+
+.bot-group-members__row.selected {
+  background: var(--bot-accent-soft);
+}
+
+.bot-group-members__row span {
+  display: grid;
+  min-width: 0;
+}
+
+.bot-group-members__row small,
+.bot-group-members__note,
+.bot-group-members__missing {
+  color: var(--bot-tertiary);
+  font-size: 11px;
+}
+
+.bot-group-members__missing {
+  margin-right: auto;
+  align-self: center;
+}
+
+.bot-menu-hint {
+  margin-left: auto;
+  padding-left: 12px;
+  color: var(--bot-tertiary);
+  font-size: 11px;
+}

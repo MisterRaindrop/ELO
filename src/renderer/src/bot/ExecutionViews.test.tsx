@@ -1,0 +1,121 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ExecutionRecord } from "../../../shared/execution-contracts";
+import type { BotScheduleRecord } from "../../../shared/bot-contracts";
+import { localeTag } from "../locale";
+import { RuntimeCenterDialog, ScheduleDialog } from "./ExecutionViews";
+
+afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+const execution = (state: ExecutionRecord["state"]): ExecutionRecord => ({
+  id: "run", botId: "b1", conversationId: "c1", hostId: "h1", target: "pxf", sessionId: "s1",
+  goal: "任务", state, acceptance: [], rounds: 1, maxRounds: 20, deadlineAt: "", createdAt: "", updatedAt: "",
+});
+
+const schedule = (overrides: Partial<BotScheduleRecord> = {}): BotScheduleRecord => ({
+  id: "schedule", conversationId: "c1", name: "工作日审核", prompt: "审核新 PR", kind: "daily", localTime: "09:00",
+  timeZone: "Asia/Shanghai", weekdaysOnly: true, enabled: true, retryLimit: 3, retryInitialMinutes: 1, retryMaxMinutes: 30,
+  misfirePolicy: "run_once", misfireGraceMinutes: 60, notifyOnFailure: true, lastExecutionIds: [],
+  nextRunAt: "2026-10-26T01:00:00.000Z", createdAt: "", updatedAt: "", ...overrides,
+});
+
+describe("ScheduleDialog guided schedule", () => {
+  const actions = { conversationId: "c1", onCancel: vi.fn(), onDelete: vi.fn(), onRun: vi.fn() };
+
+  it("shows execution context, removes the session prerequisite, and collapses defaults", () => {
+    const { container } = render(<ScheduleDialog {...actions} schedules={[]} onSave={vi.fn()} workspaceLabel="/projects/hub" agentLabel="Codex" outputLabel="审核对话" />);
+    expect(screen.getByRole("dialog", { name: "自动推进" }).parentElement).toHaveClass("bot-modal-backdrop", "bot-modal-backdrop--standalone");
+    expect(screen.queryByText("需要先在该对话关联 Agent 会话")).not.toBeInTheDocument();
+    expect(screen.getByText(/到点后自动在当前对话的工作区里启动 Agent/u)).toBeInTheDocument();
+    const context = within(screen.getByRole("region", { name: "在哪跑与结果去哪" }));
+    expect(context.getByText("/projects/hub")).toBeInTheDocument();
+    expect(context.getByText("Codex")).toBeInTheDocument();
+    expect(context.getByText("审核对话")).toBeInTheDocument();
+    expect(container.querySelector("details.bot-schedule-advanced")).not.toHaveAttribute("open");
+    for (const label of ["失败重试次数", "首次重试间隔", "最大重试间隔", "错过执行时", "宽限（分钟）"]) {
+      expect(screen.getByLabelText(label).closest("details")).toBe(container.querySelector("details.bot-schedule-advanced"));
+    }
+    expect(screen.getByRole("checkbox", { name: /启用/u }).closest("details")).toBeNull();
+    expect(screen.getByLabelText(/失败时通知/u).closest("details")).toBe(container.querySelector("details"));
+  });
+
+  it("saves a weekday daily schedule and can switch back to daily or interval", () => {
+    const onSave = vi.fn();
+    render(<ScheduleDialog {...actions} schedules={[]} onSave={onSave} />);
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "工作日审核" } });
+    fireEvent.change(screen.getByLabelText("推进目标"), { target: { value: "检查 PR" } });
+    fireEvent.change(screen.getByLabelText("频率"), { target: { value: "weekdays" } });
+    fireEvent.change(screen.getByLabelText("时间"), { target: { value: "10:30" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "daily", weekdaysOnly: true, localTime: "10:30" }));
+    fireEvent.change(screen.getByLabelText("频率"), { target: { value: "daily" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "daily", weekdaysOnly: false }));
+    fireEvent.change(screen.getByLabelText("频率"), { target: { value: "interval" } });
+    fireEvent.change(screen.getByLabelText("间隔（分钟）"), { target: { value: "30" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "interval", intervalMinutes: 30 }));
+    expect(onSave.mock.calls.at(-1)![0]).not.toHaveProperty("weekdaysOnly");
+  });
+
+  it("preserves the schedule's timezone and weekday setting when editing and opens customized advanced values", () => {
+    const onSave = vi.fn();
+    const { container } = render(<ScheduleDialog {...actions} schedules={[schedule({ timeZone: "America/New_York", retryLimit: 5, notifyOnFailure: false })]} onSave={onSave} />);
+    expect(screen.getByText(/仅工作日 Mon–Fri 09:00/u)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    expect(screen.getByLabelText("频率")).toHaveValue("weekdays");
+    expect(container.querySelector("details")).toHaveAttribute("open");
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ id: "schedule", timeZone: "America/New_York", weekdaysOnly: true, retryLimit: 5, notifyOnFailure: false }));
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建计划" }));
+    expect(screen.getByLabelText("频率")).toHaveValue("daily");
+    expect(container.querySelector("details")).not.toHaveAttribute("open");
+  });
+
+  it("opens advanced settings on click and keeps edited values in the saved draft", async () => {
+    const onSave = vi.fn();
+    const { container } = render(<ScheduleDialog {...actions} schedules={[]} onSave={onSave} />);
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "检查" } });
+    fireEvent.change(screen.getByLabelText("推进目标"), { target: { value: "检查" } });
+    fireEvent.click(screen.getByText("高级设置（重试、补跑与告警）"));
+    await waitFor(() => expect(container.querySelector("details")).toHaveAttribute("open"));
+    fireEvent.change(screen.getByLabelText("失败重试次数"), { target: { value: "2" } });
+    fireEvent.change(screen.getByLabelText("错过执行时"), { target: { value: "skip" } });
+    fireEvent.change(screen.getByLabelText("宽限（分钟）"), { target: { value: "15" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ retryLimit: 2, misfirePolicy: "skip", misfireGraceMinutes: 15 }));
+  });
+});
+
+describe("RuntimeCenterDialog event polling", () => {
+  it("displays next run in the schedule timezone only for enabled schedules", () => {
+    const { container } = render(<RuntimeCenterDialog executions={[]} schedules={[schedule(), schedule({ id: "off", name: "停用", enabled: false })]} runs={[]}
+      onCancel={vi.fn()} onEdit={vi.fn()} onMove={vi.fn()} onRunNext={vi.fn()} onLoadEvents={async () => []} onExport={vi.fn()} />);
+    const times = container.querySelectorAll("time");
+    expect(times).toHaveLength(1);
+    expect(times[0]).toHaveAttribute("datetime", "2026-10-26T01:00:00.000Z");
+    expect(times[0].textContent).toBe(new Date("2026-10-26T01:00:00Z").toLocaleString(localeTag(), { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Shanghai" }));
+  });
+
+  it("stops polling finished runs and resumes if the same run starts again", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const onLoadEvents = vi.fn(async () => []);
+    const props = { schedules: [], runs: [], onCancel: () => undefined, onEdit: () => undefined,
+      onMove: () => undefined, onRunNext: () => undefined, onLoadEvents, onExport: () => undefined };
+    const view = render(<RuntimeCenterDialog executions={[execution("done")]} {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: /pxf/u }));
+    await waitFor(() => expect(onLoadEvents).toHaveBeenCalledTimes(1));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+    expect(onLoadEvents).toHaveBeenCalledTimes(1);
+    view.rerender(<RuntimeCenterDialog executions={[execution("running")]} {...props} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(onLoadEvents.mock.calls.length).toBeGreaterThan(1);
+    view.rerender(<RuntimeCenterDialog executions={[execution("failed")]} {...props} />);
+    const settled = onLoadEvents.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+    expect(onLoadEvents).toHaveBeenCalledTimes(settled);
+  });
+});

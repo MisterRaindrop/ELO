@@ -1,0 +1,842 @@
+/* The new-session page, shown over the workspace's content (App: workspace__content--new-session).
+   Colours come from the --mac-* tokens; tokens the theme work adds later fall back to existing ones. */
+
+.workspace__content--new-session {
+  position: relative;
+}
+
+/* Above the workbench's own layers (up to 40), under dialogs (60+), the error banner and toasts. */
+.new-session {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  color: var(--mac-text);
+  background: var(--mac-window);
+}
+
+.new-session__bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 42px;
+  padding: 0 10px 0 16px;
+  border-bottom: 1px solid var(--mac-separator);
+  font-size: 13px;
+  color: var(--mac-secondary);
+}
+
+.new-session__bar > span {
+  flex: 1;
+}
+
+.new-session__close,
+.new-session__icon-button {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-secondary);
+  background: transparent;
+}
+
+.new-session__close:hover,
+.new-session__icon-button:hover:not(:disabled) {
+  color: var(--mac-text);
+  background: var(--mac-hover, var(--mac-control-hover));
+}
+
+.new-session__icon-button:disabled {
+  opacity: 0.4;
+}
+
+.new-session__page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  min-height: 0;
+  overflow: auto;
+  padding: clamp(40px, 16vh, 150px) 24px 40px;
+}
+
+.new-session__heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 31px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  text-align: center;
+}
+
+.new-session__project {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 -6px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 9px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-weight: 700;
+}
+
+.new-session__project:hover,
+.new-session__project[aria-expanded="true"] {
+  background: var(--mac-hover, var(--mac-control-hover));
+}
+
+.new-session__project .new-session__icon {
+  color: var(--mac-tertiary);
+}
+
+.new-session__sub {
+  margin-top: 10px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 14px;
+}
+
+.new-session__sub:hover {
+  color: var(--mac-text);
+  background: var(--mac-hover, var(--mac-control-hover));
+}
+
+.new-session__clear {
+  margin-top: 0;
+  font-size: 12px;
+}
+
+.new-session__sub--empty {
+  height: 24px;
+}
+
+.new-session__empty {
+  margin: 16px 0 0;
+  color: var(--mac-secondary);
+}
+
+.new-session__composer {
+  width: min(780px, 100%);
+  margin-top: 30px;
+  padding: 16px 12px 10px 18px;
+  border-radius: 18px;
+  background: var(--mac-card);
+  box-shadow:
+    0 0 0 1px var(--mac-separator-strong, var(--mac-field-border)),
+    0 1px 2px rgba(0, 0, 0, 0.04),
+    0 10px 30px rgba(0, 0, 0, 0.06);
+}
+
+.new-session__composer textarea {
+  display: block;
+  width: 100%;
+  height: 72px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  resize: none;
+  color: var(--mac-text);
+  background: transparent;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.new-session__composer textarea::placeholder {
+  color: var(--mac-tertiary);
+}
+
+.new-session__images-wrap {
+  padding: 0 0 10px;
+}
+
+.new-session__images-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  padding-right: 4px;
+}
+
+.new-session__images-count {
+  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.new-session__images {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 8px;
+  max-height: 152px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+
+.new-session__image {
+  position: relative;
+  flex: none;
+  width: 56px;
+  height: 56px;
+  overflow: hidden;
+  border: 1px solid var(--mac-separator-strong, var(--mac-field-border));
+  border-radius: 8px;
+}
+
+.new-session__image-preview {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.new-session__image img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform 140ms ease;
+}
+
+.new-session__image-preview:hover img {
+  transform: scale(1.05);
+}
+
+.new-session__image-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: grid;
+  width: 18px;
+  height: 18px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.6);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.new-session__image-remove:disabled {
+  opacity: 0.45;
+}
+
+.new-session__composer-bar,
+.new-session__options,
+.new-session__attach-head,
+.new-session__attach-row,
+.new-session__browse-path {
+  display: flex;
+  align-items: center;
+}
+
+.new-session__composer-bar {
+  gap: 4px;
+}
+
+.new-session__grow {
+  flex: 1;
+}
+
+.new-session__anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+.new-session__agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--mac-radius, 8px);
+  color: var(--mac-text);
+  background: transparent;
+  font-size: 13.5px;
+}
+
+.new-session__agent:hover,
+.new-session__agent[aria-expanded="true"] {
+  background: var(--mac-hover, var(--mac-control-hover));
+}
+
+.new-session__agent .new-session__icon {
+  color: var(--mac-tertiary);
+}
+
+.new-session__muted {
+  color: var(--mac-tertiary);
+  font-size: 12.5px;
+}
+
+.new-session__mark {
+  display: inline-flex;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  align-items: center;
+  justify-content: center;
+  color: var(--mac-secondary);
+  vertical-align: middle;
+}
+
+.new-session__mark .agent-glyph { flex: none; background: transparent; }
+.new-session__mark svg, .new-session__mark img { display: block; object-fit: contain; }
+
+.new-session__send {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  margin-left: 4px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--mac-on-primary, var(--mac-window));
+  background: var(--mac-primary, var(--mac-text));
+}
+
+.new-session__send:hover:not(:disabled) {
+  background: var(--mac-primary-hover, var(--mac-primary, var(--mac-text)));
+}
+
+.new-session__send:disabled {
+  opacity: 0.5;
+}
+
+.new-session__send .new-session__icon {
+  stroke-width: 2;
+}
+
+.new-session__spinner {
+  width: 15px;
+  height: 15px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: new-session-spin 0.8s linear infinite;
+}
+
+@keyframes new-session-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.new-session__options {
+  position: relative;
+  anchor-scope: --permission-button;
+  flex-wrap: wrap;
+  gap: 2px;
+  width: min(780px, 100%);
+  padding: 8px 4px;
+}
+
+.new-session__option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 320px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.new-session__option:hover:not(:disabled):not(.new-session__option--static),
+.new-session__option.is-open {
+  color: var(--mac-text);
+  background: var(--mac-hover, var(--mac-control-hover));
+}
+
+.new-session__option--flush {
+  padding-left: 0;
+}
+
+.new-session__option--flush:hover:not(:disabled) {
+  padding-left: 8px;
+  margin-left: -8px;
+}
+
+.new-session__option.is-invalid {
+  color: var(--mac-danger);
+}
+
+.new-session__option:disabled {
+  opacity: 0.5;
+}
+
+.new-session__path,
+.new-session__option > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.new-session__mono {
+  font-family: var(--mac-mono);
+  font-size: 12px;
+}
+
+.new-session__tag,
+.new-session__chip {
+  padding: 1px 6px;
+  border-radius: var(--mac-radius-xs, 5px);
+  font-size: 11px;
+}
+
+.new-session__tag {
+  color: var(--mac-secondary);
+  background: var(--mac-fill, var(--mac-control));
+}
+
+.new-session__chip {
+  color: var(--mac-orange-text, var(--mac-orange));
+  background: var(--mac-orange-soft, color-mix(in srgb, var(--mac-orange) 16%, transparent));
+}
+
+.new-session__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mac-tertiary);
+}
+
+.new-session__dot--syncing,
+.new-session__dot--connecting {
+  background: var(--mac-orange);
+}
+
+.new-session__dot--offline {
+  background: var(--mac-danger);
+}
+
+.new-session__status {
+  margin-left: auto;
+  padding-left: 12px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.new-session__status--online {
+  color: var(--mac-accent-text, var(--mac-accent-strong));
+}
+
+.new-session__status--offline {
+  color: var(--mac-danger);
+}
+
+/* Menus open under their button; the agent menu opens under the composer's right end. */
+.new-session__menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  min-width: 260px;
+  max-width: min(420px, 80vw);
+  max-height: min(440px, 60vh);
+  overflow: auto;
+  padding: 5px;
+  border-radius: var(--mac-radius-lg, 12px);
+  color: var(--mac-text);
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+  font-size: 12.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-align: left;
+}
+
+.new-session__menu--right,
+.new-session__menu--up-right {
+  right: 0;
+  left: auto;
+}
+
+.new-session__menu--wide {
+  width: 320px;
+}
+
+/* After the options wrap, the permission button can be first on its row. Keep the menu under
+   that row and clamp it to the actual workspace panel, including when the sidebar is open. */
+.new-session__anchor--permission {
+  position: static;
+  anchor-name: --permission-button;
+}
+
+.new-session__menu--permission {
+  position-anchor: --permission-button;
+  --permission-width: min(320px, 100%);
+  width: var(--permission-width);
+  min-width: 0;
+  max-width: 100%;
+  top: calc(anchor(bottom) + 6px);
+  left: clamp(0px, calc(anchor(right) - var(--permission-width)), calc(100% - var(--permission-width)));
+}
+
+.new-session__menu--permission small {
+  overflow-wrap: anywhere;
+}
+
+.new-session__menu--project {
+  min-width: 360px;
+  font-size: 13px;
+}
+
+.new-session__menu--agent {
+  width: 280px;
+}
+
+.new-session__menu--name {
+  width: 280px;
+  padding: 8px 10px;
+}
+
+.new-session__menu hr {
+  height: 1px;
+  margin: 5px 4px;
+  border: 0;
+  background: var(--mac-separator);
+}
+
+.new-session__menu-heading {
+  display: block;
+  padding: 6px 9px 3px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.new-session__menu-note {
+  padding: 6px 9px;
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.new-session__menu-note--error {
+  color: var(--mac-danger);
+}
+
+.new-session__item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--mac-text);
+  background: transparent;
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.new-session__item:hover:not(.is-disabled),
+.new-session__item:focus-visible {
+  outline: none;
+  background: var(--mac-hover, var(--mac-control-hover));
+}
+
+.new-session__item.is-disabled {
+  color: var(--mac-secondary);
+}
+
+.new-session__check {
+  flex: none;
+  width: 14px;
+  color: var(--mac-accent-strong);
+  font-weight: 700;
+}
+
+.new-session__item-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.new-session__item-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.new-session__item small {
+  overflow: hidden;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+}
+
+.new-session__efforts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 2px 6px 6px;
+}
+
+.new-session__efforts button {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-secondary);
+  background: var(--mac-fill, var(--mac-control));
+  font-size: 11.5px;
+}
+
+.new-session__efforts button.is-on {
+  color: var(--mac-accent-text, var(--mac-accent-strong));
+  background: var(--mac-accent-soft);
+}
+
+.new-session__browse {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.new-session__browse-path {
+  gap: 4px;
+  padding: 2px;
+}
+
+.new-session__browse-path input,
+.new-session__model-input input,
+.new-session__menu--name input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: var(--mac-radius-sm, 6px);
+  outline: none;
+  color: var(--mac-text);
+  background: var(--mac-control);
+  font-family: var(--mac-mono);
+  font-size: 12px;
+}
+
+.new-session__menu--name input {
+  width: 100%;
+  margin-top: 4px;
+}
+
+.new-session__browse-path input:focus,
+.new-session__model-input input:focus,
+.new-session__menu--name input:focus {
+  box-shadow: var(--mac-focus-ring);
+}
+
+.new-session__model-input input[aria-invalid="true"],
+.new-session__menu--name input[aria-invalid="true"] {
+  border-color: var(--mac-danger);
+}
+
+.new-session__browse-list {
+  max-height: 240px;
+  overflow: auto;
+}
+
+.new-session__browse-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 2px;
+}
+
+.new-session__small-button {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-text);
+  background: var(--mac-card);
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong, var(--mac-field-border));
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.new-session__small-button:hover:not(:disabled) {
+  background: var(--mac-hover, var(--mac-control-hover));
+}
+
+.new-session__small-button:disabled {
+  opacity: 0.5;
+}
+
+.new-session__small-button--primary {
+  color: var(--mac-on-primary, var(--mac-window));
+  background: var(--mac-primary, var(--mac-text));
+  box-shadow: none;
+}
+
+.new-session__small-button--primary:hover:not(:disabled) {
+  background: var(--mac-primary-hover, var(--mac-primary, var(--mac-text)));
+}
+
+.new-session__error {
+  width: min(780px, 100%);
+  margin: 4px 0 0;
+  padding: 8px 12px;
+  border-radius: var(--mac-radius, 8px);
+  color: var(--mac-text);
+  background: var(--mac-danger-soft, color-mix(in srgb, var(--mac-danger) 14%, transparent));
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.new-session__attach {
+  width: min(780px, 100%);
+  margin-top: 26px;
+  padding-top: 16px;
+  border-top: 1px solid var(--mac-separator);
+}
+
+.new-session__attach-head {
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.new-session__attach-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.new-session__attach-list > .new-session__option {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+.new-session__attach-row {
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--mac-radius-md, 10px);
+  background: var(--mac-card);
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+  font-size: 12.5px;
+}
+
+.new-session__attach-row strong {
+  font: 600 12.5px var(--mac-mono);
+}
+
+.new-session__attach-row > .new-session__icon {
+  color: var(--mac-tertiary);
+}
+
+@media (max-width: 640px) {
+  .new-session__heading {
+    font-size: 24px;
+  }
+
+  .new-session__page {
+    padding-right: 16px;
+    padding-left: 16px;
+  }
+}
+
+/* The Agent menu: installed Agents, the rest behind a disclosure, and an install prompt. */
+.new-session__menu-heading--row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.new-session__link-button {
+  padding: 0 2px;
+  border: 0;
+  color: var(--mac-accent, var(--mac-blue));
+  background: transparent;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.new-session__link-button:disabled {
+  opacity: 0.5;
+}
+
+.new-session__item .new-session__mark {
+  margin-right: 7px;
+  vertical-align: middle;
+}
+
+.new-session__more {
+  padding-left: 8px;
+}
+
+.new-session__model-input {
+  display: flex;
+  padding: 4px 9px 6px 33px;
+}
+
+.new-session__install {
+  display: grid;
+  gap: 6px;
+  padding: 2px 4px 6px;
+}
+
+.new-session__install p {
+  margin: 0;
+  padding: 0 5px;
+  line-height: 1.5;
+}
+
+.new-session__install-command {
+  display: block;
+  margin: 0 5px;
+  padding: 7px 9px;
+  border-radius: var(--mac-radius-sm, 6px);
+  color: var(--mac-text);
+  background: var(--mac-control);
+  font-family: var(--mac-mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.new-session__install-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 0 5px;
+}

@@ -1,0 +1,1050 @@
+/* Dialogs render as macOS sheets; colors come from the --mac-* tokens in styles.css. */
+.dialog-backdrop {
+  position: fixed;
+  z-index: 100;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--mac-backdrop);
+  animation: dialog-fade-in var(--dur-sheet) var(--ease-out);
+}
+
+@keyframes dialog-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.dialog-card {
+  display: grid;
+  width: min(560px, 100%);
+  gap: 16px;
+  padding: 20px;
+  border: 0;
+  border-radius: var(--mac-radius-xl);
+  color: var(--mac-text);
+  background: var(--mac-elevated);
+  box-shadow: var(--mac-shadow-sheet);
+  font-size: 13px;
+  animation: dialog-sheet-in var(--dur-sheet) var(--ease-out);
+}
+
+@keyframes dialog-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+}
+
+.dialog-card header,
+.dialog-card footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.dialog-card header {
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.dialog-card header span {
+  color: var(--mac-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.dialog-card h2 {
+  margin: 2px 0 0;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.dialog-card header > button {
+  display: grid;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mac-radius-sm);
+  color: var(--mac-secondary);
+  background: transparent;
+  font-size: 15px;
+  line-height: 1;
+  cursor: default;
+}
+
+.dialog-card header > button:hover {
+  color: var(--mac-text);
+  background: var(--mac-hover);
+}
+
+.dialog-card header > button svg {
+  width: 11px;
+  height: 11px;
+}
+
+.dialog-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.dialog-grid--two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.dialog-field--wide {
+  grid-column: 1 / -1;
+}
+
+.dialog-card label {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.dialog-field-hint {
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+.dialog-card input,
+.dialog-card select,
+.dialog-card textarea {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 9px;
+  border: 1px solid var(--mac-field-border);
+  border-radius: var(--mac-radius-sm);
+  outline: none;
+  color: var(--mac-text);
+  background: var(--mac-card);
+  font-size: 13px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.dialog-card textarea {
+  padding: 6px 9px;
+  line-height: 1.45;
+}
+
+.dialog-card input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.dialog-card select {
+  height: 28px;
+}
+
+.dialog-card input:focus,
+.dialog-card select:focus,
+.dialog-card textarea:focus {
+  border-color: var(--mac-accent);
+  box-shadow: var(--mac-focus-ring);
+}
+
+.dialog-card footer {
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.dialog-error {
+  margin: 0;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--mac-radius);
+  color: var(--mac-danger);
+  background: var(--mac-danger-soft);
+  font-size: 12px;
+}
+
+.dialog-warning {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: var(--mac-radius);
+  color: var(--mac-text);
+  background: var(--mac-orange-soft);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.button-primary,
+.button-secondary {
+  display: inline-flex;
+  min-width: 72px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 14px;
+  border-radius: var(--mac-radius-sm);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: default;
+}
+
+/* The sheet's main action in the redesign's near-black / near-white; the other one is outlined. */
+.button-primary {
+  border: 0;
+  color: var(--mac-on-primary);
+  background: var(--mac-primary);
+}
+
+.button-primary:hover:not(:disabled) {
+  background: var(--mac-primary-hover);
+}
+
+.button-primary:disabled,
+.button-secondary:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.button-secondary {
+  border: 0;
+  color: var(--mac-text);
+  background: var(--mac-card);
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong);
+}
+
+.button-secondary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mac-text) 5%, var(--mac-card));
+}
+
+.button-secondary svg,
+.button-primary svg {
+  width: 13px;
+  height: 13px;
+}
+
+@media (max-width: 720px) {
+  .dialog-grid--two {
+    grid-template-columns: 1fr;
+  }
+}
+
+.display-settings {
+  width: min(860px, 100%);
+  height: min(720px, calc(100vh - 48px));
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+}
+
+/* One settings window: pages on the left, the page on the right. */
+.settings-window__body {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr);
+  gap: 16px;
+  min-height: 0;
+}
+
+.settings-window__nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.settings-window__nav button {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-text);
+  background: transparent;
+  font-size: 13px;
+  text-align: left;
+  cursor: default;
+}
+
+.settings-window__nav button:hover {
+  background: var(--mac-control);
+}
+
+.settings-window__nav button.active {
+  background: var(--mac-selection);
+  font-weight: 500;
+}
+
+.settings-window__nav-group {
+  margin: 12px 10px 4px;
+  color: var(--mac-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.settings-window__page {
+  display: grid;
+  /* Rows keep their own height when the page scrolls; a clipped card would otherwise shrink to nothing. */
+  grid-auto-rows: max-content;
+  align-content: start;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+  padding-right: 4px;
+  overflow-y: auto;
+}
+
+.settings-window__page-title h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.settings-window__page-title p {
+  margin: 3px 0 0;
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+/* Bot Core pages, in the same look as the display pages. */
+.settings-core {
+  display: grid;
+  gap: 12px;
+}
+
+.settings-core .display-settings__skin-switch small,
+.settings-core__field small,
+.settings-core__orphans small {
+  display: block;
+  margin-top: 2px;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.settings-core__limits {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 12px;
+}
+
+.settings-core__field {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.settings-core__field em {
+  margin-left: 6px;
+  color: var(--mac-secondary);
+  font-style: normal;
+  font-size: 11px;
+}
+
+.settings-core__field > input,
+.settings-core__number {
+  height: 30px;
+  border-radius: 6px;
+  border: 0.5px solid var(--mac-field-border);
+  background: var(--mac-elevated);
+  color: var(--mac-text);
+}
+
+.settings-core__field > input {
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.settings-core__number {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.settings-core__number input {
+  min-width: 0;
+  height: 100%;
+  padding: 0 9px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+}
+
+.settings-core__number > span {
+  padding-right: 9px;
+  color: var(--mac-secondary);
+}
+
+.settings-core__templates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.settings-core__templates button {
+  display: grid;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--mac-text);
+  background: var(--mac-elevated);
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+  text-align: left;
+  cursor: default;
+}
+
+.settings-core__templates button.active {
+  box-shadow: inset 0 0 0 2px var(--mac-accent);
+}
+
+.settings-core__templates small {
+  color: var(--mac-secondary);
+  font-size: 11px;
+}
+
+/* Outranks the dialog's one-line field look. */
+.dialog-card .settings-core__spec {
+  width: 100%;
+  min-height: 300px;
+  padding: 10px 12px;
+  border: 0.5px solid var(--mac-field-border);
+  border-radius: 8px;
+  color: var(--mac-text);
+  background: var(--mac-elevated);
+  font: 12px/1.6 var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  resize: vertical;
+}
+
+.dialog-card .settings-core__spec--short {
+  min-height: 120px;
+}
+
+.settings-core__spec-tools,
+.settings-core__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--mac-secondary);
+  font-size: 11px;
+}
+
+.settings-core__button {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-text);
+  background: var(--mac-control-hover);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+  font-size: 12px;
+  cursor: default;
+}
+
+.settings-core__button:disabled {
+  opacity: 0.5;
+}
+
+.settings-core__button--danger {
+  color: var(--mac-on-accent);
+  background: var(--mac-danger);
+}
+
+.settings-core__status {
+  margin: 0;
+  color: var(--mac-secondary);
+  font-size: 11px;
+}
+
+.settings-core__status--error {
+  color: var(--mac-danger);
+}
+
+.settings-core__mcp {
+  display: grid;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.settings-core__mcp > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px;
+  align-items: end;
+}
+
+.settings-core__mcp span {
+  grid-column: 1 / -1;
+  color: var(--mac-secondary);
+}
+
+.settings-core__mcp pre {
+  overflow-x: auto;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--mac-elevated);
+  font: 11px/1.5 var(--mac-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  white-space: pre;
+}
+
+.settings-core__orphans {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.settings-core__orphans label {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.settings-core__orphans code {
+  overflow-wrap: anywhere;
+}
+
+/* Grouped settings box, like System Settings. */
+.display-settings__section {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--mac-control);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+}
+
+.display-settings__section strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.display-settings__section p {
+  margin: 3px 0 0;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.display-settings__theme-auto,
+.display-settings__theme-card {
+  border: 0;
+  color: var(--mac-text);
+  background: var(--mac-elevated);
+  box-shadow: inset 0 0 0 1px var(--mac-separator);
+  cursor: default;
+}
+
+.display-settings__theme-auto.active,
+.display-settings__theme-card.active {
+  box-shadow: 0 0 0 2px var(--mac-accent);
+}
+
+.display-settings__fixed-themes-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+/* Where the terminal's colors come from; 终端跟随皮肤 itself is set in the 外观工作室. */
+.display-settings__skin-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px 10px 14px;
+  border-radius: 10px;
+  background: var(--mac-control);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+}
+
+.display-settings__skin-status p {
+  min-width: 0;
+  margin: 0 !important;
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.display-settings__skin-status[data-skin-follows] p {
+  color: var(--mac-text);
+}
+
+.dialog-card .display-settings__skin-status button {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 4px 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-accent-strong);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.dialog-card .display-settings__skin-status button:hover {
+  background: var(--mac-accent-soft);
+}
+
+.display-settings__skin-status button svg {
+  width: 11px;
+  height: 11px;
+}
+
+.display-settings__skin-owns {
+  margin: -2px 1px 0 !important;
+  color: var(--mac-secondary);
+  font-size: 11px !important;
+  line-height: 1.45;
+}
+
+.display-settings__control-label {
+  margin-bottom: -5px;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.display-settings__skin-switch,
+.dialog-card .display-settings__skin-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--mac-control);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+  cursor: default;
+}
+
+/* NSSwitch-style toggle. */
+.dialog-card .display-settings__skin-switch input[role="switch"] {
+  position: relative;
+  width: 38px;
+  min-width: 38px;
+  height: 22px;
+  min-height: 22px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--mac-control-hover);
+  box-shadow: inset 0 0 0 0.5px var(--mac-separator);
+  appearance: none;
+  transition: background-color 160ms ease;
+}
+
+.dialog-card .display-settings__skin-switch input[role="switch"]::after {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  content: "";
+  transition: transform 160ms ease;
+}
+
+.dialog-card .display-settings__skin-switch input[role="switch"]:checked {
+  background: var(--mac-accent-strong);
+}
+
+.dialog-card .display-settings__skin-switch input[role="switch"]:checked::after {
+  transform: translateX(16px);
+}
+
+.dialog-card .display-settings__skin-switch input[role="switch"]:focus-visible {
+  box-shadow: var(--mac-focus-ring);
+}
+
+.display-settings__skin-switch strong {
+  display: block;
+  color: var(--mac-text);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.display-settings__skin-switch small {
+  display: block;
+  margin-top: 4px;
+  color: var(--mac-secondary);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.display-settings__theme-picker {
+  display: grid;
+  gap: 8px;
+}
+
+.display-settings__theme-auto {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr) 16px;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 60px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  text-align: left;
+}
+
+.display-settings__theme-auto-preview {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  height: 42px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.25);
+}
+
+.display-settings__theme-auto-preview > i {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  font-style: normal;
+}
+
+.display-settings__theme-auto-preview b {
+  color: #2bd765;
+}
+
+.display-settings__theme-auto-preview span {
+  opacity: 0.42;
+}
+
+/* Fixed swatches depicting dark and light terminals, not the current theme. */
+.display-settings__theme-auto-dark {
+  color: #e5e5e7;
+  background: #1e1e1f;
+}
+
+.display-settings__theme-auto-light {
+  color: #3a3a3c;
+  background: #f5f5f7;
+}
+
+.display-settings__theme-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.display-settings__theme-copy strong {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.display-settings__theme-copy small,
+.display-settings__fixed-themes-heading small {
+  color: var(--mac-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.display-settings__theme-radio {
+  width: 16px;
+  height: 16px;
+  border: 1.5px solid var(--mac-tertiary);
+  border-radius: 50%;
+}
+
+.display-settings__theme-auto.active .display-settings__theme-radio {
+  border: 5px solid var(--mac-accent-strong);
+  background: #ffffff;
+}
+
+.display-settings__fixed-themes-heading {
+  align-items: baseline;
+  margin-top: 4px;
+}
+
+.display-settings__fixed-themes-heading strong {
+  font-size: 12px;
+}
+
+.display-settings__themes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.display-settings__theme-card {
+  min-width: 0;
+  padding: 5px;
+  overflow: hidden;
+  border-radius: 10px;
+  text-align: left;
+  transition: box-shadow 140ms ease, transform 140ms ease;
+}
+
+.display-settings__theme-card:not(.active):hover,
+.display-settings__theme-auto:not(.active):hover {
+  box-shadow: inset 0 0 0 1px var(--mac-field-border);
+}
+
+.display-settings__theme-preview {
+  position: relative;
+  display: block;
+  height: 62px;
+  padding: 25px 10px 8px;
+  overflow: hidden;
+  border-radius: 6px;
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  line-height: 1.3;
+  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.25);
+}
+
+.display-settings__theme-window-dots {
+  position: absolute;
+  top: 9px;
+  left: 9px;
+  display: flex;
+  gap: 4px;
+}
+
+.display-settings__theme-window-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.35;
+}
+
+.display-settings__theme-window-dots i:nth-child(1) {
+  background: #ff5f57;
+  opacity: 1;
+}
+
+.display-settings__theme-window-dots i:nth-child(2) {
+  background: #febc2e;
+  opacity: 1;
+}
+
+.display-settings__theme-window-dots i:nth-child(3) {
+  background: #28c840;
+  opacity: 1;
+}
+
+.display-settings__theme-command {
+  display: block;
+  white-space: nowrap;
+}
+
+.display-settings__theme-command b {
+  margin-right: 4px;
+}
+
+.display-settings__theme-output {
+  display: block;
+  width: 62%;
+  height: 3px;
+  margin: 7px 0 0 12px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.18;
+}
+
+.display-settings__theme-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  min-height: 28px;
+  padding: 6px 4px 1px;
+}
+
+.display-settings__theme-footer strong {
+  overflow: hidden;
+  color: var(--mac-text);
+  font-size: 11px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.display-settings__theme-check {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  color: #ffffff;
+  background: var(--mac-accent-strong);
+  font-size: 11px;
+  font-style: normal;
+  opacity: 0;
+  transform: scale(0.72);
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.display-settings__theme-check svg {
+  width: 10px;
+  height: 10px;
+  stroke-width: 2.6;
+}
+
+.display-settings__theme-card.active .display-settings__theme-check {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.display-settings__theme-status {
+  margin: -2px 1px 0 !important;
+  font-size: 11px !important;
+}
+
+.display-settings__theme-status strong {
+  color: var(--mac-accent-strong);
+  font-size: inherit;
+}
+
+.display-settings__font-size {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 48px;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+}
+
+.display-settings__font-size input {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  accent-color: var(--mac-accent-strong);
+}
+
+.display-settings__font-size input:focus {
+  box-shadow: none;
+}
+
+.display-settings__font-size output {
+  color: var(--mac-text);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.display-settings__message-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.display-settings__message-controls label {
+  align-content: start;
+}
+
+.display-settings__message-sample {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--mac-control);
+  color: var(--mac-text);
+  overflow-wrap: break-word;
+  line-break: strict;
+  text-autospace: normal;
+}
+
+@media (max-width: 620px) {
+  .display-settings__themes {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .display-settings__message-controls {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 430px) {
+  .display-settings__themes {
+    grid-template-columns: 1fr;
+  }
+
+  .display-settings__theme-auto {
+    grid-template-columns: 72px minmax(0, 1fr) 16px;
+    gap: 9px;
+    padding: 8px;
+  }
+
+  .display-settings__fixed-themes-heading {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dialog-backdrop,
+  .dialog-card {
+    animation: none;
+  }
+}
+
+.host-hooks {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--mac-text) 5%, transparent);
+  font-size: 12px;
+}
+
+.host-hooks__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.host-hooks__badge {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mac-text) 10%, transparent);
+  font-size: 11px;
+}
+
+.host-hooks__badge--on {
+  color: #fff;
+  background: var(--mac-accent-strong, #2a9d4a);
+}
+
+.host-hooks__hint {
+  margin: 0;
+  opacity: 0.7;
+  line-height: 1.45;
+}
+
+.host-hooks__agents {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.host-hooks__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

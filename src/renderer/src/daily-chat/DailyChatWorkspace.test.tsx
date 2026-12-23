@@ -1,0 +1,827 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { readFileSync } from "node:fs";
+import { URL as FileURL } from "node:url";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  DailyChatCreateAndSendResponse, DailyChatModelOption, DailyChatModelsResponse, DailyChatPromotedTarget,
+  DailyChatSnapshotPatch, DailyChatSummary, DailyChatSummaryPatch,
+} from "../../../shared/daily-chat";
+import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
+import { HoverTooltip } from "../components/HoverTooltip";
+import { DailyChatWorkspace } from "./DailyChatWorkspace";
+import { useDailyChats, type DailyChatClient } from "./use-daily-chats";
+
+beforeEach(() => {
+  const stored = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => stored.set(key, value),
+    removeItem: (key: string) => stored.delete(key),
+  });
+});
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+const native: DailyChatModelOption = {
+  id: "codex-account", label: "GPT", model: "gpt", providerLabel: "Codex / GPT", providerLabelEn: "Codex / GPT", status: "ready",
+  driver: "codex", provider: "codex", isDefault: true,
+  binding: { kind: "cli", provider: "codex", model: "gpt", accountId: "work", accountLabel: "工作账号" },
+  capabilities: { supportsEffort: true, supportedEfforts: ["high"], supportsImages: true, supportsTools: true, resumeMode: "native" },
+};
+const api: DailyChatModelOption = {
+  id: "deepseek", label: "DeepSeek R1", model: "r1", providerLabel: "DeepSeek", providerLabelEn: "DeepSeek", status: "unconfigured",
+  driver: "api", provider: "deepseek", unavailableReason: "缺少 API Key",
+  binding: { kind: "api", provider: "deepseek", model: "r1", endpointFingerprint: "key", endpointHost: "api.example.test" },
+  capabilities: { supportsEffort: false, supportedEfforts: [], supportsImages: false, supportsTools: false, resumeMode: "local-jsonl" },
+};
+const summary: DailyChatSummary = {
+  id: "chat", binding: native.binding, driver: "codex", title: "已有对话", pinned: false, status: "idle",
+  createdAt: "2026-12-01T00:00:00Z", updatedAt: "2026-12-01T00:00:00Z", unread: false, hasPendingPrompt: false,
+  lastReplySeq: 1, readReplySeq: 1, permission: "approve-each",
+};
+const created = { chat: summary, turnId: "first", summaryVersion: 1 };
+
+function mockClient(models: DailyChatModelOption[] = [native]) {
+  const unused = async (): Promise<never> => { throw new Error("Unexpected request"); };
+  return {
+    list: vi.fn<DailyChatClient["list"]>().mockResolvedValue({ summaryVersion: 0, chats: [] }),
+    models: vi.fn<DailyChatClient["models"]>().mockResolvedValue({ models }),
+    createAndSend: vi.fn<DailyChatClient["createAndSend"]>().mockResolvedValue(created),
+    snapshot: vi.fn<DailyChatClient["snapshot"]>().mockResolvedValue({
+      chatId: "chat", snapshotVersion: 1,
+      snapshot: { agent: "codex", status: "idle", hasEarlier: false, events: [{ id: "reply", kind: "assistant", text: "这是已有回复" }] },
+    }),
+    rename: unused, pin: unused, markRead: unused, delete: unused, promotePreview: unused, promoteExecute: unused,
+    send: unused, stop: unused, recover: unused, answer: unused,
+  } satisfies DailyChatClient;
+}
+
+async function renderConversationForRename() {
+  let pushPatch!: (patch: DailyChatSummaryPatch) => void;
+  const client = {
+    ...mockClient(),
+    rename: vi.fn<DailyChatClient["rename"]>().mockResolvedValue(created),
+    onDailyChatSummaryPatch(listener: (patch: DailyChatSummaryPatch) => void) {
+      pushPatch = listener;
+      return () => {};
+    },
+  };
+  client.list.mockResolvedValue({ summaryVersion: 1, chats: [summary] });
+  function View() {
+    const dailyChats = useDailyChats(client);
+    const conversation = dailyChats.chats.find((chat) => chat.id === summary.id);
+    return conversation ? <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={conversation} onOpenSettings={() => {}} /> : null;
+  }
+  render(<View />);
+  await screen.findByText("这是已有回复");
+
+  return {
+    rename: client.rename,
+    pushPatch: (summaryVersion: number, title: string) => act(() => pushPatch({ summaryVersion, upsert: { ...summary, title } })),
+  };
+}
+
+function openRename(title = summary.title) {
+  fireEvent.click(screen.getByRole("button", { name: title }));
+  return screen.getByRole("textbox", { name: "重命名" });
+}
+
+function mockPreviewUrls() {
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL(): string { return "blob:daily-chat-test"; }
+    static revokeObjectURL = vi.fn();
+  });
+}
+
+function renderDraftPicker(models: DailyChatModelOption[], onOpenSettings = vi.fn()) {
+  const client = mockClient(models);
+  function View() {
+    const dailyChats = useDailyChats(client);
+    return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" draftId="picker" onDraftSent={() => {}} onOpenSettings={onOpenSettings} />;
+  }
+  render(<View />);
+  return client;
+}
+
+function codexModel(id: string, label: string, changes: Partial<DailyChatModelOption> = {}): DailyChatModelOption {
+  return { ...native, id, model: id, label, isDefault: false, ...changes };
+}
+
+const systemBinding = { kind: "cli", provider: "codex", model: "gpt", accountId: "system", accountLabel: "系统默认" } as const;
+const styles = readFileSync(new FileURL("./daily-chat.css", import.meta.url), "utf8");
+
+describe("DailyChatWorkspace", () => {
+  it("creates lazily, keeps the initial message and attachment after failure or navigation, then retries the same delivery", async () => {
+    mockPreviewUrls();
+    const client = mockClient();
+    const onDraftSent = vi.fn();
+    const onOpenSettings = vi.fn();
+    let fail!: (reason: Error) => void;
+    client.createAndSend.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+
+    function View({ open }: { open: boolean }) {
+      const dailyChats = useDailyChats(client);
+      return open ? <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" draftId="draft" onDraftSent={onDraftSent}
+        onOpenSettings={onOpenSettings} sidebarToggle={<button type="button">侧栏</button>} /> : <p>其他页面</p>;
+    }
+
+    const { rerender } = render(<View open />);
+    expect(screen.getByRole("heading", { name: "新聊天" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "今天想聊些什么？" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "侧栏" })).toBeInTheDocument();
+    expect(screen.getByText("⏎ 发送 · ⇧⏎ 换行")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "发送" })).toHaveAttribute("title", "发送（⏎）");
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(client.createAndSend).not.toHaveBeenCalled();
+
+    const message = () => screen.getByRole("textbox", { name: "输入消息" });
+    fireEvent.change(message(), { target: { value: "首条草稿" } });
+    fireEvent.paste(message(), { clipboardData: { files: [new File(["image-bytes"], "screen.png", { type: "image/png" })] } });
+    const modelTrigger = await screen.findByRole("button", { name: "选择模型 · GPT · 思考深度 自动" });
+    expect(message()).toHaveAttribute("placeholder", "说说想聊什么，会作为第一条消息发给 Codex GPT");
+    fireEvent.click(modelTrigger);
+    const effort = screen.getByRole("slider", { name: "思考深度" });
+    expect(effort).toHaveAttribute("aria-valuemax", "1");
+    fireEvent.keyDown(effort, { key: "End" });
+    expect(effort).toHaveAttribute("aria-valuetext", "高");
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: native.id, effort: "high" });
+    fireEvent.keyDown(effort, { key: "Escape" });
+    expect(modelTrigger).toHaveFocus();
+    expect(modelTrigger).toHaveAccessibleName("选择模型 · GPT · 思考深度 高");
+    expect(screen.queryByRole("dialog", { name: "选择模型" })).not.toBeInTheDocument();
+
+    const permissionTrigger = screen.getByRole("button", { name: "权限 · 只读" });
+    fireEvent.click(permissionTrigger);
+    const permissions = screen.getByRole("menu", { name: "权限" });
+    expect(within(permissions).getByRole("menuitemradio", { name: /只读/u, checked: true })).toHaveFocus();
+    fireEvent.click(within(permissions).getByRole("menuitemradio", { name: /按次审批/u, checked: false }));
+    expect(permissionTrigger).toHaveAccessibleName("权限 · 按次审批");
+    expect(permissionTrigger).toHaveFocus();
+
+    rerender(<View open={false} />);
+    rerender(<View open />);
+    expect(message()).toHaveValue("首条草稿");
+    expect(screen.getByRole("img", { name: "screen.png" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "权限 · 按次审批" })).toBeInTheDocument();
+    expect(client.models).toHaveBeenCalledOnce();
+
+    fireEvent.keyDown(message(), { key: "Enter", shiftKey: true });
+    fireEvent.keyDown(message(), { key: "Enter", isComposing: true });
+    expect(client.createAndSend).not.toHaveBeenCalled();
+    fireEvent.keyDown(message(), { key: "Enter" });
+    expect(screen.getByRole("button", { name: "发送", busy: true })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("发送中…");
+    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledOnce());
+    expect(client.createAndSend.mock.calls[0][0]).toMatchObject({
+      draftId: "draft", binding: { ...native.binding, effort: "high" }, permission: "approve-each",
+      text: "首条草稿", images: [{ name: "screen.png", mimeType: "image/png", data: "aW1hZ2UtYnl0ZXM=" }],
+    });
+    await act(async () => fail(new Error("网络超时")));
+    expect(screen.getByRole("alert")).toHaveTextContent("网络超时");
+    expect(message()).toHaveValue("首条草稿");
+    expect(screen.getByRole("img", { name: "screen.png" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(onDraftSent).toHaveBeenCalledWith("draft", created));
+    expect(client.createAndSend.mock.calls[1][0]).toEqual(client.createAndSend.mock.calls[0][0]);
+    expect(message()).toHaveValue("");
+  });
+
+  it("reports the original draft id when the first send finishes after switching routes", async () => {
+    const client = mockClient();
+    const onDraftSent = vi.fn();
+    let finish!: (result: DailyChatCreateAndSendResponse) => void;
+    client.createAndSend.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    function View({ id }: { id: string }) {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="en" draftId={id} onDraftSent={onDraftSent} onOpenSettings={() => {}} />;
+    }
+    const { rerender } = render(<View id="first" />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Write a message" }), { target: { value: "first" } });
+    const send = screen.getByRole("button", { name: "Send" });
+    await waitFor(() => expect(send).toBeEnabled());
+    fireEvent.click(send);
+    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledOnce());
+    rerender(<View id="second" />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Write a message" }), { target: { value: "second" } });
+    await act(async () => finish(created));
+    expect(onDraftSent).toHaveBeenCalledWith("first", created);
+    expect(screen.getByRole("textbox", { name: "Write a message" })).toHaveValue("second");
+  });
+
+  it("limits image paste and removes an attachment from the draft", async () => {
+    mockPreviewUrls();
+    const client = mockClient();
+    function View() {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="en" draftId="images" onDraftSent={() => {}} onOpenSettings={() => {}} />;
+    }
+    render(<View />);
+    await screen.findByRole("button", { name: /Choose model · GPT/u });
+    const attachments = Array.from({ length: MAX_ATTACHED_IMAGES + 1 }, (_, index) => new File(["x"], `img-${index}.png`, { type: "image/png" }));
+    fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: attachments } });
+    expect(screen.getAllByRole("img")).toHaveLength(MAX_ATTACHED_IMAGES);
+    expect(screen.getByRole("alert")).toHaveTextContent(`Attach up to ${MAX_ATTACHED_IMAGES} images`);
+    fireEvent.click(screen.getByRole("button", { name: "Remove image · img-0.png" }));
+    expect(screen.getAllByRole("img")).toHaveLength(MAX_ATTACHED_IMAGES - 1);
+  });
+
+  it("hides account names for each single-account CLI provider and skips ready status text", async () => {
+    renderDraftPicker([
+      { ...native, binding: systemBinding },
+      codexModel("gpt-6-sol", "GPT-6 Sol", { binding: { ...systemBinding, model: "gpt-6-sol" } }),
+      { ...native, id: "claude", label: "Claude Sonnet", driver: "claude", provider: "claude",
+        binding: { kind: "cli", provider: "claude", accountId: "other", accountLabel: "其他账号" } },
+    ]);
+    const picker = await screen.findByRole("button", { name: "选择模型 · GPT · 思考深度 自动" });
+    expect(picker).not.toHaveTextContent("系统默认");
+    expect(screen.queryByText("系统默认")).not.toBeInTheDocument();
+    fireEvent.click(picker);
+    fireEvent.click(screen.getByRole("button", { name: "自动 GPT" }));
+    const dialog = screen.getByRole("dialog", { name: "选择模型" });
+    expect(dialog).not.toHaveTextContent(/系统默认|其他账号|可用/u);
+    expect(within(dialog).getByRole("button", { name: "GPT", pressed: true })).toHaveTextContent("✓");
+    expect(within(dialog).getByRole("button", { name: "GPT-6 Sol", pressed: false })).not.toHaveTextContent("✓");
+  });
+
+  it("keeps accounts distinguishable when filtering and switching between accounts on one provider", async () => {
+    renderDraftPicker([native, { ...native, id: "system", isDefault: false, binding: systemBinding }]);
+    const picker = await screen.findByRole("button", { name: "选择模型 · GPT · 工作账号 · 思考深度 自动" });
+    expect(screen.getByText("工作账号")).toBeInTheDocument();
+    fireEvent.click(picker);
+    fireEvent.click(screen.getByRole("button", { name: "自动 GPT" }));
+    expect(screen.getByRole("button", { name: "GPT 工作账号", pressed: true })).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "系统默认" } });
+    expect(screen.queryByRole("button", { name: "GPT 工作账号" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "GPT 系统默认" }));
+    expect(picker).toHaveAccessibleName("选择模型 · GPT · 系统默认 · 思考深度 自动");
+    expect(screen.getByText("系统默认")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("groups Gemini CLI and API together and uses the Gemini, Antigravity and OpenCode brand marks", async () => {
+    const cliModels = ([
+      ["opencode", "OpenCode", "OpenCode Default", ""],
+      ["antigravity", "Antigravity", "Antigravity Default", ""],
+      ["gemini", "Gemini", "Gemini 2.5 Pro", "gemini-2.5-pro"],
+    ] as const).map(([provider, name, label, model]): DailyChatModelOption => ({
+      id: provider, driver: provider, provider, providerLabel: name, providerLabelEn: name,
+      model, label, status: "ready",
+      binding: { kind: "cli", provider, model, accountId: "system" },
+      capabilities: api.capabilities,
+    }));
+    const geminiApi: DailyChatModelOption = {
+      ...api, id: "gemini-api", provider: "gemini", providerLabel: "Gemini", providerLabelEn: "Gemini",
+      model: "gemini-2.5-pro", label: "Gemini 2.5 Pro", status: "ready", unavailableReason: undefined,
+      binding: { kind: "api", provider: "gemini", model: "gemini-2.5-pro", endpointFingerprint: "key", endpointHost: "api.example.test" },
+    };
+    renderDraftPicker([native, ...cliModels, geminiApi]);
+    const picker = await screen.findByRole("button", { name: /选择模型 · GPT/u });
+    fireEvent.click(picker);
+    fireEvent.click(screen.getByRole("button", { name: "自动 GPT" }));
+    expect(screen.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual([
+      "Codex", "Gemini", "Antigravity", "OpenCode",
+    ]);
+
+    const gemini = within(screen.getByRole("region", { name: "Gemini" }));
+    expect(gemini.getByRole("button", { name: "Gemini 2.5 Pro API" })).toBeEnabled();
+    fireEvent.click(gemini.getByRole("button", { name: "Gemini 2.5 Pro CLI" }));
+    expect(picker).toHaveAccessibleName("选择模型 · Gemini 2.5 Pro · CLI");
+    expect(picker.querySelector(".agent-glyph--gemini.agent-glyph--brand svg")).toBeInTheDocument();
+
+    fireEvent.click(picker);
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "api" } });
+    expect(screen.queryByRole("button", { name: "Gemini 2.5 Pro CLI" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Gemini 2.5 Pro API" }));
+    expect(picker).toHaveAccessibleName("选择模型 · Gemini 2.5 Pro · API");
+    expect(picker.querySelector(".agent-glyph--gemini.agent-glyph--brand svg")).toBeInTheDocument();
+
+    fireEvent.click(picker);
+    fireEvent.click(within(screen.getByRole("region", { name: "Antigravity" })).getByRole("button", { name: "Antigravity Default" }));
+    expect(picker).toHaveAccessibleName("选择模型 · Antigravity Default");
+    expect(picker.querySelector(".agent-glyph--antigravity.agent-glyph--brand img")).toBeInTheDocument();
+
+    fireEvent.click(picker);
+    fireEvent.click(within(screen.getByRole("region", { name: "OpenCode" })).getByRole("button", { name: "OpenCode Default" }));
+    expect(picker).toHaveAccessibleName("选择模型 · OpenCode Default");
+    expect(picker.querySelector('.agent-glyph--brand svg[viewBox="0 0 512 512"]')).toBeInTheDocument();
+  });
+
+  it("uses custom icon tooltips without triggering global HoverTooltip and shows effort and model in one row", async () => {
+    const pickerStyles = readFileSync(new FileURL("./daily-chat-model-picker.css", import.meta.url), "utf8");
+    render(<><style>{`${styles}\n${pickerStyles}`}</style><HoverTooltip /></>);
+    renderDraftPicker([codexModel("gpt-6.2-sol", "GPT-6.2 Sol", { isDefault: true })]);
+    fireEvent.click(await screen.findByRole("button", { name: "选择模型 · GPT-6.2 Sol · 思考深度 自动" }));
+
+    const dialog = screen.getByRole("dialog", { name: "选择模型" });
+    const card = within(dialog);
+    expect(dialog).toHaveAttribute("popover", "manual");
+    expect(dialog).toHaveAttribute("data-no-tooltip", "true");
+    expect(dialog).toHaveStyle({ overflow: "visible" });
+    for (const [name, align] of [["切换到自动档", "start"], ["刷新目录", "end"]]) {
+      const icon = card.getByRole("button", { name });
+      expect(icon).toHaveAttribute("aria-label", name);
+      expect(icon).toHaveAttribute("data-picker-tooltip", name);
+      expect(icon).not.toHaveAttribute("data-tooltip");
+      expect(icon).toHaveAttribute("data-tooltip-align", align);
+      expect(icon).not.toHaveAttribute("title");
+      fireEvent.pointerOver(icon);
+      fireEvent.focusIn(icon);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 300)); });
+      expect(document.querySelector('[data-hover-tooltip="true"]')).toBeNull();
+    }
+
+    const capsule = card.getByRole("button", { name: "自动 GPT-6.2 Sol" });
+    expect(capsule).toHaveStyle({ display: "flex", alignItems: "center", height: "26px" });
+    expect(Array.from(capsule.children, (child) => child.textContent)).toEqual(["自动", "·", "GPT-6.2 Sol", ""]);
+    const modelLabel = within(capsule).getByText("GPT-6.2 Sol");
+    expect(modelLabel).toHaveStyle({ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" });
+    fireEvent.click(capsule);
+
+    const back = card.getByRole("button", { name: "返回思考深度" });
+    expect(back).toHaveAttribute("data-picker-tooltip", "返回思考深度");
+    expect(back).not.toHaveAttribute("data-tooltip");
+    expect(back).not.toHaveAttribute("title");
+  });
+
+  it("opens the effort card first and saves keyboard, track click and captured drag changes", async () => {
+    vi.stubGlobal("PointerEvent", class extends MouseEvent {
+      readonly pointerId: number;
+      constructor(type: string, init: PointerEventInit = {}) {
+        super(type, init);
+        this.pointerId = init.pointerId ?? 0;
+      }
+    });
+    const flagship = codexModel("gpt-6.2-sol", "GPT-6.2 Sol", {
+      isDefault: true,
+      capabilities: { ...native.capabilities, supportedEfforts: ["auto", "low", "medium", "high", "xhigh", "max", "auto"] },
+    });
+    const nextModel = codexModel("gpt-6.1-sol", "GPT-6.1 Sol");
+    const client = renderDraftPicker([flagship, nextModel]);
+    const picker = await screen.findByRole("button", { name: "选择模型 · GPT-6.2 Sol · 思考深度 自动" });
+    fireEvent.click(picker);
+    const slider = screen.getByRole("slider", { name: "思考深度" });
+    expect(slider).toHaveFocus();
+    expect(slider).toHaveAttribute("aria-valuemin", "0");
+    expect(slider).toHaveAttribute("aria-valuemax", "5");
+    expect(slider).toHaveAttribute("aria-valuenow", "0");
+    expect(slider.querySelector(".daily-chat-model-picker__progress")).not.toBeInTheDocument();
+    expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(slider).toHaveAttribute("aria-valuetext", "低");
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(slider).toHaveAttribute("aria-valuetext", "最高");
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    expect(slider).toHaveAttribute("aria-valuetext", "极高");
+    expect(picker).toHaveTextContent("极高");
+    fireEvent.keyDown(slider, { key: "Home" });
+    expect(slider).toHaveAttribute("aria-valuetext", "自动");
+
+    const capture = vi.fn();
+    Object.assign(slider, { setPointerCapture: capture });
+    vi.spyOn(slider.firstElementChild!, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 0, 200, 22));
+    fireEvent.pointerDown(slider, { pointerId: 1, button: 0, clientX: 180 });
+    fireEvent.pointerUp(slider, { pointerId: 1 });
+    expect(slider).toHaveAttribute("aria-valuetext", "中");
+    fireEvent.pointerMove(slider, { pointerId: 1, clientX: 300 });
+    expect(slider).toHaveAttribute("aria-valuetext", "中");
+    fireEvent.pointerDown(slider, { pointerId: 2, button: 0, clientX: 180 });
+    expect(capture).toHaveBeenLastCalledWith(2);
+    fireEvent.pointerMove(slider, { pointerId: 2, clientX: 263 });
+    expect(slider).toHaveAttribute("aria-valuetext", "极高");
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: flagship.id, effort: "xhigh" });
+    fireEvent.pointerUp(slider, { pointerId: 2 });
+    const fast = screen.getByRole("button", { name: "切换到自动档" });
+    expect(fast).toHaveAttribute("aria-disabled", "false");
+    fireEvent.click(fast);
+    expect(slider).toHaveAttribute("aria-valuetext", "自动");
+    expect(slider.querySelector(".daily-chat-model-picker__progress")).not.toBeInTheDocument();
+    const refresh = screen.getByRole("button", { name: "刷新目录" });
+    fireEvent.click(refresh);
+    expect(refresh).toHaveAttribute("aria-disabled", "true");
+    refresh.focus();
+    expect(refresh).toHaveFocus();
+    await waitFor(() => expect(client.models).toHaveBeenLastCalledWith({ refresh: true }));
+
+    fireEvent.click(screen.getByRole("button", { name: "自动 GPT-6.2 Sol" }));
+    expect(screen.getByRole("searchbox")).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "返回思考深度" }));
+    expect(screen.getByRole("slider")).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "自动 GPT-6.2 Sol" }));
+    fireEvent.click(screen.getByRole("button", { name: "GPT-6.1 Sol" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(picker).toHaveFocus();
+    expect(picker).toHaveAccessibleName("选择模型 · GPT-6.1 Sol · 思考深度 自动");
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: nextModel.id, effort: "auto" });
+    fireEvent.click(picker);
+    expect(screen.getByRole("slider")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["claude", "Claude Opus 5.5"], ["gemini", "Gemini"], ["antigravity", "Antigravity"], ["opencode", "OpenCode"],
+  ] as const)("disables fast mode for %s and omits the default suffix in the effort card", async (provider, name) => {
+    const model: DailyChatModelOption = {
+      ...native, id: `${provider}-default`, label: `${name}（默认）`, model: "", driver: provider, provider,
+      binding: { kind: "cli", provider, model: "", accountId: "system" },
+    };
+    renderDraftPicker([native, model]);
+    const picker = await screen.findByRole("button", { name: "选择模型 · GPT · 思考深度 自动" });
+    fireEvent.click(picker);
+    fireEvent.click(screen.getByRole("button", { name: "自动 GPT" }));
+    fireEvent.click(screen.getByRole("button", { name: model.label }));
+    fireEvent.click(picker);
+
+    const slider = screen.getByRole("slider", { name: "思考深度" });
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(screen.getByRole("button", { name: `高 ${name}` })).toBeInTheDocument();
+    const fast = screen.getByRole("button", { name: "仅 Codex 支持快速模式" });
+    expect(fast).toHaveAttribute("aria-disabled", "true");
+    expect(fast).toHaveAttribute("data-picker-tooltip", "仅 Codex 支持快速模式");
+    expect(fast).not.toHaveAttribute("data-tooltip");
+    expect(fast).not.toHaveAttribute("title");
+    fast.focus();
+    expect(fast).toHaveFocus();
+    fireEvent.click(fast);
+    expect(slider).toHaveAttribute("aria-valuetext", "高");
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: model.id, effort: "high" });
+  });
+
+  it("opens both model views below the trigger and flips only when the upper side has more usable space", async () => {
+    vi.stubGlobal("innerWidth", 960);
+    vi.stubGlobal("innerHeight", 680);
+    renderDraftPicker([native]);
+    const picker = await screen.findByRole("button", { name: "选择模型 · GPT · 思考深度 自动" });
+    const triggerBounds = vi.spyOn(picker, "getBoundingClientRect").mockReturnValue(new DOMRect(680, 365, 155, 32));
+    fireEvent.click(picker);
+
+    const popover = screen.getByRole("dialog", { name: "选择模型" });
+    const panelBounds = vi.spyOn(popover, "getBoundingClientRect").mockReturnValue(new DOMRect(603, 403, 232, 74));
+    fireEvent(window, new Event("resize"));
+    expect(popover).toHaveStyle({ top: "403px", bottom: "auto", right: "125px" });
+
+    panelBounds.mockReturnValue(new DOMRect(535, 403, 300, 300));
+    fireEvent.click(screen.getByRole("button", { name: "自动 GPT" }));
+    expect(popover).toHaveStyle({ top: "403px", bottom: "auto", right: "125px" });
+    expect(popover.style.getPropertyValue("--daily-chat-model-picker-available-height")).toBe("277px");
+
+    triggerBounds.mockReturnValue(new DOMRect(680, 620, 155, 32));
+    fireEvent(window, new Event("resize"));
+    expect(popover).toHaveStyle({ top: "auto", bottom: "66px", right: "125px" });
+  });
+
+  it("keeps flagship Codex models visible and finds auxiliary models through disclosure or search", async () => {
+    renderDraftPicker([
+      codexModel("codex-auto-review", "Codex Auto Review"),
+      codexModel("gpt-reserve", "GPT Reserve"),
+      codexModel("gpt-5.6-sol", "GPT-5.6 Sol"),
+      codexModel("gpt-6.2-sol", "GPT-6.2 Sol", { isDefault: true }),
+      codexModel("gpt-6.1-sol", "GPT-6.1 Sol"),
+      codexModel("gpt-6-sol", "GPT-6 Sol"),
+    ]);
+    fireEvent.click(await screen.findByRole("button", { name: /选择模型 · GPT-6.2 Sol/u }));
+    fireEvent.click(screen.getByRole("button", { name: "自动 GPT-6.2 Sol" }));
+    const codex = within(screen.getByRole("region", { name: "Codex" }));
+    expect(codex.getAllByRole("button")).toEqual(
+      ["GPT-6.2 Sol", "GPT-6.1 Sol", "GPT-6 Sol"].map((name) => codex.getByRole("button", { name })),
+    );
+    const more = screen.getByRole("button", { name: "更多模型（3）", expanded: false });
+    expect(screen.queryByRole("button", { name: "Codex Auto Review" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "GPT Reserve" })).not.toBeInTheDocument();
+    fireEvent.click(more);
+    expect(more).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Codex Auto Review" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "GPT Reserve" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "GPT-5.6 Sol" })).toBeInTheDocument();
+    fireEvent.click(more);
+
+    const search = screen.getByRole("searchbox");
+    fireEvent.change(search, { target: { value: "auto review" } });
+    expect(screen.getByRole("button", { name: "Codex Auto Review" })).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "reserve" } });
+    expect(screen.queryByRole("button", { name: /更多模型/u })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "GPT Reserve" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /选择模型 · GPT Reserve/u })).toBeInTheDocument();
+  });
+
+  it("opens the list with no selected model or with an empty effort catalog", async () => {
+    const onOpenSettings = vi.fn();
+    const client = renderDraftPicker([], onOpenSettings);
+    const picker = screen.getByRole("button", { name: "选择模型" });
+    fireEvent.click(picker);
+    expect(await screen.findByText("没有匹配的模型")).toBeInTheDocument();
+    expect(screen.getByRole("searchbox")).toHaveFocus();
+    expect(screen.queryByRole("slider")).not.toBeInTheDocument();
+    const setup = await screen.findByRole("region", { name: "需要设置" });
+    fireEvent.click(within(setup).getByRole("button", { name: "去设置" }));
+    expect(onOpenSettings).toHaveBeenCalledWith("providerAccounts");
+
+    fireEvent.click(picker);
+    client.models.mockResolvedValueOnce({
+      models: [{ ...native, capabilities: { ...native.capabilities, supportedEfforts: [] } }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新目录" }));
+    await screen.findByRole("button", { name: "选择模型 · GPT" });
+    fireEvent.click(picker);
+    fireEvent.click(picker);
+    expect(screen.getByRole("searchbox")).toHaveFocus();
+    expect(screen.queryByRole("slider")).not.toBeInTheDocument();
+  });
+
+  it("searches selectable models and shows their model-specific controls", async () => {
+    const client = renderDraftPicker([
+      native,
+      api,
+      { ...api, id: "api-ready", model: "v3", label: "DeepSeek V3", status: "ready", unavailableReason: undefined },
+      { ...native, id: "candidate", label: "Codex candidate", status: "candidate", isDefault: false },
+      { ...native, id: "unavailable", label: "Codex missing", status: "unavailable", unavailableReason: "CLI 未安装", isDefault: false },
+    ]);
+    const picker = await screen.findByRole("button", { name: /选择模型 · GPT/u });
+    fireEvent.click(picker);
+    fireEvent.click(screen.getByRole("button", { name: "自动 GPT" }));
+    expect(screen.getByRole("button", { name: "Codex candidate 登录待验证" })).toBeEnabled();
+    expect(screen.queryByRole("region", { name: "需要设置" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "去设置" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Codex missing 不可用" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "DeepSeek R1 未配置" })).not.toBeInTheDocument();
+    const search = screen.getByRole("searchbox", { name: "搜索模型或提供商" });
+    expect(search).toHaveFocus();
+    fireEvent.change(search, { target: { value: "Codex missing" } });
+    expect(screen.getByText("没有匹配的模型")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "需要设置" })).not.toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "DeepSeek" } });
+    expect(screen.queryByRole("region", { name: "Codex" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "DeepSeek V3" }));
+    expect(picker).toHaveFocus();
+    expect(picker).toHaveAccessibleName("选择模型 · DeepSeek V3");
+    expect(screen.queryByRole("dialog", { name: "选择模型" })).not.toBeInTheDocument();
+    expect(screen.getByText("API 对话 · api.example.test")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /权限/u })).not.toBeInTheDocument();
+    fireEvent.click(picker);
+    expect(screen.queryByRole("slider", { name: "思考深度" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "返回思考深度" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "DeepSeek V3", pressed: true })).toHaveTextContent("✓");
+    fireEvent.pointerDown(screen.getByRole("textbox", { name: "输入消息" }));
+    expect(screen.queryByRole("dialog", { name: "选择模型" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(client.models).toHaveBeenCalledOnce();
+  });
+
+  it("offers CLI and API setup shortcuts until a selectable model becomes available", async () => {
+    const missing: DailyChatModelOption = { ...native, status: "unavailable", unavailableReason: "CLI 未安装" };
+    const onOpenSettings = vi.fn();
+    const client = renderDraftPicker([missing, api], onOpenSettings);
+    const picker = screen.getByRole("button", { name: "选择模型" });
+    fireEvent.click(picker);
+    const setup = within(await screen.findByRole("region", { name: "需要设置" }));
+    const codex = within(setup.getByRole("region", { name: "Codex" }));
+    const deepseek = within(setup.getByRole("region", { name: "DeepSeek" }));
+    expect(codex.getByRole("button", { name: "GPT 不可用" })).toBeDisabled();
+    expect(codex.getByText("CLI 未安装")).toBeInTheDocument();
+    expect(deepseek.getByRole("button", { name: "DeepSeek R1 未配置" })).toBeDisabled();
+    expect(deepseek.getByText("缺少 API Key")).toBeInTheDocument();
+    fireEvent.click(codex.getByRole("button", { name: "去设置" }));
+    expect(onOpenSettings).toHaveBeenLastCalledWith("agentLaunch");
+
+    fireEvent.click(picker);
+    fireEvent.click(within(screen.getByRole("region", { name: "DeepSeek" })).getByRole("button", { name: "去设置" }));
+    expect(onOpenSettings).toHaveBeenLastCalledWith("providerAccounts");
+
+    fireEvent.click(picker);
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "no matching provider" } });
+    expect(screen.getByRole("button", { name: "去设置" })).toBeEnabled();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
+    client.models.mockResolvedValueOnce({ models: [{ ...native, status: "candidate" }, api] });
+    fireEvent.click(screen.getByRole("button", { name: "刷新目录" }));
+    expect(await screen.findByRole("button", { name: "GPT 登录待验证" })).toBeEnabled();
+    expect(screen.queryByRole("region", { name: "DeepSeek" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "需要设置" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "去设置" })).not.toBeInTheDocument();
+  });
+
+  it("shows the conversation binding before the catalog loads, in the composer, and preserves promoted links", async () => {
+    const target: DailyChatPromotedTarget = {
+      kind: "workspace-chat", targetId: "target", hostId: "local", cwd: "/repo", label: "项目 A", createdAt: "2026-12-01T00:00:00Z",
+    };
+    localStorage.setItem("moshi-hub.daily-chat.defaults.v1", JSON.stringify({ modelId: api.id, effort: "auto" }));
+    const client = mockClient();
+    const system: DailyChatModelOption = {
+      ...native, id: "system", label: "GPT System", binding: systemBinding, isDefault: false,
+      capabilities: { ...native.capabilities, supportedEfforts: ["medium"] },
+    };
+    let finishCatalog!: (result: DailyChatModelsResponse) => void;
+    client.models.mockReturnValueOnce(new Promise((resolve) => { finishCatalog = resolve; }));
+    const onOpenTarget = vi.fn();
+    function View() {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN"
+        summary={{ ...summary, binding: { ...systemBinding, effort: "high" }, promotedTargets: [target] }}
+        takeFocus onOpenTarget={onOpenTarget} onOpenSettings={() => {}} />;
+    }
+    render(<View />);
+    expect(screen.getByRole("heading", { name: "已有对话" })).toBeInTheDocument();
+    const picker = screen.getByRole("button", { name: "选择模型 · gpt · 思考深度 高" });
+    expect(picker.closest(".chat-composer__bar")).toBeInTheDocument();
+    expect(await screen.findByText("这是已有回复")).toBeInTheDocument();
+    await act(async () => finishCatalog({ models: [native, system] }));
+    expect(picker).toHaveAccessibleName("选择模型 · GPT System · 系统默认 · 思考深度 高");
+    expect(screen.getByRole("region", { name: "聊天" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "查看" }));
+    expect(onOpenTarget).toHaveBeenCalledWith(target);
+    expect(client.models).toHaveBeenCalledOnce();
+    expect(client.snapshot).toHaveBeenCalledOnce();
+  });
+
+  it("puts the sidebar toggle and renameable title at the start of the header and the actions at the far end", async () => {
+    const client = {
+      ...mockClient(),
+      rename: vi.fn<DailyChatClient["rename"]>().mockResolvedValue(created),
+      pin: vi.fn<DailyChatClient["pin"]>().mockResolvedValue(created),
+      delete: vi.fn<DailyChatClient["delete"]>().mockResolvedValue({ summaryVersion: 1 }),
+    };
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    vi.stubGlobal("confirm", confirm);
+    function View({ pinned = false }: { pinned?: boolean }) {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN"
+        summary={{ ...summary, binding: { ...systemBinding, model: "gpt-6.2-sol" }, permission: "read-only", pinned }}
+        sidebarToggle={<button type="button">显示侧栏</button>} onOpenSettings={() => {}} />;
+    }
+    const { rerender } = render(<View />);
+    await screen.findByText("这是已有回复");
+    const title = screen.getByRole("button", { name: "已有对话" });
+    const header = title.closest("header")!;
+    const more = within(header).getByRole("button", { name: "更多操作" });
+    expect(within(header).getAllByRole("button")).toEqual([within(header).getByRole("button", { name: "显示侧栏" }), title, more]);
+    expect(header).not.toHaveTextContent(/gpt-6\.2-sol|系统默认|只读|转入项目工作区/u);
+    expect(styles).toMatch(/\.daily-chat \.daily-chat__header\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center;/u);
+    expect(styles).toMatch(/\.daily-chat \.daily-chat__more\s*\{\s*margin-inline-start:\s*auto;/u);
+    expect(styles).toMatch(/\.hub-layout--sidebar-hidden \.daily-chat \.daily-chat__header\s*\{\s*padding-left:\s*84px;/u);
+
+    fireEvent.click(title);
+    const field = within(header).getByRole("textbox", { name: "重命名" });
+    expect(field).toHaveFocus();
+    fireEvent.keyDown(field, { key: "Escape" });
+    const openMenu = () => {
+      fireEvent.click(more);
+      return within(screen.getByRole("menu", { name: "更多操作" }));
+    };
+    const menu = openMenu();
+    expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["转入项目工作区…", "重命名", "置顶", "删除"]);
+    fireEvent.click(menu.getByRole("menuitem", { name: "转入项目工作区…" }));
+    const promote = screen.getByRole("dialog", { name: "转入项目工作区" });
+    fireEvent.click(within(promote).getByRole("button", { name: "关闭" }));
+
+    fireEvent.click(openMenu().getByRole("menuitem", { name: "重命名" }));
+    const rename = within(header).getByRole("textbox", { name: "重命名" });
+    fireEvent.change(rename, { target: { value: "新标题" } });
+    await act(async () => { fireEvent.keyDown(rename, { key: "Enter" }); });
+    expect(client.rename).toHaveBeenCalledWith({ chatId: summary.id, title: "新标题" });
+
+    fireEvent.click(openMenu().getByRole("menuitem", { name: "置顶" }));
+    await waitFor(() => expect(client.pin).toHaveBeenCalledWith({ chatId: summary.id, pinned: true }));
+    rerender(<View pinned />);
+    fireEvent.click(openMenu().getByRole("menuitem", { name: "取消置顶" }));
+    await waitFor(() => expect(client.pin).toHaveBeenLastCalledWith({ chatId: summary.id, pinned: false }));
+
+    fireEvent.click(openMenu().getByRole("menuitem", { name: "删除" }));
+    expect(confirm).toHaveBeenCalledWith("删除「已有对话」？这会删除 ELO 内的聊天记录和临时目录。Agent 的原生日志可能仍保留。");
+    expect(client.delete).not.toHaveBeenCalled();
+    fireEvent.click(openMenu().getByRole("menuitem", { name: "删除" }));
+    await waitFor(() => expect(client.delete).toHaveBeenCalledWith({ chatId: summary.id }));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("confirms the current title on Enter without requiring an edit", async () => {
+    const { rename } = await renderConversationForRename();
+
+    const editor = openRename();
+    await act(async () => { fireEvent.keyDown(editor, { key: "Enter" }); });
+
+    expect(rename).toHaveBeenCalledExactlyOnceWith({ chatId: summary.id, title: summary.title });
+    expect(screen.getByRole("heading", { name: summary.title })).toBeInTheDocument();
+  });
+
+  it("closes an untouched title on blur and discards an edited title on Escape", async () => {
+    const { rename } = await renderConversationForRename();
+
+    fireEvent.blur(openRename());
+    expect(screen.getByRole("heading", { name: summary.title })).toBeInTheDocument();
+    expect(rename).not.toHaveBeenCalled();
+
+    const editor = openRename();
+    fireEvent.change(editor, { target: { value: "手动改名" } });
+    fireEvent.keyDown(editor, { key: "Escape" });
+    expect(screen.getByRole("heading", { name: summary.title })).toBeInTheDocument();
+    expect(rename).not.toHaveBeenCalled();
+  });
+
+  it("reflects summary title patches without saving an untouched editor on blur", async () => {
+    const { rename, pushPatch } = await renderConversationForRename();
+
+    pushPatch(2, "更新后的标题");
+    expect(screen.getByRole("heading", { name: "更新后的标题" })).toBeInTheDocument();
+
+    const editor = openRename("更新后的标题");
+    pushPatch(3, "AI 标题");
+    expect(editor).toHaveValue("更新后的标题");
+    fireEvent.blur(editor);
+
+    expect(rename).not.toHaveBeenCalled();
+    expect(screen.getByRole("heading", { name: "AI 标题" })).toBeInTheDocument();
+  });
+
+  it("dismisses the header actions on outside pointer interaction, Escape, scroll, and resize", async () => {
+    const client = mockClient();
+    function View() {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="en" summary={summary} onOpenSettings={() => {}} />;
+    }
+    const { container } = render(<View />);
+    await screen.findByText("这是已有回复");
+    const more = screen.getByRole("button", { name: "More actions" });
+    const transcript = container.querySelector(".chat-view__scroll")!;
+
+    fireEvent.click(more);
+    const first = screen.getByRole("menuitem", { name: "Move to project workspace…" });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    const rename = screen.getByRole("menuitem", { name: "Rename" });
+    expect(rename).toHaveFocus();
+    fireEvent.keyDown(rename, { key: "Escape" });
+    expect(more).toHaveFocus();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    fireEvent.click(more);
+    fireEvent.pointerDown(screen.getByRole("textbox"));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    fireEvent.click(more);
+    fireEvent.scroll(transcript);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    fireEvent.click(more);
+    fireEvent(window, new Event("resize"));
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("sends the conversation's selected model and thinking effort and disables the picker while a turn runs", async () => {
+    const alternate = codexModel("gpt-6.2-sol", "GPT-6.2 Sol", {
+      binding: { ...systemBinding, model: "gpt-6.2-sol" },
+      capabilities: { ...native.capabilities, supportedEfforts: ["medium", "high"] },
+    });
+    let pushSnapshot!: (patch: DailyChatSnapshotPatch) => void;
+    let acceptSend!: (result: DailyChatCreateAndSendResponse) => void;
+    const client = {
+      ...mockClient([native, alternate]),
+      send: vi.fn<DailyChatClient["send"]>().mockReturnValue(new Promise((resolve) => { acceptSend = resolve; })),
+      onDailyChatSnapshotPatch(listener: (patch: DailyChatSnapshotPatch) => void) {
+        pushSnapshot = listener;
+        return () => {};
+      },
+    };
+    function View({ visible = true }: { visible?: boolean }) {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={summary} visible={visible} onOpenSettings={() => {}} />;
+    }
+    const { rerender } = render(<View visible={false} />);
+    expect(client.models).not.toHaveBeenCalled();
+    rerender(<View />);
+    const picker = await screen.findByRole("button", { name: "选择模型 · GPT · 工作账号 · 思考深度 自动" });
+    vi.spyOn(picker, "getBoundingClientRect").mockReturnValue(new DOMRect(400, window.innerHeight - 36, 155, 32));
+    fireEvent.click(picker);
+    expect(screen.getByRole("dialog", { name: "选择模型" })).toHaveStyle({ top: "auto", bottom: "42px" });
+    fireEvent.click(screen.getByRole("button", { name: "自动 GPT" }));
+    fireEvent.click(screen.getByRole("button", { name: "GPT-6.2 Sol 系统默认" }));
+    expect(picker).toHaveAccessibleName("选择模型 · GPT-6.2 Sol · 系统默认 · 思考深度 自动");
+    fireEvent.click(picker);
+    const slider = screen.getByRole("slider", { name: "思考深度" });
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(slider).toHaveAttribute("aria-valuetext", "中");
+    fireEvent.keyDown(slider, { key: "Escape" });
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: alternate.id, effort: "medium" });
+
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "下一条消息" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    expect(picker).toBeDisabled();
+    await waitFor(() => expect(client.send).toHaveBeenCalledWith({
+      chatId: summary.id, clientMessageId: expect.any(String), text: "下一条消息",
+      binding: { ...alternate.binding, effort: "medium" },
+    }));
+    expect(client.snapshot).toHaveBeenCalledOnce();
+
+    act(() => pushSnapshot({ chatId: summary.id, snapshotVersion: 2, head: { agent: "codex", status: "working" } }));
+    await act(async () => acceptSend(created));
+    expect(picker).toBeDisabled();
+    act(() => pushSnapshot({ chatId: summary.id, snapshotVersion: 3, head: { agent: "codex", status: "idle" } }));
+    expect(picker).toBeEnabled();
+    rerender(<View visible={false} />);
+    expect(picker).toBeDisabled();
+  });
+
+  it("clears the inner keyboard focus ring in both composers and keeps the outer focus border", () => {
+    expect(styles).toMatch(/\.daily-chat \.chat-composer textarea:focus-visible,\s*\.daily-chat \.daily-chat-draft__composer > textarea:focus-visible\s*\{\s*outline:\s*none;\s*box-shadow:\s*none;/u);
+    expect(styles).toMatch(/\.daily-chat \.chat-composer:focus-within,\s*\.daily-chat \.new-session__composer:focus-within\s*\{\s*border-color:[^;}]+;/u);
+  });
+});

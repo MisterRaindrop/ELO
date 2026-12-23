@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"33333333-3333-4333-8333-333333333333","cwd":"/srv/中文","timestamp":"2026-11-08T09:00:00.000Z","message":{"role":"user","content":"数据库连接池满了怎么办"}}
+{"type":"assistant","sessionId":"33333333-3333-4333-8333-333333333333","cwd":"/srv/中文","timestamp":"2026-11-08T09:00:20.000Z","message":{"role":"assistant","content":[{"type":"text","text":"可以先把连接池上限调大，再查慢查询。"}]}}

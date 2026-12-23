@@ -1,0 +1,21 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`QwenRuntimeSettings > keeps the original Chinese external and managed copy > external zh 1`] = `
+"本地语音服务未连接▾本地语音（已有服务）连接本机自行运行的 Qwen 服务，不随应用启停 · 127.0.0.1:8768使用中连接你自己在本机运行的兼容 Qwen 语音服务（ELO 不会启动或停止它）。语音输入仍需 LiveKit 服务。外部服务端口127.0.0.1:保存端口检查连接▸ELO 内置部署由 ELO 独立部署并托管启停全套本地语音 · 127.0.0.1:8768切换使用
+本地语音服务  
+语音服务部署方式  
+连接已有服务  
+外部服务端口  
+ELO 部署  "
+`;
+
+exports[`QwenRuntimeSettings > keeps the original Chinese external and managed copy > managed zh 1`] = `
+"本地语音服务未连接▾本地语音（已有服务）连接本机自行运行的 Qwen 服务，不随应用启停 · 127.0.0.1:8768切换使用连接你自己在本机运行的兼容 Qwen 语音服务（ELO 不会启动或停止它）。语音输入仍需 LiveKit 服务。外部服务端口127.0.0.1:保存端口检查连接▾ELO 内置部署由 ELO 独立部署并托管启停全套本地语音 · 127.0.0.1:8768使用中由 ELO 在应用数据目录内独立安装并托管运行 Qwen 语音输出、语音识别与本地模型；如端口与本机已有服务冲突，可在下方修改端口。内置服务端口127.0.0.1:保存端口Qwen 尚未安装在下面一起部署一键装好语音输出、语音识别和本地模型，不需要提前安装任何软件。需要网络；文件都放在 ELO 自己的数据目录里。Qwen 语音输出约 5 GB待下载语音识别环境约 1.4 GB待下载Whisper 识别模型1.6 GB待下载Ollama181 MB待下载本地模型 qwen3.8:latest约 18 GB待下载同时下载本地模型 qwen3.8:latest（用于识别纠错和本地回复，最大的一项）一键部署本地语音
+本地语音服务  
+语音服务部署方式  
+连接已有服务  
+外部服务端口  
+ELO 部署  
+内置服务端口  
+本地语音部署  "
+`;

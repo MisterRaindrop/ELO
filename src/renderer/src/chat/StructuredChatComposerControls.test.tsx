@@ -1,0 +1,297 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BrainModelOption } from "../../../shared/bot-contracts";
+import type { ChatFeed, ChatSnapshot } from "./chat-feed";
+import { ChatView } from "./ChatView";
+import { StructuredChatComposerControls, TerminalChatComposerControls } from "./StructuredChatComposerControls";
+
+afterEach(cleanup);
+
+function makeFeed(initial: ChatSnapshot) {
+  let snapshot = initial;
+  const listeners = new Set<(snap: ChatSnapshot) => void>();
+  const send = vi.fn().mockResolvedValue(undefined);
+  const setOptions = vi.fn().mockImplementation(async (opts: { model?: string; effort?: ChatSnapshot["effort"] }) => {
+    snapshot = {
+      ...snapshot,
+      ...(opts.model ? { model: opts.model } : {}),
+      ...(opts.effort ? { effort: opts.effort } : {}),
+    };
+    for (const listener of listeners) listener(snapshot);
+    return { model: snapshot.model, effort: snapshot.effort };
+  });
+  const reconnect = vi.fn().mockResolvedValue(undefined);
+  const feed: ChatFeed = {
+    draftKey: `structured:test-${Math.random().toString(36).slice(2)}`,
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener);
+      listener(snapshot);
+      return () => { listeners.delete(listener); };
+    },
+    loadEarlier: async () => undefined,
+    send,
+    answer: async () => undefined,
+    stop: async () => undefined,
+    setOptions,
+    reconnect,
+    dispose: () => undefined,
+  };
+  return { feed, send, setOptions, reconnect };
+}
+
+const DISCOVERED_MODELS: BrainModelOption[] = [
+  { provider: "codex", id: "gpt-5.4", label: "GPT-5.4", isDefault: true, supportedEfforts: ["low", "medium", "high", "xhigh"] },
+  { provider: "codex", id: "gpt-5.4-mini", label: "GPT-5.4 Mini", supportedEfforts: ["low", "medium", "high"] },
+];
+
+describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
+  it("keeps the live model name in the button and puts the pending notice in the tooltip", () => {
+    const label = "Orchestrator (Claude Sonnet 4.6)";
+    const { feed } = makeFeed({
+      agent: "antigravity", model: "orchestrator", effort: "high", status: "idle", events: [], hasEarlier: false,
+      liveOptions: { models: [{ id: "orchestrator", label }] },
+      optionState: { model: "next_turn" },
+    });
+    render(
+      <StructuredChatComposerControls
+        chat={{ id: "chat-2", hostId: "local", cwd: "/repo", agent: "antigravity" }}
+        feed={feed}
+        language="zh-CN"
+      />,
+    );
+    const model = screen.getByRole("button", { name: "选择模型或切换 Agent" });
+    expect(model.textContent).toBe(label);
+    expect(model.title).toBe(`${label} · 下轮生效`);
+    expect(screen.getByRole("button", { name: "选择思考深度" }).title).not.toContain("下轮生效");
+  });
+
+  it("keeps terminal model information read-only and gives terminal chat the same attachment menu", () => {
+    const { feed } = makeFeed({ agent: "codex", model: "gpt-5.4", status: "idle", events: [], hasEarlier: false });
+    const onOpenTerminal = vi.fn();
+    render(
+      <ChatView feed={feed} language="en" composerControls={
+        <TerminalChatComposerControls feed={feed} language="en" onOpenTerminal={onOpenTerminal} />
+      } />,
+    );
+    expect(screen.getByText("Codex · gpt-5.4").closest("button")).toBeNull();
+    const add = screen.getByRole("button", { name: "Attachments and tools" });
+    fireEvent.click(add);
+    expect(screen.getByRole("button", { name: "Capture Frontmost Window" })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("button", { name: "Attach image" }), { key: "Escape" });
+    expect(add.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "Show terminal" }));
+    expect(onOpenTerminal).toHaveBeenCalledOnce();
+  });
+
+  it("switches same-agent model & effort live and commits cross-agent switch on send", async () => {
+    const { feed, send, setOptions } = makeFeed({
+      agent: "codex",
+      model: "gpt-5.4",
+      effort: "medium",
+      permission: "auto",
+      status: "idle",
+      events: [
+        { id: "e1", kind: "user", text: "Hello world" },
+        { id: "e2", kind: "assistant", text: "Ready to help with needle-token." },
+      ],
+      hasEarlier: false,
+      plan: [
+        { id: "p1", title: "Analyze files", status: "completed" },
+        { id: "p2", title: "Run verification", status: "in_progress" },
+      ],
+      availableCommands: [
+        { name: "compact", description: "Compact context" },
+      ],
+    });
+
+    const onSearchFiles = vi.fn().mockResolvedValue({
+      files: [{ path: "/repo/src/index.ts", relativePath: "src/index.ts", name: "index.ts" }],
+    });
+
+    render(
+      <ChatView
+        feed={feed}
+        language="zh-CN"
+        cwd="/repo"
+        onSearchFiles={onSearchFiles}
+        composerControls={
+          <StructuredChatComposerControls
+            chat={{
+              id: "chat-1",
+              hostId: "local",
+              cwd: "/repo",
+              agent: "codex",
+              model: "gpt-5.4",
+              effort: "medium",
+              permission: "auto",
+            }}
+            feed={feed}
+            language="zh-CN"
+            discoveredModels={DISCOVERED_MODELS}
+            installedAgents={["codex", "antigravity", "gemini"]}
+            gitBranch="feat/terminal-chat"
+          />
+        }
+      />,
+    );
+
+    // Plan dock and branch pill are visible.
+    expect(screen.getByText("计划进度 1/2")).toBeTruthy();
+    expect(screen.getByText("⎇ feat/terminal-chat")).toBeTruthy();
+
+    // Same-agent live model switch calls feed.setOptions.
+    fireEvent.click(screen.getByRole("button", { name: "选择模型或切换 Agent" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /GPT-5\.4 Mini/ }));
+    await waitFor(() => expect(setOptions).toHaveBeenCalledWith({ model: "gpt-5.4-mini" }));
+
+    // Same-agent live effort switch calls feed.setOptions.
+    fireEvent.click(screen.getByRole("button", { name: "选择思考深度" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "高" }));
+    await waitFor(() => expect(setOptions).toHaveBeenCalledWith({ effort: "high" }));
+
+    // Cross-agent selection updates the model button & placeholder directly without an extra badge, then commits on send!
+    fireEvent.click(screen.getByRole("button", { name: "选择模型或切换 Agent" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Gemini 3 Pro Preview/ }));
+    expect(screen.getByRole("button", { name: "选择模型或切换 Agent" }).textContent).toContain("Gemini 3 Pro Preview");
+    expect(screen.getByPlaceholderText("给 Gemini 发消息")).toBeTruthy();
+
+    // Slash menu shows dynamic ACP/provider commands.
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "/comp" } });
+    expect(screen.getByRole("option", { name: /\/compact/ })).toBeTruthy();
+
+    // Mention menu searches workspace files on @query.
+    fireEvent.change(box, { target: { value: "Review @ind" } });
+    await waitFor(() => expect(onSearchFiles).toHaveBeenCalledWith("ind"));
+    const fileOption = await screen.findByRole("option", { name: /index\.ts/ });
+    fireEvent.mouseDown(fileOption);
+    expect((box as HTMLTextAreaElement).value).toBe("Review @src/index.ts ");
+
+    // Sending submits with the staged cross-agent target!
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0]?.[0]).toBe("Review @src/index.ts ");
+    expect(send.mock.calls[0]?.[2]).toMatchObject({
+      target: { agent: "gemini", model: "gemini-3-pro-preview" },
+    });
+
+    // Cmd+F opens in-chat Find bar and finds matching event.
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    const findInput = screen.getByPlaceholderText("在对话中查找…");
+    fireEvent.change(findInput, { target: { value: "needle-token" } });
+    expect(screen.getByText("1 / 1")).toBeTruthy();
+  });
+
+  it("does not promote a terminal when reselecting its current model or effort", () => {
+    const { feed } = makeFeed({ agent: "codex", model: "gpt-5.4", effort: "high", status: "idle", events: [], hasEarlier: false });
+    const onSwitchOptions = vi.fn();
+    render(
+      <TerminalChatComposerControls
+        feed={feed}
+        language="zh-CN"
+        onOpenTerminal={vi.fn()}
+        onSwitchOptions={onSwitchOptions}
+        discoveredModels={DISCOVERED_MODELS}
+        installedAgents={["codex"]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "选择模型或切换 Agent" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "GPT-5.4" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择思考深度" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "高" }));
+    expect(onSwitchOptions).not.toHaveBeenCalled();
+  });
+
+  it("renders Bot-aligned interactive model, effort, and permission controls for Terminal-backed Chat", async () => {
+    const { feed } = makeFeed({
+      agent: "antigravity",
+      model: "gemini-4-neon-high",
+      status: "idle",
+      events: [],
+      hasEarlier: false,
+    });
+    // TerminalChatFeed has no setPermission or setOptions
+    const terminalFeed: ChatFeed = {
+      draftKey: feed.draftKey,
+      getSnapshot: feed.getSnapshot,
+      subscribe: feed.subscribe,
+      loadEarlier: feed.loadEarlier,
+      send: feed.send,
+      answer: feed.answer,
+      stop: feed.stop,
+      dispose: feed.dispose,
+    };
+    const onSwitchOptions = vi.fn(async () => undefined);
+    const onPermissionChange = vi.fn(async () => undefined);
+
+    render(
+      <ChatView
+        feed={terminalFeed}
+        language="zh-CN"
+        onPermissionChange={onPermissionChange}
+        composerControls={
+          <TerminalChatComposerControls
+            feed={terminalFeed}
+            language="zh-CN"
+            onOpenTerminal={vi.fn()}
+            onSwitchOptions={onSwitchOptions}
+            discoveredModels={DISCOVERED_MODELS}
+            installedAgents={["antigravity", "codex"]}
+          />
+        }
+      />,
+    );
+
+    // No clunky "切到终端" button in the toolbar; matches Bot layout with permission + model + effort!
+    expect(screen.queryByRole("button", { name: "切到终端" })).toBeNull();
+
+    // Selecting permission promotes to Structured Chat with that permission.
+    fireEvent.click(screen.getByRole("button", { name: /权限模式/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /完全访问/ }));
+    await waitFor(() => expect(onPermissionChange).toHaveBeenCalledWith("full"));
+
+    // Selecting another agent's model promotes to Structured Chat with that agent + model.
+    fireEvent.click(screen.getByRole("button", { name: "选择模型或切换 Agent" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /GPT-5\.4 Mini/ }));
+    await waitFor(() => expect(onSwitchOptions).toHaveBeenCalledWith({
+      targetAgentType: "codex",
+      model: "gpt-5.4-mini",
+    }));
+
+    // Selecting thinking depth promotes with the chosen effort.
+    fireEvent.click(screen.getByRole("button", { name: "选择思考深度" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "高" }));
+    await waitFor(() => expect(onSwitchOptions).toHaveBeenCalledWith({
+      targetAgentType: "antigravity",
+      model: "gemini-4-neon-high",
+      effort: "high",
+    }));
+  });
+
+  it("caches model options, installed agents, and git branch across remounts on the same window bridge", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === "bot:model-options") return DISCOVERED_MODELS;
+      if (channel === "agent-catalog:detect") return { hostId: "h1", installed: ["codex", "antigravity"] };
+      if (channel === "remote:git:inspect") return { branch: "main", repositoryPath: "/repo", changes: [] };
+      return undefined;
+    });
+    const prevMoshi = (window as unknown as { moshi?: unknown }).moshi;
+    Object.defineProperty(window, "moshi", { configurable: true, value: { invoke } });
+    try {
+      const chat = { id: "c-cache", hostId: "h1", cwd: "/repo", agent: "codex" as const, model: "gpt-5.4" };
+      const { feed } = makeFeed({ agent: "codex", model: "gpt-5.4", status: "idle", events: [], hasEarlier: false });
+      const first = render(<StructuredChatComposerControls chat={chat} feed={feed} language="zh-CN" />);
+      await waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
+      first.unmount();
+
+      // Remounting another composer for the same host/cwd should reuse cached data without re-invoking IPC.
+      render(<StructuredChatComposerControls chat={chat} feed={feed} language="zh-CN" />);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(invoke).toHaveBeenCalledTimes(3);
+    } finally {
+      Object.defineProperty(window, "moshi", { configurable: true, value: prevMoshi });
+    }
+  });
+});

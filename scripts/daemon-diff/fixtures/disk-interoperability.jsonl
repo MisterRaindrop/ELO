@@ -1,0 +1,14 @@
+{"op":"resize","cols":18,"rows":4}
+{"op":"feed","bytesBase64":"YmVmb3JlDQobXTc7ZmlsZTovLy90bXAvZnJvbS1kaXNrBxtbPzIwMDRoG1szODs1Ow=="}
+{"op":"checkpoint","dir":"first"}
+{"op":"feed","bytesBase64":"MTU1bWFmdGVyG1swbRtdNzUwMTs/BxtdNTI7YztXQT09Bw=="}
+{"op":"resize","cols":22,"rows":5}
+{"op":"feed","bytesBase64":"DQp0YWls"}
+{"op":"restoreFromDisk","dir":"first","exactLog":true}
+{"op":"restoreFromDisk","dir":"first","exactLog":false}
+{"op":"checkpoint","dir":"second"}
+{"op":"feed","bytesBase64":"IQ=="}
+{"op":"tearLog","dir":"second"}
+{"op":"restoreFromDisk","dir":"second","exactLog":true}
+{"op":"restoreFromDisk","dir":"second","exactLog":false}
+{"op":"attach","clientId":"c2"}

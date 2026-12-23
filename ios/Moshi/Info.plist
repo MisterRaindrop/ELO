@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Without this key iPhone apps are capped at 60 Hz; ProMotion devices adapt up to 120 Hz. -->
+    <key>CADisableMinimumFrameDurationOnPhone</key>
+    <true/>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
+    <!-- Required for AVPictureInPictureController sample-buffer live previews. Validate in TestFlight review. -->
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+    </array>
+    <key>MoshiURLScheme</key>
+    <string>$(MOSHI_URL_SCHEME)</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict><key>CFBundleURLSchemes</key><array><string>$(MOSHI_URL_SCHEME)</string><string>elo</string></array></dict></array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoadsInWebContent</key>
+        <true/>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Scan the one-time pairing QR code shown in ELO on your Mac.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Record while you hold to speak so ELO can turn your speech into text for a Bot or terminal input.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Use your iPhone's on-device speech recognition to turn speech into text when you choose offline recognition.</string>
+    <key>NSFaceIDUsageDescription</key>
+    <string>Unlock ELO and confirm sensitive remote approvals with Face ID.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Show your recent screenshots and photos so you can send them to a terminal.</string>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+</dict>
+</plist>

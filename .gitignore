@@ -1,0 +1,47 @@
+node_modules
+.v4-runtime/
+out/
+dist/
+/target/
+coverage/
+.vite-cache/
+release/
+build/runtime/
+services/**/.venv/
+services/livekit-voice/__pycache__/
+services/qwen-voice/__pycache__/
+services/livekit-voice/hf-cache/
+services/livekit-voice/models/
+services/livekit-voice/speaker-data/
+.DS_Store
+*.log
+/build/mobile-pairing-qr
+
+# Validation logs agents keep while they work
+.test-logs/
+
+# Local credentials and signing material
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.p8
+*.pfx
+*.key
+*.mobileprovision
+
+# Local databases and journals
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+
+# Editor settings and swap files
+.vscode/
+.idea/
+*.swp
+
+/reports/
+/test-results/
+crates/*/bindings/

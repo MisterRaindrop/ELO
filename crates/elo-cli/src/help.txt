@@ -1,0 +1,54 @@
+ELO Autopilot CLI
+
+Usage:
+  elo [--json] <command> [options]
+  moshi [--json] <command> [options]
+
+Standalone project commands:
+  init [--force]                 Create elo.yaml in the current repository.
+  validate [path] [--json]       Validate the nearest contract, a file or a directory.
+  doctor [--json]                Check the runtime, Git, agent CLIs, sandbox and contract.
+  diagnose [--out <file>]        Print or save a redacted report (.md or .json).
+  run --headless [path] [--json] Run the contract's verification commands.
+
+Commands:
+  status [--json]
+      Inspect current Autopilot run, project, worktree, budgets, and sub-workers.
+
+  worker spawn --prompt <text> [--backend <id>] [--read-only] [--worktree] [--json]
+      Spawn a governed sub-worker under the active run.
+
+  worker wait <workerId> [--timeout <sec>] [--json]
+      Wait for a sub-worker to finish and return its structured result.
+
+  ask --title <text> --question <text> [--option <opt>]... [--no-custom] [--json]
+      Raise a blocking Decision Gate (Desktop + iPhone) and wait for an answer.
+
+  verify [--command <cmd>]... [--json]
+      Run Core's independent verification runner and return structured results.
+
+  finding add --title <text> --severity <high|medium|low> --evidence <text>
+              [--file <path>] [--line <n>] [--reproduced] [--json]
+      Record an evidence-backed audit finding on the active run.
+
+  browser open <url> [--json]
+      Open a URL in the task's Embedded Browser.
+
+  browser inspect [--json]
+      Fetch captured DOM / CSS / Design Mode context from the Embedded Browser.
+
+  browser screenshot [--json]
+      Capture a screenshot from the Embedded Browser.
+
+  skills get moshi-cli [--json]
+      Print the bundled moshi-cli Agent Skill guide (SKILL.md).
+
+Global Options:
+  --json          Output strict JSON envelope ({ ok: true, result } | { ok: false, error })
+  -h, --help      Show this help message
+  --version       Show the CLI version
+
+Environment:
+  MOSHI_API_URL   Local or SSH-forwarded ELO ControlServer base URL
+  MOSHI_RUN_TOKEN Per-run scoped bearer token
+  MOSHI_RUN_ID    Active Autopilot run ID (informational)
