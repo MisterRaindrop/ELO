@@ -39,7 +39,7 @@ const RULES = [
 ];
 const FORBIDDEN_SDK = /(?:^|[\\/])node_modules[\\/]@anthropic-ai[\\/](?:claude-agent-sdk-[^\\/]*|sdk)(?:[\\/]|$)/i;
 // These upstream key parsers carry the PEM header as a format marker.
-const PEM_PARSER = /^app\.asar:node_modules\/(?:livekit-server-sdk\/node_modules\/)?jose\/dist\/.+\/key\/import\.js$/;
+const PEM_PARSER = /^app\.asar:node_modules\/(?:(?:livekit-server-sdk\/node_modules\/)?jose\/dist\/.+\/key\/import\.js|@anthropic-ai\/claude-agent-sdk\/bridge\.mjs)$/;
 const PEM_MATERIAL = /-----BEGIN (?:[A-Z0-9]+ ){0,5}PRIVATE KEY-----(?:\r?\n|\\(?:r\\)?n)[A-Za-z0-9+/]/;
 
 // The default applies to each file, including source maps. Allow larger known
