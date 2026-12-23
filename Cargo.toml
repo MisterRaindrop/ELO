@@ -50,7 +50,7 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-snow = "0.9"
+snow = "0.10"
 subtle = "2.6"
 tempfile = "3"
 thiserror = "2"
