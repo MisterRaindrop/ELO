@@ -41,10 +41,14 @@ function coreVersion() {
 
 function tarEntriesSync(bytes) {
   if (typeof tar.entriesSync === "function") {
-    return [...tar.entriesSync(bytes, { strict: true })].map((entry) => ({
-      path: entry.path, type: entry.type, mode: entry.mode, mtime: entry.mtime,
-      bytes: Buffer.from(entry.bytes()),
-    }));
+    const entries = [];
+    for (const entry of tar.entriesSync(bytes, { strict: true })) {
+      entries.push({
+        path: entry.path, type: entry.type, mode: entry.mode, mtime: entry.mtime,
+        bytes: Buffer.from(entry.bytes()),
+      });
+    }
+    return entries;
   }
   const entries = [];
   let failure;

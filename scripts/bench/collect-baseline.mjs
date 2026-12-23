@@ -15,7 +15,7 @@ import { parseTrace120Hz } from "./trace-120hz.mjs";
 export { compareBaselines } from "./compare-baselines.mjs";
 
 const exec = promisify(execFile);
-const requiredAncestor = "fe6628fc9d4758d8e86aeaf0245c6623933fe7d0";
+const requiredAncestor = "23edb88db919ce2695abb95eeb7370a2d477be59";
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const modes = new Set(["package", "memory", "trace", "all"]);
 const scenarioFields = {

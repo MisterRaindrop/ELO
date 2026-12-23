@@ -106,7 +106,7 @@ console.log(JSON.stringify(compareBaselines(before, after), null, 2));
 差值方向为 after − before。错过率差值单位为百分点，Trace 同时对比更新机会数。内存比较包含同阶段各轮合计的中位数，以及每阶段、每种进程角色的最大单进程峰值。报告列出环境或场景字段的差异及缺测。
 
 ```bash
-git merge-base --is-ancestor fe6628fc9d4758d8e86aeaf0245c6623933fe7d0 HEAD
+git merge-base --is-ancestor 23edb88db919ce2695abb95eeb7370a2d477be59 HEAD
 npx vitest run scripts/bench/bench.test.mjs
 npm run typecheck
 ```
