@@ -255,7 +255,7 @@ it("keeps Claude, Cursor, OpenCode, and Antigravity idle when disabled while all
   expect(fetchFn).not.toHaveBeenCalled();
   expect(execFile).not.toHaveBeenCalled();
   expect(querySqliteReadOnly).not.toHaveBeenCalled();
-  expect(resolveCliBinary.mock.calls.every(([name]) => name === "codex")).toBe(true);
+  expect(vi.mocked(resolveCliBinary).mock.calls.every(([name]) => name === "codex")).toBe(true);
 });
 
 it.each([
