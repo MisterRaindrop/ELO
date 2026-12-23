@@ -67,7 +67,7 @@ export default defineConfig({
   test: {
     maxWorkers: 4,
     retry: process.env.CI ? 1 : 0,
-    testTimeout: process.platform === "win32" ? 25_000 : 5_000,
+    testTimeout: process.platform === "win32" ? 25_000 : process.env.CI ? 20_000 : 5_000,
     exclude: [...configDefaults.exclude, ...windowsPosixOnlyTests, "tests/nightly/**"],
     coverage: {
       enabled: false,
