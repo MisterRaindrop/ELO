@@ -29,6 +29,21 @@
 
 **ELO**（原 Moshi Hub）是一个开源的 **Agentic Development Environment（ADE，面向编程 Agent 的开发环境）**，让你在代码旁并行运行、隔离并审阅 AI 编程 Agent——支持 macOS 本机与 Linux SSH 持久会话。
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/preview-light.png" />
+    <img src="docs/assets/preview-dark.png" alt="ELO 桌面工作台 — 多主机 Agent 启动界面" width="100%" />
+  </picture>
+</p>
+
+<details>
+  <summary><strong>展开查看交互演示动图（GIF）</strong></summary>
+  <p align="center">
+    <img src="docs/assets/demo.gif" alt="ELO 桌面交互演示 — 多主机启动台、命令面板与明暗主题切换" width="100%" />
+  </p>
+</details>
+
 ## 为什么选择 ELO？
 
 1. **持久化本机与 SSH Daemon** — 终端 PTY 与滚动历史托管在独立 daemon 中：本机走认证 Unix Socket，远端支持 `SSH + tmux`、受管 Node.js 包或零宿主依赖的静态 Rust/musl daemon。关闭应用、切换网络或升级版本后，Agent 会话持续运行并无损重连。
@@ -40,7 +55,15 @@
 
 ### 安装官方 macOS 发布版
 
-前往 [GitHub Releases](https://github.com/MisterRaindrop/ELO/releases) 下载经过 Developer ID 签名与 Apple 公证的 Apple Silicon（`arm64`，macOS 13+）DMG 安装包，打开后将 **ELO** 拖入**应用程序**即可。
+**方式一：Homebrew 一键安装（Apple Silicon，macOS 13+）**
+
+```sh
+brew install --cask misterraindrop/tap/elo
+```
+
+**方式二：直接下载 DMG 安装包**
+
+前往 [GitHub Releases](https://github.com/MisterRaindrop/ELO/releases) 下载经过 Developer ID 签名与 Apple 公证的 Apple Silicon（`arm64`）DMG 安装包，打开后将 **ELO** 拖入**应用程序**即可。
 
 如需使用 `codesign` 和 `spctl` 校验应用签名与公证状态，见[快速上手](docs/zh-CN/getting-started.md)。
 
@@ -58,7 +81,7 @@ npm run dev
 
 ### 分发模板与远端终端
 
-- **分发模板：** Homebrew Cask、Nix、AUR 与 WinGet 的社区打包模板位于 [`packaging/`](packaging/)，打包或发布前请先阅读 [`packaging/README.md`](packaging/README.md)。Nix flake 同时提供贡献者开发环境（`nix develop path:./packaging/nix --no-write-lock-file`）。
+- **包管理器与分发模板：** macOS 安装包已发布至官方 [`MisterRaindrop/homebrew-tap`](https://github.com/MisterRaindrop/homebrew-tap)（`packaging/homebrew/elo.rb`）。Nix、AUR 与 WinGet 的社区模板位于 [`packaging/`](packaging/)，详见 [`packaging/README.md`](packaging/README.md)。Nix flake 同时提供贡献者开发环境（`nix develop path:./packaging/nix --no-write-lock-file`）。
 - **Linux SSH 远端主机：** 支持 **SSH + tmux**、默认的**受管 Linux Node.js daemon**（需 `glibc >= 2.28`），以及可选的静态 **Rust/musl daemon**（以 `MOSHI_REMOTE_DAEMON_ENGINE=rust` 启动，无需宿主机提供 glibc 或 Node.js）。详见[平台支持](docs/zh-CN/platforms.md)。
 
 ## 核心能力与成熟度

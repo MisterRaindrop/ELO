@@ -4,7 +4,15 @@
 
 ## Install and verify the official release
 
-1. On an Apple Silicon Mac running macOS 13 or later, download the arm64 DMG from [GitHub Releases](https://github.com/MisterRaindrop/ELO/releases).
+On an Apple Silicon Mac running macOS 13 or later, install with Homebrew:
+
+```sh
+brew install --cask misterraindrop/tap/elo
+```
+
+Or install manually from GitHub Releases:
+
+1. Download the arm64 DMG from [GitHub Releases](https://github.com/MisterRaindrop/ELO/releases).
 2. Open the DMG, drag **ELO** to **Applications**, then eject the disk image.
 3. To inspect the installed app, run the following commands in Terminal. Check that Gatekeeper accepts the app as Notarized Developer ID and that the displayed signing authority is Developer ID Application. If verification fails, download a fresh copy from the official release page before opening it.
 

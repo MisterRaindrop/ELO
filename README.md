@@ -29,6 +29,21 @@
 
 **ELO** *(formerly Moshi Hub)* is an open-source **Agentic Development Environment (ADE)** for running, isolating, and reviewing AI coding agents alongside your code — locally on macOS and persistently over SSH.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/preview-light.png" />
+    <img src="docs/assets/preview-dark.png" alt="ELO Desktop Workspace — Multi-Host Agent Launcher" width="100%" />
+  </picture>
+</p>
+
+<details>
+  <summary><strong>Watch interactive UI walkthrough (GIF)</strong></summary>
+  <p align="center">
+    <img src="docs/assets/demo.gif" alt="ELO Interactive Walkthrough — Multi-Host Launcher, Command Palette, and Dark/Light Themes" width="100%" />
+  </p>
+</details>
+
 ## Why ELO?
 
 1. **Persistent Local & SSH Daemons** — Terminal PTYs and scrollback live in a managed local daemon (authenticated Unix sockets) or on remote Linux hosts (`SSH + tmux`, managed Node bundle, or zero-dependency static Rust/musl daemon). Close the app, switch networks, or upgrade — your agents keep running and reattach without losing state.
@@ -40,7 +55,15 @@
 
 ### Install the official macOS release
 
-Download the Developer ID-signed and Apple-notarized Apple Silicon (`arm64`) DMG for macOS 13+ from [GitHub Releases](https://github.com/MisterRaindrop/ELO/releases), open it, and drag **ELO** into **Applications**.
+**Option 1 — Homebrew (Apple Silicon, macOS 13+):**
+
+```sh
+brew install --cask misterraindrop/tap/elo
+```
+
+**Option 2 — Direct DMG download:**
+
+Download the Developer ID-signed and Apple-notarized Apple Silicon (`arm64`) DMG from [GitHub Releases](https://github.com/MisterRaindrop/ELO/releases), open it, and drag **ELO** into **Applications**.
 
 For Gatekeeper and `codesign` signature verification commands, see [Getting started](docs/en/getting-started.md).
 
@@ -58,7 +81,7 @@ Run `npm run build` to type-check and build the desktop app, or `npm test` to ru
 
 ### Distribution templates & remote terminals
 
-- **Distribution templates:** Community manifests for Homebrew Cask, Nix, AUR, and WinGet live in [`packaging/`](packaging/) as release templates — see [`packaging/README.md`](packaging/README.md) before packaging or publishing. The Nix flake also exposes a contributor dev shell (`nix develop path:./packaging/nix --no-write-lock-file`).
+- **Package managers & templates:** macOS installs are published via [`MisterRaindrop/homebrew-tap`](https://github.com/MisterRaindrop/homebrew-tap) (`packaging/homebrew/elo.rb`). Community templates for Nix, AUR, and WinGet live in [`packaging/`](packaging/) — see [`packaging/README.md`](packaging/README.md). The Nix flake also exposes a contributor dev shell (`nix develop path:./packaging/nix --no-write-lock-file`).
 - **Remote Linux SSH hosts:** Connect via **SSH + tmux**, the default **managed Linux Node.js daemon** (`glibc >= 2.28`), or opt in to the static **Rust/musl daemon** (`MOSHI_REMOTE_DAEMON_ENGINE=rust`, zero host glibc or Node.js dependency). See [Platform requirements](docs/en/platforms.md).
 
 ## Capabilities & Maturity

@@ -4,7 +4,15 @@
 
 ## 安装并验证官方发布版
 
-1. 在运行 macOS 13 或更新版本的 Apple Silicon Mac 上，从 [GitHub Releases](https://github.com/MisterRaindrop/ELO/releases) 下载 arm64 DMG。
+在运行 macOS 13 或更新版本的 Apple Silicon Mac 上，可通过 Homebrew 一键安装：
+
+```sh
+brew install --cask misterraindrop/tap/elo
+```
+
+或从 GitHub Releases 手动下载安装：
+
+1. 从 [GitHub Releases](https://github.com/MisterRaindrop/ELO/releases) 下载 arm64 DMG。
 2. 打开 DMG，将 **ELO** 拖到**应用程序**，然后推出磁盘映像。
 3. 在终端中运行以下命令验证已安装的应用。确认 Gatekeeper 将该应用识别为 Notarized Developer ID，且显示的签名机构为 Developer ID Application。如果验证失败，请从官方发布页重新下载，验证后再打开。
 

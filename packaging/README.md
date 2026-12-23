@@ -1,13 +1,13 @@
 # ELO distribution templates
 
-The templates target ELO 0.25.0 from `https://github.com/MisterRaindrop/ELO`. They are distribution templates pending published release checksums (`REPLACE_ON_RELEASE`). The current [release workflow](../.github/workflows/release.yml) publishes macOS arm64 artifacts. The Linux AppImage and Windows installer templates need published artifacts for their respective platforms.
+The Homebrew Cask (`packaging/homebrew/elo.rb`) is published for ELO `v0.25.0` at [`MisterRaindrop/homebrew-tap`](https://github.com/MisterRaindrop/homebrew-tap) (`brew install --cask misterraindrop/tap/elo`). The Linux AppImage and Windows installer templates remain placeholders pending published desktop artifacts for those platforms.
 
-| Template | Target | Release artifact |
-| --- | --- | --- |
-| [Homebrew Cask](homebrew/elo.rb) | Apple Silicon, macOS 13+ | ELO-0.25.0-arm64.dmg |
-| [Nix](nix/flake.nix) | x86_64 Linux package | ELO-0.25.0-x64.AppImage |
-| [AUR](aur/PKGBUILD) | Arch Linux x86_64 | ELO-0.25.0-x64.AppImage |
-| [WinGet](winget/ELO.yaml) | Windows x64 | ELO-0.25.0-x64.exe |
+| Definition | Target | Release artifact | Status |
+| --- | --- | --- | --- |
+| [Homebrew Cask](homebrew/elo.rb) | Apple Silicon, macOS 13+ | ELO-0.25.0-arm64.dmg | Live (`misterraindrop/tap/elo`) |
+| [Nix](nix/flake.nix) | x86_64 Linux package | ELO-0.25.0-x64.AppImage | Template |
+| [AUR](aur/PKGBUILD) | Arch Linux x86_64 | ELO-0.25.0-x64.AppImage | Template |
+| [WinGet](winget/ELO.yaml) | Windows x64 | ELO-0.25.0-x64.exe | Template |
 
 For each supported platform, check the asset name and URL against the release. Update the version and replace the SHA-256 at each REPLACE_ON_RELEASE marker with the digest of that exact asset. Compare it with the release checksum and exercise installation, launch, and uninstall on the target system before publishing to a registry.
 
