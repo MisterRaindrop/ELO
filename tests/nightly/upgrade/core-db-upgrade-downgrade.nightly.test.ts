@@ -293,7 +293,8 @@ describe("Core database upgrade and downgrade", () => {
     const close = vi.spyOn(DatabaseSync.prototype, "close");
     try {
       expect(() => new CoreDatabase(dbPath)).toThrow(/already exists/u);
-      expect(close).toHaveBeenCalledTimes(1);
+      // Both the read-only pre-migration backup handle and the failing writable handle must close.
+      expect(close).toHaveBeenCalledTimes(2);
     } finally {
       close.mockRestore();
     }

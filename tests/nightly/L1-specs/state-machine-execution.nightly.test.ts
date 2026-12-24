@@ -17,8 +17,8 @@ const activeEdges = {
   understanding: ["waiting_user", "waiting_approval", "reconnecting"],
   waiting_user: ["queued", "running", "understanding", "waiting_user", "verifying"],
   running: ["waiting_approval", "waiting_user", "reconnecting", "verifying", "done"],
-  waiting_approval: ["running", "understanding", "reconnecting"],
-  reconnecting: ["running", "understanding", "waiting_approval", "verifying"],
+  waiting_approval: ["running", "understanding", "waiting_user", "reconnecting"],
+  reconnecting: ["running", "understanding", "waiting_user", "waiting_approval", "verifying"],
   verifying: ["done", "running", "waiting_user", "reconnecting"],
 } satisfies Record<Exclude<ExecutionState, (typeof terminal)[number]>, ExecutionState[]>;
 
@@ -90,7 +90,7 @@ it("[P0] leaves a hard-floor native request pending in Auto despite an allowing 
       capabilities: { enforcesReadOnly: true, resume: true, approvals: true, questions: true, locations: ["local"] },
       run: async (input) => {
         const command = "git -C project --no-pager push";
-        approved = await input.approve!({ title: "Command approval", detail: command, riskDetail: command, input: { command } }, input.signal!);
+        approved = await input.approve!({ title: "Command approval", detail: command, riskDetail: command, input: { command }, autoReviewed: true }, input.signal!);
         return { sessionId: "approval-test", text: "Task complete" };
       },
     }]),

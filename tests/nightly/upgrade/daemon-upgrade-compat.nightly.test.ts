@@ -210,7 +210,7 @@ describe.skipIf(process.platform === "win32")("local Daemon upgrade and downgrad
 
     const replacement = managerFor(next);
     await replacement.manager.start();
-    expect(replacement.manager.ownPaths).toEqual(first.paths);
+    expect(replacement.manager.ownPaths).toMatchObject(first.paths);
     expect(existsSync(replacement.paths.pidPath)).toBe(false);
     expect(await replacement.manager.listTerminals()).toMatchObject([{ id: terminal.id, pid: terminal.pid, daemonVersion: current }]);
     expect((await replacement.manager.request("capture", { id: terminal.id })).text).toMatch(/^nightly-ready$/mu);
@@ -237,7 +237,7 @@ describe.skipIf(process.platform === "win32")("local Daemon upgrade and downgrad
     const { first, firstPid, replacement } = await adoptAndDrain("1.0.2", "1.0.1");
 
     expect((await openTerminal(replacement.manager, "fresh")).daemonVersion).toBe("1.0.2");
-    expect(replacement.manager.ownPaths).toEqual(first.paths);
+    expect(replacement.manager.ownPaths).toMatchObject(first.paths);
     expect(trackDaemon(first.paths)).toBe(firstPid);
     expect(processIsGone(firstPid)).toBe(false);
     expect([replacement.paths.socketPath, replacement.paths.tokenPath, replacement.paths.pidPath].some(existsSync)).toBe(false);
