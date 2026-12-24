@@ -48,13 +48,14 @@ import {
   type WorktreeCleanupRemoveResult,
   type WorktreeCleanupSession,
 } from "../../shared/worktree-cleanup";
+import { MOSHI_WORKTREE_ROOT } from "../../shared/worktrees";
 import type { RemoteCommandRunner } from "../remote";
 import { parseRemoveAnswer, parseScanAnswer, parseSizesAnswer, type ScriptScan, type ScriptWorktree } from "./worktree-cleanup-protocol";
 import { worktreeCleanupScript } from "./worktree-cleanup-script";
 import type { WorktreeCleanupStore } from "./worktree-cleanup-store";
 
 /** Where the new-session page puts its worktrees on every host (session-worktree.ts). */
-const DEFAULT_SEED_ROOTS = ["~/.moshi/worktrees"];
+const DEFAULT_SEED_ROOTS = [MOSHI_WORKTREE_ROOT];
 const SCAN_SECONDS = 90;
 const REMOVE_SECONDS = 300;
 /** On top of the script's own budget: ssh connection setup and the answer's way back. */

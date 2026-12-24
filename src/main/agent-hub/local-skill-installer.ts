@@ -14,6 +14,7 @@ import {
   computeSkillTreeDigest, isSkillSlug, isSkillTreePath, lstatIfPresent,
   managedSkillLimits, readSkillTree, type LocalSkillAsset, type SkillTree,
 } from "./skill-catalog";
+import { resolveMoshiPath } from "../moshi-home";
 
 export interface LocalSkillInstallerOptions {
   homeDir?: string;
@@ -72,7 +73,7 @@ export class LocalSkillInstaller {
     this.home = resolve(options.homeDir ?? homedir());
     this.agyRoot = join(this.home, ".gemini", "config", "skills");
     this.claudeRoot = join(this.home, ".claude", "skills");
-    this.receiptDirectory = join(this.home, ".moshi", "hub-assets");
+    this.receiptDirectory = resolveMoshiPath(["hub-assets"], options.homeDir ? { homeDir: this.home } : {});
   }
 
   async inspectSkills(assets: readonly LocalSkillAsset[]): Promise<LocalSkillAssetStatus[]> {

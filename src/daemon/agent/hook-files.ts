@@ -2,9 +2,10 @@
 // for pane %N; a daemon terminal uses moshi-<terminal id>.*, which no tmux pane can produce.
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { MOSHI_HOME_RELATIVE } from '../../shared/moshi-paths'
 
 /** HOOK_STATE_RELATIVE_DIR of src/main/hooks/hook-script.ts. */
-export const HOOK_STATE_RELATIVE_DIR = '.moshi/state'
+export const HOOK_STATE_RELATIVE_DIR = MOSHI_HOME_RELATIVE.state
 
 const STATE_KEY_ID = /^[A-Za-z0-9_-]{1,64}$/u
 
