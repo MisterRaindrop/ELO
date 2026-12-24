@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
@@ -38,6 +38,7 @@ async function prepareBotProfile(root: string, env: Record<string, string>, seed
 
   const userData = join(root, "userData");
   await mkdir(userData, { recursive: true });
+  await writeFile(join(userData, "language.json"), JSON.stringify({ language: "zh-CN" }));
   const core = new CoreDatabase(join(userData, "moshi-core.sqlite"));
   try {
     const bots = new BotRepository(core);

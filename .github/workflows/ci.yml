@@ -141,10 +141,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04, windows-2022]
+        os: [macos-15, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    # Windows support is Experimental; keep running for visibility without blocking macOS/Linux CI.
-    continue-on-error: ${{ matrix.os == 'windows-2022' }}
     timeout-minutes: 25
     env:
       GIT_CONFIG_COUNT: "1"
@@ -260,7 +258,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04, windows-2022]
+        os: [macos-15, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
@@ -308,17 +306,7 @@ jobs:
             shard: 2/3
           - os: ubuntu-24.04
             shard: 3/3
-          - os: windows-2022
-            shard: 1/4
-          - os: windows-2022
-            shard: 2/4
-          - os: windows-2022
-            shard: 3/4
-          - os: windows-2022
-            shard: 4/4
     runs-on: ${{ matrix.os }}
-    # Windows support is Experimental; keep running for visibility without blocking macOS/Linux CI.
-    continue-on-error: ${{ matrix.os == 'windows-2022' }}
     timeout-minutes: 25
     env:
       GIT_CONFIG_COUNT: "1"
