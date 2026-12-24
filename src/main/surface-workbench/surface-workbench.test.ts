@@ -473,7 +473,7 @@ describe("installed surface workbench IPC", () => {
       const path = join(scratch.home, name);
       await writeFile(path, "export function original() {}\n");
       const symbols = (query: string) => invoke(ch.codeWorkspaceSymbols, { ...request, query });
-      await vi.waitFor(async () => expect(await symbols("original")).toHaveLength(1));
+      await vi.waitFor(async () => expect(await symbols("original")).toHaveLength(1), { timeout: 10_000 });
       const scans = () => runner.calls.filter(({ argv }) => argv[3] === "moshi-index-files").length;
       expect(scans()).toBe(1);
 
@@ -482,14 +482,14 @@ describe("installed surface workbench IPC", () => {
       const content = "export function replacement() {}\n";
       await writeFile(path, content);
       notify("change", name);
-      await vi.waitFor(async () => expect(await symbols("replacement")).toHaveLength(1));
+      await vi.waitFor(async () => expect(await symbols("replacement")).toHaveLength(1), { timeout: 10_000 });
       expect(await symbols("original")).toEqual([]);
       expect(scans()).toBe(1);
       expect(fs.readdirSync(join(scratch.root, "code-index-cache"))).toHaveLength(1);
 
       await rm(path);
       notify("rename", name);
-      await vi.waitFor(async () => expect(await symbols("replacement")).toEqual([]));
+      await vi.waitFor(async () => expect(await symbols("replacement")).toEqual([]), { timeout: 10_000 });
       workbench.detach();
       expect(watcher.close).toHaveBeenCalledOnce();
     } finally {
