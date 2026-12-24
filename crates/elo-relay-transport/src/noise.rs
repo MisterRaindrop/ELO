@@ -72,8 +72,8 @@ impl Initiator {
     ) -> Result<(Self, [u8; HANDSHAKE_BYTES]), NoiseError> {
         let prologue = prologue(server_id, kind)?;
         let mut state = builder()
-            .prologue(prologue.as_bytes())
-            .remote_public_key(public_key)
+            .prologue(prologue.as_bytes())?
+            .remote_public_key(public_key)?
             .build_initiator()?;
         let message = write_handshake(&mut state, 1, offered_flags)?;
         Ok((
@@ -103,8 +103,8 @@ pub fn respond(
 ) -> Result<([u8; HANDSHAKE_BYTES], Handshake), NoiseError> {
     let prologue = prologue(server_id, kind)?;
     let mut state = builder()
-        .prologue(prologue.as_bytes())
-        .local_private_key(private_key)
+        .prologue(prologue.as_bytes())?
+        .local_private_key(private_key)?
         .build_responder()?;
     let flags = read_handshake(&mut state, 1, input)? & supported_flags;
     let reply = write_handshake(&mut state, 2, flags)?;
@@ -196,13 +196,17 @@ mod tests {
         let mut client = builder()
             .fixed_ephemeral_key_for_testing_only(&client_ephemeral)
             .remote_public_key(&static_public)
+            .unwrap()
             .prologue(intro.as_bytes())
+            .unwrap()
             .build_initiator()
             .unwrap();
         let mut server = builder()
             .fixed_ephemeral_key_for_testing_only(&server_ephemeral)
             .local_private_key(&static_private)
+            .unwrap()
             .prologue(intro.as_bytes())
+            .unwrap()
             .build_responder()
             .unwrap();
         let offered = wire["offered"].as_u64().unwrap() as u8;

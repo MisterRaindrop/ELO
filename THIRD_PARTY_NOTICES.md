@@ -64,7 +64,7 @@ ELO distributes these components in `out/renderer`. The full MIT terms
 above apply to the MIT-licensed entries. The bundled `LICENSE` contains the
 full Apache-2.0 terms.
 
-- `react` and `react-dom` 19.2.8 — MIT License. Copyright (c) Meta Platforms,
+- `react` and `react-dom` 19.3.1 — MIT License. Copyright (c) Meta Platforms,
   Inc. and affiliates. [React](https://github.com/facebook/react).
 - `monaco-editor` 0.58.0 — MIT License. Copyright (c) 2016 - present Microsoft
   Corporation.
@@ -525,7 +525,7 @@ Key license and attribution notes across the Rust workspace:
 | [`http-body`](https://crates.io/crates/http-body/1.1.0) | 1.1.0 | MIT |
 | [`http-body-util`](https://crates.io/crates/http-body-util/0.1.5) | 0.1.5 | MIT |
 | [`httparse`](https://crates.io/crates/httparse/1.10.1) | 1.10.1 | MIT OR Apache-2.0 |
-| [`httpdate`](https://crates.io/crates/httpdate/1.0.3) | 1.0.3 | MIT OR Apache-2.0 |
+| [`httpdate`](https://crates.io/crates/httpdate/1.0.4) | 1.0.4 | MIT OR Apache-2.0 |
 | [`hyper`](https://crates.io/crates/hyper/1.13.1) | 1.13.1 | MIT |
 | [`hyper-rustls`](https://crates.io/crates/hyper-rustls/0.27.10) | 0.27.10 | Apache-2.0 OR ISC OR MIT |
 | [`hyper-util`](https://crates.io/crates/hyper-util/0.1.22) | 0.1.22 | MIT |
@@ -637,7 +637,7 @@ Key license and attribution notes across the Rust workspace:
 | [`simd-adler32`](https://crates.io/crates/simd-adler32/0.3.10) | 0.3.10 | MIT |
 | [`slab`](https://crates.io/crates/slab/0.4.12) | 0.4.12 | MIT |
 | [`smallvec`](https://crates.io/crates/smallvec/1.16.6) | 1.16.6 | MIT OR Apache-2.0 |
-| [`snow`](https://crates.io/crates/snow/0.9.7) | 0.9.7 | Apache-2.0 OR MIT |
+| [`snow`](https://crates.io/crates/snow/0.10.3) | 0.10.3 | Apache-2.0 OR MIT |
 | [`socket2`](https://crates.io/crates/socket2/0.6.7) | 0.6.7 | MIT OR Apache-2.0 |
 | [`stable_deref_trait`](https://crates.io/crates/stable_deref_trait/1.2.1) | 1.2.1 | MIT OR Apache-2.0 |
 | [`strsim`](https://crates.io/crates/strsim/0.11.1) | 0.11.1 | MIT |
@@ -666,11 +666,11 @@ Key license and attribution notes across the Rust workspace:
 | [`tower-http`](https://crates.io/crates/tower-http/0.6.11) | 0.6.11 | MIT |
 | [`tower-layer`](https://crates.io/crates/tower-layer/0.3.3) | 0.3.3 | MIT |
 | [`tower-service`](https://crates.io/crates/tower-service/0.3.3) | 0.3.3 | MIT |
-| [`tracing`](https://crates.io/crates/tracing/0.1.44) | 0.1.44 | MIT |
+| [`tracing`](https://crates.io/crates/tracing/0.1.45) | 0.1.45 | MIT |
 | [`tracing-attributes`](https://crates.io/crates/tracing-attributes/0.1.32) | 0.1.32 | MIT |
 | [`tracing-core`](https://crates.io/crates/tracing-core/0.1.37) | 0.1.37 | MIT |
 | [`tracing-log`](https://crates.io/crates/tracing-log/0.2.0) | 0.2.0 | MIT |
-| [`tracing-subscriber`](https://crates.io/crates/tracing-subscriber/0.3.23) | 0.3.23 | MIT |
+| [`tracing-subscriber`](https://crates.io/crates/tracing-subscriber/0.3.24) | 0.3.24 | MIT |
 | [`try-lock`](https://crates.io/crates/try-lock/0.2.5) | 0.2.5 | MIT |
 | [`ts-rs`](https://crates.io/crates/ts-rs/11.1.0) | 11.1.0 | MIT |
 | [`ts-rs-macros`](https://crates.io/crates/ts-rs-macros/11.1.0) | 11.1.0 | MIT |
