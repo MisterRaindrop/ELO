@@ -9,6 +9,13 @@ test("requires one destination or explicit dry run", () => {
     assert.throws(() => parseArguments(args));
   }
   assert.equal(parseArguments(["--ssh", "qa@host.example", "--json"]).ssh, "qa@host.example");
+  assert.deepEqual(parseArguments(["--ssh", "qa@host.example", "--identity", "/tmp/key", "--port", "2222"]), {
+    ssh: "qa@host.example", dryRun: false, identity: "/tmp/key", port: 2222,
+  });
+  for (const args of [["--ssh", "qa@host", "--identity", "bad\nline"], ["--ssh", "qa@host", "--identity", 'bad"quote'],
+    ["--ssh", "qa@host", "--port", "0"], ["--ssh", "qa@host", "--port", "70000"]]) {
+    assert.throws(() => parseArguments(args));
+  }
   assert.ok(parseArguments(["-h"]).help);
 });
 
@@ -22,7 +29,7 @@ test("dry run cannot count as a recovery", async () => {
   assert.equal(report.status, "skipped");
 });
 
-async function fixture(mode) {
+async function fixture(mode, overrides = {}) {
   const calls = [];
   let config, marker;
   async function run(args, options) {
@@ -45,7 +52,7 @@ async function fixture(mode) {
     }
     if (mode === "cleanup") throw new Error("offline");
   }
-  const report = await runSmoke({ ssh: "qa@linux" }, { env, home: "/nonexistent-elo-home", run });
+  const report = await runSmoke({ ssh: "qa@linux", ...overrides }, { env, home: "/nonexistent-elo-home", run });
   await assert.rejects(access(dirname(calls[0].args[1])), { code: "ENOENT" });
   assert.match(calls.at(-1).args.at(-1), /kill-server.*rmdir/u);
   return { report, calls, config, marker };
@@ -81,3 +88,12 @@ for (const mode of ["duplicate", "stale", "replaced", "absent", "missing", "lost
     assert.equal(report.executedCount, mode === "offline" ? 0 : 1);
   });
 }
+
+test("applies explicit identity file and port in isolated config", async () => {
+  const { report, config } = await fixture(undefined, { identity: "/Users/qa/.ssh/custom_rsa", port: 2222 });
+  assert.equal(report.status, "passed");
+  assert.match(config, /IdentityFile "\/Users\/qa\/\.ssh\/custom_rsa"/u);
+  assert.match(config, /IdentitiesOnly yes/u);
+  assert.match(config, /Port 2222/u);
+  assert.match(report.reproCommand, /--identity \/Users\/qa\/\.ssh\/custom_rsa --port 2222/u);
+});

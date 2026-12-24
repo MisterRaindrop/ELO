@@ -7,7 +7,10 @@ import { measure, parseArguments, runSample } from "./run-computer-use-sample.mj
 const options = parseArguments([]);
 test("limits selection and rejects invalid or excessive budgets", () => {
   assert.deepEqual(options.selected, ["file-dialog"]);
+  assert.equal(options.allowUser, "elo-qa");
+  assert.equal(parseArguments(["--allow-user", "qa_runner"]).allowUser, "qa_runner");
   for (const args of [["--path", "unknown"], ["--path", "first-launch", "--path", "first-launch"],
+    ["--allow-user", "bad user"], ["--allow-user", "../root"],
     ["--max-steps", "21"], ["--max-tokens", "50001"], ["--timeout-ms", "180001"],
     ["--max-steps", "1.5"], ["--timeout-ms", "0"], ["--max-tokens=NaN"]]) {
     assert.throws(() => parseArguments(args));
@@ -47,7 +50,7 @@ async function fixture(rows, overrides = {}) {
     return { stdout: "%42\n" };
   }
   const report = await runSample({ ...options, selected: ["file-dialog", "first-launch"].slice(0, rows.length), ...overrides },
-    { run, desktopActive: async () => true, platform: "darwin", username: "elo-qa", now: () => time, wait: async ms => { time += ms; } });
+    { run, desktopActive: async () => true, screenUnlocked: async () => true, platform: "darwin", username: overrides.allowUser ?? "elo-qa", now: () => time, wait: async ms => { time += ms; } });
   for (const dir of dirs) await assert.rejects(access(dir), { code: "ENOENT" });
   return { report, calls, time };
 }
@@ -93,8 +96,21 @@ test("missing tool activity, malformed responses and command failures stay incom
 test("requires the dedicated Mac account before touching tmux", async () => {
   for (const [platform, username] of [["linux", "elo-qa"], ["darwin", "personal"]]) {
     let ran = false;
-    const report = await runSample(options, { platform, username, run: () => { ran = true; } });
+    const report = await runSample(options, { platform, username, screenUnlocked: async () => true, run: () => { ran = true; } });
     assert.equal(ran, false);
     assert.equal(report.status, "incomplete");
   }
+});
+
+test("fails closed when macOS screen is locked and supports --allow-user override", async () => {
+  let ran = false;
+  const locked = await runSample({ ...options, allowUser: "liuxiaoyu" }, {
+    platform: "darwin", username: "liuxiaoyu", desktopActive: async () => true,
+    screenUnlocked: async () => false, run: () => { ran = true; },
+  });
+  assert.equal(ran, false);
+  assert.equal(locked.status, "incomplete");
+  assert.match(locked.samples[0].summary, /locked/u);
+  const allowed = await fixture([{}], { allowUser: "liuxiaoyu" });
+  assert.equal(allowed.report.status, "completed");
 });

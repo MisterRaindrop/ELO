@@ -9,7 +9,7 @@ import { parseArgs, promisify } from "node:util";
 
 const exec = promisify(execFile);
 const usage = `Weekly or pre-release only. Start tmux session e2e from the unlocked elo-qa Aqua desktop with Computer Use enabled.
-node scripts/e2e/run-computer-use-sample.mjs [--path file-dialog] [--path first-launch] [--timeout-ms 180000] [--max-steps 20] [--max-tokens 50000]
+node scripts/e2e/run-computer-use-sample.mjs [--path file-dialog] [--path first-launch] [--allow-user elo-qa] [--timeout-ms 180000] [--max-steps 20] [--max-tokens 50000]
 Budgets apply per path. Token usage is checked when Codex emits usage events.`;
 const paths = new Map([
   ["file-dialog", "Open the native folder picker, cancel it and verify keyboard focus returns to the original window."],
@@ -29,6 +29,7 @@ export function parseArguments(args) {
   const { values } = parseArgs({ args, options: {
     path: { type: "string", multiple: true }, "timeout-ms": { type: "string" },
     "max-steps": { type: "string" }, "max-tokens": { type: "string" },
+    "allow-user": { type: "string", default: "elo-qa" },
     help: { type: "boolean", short: "h" }, json: { type: "boolean" },
   } });
   if (values.help) return { help: true };
@@ -36,7 +37,9 @@ export function parseArguments(args) {
   if (selected.length > 2 || new Set(selected).size !== selected.length || selected.some(path => !paths.has(path))) {
     throw new Error(usage);
   }
-  return { selected, timeout: limit(values["timeout-ms"], 180000),
+  const allowUser = values["allow-user"] ?? "elo-qa";
+  if (!/^[a-zA-Z0-9._-]+$/u.test(allowUser)) throw new Error("Invalid allow-user");
+  return { selected, allowUser, timeout: limit(values["timeout-ms"], 180000),
     steps: limit(values["max-steps"], 20), tokens: limit(values["max-tokens"], 50000) };
 }
 
@@ -94,7 +97,7 @@ No shell, code generation, UI automation scripts or changes to files. Limit your
       "--skip-git-repo-check", "--output-schema", format, "--output-last-message", result, prompt];
     // Keep a deadline inside tmux even if the invoking process loses its connection.
     const watchdog = ["perl", "-e", "alarm shift; exec @ARGV or die $!", String(Math.ceil(options.timeout / 1000))];
-    const shell = [...watchdog, ...command].map(quote).join(" ") + " </dev/null >" + quote(events) + " 2>/dev/null; echo $? >" + quote(done);
+    const shell = 'PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH" ' + [...watchdog, ...command].map(quote).join(" ") + " </dev/null >" + quote(events) + " 2>/dev/null; echo $? >" + quote(done);
     const { stdout } = await run("tmux", ["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=e2e:", "-c", dir, shell],
       { timeout: Math.min(options.timeout, 5000), killSignal: "SIGKILL" });
     pane = stdout.trim();
@@ -124,13 +127,23 @@ No shell, code generation, UI automation scripts or changes to files. Limit your
   }
 }
 
+async function defaultScreenUnlocked() {
+  const { stdout } = await exec("/usr/sbin/ioreg", ["-n", "Root", "-d1", "-a"], { timeout: 3000, killSignal: "SIGKILL" });
+  return !/<key>CGSSessionScreenIsLocked<\/key>\s*<true\/>/u.test(stdout);
+}
+
 export async function runSample(options, { run = exec, now = () => performance.now(), wait = pause,
   desktopActive = async () => (await stat("/dev/console")).uid === process.getuid(),
+  screenUnlocked = defaultScreenUnlocked,
   platform = process.platform, username = userInfo().username } = {}) {
+  const allowUser = options.allowUser ?? "elo-qa";
   const samples = [];
   for (const path of options.selected) {
     try {
-      if (platform !== "darwin" || username !== "elo-qa" || !await desktopActive()) throw new Error("Requires the elo-qa macOS desktop");
+      if (platform !== "darwin" || username !== allowUser || !await desktopActive()) {
+        throw new Error(`Requires the ${allowUser} macOS desktop`);
+      }
+      if (!await screenUnlocked()) throw new Error("macOS screen is locked");
       samples.push(await sample(path, options, { run, now, wait }));
     } catch (error) {
       samples.push({ path, status: "incomplete", summary: error.message });
