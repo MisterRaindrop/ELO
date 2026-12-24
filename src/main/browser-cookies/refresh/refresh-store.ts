@@ -27,13 +27,33 @@ function validRecord(value: unknown): value is PartitionImportRecord {
   if (![s.browserFamily, s.browserLabel, s.profileDirectory, s.profileName].every((v) => typeof v === "string") ||
       typeof value.full !== "boolean" || !Number.isFinite(value.lastImportAt) ||
       !(value.lastRefreshedAt === null || Number.isFinite(value.lastRefreshedAt))) return false;
-  return Object.entries(value.sites).every(([site, record]) =>
-    object(record) && isEligibleExternalCookieHost(site) && cookieImportSite(site) === site &&
-    Number.isFinite(record.importedAt) &&
-    (record.hosts === "all" || (Array.isArray(record.hosts) && record.hosts.length > 0 &&
-      record.hosts.every((h) => typeof h === "string" && cookieImportSite(h) === site))) &&
-    Array.isArray(record.cookies) &&
-    record.cookies.every((c) => validFingerprint(c) && cookieImportSite(c.d) === site));
+  return Object.entries(value.sites).every(([site, record]) => {
+    if (
+      !object(record) ||
+      !isEligibleExternalCookieHost(site) ||
+      cookieImportSite(site) !== site ||
+      !Number.isFinite(record.importedAt)
+    ) {
+      return false;
+    }
+    const validHosts =
+      record.hosts === "all" ||
+      (Array.isArray(record.hosts) &&
+        record.hosts.length > 0 &&
+        record.hosts.every((h) => typeof h === "string" && cookieImportSite(h) === site));
+    if (!validHosts) return false;
+    const validHostOnly =
+      record.hostOnlyHosts === undefined ||
+      (Array.isArray(record.hosts) &&
+        Array.isArray(record.hostOnlyHosts) &&
+        record.hostOnlyHosts.length > 0 &&
+        record.hostOnlyHosts.every((h) => typeof h === "string" && (record.hosts as string[]).includes(h)));
+    if (!validHostOnly) return false;
+    return (
+      Array.isArray(record.cookies) &&
+      record.cookies.every((c) => validFingerprint(c) && cookieImportSite(c.d) === site)
+    );
+  });
 }
 
 // One shared file for all partitions. Serializing the complete read/modify/write

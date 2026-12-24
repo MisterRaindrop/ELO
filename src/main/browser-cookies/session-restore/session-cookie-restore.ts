@@ -35,6 +35,14 @@ function bounded(work: Promise<void>, ms: number): Promise<void> {
   return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
 }
 
+function boundedValue<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+  });
+  return Promise.race([work.catch(() => undefined), deadline]).finally(() => clearTimeout(timer));
+}
+
 function domainOf(row: CdpCookie | Cookie): string {
   const domain = row.domain?.toLowerCase() ?? "";
   if ("hostOnly" in row && row.hostOnly !== undefined) {
@@ -87,8 +95,9 @@ function isSession(cookie: Cookie): boolean {
   return cookie.expirationDate === undefined && cookie.session !== false;
 }
 
-// Electron omits CHIPS keys. Never turn a known partitioned cookie into an ordinary
-// one. With multiple twins, preserve only the signatures that can still be matched.
+// Electron omits CHIPS keys. Never turn a known or potentially partitioned cookie
+// (any unverified Secure session cookie, or multiple twins sharing a scope) into an
+// ordinary unpartitioned cookie.
 function nativeRows(previous: CdpCookie[], removed: Set<string>, live: Cookie[]): CdpCookie[] {
   const saved = byScope(previous);
   const groups = byScope(live);
@@ -98,7 +107,13 @@ function nativeRows(previous: CdpCookie[], removed: Set<string>, live: Cookie[])
     const current = groups.get(key) ?? [];
     const session = current.filter(isSession).map(toSnapshot);
     if (!prior.some((c) => c.partitionKey)) {
-      if (current.length === 1 && session.length === 1) rows.push(session[0]);
+      if (current.length === 1 && session.length === 1) {
+        const knownUnpartitioned = prior.length === 1 && !removed.has(key);
+        // CHIPS requires Secure; non-Secure cookies can never be partitioned.
+        if (knownUnpartitioned || !session[0].secure) {
+          rows.push(session[0]);
+        }
+      }
       continue;
     }
     if (!current.length && !removed.has(key)) {
@@ -116,6 +131,26 @@ function nativeRows(previous: CdpCookie[], removed: Set<string>, live: Cookie[])
     rows.push(...prior.filter((c) => (counts.get(signature(c)) ?? -1) >= 0));
   }
   return rows;
+}
+
+function hasAmbiguousNativeSessionRows(previous: CdpCookie[], removed: Set<string>, live: Cookie[]): boolean {
+  const saved = byScope(previous);
+  const groups = byScope(live);
+  for (const [key, current] of groups) {
+    const session = current.filter(isSession);
+    if (!session.length) continue;
+    const prior = saved.get(key) ?? [];
+    if (!prior.some((c) => c.partitionKey)) {
+      if (current.length !== 1 || session.length !== 1) return true;
+      const knownUnpartitioned = prior.length === 1 && !removed.has(key);
+      if (!knownUnpartitioned && session[0].secure) return true;
+      continue;
+    }
+    if (!(prior.length === 1 && current.length === 1 && session.length === 1 && !removed.has(key))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function cancelTimer(t: Tracker): void {
@@ -198,33 +233,55 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
     if (result.confirmedCount !== remaining.length) throw new Error("Incomplete session restore.");
   }
 
-  async function capture(t: Tracker, exit: boolean): Promise<CdpCookie[]> {
+  async function capture(t: Tracker, exit: boolean, exitDeadlineAt?: number): Promise<CdpCookie[]> {
     if (!exit) {
       try {
         const rows = await storage.readAllCookiesViaCdp(t.target);
         return rows.filter((c) => c.session && !c.partitionKeyOpaque);
       } catch (error) {
         if (!active(t.partition)) throw error;
-        // Some builds have no CDP reader. Native reads can preserve known
-        // partitions, but cannot disambiguate previously unseen twins.
+        // Some builds have no CDP reader. Native reads preserve known partitions
+        // and non-Secure rows, and drop unverified Secure rows rather than downgrading CHIPS.
         log?.("Using the native session cookie list for this snapshot.");
       }
+      return nativeRows(t.saved, t.removed, await t.target.cookies.get({}));
     }
-    return nativeRows(t.saved, t.removed, await t.target.cookies.get({}));
+
+    const live = await t.target.cookies.get({});
+    if (!hasAmbiguousNativeSessionRows(t.saved, t.removed, live)) {
+      return nativeRows(t.saved, t.removed, live);
+    }
+
+    // New Secure or twin session cookies may carry CHIPS partition keys omitted by
+    // Electron's native Cookie API. Attempt a bounded partition-aware read within the
+    // shutdown budget; if unavailable or timed out, fall back without downgrading them.
+    const remainingMs = exitDeadlineAt === undefined ? 2_500 : Math.min(2_500, exitDeadlineAt - Date.now() - 250);
+    if (remainingMs > 0) {
+      try {
+        const cdpRows = await boundedValue(storage.readAllCookiesViaCdp(t.target), remainingMs);
+        if (cdpRows) {
+          return cdpRows.filter((c) => c.session && !c.partitionKeyOpaque);
+        }
+      } catch {
+        // Fall through to safe native fallback below.
+      }
+      log?.("Partition-aware exit read unavailable; omitting unverified Secure session cookies.");
+    }
+    return nativeRows(t.saved, t.removed, live);
   }
 
-  function save(t: Tracker, exit = false): Promise<void> {
+  function save(t: Tracker, exit = false, exitDeadlineAt?: number): Promise<void> {
     cancelTimer(t);
     const generation = t.generation;
     const current = () => generation === t.generation && t.savedFile === "read" && t.done &&
       quitting === exit && isEnabled() && !clearingAll && !removals.has(t.partition);
-    // Shutdown invalidates normal commits immediately. It can read the native
-    // jar without waiting behind a helper or keyring request that may be stuck.
+    // Shutdown invalidates normal commits immediately. It can inspect the native jar
+    // without waiting behind an earlier stalled helper or keyring request.
     const start = exit ? t.restored : Promise.all([t.saving, t.restored]);
     const run = start.then(async () => {
       if (!current()) return;
       const removalCount = t.removalCount;
-      const rows = await capture(t, exit);
+      const rows = await capture(t, exit, exitDeadlineAt);
       if (!current()) return;
       await store.write(t.partition, rows, current);
       if (current()) {
@@ -354,11 +411,12 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
   function flushBeforeExit(deadlineMs = 4_000): Promise<void> {
     if (flush) return flush;
     quitting = true;
+    const exitDeadlineAt = Date.now() + deadlineMs;
     const work: Promise<void>[] = [];
     for (const t of trackers.values()) {
       cancelTimer(t);
       if (!t.done || t.savedFile === "unread" || !isEnabled() || clearingAll || removals.has(t.partition)) continue;
-      work.push(save(t, true));
+      work.push(save(t, true, exitDeadlineAt));
     }
     flush = bounded(Promise.allSettled(work).then(() => {}), deadlineMs).finally(() => {
       for (const t of trackers.values()) stop(t);

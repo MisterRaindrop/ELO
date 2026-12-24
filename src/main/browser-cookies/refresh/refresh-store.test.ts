@@ -87,7 +87,7 @@ describe("partition import records", () => {
     });
     expect((await persisted()).sites).toEqual({
       "example.org": {
-        hosts: [host, sibling.domain], importedAt: expect.any(Number),
+        hosts: [host, sibling.domain], hostOnlyHosts: [host], importedAt: expect.any(Number),
         cookies: [fingerprint(cookie), fingerprint(sibling)],
       },
     });
@@ -240,6 +240,147 @@ describe("epoch, clear and local preflight", () => {
       summary: { importedCookies: 1, refresh: { refreshedSites: ["example.org"], keptChangedSites: [] } },
     });
     expect(saveAfterImport).toHaveBeenCalledOnce();
+  });
+
+  it("preserves host-only scope across refreshes and never imports excluded parent-domain cookies", async () => {
+    const parentCookie: Cookie = { ...cookie, name: "sso", domain: ".example.org", value: "parent-value" };
+    get.mockResolvedValue([cookie, parentCookie]);
+    await record({ scope: { mode: "host", host, includeDomainCookies: false } });
+    expect((await persisted()).sites["example.org"]).toMatchObject({
+      hosts: [host],
+      hostOnlyHosts: [host],
+      cookies: [fingerprint(cookie)],
+    });
+
+    const readSource = vi.fn(async () => ({
+      ok: true as const,
+      browser: {
+        family: "chrome" as const,
+        label: "Chrome",
+        profiles: [{ name: "test", directory: "p1" }],
+        selectedProfile: "p1",
+        cookiesPath: "/tmp/Cookies",
+      },
+      totalRows: 2,
+      cookies: [
+        {
+          url: `https://${host}/`,
+          name: cookie.name,
+          value: "rotated-host-only",
+          domain: host,
+          path: "/",
+          secure: true,
+          httpOnly: true,
+          sameSite: "lax" as const,
+          partition: { status: "unpartitioned" as const },
+        },
+        {
+          url: "https://example.org/",
+          name: parentCookie.name,
+          value: "parent-from-source",
+          domain: ".example.org",
+          path: "/",
+          secure: true,
+          httpOnly: true,
+          sameSite: "lax" as const,
+          partition: { status: "unpartitioned" as const },
+        },
+      ],
+      protectedSlots: [],
+      skipped: 0,
+      googleCookiesSkipped: 0,
+      partitionSkipped: 0,
+    }));
+    const writeCookies = vi.fn(async (_session, rows) => {
+      get.mockResolvedValue([{ ...cookie, value: "rotated-host-only" }, parentCookie]);
+      return {
+        confirmedCount: rows.length,
+        rejectedCount: 0,
+        unknownCount: 0,
+        expiredCount: 0,
+        partitionSkippedCount: 0,
+        slotCollisions: 0,
+        domains: rows.map((r: { domain: string }) => r.domain),
+        confirmedKeys: rows.map((_: unknown, idx: number) => `k${idx}`),
+      };
+    });
+
+    const result = await service.refresh({
+      ...common,
+      includeChanged: false,
+      readSource,
+      writeCookies,
+      saveAfterImport: vi.fn(async () => undefined),
+    });
+    expect(readSource).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: { mode: "host", host, includeDomainCookies: false },
+      }),
+    );
+    expect(writeCookies).toHaveBeenCalledOnce();
+    expect(writeCookies.mock.calls[0][1].map((c: { domain: string }) => c.domain)).toEqual([host]);
+    expect(result).toMatchObject({
+      ok: true,
+      summary: { importedCookies: 1, refresh: { refreshedSites: ["example.org"] } },
+    });
+    expect((await persisted()).sites["example.org"].cookies.map((c) => c.d)).toEqual([host]);
+  });
+
+  it("rechecks local changes after awaiting readSource so concurrent tab updates are not overwritten", async () => {
+    await record();
+    const writeCookies = vi.fn(async () => {
+      throw new Error("must not overwrite local change made during readSource");
+    });
+    const saveAfterImport = vi.fn(async () => undefined);
+    const readSource = vi.fn(async () => {
+      // Simulate the active tab rotating its session cookie while Keychain / DB read was in flight.
+      get.mockResolvedValue([{ ...cookie, value: "rotated-in-tab-during-read" }]);
+      return {
+        ok: true as const,
+        browser: {
+          family: "chrome" as const,
+          label: "Chrome",
+          profiles: [{ name: "test", directory: "p1" }],
+          selectedProfile: "p1",
+          cookiesPath: "/tmp/Cookies",
+        },
+        totalRows: 1,
+        cookies: [
+          {
+            url: `https://${host}/`,
+            name: cookie.name,
+            value: "older-from-chrome",
+            domain: host,
+            path: "/",
+            secure: true,
+            httpOnly: true,
+            sameSite: "lax" as const,
+            partition: { status: "unpartitioned" as const },
+          },
+        ],
+        protectedSlots: [],
+        skipped: 0,
+        googleCookiesSkipped: 0,
+        partitionSkipped: 0,
+      };
+    });
+
+    const result = await service.refresh({
+      ...common,
+      includeChanged: false,
+      readSource,
+      writeCookies,
+      saveAfterImport,
+    });
+    expect(writeCookies).not.toHaveBeenCalled();
+    expect(saveAfterImport).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      ok: true,
+      summary: {
+        importedCookies: 0,
+        refresh: { keptChangedSites: ["example.org"], refreshedSites: [] },
+      },
+    });
   });
 });
 

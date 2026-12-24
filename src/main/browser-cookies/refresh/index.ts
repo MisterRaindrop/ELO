@@ -33,9 +33,25 @@ function importedHosts(scope: CookieImportScope, domains: readonly string[]): Ma
   return result;
 }
 
+function hostOnlySet(record?: Pick<SiteImportRecord, "hosts" | "hostOnlyHosts">): Set<string> {
+  if (!record || record.hosts === "all" || !record.hostOnlyHosts?.length) return new Set();
+  return new Set(record.hostOnlyHosts);
+}
+
 function authorized(domain: string, hosts: Hosts, includeDomainCookies = true): boolean {
   return hosts === "all" ||
     hosts.some((host) => cookieDomainMatchesAuthorizedHost(domain, host, includeDomainCookies));
+}
+
+function authorizedForBaseline(
+  domain: string,
+  baseline: Pick<SiteImportRecord, "hosts" | "hostOnlyHosts">,
+): boolean {
+  if (baseline.hosts === "all") return true;
+  const hostOnly = hostOnlySet(baseline);
+  return baseline.hosts.some((host) =>
+    cookieDomainMatchesAuthorizedHost(domain, host, !hostOnly.has(host)),
+  );
 }
 
 function groupLocal(rows: Cookie[]): Map<string, Cookie[]> {
@@ -66,13 +82,29 @@ function mergeImport(
   for (const [site, hosts] of imported) {
     const prior = sites[site];
     const matches = (domain: string) => authorized(domain, hosts, includeDomain);
-    // A second import for a sibling host must not adopt unrelated local changes
-    // on a previously imported host as the new baseline.
-    const untouched = prior?.cookies.filter((c) => !matches(c.d)) ?? [];
-    const cookies = (local.get(site) ?? []).filter((c) => matches(c.domain!)).map(fingerprint);
-    const merged = hosts === "all" || prior?.hosts === "all"
+    const merged: Hosts = hosts === "all" || prior?.hosts === "all"
       ? "all" : [...new Set([...(prior?.hosts ?? []), ...hosts])].sort();
-    sites[site] = { hosts: merged, importedAt: at, cookies: [...untouched, ...cookies] };
+    let mergedHostOnly: string[] | undefined;
+    if (merged !== "all") {
+      const nextHostOnly = hostOnlySet(prior);
+      for (const h of hosts) {
+        if (includeDomain) nextHostOnly.delete(h);
+        else nextHostOnly.add(h);
+      }
+      const sorted = [...nextHostOnly].filter((h) => merged.includes(h)).sort();
+      if (sorted.length > 0) mergedHostOnly = sorted;
+    }
+    const nextScope = {
+      hosts: merged,
+      ...(mergedHostOnly ? { hostOnlyHosts: mergedHostOnly } : {}),
+    };
+    // A second import for a sibling host must not adopt unrelated local changes
+    // on a previously imported host as the new baseline, nor retain parent-domain
+    // fingerprints after a host narrows to host-only scope.
+    const untouched =
+      prior?.cookies.filter((c) => !matches(c.d) && authorizedForBaseline(c.d, nextScope)) ?? [];
+    const cookies = (local.get(site) ?? []).filter((c) => matches(c.domain!)).map(fingerprint);
+    sites[site] = { ...nextScope, importedAt: at, cookies: [...untouched, ...cookies] };
   }
   return {
     source: { browserFamily, browserLabel, profileDirectory, profileName },
@@ -153,7 +185,7 @@ export function createCookieRefreshService(options: {
       const targetSites: Array<[string, SiteImportRecord]> = [];
 
       for (const [site, baseline] of siteEntries) {
-        const rows = (local.get(site) ?? []).filter((row) => authorized(row.domain!, baseline.hosts));
+        const rows = (local.get(site) ?? []).filter((row) => authorizedForBaseline(row.domain!, baseline));
         const fps = rows.map(fingerprint);
         localBySite.set(site, fps);
         if (!includeChanged && siteChangedSinceImport(baseline.cookies, fps, nowSec)) {
@@ -190,18 +222,26 @@ export function createCookieRefreshService(options: {
       }
 
       const targetHosts = new Set<string>();
+      const targetHostOnly = new Set<string>();
       let needsAllScope = false;
       for (const [site, baseline] of targetSites) {
         if (baseline.hosts === "all") {
           needsAllScope = true;
           targetHosts.add(site);
         } else {
-          for (const h of baseline.hosts) targetHosts.add(h);
+          const hostOnly = hostOnlySet(baseline);
+          for (const h of baseline.hosts) {
+            targetHosts.add(h);
+            if (hostOnly.has(h)) targetHostOnly.add(h);
+          }
         }
       }
+      const sortedTargetHosts = [...targetHosts].sort();
       const readScope: CookieImportScope = needsAllScope
         ? { mode: "all", confirmationId: "refresh-recorded-scope" }
-        : { mode: "selected", hosts: [...targetHosts].sort() };
+        : sortedTargetHosts.length === 1 && targetHostOnly.has(sortedTargetHosts[0])
+          ? { mode: "host", host: sortedTargetHosts[0], includeDomainCookies: false }
+          : { mode: "selected", hosts: sortedTargetHosts };
 
       const readResult = await readSource({
         family: record.source.browserFamily,
@@ -240,13 +280,40 @@ export function createCookieRefreshService(options: {
         };
       }
 
-      // Filter source cookies strictly to the recorded sites & authorized hosts.
+      // Recheck target fingerprints immediately before writing so local logins or
+      // cookie rotations made while awaiting source decryption/Keychain are never overwritten.
+      let activeTargetSites = targetSites;
+      if (!includeChanged) {
+        let freshLocal: Map<string, Cookie[]>;
+        try {
+          freshLocal = groupLocal(await targetSession.cookies.get({}));
+        } catch {
+          options.log?.("Could not recheck local cookie fingerprints before writing.");
+          return browserCookieImportFailure("readFailed", { browser: record.source.browserLabel });
+        }
+        if (!current()) return browserCookieImportFailure("notAuthorized");
+        const recheckSec = Date.now() / 1000;
+        local = freshLocal;
+        activeTargetSites = [];
+        for (const [site, baseline] of targetSites) {
+          const rows = (freshLocal.get(site) ?? []).filter((row) => authorizedForBaseline(row.domain!, baseline));
+          const fps = rows.map(fingerprint);
+          localBySite.set(site, fps);
+          if (siteChangedSinceImport(baseline.cookies, fps, recheckSec)) {
+            keptSites.add(site);
+          } else {
+            activeTargetSites.push([site, baseline]);
+          }
+        }
+      }
+
+      // Filter source cookies strictly to the recorded sites, authorized hosts, and host-only rules.
       const sourceBySite = new Map<string, SourceCookieToWrite[]>();
       const writable: SourceCookieToWrite[] = [];
-      for (const [site, baseline] of targetSites) {
+      for (const [site, baseline] of activeTargetSites) {
         const matches = readResult.cookies.filter((c) => {
           const cSite = cookieImportSite(c.domain);
-          return cSite === site && authorized(c.domain, baseline.hosts);
+          return cSite === site && authorizedForBaseline(c.domain, baseline);
         });
         sourceBySite.set(site, matches);
         writable.push(...matches);
@@ -315,7 +382,7 @@ export function createCookieRefreshService(options: {
           const srcRows = sourceBySite.get(site) ?? [];
           const srcFps = srcRows.map(toSourceFp);
           const afterFps = (afterLocal.get(site) ?? [])
-            .filter((row) => authorized(row.domain!, baseline.hosts))
+            .filter((row) => authorizedForBaseline(row.domain!, baseline))
             .map(fingerprint);
           return {
             site,

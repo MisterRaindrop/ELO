@@ -203,6 +203,8 @@ export interface CookieFingerprint {
 export interface SiteImportRecord {
   importedAt: number;
   hosts: "all" | string[];
+  /** Subset of `hosts` imported with `includeDomainCookies: false` (parent-domain cookies excluded). */
+  hostOnlyHosts?: string[];
   cookies: CookieFingerprint[];
 }
 

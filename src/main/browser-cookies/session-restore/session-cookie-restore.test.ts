@@ -363,6 +363,7 @@ describe("clear and shutdown", () => {
     let preference = false;
     const engine = create(() => preference);
     const { target, cookies } = fakeSession([native]);
+    read.mockResolvedValue([row]);
     await engine.ensureRestored(partition, target);
     engine.trackSession(partition, target);
     expect(cookies.listenerCount("changed")).toBe(0);
@@ -374,11 +375,13 @@ describe("clear and shutdown", () => {
     expect(await store.read(partition)).toEqual([row]);
   });
 
-  it("starts native reads in parallel at quit, keeps known partition keys and creates no helper", async () => {
+  it("starts native reads in parallel at quit, keeps known partition keys and creates no helper when verified", async () => {
     const chip = { ...row, partitionKey: key };
+    const plainRow: CdpCookie = { ...row, name: "plain", secure: false };
+    const plainNative: Cookie = { ...native, name: "plain", secure: false };
     await seed([chip]);
     const first = fakeSession();
-    const second = fakeSession([native, { ...native, name: "persistent", expirationDate: 42 }]);
+    const second = fakeSession([plainNative, { ...native, name: "persistent", expirationDate: 42 }]);
     const engine = create();
     await Promise.all([engine.ensureRestored(partition, first.target), engine.ensureRestored(other, second.target)]);
     expect(write.mock.calls[0][1][0].partition).toEqual({ status: "partitioned", partitionKey: key });
@@ -387,7 +390,7 @@ describe("clear and shutdown", () => {
     read.mockClear();
     write.mockClear();
     first.change();
-    second.change();
+    second.change(plainNative);
     const flushing = engine.flushBeforeExit();
     expect(engine.flushBeforeExit()).toBe(flushing);
     await vi.waitFor(() => expect(second.cookies.get).toHaveBeenCalledOnce());
@@ -397,7 +400,30 @@ describe("clear and shutdown", () => {
     expect(read).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
     expect(await store.read(partition)).toEqual([chip]);
-    expect(await store.read(other)).toEqual([row]);
+    expect(await store.read(other)).toEqual([plainRow]);
+  });
+
+  it("keeps newly set partitioned session cookies partitioned on exit and never downgrades on fallback", async () => {
+    const chip = { ...row, name: "chips", partitionKey: key };
+    const chipsNative: Cookie = { ...native, name: "chips" };
+    const { target, change } = fakeSession([chipsNative]);
+    const engine = create();
+    await engine.ensureRestored(partition, target);
+    change(chipsNative);
+    read.mockResolvedValueOnce([chip]);
+    await engine.flushBeforeExit();
+    expect(read).toHaveBeenCalledOnce();
+    expect(await store.read(partition)).toEqual([chip]);
+
+    // When the partition-aware exit read is unavailable, omit unverified Secure cookies
+    // rather than persisting them as unpartitioned.
+    const secondSession = fakeSession([chipsNative]);
+    const secondEngine = create();
+    await secondEngine.ensureRestored(other, secondSession.target);
+    secondSession.change(chipsNative);
+    read.mockRejectedValueOnce(new Error("cdp unavailable at exit"));
+    await secondEngine.flushBeforeExit();
+    expect(await store.read(other)).toEqual([]);
   });
 
   it("does not revive a removed partitioned row on exit", async () => {
@@ -411,8 +437,10 @@ describe("clear and shutdown", () => {
   });
 
   it("lets exit overtake a stalled helper read and discards the late result", async () => {
+    const plainRow: CdpCookie = { ...row, secure: false };
+    const plainNative: Cookie = { ...native, secure: false };
     const engine = create();
-    const { target, cookies } = fakeSession([native]);
+    const { target, cookies } = fakeSession([plainNative]);
     const started = deferred<void>();
     const pending = deferred<CdpCookie[]>();
     read.mockImplementationOnce(() => { started.resolve(); return pending.promise; });
@@ -420,18 +448,20 @@ describe("clear and shutdown", () => {
     await started.promise;
     await engine.flushBeforeExit(500);
     expect(cookies.get).toHaveBeenCalledOnce();
-    expect(await store.read(partition)).toEqual([row]);
-    pending.resolve([{ ...row, value: "stale" }]);
+    expect(await store.read(partition)).toEqual([plainRow]);
+    pending.resolve([{ ...plainRow, value: "stale" }]);
     await save;
     expect(read).toHaveBeenCalledOnce();
-    expect(await store.read(partition)).toEqual([row]);
+    expect(await store.read(partition)).toEqual([plainRow]);
   });
 
-  it("falls back to the native jar when a CDP reader is not available", async () => {
-    const { target } = fakeSession([native, { ...native, name: "persistent", expirationDate: 0 }]);
+  it("falls back to the native jar when a CDP reader is not available without downgrading unverified Secure rows", async () => {
+    const plainRow: CdpCookie = { ...row, name: "plain", secure: false };
+    const plainNative: Cookie = { ...native, name: "plain", secure: false };
+    const { target } = fakeSession([native, plainNative, { ...native, name: "persistent", expirationDate: 0 }]);
     read.mockRejectedValueOnce(new Error("unavailable"));
     await create().saveAfterImport(partition, target);
-    expect(await store.read(partition)).toEqual([row]);
+    expect(await store.read(partition)).toEqual([plainRow]);
   });
 
   it("skips incomplete restores at quit and bounds a hung native read", async () => {
