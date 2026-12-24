@@ -146,7 +146,8 @@ describe("Moshi Hub Bot & Schedule Electron GUI", () => {
       await pausedRow.getByRole("button", { name: "取消", exact: true }).waitFor({ state: "visible" });
 
       // 2. Open Runtime Center (⌥⌘R): verify 继续推进 on paused chat row and 取消 on queued row.
-      await page.keyboard.press(process.platform === "darwin" ? "Alt+Meta+r" : "Alt+Control+r");
+      // use-app-shortcuts.ts matches metaKey + altKey + KeyR across all platforms.
+      await page.keyboard.press("Alt+Meta+r");
       const runtimeDialog = page.locator('section[role="dialog"][aria-label="运行中心"]');
       await runtimeDialog.waitFor({ state: "visible", timeout: 10_000 });
 

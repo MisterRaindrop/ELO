@@ -171,7 +171,8 @@ export class ElectronPlaywrightDriver implements AppDriver {
     if (this.app) {
       const child = this.app.process();
       try {
-        await within(this.app.close(), 10_000, "Graceful Electron shutdown timed out");
+        // Must exceed shutdownApplication()'s 12s internal teardown deadline on Linux CI runners.
+        await within(this.app.close(), 20_000, "Graceful Electron shutdown timed out");
       } catch (error) {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
         problems.push(error);
