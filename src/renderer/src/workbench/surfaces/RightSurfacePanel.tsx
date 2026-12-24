@@ -8,6 +8,10 @@ import {
   type BrowserDiagnosticsSummary,
   type BrowserElementCapture,
 } from "../../../../shared/browser-agent-loop";
+import type {
+  BrowserSignInImportOffer,
+  BrowserSignInImportOfferEventItem,
+} from "../../../../shared/browser-cookies/types";
 import {
   ipcChannels,
   type Language,
@@ -19,6 +23,7 @@ import {
   type RemoteFileDownloadResult,
 } from "../../../../shared/contracts";
 import {
+  resolveBrowserAddressInput,
   surfaceWorkbenchChannels as ch,
   type CodePopoutPayload,
   type CodeSurfaceTransfer,
@@ -806,6 +811,7 @@ function ScopedRightSurfacePanel({
   const [poppedOutIds, setPoppedOutIds] = useState<Record<string, boolean>>({});
   const [diagnosticsByTab, setDiagnosticsByTab] = useState<Record<string, BrowserDiagnosticsSummary>>({});
   const [pickedCapturesByTab, setPickedCapturesByTab] = useState<Record<string, BrowserElementCapture | null>>({});
+  const [signInOffersByTab, setSignInOffersByTab] = useState<Record<string, BrowserSignInImportOffer | null>>({});
   const [addressDraft, setAddressDraft] = useState("");
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [codeOpenTarget, setCodeOpenTarget] = useState<MonacoCodeOpenTarget | null>(null);
@@ -930,6 +936,9 @@ function ScopedRightSurfacePanel({
             forward: event.forward,
             loading: event.loading,
             failed: event.failed,
+            failureCode: event.failureCode,
+            failureDescription: event.failureDescription,
+            failedUrl: event.failedUrl,
           },
         }));
       } else if (event.type === "popout-changed") {
@@ -949,6 +958,9 @@ function ScopedRightSurfacePanel({
       } else if (event.type === "web-element-picked") {
         if (!browserNavigations.current.has(event.id)) return;
         setPickedCapturesByTab((prev) => ({ ...prev, [event.id]: event.capture }));
+      } else if (event.type === "web-sign-in-import-offer") {
+        if (!browserNavigations.current.has(event.id)) return;
+        setSignInOffersByTab((prev) => ({ ...prev, [event.id]: event.offer }));
       } else if (event.type === "code-popout-restore") {
         if (event.transfer.hostId !== hostId) {
           void window.moshi.invoke(ch.codePopoutReady, { id: event.transfer.id, restored: false }).catch(() => undefined);
@@ -977,13 +989,33 @@ function ScopedRightSurfacePanel({
     });
   }, [hostId, scopeKey, subscribeToSurfaceEvents]);
 
-  // Sync address bar when active browser tab changes
+  useEffect(() => {
+    void window.moshi
+      ?.invoke<BrowserSignInImportOfferEventItem[]>(ch.webSignInOfferList)
+      .then((items) => {
+        if (!mounted.current || !Array.isArray(items) || items.length === 0) return;
+        setSignInOffersByTab((prev) => {
+          const next = { ...prev };
+          for (const item of items) {
+            if (browserNavigations.current.has(item.tabId)) next[item.tabId] = item.offer;
+          }
+          return next;
+        });
+      })
+      .catch(() => undefined);
+  }, []);
+
+  // Sync address bar when active browser tab changes or guest navigates/redirects.
+  const activeBrowserLiveUrl =
+    activeTab?.kind === "browser" && !activeTab.tunneled && !activeTab.filePath
+      ? webStates[activeTab.id]?.url
+      : undefined;
   useEffect(() => {
     if (activeTab?.kind === "browser") {
-      setAddressDraft(activeTab.displayUrl ?? webStates[activeTab.id]?.url ?? "");
+      setAddressDraft(activeBrowserLiveUrl || activeTab.displayUrl || "");
       setBrowserError(null);
     }
-  }, [activeTab?.id, activeTab?.displayUrl]);
+  }, [activeTab?.id, activeTab?.displayUrl, activeBrowserLiveUrl]);
 
   const loadMarkdownFile = useCallback(async (filePath: string, fileHostId = hostId): Promise<void> => {
     if (!fileHostId || !filePath) return;
@@ -1015,8 +1047,23 @@ function ScopedRightSurfacePanel({
     if (!trimmed) return;
     const navigation = Symbol();
     browserNavigations.current.set(tabId, navigation);
-    const normalized = /^https?:\/\//iu.test(trimmed) ? trimmed : `http://${trimmed}`;
+    const normalized = resolveBrowserAddressInput(trimmed);
     setBrowserError(null);
+    setWebStates((prev) => {
+      const existing = prev[tabId];
+      if (!existing?.failed) return prev;
+      return {
+        ...prev,
+        [tabId]: {
+          ...existing,
+          failed: false,
+          failureCode: undefined,
+          failureDescription: undefined,
+          failedUrl: undefined,
+          loading: true,
+        },
+      };
+    });
     try {
       const fileHostId = context?.hostId ?? hostId ?? FLOATING_LOCAL_HOST_ID;
       const html = context?.filePath ? await window.moshi.invoke<SurfaceHtmlPreviewResult>(ch.htmlPreview, { hostId: fileHostId, filePath: context.filePath }) : undefined;
@@ -1103,19 +1150,21 @@ function ScopedRightSurfacePanel({
     }
 
     if (kind === "browser") {
-      const initialUrl = opts?.filePath ?? opts?.url ?? "http://127.0.0.1:5173";
+      const initialUrl = opts?.filePath ?? opts?.url;
       const id = nextTabId("browser");
       const newTab: SurfaceTabItem = {
         id,
         kind: "browser",
-        title: opts?.filePath?.split("/").pop() ?? shortUrlTitle(initialUrl),
+        title: opts?.filePath?.split("/").pop() ?? (initialUrl ? shortUrlTitle(initialUrl) : t.browser),
         displayUrl: initialUrl,
         fileHostId: opts?.hostId ?? hostId,
         filePath: opts?.filePath,
       };
       setTabs((prev) => [...prev.filter((tab) => tab.kind !== "launcher"), newTab]);
       setActiveTabId(id);
-      void navigateBrowserTab(id, initialUrl, { filePath: opts?.filePath, hostId: opts?.hostId });
+      if (initialUrl) {
+        void navigateBrowserTab(id, initialUrl, { filePath: opts?.filePath, hostId: opts?.hostId });
+      }
       return;
     }
 
@@ -1740,6 +1789,12 @@ function ScopedRightSurfacePanel({
             pickedCapture={pickedCapturesByTab[activeTab.id] ?? null}
             onClearPickedCapture={() =>
               setPickedCapturesByTab((prev) => ({ ...prev, [activeTab.id]: null }))
+            }
+            signInOffer={signInOffersByTab[activeTab.id] ?? null}
+            onDismissSignInOffer={(offerId) =>
+              setSignInOffersByTab((prev) =>
+                prev[activeTab.id]?.offerId === offerId ? { ...prev, [activeTab.id]: null } : prev,
+              )
             }
             onOpenInExternalBrowser={onOpenInExternalBrowser}
             onSendToAgent={

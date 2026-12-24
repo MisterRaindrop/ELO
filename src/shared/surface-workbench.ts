@@ -1,4 +1,5 @@
 import type { BrowserElementCapture } from "./browser-agent-loop";
+import type { BrowserSignInImportOffer } from "./browser-cookies/types";
 import type { InlineAiProvider, LspLanguageId } from "./code-editor-settings";
 import type { Language } from "./contracts";
 
@@ -715,6 +716,9 @@ export type SurfaceWorkbenchEvent =
       forward: boolean;
       loading: boolean;
       failed?: boolean;
+      failureCode?: number;
+      failureDescription?: string;
+      failedUrl?: string;
     }
   | {
       type: "popout-changed";
@@ -788,6 +792,11 @@ export type SurfaceWorkbenchEvent =
       type: "web-element-picked";
       id: string;
       capture: BrowserElementCapture;
+    }
+  | {
+      type: "web-sign-in-import-offer";
+      id: string;
+      offer: BrowserSignInImportOffer | null;
     };
 
 export const surfaceWorkbenchChannels = {
@@ -810,8 +819,22 @@ export const surfaceWorkbenchChannels = {
   webDiagnosticsGet: "moshi-surface:web-diagnostics-get",
   webDiagnosticsClear: "moshi-surface:web-diagnostics-clear",
   webProfileList: "moshi-surface:web-profile-list",
+  webProfileCreate: "moshi-surface:web-profile-create",
+  webProfileDelete: "moshi-surface:web-profile-delete",
   webImportCookies: "moshi-surface:web-import-cookies",
   webClearProfileCookies: "moshi-surface:web-clear-profile-cookies",
+  webCookieDetectBrowsers: "moshi-surface:web-cookie-detect-browsers",
+  webCookieListSourceSites: "moshi-surface:web-cookie-list-source-sites",
+  webCookieConfirmAllSites: "moshi-surface:web-cookie-confirm-all-sites",
+  webCookieImportFromBrowser: "moshi-surface:web-cookie-import-from-browser",
+  webCookieRefreshSource: "moshi-surface:web-cookie-refresh-source",
+  webCookieRefresh: "moshi-surface:web-cookie-refresh",
+  webSignInOfferList: "moshi-surface:web-sign-in-offer-list",
+  webSignInOfferRespond: "moshi-surface:web-sign-in-offer-respond",
+  webSignInOfferSetOccluded: "moshi-surface:web-sign-in-offer-set-occluded",
+  webCookieSettingsGet: "moshi-surface:web-cookie-settings-get",
+  webCookieSettingsSet: "moshi-surface:web-cookie-settings-set",
+  webSignInOfferClearDeclined: "moshi-surface:web-sign-in-offer-clear-declined",
   searchRun: "moshi-surface:search-run",
   searchReplace: "moshi-surface:search-replace",
   workspaceWatchStart: "moshi-surface:workspace-watch-start",
@@ -897,6 +920,34 @@ export const surfaceWorkbenchInvokeChannels: readonly string[] = Object.values(s
 export const surfaceWorkbenchEventChannel = "moshi-surface:event";
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"]);
+const LOCAL_HTTP_SUFFIXES = [".local", ".localhost", ".internal", ".lan", ".home"];
+
+function shouldDefaultToHttpHost(hostWithOptionalPort: string): boolean {
+  const lower = hostWithOptionalPort.toLowerCase();
+  if (!lower) return true;
+  // Bracketed IPv6 literal like [::1] or [::1]:3000
+  if (lower.startsWith("[")) return true;
+  const host = lower.split(":", 1)[0];
+  if (LOOPBACK_HOSTS.has(host)) return true;
+  // IPv4 literal like 192.168.1.10 or 10.0.0.2
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(host)) return true;
+  // Single-label intranet host (e.g. devbox:3000) or mDNS/LAN suffix
+  if (!host.includes(".")) return true;
+  return LOCAL_HTTP_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
+/**
+ * Resolves raw user input from a browser address bar into an http(s) URL.
+ * Localhost, IP literals, single-label hosts, and LAN suffixes default to `http://`;
+ * public multi-label domains default to `https://`.
+ */
+export function resolveBrowserAddressInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "about:blank" || /^https?:\/\//iu.test(trimmed)) return trimmed;
+  const authority = trimmed.split(/[/?#]/u, 1)[0] ?? "";
+  return `${shouldDefaultToHttpHost(authority) ? "http" : "https"}://${trimmed}`;
+}
 
 export function normalizeSurfaceHttpUrl(raw: string | undefined): string | null {
   if (typeof raw !== "string") return null;

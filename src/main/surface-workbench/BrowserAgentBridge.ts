@@ -1,3 +1,5 @@
+import type { BrowserSessionRuntimeApi } from "../browser-cookies/contracts";
+import { cookieImportSite } from "../../shared/browser-cookies/sites";
 import { randomUUID } from "node:crypto";
 import { session, type Session, type WebContents } from "electron";
 import {
@@ -21,6 +23,16 @@ import { normalizeSurfaceHttpUrl, type SurfaceWorkbenchEvent } from "../../share
 export const MAX_DIAGNOSTIC_ENTRIES = 200;
 export const MOSHI_PICK_PREFIX = "__MOSHI_PICK__:";
 export const MOSHI_PICK_CANCEL = "__MOSHI_PICK_CANCEL__";
+const ELECTRON_INTERNAL_CSP_WARNING_RE = /Electron Security Warning \(Insecure Content-Security-Policy\)/u;
+const ELECTRON_INTERNAL_SANDBOX_SOURCE_RE = /^node:electron\/js2c\/sandbox_bundle\b/u;
+
+export function isElectronInternalDevCspWarning(message: string, sourceId: string | undefined): boolean {
+  return (
+    typeof sourceId === "string" &&
+    ELECTRON_INTERNAL_SANDBOX_SOURCE_RE.test(sourceId) &&
+    ELECTRON_INTERNAL_CSP_WARNING_RE.test(message)
+  );
+}
 const DIAGNOSTICS_DEBOUNCE_MS = 80;
 const MAX_OUTER_HTML_CHARS = 4096;
 const MAX_CONSOLE_MESSAGE_CHARS = 4000;
@@ -54,6 +66,7 @@ interface GuestHandle {
   id: string;
   webContents: WebContents;
   getUrl(): string;
+  document: number;
 }
 
 interface TabDiagnosticsBuffer {
@@ -313,6 +326,65 @@ function buildCookieUrl(item: BrowserCookieImportItem): string | null {
   return normalizeSurfaceHttpUrl(`${item.secure ? "https" : "http"}://${host}${normalizedPath}`);
 }
 
+function manualEntries(request: BrowserImportCookiesRequest): BrowserCookieImportItem[] {
+  return [
+    ...(Array.isArray(request.cookies) ? request.cookies : []),
+    ...(typeof request.netscapeText === "string" && request.netscapeText.trim()
+      ? parseNetscapeCookies(request.netscapeText)
+      : []),
+  ];
+}
+
+export function manualCookieSites(request: BrowserImportCookiesRequest): Set<string> {
+  const sites = new Set<string>();
+  for (const entry of manualEntries(request)) {
+    const url = buildCookieUrl(entry);
+    const site = url && cookieImportSite(new URL(url).hostname);
+    if (site) sites.add(site);
+  }
+  return sites;
+}
+
+export async function writeManualCookies(request: BrowserImportCookiesRequest, sess: Session): Promise<BrowserImportCookiesResult> {
+  const items = manualEntries(request);
+  let imported = 0;
+  let failed = 0;
+  const errors: string[] = [];
+
+  for (const item of items) {
+    const name = typeof item?.name === "string" ? item.name.trim() : "";
+    const url = buildCookieUrl(item);
+    if (!name || !url) {
+      failed += 1;
+      if (errors.length < 10) errors.push(`Skipped invalid cookie entry: ${name || "(unnamed)"}`);
+      continue;
+    }
+    try {
+      await sess.cookies.set({
+        url,
+        name,
+        value: typeof item.value === "string" ? item.value : String(item.value ?? ""),
+        ...(item.domain ? { domain: item.domain } : {}),
+        ...(item.path ? { path: item.path } : {}),
+        ...(item.secure !== undefined ? { secure: Boolean(item.secure) } : {}),
+        ...(item.httpOnly !== undefined ? { httpOnly: Boolean(item.httpOnly) } : {}),
+        ...(item.sameSite ? { sameSite: item.sameSite } : {}),
+        ...(typeof item.expirationDate === "number" && Number.isFinite(item.expirationDate) && item.expirationDate > 0
+          ? { expirationDate: item.expirationDate }
+          : {}),
+      });
+      imported += 1;
+    } catch (error) {
+      failed += 1;
+      if (errors.length < 10) {
+        errors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  return { imported, failed, errors };
+}
+
 export class BrowserAgentBridge {
   private readonly guests = new Map<string, GuestHandle>();
   private readonly wcToTabId = new Map<number, string>();
@@ -323,12 +395,19 @@ export class BrowserAgentBridge {
   private readonly profiles = new Map<string, BrowserProfileInfo>();
   private latestCaptureTabId?: string;
 
-  constructor(private readonly emit: (event: SurfaceWorkbenchEvent) => void) {
+  constructor(
+    private readonly emit: (event: SurfaceWorkbenchEvent) => void,
+    private readonly browserRuntime?: BrowserSessionRuntimeApi,
+  ) {
     this.registerProfile(DEFAULT_BROWSER_PROFILE_ID, "Default");
   }
 
   registerProfile(profileId?: string, label?: string): BrowserProfileInfo {
     const id = normalizeBrowserProfileId(profileId);
+    if (this.browserRuntime) {
+      return this.browserRuntime.listProfiles().find((profile) => profile.id === id)
+        ?? this.browserRuntime.createProfile({ id, label });
+    }
     const existing = this.profiles.get(id);
     if (existing) return existing;
     const info: BrowserProfileInfo = {
@@ -342,7 +421,7 @@ export class BrowserAgentBridge {
   }
 
   listProfiles(): BrowserProfileInfo[] {
-    return [...this.profiles.values()];
+    return this.browserRuntime?.listProfiles() ?? [...this.profiles.values()];
   }
 
   /**
@@ -391,7 +470,7 @@ export class BrowserAgentBridge {
       this.detachWebContents(previous.webContents);
     }
 
-    const handle: GuestHandle = { id: tabId, webContents: wc, getUrl };
+    const handle: GuestHandle = { id: tabId, webContents: wc, getUrl, document: 0 };
     this.guests.set(tabId, handle);
     if (typeof wc.id === "number") {
       this.wcToTabId.set(wc.id, tabId);
@@ -399,6 +478,16 @@ export class BrowserAgentBridge {
 
     const isCurrent = (): boolean => this.guests.get(tabId)?.webContents === wc;
 
+    if (this.browserRuntime) {
+      wc.on("did-navigate", () => {
+        if (!isCurrent()) return;
+        // Diagnostics and picked elements belong to a document, not its successor.
+        handle.document++;
+        this.lastCaptures.delete(tabId);
+        this.inspectingTabs.delete(tabId);
+        if (this.diagnostics.has(tabId)) this.clearDiagnostics(tabId);
+      });
+    }
     wc.on("console-message", (details) => {
       if (!isCurrent()) return;
       const message = typeof details?.message === "string" ? details.message : "";
@@ -410,11 +499,15 @@ export class BrowserAgentBridge {
         this.inspectingTabs.delete(tabId);
         return;
       }
+      const sourceId = typeof details?.sourceId === "string" && details.sourceId ? details.sourceId : undefined;
+      if (isElectronInternalDevCspWarning(message, sourceId)) {
+        return;
+      }
       this.recordConsoleEntry(tabId, {
         id: randomUUID(),
         level: normalizeConsoleLevel(details?.level),
         message: message.slice(0, MAX_CONSOLE_MESSAGE_CHARS),
-        ...(typeof details?.sourceId === "string" && details.sourceId ? { sourceId: details.sourceId } : {}),
+        ...(sourceId ? { sourceId } : {}),
         ...(typeof details?.lineNumber === "number" ? { lineNumber: details.lineNumber } : {}),
         timestamp: Date.now(),
       });
@@ -572,56 +665,16 @@ export class BrowserAgentBridge {
   }
 
   async importCookies(request: BrowserImportCookiesRequest): Promise<BrowserImportCookiesResult> {
+    if (this.browserRuntime) return this.browserRuntime.importManualCookies(request);
     const profileId = normalizeBrowserProfileId(request.profileId);
     this.registerProfile(profileId);
     const sess = session.fromPartition(browserProfilePartition(profileId));
-    const items: BrowserCookieImportItem[] = [
-      ...(Array.isArray(request.cookies) ? request.cookies : []),
-      ...(typeof request.netscapeText === "string" && request.netscapeText.trim()
-        ? parseNetscapeCookies(request.netscapeText)
-        : []),
-    ];
-
-    let imported = 0;
-    let failed = 0;
-    const errors: string[] = [];
-
-    for (const item of items) {
-      const name = typeof item?.name === "string" ? item.name.trim() : "";
-      const url = buildCookieUrl(item);
-      if (!name || !url) {
-        failed += 1;
-        if (errors.length < 10) errors.push(`Skipped invalid cookie entry: ${name || "(unnamed)"}`);
-        continue;
-      }
-      try {
-        await sess.cookies.set({
-          url,
-          name,
-          value: typeof item.value === "string" ? item.value : String(item.value ?? ""),
-          ...(item.domain ? { domain: item.domain } : {}),
-          ...(item.path ? { path: item.path } : {}),
-          ...(item.secure !== undefined ? { secure: Boolean(item.secure) } : {}),
-          ...(item.httpOnly !== undefined ? { httpOnly: Boolean(item.httpOnly) } : {}),
-          ...(item.sameSite ? { sameSite: item.sameSite } : {}),
-          ...(typeof item.expirationDate === "number" && Number.isFinite(item.expirationDate) && item.expirationDate > 0
-            ? { expirationDate: item.expirationDate }
-            : {}),
-        });
-        imported += 1;
-      } catch (error) {
-        failed += 1;
-        if (errors.length < 10) {
-          errors.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-    }
-
-    return { imported, failed, errors };
+    return writeManualCookies(request, sess);
   }
 
   async clearProfileCookies(profileId?: string): Promise<{ cleared: number }> {
     const normalized = normalizeBrowserProfileId(profileId);
+    if (this.browserRuntime) return this.browserRuntime.clearCookies({ kind: "surface", profileId: normalized });
     this.registerProfile(normalized);
     const sess = session.fromPartition(browserProfilePartition(normalized));
     if (sess.cookies?.get && sess.cookies?.remove) {
@@ -632,7 +685,7 @@ export class BrowserAgentBridge {
         if (!host) continue;
         const path = cookie.path || "/";
         const url = `${cookie.secure ? "https" : "http"}://${host}${path.startsWith("/") ? path : `/${path}`}`;
-        await sess.cookies.remove(url, cookie.name).catch(() => undefined);
+        await sess.cookies.remove(url, cookie.name);
         cleared += 1;
       }
       return { cleared };
@@ -691,6 +744,7 @@ export class BrowserAgentBridge {
     getUrl: () => string,
     rawJson: string,
   ): Promise<void> {
+    const document = this.guests.get(tabId)?.document;
     this.inspectingTabs.delete(tabId);
     let parsed: RawPickPayload;
     try {
@@ -738,7 +792,7 @@ export class BrowserAgentBridge {
       }
     }
 
-    if (this.guests.get(tabId)?.webContents !== wc) return;
+    if (this.guests.get(tabId)?.webContents !== wc || this.guests.get(tabId)?.document !== document) return;
 
     const capture: BrowserElementCapture = {
       url: typeof parsed.url === "string" && parsed.url ? parsed.url : getUrl(),

@@ -228,4 +228,94 @@ describe("SurfaceBrowserTab", () => {
       expect(invoke).toHaveBeenCalledWith(ch.webClearProfileCookies, { profileId: "default" });
     });
   });
+
+  it("shows first-time browser import hint on HTTPS pages until imported or dismissed", async () => {
+    window.localStorage?.removeItem?.("moshi:browser-cookie-import:hint-hidden");
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === ch.webProfileList) {
+        return [
+          { id: "default", label: "Default", partition: "persist:moshi-surface-profile-default", isDefault: true },
+        ];
+      }
+      return undefined;
+    });
+    vi.stubGlobal("moshi", { invoke });
+
+    render(
+      <SurfaceBrowserTab
+        {...baseProps({
+          displayUrl: "https://www.google.com/",
+          targetUrl: "https://www.google.com/",
+          addressDraft: "https://www.google.com/",
+        })}
+      />,
+    );
+
+    const importBtn = await screen.findByRole("button", { name: "Import from Browser" });
+    expect(importBtn).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide hint" }));
+    expect(screen.queryByRole("button", { name: "Import from Browser" })).toBeNull();
+    window.localStorage?.removeItem?.("moshi:browser-cookie-import:hint-hidden");
+  });
+
+  it("renders load-failure UI with URL, error code, and Retry button instead of blank guest", async () => {
+    const onNavigate = vi.fn(async () => undefined);
+    const invoke = vi.fn(async () => []);
+    vi.stubGlobal("moshi", { invoke });
+
+    render(
+      <SurfaceBrowserTab
+        {...baseProps({
+          displayUrl: "https://wwww.google.com/",
+          targetUrl: "https://wwww.google.com/",
+          addressDraft: "https://wwww.google.com/",
+          onNavigate,
+          webState: {
+            url: "https://wwww.google.com/",
+            title: "",
+            back: false,
+            forward: false,
+            loading: false,
+            failed: true,
+            failureCode: -100,
+            failureDescription: "ERR_CONNECTION_CLOSED",
+            failedUrl: "https://wwww.google.com/",
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getByText("This page couldn’t be loaded")).toBeVisible();
+    expect(screen.getByText("https://wwww.google.com/")).toBeVisible();
+    expect(screen.getByText("ERR_CONNECTION_CLOSED (-100)")).toBeVisible();
+    expect(document.querySelector("[data-surface-web-id='browser-1']")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onNavigate).toHaveBeenCalledWith("https://wwww.google.com/", {
+      hostId: undefined,
+      filePath: undefined,
+    });
+  });
+
+  it("renders a clean start page when no URL is loaded yet", async () => {
+    const invoke = vi.fn(async () => [
+      { id: "default", label: "Default", partition: "persist:moshi-surface-profile-default", isDefault: true },
+    ]);
+    vi.stubGlobal("moshi", { invoke });
+
+    render(
+      <SurfaceBrowserTab
+        {...baseProps({
+          displayUrl: undefined,
+          targetUrl: undefined,
+          addressDraft: "",
+        })}
+      />,
+    );
+
+    expect(screen.getByText("Enter a web address to get started")).toBeVisible();
+    expect(document.querySelector("[data-surface-web-id='browser-1']")).toBeNull();
+    expect(screen.getByRole("button", { name: "Import from Browser" })).toBeVisible();
+  });
 });

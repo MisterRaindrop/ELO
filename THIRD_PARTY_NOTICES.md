@@ -320,6 +320,7 @@ where indicated.
 | `builder-util-runtime` | 9.7.0 | MIT. Copyright (c) 2015 Loopline Systems. [electron-builder](https://github.com/electron-userland/electron-builder). |
 | `livekit-server-sdk` | 2.19.1 | Apache-2.0. LiveKit and contributors. [LiveKit Node SDKs](https://github.com/livekit/node-sdks). |
 | `node-pty` | 1.1.0 | MIT. Copyright (c) 2012–2015 Christopher Jeffrey. [node-pty](https://github.com/microsoft/node-pty). |
+| `tldts` | 6.1.86 | MIT. Copyright (c) 2017 Thomas Parisot, 2018 Rémi Berson. [tldts](https://github.com/remusao/tldts). |
 | `ws` | 8.23.1 | MIT. Copyright (c) 2011 Einar Otto Stangvik, (c) 2013 Arnout Kazemier and contributors, and (c) 2016 Luigi Pinca and contributors. [ws](https://github.com/websockets/ws). |
 | `zod` | 4.6.7 | MIT. Copyright (c) 2025 Colin McDonnell. [Zod](https://github.com/colinhacks/zod). |
 
@@ -1089,5 +1090,7 @@ OSC 7501 parsing, scanning, bounded records, facets, presentation and managed-ho
 Hook ownership checks and OSC notification history, freshness and invocation boundaries follow Orca's trust and program-status implementation (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
 
 The floating workspace follow-up adapts Orca's panel elevation, default/maximized bounds, anchored menu behavior and segmented Markdown view controls (MIT, Copyright (c) 2026 Lovecast Inc.).
+
+Embedded browser external cookie import, session-cookie persistence across restarts, incremental refresh and sign-in import banners (`src/main/browser-cookies/`, `src/shared/browser-cookies/`, and `src/renderer/src/workbench/surfaces/Browser*.tsx`) adapt Orca's browser cookie import, CDP cookie store, refresh tracking and sign-in offer flow (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc. ELO adds its own unified `BrowserSessionRuntime`, host-scoped IPC contracts and `AgentBrowserGateway` for MCP/CLI access control.
 
 Live agent rate-limit providers (`src/main/rate-limits`: Claude OAuth usage, Codex app-server/backend usage, Antigravity `agy` CLI usage, Cursor local auth and usage summary, OpenCode Go usage) and the sidebar worktree context menu, lifecycle actions (sleep/wake, mute, unread, status, lineage, project groups, open-in) and unified settings row layout adapt Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.

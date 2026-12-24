@@ -89,6 +89,7 @@
     "electron-updater": "^6.8.11",
     "livekit-server-sdk": "^2.19.1",
     "node-pty": "^1.1.0",
+    "tldts": "^6.1.86",
     "ws": "^8.23.1",
     "zod": "^4.6.7"
   },

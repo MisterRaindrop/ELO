@@ -293,18 +293,38 @@ it("denies guest windows and unsafe navigation and reports navigation and render
   });
   wc.emit("did-fail-load", {}, -3);
   expect(emit).toHaveBeenCalledOnce();
-  wc.emit("did-fail-load", {}, -2);
-  expect(emit).toHaveBeenLastCalledWith(expect.objectContaining({ failed: true }));
+  wc.emit("did-fail-load", {}, -2, "ERR_FAILED", "https://another.test/path", true);
+  expect(emit).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      failed: true,
+      failureCode: -2,
+      failureDescription: "ERR_FAILED",
+      failedUrl: "https://another.test/path",
+    }),
+  );
   wc.isLoading.mockReturnValue(false);
   wc.emit("did-stop-loading");
+  expect(emit).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      failed: true,
+      loading: false,
+      failureCode: -2,
+      failureDescription: "ERR_FAILED",
+    }),
+  );
+  wc.emit("did-navigate", {}, "https://another.test/path");
   expect(emit).toHaveBeenLastCalledWith(expect.objectContaining({ failed: false, loading: false }));
   wc.emit("render-process-gone");
-  expect(emit).toHaveBeenLastCalledWith(expect.objectContaining({ failed: true }));
+  expect(emit).toHaveBeenLastCalledWith(
+    expect.objectContaining({ failed: true, failureDescription: "RENDER_PROCESS_GONE" }),
+  );
 
   wc.loadURL.mockRejectedValueOnce(new Error("Failed to connect"));
   await web.action(item.id, "navigate", "https://unreachable.test/");
-  expect(emit).toHaveBeenCalledTimes(5);
-  expect(emit).toHaveBeenLastCalledWith(expect.objectContaining({ failed: true }));
+  expect(emit).toHaveBeenCalledTimes(6);
+  expect(emit).toHaveBeenLastCalledWith(
+    expect.objectContaining({ failed: true, failedUrl: "https://unreachable.test/", failureDescription: "Failed to connect" }),
+  );
   for (const action of ["back", "forward", "reload", "focus"]) await web.action(item.id, action);
   expect(wc.navigationHistory.goBack).toHaveBeenCalledOnce();
   expect(wc.navigationHistory.goForward).toHaveBeenCalledOnce();
@@ -313,7 +333,7 @@ it("denies guest windows and unsafe navigation and reports navigation and render
   web.close(item.id);
   wc.emit("did-navigate");
   await web.action(item.id, "focus");
-  expect(emit).toHaveBeenCalledTimes(5);
+  expect(emit).toHaveBeenCalledTimes(6);
   expect(wc.focus).toHaveBeenCalledOnce();
 });
 

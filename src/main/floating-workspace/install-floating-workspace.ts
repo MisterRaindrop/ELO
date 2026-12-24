@@ -4,6 +4,7 @@ import { dialog, type BrowserWindow, type Session } from "electron";
 import { floatingWorkspaceEventChannel } from "../../shared/settings/floating-workspace-channels";
 import type { FloatingWorkspaceEvent } from "../../shared/floating-workspace";
 import type { NetworkProxySettings } from "../../shared/network/network-proxy";
+import type { BrowserSessionRuntimeApi } from "../browser-cookies/contracts";
 import type { DaemonManager } from "../daemon/daemon-manager";
 import type { ProxyEnvInput } from "../network/proxy-settings";
 import { FloatingWorkspaceStore } from "./FloatingWorkspaceStore";
@@ -13,6 +14,7 @@ import { registerFloatingWorkspaceIpc } from "./register-floating-workspace-ipc"
 
 export function installFloatingWorkspace(options: {
   dataDirectory: string;
+  browserRuntime?: BrowserSessionRuntimeApi;
   daemon: DaemonManager;
   window(): BrowserWindow | null;
   trustedSender(event: Electron.IpcMainInvokeEvent): boolean;
@@ -35,13 +37,14 @@ export function installFloatingWorkspace(options: {
   const emit = (event: FloatingWorkspaceEvent): void => { const owner = options.window(); if (owner && !owner.isDestroyed() && !owner.webContents.isDestroyed()) owner.webContents.send(floatingWorkspaceEventChannel, event); };
   const browser = new FloatingBrowserHost({
     owner: options.window,
+    browserRuntime: options.browserRuntime,
     emit,
     initialProxySettings: options.initialProxySettings,
     resolveProxyEnv: options.resolveProxyEnv,
   });
   const stopData = runtime.manager.onData((chunk) => emit({ type: "terminal-data", ...chunk }));
   const stopExit = runtime.manager.onExit(({ connectionId }) => emit({ type: "terminal-exit", connectionId }));
-  const unregister = registerFloatingWorkspaceIpc({ store, runtime, browser, trustedSender: options.trustedSender });
+  const unregister = registerFloatingWorkspaceIpc({ store, runtime, browser, browserRuntime: options.browserRuntime, trustedSender: options.trustedSender });
   const detach = (): void => { runtime.detach(); browser.detach(); };
   return {
     detach,
