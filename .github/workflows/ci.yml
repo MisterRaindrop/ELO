@@ -5,9 +5,6 @@ on:
     types: [opened, synchronize, reopened, edited, ready_for_review]
   push:
     branches: [main]
-  schedule:
-    # Daily scheduled CI run (02:00 UTC / 10:00 Asia/Shanghai)
-    - cron: '0 2 * * *'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -372,7 +369,7 @@ jobs:
       GIT_CONFIG_VALUE_0: "false"
       NODE_OPTIONS: "--max-old-space-size=6144"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

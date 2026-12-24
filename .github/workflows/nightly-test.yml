@@ -1,7 +1,9 @@
 name: Nightly tests
 
 on:
-  # Local-first mode. GitHub Actions runs only on request.
+  # Run on Mon/Wed/Fri 03:00 Asia/Shanghai (Sun/Tue/Thu 19:00 UTC), plus manual dispatch.
+  schedule:
+    - cron: '0 19 * * 0,2,4'
   workflow_dispatch:
 
 permissions:

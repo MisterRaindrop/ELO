@@ -25,9 +25,20 @@ const providerResponse = () => Response.json({
 });
 const messages = [{ role: "user", content: "Fix application regression" }];
 
-it.each(["nightly-test", "nightly-autofix"])("keeps %s manual-only when present", (name) => {
-  const url = new URL(`../../../.github/workflows/${name}.yml`, import.meta.url);
-  if (name === "nightly-autofix" && !existsSync(url)) return;
+it("limits nightly-test triggers to scheduled Mon/Wed/Fri runs and manual dispatch", () => {
+  const url = new URL("../../../.github/workflows/nightly-test.yml", import.meta.url);
+  const workflow = readFileSync(url, "utf8");
+  const trigger = workflow.split(/^on:\r?$/mu)[1]?.split(/^\S/mu)[0];
+  expect(trigger?.split(/\r?\n/u).filter((line) => /^ {2}[^\s#]/u.test(line))).toEqual([
+    "  schedule:",
+    "  workflow_dispatch:",
+  ]);
+  expect(trigger).toContain("cron: '0 19 * * 0,2,4'");
+});
+
+it("keeps nightly-autofix manual-only when present", () => {
+  const url = new URL("../../../.github/workflows/nightly-autofix.yml", import.meta.url);
+  if (!existsSync(url)) return;
   const workflow = readFileSync(url, "utf8");
   const trigger = workflow.split(/^on:\r?$/mu)[1]?.split(/^\S/mu)[0];
   expect(trigger?.split(/\r?\n/u).filter((line) => /^ {2}[^\s#]/u.test(line))).toEqual(["  workflow_dispatch:"]);
