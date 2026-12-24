@@ -5,7 +5,8 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="许可证：Apache-2.0" /></a>
   <a href="https://github.com/MisterRaindrop/ELO/releases"><img src="https://img.shields.io/github/v/release/MisterRaindrop/ELO" alt="最新发布" /></a>
-  <a href="https://github.com/MisterRaindrop/ELO/actions/workflows/ci.yml"><img src="https://github.com/MisterRaindrop/ELO/actions/workflows/ci.yml/badge.svg" alt="CI 状态" /></a>
+  <a href="ROADMAP.md"><img src="https://img.shields.io/badge/status-public%20beta-orange" alt="状态：公开测试版" /></a>
+  <a href="https://github.com/MisterRaindrop/ELO/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/MisterRaindrop/ELO/ci.yml?branch=main&amp;label=CI" alt="CI 状态" /></a>
   <a href="docs/zh-CN/platforms.md"><img src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000" alt="平台：macOS Apple Silicon" /></a>
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="欢迎提交 PR" /></a>
   <a href="https://github.com/MisterRaindrop/ELO/discussions"><img src="https://img.shields.io/github/discussions/MisterRaindrop/ELO" alt="GitHub Discussions" /></a>
@@ -28,6 +29,9 @@
 ---
 
 **ELO** 是一个开源的 **Agentic Development Environment（ADE，面向编程 Agent 的开发环境）**，让你在代码旁并行运行、隔离并审阅 AI 编程 Agent——支持 macOS 本机与 Linux SSH 持久会话。
+
+> [!NOTE]
+> **公开测试版（Public Beta，`0.x`）：** ELO 目前正处于积极迭代阶段。核心的 macOS 工作台、持久化 SSH Daemon 与多 Agent 流程已可用于日常开发，部分功能、配置项与跨平台支持仍在持续打磨中。非常欢迎通过 [Issues](https://github.com/MisterRaindrop/ELO/issues) 和 [Discussions](https://github.com/MisterRaindrop/ELO/discussions) 反馈问题或建议。
 
 <p align="center">
   <picture>
@@ -88,12 +92,12 @@ npm run dev
 
 | 能力领域 | 提供的功能 | 当前状态 |
 | --- | --- | --- |
-| **多 Agent 工作台与 Agent Hub** | 多 Agent 命令行与 ACP 协议兼容（Claude Code、Codex、Gemini CLI 等）、自定义 Agent 注册表、终端/结构化聊天切换、统一 MCP / 技能 / 指令分发 | `Stable` |
-| **持久化本机与 SSH 终端** | 本机 Rust/Node daemon、SSH + tmux、受管 Linux Node 包与可选静态 Rust/musl daemon，断网与重启后无损重连 | `Stable` |
-| **Git 工作树、差异审阅与沙箱** | 按任务隔离分支与工作树、内置 Diff 审阅、命令审批门控，以及操作系统级进程隔离（macOS Seatbelt / Linux `bwrap`） | `Stable`（工作树）· `Beta`（OS 沙箱） |
-| **Bot、Autopilot 与插件 SDK** | 定时与按需 Bot、受治理的 Autopilot Worker、Webhook/聊天连接器、内置插件（知识库、Skin Studio）及 `@elo/plugin-sdk` | `Stable`（内置）· `Beta`（第三方 SDK） |
+| **多 Agent 工作台与 Agent Hub** | 多 Agent 命令行与 ACP 协议兼容（Claude Code、Codex、Gemini CLI 等）、自定义 Agent 注册表、终端/结构化聊天切换、统一 MCP / 技能 / 指令分发 | `Beta` |
+| **持久化本机与 SSH 终端** | 本机 Rust/Node daemon、SSH + tmux、受管 Linux Node 包与可选静态 Rust/musl daemon，断网与重启后无损重连 | `Beta` |
+| **Git 工作树、差异审阅与沙箱** | 按任务隔离分支与工作树、内置 Diff 审阅、命令审批门控，以及操作系统级进程隔离（macOS Seatbelt / Linux `bwrap`） | `Beta` |
+| **Bot、Autopilot 与插件 SDK** | 定时与按需 Bot、受治理的 Autopilot Worker、Webhook/聊天连接器、内置插件（知识库、Skin Studio）及 `@elo/plugin-sdk` | `Beta` |
 | **移动端协同与本地语音** | 原生 SwiftUI iPhone 客户端源码（`ios/`）、自建 Go Noise NK 中继（`services/moshi-relay/`）、Apple Silicon 本地语音栈、Web Remote PWA（`apps/web-remote/`） | `Beta`（iOS、中继、语音）· `Experimental`（Web Remote） |
-| **桌面平台构建目标** | 官方签名公证的 Apple Silicon macOS 安装包；Windows x64 与 Linux x64/arm64 桌面构建已在 CI 验证（官方安装包暂缓发布） | `Stable`（macOS arm64）· `Experimental`（Windows 与 Linux） |
+| **桌面平台构建目标** | 官方签名公证的 Apple Silicon macOS 安装包；Windows x64 与 Linux x64/arm64 桌面构建已在 CI 验证（官方安装包暂缓发布） | `Beta`（macOS arm64）· `Experimental`（Windows 与 Linux） |
 
 ## 系统架构
 

@@ -5,7 +5,8 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0" /></a>
   <a href="https://github.com/MisterRaindrop/ELO/releases"><img src="https://img.shields.io/github/v/release/MisterRaindrop/ELO" alt="Latest Release" /></a>
-  <a href="https://github.com/MisterRaindrop/ELO/actions/workflows/ci.yml"><img src="https://github.com/MisterRaindrop/ELO/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="ROADMAP.md"><img src="https://img.shields.io/badge/status-public%20beta-orange" alt="Status: Public Beta" /></a>
+  <a href="https://github.com/MisterRaindrop/ELO/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/MisterRaindrop/ELO/ci.yml?branch=main&amp;label=CI" alt="CI" /></a>
   <a href="docs/en/platforms.md"><img src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000" alt="Platform: macOS Apple Silicon" /></a>
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen" alt="PRs Welcome" /></a>
   <a href="https://github.com/MisterRaindrop/ELO/discussions"><img src="https://img.shields.io/github/discussions/MisterRaindrop/ELO" alt="GitHub Discussions" /></a>
@@ -28,6 +29,9 @@
 ---
 
 **ELO** is an open-source **Agentic Development Environment (ADE)** for running, isolating, and reviewing AI coding agents alongside your code — locally on macOS and persistently over SSH.
+
+> [!NOTE]
+> **Public Beta (`0.x`):** ELO is under active development. Core macOS workspace, persistent SSH daemon, and multi-agent workflows are ready for daily use, while several features, settings, and cross-platform targets are still evolving. Feedback and bug reports are very welcome in [Issues](https://github.com/MisterRaindrop/ELO/issues) and [Discussions](https://github.com/MisterRaindrop/ELO/discussions).
 
 <p align="center">
   <picture>
@@ -88,12 +92,12 @@ Run `npm run build` to type-check and build the desktop app, or `npm test` to ru
 
 | Area | Capabilities | Status |
 | --- | --- | --- |
-| **Multi-agent workspace & Agent Hub** | Built-in multi-agent CLI & ACP compatibility (Claude Code, Codex, Gemini CLI, and more), custom agent registry, live session switching, and unified MCP / skills / instructions provisioning | `Stable` |
-| **Persistent local & SSH terminals** | Reconnectable PTY sessions and scrollback via local Rust/Node daemon, SSH + tmux, managed Linux Node bundle, and opt-in static Rust/musl daemon | `Stable` |
-| **Git worktrees, diff review & sandboxing** | Dedicated branch/worktree per task, inline diff review, approval gates, and OS process isolation (macOS Seatbelt / Linux `bwrap`) | `Stable` (worktrees) · `Beta` (OS sandbox) |
-| **Bots, Autopilot & Plugin SDK** | Scheduled/on-demand Bots, governed Autopilot workers, webhooks/connectors, bundled plugins (Knowledge Base, Skin Studio), and `@elo/plugin-sdk` | `Stable` (bundled) · `Beta` (3rd-party SDK) |
+| **Multi-agent workspace & Agent Hub** | Built-in multi-agent CLI & ACP compatibility (Claude Code, Codex, Gemini CLI, and more), custom agent registry, live session switching, and unified MCP / skills / instructions provisioning | `Beta` |
+| **Persistent local & SSH terminals** | Reconnectable PTY sessions and scrollback via local Rust/Node daemon, SSH + tmux, managed Linux Node bundle, and opt-in static Rust/musl daemon | `Beta` |
+| **Git worktrees, diff review & sandboxing** | Dedicated branch/worktree per task, inline diff review, approval gates, and OS process isolation (macOS Seatbelt / Linux `bwrap`) | `Beta` |
+| **Bots, Autopilot & Plugin SDK** | Scheduled/on-demand Bots, governed Autopilot workers, webhooks/connectors, bundled plugins (Knowledge Base, Skin Studio), and `@elo/plugin-sdk` | `Beta` |
 | **Companion surfaces & local voice** | Native SwiftUI iPhone companion source (`ios/`), self-hosted Go Noise NK relay (`services/moshi-relay/`), Apple Silicon voice stack, and Web Remote PWA (`apps/web-remote/`) | `Beta` (iOS, relay, voice) · `Experimental` (Web Remote) |
-| **Desktop platform targets** | Signed/notarized Apple Silicon macOS builds; Windows x64 and Linux x64/arm64 desktop builds tested in CI (official installers paused) | `Stable` (macOS arm64) · `Experimental` (Windows & Linux) |
+| **Desktop platform targets** | Signed/notarized Apple Silicon macOS builds; Windows x64 and Linux x64/arm64 desktop builds tested in CI (official installers paused) | `Beta` (macOS arm64) · `Experimental` (Windows & Linux) |
 
 ## Architecture
 
