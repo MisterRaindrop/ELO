@@ -20,7 +20,9 @@ interface Tracker {
   saved: CdpCookie[];
   touched: Set<string>;
   removed: Set<string>;
+  unverified: Set<string>;
   removalCount: number;
+  unverifiedCount: number;
   generation: number;
   timer?: ReturnType<typeof setTimeout>;
   saving: Promise<void>;
@@ -98,7 +100,12 @@ function isSession(cookie: Cookie): boolean {
 // Electron omits CHIPS keys. Never turn a known or potentially partitioned cookie
 // (any unverified Secure session cookie, or multiple twins sharing a scope) into an
 // ordinary unpartitioned cookie.
-function nativeRows(previous: CdpCookie[], removed: Set<string>, live: Cookie[]): CdpCookie[] {
+function nativeRows(
+  previous: CdpCookie[],
+  removed: Set<string>,
+  unverified: Set<string>,
+  live: Cookie[],
+): CdpCookie[] {
   const saved = byScope(previous);
   const groups = byScope(live);
   const rows: CdpCookie[] = [];
@@ -108,7 +115,7 @@ function nativeRows(previous: CdpCookie[], removed: Set<string>, live: Cookie[])
     const session = current.filter(isSession).map(toSnapshot);
     if (!prior.some((c) => c.partitionKey)) {
       if (current.length === 1 && session.length === 1) {
-        const knownUnpartitioned = prior.length === 1 && !removed.has(key);
+        const knownUnpartitioned = prior.length === 1 && !removed.has(key) && !unverified.has(key);
         // CHIPS requires Secure; non-Secure cookies can never be partitioned.
         if (knownUnpartitioned || !session[0].secure) {
           rows.push(session[0]);
@@ -133,7 +140,12 @@ function nativeRows(previous: CdpCookie[], removed: Set<string>, live: Cookie[])
   return rows;
 }
 
-function hasAmbiguousNativeSessionRows(previous: CdpCookie[], removed: Set<string>, live: Cookie[]): boolean {
+function hasAmbiguousNativeSessionRows(
+  previous: CdpCookie[],
+  removed: Set<string>,
+  unverified: Set<string>,
+  live: Cookie[],
+): boolean {
   const saved = byScope(previous);
   const groups = byScope(live);
   for (const [key, current] of groups) {
@@ -142,7 +154,7 @@ function hasAmbiguousNativeSessionRows(previous: CdpCookie[], removed: Set<strin
     const prior = saved.get(key) ?? [];
     if (!prior.some((c) => c.partitionKey)) {
       if (current.length !== 1 || session.length !== 1) return true;
-      const knownUnpartitioned = prior.length === 1 && !removed.has(key);
+      const knownUnpartitioned = prior.length === 1 && !removed.has(key) && !unverified.has(key);
       if (!knownUnpartitioned && session[0].secure) return true;
       continue;
     }
@@ -194,8 +206,21 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
     const deferred: CdpCookie[] = [];
     const writes: Promise<void>[] = [];
     for (const [key, group] of byScope(saved)) {
-      if (t.touched.has(key)) continue;
-      if (present?.has(key) && group.length === 1 && !group[0].partitionKey) continue;
+      if (t.touched.has(key)) {
+        if (group.some((c) => c.secure)) {
+          t.unverified.add(key);
+          t.unverifiedCount++;
+        }
+        continue;
+      }
+      if (present?.has(key) && group.length === 1 && !group[0].partitionKey) {
+        // Native enumeration cannot prove the existing live cookie is unpartitioned.
+        if (group[0].secure) {
+          t.unverified.add(key);
+          t.unverifiedCount++;
+        }
+        continue;
+      }
       if (!present || group.length > 1 || group[0].partitionKey) {
         deferred.push(...group);
         continue;
@@ -217,8 +242,15 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
     const known = new Set((await storage.readAllCookiesViaCdp(t.target)).map(identity));
     if (!current()) return;
     const remaining = deferred.filter((row) => {
-      if (t.touched.has(scope(row)) || known.has(identity(row)) ||
-          (!row.partitionKey && present?.has(scope(row)))) return false;
+      const rowScope = scope(row);
+      if (t.touched.has(rowScope) || (!row.partitionKey && present?.has(rowScope) && !known.has(identity(row)))) {
+        if (row.secure) {
+          t.unverified.add(rowScope);
+          t.unverifiedCount++;
+        }
+        return false;
+      }
+      if (known.has(identity(row))) return false;
       known.add(identity(row));
       return true;
     });
@@ -233,26 +265,33 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
     if (result.confirmedCount !== remaining.length) throw new Error("Incomplete session restore.");
   }
 
-  async function capture(t: Tracker, exit: boolean, exitDeadlineAt?: number): Promise<CdpCookie[]> {
+  async function capture(
+    t: Tracker,
+    exit: boolean,
+    exitDeadlineAt?: number,
+  ): Promise<{ rows: CdpCookie[]; verified: boolean }> {
     if (!exit) {
       try {
         const rows = await storage.readAllCookiesViaCdp(t.target);
-        return rows.filter((c) => c.session && !c.partitionKeyOpaque);
+        return { rows: rows.filter((c) => c.session && !c.partitionKeyOpaque), verified: true };
       } catch (error) {
         if (!active(t.partition)) throw error;
         // Some builds have no CDP reader. Native reads preserve known partitions
         // and non-Secure rows, and drop unverified Secure rows rather than downgrading CHIPS.
         log?.("Using the native session cookie list for this snapshot.");
       }
-      return nativeRows(t.saved, t.removed, await t.target.cookies.get({}));
+      return {
+        rows: nativeRows(t.saved, t.removed, t.unverified, await t.target.cookies.get({})),
+        verified: false,
+      };
     }
 
     const live = await t.target.cookies.get({});
-    if (!hasAmbiguousNativeSessionRows(t.saved, t.removed, live)) {
-      return nativeRows(t.saved, t.removed, live);
+    if (!hasAmbiguousNativeSessionRows(t.saved, t.removed, t.unverified, live)) {
+      return { rows: nativeRows(t.saved, t.removed, t.unverified, live), verified: false };
     }
 
-    // New Secure or twin session cookies may carry CHIPS partition keys omitted by
+    // New, skipped, or twin Secure session cookies may carry CHIPS partition keys omitted by
     // Electron's native Cookie API. Attempt a bounded partition-aware read within the
     // shutdown budget; if unavailable or timed out, fall back without downgrading them.
     const remainingMs = exitDeadlineAt === undefined ? 2_500 : Math.min(2_500, exitDeadlineAt - Date.now() - 250);
@@ -260,14 +299,14 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
       try {
         const cdpRows = await boundedValue(storage.readAllCookiesViaCdp(t.target), remainingMs);
         if (cdpRows) {
-          return cdpRows.filter((c) => c.session && !c.partitionKeyOpaque);
+          return { rows: cdpRows.filter((c) => c.session && !c.partitionKeyOpaque), verified: true };
         }
       } catch {
         // Fall through to safe native fallback below.
       }
       log?.("Partition-aware exit read unavailable; omitting unverified Secure session cookies.");
     }
-    return nativeRows(t.saved, t.removed, live);
+    return { rows: nativeRows(t.saved, t.removed, t.unverified, live), verified: false };
   }
 
   function save(t: Tracker, exit = false, exitDeadlineAt?: number): Promise<void> {
@@ -281,12 +320,14 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
     const run = start.then(async () => {
       if (!current()) return;
       const removalCount = t.removalCount;
-      const rows = await capture(t, exit, exitDeadlineAt);
+      const unverifiedCount = t.unverifiedCount;
+      const { rows, verified } = await capture(t, exit, exitDeadlineAt);
       if (!current()) return;
       await store.write(t.partition, rows, current);
       if (current()) {
         t.saved = rows;
         if (removalCount === t.removalCount) t.removed.clear();
+        if (verified && unverifiedCount === t.unverifiedCount) t.unverified.clear();
       }
     });
     const settled = run.catch(() => log?.("Session snapshot save failed."));
@@ -303,8 +344,8 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
       return disabled ? undefined : existing;
     }
     const t: Tracker = {
-      partition, target, done: false, generation: 0, removalCount: 0,
-      savedFile: "unread", saved: [], removed: new Set(), touched: new Set(),
+      partition, target, done: false, generation: 0, removalCount: 0, unverifiedCount: 0,
+      savedFile: "unread", saved: [], removed: new Set(), unverified: new Set(), touched: new Set(),
       saving: Promise.resolve(), restored: Promise.resolve(), navigation: Promise.resolve(),
       onChange: (_event, cookie, cause, removed) => {
         if (quitting || disposed || disabled || clearingAll || removals.has(partition)) return;
@@ -353,6 +394,7 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
     t.saved = [];
     t.savedFile = "read";
     t.removed.clear();
+    t.unverified.clear();
   }
 
   function clearSnapshot(partition: string): Promise<void> {

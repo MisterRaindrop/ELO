@@ -426,6 +426,27 @@ describe("clear and shutdown", () => {
     expect(await store.read(other)).toEqual([]);
   });
 
+  it("re-verifies live Secure cookies whose restore was skipped due to an existing scope", async () => {
+    await seed([row]);
+    const liveChip = { ...row, value: "live-chips-value", partitionKey: key };
+    const { target } = fakeSession([{ ...native, value: liveChip.value }]);
+    const engine = create();
+    await engine.ensureRestored(partition, target);
+    read.mockResolvedValueOnce([liveChip]);
+    await engine.flushBeforeExit();
+    expect(read).toHaveBeenCalledOnce();
+    expect(await store.read(partition)).toEqual([liveChip]);
+
+    // If verification fails at exit, never downgrade the skipped Secure scope to unpartitioned.
+    await seed([row], other);
+    const second = fakeSession([{ ...native, value: liveChip.value }]);
+    const secondEngine = create();
+    await secondEngine.ensureRestored(other, second.target);
+    read.mockRejectedValueOnce(new Error("cdp unavailable"));
+    await secondEngine.flushBeforeExit();
+    expect(await store.read(other)).toEqual([]);
+  });
+
   it("does not revive a removed partitioned row on exit", async () => {
     await seed([{ ...row, partitionKey: key }]);
     const { target, change } = fakeSession();
