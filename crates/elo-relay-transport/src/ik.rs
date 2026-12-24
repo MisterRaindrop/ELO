@@ -104,9 +104,9 @@ impl IkInitiator {
     ) -> Result<(Self, [u8; MSG1])> {
         check_peer(private, host_pub)?;
         let mut state = builder()
-            .prologue(prologue(space, host)?.as_bytes())
-            .local_private_key(private)
-            .remote_public_key(host_pub)
+            .prologue(prologue(space, host)?.as_bytes())?
+            .local_private_key(private)?
+            .remote_public_key(host_pub)?
             .build_initiator()?;
         let first = write(&mut state, 1, offered)?;
         Ok((Self { state, offered }, first))
@@ -147,8 +147,8 @@ impl IkResponder {
         authorize: impl FnOnce(&Key) -> bool,
     ) -> Result<([u8; MSG2], Session)> {
         let mut state = builder()
-            .prologue(prologue(space, host)?.as_bytes())
-            .local_private_key(private)
+            .prologue(prologue(space, host)?.as_bytes())?
+            .local_private_key(private)?
             .build_responder()?;
         let offered = read(&mut state, 1, msg, MSG1)?;
         let client_pub = remote_key(&state)?;
