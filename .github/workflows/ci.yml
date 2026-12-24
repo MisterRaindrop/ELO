@@ -361,3 +361,41 @@ jobs:
           else
             npx --no-install vitest run --configLoader runner --shard=${{ matrix.shard }}
           fi
+
+  e2e-gui-and-flywheel-scripts:
+    if: inputs.release_tests_only != true && (github.event_name == 'pull_request' || !github.event.deleted)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+      NODE_OPTIONS: "--max-old-space-size=6144"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install tmux and virtual display
+        run: |
+          if ! command -v tmux >/dev/null || ! command -v xvfb-run >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y tmux xvfb xauth
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test flywheel and E2E scripts
+        run: npm run test:e2e-scripts
+
+      - name: Build app for L3 GUI tests
+        run: npm run build:app
+
+      - name: Run L3 Playwright GUI tests
+        run: xvfb-run -a npm run test:nightly:gui

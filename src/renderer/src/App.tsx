@@ -96,7 +96,7 @@ function WorkspaceBoardLoading({ language, sidebarToggle, onClose }: {
 }): React.JSX.Element {
   const close = language === "zh-CN" ? "收起工作区板" : "Close workspace board";
   return (
-    <section className="board-sheet workspace-board-sheet" aria-label={language === "zh-CN" ? "工作区板" : "Workspace board"}>
+    <section className="board-sheet workspace-board-sheet" data-testid="workspace-board-sheet" aria-label={language === "zh-CN" ? "工作区板" : "Workspace board"}>
       <header className="workspace__titlebar">
         <div className="workspace__titlebar-start">{sidebarToggle}</div>
         <span className="page-title">{language === "zh-CN" ? "工作区板" : "Workspace board"}</span>
@@ -4682,7 +4682,7 @@ const AppWorkspace = memo(function AppWorkspace({
       {/* Orca-style Workspace Board (工作区板): deferred until first opened so startup mounts zero board trees. */}
       <Suspense fallback={<WorkspaceBoardLoading language={language} sidebarToggle={alternateHeaderControls} onClose={closeBoard} />}>
       <Presence open={boardShown} ms={200} keepLive={boardMounted}>
-        <section className="board-sheet workspace-board-sheet" aria-label={t.workspaceBoard}>
+        <section className="board-sheet workspace-board-sheet" data-testid="workspace-board-sheet" aria-label={t.workspaceBoard}>
           {boardMounted || boardShown ? (
             <LazyWorkspaceBoard
             open={boardShown}

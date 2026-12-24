@@ -19,24 +19,24 @@ const fixtureDirectory = `workspaces/${fixtureName}`;
 const hostId = "gui-local";
 
 // App.tsx, WorkspaceBoard{,Header,Card}.tsx, NewSessionPage.tsx and NewWorktreeOptions.tsx.
-const board = "section.workspace-board-sheet";
+const board = '[data-testid="workspace-board-sheet"], section.workspace-board-sheet';
 const form = "section.new-session";
 const lane = (status) => `${board} [data-workspace-status-drop-target][data-workspace-status="${status}"]`;
 const branchButton = `${form} [data-ns-menu="worktree"] > button`;
-const searchClear = `${board} button.wb-search__clear`;
+const searchClear = '[data-testid="board-search-clear"], section.workspace-board-sheet button.wb-search__clear';
 const boardClose = `${board} button[aria-label="收起工作区板"], ${board} button[aria-label="Close workspace board"]`;
 const cardSelector = "[data-workspace-board-card-id]";
 const cardButton = "button.wb-card__trigger";
 const selectors = Object.freeze({
-  "app.ready": 'button.workspace__titlebar-button[aria-label="工作区板"], button.workspace__titlebar-button[aria-label="Workspace board"]',
-  "board.search": `${board} input.wb-search__input`,
+  "app.ready": '[data-testid="titlebar-workspace-board"], button.workspace__titlebar-button[aria-label="工作区板"], button.workspace__titlebar-button[aria-label="Workspace board"]',
+  "board.search": '[data-testid="board-search-input"], section.workspace-board-sheet input.wb-search__input',
   "board.filter": `${board} button[aria-label="筛选工作区"], ${board} button[aria-label="Filter workspaces"]`,
   "board.filter-dialog": `${board} .wb-popover--filter[role="dialog"]`,
   "board.lanes": `${board} [data-workspace-board-lane-grid]`,
-  "board.source-add": `${lane("in-progress")} button.wb-lane__add-btn`,
+  "board.source-add": '[data-testid="board-lane-add-in-progress"], section.workspace-board-sheet [data-workspace-status-drop-target][data-workspace-status="in-progress"] button.wb-lane__add-btn',
   "board.destination-lane": `${lane("todo")} [data-workspace-board-lane-scroll]`,
   "worktree.name": `${form} input[placeholder="比如：修复登录"], ${form} input[placeholder="For example: fix the login"]`,
-  "worktree.submit": `${form} button.new-session__send:is([aria-label^="打开终端"], [aria-label^="Open terminal"])`,
+  "worktree.submit": `${form} [data-testid="new-session-submit"]:is([aria-label^="打开终端"], [aria-label^="Open terminal"]), ${form} button.new-session__send:is([aria-label^="打开终端"], [aria-label^="Open terminal"])`,
   "worktree.cancel": `${form} button.new-session__close`,
 });
 
