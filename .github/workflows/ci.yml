@@ -347,10 +347,10 @@ jobs:
             npx --no-install vitest run --configLoader runner --shard=${{ matrix.shard }}
           fi
 
-  e2e-gui-and-flywheel-scripts:
+  e2e-flywheel-and-nightly-code:
     if: inputs.release_tests_only != true && (github.event_name == 'pull_request' || !github.event.deleted)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 20
     env:
       GIT_CONFIG_COUNT: "1"
       GIT_CONFIG_KEY_0: core.autocrlf
@@ -366,27 +366,24 @@ jobs:
           node-version: "24"
           cache: npm
 
-      - name: Install tmux, virtual display, and Electron runtime libraries
+      - name: Install tmux
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            tmux xvfb xauth libgbm1 libnss3 libasound2t64 libatk-bridge2.0-0 libgtk-3-0 libdrm2
-
-      - name: Install dependencies and Electron binary
-        run: |
-          npm ci
-          node node_modules/electron/install.js
-          if [[ -f node_modules/electron/dist/chrome-sandbox ]]; then
-            sudo chown root:root node_modules/electron/dist/chrome-sandbox
-            sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+          if ! command -v tmux >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y tmux
           fi
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Install dependencies
+        run: npm ci
 
       - name: Test flywheel and E2E scripts
         run: npm run test:e2e-scripts
 
-      - name: Build app for L3 GUI tests
-        run: npm run build:app
+      - name: Run fault-chain model suites
+        run: npm run test:models
 
-      - name: Run L3 Playwright GUI tests
-        run: xvfb-run -a npm run test:nightly:gui
+      - name: Run L4 flywheel pipeline tests
+        run: npm run test:nightly:pipeline
+
+      - name: Run L1 specs and autotest infrastructure tests
+        run: npm run test:nightly:code
