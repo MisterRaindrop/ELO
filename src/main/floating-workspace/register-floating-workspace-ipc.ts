@@ -2,12 +2,19 @@
 import { ipcMain } from "electron";
 import { floatingWorkspaceChannels as ch } from "../../shared/settings/floating-workspace-channels";
 import type { FloatingTabKind } from "../../shared/floating-workspace";
+import type { BrowserSessionRuntimeApi } from "../browser-cookies/contracts";
 import type { FloatingBrowserHost, FloatingBrowserRect } from "./FloatingBrowserHost";
 import type { FloatingTerminalRuntime } from "./FloatingTerminalRuntime";
 import type { FloatingWorkspaceStore } from "./FloatingWorkspaceStore";
 
-interface Dependencies { store: FloatingWorkspaceStore; runtime: FloatingTerminalRuntime; browser: FloatingBrowserHost; trustedSender(event: Electron.IpcMainInvokeEvent): boolean }
-export function registerFloatingWorkspaceIpc({ store, runtime, browser, trustedSender }: Dependencies): () => void {
+interface Dependencies {
+  store: FloatingWorkspaceStore;
+  runtime: FloatingTerminalRuntime;
+  browser: FloatingBrowserHost;
+  browserRuntime?: BrowserSessionRuntimeApi;
+  trustedSender(event: Electron.IpcMainInvokeEvent): boolean;
+}
+export function registerFloatingWorkspaceIpc({ store, runtime, browser, browserRuntime, trustedSender }: Dependencies): () => void {
   const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" ? value as Record<string, unknown> : {};
   const text = (value: unknown): string => { if (typeof value !== "string") throw new Error("Invalid floating workspace input"); return value; };
   const connection = (input: Record<string, unknown>): string => { const id = text(input.connectionId); if (!runtime.owns(id)) throw new Error("Unknown floating connection"); return id; };
@@ -49,12 +56,14 @@ export function registerFloatingWorkspaceIpc({ store, runtime, browser, trustedS
     [ch.browserAction]: async (value) => {
       const input = object(value); const id = text(input.id);
       if (!(await store.get()).workspace.tabs.some((t) => t.id === id && t.kind === "browser")) throw new Error("Unknown floating browser");
-      return browser.action(id, text(input.action), typeof input.url === "string" ? input.url : undefined);
+      const action = text(input.action);
+      if (["navigate", "reload", "forward", "back"].includes(action)) browserRuntime?.offers.notifyDriverChanged(id, "user");
+      return browser.action(id, action, typeof input.url === "string" ? input.url : undefined);
     },
   };
   // Separate registration, no commandRegistry: neither local files nor terminals reach the phone.
   for (const [channel, handler] of Object.entries(handlers)) ipcMain.handle(channel, (event, value) => {
-    if (event.senderFrame !== event.sender.mainFrame || !trustedSender(event)) throw new Error("Untrusted floating workspace request");
+    if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame || !trustedSender(event)) throw new Error("Untrusted floating workspace request");
     return handler(value);
   });
   return () => Object.keys(handlers).forEach((channel) => ipcMain.removeHandler(channel));

@@ -3,7 +3,7 @@ import { FLOATING_LOCAL_HOST_ID } from "../../shared/floating-workspace";
 import { RemoteFileService } from "../workbench/RemoteFileService";
 import { LocalCommandRunner } from "../remote/local-runner";
 import { LocalHtmlPreviewServer, HTML_PREVIEW_ASSET_LIMIT } from "./LocalHtmlPreviewServer";
-import { ipcMain, type BrowserWindow, type Session } from "electron";
+import { dialog, ipcMain, type BrowserWindow, type Session } from "electron";
 import { randomUUID } from "node:crypto";
 import { join, posix } from "node:path";
 import type {
@@ -12,13 +12,24 @@ import type {
   BrowserDiagnosticsGetRequest,
   BrowserDiagnosticsSnapshot,
   BrowserImportCookiesRequest,
-  BrowserImportCookiesResult,
   BrowserInspectModeRequest,
-  BrowserProfileInfo,
   BrowserScreenshotRequest,
   BrowserScreenshotResult,
   BrowserToggleDevToolsRequest,
 } from "../../shared/browser-agent-loop";
+import type {
+  AllSitesConfirmationRequest,
+  BrowserCookieRefreshRequest,
+  BrowserCookieSettingsUpdate,
+  BrowserCookieTarget,
+  BrowserProfileCreateRequest,
+  BrowserProfileDeleteRequest,
+  BrowserSignInImportOfferRespondRequest,
+  ExternalBrowserFamily,
+  ExternalCookieImportRequest,
+} from "../../shared/browser-cookies/types";
+import type { BrowserSessionRuntimeApi } from "../browser-cookies/contracts";
+import { createAgentBrowserGateway, type AgentBrowserController } from "../browser-cookies/runtime/agent-browser-gateway";
 import type { InlineAiProvider } from "../../shared/code-editor-settings";
 import type { HostRecord } from "../../shared/contracts";
 import type { NetworkProxySettings } from "../../shared/network/network-proxy";
@@ -71,12 +82,7 @@ import { InlineAiService, type InlineAiSecretStore } from "./InlineAiService";
 import { assertSafeAbsPath, LiteCodeService } from "./LiteCodeService";
 import { LspManagerService } from "./LspManagerService";
 import { SshPortForwardManager } from "./SshPortForwardManager";
-import type { SurfaceBrowserController } from "./BrowserAgentBridge";
-import {
-  SurfaceWebHost,
-  type SurfaceWebDiagnostics,
-  type SurfaceWebTabSummary,
-} from "./SurfaceWebHost";
+import { SurfaceWebHost } from "./SurfaceWebHost";
 import { INDEX_EXCLUDED, WorkspaceSymbolIndexService } from "./WorkspaceSymbolIndexService";
 import { WorkspaceWatchService } from "./WorkspaceWatchService";
 
@@ -138,6 +144,10 @@ export function installSurfaceWorkbench(options: {
   secrets: InlineAiSecretStore;
   window(): BrowserWindow | null;
   trustedSender(event: Electron.IpcMainInvokeEvent): boolean;
+  trustedMainWindowSender?(event: Electron.IpcMainInvokeEvent): boolean;
+  browserRuntime?: BrowserSessionRuntimeApi;
+  browserCaller?(): string;
+  isBrowserCallerActive?(): boolean;
   initialProxySettings?: NetworkProxySettings;
   resolveProxyEnv?: ProxyEnvInput;
   onFileWritten?: (event: { hostId: string; path: string; content: string }) => void;
@@ -149,23 +159,7 @@ export function installSurfaceWorkbench(options: {
   setProxy(settings: NetworkProxySettings, env?: ProxyEnvInput): Promise<void>;
   proxySession(): Session | null;
   isTrustedPopoutEvent(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean;
-  browser: SurfaceBrowserController & {
-    list(): SurfaceWebTabSummary[];
-    open(url: string, id?: string): Promise<{ available: boolean; id?: string; url: string; message?: string }>;
-    inspect(id?: string): Promise<Record<string, unknown>>;
-    screenshot(id?: string): Promise<{
-      available: boolean;
-      id?: string;
-      url?: string;
-      title?: string;
-      mimeType?: string;
-      dataUrl?: string;
-      width?: number;
-      height?: number;
-      message?: string;
-    }>;
-    diagnostics(id?: string): SurfaceWebDiagnostics;
-  };
+  browser: AgentBrowserController;
 } {
   const sendToWindow = (win: BrowserWindow | null, event: SurfaceWorkbenchEvent): void => {
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
@@ -250,6 +244,7 @@ export function installSurfaceWorkbench(options: {
   const webHost = new SurfaceWebHost({
     bindCodeSurface: (url) => codeServers.bindSurface(url),
     owner: options.window,
+    browserRuntime: options.browserRuntime,
     emit: emitToMain,
     initialProxySettings: options.initialProxySettings,
     resolveProxyEnv: options.resolveProxyEnv,
@@ -332,6 +327,7 @@ export function installSurfaceWorkbench(options: {
   });
 
   handle<SurfaceWebActionRequest, void>(ch.webAction, async (payload) => {
+    if (payload.action !== "focus") webHost.setDriver(payload.id, "user");
     await webHost.action(payload.id, payload.action, payload.url);
   });
 
@@ -367,17 +363,63 @@ export function installSurfaceWorkbench(options: {
     webHost.clearDiagnostics(payload.id);
   });
 
-  handle<void, BrowserProfileInfo[]>(ch.webProfileList, () => {
-    return webHost.listProfiles();
+  // The general workbench also accepts the code popout. Cookie and profile
+  // operations require the actual main window, including the legacy channels.
+  const mainOnly = <P, R>(channel: string, fn: (payload: P) => R): void => {
+    handle<P, R>(channel, (payload, event) => {
+      const owner = options.window();
+      if (!owner || owner.isDestroyed() || event.sender !== owner.webContents ||
+        !event.senderFrame || event.senderFrame !== event.sender.mainFrame ||
+        !(options.trustedMainWindowSender ?? options.trustedSender)(event)) {
+        throw new Error("Untrusted browser IPC sender");
+      }
+      return fn(payload);
+    });
+  };
+  const runtime = options.browserRuntime;
+  const requireRuntime = () => {
+    if (!runtime) throw new Error("Browser runtime unavailable");
+    return runtime;
+  };
+  mainOnly(ch.webProfileList, () => webHost.listProfiles());
+  mainOnly(ch.webImportCookies, (req: BrowserImportCookiesRequest) => webHost.importCookies(req));
+  mainOnly(ch.webClearProfileCookies, (req: BrowserClearProfileCookiesRequest & { target?: BrowserCookieTarget }) => {
+    if (req?.target !== undefined) {
+      return requireRuntime().clearCookies(req.target);
+    }
+    return webHost.clearProfileCookies(req?.profileId);
   });
-
-  handle<BrowserImportCookiesRequest, BrowserImportCookiesResult>(ch.webImportCookies, (payload) => {
-    return webHost.importCookies(payload);
+  mainOnly(ch.webProfileCreate, (req: BrowserProfileCreateRequest) => webHost.createProfile(req));
+  mainOnly(ch.webProfileDelete, (req: BrowserProfileDeleteRequest) => webHost.deleteProfile(req.id));
+  mainOnly(ch.webCookieDetectBrowsers, () => requireRuntime().detectBrowsers());
+  mainOnly(ch.webCookieListSourceSites, (req: { browserFamily: ExternalBrowserFamily; browserProfile?: string }) =>
+    requireRuntime().listSourceSites(req.browserFamily, req.browserProfile));
+  mainOnly(ch.webCookieConfirmAllSites, async (req: AllSitesConfirmationRequest) => {
+    const activeRuntime = requireRuntime();
+    const owner = options.window();
+    if (!owner || owner.isDestroyed()) throw new Error("No main window");
+    const { response } = await dialog.showMessageBox(owner, {
+      type: "warning", buttons: ["Cancel", "Confirm all sites"], defaultId: 0, cancelId: 0,
+      message: "Confirm access to all sites?",
+      detail: `Browser: ${req.browserFamily} / ${req.browserProfile}\nDestination: ${activeRuntime.resolvePartition(req.target)}`,
+    });
+    if (response !== 1 || owner !== options.window() || owner.isDestroyed()) throw new Error("Confirmation declined");
+    return activeRuntime.issueAllSitesConfirmation(req);
   });
-
-  handle<BrowserClearProfileCookiesRequest, { cleared: number }>(ch.webClearProfileCookies, (payload) => {
-    return webHost.clearProfileCookies(payload?.profileId);
+  mainOnly(ch.webCookieImportFromBrowser, (req: ExternalCookieImportRequest) => requireRuntime().importFromBrowser(req));
+  mainOnly(ch.webCookieRefreshSource, async (req: { target: BrowserCookieTarget }) => ({
+    source: await requireRuntime().getRefreshSource(req.target),
+  }));
+  mainOnly(ch.webCookieRefresh, (req: BrowserCookieRefreshRequest) => requireRuntime().refreshCookies(req));
+  mainOnly(ch.webSignInOfferList, (req?: { target?: BrowserCookieTarget }) => requireRuntime().offers.listOffers(req?.target));
+  mainOnly(ch.webSignInOfferRespond, (req: BrowserSignInImportOfferRespondRequest) => requireRuntime().offers.respond(req));
+  mainOnly(ch.webSignInOfferSetOccluded, (req: { tabId: string; occluded: boolean }) => {
+    if (typeof req.tabId !== "string" || typeof req.occluded !== "boolean") throw new Error("Invalid offer visibility");
+    requireRuntime().offers.notifyModalOccluded(req.tabId, req.occluded);
   });
+  mainOnly(ch.webCookieSettingsGet, () => requireRuntime().settings.getSettings());
+  mainOnly(ch.webCookieSettingsSet, (req: BrowserCookieSettingsUpdate) => requireRuntime().settings.updateSettings(req));
+  mainOnly(ch.webSignInOfferClearDeclined, () => requireRuntime().settings.clearDeclinedSites());
 
   handle<SurfaceSearchRequest, unknown>(ch.searchRun, async (payload) => {
     return searchService.search(await requireHost(payload.hostId), payload);
@@ -690,6 +732,36 @@ export function installSurfaceWorkbench(options: {
     return Promise.all([lspManager.dispose(), htmlPreviews.dispose()]).then(() => undefined);
   };
 
+  const browser: AgentBrowserController = {
+    ...webHost.createBrowserController(),
+    list: () => webHost.listTabSummaries(),
+    open: (url, id) => webHost.openUrl(url, id),
+    inspect: (id) => webHost.inspectTab(id),
+    screenshot: (id) => webHost.captureDesktopScreenshot(id),
+    diagnostics: (id) => webHost.getDesktopDiagnostics(id),
+  };
+  const guardedBrowser = runtime && createAgentBrowserGateway({
+    browser, runtime, caller: options.browserCaller,
+    resolveTabId: (id) => webHost.resolveTabId(id),
+    documentId: (id) => webHost.documentId(id),
+    markAgent: (id) => webHost.setDriver(id, "agent"),
+    canAccessProtected: (caller) => {
+      const owner = options.window();
+      return !!owner && !owner.isDestroyed() && !owner.webContents.isDestroyed()
+        && (caller === "cli" || (options.isBrowserCallerActive?.() ?? true));
+    },
+    approve: async ({ caller, profileId, site, action }) => {
+      const owner = options.window();
+      if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) return false;
+      const { response } = await dialog.showMessageBox(owner, {
+        type: "warning", buttons: ["Deny", "Allow for 15 minutes"], defaultId: 0, cancelId: 0,
+        message: `Allow browser access to ${site}?`,
+        detail: `Caller: ${caller}\nProfile: ${profileId}\nRequested action: ${action}\n\nAccess includes navigation, diagnostics, page inspection and screenshots of this site.`,
+      });
+      return response === 1 && owner === options.window() && !owner.isDestroyed() && !owner.webContents.isDestroyed();
+    },
+  });
+
   return {
     detach,
     dispose,
@@ -700,13 +772,6 @@ export function installSurfaceWorkbench(options: {
     setProxy: (settings, env) => webHost.setProxy(settings, env),
     proxySession: () => webHost.getProxySession(),
     isTrustedPopoutEvent: (event) => popoutManager.isTrustedEvent(event),
-    browser: {
-      ...webHost.createBrowserController(),
-      list: () => webHost.listTabSummaries(),
-      open: (url, id) => webHost.openUrl(url, id),
-      inspect: (id) => webHost.inspectTab(id),
-      screenshot: (id) => webHost.captureDesktopScreenshot(id),
-      diagnostics: (id) => webHost.getDesktopDiagnostics(id),
-    },
+    browser: guardedBrowser ?? browser,
   };
 }

@@ -1,4 +1,5 @@
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
+import type { BrowserSignInImportOffer } from "./browser-cookies/types";
 import type { TerminalChunk } from "./contracts";
 
 export const FLOATING_LOCAL_HOST_ID = "moshi-floating-local";
@@ -16,6 +17,7 @@ export type FloatingWorkspaceEvent =
   | ({ type: "terminal-data" } & TerminalChunk)
   | { type: "terminal-exit"; connectionId: string }
   | { type: "browser-state"; id: string; url: string; title: string; back: boolean; forward: boolean; loading: boolean; failed?: boolean }
+  | { type: "browser-sign-in-import-offer"; id: string; offer: BrowserSignInImportOffer | null }
   | { type: "shortcut"; id: string; action: import("./floating-workspace-shortcuts").FloatingShortcut }
   | { type: "focus"; id: string };
 export const defaultFloatingSettings: FloatingSettings = { enabled: true, directory: "", triggerLocation: "floating-button" };

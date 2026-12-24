@@ -124,8 +124,8 @@ const pages: Record<StaticSettingsPage, SettingsPageInfo> = {
   },
   floatingWorkspace: {
     id: "floatingWorkspace", icon: "workspace",
-    "zh-CN": { label: "浮动工作区", hint: "独立于当前项目的本机终端、浏览器和 Markdown 草稿区。", terms: ["浮动面板", "启用浮动工作区", "启动目录", "浮动按钮", "状态栏", "分屏", "Markdown", "浏览器", "Mod+Alt+A"] },
-    en: { label: "Floating workspace", hint: "Local terminals, browser tabs and Markdown notes independent of the current project.", terms: ["Floating panel", "Enable floating workspace", "Terminal directory", "Floating button", "Status bar", "Split", "Markdown", "Browser", "Mod+Alt+A"] },
+    "zh-CN": { label: "浮动工作区", hint: "独立于当前项目的本机终端、浏览器和 Markdown 草稿区，以及内置浏览器 Cookie 与登录态同步。", terms: ["浮动面板", "启用浮动工作区", "启动目录", "浮动按钮", "状态栏", "分屏", "Markdown", "浏览器", "Cookie", "Cookies", "登录态", "Session", "Chrome", "导入登录", "Mod+Alt+A"] },
+    en: { label: "Floating workspace", hint: "Local terminals, browser tabs and Markdown notes independent of the current project, plus embedded browser cookies & sign-in sync.", terms: ["Floating panel", "Enable floating workspace", "Terminal directory", "Floating button", "Status bar", "Split", "Markdown", "Browser", "Cookie", "Cookies", "Sign-in import", "Session cookies", "Chrome", "Mod+Alt+A"] },
   },
   git: {
     id: "git", icon: "merge",

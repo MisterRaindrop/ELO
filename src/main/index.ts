@@ -23,7 +23,7 @@ import { basename, isAbsolute, join, parse, posix, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { waitWithSignal } from "./wait-with-signal";
 import { isConversationWorkspace } from "./bots/workspaces";
-import { app, dialog, Notification, ipcMain, powerMonitor, powerSaveBlocker, session, shell, type BrowserWindow } from "electron";
+import { app, dialog, Notification, ipcMain, powerMonitor, powerSaveBlocker, session, shell, BrowserWindow } from "electron";
 import { LanguageStore, SnapshotCoordinator, startHostPolling } from "./application";
 import { applyLaunchAtLogin, shouldOpenWindowAtStartup, shouldQuitAfterLastWindowClosed } from "./desktop-lifecycle";
 import { isTrustedRendererUrl } from "./trusted-renderer";
@@ -206,6 +206,7 @@ import { setNewSessionCustomAgentRegistry } from "./sessions/new-session";
 import { registerDiagnosticsIpc } from "./diagnostics/register-diagnostics-ipc";
 import { ActivityPreviewReader } from "./activity/activity-preview";
 import { registerActivityIpc } from "./activity/register-activity-ipc";
+import { createBrowserSessionRuntime, isolateHelperWindow, isHelperWindow } from "./browser-cookies";
 import { installFloatingWorkspace } from "./floating-workspace/install-floating-workspace";
 import { installSurfaceWorkbench } from "./surface-workbench/install-surface-workbench";
 import { createAgentSessionNotifications, createSessionNotifier } from "./activity/session-notifications";
@@ -317,6 +318,7 @@ let disposeWindowSnapshotIpc: (() => void) | undefined;
 let disposeThirdPartyPluginInstallIpc: (() => void) | undefined;
 let disposeProviderAccountsIpc: (() => void) | undefined;
 let disposeActivityIpc: (() => void) | undefined;
+let browserRuntime: ReturnType<typeof createBrowserSessionRuntime> | undefined;
 let floatingWorkspace: ReturnType<typeof installFloatingWorkspace> | undefined;
 let surfaceWorkbench: ReturnType<typeof installSurfaceWorkbench> | undefined;
 let remoteDaemons: RemoteDaemonHosts | undefined;
@@ -408,6 +410,13 @@ app.whenReady().then(async () => {
     isTrustedSender: (event) => trustedIpcSender(event as Electron.IpcMainInvokeEvent),
   });
   app.on("browser-window-created", (_event, win) => {
+    if (isolateHelperWindow(browserRuntime?.helperRegistry, win)) return;
+    // A helper may keep Electron from emitting window-all-closed.
+    win.once("closed", () => {
+      if (quitting || !shouldQuitAfterLastWindowClosed(process.platform)) return;
+      const remaining = BrowserWindow.getAllWindows().filter((other) => other !== win && !other.isDestroyed());
+      if (remaining.length && remaining.every((other) => browserRuntime?.helperRegistry.isHelperWindow(other))) app.quit();
+    });
     win.webContents.on("did-finish-load", () => {
       if (win === getMainWindow()) {
         coreBridge?.attachWindow(win);
@@ -593,11 +602,13 @@ app.whenReady().then(async () => {
   // development and release builds never share one. Started only once a session needs it.
   const daemon = createDaemonManager(app, {}, process.env.MOSHI_LOCAL_DAEMON_ENGINE);
   daemonManager = daemon;
+  browserRuntime = createBrowserSessionRuntime({ dataDirectory, log: (message) => console.warn(message) });
   floatingWorkspace = installFloatingWorkspace({
     dataDirectory,
+    browserRuntime,
     daemon,
     window: getMainWindow,
-    trustedSender: trustedIpcSender,
+    trustedSender: trustedMainWindowSender,
     localTerminalProxyEnv,
     initialProxySettings: toAppProxySettings(executionStore.settings()),
     resolveProxyEnv: resolveBaseProxyEnv,
@@ -721,8 +732,16 @@ app.whenReady().then(async () => {
   });
   const recentMonacoWrites = new Map<string, number>();
   let dailyChatModels: DailyChatModelCatalogService | undefined;
+  const browserCaller = new AsyncLocalStorage<{ id: string; isAuthorized?: () => boolean }>();
   surfaceWorkbench = installSurfaceWorkbench({
     dataDirectory,
+    browserRuntime,
+    trustedMainWindowSender,
+    browserCaller: () => browserCaller.getStore()?.id ?? "mcp",
+    isBrowserCallerActive: () => {
+      const current = browserCaller.getStore();
+      return !!current && current.isAuthorized?.() !== false;
+    },
     bindingRegistry: uplink.bindingRegistry,
     localUser,
     rendererEntryUrl,
@@ -1184,6 +1203,19 @@ app.whenReady().then(async () => {
     keychain,
     // Mutations post their own cards/receipts instead of generic lookup notices.
     onCall: (caller, tool, args) => {
+      // browser-tools calls this hook in the request context immediately before
+      // dispatch. Never use renderer/tool arguments as the caller identity.
+      if (tool.startsWith("browser_")) {
+        const identity = {
+          principal: caller.principalId, bot: caller.botId, conversation: caller.conversationId,
+          turn: caller.turnId, epoch: caller.grantEpoch, execution: caller.getExecutionId?.() ?? caller.executionId,
+          host: caller.hostId, scope: caller.scope, workspace: caller.workspacePath,
+        };
+        browserCaller.enterWith({
+          id: `MCP · ${caller.label} ${JSON.stringify(identity)}`,
+          isAuthorized: caller.isAuthorized,
+        });
+      }
       if (tool === "connector_offer" || tool === "worker_start" || tool === "wait_arm") return;
       if (!/^(?:item_(?:add|set|comment|link)|memory_(?:save|remove)|schedule_(?:save|toggle|delete|run_now))$/u.test(tool)) supervisor?.recordLookup(caller, tool, args);
     },
@@ -2808,7 +2840,8 @@ app.whenReady().then(async () => {
   });
   const { service: voiceService } = voice;
   disposeVoiceIpc = registerVoiceIpc(voiceService, dataDirectory, { voiceModule: voice, localVoiceAgentName: runtimeProfile.localVoiceAgentName,
-    trustedSender: trustedIpcSender, trustedWindow: (window) => isTrustedRendererUrl(window.webContents.getURL(), rendererEntryUrl()),
+    trustedSender: trustedIpcSender, trustedWindow: (window) => !isHelperWindow(browserRuntime?.helperRegistry, window)
+      && isTrustedRendererUrl(window.webContents.getURL(), rendererEntryUrl()),
   });
   void voice.start(!testRoot).catch((error) => console.error("语音模块启动失败", error));
   const { mobileVoiceLibrary, mobileRuntimeStatus } = registerMobileVoiceCommands(commandRegistry, voice, mobileApprovals);
@@ -2949,7 +2982,11 @@ app.whenReady().then(async () => {
   });
 
   if (process.platform === "darwin") {
-    app.on("activate", () => showMainWindow());
+    app.on("activate", () => {
+      if (quitting || browserRuntime?.helperRegistry.isCreatingHelperWindow()) return;
+      const focused = BrowserWindow.getFocusedWindow();
+      if (!browserRuntime?.helperRegistry.isHelperWindow(focused)) showMainWindow();
+    });
   }
 }).catch((error) => {
   recordTestRuntime("startup-error", String(error));
@@ -2958,6 +2995,8 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => {
+  if (quitting || browserRuntime?.helperRegistry.isCreatingHelperWindow()) return;
+  if (BrowserWindow.getAllWindows().some((win) => !isHelperWindow(browserRuntime?.helperRegistry, win))) return;
   if (shouldQuitAfterLastWindowClosed(process.platform)) app.quit();
 });
 
@@ -3024,6 +3063,7 @@ function disposeApplicationResources(options?: { keepUpdater?: boolean }): void 
   disposeActivityIpc?.();
   floatingWorkspace?.dispose();
   surfaceWorkbench?.dispose();
+  browserRuntime?.dispose();
   disposeBotIpc?.();
   disposeAutopilotIpc?.();
   disposeHookIpc?.();
@@ -3044,6 +3084,7 @@ function disposeApplicationResources(options?: { keepUpdater?: boolean }): void 
 function shutdownApplication(options?: { keepUpdater?: boolean }): Promise<void> {
   shutdownPromise ??= (async () => {
     quitting = true;
+    const cookieFlush = browserRuntime?.flushBeforeExit(4_000).catch(() => undefined);
     const asyncTeardown = (async () => {
       runtimeStop.abort();
       await runtimeLoop?.stop().catch((error) => console.error("停止 Bot 运行时循环失败", error));
@@ -3121,6 +3162,7 @@ function shutdownApplication(options?: { keepUpdater?: boolean }): Promise<void>
       console.error("应用退出清理失败", error);
     } finally {
       clearTimeout(deadlineTimer);
+      await cookieFlush;
       try {
         // When installing an update, keep UpdateService alive until Squirrel triggers before-quit
         // so asynchronous Squirrel verification errors can still surface or trigger fallback quit.

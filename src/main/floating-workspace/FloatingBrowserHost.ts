@@ -1,5 +1,8 @@
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
 import { WebContentsView, session, type BrowserWindow, type Session, type WebPreferences } from "electron";
+import { extractEligibleHttpsHost } from "../../shared/browser-cookies/sites";
+import type { BrowserSessionRuntimeApi } from "../browser-cookies/contracts";
+import { FLOATING_PARTITION } from "../browser-cookies/runtime/browser-session-runtime";
 import { floatingBrowserUrl, floatingId, type FloatingWorkspaceEvent } from "../../shared/floating-workspace";
 import { floatingShortcut } from "../../shared/floating-workspace-shortcuts";
 import type { NetworkProxySettings } from "../../shared/network/network-proxy";
@@ -12,7 +15,7 @@ import {
 import { hasLocalHtmlPreviewUrlFormat, staysOnPreview, WebGuestVisibility, webResources, type WebReclaimOptions } from "../surface-workbench/SurfaceWebHost";
 
 export const floatingBrowserPreferences: WebPreferences = {
-  partition: "persist:moshi-floating-browser-v1", sandbox: true, contextIsolation: true,
+  partition: FLOATING_PARTITION, sandbox: true, contextIsolation: true,
   nodeIntegration: false, nodeIntegrationInSubFrames: false, nodeIntegrationInWorker: false,
   webviewTag: false, webSecurity: true, allowRunningInsecureContent: false, navigateOnDragDrop: false,
   safeDialogs: true,
@@ -25,6 +28,7 @@ export interface FloatingBrowserRect extends Pick<SurfaceWebSyncItem, "reclaimPo
 interface BrowserOptions extends WebReclaimOptions {
   owner(): BrowserWindow | null;
   emit(event: FloatingWorkspaceEvent): void;
+  browserRuntime?: BrowserSessionRuntimeApi;
   createView?: () => WebContentsView;
   initialProxySettings?: NetworkProxySettings;
   resolveProxyEnv?: ProxyEnvInput;
@@ -36,6 +40,8 @@ interface Guest {
   title?: string;
   visibility: WebGuestVisibility;
   previewUrl?: string;
+  generation: number;
+  detachOffers?: () => void;
 }
 const denyDownload = (event: Electron.Event): void => event.preventDefault();
 
@@ -103,7 +109,7 @@ export class FloatingBrowserHost {
         const target = slot?.url ?? url;
         // The main-process caller assembles these specs. Regular floating tabs are stateful.
         const previewUrl = spec.reclaimPolicy === "ephemeral-preview" && hasLocalHtmlPreviewUrlFormat(url) ? url : undefined;
-        const created = { view, owner, url: target, title: slot?.title, previewUrl, visibility: new WebGuestVisibility(view) };
+        const created: Guest = { view, owner, generation: 0, url: target, title: slot?.title, previewUrl, visibility: new WebGuestVisibility(view) };
         guest = created;
         this.guests.set(spec.id, guest);
         this.install(spec.id, guest); owner.contentView.addChildView(view);
@@ -111,28 +117,72 @@ export class FloatingBrowserHost {
           if (this.guests.get(spec.id) !== created || created.visibility.isVisible) return;
           const wc = view.webContents;
           this.cold.set(spec.id, { url: floatingBrowserUrl(wc.getURL()) ?? created.url, title: wc.getTitle() || created.title || "" });
+          if (created.detachOffers) this.options.browserRuntime?.offers.notifyReclaimed(spec.id);
           this.destroy(spec.id, created);
         });
-        void view.webContents.loadURL(target).catch(() => this.metadata(spec.id, created, true));
+        void this.load(spec.id, created, target);
       } else if (guest.owner !== owner) {
         guest.visibility.invalidate();
         if (!guest.owner.isDestroyed()) guest.owner.contentView.removeChildView(guest.view);
         owner.contentView.addChildView(guest.view);
         guest.owner = owner;
+        this.attachOffers(spec.id, guest);
       }
       if (guest.previewUrl && (spec.reclaimPolicy !== "ephemeral-preview" || !staysOnPreview(guest.previewUrl, url))) {
         guest.visibility.invalidate();
         guest.previewUrl = undefined;
+        this.attachOffers(spec.id, guest);
       }
       const zoom = owner.webContents.getZoomFactor(); const area = owner.getContentBounds();
       const x = Math.max(0, Math.min(area.width, Math.round(rect.x * zoom))); const y = Math.max(0, Math.min(area.height, Math.round(rect.y * zoom)));
       guest.view.setBounds({ x, y, width: Math.max(0, Math.min(area.width - x, Math.round(rect.width * zoom))), height: Math.max(0, Math.min(area.height - y, Math.round(rect.height * zoom))) });
       this.resources.activate("web", spec.id);
-      guest.visibility.setVisible(true);
+      this.setVisible(spec.id, guest, true);
     }
     for (const [id, guest] of this.guests) if (!visible.has(id)) this.hideGuest(id, guest);
   }
+  private navigation(id: string, guest: Guest) {
+    const { owner, view } = guest;
+    const webContents = view.webContents;
+    const targetSession = this.proxySession ?? webContents.session;
+    const generation = ++guest.generation;
+    return {
+      partition: FLOATING_PARTITION, targetSession, webContents,
+      isStillCurrent: () => this.guests.get(id) === guest && guest.view === view && guest.generation === generation &&
+        guest.owner === owner && this.options.owner() === owner && !owner.isDestroyed() &&
+        !webContents.isDestroyed() && webContents.session === targetSession,
+    };
+  }
+  private async load(id: string, guest: Guest, url: string): Promise<void> {
+    try {
+      if (this.options.browserRuntime && !guest.previewUrl) {
+        await this.options.browserRuntime.navigateGuest({ ...this.navigation(id, guest), url });
+      } else {
+        await guest.view.webContents.loadURL(url);
+      }
+    } catch {
+      this.metadata(id, guest, true);
+    }
+  }
+  private attachOffers(id: string, guest: Guest): void {
+    const runtime = this.options.browserRuntime;
+    if (!runtime || guest.previewUrl) return;
+    guest.detachOffers?.();
+    const { webContents } = guest.view;
+    guest.detachOffers = runtime.offers.attachGuest({
+      tabId: id, target: { kind: "floating" }, partition: FLOATING_PARTITION, webContents,
+      isVisible: () => guest.visibility.isVisible, isPoppedOut: () => false, getDriver: () => "user",
+      isTunneledOrPreview: () => !!guest.previewUrl || !extractEligibleHttpsHost(webContents.getURL()),
+      emitOffer: (id, offer) => this.options.emit({ type: "browser-sign-in-import-offer", id, offer }),
+    });
+  }
+  private setVisible(id: string, guest: Guest, visible: boolean): void {
+    const changed = visible !== guest.visibility.isVisible;
+    guest.visibility.setVisible(visible);
+    if (changed && guest.detachOffers) this.options.browserRuntime?.offers.notifyVisibilityChanged(id);
+  }
   private install(id: string, guest: Guest): void {
+    this.attachOffers(id, guest);
     const wc = guest.view.webContents;
     wc.setWindowOpenHandler(() => ({ action: "deny" }));
     const navigate = (event: Electron.Event, url: string): void => { if (!floatingBrowserUrl(url)) event.preventDefault(); };
@@ -142,10 +192,15 @@ export class FloatingBrowserHost {
     const navigated = (url: string): void => {
       if (this.guests.get(id) !== guest) return;
       guest.visibility.invalidate();
-      if (guest.previewUrl && !staysOnPreview(guest.previewUrl, url)) guest.previewUrl = undefined;
+      if (guest.previewUrl && !staysOnPreview(guest.previewUrl, url)) {
+        guest.previewUrl = undefined;
+        this.attachOffers(id, guest);
+      }
       this.scheduleReclaim(id, guest);
     };
-    wc.on("did-start-navigation", ({ isMainFrame, url }) => { if (isMainFrame) navigated(url); });
+    wc.on("did-start-navigation", ({ isMainFrame, url }) => {
+      if (isMainFrame) { guest.generation++; navigated(url); }
+    });
     wc.on("did-redirect-navigation", ({ isMainFrame, url }) => { if (isMainFrame) navigated(url); });
     wc.on("did-navigate", (_event, url) => { navigated(url); this.metadata(id, guest); });
     wc.on("did-navigate-in-page", (_event, url, isMainFrame) => {
@@ -186,13 +241,21 @@ export class FloatingBrowserHost {
     }
     const wc = guest.view.webContents;
     if (wc.isDestroyed()) return;
+    if (this.options.browserRuntime && !guest.previewUrl && ["back", "forward", "reload"].includes(action)) {
+      const { partition, targetSession, isStillCurrent } = this.navigation(id, guest);
+      await this.options.browserRuntime.ensureSessionReady(partition, targetSession);
+      if (!isStillCurrent() || wc.isDestroyed()) return;
+    }
     if (action === "navigate") {
       const url = floatingBrowserUrl(input);
       if (!url) throw new Error("Invalid browser URL");
       guest.visibility.invalidate();
-      if (guest.previewUrl && !staysOnPreview(guest.previewUrl, url)) guest.previewUrl = undefined;
+      if (guest.previewUrl && !staysOnPreview(guest.previewUrl, url)) {
+        guest.previewUrl = undefined;
+        this.attachOffers(id, guest);
+      }
       guest.url = url;
-      await wc.loadURL(url).catch(() => this.metadata(id, guest, true));
+      await this.load(id, guest, url);
       this.scheduleReclaim(id, guest);
     } else if (action === "back" && wc.navigationHistory.canGoBack()) {
       guest.visibility.invalidate();
@@ -218,7 +281,7 @@ export class FloatingBrowserHost {
     );
   }
   private hideGuest(id: string, guest: Guest): void {
-    guest.visibility.setVisible(false);
+    this.setVisible(id, guest, false);
     this.scheduleReclaim(id, guest);
     if (process.env.MOSHI_DISABLE_WEB_RECLAIM !== "1") this.resources.idle("web", id);
   }
@@ -233,8 +296,9 @@ export class FloatingBrowserHost {
   }
   private destroy(id: string, guest: Guest): void {
     guest.visibility.invalidate();
+    guest.detachOffers?.();
     this.guests.delete(id);
-    if (!this.guests.size) this.proxySession = null;
+    if (!this.options.browserRuntime && !this.guests.size) this.proxySession = null;
     if (!guest.owner.isDestroyed()) guest.owner.contentView.removeChildView(guest.view);
     if (!guest.view.webContents.isDestroyed()) guest.view.webContents.close({ waitForBeforeUnload: false });
   }

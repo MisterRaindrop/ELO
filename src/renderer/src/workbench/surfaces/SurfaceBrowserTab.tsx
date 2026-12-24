@@ -3,18 +3,38 @@ import {
   DEFAULT_BROWSER_PROFILE_ID,
   formatBrowserDiagnosticsForPrompt,
   formatCaptureForPrompt,
-  isValidBrowserProfileId,
   type BrowserAgentPayload,
-  type BrowserCookieImportItem,
   type BrowserDiagnosticsSnapshot,
   type BrowserDiagnosticsSummary,
   type BrowserElementCapture,
-  type BrowserImportCookiesResult,
   type BrowserProfileInfo,
   type BrowserScreenshotResult,
 } from "../../../../shared/browser-agent-loop";
+import { extractEligibleHttpsHost } from "../../../../shared/browser-cookies/sites";
+import type { BrowserSignInImportOffer } from "../../../../shared/browser-cookies/types";
 import type { Language } from "../../../../shared/contracts";
 import { surfaceWorkbenchChannels as ch } from "../../../../shared/surface-workbench";
+import { browserCookieCopy } from "./browser-cookie-copy";
+import { BrowserCookieImportModal } from "./BrowserCookieImportModal";
+import { BrowserSignInImportBanner } from "./BrowserSignInImportBanner";
+
+const IMPORT_HINT_HIDDEN_STORAGE_KEY = "moshi:browser-cookie-import:hint-hidden";
+
+function readImportHintHidden(): boolean {
+  try {
+    return window.localStorage?.getItem(IMPORT_HINT_HIDDEN_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeImportHintHidden(): void {
+  try {
+    window.localStorage?.setItem(IMPORT_HINT_HIDDEN_STORAGE_KEY, "1");
+  } catch {
+    // ignore storage errors
+  }
+}
 const LazyScreenshotAnnotator = lazy(() =>
   import("./ScreenshotAnnotator").then(({ ScreenshotAnnotator }) => ({ default: ScreenshotAnnotator })),
 );
@@ -28,6 +48,9 @@ export interface BrowserWebRuntimeState {
   forward: boolean;
   loading: boolean;
   failed?: boolean;
+  failureCode?: number;
+  failureDescription?: string;
+  failedUrl?: string;
 }
 
 export interface SurfaceBrowserTabProps {
@@ -53,6 +76,8 @@ export interface SurfaceBrowserTabProps {
   diagnosticsSummary?: BrowserDiagnosticsSummary;
   pickedCapture: BrowserElementCapture | null;
   onClearPickedCapture(): void;
+  signInOffer?: BrowserSignInImportOffer | null;
+  onDismissSignInOffer?(offerId: string): void;
   onOpenInExternalBrowser(url: string): void;
   onSendToAgent?(payload: BrowserAgentPayload): Promise<void>;
 }
@@ -110,6 +135,11 @@ const copy = {
     desktop: "Desktop",
     tablet: "Tablet",
     mobile: "Mobile",
+    loadFailedTitle: "无法加载此页面",
+    loadFailedHint: "请检查网址拼写或网络连接，然后重试。",
+    retry: "重试",
+    startPageTitle: "输入网址开始浏览",
+    startPageHint: "支持直接输入公网域名（自动补全 https://）或本地开发地址（如 localhost:5173）。",
   },
   en: {
     back: "Back",
@@ -157,6 +187,11 @@ const copy = {
     desktop: "Desktop",
     tablet: "Tablet",
     mobile: "Mobile",
+    loadFailedTitle: "This page couldn’t be loaded",
+    loadFailedHint: "Check the web address spelling or network connection and try again.",
+    retry: "Retry",
+    startPageTitle: "Enter a web address to get started",
+    startPageHint: "Public domains default to https://; localhost and LAN addresses default to http://.",
   },
 } as const;
 
@@ -183,6 +218,8 @@ export function SurfaceBrowserTab({
   diagnosticsSummary,
   pickedCapture,
   onClearPickedCapture,
+  signInOffer = null,
+  onDismissSignInOffer,
   onOpenInExternalBrowser,
   onSendToAgent,
 }: SurfaceBrowserTabProps): React.JSX.Element {
@@ -207,9 +244,9 @@ export function SurfaceBrowserTab({
     },
   ]);
   const [cookieModalOpen, setCookieModalOpen] = useState(false);
-  const [cookieText, setCookieText] = useState("");
-  const [newProfileName, setNewProfileName] = useState("");
-  const [cookieStatus, setCookieStatus] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+  const [profilesLoaded, setProfilesLoaded] = useState(false);
+  const [importHintHidden, setImportHintHidden] = useState<boolean>(() => readImportHintHidden());
+  const cookieCopy = browserCookieCopy[language];
 
   const canInteractWithGuest = Boolean(targetUrl && !poppedOut);
 
@@ -221,6 +258,8 @@ export function SurfaceBrowserTab({
       }
     } catch {
       // Ignore profile list failures in test environments without handler
+    } finally {
+      setProfilesLoaded(true);
     }
   }, []);
 
@@ -397,95 +436,9 @@ export function SurfaceBrowserTab({
       .catch(() => undefined);
   };
 
-  const handleImportCookies = async (): Promise<void> => {
-    const raw = cookieText.trim();
-    if (!raw) return;
-    setCookieStatus(null);
-    let cookies: BrowserCookieImportItem[] | undefined;
-    let netscapeText: string | undefined;
-    if (raw.startsWith("[") || raw.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(raw) as BrowserCookieImportItem | BrowserCookieImportItem[];
-        cookies = Array.isArray(parsed) ? parsed : [parsed];
-      } catch (error) {
-        setCookieStatus({
-          kind: "error",
-          text: error instanceof Error ? error.message : String(error),
-        });
-        return;
-      }
-    } else {
-      netscapeText = raw;
-    }
-    try {
-      const result = await window.moshi?.invoke<BrowserImportCookiesResult>(ch.webImportCookies, {
-        profileId,
-        ...(cookies ? { cookies } : {}),
-        ...(netscapeText ? { netscapeText } : {}),
-      });
-      setCookieStatus({
-        kind: result && result.failed > 0 && result.imported === 0 ? "error" : "info",
-        text:
-          language === "zh-CN"
-            ? `已导入 ${result?.imported ?? 0} 条 Cookie${result?.failed ? `（失败 ${result.failed} 条）` : ""}`
-            : `Imported ${result?.imported ?? 0} cookies${result?.failed ? ` (${result.failed} failed)` : ""}`,
-      });
-      if ((result?.imported ?? 0) > 0) {
-        setCookieText("");
-        void loadProfiles();
-      }
-    } catch (error) {
-      setCookieStatus({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
-
-  const handleClearCookies = async (): Promise<void> => {
-    setCookieStatus(null);
-    try {
-      const res = await window.moshi?.invoke<{ cleared: number }>(ch.webClearProfileCookies, {
-        profileId,
-      });
-      setCookieStatus({
-        kind: "info",
-        text:
-          language === "zh-CN"
-            ? `已清除 Profile「${profileId}」的 ${res?.cleared ?? 0} 条 Cookie`
-            : `Cleared ${res?.cleared ?? 0} cookies from profile "${profileId}"`,
-      });
-    } catch (error) {
-      setCookieStatus({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
-
-  const handleAddProfile = (): void => {
-    const trimmed = newProfileName.trim();
-    if (!isValidBrowserProfileId(trimmed)) {
-      setCookieStatus({ kind: "error", text: t.invalidProfile });
-      return;
-    }
-    setCookieStatus(null);
-    setProfiles((prev) =>
-      prev.some((item) => item.id === trimmed)
-        ? prev
-        : [
-            ...prev,
-            {
-              id: trimmed,
-              label: trimmed,
-              partition: `persist:moshi-surface-profile-${trimmed}`,
-              isDefault: false,
-            },
-          ],
-    );
-    onProfileChange(trimmed);
-    setNewProfileName("");
-  };
+  const handleReloadPage = useCallback((): void => {
+    void window.moshi?.invoke(ch.webAction, { id: tabId, action: "reload" }).catch(() => undefined);
+  }, [tabId]);
 
   return (
     <>
@@ -632,13 +585,21 @@ export function SurfaceBrowserTab({
               </select>
               <button
                 type="button"
-                className="right-surface-btn"
+                className="right-surface-btn browser-cookies-btn"
+                title={(() => {
+                  const activeSource = profileOptions.find((item) => item.id === profileId)?.source;
+                  return activeSource
+                    ? cookieCopy.cookiesButtonImportedTitle(activeSource.browserLabel, activeSource.profileName)
+                    : t.cookies;
+                })()}
                 onClick={() => {
-                  setCookieStatus(null);
                   setCookieModalOpen(true);
                 }}
               >
-                {t.cookies}
+                {profileOptions.find((item) => item.id === profileId)?.source ? (
+                  <span className="browser-cookies-btn__dot" aria-hidden="true" />
+                ) : null}
+                <span>{t.cookies}</span>
               </button>
             </>
           ) : null}
@@ -646,6 +607,52 @@ export function SurfaceBrowserTab({
       </div>
 
       {isHtmlPreview ? <div className="right-surface-subbar">{t.previewReclaim}</div> : null}
+
+      {!isHtmlPreview && !poppedOut && !tunneled && signInOffer ? (
+        <BrowserSignInImportBanner
+          tabId={tabId}
+          target={{ kind: "surface", profileId }}
+          offer={signInOffer}
+          language={language}
+          onDismissLocal={(offerId) => onDismissSignInOffer?.(offerId)}
+          onReloadPage={handleReloadPage}
+          onNotice={setActionStatus}
+        />
+      ) : null}
+
+      {!isHtmlPreview &&
+      !poppedOut &&
+      !tunneled &&
+      !signInOffer &&
+      profilesLoaded &&
+      !importHintHidden &&
+      !profileOptions.find((item) => item.id === profileId)?.source &&
+      extractEligibleHttpsHost(webState?.url || displayUrl || targetUrl) ? (
+        <div className="browser-import-hint-bar" role="status">
+          <span className="browser-import-hint-bar__text">{cookieCopy.firstImportHintText}</span>
+          <div className="browser-import-hint-bar__actions">
+            <button
+              type="button"
+              className="right-surface-btn right-surface-btn--primary"
+              onClick={() => setCookieModalOpen(true)}
+            >
+              {cookieCopy.firstImportHintAction}
+            </button>
+            <button
+              type="button"
+              className="right-surface-tab__close"
+              aria-label={cookieCopy.firstImportHintDismiss}
+              title={cookieCopy.firstImportHintDismiss}
+              onClick={() => {
+                writeImportHintHidden();
+                setImportHintHidden(true);
+              }}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {actionStatus ? (
         <div
@@ -665,7 +672,7 @@ export function SurfaceBrowserTab({
       ) : null}
 
       {browserError ? (
-        <div className="right-surface-placeholder">
+        <div className="right-surface-placeholder" role="alert">
           <p>{browserError}</p>
         </div>
       ) : poppedOut ? (
@@ -678,6 +685,42 @@ export function SurfaceBrowserTab({
             onClick={() => void window.moshi.invoke(ch.webDock, { id: tabId })}
           >
             {t.dock}
+          </button>
+        </div>
+      ) : webState?.failed ? (
+        <div className="right-surface-placeholder browser-load-error" role="alert">
+          <strong>{t.loadFailedTitle}</strong>
+          <p className="browser-load-error__url">
+            {webState.failedUrl || webState.url || displayUrl || targetUrl}
+          </p>
+          {webState.failureDescription || webState.failureCode !== undefined ? (
+            <code className="browser-load-error__code">
+              {[
+                webState.failureDescription,
+                webState.failureCode !== undefined ? `(${webState.failureCode})` : null,
+              ]
+                .filter(Boolean)
+                .join(" ")}
+            </code>
+          ) : null}
+          <p>{t.loadFailedHint}</p>
+          <button
+            type="button"
+            className="right-surface-btn right-surface-btn--primary"
+            onClick={() => {
+              const retryTarget =
+                addressDraft.trim() || webState.failedUrl || displayUrl || targetUrl || "";
+              if (retryTarget) {
+                void onNavigate(retryTarget, {
+                  hostId: fileHostId,
+                  filePath: retryTarget === filePath ? filePath : undefined,
+                });
+              } else {
+                handleReloadPage();
+              }
+            }}
+          >
+            {t.retry}
           </button>
         </div>
       ) : targetUrl ? (
@@ -694,7 +737,21 @@ export function SurfaceBrowserTab({
             {draggingDock ? t.draggingDock : resizing ? t.resizingWidth : webState?.loading ? "Loading…" : ""}
           </div>
         </div>
-      ) : null}
+      ) : (
+        <div className="right-surface-placeholder browser-start-page">
+          <strong>{t.startPageTitle}</strong>
+          <p>{t.startPageHint}</p>
+          {!isHtmlPreview && !profileOptions.find((item) => item.id === profileId)?.source ? (
+            <button
+              type="button"
+              className="right-surface-btn right-surface-btn--primary"
+              onClick={() => setCookieModalOpen(true)}
+            >
+              {cookieCopy.firstImportHintAction}
+            </button>
+          ) : null}
+        </div>
+      )}
 
       {diagnosticsOpen ? (
         <section className="browser-diagnostics-drawer" aria-label={t.diagnostics}>
@@ -858,70 +915,34 @@ export function SurfaceBrowserTab({
         </Suspense>
       ) : null}
 
-      {cookieModalOpen ? (
-        <div className="browser-annotator-backdrop" role="dialog" aria-modal="true" aria-label={t.cookieModalTitle}>
-          <div className="browser-cookie-modal">
-            <header className="browser-annotator-header">
-              <strong className="browser-annotator-title">
-                {t.cookieModalTitle} ({profileId})
-              </strong>
-              <button type="button" className="right-surface-btn" onClick={() => setCookieModalOpen(false)}>
-                {t.close}
-              </button>
-            </header>
-
-            <div className="browser-cookie-modal__body">
-              <div className="browser-cookie-modal__profile-row">
-                <input
-                  type="text"
-                  className="right-surface-url-input"
-                  placeholder={t.newProfilePlaceholder}
-                  value={newProfileName}
-                  onChange={(event) => setNewProfileName(event.target.value)}
-                />
-                <button type="button" className="right-surface-btn" onClick={handleAddProfile}>
-                  {t.addProfile}
-                </button>
-              </div>
-
-              <label className="browser-annotator-label" htmlFor="browser-cookie-import-text">
-                {t.cookieInputLabel}
-              </label>
-              <textarea
-                id="browser-cookie-import-text"
-                className="browser-annotator-textarea"
-                rows={6}
-                placeholder={t.cookieInputPlaceholder}
-                value={cookieText}
-                onChange={(event) => setCookieText(event.target.value)}
-              />
-
-              {cookieStatus ? (
-                <div
-                  className={`browser-action-notice browser-action-notice--${cookieStatus.kind}`}
-                  role={cookieStatus.kind === "error" ? "alert" : "status"}
-                >
-                  {cookieStatus.text}
-                </div>
-              ) : null}
-
-              <div className="browser-cookie-modal__actions">
-                <button type="button" className="right-surface-btn" onClick={() => void handleClearCookies()}>
-                  {t.clearCookies}
-                </button>
-                <button
-                  type="button"
-                  className="right-surface-btn right-surface-btn--primary"
-                  disabled={!cookieText.trim()}
-                  onClick={() => void handleImportCookies()}
-                >
-                  {t.importCookies}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
+      <BrowserCookieImportModal
+        open={cookieModalOpen}
+        onClose={() => setCookieModalOpen(false)}
+        language={language}
+        target={{ kind: "surface", profileId }}
+        tabId={tabId}
+        currentUrl={webState?.url || displayUrl || targetUrl}
+        tunneled={tunneled}
+        profiles={profileOptions}
+        onProfileChange={(nextProfileId) => {
+          setProfiles((prev) =>
+            prev.some((item) => item.id === nextProfileId)
+              ? prev
+              : [
+                  ...prev,
+                  {
+                    id: nextProfileId,
+                    label: nextProfileId,
+                    partition: `persist:moshi-surface-profile-${nextProfileId}`,
+                    isDefault: false,
+                  },
+                ],
+          );
+          onProfileChange(nextProfileId);
+        }}
+        onProfilesChanged={() => void loadProfiles()}
+        onReloadPage={handleReloadPage}
+      />
     </>
   );
 }

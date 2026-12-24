@@ -19,6 +19,9 @@ import {
   type BrowserProfileInfo,
   type BrowserScreenshotResult,
 } from "../../shared/browser-agent-loop";
+import type { BrowserProfileCreateRequest } from "../../shared/browser-cookies/types";
+import { extractEligibleHttpsHost } from "../../shared/browser-cookies/sites";
+import type { BrowserGuestDriver, BrowserSessionRuntimeApi } from "../browser-cookies/contracts";
 import type { NetworkProxySettings } from "../../shared/network/network-proxy";
 import {
   isValidSurfaceId,
@@ -170,15 +173,21 @@ interface SurfaceGuest {
   url: string;
   profileId: string;
   visibility: WebGuestVisibility;
+  lastFailure?: { url: string; errorCode?: number; errorDescription?: string };
   previewUrl?: string;
   preserveState?: boolean;
   popoutWindow?: BrowserWindow;
   failedLoads: SurfaceWebDiagnostics["failedLoads"];
+  navigationGeneration: number;
+  lastDriver: BrowserGuestDriver;
+  detachOffers?: () => void;
 }
 
 export class SurfaceWebHost {
   private readonly resources: ResourceManager;
-  private readonly cold = new Map<string, Pick<SurfaceGuest, "url" | "profileId" | "previewUrl" | "kind" | "code"> & { title: string }>();
+  private readonly cold = new Map<string, Pick<SurfaceGuest, "url" | "profileId" | "previewUrl" | "kind" | "code" | "lastDriver"> & { title: string }>();
+  private readonly deletedProfiles = new Set<string>();
+  private readonly deletingProfiles = new Set<string>();
   private readonly guests = new Map<string, SurfaceGuest>();
   private readonly previewUrls = new Map<string, string>();
   private readonly interactiveSessions = new Map<string, Session>();
@@ -188,6 +197,7 @@ export class SurfaceWebHost {
 
   constructor(
     private readonly options: WebReclaimOptions & {
+      browserRuntime?: BrowserSessionRuntimeApi;
       bindCodeSurface?(url: string): CodeSurfaceReference | undefined;
       owner(): BrowserWindow | null;
       emit(event: SurfaceWorkbenchEvent): void;
@@ -198,7 +208,7 @@ export class SurfaceWebHost {
     this.resources = webResources(options);
     this.latestProxySettings = options.initialProxySettings ?? {};
     this.latestProxyEnv = options.resolveProxyEnv;
-    this.bridge = new BrowserAgentBridge(options.emit);
+    this.bridge = new BrowserAgentBridge(options.emit, options.browserRuntime);
   }
 
   getProxySession(): Session | null {
@@ -280,6 +290,7 @@ export class SurfaceWebHost {
         continue;
       }
       const profileId = spec.profileId ? normalizeBrowserProfileId(spec.profileId) : DEFAULT_BROWSER_PROFILE_ID;
+      if (this.deletingProfiles.has(profileId) || this.deletedProfiles.has(profileId)) continue;
       visible.add(spec.id);
       let guest = this.guests.get(spec.id);
       if (!guest) {
@@ -300,6 +311,8 @@ export class SurfaceWebHost {
           previewUrl,
           visibility: new WebGuestVisibility(view),
           failedLoads: [],
+          navigationGeneration: 0,
+          lastDriver: slot?.lastDriver ?? "user",
         };
         this.cold.delete(spec.id);
         this.guests.set(spec.id, guest);
@@ -308,18 +321,13 @@ export class SurfaceWebHost {
         const created = guest;
         this.resources.activate("web", spec.id, () => this.reclaim(created));
         if (slot?.code) this.restoreCode(created, slot.code);
-        else void view.webContents.loadURL(target).catch(() => {
-          if (created.view === view) this.emitMetadata(created, true);
-        });
+        else void this.load(created, target);
       } else if (!guest.visibility.isVisible && guest.code?.needsRestore?.(guest.url)) {
         // A server may expire before its guest when timeouts are customized.
         this.restoreCode(guest, guest.code);
       } else if (!guest.previewUrl && guest.profileId !== profileId) {
         this.replaceView(guest, undefined, profileId);
-        const swapped = guest.view;
-        void swapped.webContents.loadURL(guest.url).catch(() => {
-          if (guest && guest.view === swapped) this.emitMetadata(guest, true);
-        });
+        void this.load(guest, guest.url);
       }
       this.resources.activate("web", spec.id);
       guest.code?.show();
@@ -331,6 +339,7 @@ export class SurfaceWebHost {
         try { guest.owner.contentView.removeChildView(guest.view); } catch { /* ignore */ }
         guest.owner = owner;
         owner.contentView.addChildView(guest.view);
+        this.attachOffers(guest);
       }
 
       const zoom = owner.webContents.getZoomFactor();
@@ -340,7 +349,7 @@ export class SurfaceWebHost {
       const width = Math.max(0, Math.min(area.width - x, Math.round(rect.width * zoom)));
       const height = Math.max(0, Math.min(area.height - y, Math.round(rect.height * zoom)));
       guest.view.setBounds({ x, y, width, height });
-      guest.visibility.setVisible(true);
+      this.setVisible(guest, true);
     }
 
     for (const [id, guest] of this.guests) {
@@ -349,12 +358,112 @@ export class SurfaceWebHost {
     }
   }
 
+  private navigation(guest: SurfaceGuest) {
+    const { view, owner, profileId, id } = guest;
+    const partition = browserProfilePartition(profileId);
+    const targetSession = this.interactiveSessions.get(partition)!;
+    const generation = ++guest.navigationGeneration;
+    return {
+      partition, targetSession, webContents: view.webContents,
+      isStillCurrent: () => this.guests.get(id) === guest && guest.view === view &&
+        guest.owner === owner && !owner.isDestroyed() && (guest.popoutWindow ?? this.options.owner()) === owner &&
+        guest.navigationGeneration === generation && guest.profileId === profileId &&
+        !view.webContents.isDestroyed() && view.webContents.session === targetSession,
+    };
+  }
+
+  private async load(guest: SurfaceGuest, url: string): Promise<void> {
+    const { view } = guest;
+    guest.lastFailure = undefined;
+    try {
+      if (this.options.browserRuntime && !guest.previewUrl) {
+        await this.options.browserRuntime.navigateGuest({ ...this.navigation(guest), url });
+      } else {
+        await view.webContents.loadURL(url);
+      }
+    } catch (error) {
+      const errObj = error as { errno?: unknown; code?: unknown } | null;
+      if (errObj?.errno === -3 || errObj?.code === "ERR_ABORTED") return;
+      if (guest.view === view) {
+        if (!guest.lastFailure) {
+          guest.lastFailure = {
+            url,
+            ...(typeof errObj?.errno === "number" ? { errorCode: errObj.errno } : {}),
+            errorDescription: error instanceof Error ? error.message : String(error ?? "LOAD_FAILED"),
+          };
+        }
+        this.emitMetadata(guest, true);
+      }
+    }
+  }
+
+  documentId(id: string): string | undefined {
+    const guest = this.guests.get(id);
+    return guest && `${guest.view.webContents.id}:${guest.navigationGeneration}`;
+  }
+
+  setDriver(id: string, driver: BrowserGuestDriver): void {
+    const guest = this.guests.get(id);
+    if (!guest || guest.lastDriver === driver) return;
+    guest.lastDriver = driver;
+    if (guest.detachOffers) this.options.browserRuntime?.offers.notifyDriverChanged(id, driver);
+  }
+
+  private setVisible(guest: SurfaceGuest, visible: boolean): void {
+    const changed = visible !== guest.visibility.isVisible;
+    guest.visibility.setVisible(visible);
+    if (changed && guest.detachOffers) this.options.browserRuntime?.offers.notifyVisibilityChanged(guest.id);
+  }
+
+  private attachOffers(guest: SurfaceGuest): void {
+    const runtime = this.options.browserRuntime;
+    if (!runtime || guest.previewUrl || guest.kind !== "browser") return;
+    guest.detachOffers?.();
+    const { id, view, profileId } = guest;
+    guest.detachOffers = runtime.offers.attachGuest({
+      tabId: id, target: { kind: "surface", profileId }, partition: browserProfilePartition(profileId),
+      webContents: view.webContents,
+      getDriver: () => guest.lastDriver,
+      isVisible: () => guest.visibility.isVisible,
+      isPoppedOut: () => !!guest.popoutWindow,
+      isTunneledOrPreview: () => !!guest.previewUrl || !extractEligibleHttpsHost(view.webContents.getURL()),
+      emitOffer: (id, offer) => this.options.emit({ type: "web-sign-in-import-offer", id, offer }),
+    });
+  }
+
+  createProfile(req: BrowserProfileCreateRequest): BrowserProfileInfo {
+    const runtime = this.options.browserRuntime;
+    if (!runtime || this.deletingProfiles.has(req.id)) throw new Error("Browser profile unavailable");
+    const profile = runtime.createProfile(req);
+    this.deletedProfiles.delete(profile.id);
+    return profile;
+  }
+
+  async deleteProfile(id: string): Promise<{ deleted: boolean }> {
+    const runtime = this.options.browserRuntime;
+    if (!runtime || id === DEFAULT_BROWSER_PROFILE_ID || this.deletingProfiles.has(id)) return { deleted: false };
+    this.deletingProfiles.add(id);
+    try {
+      // Retire live documents before clearing, so none can repopulate a deleted profile.
+      for (const tab of this.listTabs()) if (tab.profileId === id && !tab.isPreview) this.close(tab.id);
+      const result = await runtime.deleteProfile({ id });
+      if (result.deleted) {
+        this.interactiveSessions.delete(browserProfilePartition(id));
+        // A late geometry sync must not silently recreate the removed profile.
+        this.deletedProfiles.add(id);
+      }
+      return result;
+    } finally {
+      this.deletingProfiles.delete(id);
+    }
+  }
+
   private restoreCode(guest: SurfaceGuest, code: CodeSurfaceReference): void {
     const { id, url, view } = guest;
     void code.restore().then((address) => {
       if (this.guests.get(id) !== guest || guest.view !== view || guest.url !== url || guest.code !== code) return;
       guest.url = address;
-      return view.webContents.loadURL(address);
+      return this.load(guest, address);
     }).catch(() => {
       if (guest.view === view) this.emitMetadata(guest, true);
     });
@@ -389,16 +498,18 @@ export class SurfaceWebHost {
       if (guest.previewUrl !== previewUrl) this.replaceView(guest, previewUrl);
       this.bindNavigation(guest, url);
       guest.url = url;
-      const view = guest.view;
-      await view.webContents.loadURL(url).catch(() => {
-        if (guest.view === view) this.emitMetadata(guest, true);
-      });
+      await this.load(guest, url);
       this.scheduleReclaim(guest);
       return;
     }
     if (!guest) return;
     const wc = guest.view.webContents;
     if (wc.isDestroyed()) return;
+    if (this.options.browserRuntime && !guest.previewUrl && ["back", "forward", "reload"].includes(action)) {
+      const { partition, targetSession, isStillCurrent } = this.navigation(guest);
+      await this.options.browserRuntime.ensureSessionReady(partition, targetSession);
+      if (!isStillCurrent() || wc.isDestroyed()) return;
+    }
     if (action === "back" && wc.navigationHistory.canGoBack()) {
       guest.visibility.invalidate();
       wc.navigationHistory.goBack();
@@ -415,12 +526,16 @@ export class SurfaceWebHost {
 
   private replaceView(guest: SurfaceGuest, previewUrl?: string, profileId = guest.profileId): void {
     const previous = guest.view;
-    this.bridge.detachWebContents(previous.webContents);
+    guest.detachOffers?.();
+    guest.detachOffers = undefined;
+    this.bridge.detachTab(guest.id, previous.webContents);
+    guest.failedLoads = [];
+    guest.title = undefined;
     const previousPartition = !guest.previewUrl ? browserProfilePartition(guest.profileId) : undefined;
     const view = this.createView(guest.id, previewUrl, profileId);
     if (previousPartition && (previewUrl || browserProfilePartition(profileId) !== previousPartition)) {
       const stillInUse = [...this.guests.values()].some((other) => other.id !== guest.id && !other.previewUrl && browserProfilePartition(other.profileId) === previousPartition);
-      if (!stillInUse) this.interactiveSessions.delete(previousPartition);
+      if (!this.options.browserRuntime && !stillInUse) this.interactiveSessions.delete(previousPartition);
     }
     const visible = guest.visibility.isVisible;
     guest.view = view;
@@ -429,7 +544,7 @@ export class SurfaceWebHost {
     guest.visibility = new WebGuestVisibility(view);
     this.install(guest);
     view.setBounds(previous.getBounds());
-    guest.visibility.setVisible(visible);
+    this.setVisible(guest, visible);
     guest.owner.contentView.removeChildView(previous);
     guest.owner.contentView.addChildView(view);
     previous.webContents.close({ waitForBeforeUnload: false });
@@ -459,13 +574,14 @@ export class SurfaceWebHost {
     });
     guest.popoutWindow = popup;
     guest.owner = popup;
+    this.options.browserRuntime?.offers.notifyVisibilityChanged(id);
     popup.contentView.addChildView(guest.view);
 
     const fitPopup = (): void => {
       if (guest.popoutWindow !== popup || popup.isDestroyed() || guest.view.webContents.isDestroyed()) return;
       const bounds = popup.getContentBounds();
       guest.view.setBounds({ x: 0, y: 0, width: bounds.width, height: bounds.height });
-      guest.visibility.setVisible(true);
+      this.setVisible(guest, true);
     };
     fitPopup();
     popup.on("resize", fitPopup);
@@ -502,7 +618,7 @@ export class SurfaceWebHost {
   }
 
   private hide(guest: SurfaceGuest): void {
-    guest.visibility.setVisible(false);
+    this.setVisible(guest, false);
     guest.code?.hide();
     this.scheduleReclaim(guest);
     if (process.env.MOSHI_DISABLE_WEB_RECLAIM !== "1") this.resources.idle("web", guest.id);
@@ -514,8 +630,9 @@ export class SurfaceWebHost {
     const wc = guest.view.webContents;
     this.cold.set(id, {
       url: normalizeSurfaceHttpUrl(wc.getURL()) ?? guest.url,
-      title: wc.getTitle() || guest.title || "", profileId, kind, previewUrl, code,
+      title: wc.getTitle() || guest.title || "", profileId, kind, previewUrl, code, lastDriver: guest.lastDriver,
     });
+    if (guest.detachOffers) this.options.browserRuntime?.offers.notifyReclaimed(id);
     this.destroy(guest);
   }
 
@@ -542,12 +659,13 @@ export class SurfaceWebHost {
     guest.code?.hide();
     if (!this.cold.has(guest.id)) this.resources.forget("web", guest.id);
     guest.visibility.invalidate();
+    guest.detachOffers?.();
     this.guests.delete(guest.id);
     this.bridge.detachTab(guest.id, guest.view.webContents);
     if (!guest.previewUrl) {
       const partition = browserProfilePartition(guest.profileId);
       const stillInUse = [...this.guests.values()].some((other) => !other.previewUrl && browserProfilePartition(other.profileId) === partition);
-      if (!stillInUse) this.interactiveSessions.delete(partition);
+      if (!this.options.browserRuntime && !stillInUse) this.interactiveSessions.delete(partition);
     }
     if (guest.popoutWindow && !guest.popoutWindow.isDestroyed()) {
       const popup = guest.popoutWindow;
@@ -856,10 +974,23 @@ export class SurfaceWebHost {
       this.scheduleReclaim(guest);
     };
     const report = (failed = false): void => { if (isCurrent()) this.emitMetadata(guest, failed); };
-    wc.on("did-start-navigation", ({ isMainFrame, url }) => { if (isMainFrame) navigated(url); });
+    wc.on("did-start-navigation", ({ isMainFrame, url }) => {
+      if (!isMainFrame || !isCurrent()) return;
+      guest.navigationGeneration++;
+      if (url && normalizeSurfaceHttpUrl(url)) {
+        guest.lastFailure = undefined;
+      }
+      navigated(url);
+    });
     wc.on("did-redirect-navigation", ({ isMainFrame, url }) => { if (isMainFrame) navigated(url); });
     wc.on("did-navigate", (_event, url) => {
-      if (isCurrent()) this.bindNavigation(guest, url);
+      if (isCurrent()) {
+        if (!url || normalizeSurfaceHttpUrl(url)) {
+          guest.lastFailure = undefined;
+        }
+        this.bindNavigation(guest, url);
+        if (this.options.browserRuntime) guest.failedLoads = [];
+      }
       navigated(url);
       report();
     });
@@ -870,23 +1001,39 @@ export class SurfaceWebHost {
     wc.on("did-start-loading", () => report());
     wc.on("did-stop-loading", () => report());
     wc.on("page-title-updated", () => report());
-    wc.on("did-fail-load", (_event, code, errorDescription, validatedURL) => {
-      if (code !== -3) {
-        guest.failedLoads.push({
-          url: validatedURL || guest.url,
+    wc.on("did-fail-load", (_event, code, errorDescription, validatedURL, isMainFrame) => {
+      if (isCurrent() && code !== -3 && isMainFrame !== false) {
+        const failedUrl = validatedURL || guest.url;
+        const desc = String(errorDescription ?? "");
+        guest.lastFailure = {
+          url: failedUrl,
           errorCode: code,
-          errorDescription: String(errorDescription ?? ""),
+          ...(desc ? { errorDescription: desc } : {}),
+        };
+        guest.failedLoads.push({
+          url: failedUrl,
+          errorCode: code,
+          errorDescription: desc,
           timestamp: new Date().toISOString(),
         });
         if (guest.failedLoads.length > 20) guest.failedLoads.shift();
         report(true);
       }
     });
-    wc.on("render-process-gone", () => report(true));
+    wc.on("render-process-gone", () => {
+      if (isCurrent()) {
+        guest.lastFailure = { url: guest.url, errorDescription: "RENDER_PROCESS_GONE" };
+        report(true);
+      }
+    });
     wc.once("destroyed", () => {
       if (isCurrent()) this.destroy(guest);
     });
-    this.bridge.attachGuest(id, wc, () => guest.url);
+    this.bridge.attachGuest(id, wc, () => normalizeSurfaceHttpUrl(wc.getURL()) ?? guest.url);
+    this.attachOffers(guest);
+    const userInput = () => { if (isCurrent()) this.setDriver(id, "user"); };
+    wc.on("before-input-event", userInput);
+    wc.on("before-mouse-event", (_event, input) => { if (input.type === "mouseDown") userInput(); });
   }
 
   private emitMetadata(guest: SurfaceGuest, failed = false): void {
@@ -894,6 +1041,7 @@ export class SurfaceWebHost {
     const wc = guest.view.webContents;
     if (this.guests.get(id) !== guest || wc.isDestroyed()) return;
     guest.url = normalizeSurfaceHttpUrl(wc.getURL()) ?? guest.url;
+    const effectiveFailed = failed || Boolean(guest.lastFailure);
     this.options.emit({
       type: "web-state",
       id,
@@ -902,7 +1050,14 @@ export class SurfaceWebHost {
       back: wc.navigationHistory.canGoBack(),
       forward: wc.navigationHistory.canGoForward(),
       loading: wc.isLoading(),
-      failed,
+      failed: effectiveFailed,
+      ...(effectiveFailed && guest.lastFailure
+        ? {
+            failedUrl: guest.lastFailure.url,
+            ...(guest.lastFailure.errorCode !== undefined ? { failureCode: guest.lastFailure.errorCode } : {}),
+            ...(guest.lastFailure.errorDescription ? { failureDescription: guest.lastFailure.errorDescription } : {}),
+          }
+        : {}),
     });
   }
 }

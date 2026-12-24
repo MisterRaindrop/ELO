@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import type { FloatingSnapshot } from "../../../shared/floating-workspace";
 import { floatingWorkspaceChannels as ch } from "../../../shared/settings/floating-workspace-channels";
+import { BrowserCookieSettingsSection } from "../workbench/surfaces/BrowserCookieSettingsSection";
 import { announceFloatingSettings, invokeFloating } from "./client";
 import { floatingCopy } from "./copy";
 import "./floating-workspace.css";
@@ -99,6 +100,7 @@ export function FloatingWorkspaceSettingsPage({ language, invoke = invokeFloatin
       ) : (
         <p className="settings-hint">{t.loading}</p>
       )}
+      <BrowserCookieSettingsSection language={language} invoke={invoke} />
     </div>
   );
 }

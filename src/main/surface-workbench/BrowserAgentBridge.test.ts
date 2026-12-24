@@ -158,6 +158,35 @@ describe("BrowserAgentBridge", () => {
     bridge.dispose();
   });
 
+  it("filters Electron internal dev CSP warnings while keeping genuine site warnings", () => {
+    vi.useFakeTimers();
+    const emit = vi.fn<(event: SurfaceWorkbenchEvent) => void>();
+    const bridge = new BrowserAgentBridge(emit);
+    const wc = createFakeWebContents(102);
+    bridge.attachGuest("tab-csp", wc as unknown as WebContents, () => "https://example.com/");
+
+    wc.emit("console-message", {
+      level: "warning",
+      message:
+        '%cElectron Security Warning (Insecure Content-Security-Policy) font-weight: bold; This renderer process has either no Content Security Policy set or a policy with "unsafe-eval" enabled.',
+      sourceId: "node:electron/js2c/sandbox_bundle",
+      lineNumber: 2,
+    });
+    wc.emit("console-message", {
+      level: "warning",
+      message: "Site warning mentioning Electron Security Warning (Insecure Content-Security-Policy)",
+      sourceId: "https://example.com/app.js",
+      lineNumber: 10,
+    });
+
+    vi.advanceTimersByTime(100);
+    const diag = bridge.getDiagnostics("tab-csp");
+    expect(diag.consoleEntries).toHaveLength(1);
+    expect(diag.consoleEntries[0].sourceId).toBe("https://example.com/app.js");
+    expect(diag.consoleWarningCount).toBe(1);
+    bridge.dispose();
+  });
+
   it("routes shared-session webRequest errors to the owning tab without clobbering listeners", () => {
     vi.useFakeTimers();
     const emit = vi.fn<(event: SurfaceWorkbenchEvent) => void>();

@@ -62,11 +62,14 @@ export interface BrowserCookieImportItem {
   expirationDate?: number;
 }
 
+import type { BrowserProfileSourceBadge } from "./browser-cookies/types";
+
 export interface BrowserProfileInfo {
   id: string;
   label: string;
   partition: string;
   isDefault?: boolean;
+  source?: BrowserProfileSourceBadge | null;
 }
 
 export interface BrowserDiagnosticsSummary {
