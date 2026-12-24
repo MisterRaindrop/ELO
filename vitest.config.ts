@@ -35,6 +35,7 @@ const windowsPosixOnlyTests = process.platform === "win32" ? [
   "src/main/mobile/trusted-tailnet-certificate.test.ts",
 
   // Python fixtures using POSIX permissions, home lookup, flock or symlinks.
+  "src/main/moshi-home.test.ts",
   "src/main/hooks/HookInstaller.test.ts",
   "src/main/hooks/codex-hook-trust.test.ts",
   "src/main/mobile/mobile-session-chat.test.ts",
@@ -62,13 +63,23 @@ const windowsPosixOnlyTests = process.platform === "win32" ? [
   "src/renderer/src/workbench/git-actions/gitlab-trace.integration.test.tsx",
 ] : [];
 
+// These suites use Node's built-in node:test runner and are executed via `npm run test:e2e-scripts`.
+const nodeTestRunnerSuites = [
+  "scripts/autotest/run-index.test.mjs",
+  "scripts/autotest/run-flywheel-cycle.test.mjs",
+  "scripts/e2e/mac-preflight.test.mjs",
+  "scripts/e2e/build-qa-mac.test.mjs",
+  "scripts/e2e/run-ssh-pty-recovery-smoke.test.mjs",
+  "scripts/e2e/run-computer-use-sample.test.mjs",
+];
+
 export default defineConfig({
   cacheDir: ".vite-cache",
   test: {
     maxWorkers: 4,
     retry: process.env.CI ? 1 : 0,
     testTimeout: process.platform === "win32" ? 25_000 : process.env.CI ? 20_000 : 5_000,
-    exclude: [...configDefaults.exclude, ...windowsPosixOnlyTests, "tests/nightly/**"],
+    exclude: [...configDefaults.exclude, ...windowsPosixOnlyTests, ...nodeTestRunnerSuites, "tests/nightly/**"],
     coverage: {
       enabled: false,
       provider: "v8",
