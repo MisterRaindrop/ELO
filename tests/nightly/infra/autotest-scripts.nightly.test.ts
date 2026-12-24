@@ -636,7 +636,7 @@ describe("local nightly runner", () => {
       console.log("lock present: " + existsSync(${JSON.stringify(join(root, "results", ".lock"))}));
       for (let line = 0; line < 400; line++) console.log("filler line " + line);
       console.error("fixture failure ghp_reportSecret refreshToken=rt-hidden");
-      process.exit(7);
+      process.exitCode = 7;
     `);
     const staleSnapshot = join(isolatedParent, "moshihub-nightly-stale");
     mkdirSync(staleSnapshot);
