@@ -437,8 +437,9 @@ describe("clear and shutdown", () => {
     expect(read).toHaveBeenCalledOnce();
     expect(await store.read(partition)).toEqual([liveChip]);
 
-    // If verification fails at exit, never downgrade the skipped Secure scope to unpartitioned.
-    await seed([row], other);
+    // Even when the previously saved row was non-Secure, a live Secure cookie at the same
+    // scope must be verified rather than assumed unpartitioned.
+    await seed([{ ...row, secure: false }], other);
     const second = fakeSession([{ ...native, value: liveChip.value }]);
     const secondEngine = create();
     await secondEngine.ensureRestored(other, second.target);

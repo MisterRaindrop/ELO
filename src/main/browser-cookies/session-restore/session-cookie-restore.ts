@@ -207,18 +207,15 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
     const writes: Promise<void>[] = [];
     for (const [key, group] of byScope(saved)) {
       if (t.touched.has(key)) {
-        if (group.some((c) => c.secure)) {
-          t.unverified.add(key);
-          t.unverifiedCount++;
-        }
+        t.unverified.add(key);
+        t.unverifiedCount++;
         continue;
       }
       if (present?.has(key) && group.length === 1 && !group[0].partitionKey) {
-        // Native enumeration cannot prove the existing live cookie is unpartitioned.
-        if (group[0].secure) {
-          t.unverified.add(key);
-          t.unverifiedCount++;
-        }
+        // Native enumeration cannot prove the existing live cookie is unpartitioned
+        // (even if the saved row was non-Secure, the live cookie may be Secure + CHIPS).
+        t.unverified.add(key);
+        t.unverifiedCount++;
         continue;
       }
       if (!present || group.length > 1 || group[0].partitionKey) {
@@ -244,10 +241,8 @@ export function createSessionCookieRestore(options: RestoreOptions): SessionCook
     const remaining = deferred.filter((row) => {
       const rowScope = scope(row);
       if (t.touched.has(rowScope) || (!row.partitionKey && present?.has(rowScope) && !known.has(identity(row)))) {
-        if (row.secure) {
-          t.unverified.add(rowScope);
-          t.unverifiedCount++;
-        }
+        t.unverified.add(rowScope);
+        t.unverifiedCount++;
         return false;
       }
       if (known.has(identity(row))) return false;
