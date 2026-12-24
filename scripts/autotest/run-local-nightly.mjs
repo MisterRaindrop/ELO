@@ -13,9 +13,9 @@ const repository = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const vitestArgs = ["vitest", "run", "--configLoader", "runner", "-c", "vitest.nightly.config.ts"];
 const vitestGuiArgs = ["vitest", "run", "--configLoader", "runner", "-c", "vitest.gui.config.ts"];
 const suites = {
-  all: ["typecheck", "L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "bundle-metrics"],
-  full: ["typecheck", "L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "L3-gui", "bundle-metrics"],
-  code: ["typecheck", "L1-specs", "L1-infra", "L4-pipeline"],
+  all: ["typecheck", "L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "regressions", "bundle-metrics"],
+  full: ["typecheck", "L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "regressions", "L3-gui", "bundle-metrics"],
+  code: ["typecheck", "L1-specs", "L1-infra", "L4-pipeline", "regressions"],
   upgrade: ["L2-upgrade"],
   gui: ["L3-gui"],
   quick: ["typecheck", "bundle-metrics"],
@@ -29,7 +29,7 @@ const KILL_GRACE_MS = 3_000;
 const LOG_CAPTURE_LIMIT = 32 * 1024 * 1024;
 const TEMP_PREFIX = "moshihub-nightly-";
 
-export function buildNightlyPlan(suite = "all") {
+export function buildNightlyPlan(suite = "all", root = repository) {
   if (!Object.hasOwn(suites, suite)) throw new Error(`Unknown suite: ${suite}`);
   const steps = {
     typecheck: { command: "npm", args: ["run", "typecheck"] },
@@ -37,10 +37,52 @@ export function buildNightlyPlan(suite = "all") {
     "L2-upgrade": { command: "npx", args: [...vitestArgs, "tests/nightly/upgrade/"], vitest: true },
     "L1-infra": { command: "npx", args: [...vitestArgs, "tests/nightly/infra/"], vitest: true },
     "L4-pipeline": { command: "npx", args: [...vitestArgs, "tests/nightly/L4-pipeline/"], vitest: true },
+    regressions: { command: "npx", args: [...vitestArgs, "tests/nightly/regressions/"], vitest: true },
     "L3-gui": { command: "npx", args: [...vitestGuiArgs], vitest: true },
     "bundle-metrics": { command: "node", args: ["scripts/autotest/measure-bundle.mjs", "--json"] },
   };
-  return suites[suite].map((id) => ({ id, ...steps[id] }));
+  return suites[suite].map((id) => {
+    const step = { id, ...steps[id] };
+    if (!step.vitest) return step;
+    if (id === "regressions") {
+      const directory = join(root, "tests/nightly/regressions");
+      if (!existsSync(directory) || !readdirSync(directory, { recursive: true, withFileTypes: true })
+        .some((entry) => entry.isFile() && /\.test\..+$/.test(entry.name))) {
+        const reason = "No *.test.* files in tests/nightly/regressions/";
+        return { ...step, status: "skipped", reason, skippedReason: reason, expectedCount: 0, executedCount: 0 };
+      }
+    }
+    return { ...step, expectedCount: 1 };
+  });
+}
+
+/** Return report steps with minimum required counts. Only passed and failed assertions ran. */
+export function verifyExecutionCounts(steps, expectedMinimums = {}) {
+  const results = steps.map((step) => {
+    const minimum = expectedMinimums[step.id] ?? step.expectedCount ?? (step.vitest ? 1 : 0);
+    const executedCount = step.tests
+      ? step.tests.passed + step.tests.failed
+      : step.executedCount ?? 0;
+    const result = {
+      ...step,
+      expectedCount: minimum,
+      executedCount,
+      skippedReason: step.skippedReason ?? (step.status === "skipped" ? step.reason ?? "No reason given" : null),
+    };
+    if (minimum > 0 && (!Number.isSafeInteger(executedCount) || executedCount < minimum)
+        && step.status !== "timeout" && step.status !== "failed") {
+      result.status = "failed";
+      result.reason = `Expected at least ${minimum} test(s), executed ${executedCount}`;
+    }
+    return result;
+  });
+  for (const [id, minimum] of Object.entries(expectedMinimums)) {
+    if (minimum > 0 && !results.some((step) => step.id === id)) {
+      results.push({ id, status: "failed", expectedCount: minimum, executedCount: 0,
+        skippedReason: "Required step missing", reason: "Required step missing", durationMs: 0, exitCode: null });
+    }
+  }
+  return results;
 }
 
 /** Arguments that make a Vitest step write exact counts and test locations to `jsonPath`. */
@@ -192,9 +234,9 @@ export function renderNightlyMarkdown(report) {
     "",
     "## Steps",
     "",
-    "| Step | Status | Duration (s) | Exit code | Passed | Failed | Skipped | Todo | Expected fail |",
-    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ...report.steps.map((step) => `| ${step.id} | ${step.status} | ${(step.durationMs / 1_000).toFixed(2)} | ${step.exitCode ?? "—"} | ${count(step.tests, "passed")} | ${count(step.tests, "failed")} | ${count(step.tests, "skipped")} | ${count(step.tests, "todo")} | ${count(step.tests, "expectedFail")} |`),
+    "| Step | Status | Duration (s) | Exit code | Passed | Failed | Skipped | Todo | Expected fail | Minimum | Executed |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ...report.steps.map((step) => `| ${step.id} | ${step.status} | ${(step.durationMs / 1_000).toFixed(2)} | ${step.exitCode ?? "—"} | ${count(step.tests, "passed")} | ${count(step.tests, "failed")} | ${count(step.tests, "skipped")} | ${count(step.tests, "todo")} | ${count(step.tests, "expectedFail")} | ${step.expectedCount ?? "—"} | ${step.executedCount ?? "—"} |`),
   ];
 
   const totals = report.steps.filter((step) => step.tests).reduce((sum, { tests }) => {
@@ -431,14 +473,9 @@ async function runStep(step, { source, workspace, env, timeoutMs, logDirectory }
       status = "failed";
       reason = "No Vitest JSON report: test counts cannot be verified";
     }
-    if (tests && status === "passed") {
-      if (tests.failed > 0) {
-        status = "failed";
-        reason = `${tests.failed} test(s) failed although Vitest exited 0`;
-      } else if (tests.total === 0 || tests.passed === 0) {
-        status = "failed";
-        reason = "No test ran";
-      }
+    if (tests?.failed > 0 && status === "passed") {
+      status = "failed";
+      reason = `${tests.failed} test(s) failed although Vitest exited 0`;
     }
   }
   if (bundleStep && status === "passed") {
@@ -455,6 +492,9 @@ async function runStep(step, { source, workspace, env, timeoutMs, logDirectory }
       notes.push("Bundle measurement did not return valid metrics.");
     }
   }
+  const [verified] = verifyExecutionCounts([{ ...step, tests, status, reason }]);
+  status = verified.status;
+  if (verified.reason && !reason) notes.push(verified.reason);
   const output = [result.error?.message, result.signal && `Signal: ${result.signal}`,
     bundleStep && status !== "failed" ? "" : result.output, ...notes].filter(Boolean).join("\n");
   const logFile = join(logDirectory, `${step.id}.log`);
@@ -464,12 +504,9 @@ async function runStep(step, { source, workspace, env, timeoutMs, logDirectory }
   ].filter(Boolean).join("\n")) + "\n", { mode: 0o600 });
   return {
     step: {
-      ...step,
-      status,
-      ...(reason ? { reason } : {}),
+      ...verified,
       durationMs: Math.round(performance.now() - started),
       exitCode: result.code,
-      ...(tests ? { tests } : {}),
       logFile,
       log: logExcerpt(output),
     },
@@ -696,10 +733,15 @@ async function runNightly(suite, steps, outDir, { stepTimeoutS, totalTimeoutS, n
       report.git.dirty = git(["status", "--porcelain", "--untracked-files=normal"], source, env).trim() !== "";
       copyWorkspace(source, workspace, outDir, env);
 
+      steps = buildNightlyPlan(suite, workspace);
       for (const step of steps) {
+        if (step.status === "skipped") {
+          report.steps.push({ ...step, durationMs: 0, exitCode: null, log: "" });
+          continue;
+        }
         const remaining = deadline - performance.now();
         if (remaining <= 0) {
-          report.steps.push({ ...step, status: "timeout", reason: `Run timeout of ${totalTimeoutS} s reached before this step started`, durationMs: 0, exitCode: null, log: "" });
+          report.steps.push({ ...step, status: "timeout", skippedReason: "Run timeout before step started", reason: `Run timeout of ${totalTimeoutS} s reached before this step started`, durationMs: 0, exitCode: null, log: "" });
           console.log(`${step.id}: timeout (not started)`);
           continue;
         }
@@ -719,6 +761,8 @@ async function runNightly(suite, steps, outDir, { stepTimeoutS, totalTimeoutS, n
         log: logExcerpt(error.message),
       });
     }
+    const minimums = Object.fromEntries(steps.filter((step) => step.vitest).map((step) => [step.id, step.expectedCount]));
+    report.steps = verifyExecutionCounts(report.steps, minimums);
     report.finishedAt = new Date().toISOString();
     report.status = report.steps.some((step) => step.status === "timeout") ? "timeout"
       : report.steps.every((step) => step.status === "passed" || step.status === "skipped") ? "passed" : "failed";
@@ -765,7 +809,7 @@ async function main() {
     console.log(`Nightly plan (${values.suite})\nRepository: ${repository}\nReport directory: ${outDir}`);
     console.log("Run tests in a temporary snapshot with private HOME, TMPDIR and tmux sockets.");
     console.log(`Timeouts: ${stepTimeoutS}s per step, ${totalTimeoutS}s per run. Notify on failure: ${notifyEnabled}.`);
-    for (const step of steps) console.log(`- ${step.id}: ${[step.command, ...step.args].join(" ")}`);
+    for (const step of steps) console.log(`- ${step.id}: ${step.skippedReason ?? [step.command, ...step.args].join(" ")}`);
     return;
   }
   process.exitCode = await runNightly(values.suite, steps, outDir, { stepTimeoutS, totalTimeoutS, notifyEnabled });

@@ -1556,6 +1556,7 @@ export function NewSessionPage({
             <button
               type="button"
               className="new-session__send"
+              data-testid="new-session-submit"
               aria-label={agent === "shell" ? t.openTerminal : t.start}
               title={agent === "shell" ? t.openTerminal : t.start}
               disabled={busy || !host}

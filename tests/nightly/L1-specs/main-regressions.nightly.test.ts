@@ -262,7 +262,7 @@ describe("ffeb727 live read-only settings", () => {
       expect(signal?.aborted).toBe(true);
       expect(store.approval(pending.id)).toMatchObject({ decision: "denied", decidedBy: "system-readonly" });
       await expect(reply.promise).resolves.toBe(false);
-      expect(store.get(run.id)).toMatchObject({ state: "waiting_user", waitingFor: "paused" });
+      expect(store.get(run.id)).toMatchObject({ state: "cancelled" });
     } finally {
       await supervisor.stop();
       core.close();

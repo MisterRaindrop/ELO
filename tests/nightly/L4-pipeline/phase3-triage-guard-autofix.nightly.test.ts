@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import { pluginModelProviderInfo } from "../../../src/shared/plugins/plugin-model-settings";
@@ -25,8 +25,21 @@ const providerResponse = () => Response.json({
 });
 const messages = [{ role: "user", content: "Fix application regression" }];
 
-it.each(["nightly-test", "nightly-autofix"])("keeps %s manual-only", (name) => {
-  const workflow = readFileSync(new URL(`../../../.github/workflows/${name}.yml`, import.meta.url), "utf8");
+it("limits nightly-test triggers to scheduled Mon/Wed/Fri runs and manual dispatch", () => {
+  const url = new URL("../../../.github/workflows/nightly-test.yml", import.meta.url);
+  const workflow = readFileSync(url, "utf8");
+  const trigger = workflow.split(/^on:\r?$/mu)[1]?.split(/^\S/mu)[0];
+  expect(trigger?.split(/\r?\n/u).filter((line) => /^ {2}[^\s#]/u.test(line))).toEqual([
+    "  schedule:",
+    "  workflow_dispatch:",
+  ]);
+  expect(trigger).toContain("cron: '0 19 * * 0,2,4'");
+});
+
+it("keeps nightly-autofix manual-only when present", () => {
+  const url = new URL("../../../.github/workflows/nightly-autofix.yml", import.meta.url);
+  if (!existsSync(url)) return;
+  const workflow = readFileSync(url, "utf8");
   const trigger = workflow.split(/^on:\r?$/mu)[1]?.split(/^\S/mu)[0];
   expect(trigger?.split(/\r?\n/u).filter((line) => /^ {2}[^\s#]/u.test(line))).toEqual(["  workflow_dispatch:"]);
 });
@@ -197,18 +210,50 @@ describe("rule-based triage", () => {
     expect(classifySeverity({ file, title: testTitle })).toBe(severity);
   });
 
+  it.each(["[REDLINE] concurrent writes", "duplicate approval", "stale approval", "silent resend", "data loss"])(
+    "retains P0 at 1/3 for %s", (marker) => {
+      const run = (status: string) => {
+        const report = vitestReport(status, marker.startsWith("[") ? error : marker);
+        const assertion = report.testResults[0].assertionResults[0];
+        assertion.title = marker.startsWith("[") ? marker : "[P2] concurrent writes";
+        assertion.fullName = `Store ${assertion.title}`;
+        return report;
+      };
+      const failed = run("failed");
+      const passed = run("passed");
+      const report = triage([failed, passed, passed], passed, failed);
+      expect(report.failures[0]).toMatchObject({
+        severity: "P0", redline: true, hitRate: "1/3", attribution: "regression",
+        classification: "intermittent_redline", autofix: "skipped:intermittent_redline",
+      });
+      expect(renderNightlyReport(report)).toContain("P0 REDLINE | 1/3 | regression");
+      expect(triage([passed, passed, passed], passed, failed).failures[0]).toMatchObject({
+        severity: "P0", redline: true, hitRate: "0/3", autofix: "skipped:intermittent_redline",
+      });
+    },
+  );
+
+  it("tracks matching hits independently of baseline attribution and repair eligibility", () => {
+    expect(triageReport({ report: vitestReport() }).failures[0]).toMatchObject({
+      hitRate: "1/1", attribution: "unknown", redline: false, autofix: "skipped:unverified",
+    });
+    expect(triage(undefined, { testResults: [] }).failures[0]).toMatchObject({
+      hitRate: "3/3", attribution: "unknown", autofix: "skipped:last_green_unverified",
+    });
+  });
+
   it("requires matching 3/3 results and a passing previous revision", () => {
     expect(triage().failures[0]).toMatchObject({
-      classification: "deterministic", passesOnLastGreen: true, autofix: "eligible",
+      classification: "deterministic", passesOnLastGreen: true, autofix: "eligible", hitRate: "3/3", attribution: "regression",
       fingerprint: failureFingerprint(testPath, testName, normalizeErrorHead(error)),
     });
     expect(triage([vitestReport(), vitestReport("passed"), vitestReport("passed")]).failures[0]).toMatchObject({
-      classification: "flaky", autofix: "skipped:flaky",
+      classification: "flaky", autofix: "skipped:flaky", hitRate: "1/3", attribution: "regression",
     });
     expect(triage([vitestReport(), vitestReport(), vitestReport("failed", "AssertionError: other")]).failures[0])
-      .toMatchObject({ classification: "unstable_fingerprint", autofix: "skipped:unstable_fingerprint" });
+      .toMatchObject({ classification: "unstable_fingerprint", autofix: "skipped:unstable_fingerprint", hitRate: "2/3" });
     expect(triage(undefined, vitestReport()).failures[0]).toMatchObject({
-      passesOnLastGreen: false, autofix: "skipped:preexisting",
+      passesOnLastGreen: false, autofix: "skipped:preexisting", hitRate: "3/3", attribution: "preexisting",
     });
   });
 

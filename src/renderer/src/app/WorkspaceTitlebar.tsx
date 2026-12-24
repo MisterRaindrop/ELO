@@ -152,6 +152,7 @@ export function WorkspaceTitlebar({
       <button
         type="button"
         className="workspace__titlebar-button"
+        data-testid="titlebar-new-session"
         aria-label={t.newSession}
         title={t.newSession}
         onClick={onOpenNewSession}
@@ -162,6 +163,7 @@ export function WorkspaceTitlebar({
       <button
         type="button"
         className={`workspace__titlebar-button${boardShown ? " workspace__titlebar-button--on" : ""}`}
+        data-testid="titlebar-workspace-board"
         aria-label={t.workspaceBoard}
         aria-pressed={boardShown}
         title={`${t.workspaceBoard}（⇧⌘B）`}
@@ -172,6 +174,7 @@ export function WorkspaceTitlebar({
       <button
         type="button"
         className="workspace__titlebar-button"
+        data-testid="titlebar-split-right"
         aria-label={t.splitRight}
         title={t.splitRight}
         disabled={!activeTerminalSessionId}

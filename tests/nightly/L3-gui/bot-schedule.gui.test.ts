@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
@@ -38,6 +38,7 @@ async function prepareBotProfile(root: string, env: Record<string, string>, seed
 
   const userData = join(root, "userData");
   await mkdir(userData, { recursive: true });
+  await writeFile(join(userData, "language.json"), JSON.stringify({ language: "zh-CN" }));
   const core = new CoreDatabase(join(userData, "moshi-core.sqlite"));
   try {
     const bots = new BotRepository(core);
@@ -145,7 +146,8 @@ describe("Moshi Hub Bot & Schedule Electron GUI", () => {
       await pausedRow.getByRole("button", { name: "取消", exact: true }).waitFor({ state: "visible" });
 
       // 2. Open Runtime Center (⌥⌘R): verify 继续推进 on paused chat row and 取消 on queued row.
-      await page.keyboard.press(process.platform === "darwin" ? "Alt+Meta+r" : "Alt+Control+r");
+      // use-app-shortcuts.ts matches metaKey + altKey + KeyR across all platforms.
+      await page.keyboard.press("Alt+Meta+r");
       const runtimeDialog = page.locator('section[role="dialog"][aria-label="运行中心"]');
       await runtimeDialog.waitFor({ state: "visible", timeout: 10_000 });
 

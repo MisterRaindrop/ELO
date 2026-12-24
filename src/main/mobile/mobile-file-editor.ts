@@ -7,6 +7,7 @@ import { basename, dirname, extname, isAbsolute, join, relative } from "node:pat
 import { promisify } from "node:util";
 import type { HostRecord } from "../../shared/contracts";
 import { coreHostId } from "../../shared/execution-contracts";
+import { MOSHI_HOME_RELATIVE } from "../../shared/moshi-paths";
 import { isLocalHost } from "../../shared/session-keeper";
 import { currentLocalUser } from "../local-user";
 import type { RemoteCommandRunner } from "../remote";
@@ -206,7 +207,7 @@ export class MobileFileEditor {
     const size = input.maxSize === undefined ? 640 : input.maxSize;
     if (typeof size !== "number" || !Number.isFinite(size)) throw new Error("Invalid thumbnail size");
     const maxSize = Math.max(128, Math.min(1024, Math.trunc(size)));
-    const roots = [...new Set(["~/.moshi/uploads", ...this.allowedRootsProvider(host.id)])]
+    const roots = [...new Set([`~/${MOSHI_HOME_RELATIVE.uploads}`, ...this.allowedRootsProvider(host.id)])]
       .filter((root) => (root.startsWith("/") || root.startsWith("~/")) && !root.includes("\0"));
     const local = this.isLocal(host);
     const info = local ? await this.localImage(expandHome(path), roots)

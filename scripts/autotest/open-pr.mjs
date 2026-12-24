@@ -54,8 +54,9 @@ function prDraft(bundle, now) {
   const branch = `nightly/fix-${day}-${failure.fingerprint.slice(0, 8)}`;
   const title = oneLine(`[${failure.severity}] Nightly fix for ${failure.testName}`).slice(0, 200);
   const titlePattern = `^${failure.testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
+  const vitestConfig = failure.file.startsWith("src/") ? "vitest.config.ts" : "vitest.nightly.config.ts";
   const command = [
-    `TZ=${shellQuote(source.timezone || "UTC")} npx vitest run --configLoader runner -c vitest.nightly.config.ts`,
+    `TZ=${shellQuote(source.timezone || "UTC")} npx vitest run --configLoader runner -c ${vitestConfig}`,
     `-t ${shellQuote(titlePattern)} -- ${shellQuote(failure.file)}`,
   ].join(" ");
   const clean = markdownText;

@@ -12,8 +12,9 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, tightenPathMode } from './endpoint/daemon-private-file-modes'
+import { MOSHI_HOME_RELATIVE } from '../shared/moshi-paths'
 
-export const HOOK_REGISTRY_RELATIVE_DIR = '.moshi/daemons'
+export const HOOK_REGISTRY_RELATIVE_DIR = MOSHI_HOME_RELATIVE.daemons
 
 export type HookRegistryEntry = { node: string; tool: string; socketPath: string; tokenPath: string }
 

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { build, name } from "../../package.json";
+import { MOSHI_HOME_DIR_NAME } from "../shared/moshi-paths";
 
 const officialAppId = "com.misterraindrop.moshihub";
 const officialPackageName = "moshi-hub";
@@ -206,6 +207,7 @@ export function resolveTestProfileId(root: string, id?: string): string {
 export function isolatedTestEnvironment(root: string, source: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {
     HOME: join(root, "home"),
+    MOSHI_HOME: join(root, "home", MOSHI_HOME_DIR_NAME),
     CFFIXED_USER_HOME: join(root, "home"),
     TMPDIR: join(root, "tmp"),
     TMP: join(root, "tmp"),

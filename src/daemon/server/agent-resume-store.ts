@@ -4,6 +4,7 @@
 // that the Agent's process still runs, and typing the resume into a terminal restored from history.
 import { privateLaunchEnvironment } from "../../shared/agent-launch-environment"
 import { DAEMON_AGENT_RESUME_WAIT_MS, type DaemonAgentResume, type DaemonTerminalState } from '../../shared/hook-contracts'
+import { MOSHI_HOME_DIR_NAME } from '../../shared/moshi-paths'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Session } from '../session/session'
@@ -137,7 +138,7 @@ export class AgentResumeStore {
       return undefined
     }
     const dir = hookStateDir(this.options.home)
-    if (!ensurePrivateDir(join(this.options.home, '.moshi')) || !ensurePrivateDir(dir)) {
+    if (!ensurePrivateDir(join(this.options.home, MOSHI_HOME_DIR_NAME)) || !ensurePrivateDir(dir)) {
       if (!this.refusedLogged) {
         this.refusedLogged = true
         this.options.log.log('agent-resume-records-refused', { dir, why: 'not a private directory of this user' })

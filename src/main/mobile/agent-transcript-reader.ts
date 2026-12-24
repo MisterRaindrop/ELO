@@ -1,3 +1,5 @@
+import { PYTHON_MOSHI_HOME } from "../../shared/moshi-paths";
+
 /**
  * For an Agent started before Moshi Hooks were installed: finds Claude Code, Codex or Antigravity among the
  * pane's processes and its record: the rollout file Codex holds open, the id it was resumed with
@@ -18,7 +20,7 @@ CONTAINER=None
 def old_hooks():
     # Hooks from before the record file (<key>.transcript.json) still write the pane's events: they
     # need updating rather than installing.
-    state=os.path.expanduser("~/.moshi/state/"+key+".")
+    state=${PYTHON_MOSHI_HOME}+"/state/"+key+"."
     return any(os.path.exists(state+e+".json") for e in ("start","stop","permission"))
 def no_hooks():
     return "Moshi Hooks 需要更新" if old_hooks() else "没装 Moshi Hooks"
@@ -403,7 +405,7 @@ if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}",key): fail("会话窗格�
 if not re.fullmatch(r"[0-9]{1,10}",pid): fail("会话进程无效")
 SID=r"[a-zA-Z0-9_-]{8,160}"
 ${agentProcessFallback}
-base=os.path.expanduser("~/.moshi/state/"+key+".transcript.json")
+base=${PYTHON_MOSHI_HOME}+"/state/"+key+".transcript.json"
 meta_mtime=None
 try:
     with open(base,"rb") as f:

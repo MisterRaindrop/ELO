@@ -274,10 +274,11 @@ CREATE INDEX IF NOT EXISTS turn_runs_by_session ON turn_runs (session_id, starte
     if (!hasColumn.get(table, name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
   };
 
+  const hadRunKind = Boolean(hasColumn.get("executions", "run_kind"));
   addColumn("executions", "run_kind", "TEXT NOT NULL DEFAULT 'turn' CHECK (run_kind IN ('turn', 'task', 'worker', 'legacy_supervised'))");
   addColumn("executions", "pause_reason", "TEXT");
   addColumn("executions", "requires_user_decision", "INTEGER NOT NULL DEFAULT 0");
-  db.exec("UPDATE executions SET run_kind = 'legacy_supervised' WHERE mode = 'supervised'");
+  if (!hadRunKind) db.exec("UPDATE executions SET run_kind = 'legacy_supervised' WHERE mode = 'supervised'");
 
   addColumn("agent_sessions", "last_delivered_seq", "INTEGER NOT NULL DEFAULT 0");
   addColumn("agent_sessions", "last_completed_seq", "INTEGER NOT NULL DEFAULT 0");

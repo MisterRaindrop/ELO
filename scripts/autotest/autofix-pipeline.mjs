@@ -194,8 +194,15 @@ function repositorySource(head, failure, sourceFile) {
   return [...files].map(([file, source]) => `${file}\n${source.slice(0, 18_000)}`).join("\n\n").slice(0, 42_000);
 }
 
-const vitest = ["node", "/deps/vitest/vitest.mjs", "run", "--configLoader", "runner", "-c", "vitest.nightly.config.ts"];
+const vitestConfigFor = (file) => (file.startsWith("src/") ? "vitest.config.ts" : "vitest.nightly.config.ts");
+const vitestFor = (file) => ["node", "/deps/vitest/vitest.mjs", "run", "--configLoader", "runner", "-c", vitestConfigFor(file)];
+const vitest = vitestFor("tests/nightly/");
 const reportMarker = "\nNIGHTLY_VITEST_JSON\n";
+
+export function isEligibleTestFile(path) {
+  return typeof path === "string" &&
+    (/^(?:tests\/nightly\/.+\.test\.tsx?|src\/.+\.model\.test\.tsx?)$/.test(path));
+}
 
 function runInVerifier({ image, snapshot, dependencies, command, timezone, report = false }) {
   const container = `moshi-verify-${randomUUID()}`;
@@ -226,7 +233,7 @@ function runInVerifier({ image, snapshot, dependencies, command, timezone, repor
 
 export function verificationScope(files) {
   return files.every(({ path, after }) => after &&
-    (/^src\/.+\.[cm]?[jt]sx?$/.test(path) || /^tests\/nightly\/.+\.test\.tsx?$/.test(path)));
+    (/^src\/.+\.[cm]?[jt]sx?$/.test(path) || isEligibleTestFile(path)));
 }
 
 function withSnapshot(head, callback) {
@@ -245,12 +252,12 @@ function withSnapshot(head, callback) {
 
 function verifyInDocker({ patch, failure, head, timezone, image }) {
   const files = parseDiff(patch);
-  if (!verificationScope(files) || !/^tests\/nightly\/.+\.test\.tsx?$/.test(failure.file)) return {};
+  if (!verificationScope(files) || !isEligibleTestFile(failure.file)) return {};
   const dependencies = realpathSync("node_modules");
   return withSnapshot(head, (snapshot) => {
     const options = { image, snapshot, dependencies, timezone };
     const title = `^${failure.testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
-    const target = [...vitest, "--reporter=json", "--outputFile=/tmp/vitest.json", "-t", title, "--", failure.file];
+    const target = [...vitestFor(failure.file), "--reporter=json", "--outputFile=/tmp/vitest.json", "-t", title, "--", failure.file];
     const key = JSON.stringify([failure.file, failure.testName]);
     const before = runInVerifier({ ...options, command: target, report: true });
     const redCase = before.cases?.get(key);
@@ -271,12 +278,13 @@ function verifyInDocker({ patch, failure, head, timezone, image }) {
     if (!green.passed) return { red, green };
 
     const changedTests = files.map(({ path }) => path).filter((path) => /\.test\.tsx?$/.test(path));
-    const additional = changedTests.length ? runInVerifier({
-      ...options, command: [...vitest, "--reporter=json", "--outputFile=/tmp/vitest.json", "--", ...changedTests], report: true,
-    }) : undefined;
-    if (additional && (!additional.passed || !changedTests.every((file) =>
-      [...additional.cases.values()].some((test) => test.file === file && test.status === "passed")))) {
-      return { red, green: { passed: false } };
+    for (const testFile of changedTests) {
+      const additional = runInVerifier({
+        ...options, command: [...vitestFor(testFile), "--reporter=json", "--outputFile=/tmp/vitest.json", "--", testFile], report: true,
+      });
+      if (!additional.passed || ![...additional.cases.values()].some((test) => test.file === testFile && test.status === "passed")) {
+        return { red, green: { passed: false } };
+      }
     }
     const typecheck = runInVerifier({ ...options, command: ["npm", "run", "typecheck"] });
     const core = runInVerifier({ ...options, command: [

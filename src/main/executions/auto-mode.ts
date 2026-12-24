@@ -155,6 +155,7 @@ function splitTopLevelCommands(text: string): string[] | undefined {
   const parts: string[] = [];
   let current = "";
   let quote: "" | "'" | '"' = "";
+  let expectingNext = false;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i]!;
     const next = text[i + 1];
@@ -175,19 +176,31 @@ function splitTopLevelCommands(text: string): string[] | undefined {
     }
     if (ch === "\\" && next !== undefined) {
       current += ch + next;
+      expectingNext = false;
       i += 1;
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
       current += ch;
+      expectingNext = false;
       continue;
     }
     if (ch === "(" || ch === ")" || ch === "`" || ch === "$") return undefined;
-    if (ch === "\n" || ch === "\r" || ch === ";") {
+    if (ch === ";") {
+      const trimmed = current.trim();
+      if (!trimmed) return undefined;
+      parts.push(trimmed);
+      current = "";
+      expectingNext = false;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r") {
+      if (expectingNext && !current.trim()) return undefined;
       const trimmed = current.trim();
       if (trimmed) parts.push(trimmed);
       current = "";
+      expectingNext = false;
       continue;
     }
     if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
@@ -195,15 +208,17 @@ function splitTopLevelCommands(text: string): string[] | undefined {
       if (!trimmed) return undefined;
       parts.push(trimmed);
       current = "";
+      expectingNext = true;
       i += 1;
       continue;
     }
+    if (!/\s/u.test(ch)) expectingNext = false;
     current += ch;
   }
-  if (quote) return undefined;
+  if (quote || expectingNext) return undefined;
   const tail = current.trim();
   if (tail) parts.push(tail);
-  return parts;
+  return parts.length ? parts : undefined;
 }
 
 /**

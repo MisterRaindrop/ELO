@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -52,7 +52,13 @@ async function withProfiles(
     await run(({ repo } = {}) => {
       const driver = new ElectronPlaywrightDriver({
         readySelector: boardButton,
-        ...(repo ? { prepareProfile: prepareLocalRepo, dialogPath: "workspaces/board-fixture" } : {}),
+        prepareProfile: async (root, env) => {
+          const userData = join(root, "userData");
+          await mkdir(userData, { recursive: true });
+          await writeFile(join(userData, "language.json"), JSON.stringify({ language: "zh-CN" }));
+          if (repo) await prepareLocalRepo(root, env);
+        },
+        ...(repo ? { dialogPath: "workspaces/board-fixture" } : {}),
       });
       drivers.push(driver);
       return driver;

@@ -8,6 +8,7 @@
 // its sessions are in, and only for the worktrees it may show reads their status.
 import type { AppSnapshot, HostRecord, HostSnapshot } from "../../shared/contracts";
 import type { WorktreeEntry, WorktreeOverview, WorktreeOverviewInput, WorktreeRepoOverview } from "../../shared/worktrees";
+import { SHELL_MOSHI_HOME } from "../../shared/moshi-paths";
 import type { RemoteCommandRunner } from "../remote";
 
 const MAX_DIRECTORIES = 300;
@@ -28,8 +29,8 @@ const TIMEOUT_MS = 45_000;
  * script body: directories come on stdin and are only ever quoted.
  */
 export const WORKTREE_OVERVIEW_SCRIPT = String.raw`
-root="$HOME/.moshi/worktrees"
-if [ -d "$root" ]; then root=$(cd "$root" 2>/dev/null && pwd -P) || root="$HOME/.moshi/worktrees"; fi
+root="${SHELL_MOSHI_HOME}/worktrees"
+if [ -d "$root" ]; then root=$(cd "$root" 2>/dev/null && pwd -P) || root="${SHELL_MOSHI_HOME}/worktrees"; fi
 if stat -f %m / >/dev/null 2>&1; then stat_fmt=bsd; elif stat -c %Y / >/dev/null 2>&1; then stat_fmt=gnu; else stat_fmt=; fi
 stat_max() {
   [ -n "$stat_fmt" ] && [ -e "$1" ] || return 0
