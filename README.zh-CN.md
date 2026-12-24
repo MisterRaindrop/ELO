@@ -27,7 +27,7 @@
 
 ---
 
-**ELO**（原 Moshi Hub）是一个开源的 **Agentic Development Environment（ADE，面向编程 Agent 的开发环境）**，让你在代码旁并行运行、隔离并审阅 AI 编程 Agent——支持 macOS 本机与 Linux SSH 持久会话。
+**ELO** 是一个开源的 **Agentic Development Environment（ADE，面向编程 Agent 的开发环境）**，让你在代码旁并行运行、隔离并审阅 AI 编程 Agent——支持 macOS 本机与 Linux SSH 持久会话。
 
 <p align="center">
   <picture>

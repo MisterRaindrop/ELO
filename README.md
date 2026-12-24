@@ -27,7 +27,7 @@
 
 ---
 
-**ELO** *(formerly Moshi Hub)* is an open-source **Agentic Development Environment (ADE)** for running, isolating, and reviewing AI coding agents alongside your code — locally on macOS and persistently over SSH.
+**ELO** is an open-source **Agentic Development Environment (ADE)** for running, isolating, and reviewing AI coding agents alongside your code — locally on macOS and persistently over SSH.
 
 <p align="center">
   <picture>
