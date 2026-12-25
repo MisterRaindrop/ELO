@@ -634,7 +634,8 @@ describe("local nightly runner", () => {
       writeFileSync("source-marker.txt", "temporary");
       console.log("in-progress marker present: " + existsSync(${JSON.stringify(join(root, "results", "in-progress.json"))}));
       console.log("lock present: " + existsSync(${JSON.stringify(join(root, "results", ".lock"))}));
-      for (let line = 0; line < 400; line++) console.log("filler line " + line);
+      // Keep the excerpt on one pipe. The runner can receive stdout and stderr in either order.
+      for (let line = 0; line < 400; line++) console.error("filler line " + line);
       console.error("fixture failure ghp_reportSecret refreshToken=rt-hidden");
       process.exitCode = 7;
     `);
@@ -671,6 +672,7 @@ describe("local nightly runner", () => {
     const fullLog = readFileSync(join(reports, stamp, "steps", "typecheck.log"), "utf8");
     expect(fullLog).toContain("filler line 0\n");
     expect(fullLog).toContain("filler line 399");
+    expect(fullLog).toContain("fixture failure [REDACTED]");
     expect(fullLog).toContain("in-progress marker present: true");
     expect(fullLog).toContain("lock present: true");
     expect(fullLog).not.toContain("ghp_reportSecret");

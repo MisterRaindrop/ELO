@@ -203,7 +203,8 @@ describe.skipIf(process.platform === "win32")("local Daemon upgrade and downgrad
     const firstPid = trackDaemon(first.paths);
     const terminal = await openTerminal(first.manager, "existing");
     expect(terminal.daemonVersion).toBe(current);
-    await first.manager.request("sendText", { id: terminal.id, text: "printf 'nightly-%s\\n' ready\r" });
+    // The initial prompt can arrive after the PTY echoes the command. Start a fresh output line.
+    await first.manager.request("sendText", { id: terminal.id, text: "printf '\\nnightly-%s\\n' ready\r" });
     await expect.poll(async () => (await first.manager.request("capture", { id: terminal.id })).text, { timeout: 5_000 })
       .toMatch(/^nightly-ready$/mu);
     first.manager.stop();
