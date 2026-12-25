@@ -1,0 +1,203 @@
+/*
+ * ELO UI Redesign v6 — Unified Design Tokens & Visual Primitives
+ *
+ * Bridges Claude Desktop's calm, spacious light/dark surfaces with ELO's native
+ * --mac-* system and optional Skin overrides. All redesigned components consume
+ * --elo-* tokens so dark, warm-light, performance-mode, and custom skins stay
+ * cohesive.
+ */
+
+:root {
+  /* Core Surfaces (Dark — Deep Obsidian Charcoal) */
+  --elo-bg: #161618;
+  --elo-sidebar: #111113;
+  --elo-card: #1d1d20;
+  --elo-card-hover: #222226;
+  --elo-elevated: #26262a;
+  --elo-menu: rgba(34, 34, 39, 0.94);
+  --elo-float-bg: rgba(29, 29, 34, 0.88);
+
+  /* Borders & Hairlines */
+  --elo-border: rgba(255, 255, 255, 0.075);
+  --elo-border-strong: rgba(255, 255, 255, 0.13);
+  --elo-card-border: rgba(255, 255, 255, 0.11);
+  --elo-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+
+  /* Foreground Hierarchy */
+  --elo-fg: rgba(255, 255, 255, 0.94);
+  --elo-secondary: rgba(235, 235, 245, 0.74);
+  --elo-muted: rgba(235, 235, 245, 0.48);
+
+  /* Interactive States */
+  --elo-hover: rgba(255, 255, 255, 0.06);
+  --elo-active: rgba(255, 255, 255, 0.105);
+  --elo-pill-active-bg: #242428;
+  --elo-pill-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+
+  /* Semantic Status & Accent */
+  --elo-accent: #30d158;
+  --elo-terracotta: #d97757;
+  --elo-terracotta-hover: #c66747;
+  --elo-blue: #0a84ff;
+  --elo-blue-pill: rgba(10, 132, 255, 0.18);
+  --elo-blue-text: #6eb6ff;
+  --elo-orange: #ff9f0a;
+  --elo-purple: #8b5cf6;
+  --elo-danger: #ff6961;
+  --elo-avatar-bg: #b08d44;
+  --elo-avatar-fg: #ffffff;
+
+  /* Elevation & Glass */
+  --elo-popover-shadow:
+    0 20px 48px -12px rgba(0, 0, 0, 0.65),
+    0 6px 18px -6px rgba(0, 0, 0, 0.42),
+    0 0 0 1px rgba(255, 255, 255, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --elo-float-shadow:
+    0 32px 84px -12px rgba(0, 0, 0, 0.78),
+    0 12px 30px -8px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(255, 255, 255, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+
+  /* Layout Rhythm (v6 spacious proportions) */
+  --elo-topbar-height: 46px;
+  --elo-footer-height: 52px;
+  --elo-sidebar-default-width: 284px;
+  --elo-row-min-height: 36px;
+  --elo-group-gap: 16px;
+  --elo-radius-row: 10px;
+  --elo-radius-card: 16px;
+  --elo-radius-popover: 16px;
+  --elo-font-serif: "New York", "Iowan Old Style", "Songti SC", Georgia, serif;
+}
+
+[data-theme="light"] {
+  /* Core Surfaces (Warm Alabaster — Claude Desktop Inspired) */
+  --elo-bg: #fcfcfa;
+  --elo-sidebar: #f4f3ef;
+  --elo-card: #ffffff;
+  --elo-card-hover: #f9f8f5;
+  --elo-elevated: #ebeae4;
+  --elo-menu: rgba(255, 255, 255, 0.96);
+  --elo-float-bg: rgba(255, 255, 255, 0.92);
+
+  /* Warm Ink Borders */
+  --elo-border: rgba(20, 20, 19, 0.08);
+  --elo-border-strong: rgba(20, 20, 19, 0.15);
+  --elo-card-border: rgba(20, 20, 19, 0.12);
+  --elo-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+
+  /* Warm Ink Foreground */
+  --elo-fg: #141413;
+  --elo-secondary: #3d3c38;
+  --elo-muted: #73726c;
+
+  /* Interactive States */
+  --elo-hover: rgba(20, 20, 19, 0.055);
+  --elo-active: rgba(20, 20, 19, 0.09);
+  --elo-pill-active-bg: #ffffff;
+  --elo-pill-active-shadow: 0 1px 2px rgba(20, 20, 19, 0.08), 0 0 0 1px rgba(20, 20, 19, 0.05);
+
+  /* Semantic Status & Accent */
+  --elo-accent: #1f9d47;
+  --elo-terracotta: #d97757;
+  --elo-terracotta-hover: #c66747;
+  --elo-blue: #0a84ff;
+  --elo-blue-pill: rgba(10, 132, 255, 0.12);
+  --elo-blue-text: #0a6fe0;
+  --elo-orange: #f59e0b;
+  --elo-purple: #7c3aed;
+  --elo-danger: #d23a30;
+  --elo-avatar-bg: #b08d44;
+  --elo-avatar-fg: #ffffff;
+
+  /* Elevation & Glass */
+  --elo-popover-shadow:
+    0 18px 44px -10px rgba(20, 20, 19, 0.18),
+    0 6px 16px -4px rgba(20, 20, 19, 0.09),
+    0 0 0 1px rgba(20, 20, 19, 0.09);
+  --elo-float-shadow:
+    0 26px 68px -12px rgba(20, 20, 19, 0.24),
+    0 8px 24px -6px rgba(20, 20, 19, 0.12),
+    0 0 0 1px rgba(20, 20, 19, 0.11);
+}
+
+:root[data-performance-mode="true"] {
+  --elo-menu: #222227;
+  --elo-float-bg: #1e1e23;
+}
+
+:root[data-performance-mode="true"][data-theme="light"] {
+  --elo-menu: #ffffff;
+  --elo-float-bg: #ffffff;
+}
+
+/* Bridge core surfaces gently with active Skins when present (avoid self-referential CSS var cycles) */
+.hub-layout[data-skin] {
+  --elo-bg: var(--skin-base, #161618);
+  --elo-sidebar: var(--skin-panel, #111113);
+  --elo-card: var(--skin-card, #1d1d20);
+  --elo-border: var(--skin-border, rgba(255, 255, 255, 0.075));
+  --elo-fg: var(--skin-text, rgba(255, 255, 255, 0.94));
+  --elo-muted: var(--skin-muted, rgba(235, 235, 245, 0.48));
+}
+
+[data-theme="light"] .hub-layout[data-skin] {
+  --elo-bg: var(--skin-base, #fcfcfa);
+  --elo-sidebar: var(--skin-panel, #f4f3ef);
+  --elo-card: var(--skin-card, #ffffff);
+  --elo-border: var(--skin-border, rgba(20, 20, 19, 0.08));
+  --elo-fg: var(--skin-text, #141413);
+  --elo-muted: var(--skin-muted, #73726c);
+}
+
+@keyframes elo-dot-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+}
+
+@keyframes elo-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.elo-status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+}
+
+.elo-status-dot--working {
+  background: var(--elo-blue);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--elo-blue) 22%, transparent);
+  animation: elo-dot-pulse 1.6s ease-in-out infinite;
+}
+
+.elo-status-dot--waiting {
+  background: var(--elo-orange);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--elo-orange) 22%, transparent);
+}
+
+.elo-status-dot--unread {
+  background: var(--elo-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .elo-status-dot--working {
+    animation: none;
+  }
+}

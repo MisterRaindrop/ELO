@@ -2283,6 +2283,7 @@ export function BotWorkspace({
         statusOf={sidebarStatus} refreshByBot={sidebarRevisions}
         arrangement={arrangement} conversationRow={sidebarConversationRow}
         toolbarTarget={sidebar ? sidebar.actions : undefined} toolbarActions={newChatButton}
+        hideCreateMenu={Boolean(sidebar)}
         language={lang}
         emptyMessage={loadError ? (en ? `Failed to load Bot data: ${loadError}` : `Bot 数据读取失败：${loadError}`) : loaded ? undefined : (en ? "Loading…" : "正在读取…")}
         onSelectConversation={selectSidebarConversation}

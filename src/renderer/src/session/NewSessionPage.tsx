@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { listedInHub } from "./folders";
 import { botChannels, type BrainModelOption } from "../../../shared/bot-contracts";
-import { agentPermissions, isTerminalAgentId, terminalAgent, terminalAgents, type TerminalAgentId } from "../../../shared/agent-catalog";
+import { agentPermissions, isBuiltinAgent, isTerminalAgentId, terminalAgent, terminalAgents, type TerminalAgentId } from "../../../shared/agent-catalog";
 import { agentCatalogChannels, isAgentModelId, resolveAgentPermission, type AgentDetection, type AgentLaunchDefaults } from "../../../shared/agent-launch-defaults";
 import {
   ipcChannels,
@@ -9,7 +9,6 @@ import {
   type HostRecord,
   type HostSnapshot,
   type Language,
-  type NewSessionAgent,
   type NewSessionEffort,
   type NewSessionPermission,
   type RemoteDirectoryListing,
@@ -33,7 +32,12 @@ import {
 import { resolveWorktreeLaunchMode, worktreeChannels, type WorktreeRepoSettings } from "../../../shared/worktrees";
 import { COMMIT_PATTERN, plannedBranch, startLabel, StartFromMenu, WorktreeNameMenu } from "./NewWorktreeOptions";
 import { AgentMark, MenuItem } from "./new-session-menu";
+import { CreateProjectModal } from "./CreateProjectModal";
 import { ImageLightbox } from "../components/ImageLightbox";
+import {
+  AgentGlyph, ArrowUpIcon, ChevronIcon, CloseIcon, CloudIcon, FolderIcon, FolderOffIcon, FolderPlusIcon, GearIcon, LaptopIcon, PlusIcon,
+  ServerIcon, TerminalIcon, TerminalPromptIcon, WorktreeBoardIcon,
+} from "../shell/icons";
 import { createNewSessionDraftStore, hasNewSessionDraft, useNewSessionDraftField, type NewSessionDraftStore, type PastedImage } from "./new-session-draft";
 import "./new-session.css";
 
@@ -61,9 +65,16 @@ export interface NewSessionPageProps {
   addedDirectories?: readonly SidebarProjectDirectory[];
   /** The OS user Moshi runs as: tells this Mac's host record apart. */
   localUser?: string;
+  userName?: string;
+  /** Auto-registers a local daemon host if `hosts` has no local host yet so "此计算机" works out of the box. */
+  onEnsureLocalHost?(): Promise<HostRecord | undefined>;
+  /** Adds a newly picked local folder to the sidebar projects list. */
+  onPinLocalDirectory?(hostId: string, directory: string): void;
   language: Language;
   /** False while another top-level page (Tasks, Search, Bot, Plugin) hides the workspace. */
   visible?: boolean;
+  /** The Work home page has no underlying session to return to. */
+  hideClose?: boolean;
   onClose(): void;
   onStart(input: StartSessionInput, images?: readonly ChatImage[]): Promise<void>;
   onAttach(host: HostRecord, session: TmuxSessionInfo): Promise<void>;
@@ -79,7 +90,7 @@ export interface NewSessionPageProps {
   /** Reads an image from the native pasteboard when Chromium does not expose it in `clipboardData.files`. */
   onReadClipboardImage?(): Promise<ClipboardImageData | null>;
   onInspectGit?(hostId: string, directory: string): Promise<RemoteGitStatus>;
-  /** Claude Code's and Codex's models as their CLIs on this Mac list them. */
+  /** The same local model catalog used by Chat. */
   onModelOptions?(): Promise<BrainModelOption[]>;
   /** The Agent CLIs installed on a host (cached in the main process; `refresh` checks again). */
   onDetectAgents?(hostId: string, refresh?: boolean): Promise<AgentDetection>;
@@ -131,7 +142,10 @@ const reads = {
 };
 
 
-type Menu = "project" | "agent" | "host" | "dir" | "checkout" | "branch" | "worktree" | "keeper" | "permission" | "name";
+type Panel = "host" | "project" | "checkout" | "attach" | "agent" | "permission";
+type Menu = Panel | "branch" | "worktree";
+const cloudTargets = ["Codex", "AGY"] as const;
+type CloudTarget = typeof cloudTargets[number];
 type Effort = "auto" | NewSessionEffort;
 
 const SESSION_NAME = /^[\p{L}\p{N}\p{M}_-]{1,64}$/u;
@@ -148,15 +162,16 @@ const copy = {
   "zh-CN": {
     title: "新建会话",
     close: "关闭（Esc）",
-    headingIn: ["在", "里做什么？"],
-    headingNone: "新会话里做什么？",
-    noProject: "或者不选项目直接开始",
-    pickProject: "或者选一个项目",
+    heading: "很高兴见到你，接下来想做什么？",
     projects: "项目",
+    selectProject: "选择项目",
+    newProject: "新建项目",
+    noProject: "无项目",
+    placeholder: "随时提问或描述编码任务，回车直接启动…",
     placeholderAgent: (agent: string) => `说说要做什么，会作为第一条消息发给 ${agent}`,
     placeholderShell: "打开后先运行的命令（可选）",
-    start: "开始（⌘↩）",
-    openTerminal: "打开终端（⌘↩）",
+    start: "开始任务",
+    openTerminal: "直接启动终端",
     starting: "正在创建…",
     launch: "启动",
     customAgents: "自定义 Agent",
@@ -168,31 +183,32 @@ const copy = {
     defaultModel: "默认模型",
     defaultModelSub: "不指定，用主机上 CLI 自己的默认",
     effort: "思考深度",
-    efforts: { auto: "自动", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" } as Record<Effort, string>,
+    efforts: { auto: "自动", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" } as Record<Effort, string>,
     connectTo: "连接到",
-    addHost: "添加 SSH 主机…",
-    noHosts: "还没有主机，先添加一台。",
+    computer: "此计算机",
+    runOnLocal: "在本机上运行",
+    runInCloud: "在云端环境中运行",
+    sshHosts: "SSH 主机",
+    noServers: "暂无已连接的服务器",
+    cloud: "云端",
+    comingSoon: "即将支持",
+    cloudNotice: "云端运行环境尚未配置，请先选择此计算机或服务器。",
+    addHost: "添加新主机…",
+    localUnavailable: "无法连接此计算机，请添加本地主机或选择服务器。",
+    sessionOptions: "会话选项",
+    permission: "权限",
+    strategy: "Worktree 策略",
     status: { online: "已连接", syncing: "连接中", connecting: "连接中", offline: "离线", disconnected: "已断开" } as Record<string, string>,
-    home: "主目录",
-    recent: "最近",
-    browse: "浏览…",
-    up: "上一级",
-    go: "前往",
-    chooseThis: "选这个目录",
-    loading: "正在读取…",
-    noFolders: "没有子目录",
-    pathPlaceholder: "主机上的绝对路径",
     checkoutCurrent: "当前目录",
     checkoutWorktree: "新 worktree",
     worktreeSub: (branch: string) => `从 ${branch} 开新分支 moshi/…，原目录和未提交的改动不受影响`,
     branchTitle: "当前分支",
     baseBranch: "新分支从这里开始",
-    keeperNames: { tmux: "tmux", daemon: "后台进程" },
-    followsHost: "跟随主机",
-    keeperNote: (host: string) => `新会话按 ${host} 的设置保留。这一版只能跟随主机；要改，去编辑主机。`,
-    keeperSub: { tmux: "留在主机的 tmux 里，系统终端也能 attach", daemon: "由 ELO 后台进程保留，不需要 tmux" },
+    setup: "先运行设置脚本",
+    skipSetup: "跳过设置脚本",
+    sharedDirectories: "共享目录",
     editHost: "编辑主机…",
-    permissions: { default: "默认", "read-only": "只读", auto: "Auto", full: "完全访问" } as Record<NewSessionPermission, string>,
+    permissions: { default: "默认", "read-only": "只读", auto: "自动", full: "完全访问" } as Record<NewSessionPermission, string>,
     permissionSub: {
       claude: {
         default: "按 Claude Code 自己的设置",
@@ -219,7 +235,6 @@ const copy = {
     background: "后台进程",
     windows: (count: number) => `tmux · ${count} 个窗口`,
     noneToAttach: "没有还没接入的会话",
-    skipTmux: "跳过 tmux，直接打开终端",
     badName: "会话名只能包含文字、数字、_ 和 -，最多 64 个字",
     recheck: "重新检测",
     checkingAgents: (host: string) => `正在检查 ${host} 上装了哪些 Agent…`,
@@ -254,15 +269,16 @@ const copy = {
   en: {
     title: "New session",
     close: "Close (Esc)",
-    headingIn: ["What should we do in", "?"],
-    headingNone: "What should the new session do?",
-    noProject: "Or start without a project",
-    pickProject: "Or pick a project",
+    heading: "Good to see you — what shall we build?",
     projects: "Projects",
+    selectProject: "Select project",
+    newProject: "New project",
+    noProject: "No project",
+    placeholder: "Ask or describe a coding task, press Enter to start…",
     placeholderAgent: (agent: string) => `Describe the task; it goes to ${agent} as the first message`,
     placeholderShell: "A command to run first (optional)",
-    start: "Start (⌘↩)",
-    openTerminal: "Open terminal (⌘↩)",
+    start: "Start task",
+    openTerminal: "Start terminal",
     starting: "Creating…",
     launch: "Start",
     customAgents: "Custom Agents",
@@ -276,27 +292,28 @@ const copy = {
     effort: "Thinking",
     efforts: { auto: "Auto", low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max" } as Record<Effort, string>,
     connectTo: "Connect to",
-    addHost: "Add SSH host…",
-    noHosts: "No hosts yet. Add one first.",
+    computer: "This computer",
+    runOnLocal: "Run on this machine",
+    runInCloud: "Run in a cloud environment",
+    sshHosts: "SSH Hosts",
+    noServers: "No servers added yet",
+    cloud: "Cloud",
+    comingSoon: "Coming soon",
+    cloudNotice: "Cloud execution is not configured yet. Choose This computer or a server to start.",
+    addHost: "Add host…",
+    localUnavailable: "Could not connect to this computer. Add a local host or select a server.",
+    sessionOptions: "Session options",
+    permission: "Permissions",
+    strategy: "Worktree strategy",
     status: { online: "Connected", syncing: "Connecting", connecting: "Connecting", offline: "Offline", disconnected: "Disconnected" } as Record<string, string>,
-    home: "Home folder",
-    recent: "Recent",
-    browse: "Browse…",
-    up: "Up",
-    go: "Go",
-    chooseThis: "Use this folder",
-    loading: "Loading…",
-    noFolders: "No subfolders",
-    pathPlaceholder: "Absolute path on the host",
     checkoutCurrent: "Current checkout",
     checkoutWorktree: "New worktree",
     worktreeSub: (branch: string) => `A new branch moshi/… from ${branch}; the checkout and its uncommitted changes stay as they are`,
     branchTitle: "Current branch",
     baseBranch: "Start the new branch from",
-    keeperNames: { tmux: "tmux", daemon: "Background process" },
-    followsHost: "Host default",
-    keeperNote: (host: string) => `New sessions are kept as ${host} is set to. This version always follows the host; edit the host to change it.`,
-    keeperSub: { tmux: "Kept in the host's tmux; a system terminal can attach too", daemon: "Kept by ELO's background process; no tmux needed" },
+    setup: "Run setup first",
+    skipSetup: "Skip setup",
+    sharedDirectories: "Shared directories",
     editHost: "Edit host…",
     permissions: { default: "Default", "read-only": "Read only", auto: "Auto", full: "Full access" } as Record<NewSessionPermission, string>,
     permissionSub: {
@@ -325,7 +342,6 @@ const copy = {
     background: "Background process",
     windows: (count: number) => `tmux · ${count} ${count === 1 ? "window" : "windows"}`,
     noneToAttach: "Every session here is in the Hub already",
-    skipTmux: "Skip tmux, open a plain terminal",
     badName: "A session name may contain only letters, digits, _ and -, up to 64 characters",
     recheck: "Check again",
     checkingAgents: (host: string) => `Checking which Agents ${host} has…`,
@@ -493,8 +509,11 @@ export function NewSessionPage({
   worktreeDrivenMode = false,
   currentSession,
   localUser,
+  onEnsureLocalHost,
+  onPinLocalDirectory,
   language,
   visible = true,
+  hideClose = false,
   onClose,
   onStart,
   onAttach,
@@ -520,6 +539,11 @@ export function NewSessionPage({
   const [recent, setRecent] = useState(readRecent);
   const [localDraftStore] = useState(() => createNewSessionDraftStore());
   const draftStore = providedDraftStore ?? localDraftStore;
+  const [cloudTarget, setCloudTarget] = useState<CloudTarget>();
+  // The registration result can arrive before the next host snapshot.
+  const [registeredLocal, setRegisteredLocal] = useState<HostRecord>();
+  const localEntry = hosts.find((candidate) => isLocalHost(candidate.host, localUser));
+  const localRecord = localEntry?.host ?? registeredLocal;
   const initial = useMemo(() => {
     const known = (hostId: string | undefined) => hostId && hosts.some((entry) => entry.host.id === hostId) ? hostId : undefined;
     const fromContext = known(context?.hostId);
@@ -528,15 +552,16 @@ export function NewSessionPage({
       const fromSession = known(currentSession?.hostId);
       if (fromSession) return { hostId: fromSession, directory: currentSession?.cwd?.startsWith("/") ? currentSession.cwd : undefined };
     }
-    const first = hosts.find((entry) => entry.runtimeState === "online") ?? hosts[0];
-    return { hostId: first?.host.id, directory: undefined };
+    return { hostId: localRecord?.id, directory: context?.hostId ? undefined : context?.directory };
     // Only where the page opened: later host list updates do not move the choice.
   }, [context?.hostId, context?.directory]);
-  const [hostId, setHostId] = useNewSessionDraftField(draftStore, "hostId");
+  const [draftHostId, setHostId] = useNewSessionDraftField(draftStore, "hostId");
+  const hostId = draftHostId ?? registeredLocal?.id;
   const [directory, setDirectory] = useNewSessionDraftField(draftStore, "directory");
   const initialTargetRef = useRef(initial);
   useEffect(() => {
     if (!draftStore.getSnapshot().initialized || initialTargetRef.current !== initial) {
+      setCloudTarget(undefined);
       draftStore.update({ hostId: initial.hostId, directory: initial.directory, initialized: true });
       initialTargetRef.current = initial;
     }
@@ -567,9 +592,6 @@ export function NewSessionPage({
   const pendingPastesRef = useRef(new Set<Promise<boolean>>());
   const pasteGeneration = useRef(0);
   const mountedRef = useRef(true);
-  const hostIdRef = useRef(hostId);
-  hostIdRef.current = hostId;
-  const pickingLocalDirectoryRef = useRef(false);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -616,14 +638,27 @@ export function NewSessionPage({
     return ok;
   }, []);
   const [menu, setMenu] = useState<Menu>();
-  const [pending, setPending] = useState<string>();
+  const panel = menu === "branch" || menu === "worktree" ? "checkout" : menu;
+  const [envSubmenu, setEnvSubmenu] = useState<"cloud" | "ssh" | null>(null);
+  useEffect(() => {
+    if (panel !== "host") setEnvSubmenu(null);
+  }, [panel]);
+  const [createProjectOpen, setCreateProjectOpen] = useState(false);
+  const folderRequest = useRef(0);
+  const closeProjectDialog = useCallback(() => {
+    // A picker or host registration may finish after the user skips or closes the dialog.
+    folderRequest.current++;
+    setCreateProjectOpen(false);
+  }, []);
+  useEffect(() => {
+    if (!visible) closeProjectDialog();
+  }, [visible, closeProjectDialog]);
+  const [pending, setPending] = useState<"start" | "shell" | "attach" | "detect">();
   const [error, setError] = useState("");
   const [modelOptions, setModelOptions] = useState<BrainModelOption[]>([]);
   const [git, setGit] = useState<{ key: string; status?: RemoteGitStatus; loading: boolean; failed?: boolean }>();
   const [gitInspectNonce, setGitInspectNonce] = useState(0);
-  const [attachOpen, setAttachOpen] = useState(false);
   const [listed, setListed] = useState<{ hostId: string; sessions?: TmuxSessionInfo[]; error?: string }>();
-  const [browse, setBrowse] = useState<{ path?: string; listing?: RemoteDirectoryListing; loading: boolean; error?: string; typed: string }>();
   const [detection, setDetection] = useState<{ hostId: string; loading: boolean; result?: AgentDetection }>();
   const [launchDefaults, setLaunchDefaults] = useState<AgentLaunchDefaults>();
   const [customAgents, setCustomAgents] = useState<CustomAgentDto[]>([]);
@@ -633,19 +668,22 @@ export function NewSessionPage({
   const checkoutTouchedForKey = useRef<string | undefined>(undefined);
 
   const entry = hosts.find((candidate) => candidate.host.id === hostId);
-  const host = entry?.host;
-  // A host that went away (deleted) falls back to another one.
+  const host = entry?.host ?? (hostId === registeredLocal?.id ? registeredLocal : undefined);
+  // An absent host ID means this computer. Never silently send a local draft to a server.
   useEffect(() => {
+    if (registeredLocal && hosts.some((candidate) => candidate.host.id === registeredLocal.id)) setRegisteredLocal(undefined);
     const chosen = draftStore.getSnapshot().hostId;
-    if (chosen && hosts.some((candidate) => candidate.host.id === chosen)) return;
-    const next = hosts.find((candidate) => candidate.runtimeState === "online") ?? hosts[0];
-    setHostId(next?.host.id);
-    setDirectory(undefined);
-  }, [hostId, hosts]);
+    if (!chosen) {
+      if (localRecord) setHostId(localRecord.id);
+    } else if (chosen !== registeredLocal?.id && !hosts.some((candidate) => candidate.host.id === chosen)) {
+      draftStore.update({ hostId: localEntry?.host.id, directory: undefined });
+    }
+  }, [draftStore, draftHostId, hosts, localEntry, localRecord, registeredLocal, setHostId]);
 
-  const keeper = host ? hostSessionKeeper(host, localUser) : "tmux";
-  const daemonHost = keeper === "daemon";
-  const localHost = Boolean(host && isLocalHost(host, localUser));
+  const serverEntriesAll = useMemo(() => hosts.filter((candidate) => !isLocalHost(candidate.host, localUser)), [hosts, localUser]);
+  const daemonHost = Boolean(host && hostSessionKeeper(host, localUser) === "daemon");
+  const localHost = !host || host === registeredLocal || isLocalHost(host, localUser);
+  const targetLabel = cloudTarget ? `${cloudTarget} ${t.cloud}` : localHost ? t.computer : host.displayName;
 
   useEffect(() => {
     let active = true;
@@ -744,8 +782,8 @@ export function NewSessionPage({
   const hostDetection = detection && detection.hostId === hostId ? detection : undefined;
 
   useEffect(() => {
-    textRef.current?.focus();
-  }, []);
+    if (visible) textRef.current?.focus();
+  }, [visible]);
 
   // The directory's repository: whether a worktree can be made, and its branches.
   // Include host machine identity (address, port, username) so editing a host to reach another machine
@@ -816,9 +854,6 @@ export function NewSessionPage({
     && (!context.directory || context.directory === directory)
     && (!contextMachineRef.current.machineKey || contextMachineRef.current.machineKey === hostMachineKey),
   );
-  const localBranches = useMemo(() => (repository?.branches ?? [])
-    .filter((ref) => ref.startsWith("refs/heads/"))
-    .map((ref) => ref.slice("refs/heads/".length)), [repository]);
   const currentBranch = repository?.branch;
   const baseBranch = startLabel(start, currentBranch);
   const newWorktree = Boolean(repository) && checkout === "worktree";
@@ -879,8 +914,10 @@ export function NewSessionPage({
   }, [repository, gitKey, fromContextWorktree, forceContextWorktree, agent, worktreeDrivenMode, repoSettings]);
   // An Agent that takes its first message after it starts cannot get one behind the setup script.
   const hasFirstMessage = Boolean(prompt.trim() || (agent !== "shell" && images.length > 0));
-  const afterStartAgent = agent !== "shell" && terminalAgent(agent)?.prompt === "after-start" && hasFirstMessage ? terminalAgent(agent)!.label : undefined;
-  const setupBlocksPrompt = Boolean(newWorktree && worktreeSettings?.setupScript && !worktreeSettings.needsConfirmation && runSetup && afterStartAgent);
+  const spec = isTerminalAgentId(agent) ? terminalAgent(agent) : undefined;
+  const afterStartAgent = spec?.prompt === "after-start" ? spec.label : undefined;
+  const setupBlocksPrompt = (settings: WorktreeRepoSettings | undefined, hasMessage: boolean): boolean =>
+    Boolean(settings?.setupScript && !settings.needsConfirmation && runSetup && afterStartAgent && hasMessage);
 
   // The host's kept sessions, for the attach list and its count; the previous host's never show.
   useEffect(() => {
@@ -905,32 +942,31 @@ export function NewSessionPage({
     ? listed.sessions.filter((item) => !inHub(sessions, hostId, item))
     : undefined;
 
-  const projects = useMemo(() => hosts.flatMap((candidate) =>
-    hostDirectories(candidate.host.id, sessions, recent, addedDirectories).map((path) => ({ hostId: candidate.host.id, hostName: candidate.host.displayName, path }))),
-  [addedDirectories, hosts, recent, sessions]);
-  const directories = useMemo(() => hostId ? hostDirectories(hostId, sessions, recent, addedDirectories) : [], [addedDirectories, hostId, recent, sessions]);
+  const projects = useMemo(() => {
+    if (panel !== "project") return [];
+    const orderedHosts = entry ? [entry, ...hosts.filter((candidate) => candidate !== entry)] : hosts;
+    return orderedHosts.flatMap(({ host }) =>
+      hostDirectories(host.id, sessions, recent, addedDirectories).map((path) => ({ host, path })));
+  }, [addedDirectories, entry, hosts, panel, recent, sessions]);
 
-  // Claude's and Codex's models come from this Mac's CLIs. "Default" passes no --model, so the CLI
-  // on the session's host uses its own default; explicit settings also keep an unlisted model.
-  // Another Agent's model is one of its catalog's or an id the user typed.
   const selectedCustomAgentId = customSessionAgentId(agent);
   const selectedCustomAgent = selectedCustomAgentId
     ? customAgents.find((entry) => entry.id === selectedCustomAgentId)
     : undefined;
-  const isCustomAgent = selectedCustomAgentId !== undefined;
   const customProtocolTag = selectedCustomAgent ? customAgentProtocolLabel(selectedCustomAgent.protocol) : undefined;
-  const builtin = agent === "claude" || agent === "codex";
-  const spec = isTerminalAgentId(agent) ? terminalAgent(agent) : undefined;
-  const agentModels = builtin ? modelOptions.filter((option) => option.provider === agent) : [];
-  const namedModels = agentModels.filter((option) => option.id);
-  const storedModel = isTerminalAgentId(agent) ? models[agent] ?? "" : "";
+  // The local catalog supplies choices. Leaving the model unset uses the target host's CLI default.
+  const catalogProviders = useMemo(() => new Set(modelOptions.map((option) => option.provider)), [modelOptions]);
+  const builtin = isBuiltinAgent(agent);
+  const agentModels = spec ? modelOptions.filter((option) => option.provider === spec.id) : [];
+  const namedModels = agentModels.filter((option) => option.id)
+    .map((option) => !zh && option.labelEn ? { ...option, label: option.labelEn } : option);
+  const storedModel = spec ? models[spec.id] ?? "" : "";
   const selectedModel = namedModels.find((option) => option.id === storedModel);
-  const explicitCustomModel = isTerminalAgentId(agent) && launchDefaults?.agents[agent]?.model === storedModel && isAgentModelId(storedModel);
-  const model = builtin ? selectedModel?.id ?? (explicitCustomModel ? storedModel : "") : spec?.modelFlag && isAgentModelId(storedModel) ? storedModel : "";
-  const effortSource = selectedModel ?? (!model ? agentModels.find((option) => option.isDefault) : undefined);
-  const supportedEfforts: Effort[] = builtin
-    ? ["auto", ...(effortSource?.supportedEfforts ?? ["low", "medium", "high"]).filter((value): value is NewSessionEffort => EFFORTS.includes(value as Effort))]
-    : spec?.effortFlag ? ["auto", ...(spec.efforts ?? [])] : ["auto"];
+  const allowUnlistedModel = builtin ? launchDefaults?.agents[agent]?.model === storedModel : Boolean(spec?.modelFlag);
+  const model = selectedModel?.id ?? (allowUnlistedModel && isAgentModelId(storedModel) ? storedModel : "");
+  const effortSource = selectedModel ?? (!model ? agentModels.find((option) => option.isDefault || !option.id) : undefined);
+  const efforts = effortSource?.supportedEfforts ?? spec?.efforts ?? [];
+  const supportedEfforts = [...new Set<Effort>(["auto", ...efforts])].filter((value) => EFFORTS.includes(value));
   const shownEffort: Effort = supportedEfforts.includes(effort) ? effort : "auto";
   const permissions = spec ? agentPermissions(spec.id) : PERMISSIONS;
   const shownPermission: NewSessionPermission = permissions.includes(permission) ? permission : "default";
@@ -939,13 +975,12 @@ export function NewSessionPage({
     : agent === "codex"
       ? "Codex"
       : selectedCustomAgent?.displayName ?? selectedCustomAgentId ?? spec?.label ?? t.shell;
-  const modelLabel = (option: BrainModelOption | undefined): string => {
-    if (!option || !option.id) return t.defaultModel;
-    return option.label.replace(/^Claude\s+/u, "");
-  };
-  const agentSummary = builtin
-    ? `${model && !selectedModel ? model : modelLabel(selectedModel)} · ${t.efforts[shownEffort]}`
-    : [spec?.modelFlag ? spec.models?.find((entry) => entry.id === model)?.label ?? (model || t.defaultModel) : "", spec?.effortFlag ? t.efforts[shownEffort] : ""].filter(Boolean).join(" · ");
+  const selectedLabel = agent === "claude" ? selectedModel?.label.replace(/^Claude\s+/u, "") : selectedModel?.label;
+  const modelLabel = selectedLabel ?? spec?.models?.find((entry) => entry.id === model)?.label ?? (model || t.defaultModel);
+  const agentSummary = [
+    builtin || spec?.modelFlag || namedModels.length > 0 ? modelLabel : "",
+    supportedEfforts.length > 1 ? t.efforts[shownEffort] : "",
+  ].filter(Boolean).join(" · ");
   const permissionSub = (value: NewSessionPermission): string => {
     if (agent === "claude" || agent === "codex") return t.permissionSub[agent][value];
     if (!spec) return "";
@@ -960,53 +995,72 @@ export function NewSessionPage({
 
 
   const closeMenu = useCallback(() => setMenu(undefined), []);
-  const toggle = (next: Menu): void => setMenu((current) => current === next ? undefined : next);
+  const toggle = (next: Panel): void => setMenu(panel === next ? undefined : next);
 
-  // Esc closes an open menu, then the page; ⌘↩ starts. Keys meant for a dialog, a menu or a field
-  // elsewhere (a host dialog opened from here, the sidebar's search) are theirs.
+  // Only plain Enter in the prompt requires content. The explicit shortcut still opens an empty session.
   const submitRef = useRef<() => void>(() => undefined);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.isComposing || event.defaultPrevented) return;
+      if (!visible || createProjectOpen || event.isComposing || event.keyCode === 229 || event.defaultPrevented || previewIndex !== null) return;
       const root = rootRef.current;
       if (!root) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target && !root.contains(target)
         && target.closest('[role="dialog"], [role="menu"], .dialog-backdrop, input, textarea, select, [contenteditable="true"]')) return;
       if (event.key === "Escape") {
+        if (hideClose && !panel) return;
         event.preventDefault();
-        if (menu) {
+        if (panel) {
           setMenu(undefined);
+          root.querySelector<HTMLButtonElement>(`[data-ns-menu="${panel}"] > button`)?.focus();
           return;
         }
         if (!pending) onClose();
         return;
       }
-      if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-        if (previewIndex !== null) return;
+      if (event.key === "Enter" && !event.shiftKey && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
         submitRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [menu, onClose, pending, previewIndex]);
+  }, [createProjectOpen, hideClose, panel, onClose, pending, previewIndex, visible]);
 
   // A click anywhere but the open menu (or its button) closes it.
   useEffect(() => {
-    if (!menu) return;
-    const onPointerDown = (event: PointerEvent | MouseEvent): void => {
+    if (!panel) return;
+    const closeOutside = (event: Event): void => {
       const target = event.target as Element | null;
-      if (target?.closest?.(`[data-ns-menu="${menu}"]`)) return;
+      if (target?.closest?.(`[data-ns-menu="${panel}"]`)) return;
       setMenu(undefined);
     };
-    window.addEventListener("mousedown", onPointerDown);
-    return () => window.removeEventListener("mousedown", onPointerDown);
-  }, [menu]);
+    window.addEventListener("mousedown", closeOutside);
+    window.addEventListener("focusin", closeOutside);
+    return () => {
+      window.removeEventListener("mousedown", closeOutside);
+      window.removeEventListener("focusin", closeOutside);
+    };
+  }, [panel]);
 
   const nameValid = !name.trim() || SESSION_NAME.test(name.trim());
+  const needsCheckoutDefault = Boolean(gitKey && !fromContextWorktree && !shellDefaultsToCurrent && checkoutTouchedForKey.current !== gitKey);
+  const gitCheckFailed = needsCheckoutDefault && git?.key === gitKey && git?.failed;
+  const setupError = zh
+    ? `${agentName} 要等启动后才能收第一条消息，请关掉「先运行设置脚本」，或者先不写第一条消息。`
+    : `${agentName} takes its first message only after launch. Turn off "Run the setup script first" or leave the first message empty.`;
+  const gitInspectFailedError = zh
+    ? "没能检查这个目录的 Git 状态，为避免绕过 Worktree 隔离直接修改原目录，请重试，或明确切换到「当前目录」后再启动。"
+    : "Could not inspect Git status for this directory. Retry, or explicitly choose Current directory before starting to avoid bypassing worktree isolation.";
+  const repoSettingsFailedError = zh
+    ? "没能读取这个仓库的 worktree 设置，为避免绕过项目的 Worktree 配置，请重试，或明确选择「当前目录」/「新 worktree」后再启动。"
+    : "Could not read this repository's worktree settings. Retry, or explicitly choose Current directory or New worktree before starting.";
+  const checkoutError = gitCheckFailed ? gitInspectFailedError
+    : needsCheckoutDefault && repository && repoSettingsFailed ? repoSettingsFailedError : undefined;
+  const worktreeError = newWorktree && (planned.error || (setupBlocksPrompt(worktreeSettings, hasFirstMessage) && setupError));
+  const validationError = cloudTarget ? undefined : !nameValid ? t.badName : checkoutError || worktreeError;
 
-  async function run(key: string, action: () => Promise<void>): Promise<void> {
+  async function run(key: NonNullable<typeof pending>, action: () => Promise<void>): Promise<void> {
     if (pending) return;
     setPending(key);
     setError("");
@@ -1020,18 +1074,45 @@ export function NewSessionPage({
     }
   }
 
-  const submit = (): void => {
-    if (!host || pending) return;
+  const ensureLocalHost = async (): Promise<HostRecord | undefined> => {
+    if (!onEnsureLocalHost) {
+      if (!onAddHost) throw new Error(t.localUnavailable);
+      if (createProjectOpen) closeProjectDialog();
+      onAddHost();
+      return;
+    }
+    const ensured = await onEnsureLocalHost();
+    const draft = draftStore.getSnapshot();
+    // A local folder can be picked from an SSH draft. Only accept the original target or the new local snapshot.
+    if (!mountedRef.current || draft.directory !== directory || (draft.hostId !== draftHostId && draft.hostId !== ensured?.id)) return;
+    if (!ensured) throw new Error(t.localUnavailable);
+    setRegisteredLocal(ensured);
+    return ensured;
+  };
+
+  const launchAfterRegistration = useRef<{ hostId: string; directory?: string; requireMessage: boolean } | undefined>(undefined);
+  const submit = (requireMessage = false): void => {
+    if (!visible || createProjectOpen || pending || previewIndex !== null) return;
+    if (cloudTarget) {
+      closeMenu();
+      setError(t.cloudNotice);
+      return;
+    }
     if (!nameValid) {
-      setError(t.badName);
+      setMenu("attach");
+      return;
+    }
+    if (!host) {
+      void run("start", async () => {
+        if (agent !== "shell" && pendingPastesRef.current.size && !(await waitForPendingPastes())) return;
+        if (!mountedRef.current || (requireMessage && !prompt.trim() && !imagesRef.current.length)) return;
+        const ensured = await ensureLocalHost();
+        if (ensured) launchAfterRegistration.current = { hostId: ensured.id, directory, requireMessage };
+      });
       return;
     }
     const awaitingDefaultResolution = Boolean(
-      directory
-      && gitKey
-      && !fromContextWorktree
-      && !shellDefaultsToCurrent
-      && checkoutTouchedForKey.current !== gitKey
+      needsCheckoutDefault && gitKey
       && (git?.key !== gitKey || git.loading || (repository && (repoSettings?.key !== gitKey || repoSettings.loading))),
     );
     const buildAndValidate = (
@@ -1040,25 +1121,16 @@ export function NewSessionPage({
       hasRepository: boolean,
       attachedImages: readonly PastedImage[],
     ): StartSessionInput | undefined => {
+      const hasMessage = Boolean(prompt.trim() || attachedImages.length);
+      if (requireMessage && !hasMessage) return undefined;
       const effectiveNewWorktree = hasRepository && effectiveCheckout === "worktree";
-      if (effectiveNewWorktree && planned.error) {
-        setError(planned.error);
-        setMenu("worktree");
-        return undefined;
-      }
-      const blocksAfterStart = agent !== "shell"
-        && terminalAgent(agent)?.prompt === "after-start"
-        && Boolean(prompt.trim() || attachedImages.length > 0);
-      if (Boolean(effectiveNewWorktree && resolvedSettings?.setupScript && !resolvedSettings.needsConfirmation && runSetup && blocksAfterStart)) {
-        setError(zh
-          ? `${agentName} 要等启动后才能收第一条消息，没法排在这个仓库的设置脚本后面自动发出：请关掉「先运行设置脚本」，或者先不写第一条消息。`
-          : `${agentName} takes its first message only once it is up, so it cannot follow this repository's setup script: turn off "Run the setup script first", or leave the first message empty.`);
+      if (effectiveNewWorktree && (planned.error || setupBlocksPrompt(resolvedSettings, hasMessage))) {
         setMenu("worktree");
         return undefined;
       }
       return {
         hostId: host.id,
-        agent: agent as NewSessionAgent,
+        agent,
         ...(directory ? { directory } : {}),
         checkout: hasRepository ? effectiveCheckout : "current",
         ...(effectiveNewWorktree && start.kind === "local" ? { baseRef: start.ref } : {}),
@@ -1075,13 +1147,6 @@ export function NewSessionPage({
         ...(prompt.trim() ? { prompt } : {}),
       };
     };
-
-    const gitInspectFailedError = zh
-      ? "没能检查这个目录的 Git 状态，为避免绕过 Worktree 隔离直接修改原目录，请重试，或明确切换到「当前目录」后再启动。"
-      : "Could not inspect Git status for this directory. Retry, or explicitly choose Current directory before starting to avoid bypassing worktree isolation.";
-    const repoSettingsFailedError = zh
-      ? "没能读取这个仓库的 worktree 设置，为避免绕过项目的 Worktree 配置，请重试，或明确选择「当前目录」/「新 worktree」后再启动。"
-      : "Could not read this repository's worktree settings. Retry, or explicitly choose Current directory or New worktree before starting.";
 
     const stageAndStart = async (input: StartSessionInput, attachedImages: readonly PastedImage[]): Promise<void> => {
       const launchedDraft = draftStore.getSnapshot();
@@ -1100,29 +1165,7 @@ export function NewSessionPage({
     const hasPendingPastes = agent !== "shell" && pendingPastesRef.current.size > 0;
 
     if (!awaitingDefaultResolution) {
-      if (
-        directory
-        && gitKey
-        && git?.key === gitKey
-        && git.failed
-        && !fromContextWorktree
-        && !shellDefaultsToCurrent
-        && checkoutTouchedForKey.current !== gitKey
-      ) {
-        setError(gitInspectFailedError);
-        return;
-      }
-      if (
-        repository
-        && gitKey
-        && repoSettingsFailed
-        && !fromContextWorktree
-        && !shellDefaultsToCurrent
-        && checkoutTouchedForKey.current !== gitKey
-      ) {
-        setError(repoSettingsFailedError);
-        return;
-      }
+      if (checkoutError) return;
       if (!hasPendingPastes) {
         const attachedImages = agent !== "shell" ? imagesRef.current : [];
         const input = buildAndValidate(checkout, worktreeSettings, Boolean(repository), attachedImages);
@@ -1227,46 +1270,44 @@ export function NewSessionPage({
   };
   submitRef.current = submit;
 
-  const chooseHost = (next: HostRecord): void => {
+  // Resume through the regular Git, worktree and image checks as soon as the returned host is bound.
+  useEffect(() => {
+    const request = launchAfterRegistration.current;
+    if (pending || !request) return;
+    launchAfterRegistration.current = undefined;
+    if (request.hostId === host?.id && request.directory === directory && !cloudTarget) submit(request.requireMessage);
+  }, [pending, host, directory, cloudTarget]);
+
+  const chooseHost = (next?: HostRecord): void => {
     setMenu(undefined);
-    if (next.id === hostId) return;
-    setHostId(next.id);
-    setDirectory(hostDirectories(next.id, sessions, recent)[0]);
-    setAttachOpen(false);
+    setCloudTarget(undefined);
+    setError("");
+    if (next?.id === hostId) return;
+    draftStore.update({
+      hostId: next?.id,
+      directory: next ? hostDirectories(next.id, sessions, recent, addedDirectories)[0] : undefined,
+    });
   };
 
-  // Only the latest folder asked for is shown: an earlier answer arriving late is dropped.
-  const browseRequest = useRef(0);
-  const loadBrowse = (path?: string): void => {
-    if (!hostId) return;
-    const request = ++browseRequest.current;
-    setBrowse((current) => ({ ...current, path, loading: true, error: undefined, typed: path ?? current?.typed ?? "" }));
-    void onListDirectory(hostId, path)
-      .then((listing) => {
-        if (request === browseRequest.current) setBrowse({ path: listing.path, listing, loading: false, typed: listing.path });
-      })
-      .catch((reason: unknown) => {
-        if (request === browseRequest.current) setBrowse((current) => ({ ...current, loading: false, error: message(reason), typed: current?.typed ?? "" }));
-      });
-  };
-  const pickLocalDirectory = async (): Promise<void> => {
-    if (!hostId || pickingLocalDirectoryRef.current) return;
-    const requestedHostId = hostId;
-    pickingLocalDirectoryRef.current = true;
-    closeMenu();
+  const selectDirectory = (target: HostRecord, path: string): void => {
+    setCloudTarget(undefined);
     setError("");
-    try {
-      const chosen = await onPickLocalDirectory(directory);
-      if (!mountedRef.current || hostIdRef.current !== requestedHostId) return;
-      if (typeof chosen === "string" && chosen.startsWith("/")) {
-        setDirectory(chosen.replace(/(.)\/+$/u, "$1"));
-      }
-    } catch (reason) {
-      if (mountedRef.current && hostIdRef.current === requestedHostId) setError(message(reason));
-    } finally {
-      pickingLocalDirectoryRef.current = false;
-    }
+    draftStore.update({ hostId: target.id, directory: path });
   };
+  const pickLocalDirectory = async (): Promise<boolean> => {
+    const request = ++folderRequest.current;
+    const chosen = await onPickLocalDirectory(localHost ? directory : undefined);
+    const trimmed = chosen?.trim().replace(/(.)\/+$/u, "$1");
+    const draft = draftStore.getSnapshot();
+    if (!trimmed?.startsWith("/") || !mountedRef.current || request !== folderRequest.current) return false;
+    if (draft.hostId !== draftHostId || draft.directory !== directory) return false;
+    const target = localRecord ?? await ensureLocalHost();
+    if (!target || request !== folderRequest.current) return false;
+    onPinLocalDirectory?.(target.id, trimmed);
+    selectDirectory(target, trimmed);
+    return true;
+  };
+
   const attachImageFiles = async (files: File[]): Promise<boolean> => {
     const generation = pasteGeneration.current;
     setError("");
@@ -1340,12 +1381,12 @@ export function NewSessionPage({
     }
   };
   const handlePromptPaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
-    if (busy || agent === "shell") return;
+    if (!visible || busy || agent === "shell") return;
     pasteFromClipboardData(event.clipboardData, () => event.preventDefault());
   };
   const windowPasteRef = useRef<(event: globalThis.ClipboardEvent) => void>(() => undefined);
   windowPasteRef.current = (event: globalThis.ClipboardEvent): void => {
-    if (!visible || event.defaultPrevented || busy || menu || agent === "shell") return;
+    if (!visible || createProjectOpen || event.defaultPrevented || busy || menu || agent === "shell") return;
     const root = rootRef.current;
     if (!root || root.closest("[hidden]")) return;
     const target = event.target instanceof Element ? event.target : null;
@@ -1373,531 +1414,679 @@ export function NewSessionPage({
   ) : null;
   const statusLabel = (candidate: HostSnapshot): string =>
     candidate.host.autoConnect === false ? t.status.disconnected : t.status[candidate.runtimeState] ?? candidate.runtimeState;
-  const keeperName = (value: "tmux" | "daemon"): string => t.keeperNames[value];
+  const projectLabel = directory ? leaf(directory) : t.selectProject;
+  const gitChecking = Boolean(gitKey && (git?.key !== gitKey || git.loading));
+  const showCheckoutTrigger = !cloudTarget && Boolean(directory) && (Boolean(repository) || gitCheckFailed || gitChecking);
+  const strategyLabel = gitCheckFailed
+    ? (zh ? "Git 检测失败" : "Git check failed")
+    : repository ? (newWorktree ? t.checkoutWorktree : currentBranch ?? repository.commits[0]?.shortHash ?? t.checkoutCurrent)
+    : zh ? "检测 Git…" : "Checking Git…";
+  useEffect(() => {
+    if (panel === "checkout" && !showCheckoutTrigger) closeMenu();
+  }, [panel, showCheckoutTrigger, closeMenu]);
 
-  if (hosts.length === 0) {
-    return (
-      <section className="new-session" aria-label={t.title} ref={rootRef}>
-        <header className="new-session__bar">
-          <span>{t.title}</span>
-          {clearDraftButton}
-          <button type="button" className="new-session__close" onClick={onClose} aria-label={t.close} title={t.close}><CloseIcon /></button>
-        </header>
-        <div className="new-session__page">
-          <h1 className="new-session__heading">{t.headingNone}</h1>
-          <p className="new-session__empty">{t.noHosts}</p>
-          {onAddHost ? <button type="button" className="new-session__sub" onClick={onAddHost}>{t.addHost}</button> : null}
-        </div>
-      </section>
-    );
-  }
+  const chooseCheckout = (next: "current" | "worktree"): void => {
+    checkoutTouchedForKey.current = gitKey;
+    draftStore.update({ checkoutChosen: true, checkout: next });
+    setError("");
+    if (next === "current") closeMenu();
+  };
+  const openTerminal = (): void => {
+    if (cloudTarget) {
+      closeMenu();
+      setError(t.cloudNotice);
+      return;
+    }
+    // This shortcut never runs the task as a shell command or consumes the agent draft.
+    void run("shell", async () => {
+      const target = host ?? await ensureLocalHost();
+      if (!target) return;
+      if (hostSessionKeeper(target, localUser) === "daemon") {
+        await onStart({ hostId: target.id, agent: "shell", checkout: "current", ...(directory ? { directory } : {}) });
+      } else {
+        await onOpenShell(target);
+      }
+    });
+  };
+  const attachSession = (target: HostRecord, item: TmuxSessionInfo): void => {
+    void run("attach", () => onAttach(target, item));
+  };
+  const attachmentList = host && !cloudTarget && panel === "attach" ? (
+    <div className="new-session__attach-list">
+      <div className="new-session__menu-heading">{t.attachTitle(host.displayName)}</div>
+      <span className="new-session__menu-note">
+        {listed?.hostId === hostId && listed?.error ? listed.error : t.attachCount(daemonHost, attachable?.length)}
+      </span>
+      {attachable?.length === 0 ? <div className="new-session__menu-note">{t.noneToAttach}</div> : null}
+      {attachable?.map((item) => {
+        const label = listedSessionLabel(item);
+        return (
+          <div className="new-session__attach-row" key={`${item.backend ?? "tmux"}:${listedSessionTarget(item)}`}>
+            <TerminalIcon size={14} />
+            <strong>{label}</strong>
+            <span className="new-session__muted">{item.backend === "moshi" ? t.background : t.windows(item.windows)}</span>
+            {item.attachedClients > 0 ? <span className="new-session__chip">{t.inUse}</span> : null}
+            <span className="new-session__grow" />
+            <button type="button" className="new-session__small-button" aria-label={`${t.attach} ${label}`}
+              disabled={busy} onClick={() => attachSession(host, item)}>
+              {t.attach}
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  ) : null;
 
-  return (
-    <section className="new-session" aria-label={t.title} ref={rootRef}>
-      <header className="new-session__bar">
-        <span>{t.title}</span>
-        {clearDraftButton}
-        <button type="button" className="new-session__close" onClick={onClose} aria-label={t.close} title={t.close}><CloseIcon /></button>
-      </header>
-      <div className="new-session__page">
-        {directory ? (
-          <h1 className="new-session__heading">
-            <span>{t.headingIn[0]}</span>
-            <span className="new-session__anchor" data-ns-menu="project">
-              <button
-                type="button"
-                className="new-session__project"
-                aria-haspopup="menu"
-                aria-expanded={menu === "project"}
-                title={`${host?.displayName ?? ""}:${directory}`}
-                onClick={() => toggle("project")}
-              >
-                {leaf(directory)}<ChevronDownIcon size={20} />
-              </button>
-              {menu === "project" ? (
-                <div className="new-session__menu new-session__menu--project" role="menu" aria-label={t.projects}>
-                  <div className="new-session__menu-heading">{t.projects}</div>
-                  {projects.map((project) => (
-                    <MenuItem
-                      key={`${project.hostId}\0${project.path}`}
-                      checked={project.hostId === hostId && project.path === directory}
-                      onSelect={() => {
-                        setHostId(project.hostId);
-                        setDirectory(project.path);
-                        closeMenu();
-                      }}
-                      sub={`${project.hostName}:${project.path}`}
-                    >
-                      {leaf(project.path)}
-                    </MenuItem>
-                  ))}
+  const settingsSummary = panel === "checkout" && newWorktree && worktreeSettings && !worktreeSettings.needsConfirmation ? [
+    worktreeSettings.setupScript && (runSetup ? t.setup : t.skipSetup),
+    worktreeSettings.sharedDirectories?.length && `${t.sharedDirectories} · ${worktreeSettings.sharedDirectories.join(", ")}`,
+  ].filter(Boolean).join(" · ") : "";
+  const editHostButton = (target: HostRecord, className: string) => onEditHost ? (
+    <button type="button" className={className} title={t.editHost} aria-label={`${t.editHost} ${target.displayName}`}
+      onClick={() => { closeMenu(); onEditHost(target); }}>
+      <GearIcon size={14} />
+    </button>
+  ) : null;
+  const projectMenu = panel === "project" ? (
+    <ComposerPopover panel="project" label={t.projects} extraClassName="fast-composer-popover--project">
+      {projects.length > 0 ? (
+        <>
+          <div className="project-menu__list">
+            {projects.map((project) => {
+              const selected = project.host.id === hostId && project.path === directory;
+              const remote = !isLocalHost(project.host, localUser);
+              return (
+                <div className="project-menu__entry" key={`${project.host.id}\0${project.path}`}>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    className="project-menu__item"
+                    title={`${project.host.displayName}:${project.path}`}
+                    onClick={() => { selectDirectory(project.host, project.path); closeMenu(); }}
+                  >
+                    <FolderIcon size={15} />
+                    <span className="project-menu__name">{leaf(project.path)}</span>
+                    {remote && project.host.id !== hostId ? (
+                      <span className="project-menu__host-tag">{project.host.displayName}</span>
+                    ) : null}
+                    {selected ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
+                  </button>
+                  {remote ? editHostButton(project.host, "project-menu__gear") : null}
                 </div>
+              );
+            })}
+          </div>
+          <hr className="fast-composer-popover__sep" />
+        </>
+      ) : null}
+      <button type="button" role="menuitem" className="project-menu__item"
+        onClick={() => { closeMenu(); setCreateProjectOpen(true); }}>
+        <FolderPlusIcon size={15} />
+        <span className="project-menu__name">{t.newProject}</span>
+      </button>
+      <hr className="fast-composer-popover__sep" />
+      <button type="button" role="menuitemradio" aria-checked={!directory} className="project-menu__item"
+        onClick={() => { setDirectory(undefined); closeMenu(); }}>
+        <FolderOffIcon size={15} />
+        <span className="project-menu__name">{t.noProject}</span>
+        {!directory ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
+      </button>
+    </ComposerPopover>
+  ) : null;
+
+  const checkoutMenu = panel === "checkout" && showCheckoutTrigger ? (
+    <ComposerPopover panel="checkout" label={t.strategy}>
+      {menu !== "checkout" ? (
+        <button type="button" className="new-session__option" onClick={() => setMenu("checkout")}>
+          <ChevronLeftIcon />{t.back}
+        </button>
+      ) : null}
+      {menu === "branch" && repository && newWorktree ? (
+        <div role="menu" aria-label={t.baseBranch}>
+          <StartFromMenu language={language} branches={repository.branches ?? []} currentBranch={currentBranch} start={start}
+            onPick={(next) => { setStart(next); setMenu("checkout"); }} />
+        </div>
+      ) : menu === "worktree" && newWorktree ? (
+        <div role="dialog" aria-label={t.checkoutWorktree}>
+          <WorktreeNameMenu language={language} taskName={taskName} branchName={branchName} onTaskName={setTaskName}
+            onBranchName={setBranchName} settings={worktreeSettings} runSetup={runSetup} onRunSetup={setRunSetup}
+            afterStartAgent={hasFirstMessage ? afterStartAgent : undefined} onDone={closeMenu} />
+        </div>
+      ) : repository || gitCheckFailed ? (
+        <div role="menu" aria-label={zh ? "检出" : "Checkout"}>
+          <div className="fast-composer-popover__section">{t.strategy}</div>
+          {gitCheckFailed ? (
+            <>
+              <MenuItem onSelect={() => { setError(""); setGitInspectNonce((n) => n + 1); }} sub={directory}>
+                {zh ? "重新检测 Git" : "Retry Git check"}
+              </MenuItem>
+              <MenuItem onSelect={() => chooseCheckout("current")} sub={zh ? "跳过 Worktree 隔离，直接在原目录启动" : "Bypass worktree isolation and start in the directory"}>
+                {t.checkoutCurrent}
+              </MenuItem>
+            </>
+          ) : (
+            <>
+              {repoSettingsFailed ? (
+                <MenuItem onSelect={() => { setError(""); setRepoSettingsNonce((n) => n + 1); }} sub={directory}>
+                  {zh ? "重新读取 worktree 设置" : "Retry worktree settings"}
+                </MenuItem>
               ) : null}
-            </span>
-            <span>{t.headingIn[1]}</span>
-          </h1>
-        ) : (
-          <h1 className="new-session__heading">{t.headingNone}</h1>
-        )}
-        {directory ? (
-          <button type="button" className="new-session__sub" onClick={() => setDirectory(undefined)}>{t.noProject}</button>
-        ) : projects.length > 0 ? (
+              <MenuItem checked={!newWorktree} onSelect={() => chooseCheckout("current")}
+                sub={`${t.branchTitle} · ${currentBranch ?? repository?.commits[0]?.shortHash ?? "HEAD"}`}>
+                {t.checkoutCurrent}
+              </MenuItem>
+              <MenuItem checked={newWorktree} onSelect={() => chooseCheckout("worktree")} sub={t.worktreeSub(baseBranch)}>
+                {t.checkoutWorktree}
+              </MenuItem>
+              {newWorktree ? (
+                <>
+                  <button type="button" className="new-session__option" title={t.baseBranch}
+                    aria-label={`${t.baseBranch}: ${baseBranch}`} onClick={() => setMenu("branch")}>
+                    <WorktreeBoardIcon size={14} />
+                    <span className="new-session__mono">{baseBranch}</span>
+                    <ChevronIcon size={12} />
+                  </button>
+                  <button type="button" className={`new-session__option${planned.error ? " is-invalid" : ""}`}
+                    aria-label={`${zh ? "新分支" : "New branch"}: ${planned.branch}`} onClick={() => setMenu("worktree")}>
+                    <span className="new-session__mono">{planned.branch}</span>
+                    <ChevronIcon size={12} />
+                  </button>
+                  {settingsSummary ? <div className="new-session__menu-note">{settingsSummary}</div> : null}
+                </>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : (
+        <div className="new-session__menu-note">{strategyLabel}</div>
+      )}
+    </ComposerPopover>
+  ) : null;
+
+  const statusBadge = (candidate: HostSnapshot) => (
+    <span className={`new-session__status new-session__status--${candidate.host.autoConnect === false ? "disconnected" : candidate.runtimeState}`}>
+      {statusLabel(candidate)}
+    </span>
+  );
+  const hostMenu = panel === "host" ? (
+    <ComposerPopover panel="host" label={t.connectTo} extraClassName="fast-composer-popover--env">
+      <div className="env-menu">
+        <button
+          type="button"
+          role="menuitemradio"
+          aria-checked={!cloudTarget && localHost}
+          className="env-menu__row"
+          onMouseEnter={() => setEnvSubmenu(null)}
+          onClick={() => chooseHost(localRecord)}
+        >
+          <span className="env-menu__icon"><LaptopIcon size={17} /></span>
+          <span className="env-menu__text">
+            <span className="env-menu__title">{t.computer}</span>
+            <span className="env-menu__sub">{t.runOnLocal}</span>
+          </span>
+          {!cloudTarget && localHost ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
+        </button>
+        <div className="env-menu__submenu-wrap" onMouseEnter={() => setEnvSubmenu("cloud")}>
           <button
             type="button"
-            className="new-session__sub"
-            onClick={() => {
-              const first = projects.find((project) => project.hostId === hostId) ?? projects[0];
-              setHostId(first.hostId);
-              setDirectory(first.path);
-            }}
+            role="menuitem"
+            aria-haspopup="menu"
+            aria-expanded={envSubmenu === "cloud"}
+            className="env-menu__row"
+            onClick={(event) => setEnvSubmenu((cur) => (event.detail > 0 ? "cloud" : cur === "cloud" ? null : "cloud"))}
           >
-            {t.pickProject}
+            <span className="env-menu__icon"><CloudIcon size={17} /></span>
+            <span className="env-menu__text">
+              <span className="env-menu__title">{t.cloud}</span>
+              <span className="env-menu__sub">{t.runInCloud}</span>
+            </span>
+            {cloudTarget ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
+            <span className="env-menu__arrow"><ChevronIcon size={13} /></span>
           </button>
-        ) : <span className="new-session__sub new-session__sub--empty" />}
-
-        <div className="new-session__composer">
-          {agent !== "shell" && images.length > 0 ? (
-            <div className="new-session__images-wrap">
-              <div className="new-session__images-meta">
-                <span className="new-session__images-count">{t.imageCount(images.length)}</span>
-              </div>
-              <div className="new-session__images">
-                {images.map((image, index) => (
-                  <span key={image.key} className="new-session__image">
-                    <button
-                      type="button"
-                      className="new-session__image-preview"
-                      aria-label={`${t.previewImage}: ${image.name || t.image}`}
-                      title={t.previewImage}
-                      onClick={() => setPreviewIndex(index)}
-                    >
-                      <img src={image.preview} alt={image.name || t.image} />
-                    </button>
-                    <button
-                      type="button"
-                      className="new-session__image-remove"
-                      disabled={busy}
-                      aria-label={t.removeImage}
-                      title={t.removeImage}
-                      onClick={() => dropImages((candidate) => candidate.key !== image.key)}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-            </div>
+          {envSubmenu === "cloud" ? (
+            <EnvSubmenu label={t.cloud}>
+              {cloudTargets.map((target) => (
+                <MenuItem key={target} checked={cloudTarget === target} onSelect={() => {
+                  setCloudTarget(target);
+                  setError("");
+                  closeMenu();
+                }} trailing={<span className="fast-composer-popover__badge">{t.comingSoon}</span>}>
+                  <CloudIcon size={14} />{target} {t.cloud}
+                </MenuItem>
+              ))}
+            </EnvSubmenu>
           ) : null}
-          {visible && agent !== "shell" && previewIndex !== null && images.length > 0 ? (
-            <ImageLightbox
-              images={images.map((image) => ({ src: image.preview, name: image.name || t.image, alt: image.name || t.image }))}
-              index={previewIndex}
-              language={language}
-              onIndexChange={setPreviewIndex}
-              onClose={() => setPreviewIndex(null)}
-            />
-          ) : null}
-          <textarea
-            ref={textRef}
-            aria-label={agent === "shell" ? t.placeholderShell : t.placeholderAgent(agentName)}
-            placeholder={agent === "shell" ? t.placeholderShell : t.placeholderAgent(agentName)}
-            value={prompt}
-            disabled={busy}
-            onChange={(event) => setPrompt(event.target.value)}
-            onPaste={handlePromptPaste}
-          />
-          <div className="new-session__composer-bar">
-            <span className="new-session__grow" />
-            <span className="new-session__anchor" data-ns-menu="agent">
-              <button
-                type="button"
-                className="new-session__agent"
-                aria-haspopup="menu"
-                aria-expanded={menu === "agent"}
-                aria-label={zh ? "Agent、模型与思考深度" : "Agent, model and thinking"}
-                onClick={() => toggle("agent")}
-              >
-                <AgentMark agent={agent as NewSessionAgent} />
-                <span>{agentName}</span>
-                {customProtocolTag ? <span className="new-session__tag">{customProtocolTag}</span> : null}
-                {!isCustomAgent && agent !== "shell" && agentSummary ? <span className="new-session__muted">{agentSummary}</span> : null}
-                <ChevronDownIcon size={13} />
-              </button>
-              {menu === "agent" ? (
-                <div className="new-session__menu new-session__menu--up-right new-session__menu--agent" role="menu" aria-label="Agent">
-                  <NewSessionAgentMenu
-                    t={t}
-                    agent={agent}
-                    hostName={host?.displayName ?? ""}
-                    detection={hostDetection}
-                    builtinModels={namedModels}
-                    launchDefaults={launchDefaults}
-                    customAgents={customAgents}
-                    model={model}
-                    efforts={supportedEfforts}
-                    shownEffort={shownEffort}
-                    onAgent={chooseAgent}
-                    onModel={(next) => {
-                      touched.current = true;
-                      if (isTerminalAgentId(agent)) setModels((current) => ({ ...current, [agent]: next }));
-                    }}
-                    onEffort={(next) => {
-                      touched.current = true;
-                      setEffort(next);
-                    }}
-                    onRefresh={() => {
-                      if (hostId) detect(hostId, true);
-                    }}
-                    onOpenGuide={onOpenExternal}
-                  />
-                </div>
-              ) : null}
-            </span>
-            <button
-              type="button"
-              className="new-session__send"
-              data-testid="new-session-submit"
-              aria-label={agent === "shell" ? t.openTerminal : t.start}
-              title={agent === "shell" ? t.openTerminal : t.start}
-              disabled={busy || !host}
-              onClick={submit}
-            >
-              {pending === "start" ? <span className="new-session__spinner" aria-label={t.starting} /> : <ArrowUpIcon />}
-            </button>
-          </div>
         </div>
-
-        <div className="new-session__options">
-          <span className="new-session__anchor" data-ns-menu="host">
-            <button type="button" className={`new-session__option${menu === "host" ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded={menu === "host"} onClick={() => toggle("host")}>
-              <PlugIcon />
-              <span>{host?.displayName}</span>
-              {entry && entry.runtimeState !== "online" ? <span className={`new-session__dot new-session__dot--${entry.runtimeState}`} title={statusLabel(entry)} /> : null}
-            </button>
-            {menu === "host" ? (
-              <div className="new-session__menu" role="menu" aria-label={t.connectTo}>
-                <div className="new-session__menu-heading">{t.connectTo}</div>
-                {hosts.map((candidate) => (
-                  <MenuItem
-                    key={candidate.host.id}
-                    checked={candidate.host.id === hostId}
-                    onSelect={() => chooseHost(candidate.host)}
-                    sub={`${candidate.host.username}@${candidate.host.address} · ${keeperName(hostSessionKeeper(candidate.host, localUser))}`}
-                    trailing={<span className={`new-session__status new-session__status--${candidate.host.autoConnect === false ? "disconnected" : candidate.runtimeState}`}>{statusLabel(candidate)}</span>}
-                  >
-                    {candidate.host.displayName}
+        <hr className="fast-composer-popover__sep" />
+        <div className="env-menu__submenu-wrap" onMouseEnter={() => setEnvSubmenu("ssh")}>
+          <button
+            type="button"
+            role="menuitem"
+            aria-haspopup="menu"
+            aria-expanded={envSubmenu === "ssh"}
+            className="env-menu__row"
+            onClick={(event) => setEnvSubmenu((cur) => (event.detail > 0 ? "ssh" : cur === "ssh" ? null : "ssh"))}
+          >
+            <span className="env-menu__icon"><TerminalIcon size={16} /></span>
+            <span className="env-menu__text"><span className="env-menu__title">{t.sshHosts}</span></span>
+            {!cloudTarget && !localHost && host ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
+            <span className="env-menu__arrow"><ChevronIcon size={13} /></span>
+          </button>
+          {envSubmenu === "ssh" ? (
+            <EnvSubmenu label={t.sshHosts}>
+              {serverEntriesAll.length === 0 ? <div className="new-session__menu-note">{t.noServers}</div> : null}
+              {serverEntriesAll.map((candidate) => (
+                <div key={candidate.host.id} className="env-menu__host-row">
+                  <MenuItem checked={!cloudTarget && candidate.host.id === hostId} onSelect={() => chooseHost(candidate.host)}
+                    sub={`${candidate.host.username}@${candidate.host.address}`} trailing={statusBadge(candidate)}>
+                    <ServerIcon size={14} />{candidate.host.displayName}
                   </MenuItem>
-                ))}
-                {onAddHost ? (
-                  <>
-                    <hr />
-                    <MenuItem onSelect={() => { closeMenu(); onAddHost(); }}>{t.addHost}</MenuItem>
-                  </>
-                ) : null}
-              </div>
-            ) : null}
-          </span>
-
-          <span className="new-session__anchor" data-ns-menu="dir">
-            <button
-              type="button"
-              className={`new-session__option${menu === "dir" ? " is-open" : ""}`}
-              aria-haspopup="menu"
-              aria-expanded={menu === "dir"}
-              title={directory ?? t.home}
-              onClick={() => {
-                setBrowse(undefined);
-                toggle("dir");
-              }}
-            >
-              <FolderIcon />
-              <span className="new-session__path">{directory ? leaf(directory) : t.home}</span>
-            </button>
-            {menu === "dir" ? (
-              <div className="new-session__menu new-session__menu--wide" role="menu" aria-label={zh ? "目录" : "Folder"}>
-                {browse ? (
-                  <div className="new-session__browse">
-                    <form
-                      className="new-session__browse-path"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        const typed = browse.typed.trim();
-                        if (typed.startsWith("/")) loadBrowse(typed);
-                      }}
-                    >
-                      <button
-                        type="button"
-                        className="new-session__icon-button"
-                        aria-label={t.up}
-                        title={t.up}
-                        disabled={!browse.listing?.parentPath || browse.loading}
-                        onClick={() => loadBrowse(browse.listing?.parentPath)}
-                      >
-                        <ChevronLeftIcon />
-                      </button>
-                      <input
-                        aria-label={t.pathPlaceholder}
-                        placeholder={t.pathPlaceholder}
-                        value={browse.typed}
-                        onChange={(event) => setBrowse({ ...browse, typed: event.target.value })}
-                      />
-                      <button type="submit" className="new-session__small-button">{t.go}</button>
-                    </form>
-                    <div className="new-session__browse-list">
-                      {browse.loading ? <div className="new-session__menu-note">{t.loading}</div> : null}
-                      {browse.error ? <div className="new-session__menu-note new-session__menu-note--error">{browse.error}</div> : null}
-                      {!browse.loading && browse.listing ? (
-                        browse.listing.entries.filter((item) => item.kind === "directory").length === 0
-                          ? <div className="new-session__menu-note">{t.noFolders}</div>
-                          : browse.listing.entries.filter((item) => item.kind === "directory").map((item) => (
-                            <MenuItem key={item.path} onSelect={() => loadBrowse(item.path)}>
-                              <FolderIcon />{item.name}
-                            </MenuItem>
-                          ))
-                      ) : null}
-                    </div>
-                    <div className="new-session__browse-actions">
-                      <button
-                        type="button"
-                        className="new-session__small-button new-session__small-button--primary"
-                        disabled={!browse.listing || browse.loading}
-                        onClick={() => {
-                          setDirectory(browse.listing!.path);
-                          closeMenu();
-                        }}
-                      >
-                        {t.chooseThis}
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    {directories.length ? <div className="new-session__menu-heading">{t.recent}</div> : null}
-                    {directories.map((path) => (
-                      <MenuItem key={path} checked={path === directory} onSelect={() => { setDirectory(path); closeMenu(); }} sub={path}>
-                        {leaf(path)}
-                      </MenuItem>
-                    ))}
-                    <MenuItem checked={!directory} onSelect={() => { setDirectory(undefined); closeMenu(); }} sub="~">{t.home}</MenuItem>
-                    <hr />
-                    <MenuItem onSelect={() => {
-                      if (localHost) void pickLocalDirectory();
-                      else loadBrowse(directory);
-                    }}>{t.browse}</MenuItem>
-                  </>
-                )}
-              </div>
-            ) : null}
-          </span>
-
-          {repository ? (
-            <span className="new-session__anchor" data-ns-menu="checkout">
-              <button type="button" disabled={Boolean(pending)} className={`new-session__option${menu === "checkout" ? " is-open" : ""}${repoSettingsFailed && !shellDefaultsToCurrent && checkoutTouchedForKey.current !== gitKey ? " is-invalid" : ""}`} aria-haspopup="menu" aria-expanded={menu === "checkout"} onClick={() => toggle("checkout")}>
-                <CheckoutIcon />
-                <span>{checkout === "worktree" ? t.checkoutWorktree : t.checkoutCurrent}</span>
-              </button>
-              {menu === "checkout" && !pending ? (
-                <div className="new-session__menu new-session__menu--wide" role="menu" aria-label={zh ? "检出" : "Checkout"}>
-                  {repoSettingsFailed ? (
-                    <>
-                      <MenuItem onSelect={() => { setError(""); setRepoSettingsNonce((n) => n + 1); closeMenu(); }} sub={directory}>{zh ? "重新读取 worktree 设置" : "Retry worktree settings"}</MenuItem>
-                      <hr />
-                    </>
-                  ) : null}
-                  <MenuItem checked={checkout === "current"} onSelect={() => { checkoutTouchedForKey.current = gitKey; draftStore.update({ checkoutChosen: true }); setCheckout("current"); setError(""); closeMenu(); }} sub={directory}>{t.checkoutCurrent}</MenuItem>
-                  <MenuItem checked={checkout === "worktree"} onSelect={() => { checkoutTouchedForKey.current = gitKey; draftStore.update({ checkoutChosen: true }); setCheckout("worktree"); setError(""); closeMenu(); }} sub={t.worktreeSub(baseBranch)}>{t.checkoutWorktree}</MenuItem>
+                  {editHostButton(candidate.host, "fast-composer-icon-btn")}
                 </div>
-              ) : null}
-            </span>
-          ) : git && git.key === gitKey && git.failed && !fromContextWorktree && !shellDefaultsToCurrent && checkoutTouchedForKey.current !== gitKey ? (
-            <span className="new-session__anchor" data-ns-menu="checkout">
-              <button type="button" disabled={Boolean(pending)} className={`new-session__option is-invalid${menu === "checkout" ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded={menu === "checkout"} onClick={() => toggle("checkout")}>
-                <CheckoutIcon />
-                <span>{zh ? "Git 检测失败" : "Git check failed"}</span>
-              </button>
-              {menu === "checkout" && !pending ? (
-                <div className="new-session__menu new-session__menu--wide" role="menu" aria-label={zh ? "检出" : "Checkout"}>
-                  <MenuItem onSelect={() => { setError(""); setGitInspectNonce((n) => n + 1); closeMenu(); }} sub={directory}>{zh ? "重新检测 Git" : "Retry Git check"}</MenuItem>
-                  <MenuItem onSelect={() => { checkoutTouchedForKey.current = gitKey; draftStore.update({ checkoutChosen: true }); setCheckout("current"); setError(""); closeMenu(); }} sub={zh ? "跳过 Worktree 隔离，直接在原目录启动" : "Bypass worktree isolation and start in the directory"}>{t.checkoutCurrent}</MenuItem>
-                </div>
-              ) : null}
-            </span>
+              ))}
+              <hr className="fast-composer-popover__sep" />
+              <MenuItem disabled={!onAddHost} onSelect={() => { closeMenu(); onAddHost?.(); }}>
+                <PlusIcon size={13} />{t.addHost}
+              </MenuItem>
+            </EnvSubmenu>
           ) : null}
-
-          <span className="new-session__grow" />
-
-          {newWorktree ? (
-            <span className="new-session__anchor" data-ns-menu="worktree">
-              <button type="button" className={`new-session__option${menu === "worktree" ? " is-open" : ""}${planned.error ? " is-invalid" : ""}`} aria-haspopup="dialog" aria-expanded={menu === "worktree"} aria-label={`${zh ? "新分支" : "New branch"}: ${planned.branch}`} onClick={() => toggle("worktree")}>
-                <TagIcon />
-                <span className="new-session__mono">{planned.branch}</span>
-              </button>
-              {menu === "worktree" ? (
-                <div className="new-session__menu new-session__menu--right new-session__menu--worktree" role="dialog" aria-label={zh ? "新 worktree" : "New worktree"}>
-                  <WorktreeNameMenu language={language} taskName={taskName} branchName={branchName} onTaskName={setTaskName} onBranchName={setBranchName}
-                    {...(worktreeSettings ? { settings: worktreeSettings } : {})} runSetup={runSetup} onRunSetup={setRunSetup}
-                    {...(afterStartAgent ? { afterStartAgent } : {})} onDone={closeMenu} />
-                </div>
-              ) : null}
-            </span>
-          ) : null}
-
-          {repository && (currentBranch || localBranches.length || checkout === "worktree") ? (
-            checkout === "worktree" ? (
-              <span className="new-session__anchor" data-ns-menu="branch">
-                <button type="button" className={`new-session__option${menu === "branch" ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded={menu === "branch"} title={t.baseBranch} onClick={() => toggle("branch")}>
-                  <BranchIcon />
-                  <span className="new-session__mono">{baseBranch}</span>
-                </button>
-                {menu === "branch" ? (
-                  <div className="new-session__menu new-session__menu--right new-session__menu--wide" role="menu" aria-label={t.baseBranch}>
-                    <StartFromMenu language={language} branches={repository.branches ?? []} {...(currentBranch ? { currentBranch } : {})} start={start}
-                      onPick={(next) => { setStart(next); closeMenu(); }} />
-                  </div>
-                ) : null}
-              </span>
-            ) : (
-              <span className="new-session__option new-session__option--static" title={t.branchTitle}>
-                <BranchIcon />
-                <span className="new-session__mono">{currentBranch ?? repository.commits[0]?.shortHash ?? "HEAD"}</span>
-              </span>
-            )
-          ) : null}
-
-          <span className="new-session__anchor" data-ns-menu="keeper">
-            <button type="button" className={`new-session__option${menu === "keeper" ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded={menu === "keeper"} onClick={() => toggle("keeper")}>
-              <TerminalIcon />
-              <span>{keeperName(keeper)}</span>
-              <span className="new-session__tag">{t.followsHost}</span>
-            </button>
-            {menu === "keeper" ? (
-              <div className="new-session__menu new-session__menu--right new-session__menu--wide" role="menu" aria-label={zh ? "会话保留方式" : "Session keeper"}>
-                {(["tmux", "daemon"] as const).map((value) => (
-                  <MenuItem key={value} checked={keeper === value} disabled sub={t.keeperSub[value]}>{keeperName(value)}</MenuItem>
-                ))}
-                <hr />
-                <div className="new-session__menu-note">{t.keeperNote(host?.displayName ?? "")}</div>
-                {onEditHost && host ? <MenuItem onSelect={() => { closeMenu(); onEditHost(host); }}>{t.editHost}</MenuItem> : null}
-              </div>
-            ) : null}
-          </span>
-
-          {spec ? (
-            <span className="new-session__anchor new-session__anchor--permission" data-ns-menu="permission">
-              <button type="button" className={`new-session__option${menu === "permission" ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded={menu === "permission"} aria-label={`${zh ? "权限" : "Permissions"}: ${t.permissions[shownPermission]}`} onClick={() => toggle("permission")}>
-                <ShieldIcon />
-                <span>{t.permissions[shownPermission]}</span>
-              </button>
-              {menu === "permission" ? (
-                <div className="new-session__menu new-session__menu--permission" role="menu" aria-label={zh ? "权限" : "Permissions"}>
-                  {permissions.map((value) => (
-                    <MenuItem key={value} checked={shownPermission === value} sub={permissionSub(value)} onSelect={() => { touched.current = true; setPermission(value); closeMenu(); }}>
-                      {t.permissions[value]}
-                    </MenuItem>
-                  ))}
-                </div>
-              ) : null}
-            </span>
-          ) : null}
-
-          <span className="new-session__anchor" data-ns-menu="name">
-            <button type="button" className={`new-session__option${menu === "name" ? " is-open" : ""}${nameValid ? "" : " is-invalid"}`} aria-haspopup="dialog" aria-expanded={menu === "name"} aria-label={`${t.name}: ${name.trim() || t.nameAuto}`} onClick={() => toggle("name")}>
-              <TagIcon />
-              <span>{name.trim() || t.nameAuto}</span>
-            </button>
-            {menu === "name" ? (
-              <div className="new-session__menu new-session__menu--right new-session__menu--name" role="dialog" aria-label={t.name}>
-                <label>
-                  <span className="new-session__menu-heading">{t.name}</span>
-                  <input
-                    autoFocus
-                    maxLength={64}
-                    value={name}
-                    placeholder={t.nameAuto}
-                    aria-invalid={!nameValid}
-                    onChange={(event) => setName(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.metaKey && !event.ctrlKey) {
-                        event.preventDefault();
-                        closeMenu();
-                      }
-                    }}
-                  />
-                </label>
-                <div className={`new-session__menu-note${nameValid ? "" : " new-session__menu-note--error"}`}>{t.nameHint}</div>
-              </div>
-            ) : null}
-          </span>
         </div>
+      </div>
+    </ComposerPopover>
+  ) : null;
 
-        {error ? <p className="new-session__error" role="alert">{error}</p> : null}
+  const agentMenu = panel === "agent" ? (
+    <ComposerPopover panel="agent" label="Agent" alignRight up>
+      <NewSessionAgentMenu
+        t={t}
+        agent={agent}
+        hostName={targetLabel}
+        detection={hostDetection}
+        catalogProviders={catalogProviders}
+        builtinModels={namedModels}
+        launchDefaults={launchDefaults}
+        customAgents={customAgents}
+        model={model}
+        efforts={supportedEfforts}
+        shownEffort={shownEffort}
+        onAgent={chooseAgent}
+        onModel={(next) => {
+          touched.current = true;
+          if (isTerminalAgentId(agent)) setModels((current) => ({ ...current, [agent]: next }));
+        }}
+        onEffort={(next) => {
+          touched.current = true;
+          setEffort(next);
+        }}
+        onRefresh={() => {
+          if (hostId) detect(hostId, true);
+          else void run("detect", async () => {
+            if (await ensureLocalHost()) setMenu("agent");
+          });
+        }}
+        onOpenGuide={onOpenExternal}
+      />
+    </ComposerPopover>
+  ) : null;
 
-        {host ? (
-          <div className="new-session__attach">
-            <div className="new-session__attach-head">
-              <button type="button" className="new-session__option new-session__option--flush" aria-expanded={attachOpen} onClick={() => setAttachOpen((open) => !open)}>
-                {attachOpen ? <ChevronDownIcon size={14} /> : <ChevronRightIcon />}
-                <span>{t.attachTitle(host.displayName)}</span>
-              </button>
-              <span className="new-session__muted">{listed?.error ? listed.error : t.attachCount(daemonHost, attachable?.length)}</span>
+  const permissionMenu = panel === "permission" && spec ? (
+    <ComposerPopover panel="permission" label={t.permission} up>
+      <div className="fast-composer-popover__section">{t.permission}</div>
+      {permissions.map((value) => (
+        <MenuItem key={value} checked={shownPermission === value} sub={permissionSub(value)} onSelect={() => {
+          touched.current = true;
+          setPermission(value);
+          closeMenu();
+        }}>
+          {t.permissions[value]}
+        </MenuItem>
+      ))}
+    </ComposerPopover>
+  ) : null;
+
+  const optionsMenu = panel === "attach" ? (
+    <ComposerPopover panel="attach" label={t.sessionOptions} up>
+      <label>
+        <span className="fast-composer-popover__section">{t.name}</span>
+        <input
+          className="new-session__menu-input"
+          maxLength={64}
+          value={name}
+          placeholder={t.nameAuto}
+          aria-invalid={!nameValid}
+          onChange={(event) => setName(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing && !event.metaKey && !event.ctrlKey) {
+              event.preventDefault();
+              closeMenu();
+              textRef.current?.focus();
+            }
+          }}
+        />
+      </label>
+      <div className={`new-session__menu-note${nameValid ? "" : " new-session__menu-note--error"}`}>{t.nameHint}</div>
+      {!cloudTarget ? (
+        <MenuItem onSelect={() => { closeMenu(); openTerminal(); }}>
+          <TerminalPromptIcon size={14} />{t.openTerminal}
+        </MenuItem>
+      ) : null}
+      {attachmentList}
+    </ComposerPopover>
+  ) : null;
+
+  const triggerProps = (target: Panel) => ({
+    type: "button" as const,
+    "aria-haspopup": "menu" as const,
+    "aria-expanded": panel === target,
+    disabled: busy || Boolean(cloudTarget && target !== "host" && target !== "attach"),
+    onClick: () => toggle(target),
+  });
+  const chevron = <ChevronIcon open size={12} className="fast-composer-trigger__chevron" />;
+
+  return (
+    <section className="new-session new-session--composer" aria-label={t.title} ref={rootRef}>
+      <header className="new-session__bar">
+        <span className="new-session__grow" />
+        {clearDraftButton}
+        {!hideClose ? (
+          <button type="button" className="new-session__close" disabled={busy} onClick={onClose} aria-label={t.close} title={t.close}>
+            <CloseIcon size={15} />
+          </button>
+        ) : null}
+      </header>
+      <div className="fast-composer">
+        <div className="fast-composer__inner" style={{ position: "relative" }}>
+          <div className="fast-composer__hero">
+            <div className="fast-composer__agent-mark" data-agent={agent} aria-hidden="true">
+              <AgentGlyph agent={agent === "shell" ? "terminal" : agent} size="lg" showTitle={false} />
             </div>
-            {attachOpen ? (
-              <div className="new-session__attach-list">
-                {attachable && attachable.length === 0 ? <div className="new-session__menu-note">{t.noneToAttach}</div> : null}
-                {(attachable ?? []).map((item) => {
-                  const key = `attach:${item.backend ?? "tmux"}:${listedSessionTarget(item)}`;
-                  const label = listedSessionLabel(item);
-                  return (
-                    <div className="new-session__attach-row" key={key}>
-                      <TerminalIcon />
-                      <strong>{label}</strong>
-                      <span className="new-session__muted">{item.backend === "moshi" ? t.background : t.windows(item.windows)}</span>
-                      {item.attachedClients > 0 ? <span className="new-session__chip">{t.inUse}</span> : null}
-                      <span className="new-session__grow" />
-                      <button
-                        type="button"
-                        className="new-session__small-button"
-                        aria-label={`${t.attach} ${label}`}
-                        disabled={busy}
-                        onClick={() => void run(key, () => onAttach(host, item))}
-                      >
-                        {pending === key ? t.connecting : t.attach}
+            <h1 className="fast-composer__heading">{t.heading}</h1>
+          </div>
+          <form onSubmit={(event) => { event.preventDefault(); submit(); }}>
+            <div className="fast-composer-shell">
+              <div className="fast-composer-body">
+                {agent !== "shell" && images.length > 0 ? (
+                  <div className="new-session__images-wrap">
+                    <div className="new-session__images-meta">
+                      <span className="new-session__images-count">{t.imageCount(images.length)}</span>
+                    </div>
+                    <div className="new-session__images">
+                      {images.map((image, index) => (
+                        <span key={image.key} className="new-session__image">
+                          <button
+                            type="button"
+                            className="new-session__image-preview"
+                            aria-label={`${t.previewImage}: ${image.name || t.image}`}
+                            title={t.previewImage}
+                            onClick={() => setPreviewIndex(index)}
+                          >
+                            <img src={image.preview} alt={image.name || t.image} />
+                          </button>
+                          <button
+                            type="button"
+                            className="new-session__image-remove"
+                            disabled={busy}
+                            aria-label={t.removeImage}
+                            title={t.removeImage}
+                            onClick={() => dropImages((candidate) => candidate.key !== image.key)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                {visible && agent !== "shell" && previewIndex !== null && images.length > 0 ? (
+                  <ImageLightbox
+                    images={images.map((image) => ({ src: image.preview, name: image.name || t.image, alt: image.name || t.image }))}
+                    index={previewIndex}
+                    language={language}
+                    onIndexChange={setPreviewIndex}
+                    onClose={() => setPreviewIndex(null)}
+                  />
+                ) : null}
+                <textarea
+                  ref={textRef}
+                  className="fast-composer-card__input"
+                  rows={3}
+                  aria-label={agent === "shell" ? t.placeholderShell : t.placeholderAgent(agentName)}
+                  placeholder={agent === "shell" ? t.placeholderShell : t.placeholder}
+                  value={prompt}
+                  disabled={busy}
+                  onChange={(event) => setPrompt(event.target.value)}
+                  onPaste={handlePromptPaste}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey
+                      || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                    event.preventDefault();
+                    if (hasFirstMessage || (agent !== "shell" && pendingPastesRef.current.size)) submit(true);
+                  }}
+                />
+                {validationError || error ? <p className="fast-composer-error" role="alert">{validationError || error}</p> : null}
+              </div>
+              <div className="fast-composer-toolbar">
+                <div className="fast-composer-toolbar__left">
+                  <div className="new-session__anchor" data-ns-menu="attach">
+                    <button {...triggerProps("attach")} className="fast-composer-icon-btn" aria-label={t.sessionOptions}
+                      title={host && !cloudTarget ? t.attachTitle(host.displayName) : t.sessionOptions}>
+                      <PlusIcon size={16} />
+                      {!cloudTarget && attachable?.length ? (
+                        <span className="fast-composer-popover__badge" style={{ position: "absolute", top: -3, right: -5 }}>
+                          {attachable.length}
+                        </span>
+                      ) : null}
+                    </button>
+                  </div>
+                  {spec && !cloudTarget ? (
+                    <div className="new-session__anchor" data-ns-menu="permission">
+                      <button {...triggerProps("permission")} className="fast-composer-trigger"
+                        aria-label={`${t.permission} · ${t.permissions[shownPermission]}`} title={permissionSub(shownPermission)}>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
+                          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M12 3 4.5 6v5c0 4.7 3.1 8 7.5 10 4.4-2 7.5-5.3 7.5-10V6z" />
+                          <path d="m9 12 2 2 4-4" />
+                        </svg>
+                        <span>{t.permissions[shownPermission]}</span>
+                        {chevron}
                       </button>
                     </div>
-                  );
-                })}
-                {!daemonHost ? (
-                  <button type="button" className="new-session__option" disabled={busy} onClick={() => void run("shell", () => onOpenShell(host))}>
-                    <TerminalIcon />
-                    <span>{pending === "shell" ? t.connecting : t.skipTmux}</span>
+                  ) : null}
+                </div>
+                <div className="fast-composer-toolbar__right">
+                  <div className="new-session__anchor" data-ns-menu="agent" style={{ minWidth: 0 }}>
+                    <button {...triggerProps("agent")} className="fast-composer-trigger" style={{ minWidth: 0 }}
+                      aria-label={zh ? "Agent、模型与思考深度" : "Agent, model and thinking"}
+                      title={cloudTarget ? t.comingSoon : [agentName, agentSummary, customProtocolTag].filter(Boolean).join(" · ")}>
+                      {cloudTarget ? <><CloudIcon />{cloudTarget} · {t.comingSoon}</> : (
+                        <>
+                          <AgentMark agent={agent} />
+                          <span className="new-session__path">{agentName}</span>
+                          {customProtocolTag ? <span className="new-session__tag">{customProtocolTag}</span> : null}
+                          {agentSummary ? <span className="new-session__path" style={{ whiteSpace: "nowrap" }}>· {agentSummary}</span> : null}
+                        </>
+                      )}
+                      {chevron}
+                    </button>
+                  </div>
+                  <button type="submit" className="fast-composer-card__send" data-testid="new-session-submit" data-agent={agent} aria-label={t.start} title={t.start}
+                    disabled={busy || Boolean(validationError)}>
+                    {pending === "start" ? <span className="new-session__spinner" aria-label={t.starting} /> : <ArrowUpIcon size={16} />}
                   </button>
+                </div>
+              </div>
+            </div>
+            <div className="fast-composer-footer">
+              <div className="fast-composer-footer__left">
+                <div className="new-session__anchor" data-ns-menu="host">
+                  <button {...triggerProps("host")} className="fast-composer-trigger fast-composer-trigger--footer" title={cloudTarget ? t.comingSoon : t.connectTo}>
+                    {cloudTarget ? <CloudIcon /> : localHost ? <LaptopIcon size={14} /> : <ServerIcon size={14} />}
+                    <span className="new-session__path">{targetLabel}</span>
+                    {!cloudTarget && entry && entry.runtimeState !== "online" ? (
+                      <span className={`new-session__dot new-session__dot--${entry.runtimeState}`} title={statusLabel(entry)} />
+                    ) : null}
+                    {chevron}
+                  </button>
+                </div>
+                <div className="new-session__anchor" data-ns-menu="project">
+                  <button {...triggerProps("project")} className="fast-composer-trigger fast-composer-trigger--footer new-session__project"
+                    title={cloudTarget ? t.comingSoon : directory ? `${host?.displayName ?? t.computer}:${directory}` : t.selectProject}>
+                    <FolderIcon size={14} />
+                    <span className="new-session__path">{projectLabel}</span>
+                    {chevron}
+                  </button>
+                </div>
+                {showCheckoutTrigger ? (
+                  <div className="new-session__anchor" data-ns-menu="checkout">
+                    <button {...triggerProps("checkout")} className="fast-composer-trigger fast-composer-trigger--footer" title={t.strategy}>
+                      <WorktreeBoardIcon size={14} />
+                      <span className="new-session__path">{strategyLabel}</span>
+                      {chevron}
+                    </button>
+                  </div>
                 ) : null}
               </div>
-            ) : null}
-          </div>
-        ) : null}
+            </div>
+          </form>
+          {/* Commit and model pickers have their own forms. Keep their submits separate. */}
+          {hostMenu}
+          {projectMenu}
+          {checkoutMenu}
+          {optionsMenu}
+          {agentMenu}
+          {permissionMenu}
+        </div>
       </div>
+      <CreateProjectModal
+        open={createProjectOpen}
+        language={language}
+        initialTab={localHost || !serverEntriesAll.length ? "local" : "remote"}
+        remoteHosts={serverEntriesAll}
+        initialHostId={!localHost ? hostId : undefined}
+        onPickLocalFolder={pickLocalDirectory}
+        onListRemoteDirectory={onListDirectory}
+        onSelectRemoteFolder={selectDirectory}
+        onAddHost={onAddHost}
+        onClose={closeProjectDialog}
+        onSkip={closeProjectDialog}
+      />
     </section>
   );
 }
 
-function Icon({ children, size = 14 }: { children: ReactNode; size?: number }): React.JSX.Element {
+// The scrolling workspace can clip a flyout even when the window has room for it.
+function EnvSubmenu({ label, children }: { label: string; children: ReactNode }): React.JSX.Element {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const submenu = ref.current;
+    const row = submenu?.parentElement;
+    const popover = row?.closest<HTMLElement>(".fast-composer-popover--env");
+    const stage = popover?.closest(".fast-composer");
+    if (!submenu || !row || !popover || !stage) return;
+    let width = 0;
+    const position = (): void => {
+      if (submenu.classList.contains("env-menu__submenu")) width = submenu.offsetWidth;
+      const bounds = stage.getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      const right = Math.min(bounds.right || window.innerWidth, window.innerWidth);
+      const flip = rect.right + 6 + width > right;
+      const inline = flip && rect.left - 6 - width < Math.max(0, bounds.left);
+      submenu.classList.toggle("env-menu__submenu", !inline);
+      submenu.classList.toggle("env-menu__submenu--left", flip && !inline);
+      submenu.classList.toggle("env-menu__submenu-inline", inline);
+      popover.style.overflowY = inline ? "auto" : "";
+      const bottom = Math.min(bounds.bottom || window.innerHeight, window.innerHeight);
+      const top = Math.max(bounds.top, Math.min(rect.top - 6, bottom - submenu.offsetHeight - 6));
+      submenu.style.top = inline ? "" : `${top - rect.top}px`;
+    };
+    position();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(position);
+    observer?.observe(stage);
+    observer?.observe(submenu);
+    stage.addEventListener("scroll", position);
+    window.addEventListener("resize", position);
+    return () => {
+      observer?.disconnect();
+      stage.removeEventListener("scroll", position);
+      window.removeEventListener("resize", position);
+      popover.style.overflowY = "";
+    };
+  }, []);
+  return <div ref={ref} className="env-menu__submenu" role="menu" aria-label={label}>{children}</div>;
+}
+
+// A centered composer often has more room above its triggers. Keep every row reachable
+// inside the scrolling stage, including when the sidebar narrows the workspace.
+function ComposerPopover({ panel, label, alignRight, up, extraClassName, children }: {
+  panel: Panel;
+  label: string;
+  alignRight?: boolean;
+  up?: boolean;
+  extraClassName?: string;
+  children: ReactNode;
+}): React.JSX.Element {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const popover = ref.current;
+    const inner = popover?.parentElement;
+    const anchor = inner?.querySelector(`.new-session__anchor[data-ns-menu="${panel}"]`);
+    const stage = inner?.closest(".fast-composer");
+    if (!popover || !inner || !anchor || !stage) return;
+    const minWidth = getComputedStyle(popover).minWidth || "280px";
+    const position = (): void => {
+      const bounds = stage.getBoundingClientRect();
+      const origin = inner.getBoundingClientRect();
+      const rect = anchor.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return;
+      const above = rect.top - bounds.top - 12;
+      const below = bounds.bottom - rect.bottom - 12;
+      const opensUp = up ? above >= 400 || above > below : below < 400 && above > below;
+      popover.style.top = opensUp ? "auto" : `${rect.bottom - origin.top + 6}px`;
+      popover.style.bottom = opensUp ? `${origin.bottom - rect.top + 6}px` : "auto";
+      popover.style.maxHeight = `${Math.min(400, Math.max(0, opensUp ? above : below))}px`;
+      popover.style.minWidth = `min(${minWidth}, ${bounds.width - 12}px)`;
+      popover.style.maxWidth = `${bounds.width - 12}px`;
+      const width = popover.offsetWidth;
+      const left = Math.max(bounds.left + 6, Math.min(alignRight ? rect.right - width : rect.left, bounds.right - width - 6));
+      popover.style.left = `${left - origin.left}px`;
+      popover.style.right = "auto";
+    };
+    position();
+    // The popover follows the form in DOM order, so tabbing from its trigger would skip it.
+    if (anchor.contains(document.activeElement)) {
+      popover.querySelector<HTMLElement>('button:not(:disabled, [aria-disabled="true"]), input')?.focus({ preventScroll: true });
+    }
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(position);
+    observer?.observe(stage);
+    observer?.observe(inner);
+    observer?.observe(anchor);
+    observer?.observe(popover);
+    stage.addEventListener("scroll", position);
+    return () => {
+      observer?.disconnect();
+      stage.removeEventListener("scroll", position);
+    };
+  }, [panel, alignRight, up]);
+  const className = [
+    "new-session__menu fast-composer-popover",
+    panel !== "host" && panel !== "project" && "new-session__menu--wide",
+    alignRight && "fast-composer-popover--right",
+    up && "fast-composer-popover--up",
+    extraClassName,
+  ].filter(Boolean).join(" ");
   return (
-    <svg className="new-session__icon" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <div ref={ref} data-ns-menu={panel} className={className} role="menu" aria-label={label}>
       {children}
-    </svg>
+    </div>
   );
 }
 
-const CloseIcon = () => <Icon><path d="M6 6l12 12M18 6L6 18" /></Icon>;
-const ChevronDownIcon = ({ size = 14 }: { size?: number }) => <Icon size={size}><path d="M6 9l6 6 6-6" /></Icon>;
-const ChevronRightIcon = () => <Icon><path d="M9 6l6 6-6 6" /></Icon>;
-const ChevronLeftIcon = () => <Icon><path d="M15 6l-6 6 6 6" /></Icon>;
-const ArrowUpIcon = () => <Icon size={17}><path d="M12 19V5M5 12l7-7 7 7" /></Icon>;
-const PlugIcon = () => <Icon><path d="M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0zM12 17v5" /></Icon>;
-const FolderIcon = () => <Icon><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h8.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" /></Icon>;
-const CheckoutIcon = () => <Icon><path d="M4 7h10M4 12h16M4 17h7" /><circle cx="18" cy="7" r="2" /></Icon>;
-const BranchIcon = () => <Icon><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="7" r="2" /><path d="M6 7v10M18 9c0 5-6 4-11 8" /></Icon>;
-const TerminalIcon = () => <Icon><rect x="3" y="4.5" width="18" height="15" rx="2" /><path d="M7 9.5l3 2.5-3 2.5M12.5 15H17" /></Icon>;
-const ShieldIcon = () => <Icon><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z" /></Icon>;
-const TagIcon = () => <Icon><path d="M3 12V4h8l10 10-8 8z" /><circle cx="7.5" cy="8" r="1.2" /></Icon>;
+function ChevronLeftIcon(): React.JSX.Element {
+  return (
+    <svg className="new-session__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M15 6l-6 6 6 6" />
+    </svg>
+  );
+}

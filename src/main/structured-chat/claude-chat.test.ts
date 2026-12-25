@@ -182,6 +182,47 @@ describe("Claude Code structured chat", () => {
     expect((await reading)[0].response.response).toMatchObject({ behavior: "allow", updatedInput: { file_path: "notes.md" } });
   });
 
+  it("bypasses daily tool approvals in full access while keeping settings isolated and user interactions explicit", async () => {
+    const { fake, sink } = startClaude({ dailyPolicy: "full", permission: "read-only" });
+    await until(() => !!fake());
+    const args = fake().args;
+    expect(args).toEqual(expect.arrayContaining([
+      "--permission-mode=bypassPermissions", "--allow-dangerously-skip-permissions",
+      "--setting-sources=", "--strict-mcp-config", "--disable-slash-commands",
+      "--tools=Read,Glob,Grep,AskUserQuestion,Bash,Write,Edit,MultiEdit,NotebookEdit,TodoWrite",
+      "--disallowedTools=ExitPlanMode",
+    ]));
+    expect(JSON.parse(args[args.indexOf("--settings") + 1])).toEqual({ disableAllHooks: true, autoMemoryEnabled: false });
+    await fake().next((frame) => frame.request?.subtype === "initialize");
+    const request = permissionCapture("fg-allow").find((frame) => frame.type === "control_request")!;
+    const [answer] = await fake().replay([request]);
+    expect(answer.response.response).toEqual({
+      behavior: "allow", updatedInput: request.request.input, toolUseID: request.request.tool_use_id,
+    });
+    expect(sink.prompts.size).toBe(0);
+
+    const question = fake().replay([{
+      type: "control_request", request_id: "question",
+      request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: "ask",
+        input: { questions: [{ question: "Which?", options: [{ label: "A" }] }] } },
+    }]);
+    await until(() => sink.prompts.size === 1);
+    expect(sink.prompts.current!.prompt).toMatchObject({ kind: "question", title: "Which?" });
+    sink.prompts.current!.answer(["option-0"], undefined);
+    expect((await question)[0].response.response.updatedInput.answers).toEqual({ "Which?": "A" });
+
+    for (const tool of ["ExitPlanMode", "Bash"]) {
+      const pending = fake().replay([{
+        type: "control_request", request_id: tool,
+        request: { subtype: "can_use_tool", tool_name: tool, tool_use_id: tool, requires_user_interaction: tool === "Bash", input: {} },
+      }]);
+      await until(() => sink.prompts.size === 1);
+      expect(sink.prompts.current!.prompt).toMatchObject({ kind: "permission", toolCallId: tool });
+      sink.prompts.current!.answer(["deny"], undefined);
+      expect((await pending)[0].response.response.behavior).toBe("deny");
+    }
+  });
+
   it("forces manual daily approvals without persisting the first allowance", async () => {
     const { fake, sink } = startClaude({ dailyPolicy: "approve-each", permission: "full" });
     await until(() => !!fake());

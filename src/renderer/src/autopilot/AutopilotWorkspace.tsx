@@ -29,6 +29,16 @@ import { EmbeddedBrowserPane, type BrowserCommandOutcome } from "./EmbeddedBrows
 import { ProjectSettingsModal, type ProjectSettingsTab } from "./ProjectSettingsModal";
 import "./autopilot.css";
 
+export interface AutopilotSidebarRun {
+  id: string;
+  title: string;
+  state: AutopilotRunState;
+  stateLabel: string;
+  tone: string;
+  unread?: boolean;
+  projectName?: string;
+}
+
 export interface AutopilotWorkspaceProps {
   active?: boolean;
   sidebarToggle?: ReactNode;
@@ -37,6 +47,9 @@ export interface AutopilotWorkspaceProps {
   language?: Language;
   focusRunId?: string;
   onFocusHandled?: () => void;
+  createTaskRequest?: number;
+  onCreateTaskHandled?: () => void;
+  onRunsChange?: (runs: AutopilotSidebarRun[], selectedRunId?: string) => void;
   onSummaryChange?: (summary: {
     unreadInbox: number;
     running: number;
@@ -54,6 +67,8 @@ type RunDiffState = {
   error?: string;
 };
 type ShipAction = ShipRunInput["action"];
+
+const SIDEBAR_HISTORY_LIMIT = 8;
 
 const INBOX_STATES: readonly AutopilotRunState[] = [
   "inbox_ready",
@@ -194,6 +209,9 @@ export function AutopilotWorkspace({
   language,
   focusRunId,
   onFocusHandled,
+  createTaskRequest = 0,
+  onCreateTaskHandled,
+  onRunsChange,
   onSummaryChange,
   onOpenTerminalPath,
   client: providedClient,
@@ -229,6 +247,7 @@ export function AutopilotWorkspace({
   const [settingsTab, setSettingsTab] = useState<ProjectSettingsTab>("projects");
   const [taskDialogOpen, setTaskDialogOpen] = useState(false);
   const [taskDialogMode, setTaskDialogMode] = useState<TaskDialogMode>("create");
+  const lastCreateTaskRequest = useRef(0);
 
   // Interactive workbench states
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
@@ -404,6 +423,16 @@ export function AutopilotWorkspace({
     onFocusHandled?.();
   }, [focusRunId, onFocusHandled]);
 
+  useEffect(() => {
+    if (lastCreateTaskRequest.current === createTaskRequest) return;
+    lastCreateTaskRequest.current = createTaskRequest;
+    if (createTaskRequest > 0) {
+      setTaskDialogMode("create");
+      setTaskDialogOpen(true);
+      onCreateTaskHandled?.();
+    }
+  }, [createTaskRequest, onCreateTaskHandled]);
+
   // Report summary badges to parent navigation rail.
   useEffect(() => {
     if (!onSummaryChange) return;
@@ -469,23 +498,43 @@ export function AutopilotWorkspace({
     }
   }, [workbenchTab, selectedRunId, selectedRun, selectedProject, loadRunDiff, loadTerminalInfo]);
 
-  const filteredRuns = useMemo(() => {
-    if (!projectFilterId) return snapshot.runs;
-    return snapshot.runs.filter((run) => run.projectId === projectFilterId);
-  }, [snapshot.runs, projectFilterId]);
+  const runGroups = useMemo(
+    () => ({
+      inboxRuns: snapshot.runs.filter((run) => INBOX_STATES.includes(run.state)),
+      backgroundRuns: snapshot.runs.filter((run) => BACKGROUND_STATES.includes(run.state)),
+      historyRuns: snapshot.runs.filter((run) => terminalAutopilotStates.includes(run.state)),
+    }),
+    [snapshot.runs],
+  );
 
-  const inboxRuns = useMemo(
-    () => filteredRuns.filter((run) => INBOX_STATES.includes(run.state)),
-    [filteredRuns],
-  );
-  const backgroundRuns = useMemo(
-    () => filteredRuns.filter((run) => BACKGROUND_STATES.includes(run.state)),
-    [filteredRuns],
-  );
-  const historyRuns = useMemo(
-    () => filteredRuns.filter((run) => terminalAutopilotStates.includes(run.state)),
-    [filteredRuns],
-  );
+  useEffect(() => {
+    if (!onRunsChange) return;
+    // Snapshots are newest first. The sidebar spans all projects, even when the workbench is filtered.
+    const recent = runGroups.historyRuns.filter((run) => run.state !== "discarded").slice(0, SIDEBAR_HISTORY_LIMIT);
+    const runs = [...runGroups.inboxRuns, ...runGroups.backgroundRuns, ...recent];
+    onRunsChange(
+      runs.map((run) => ({
+        id: run.id,
+        title: run.title,
+        state: run.state,
+        stateLabel: runStateLabel(run.state, resolvedLanguage),
+        tone: runStateTone(run.state),
+        unread: run.unread,
+        projectName: projectById.get(run.projectId)?.name,
+      })),
+      selectedRunId ?? undefined,
+    );
+  }, [onRunsChange, projectById, resolvedLanguage, runGroups, selectedRunId]);
+
+  const { inboxRuns, backgroundRuns, historyRuns } = useMemo(() => {
+    if (!projectFilterId) return runGroups;
+    const inProject = (run: AutopilotRun) => run.projectId === projectFilterId;
+    return {
+      inboxRuns: runGroups.inboxRuns.filter(inProject),
+      backgroundRuns: runGroups.backgroundRuns.filter(inProject),
+      historyRuns: runGroups.historyRuns.filter(inProject),
+    };
+  }, [runGroups, projectFilterId]);
 
   const unreadInboxCount = useMemo(
     () => inboxRuns.filter((r) => r.unread).length,

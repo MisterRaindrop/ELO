@@ -25,25 +25,556 @@
   min-height: 0;
   flex-direction: column;
   overflow: hidden;
-  color: var(--mac-text);
-  background: var(--mac-sidebar);
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-sidebar, var(--mac-sidebar));
   font-size: 13px;
 }
 
 .session-hub__header {
-  display: grid;
+  display: flex;
+  align-items: center;
+  height: var(--elo-topbar-height, 46px);
   flex: 0 0 auto;
-  padding: 0 8px;
+  padding: 0 10px 0 0;
 }
 
-/* As tall as the traffic lights' band, so the app's mark sits on their line. */
+/* Clears macOS traffic lights cleanly (72px exact) while aligning collapse, < >, and [ 💭 | </> ] */
 .session-hub__titlebar {
   display: flex;
-  height: 38px;
+  width: 100%;
+  height: var(--elo-topbar-height, 46px);
   align-items: center;
-  gap: 4px;
-  padding-left: 30px;
+  justify-content: space-between;
+  gap: 6px;
+  padding-left: 72px;
   -webkit-app-region: drag;
+}
+
+.session-hub__titlebar-left {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.session-hub__history-nav {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  color: var(--elo-muted, var(--mac-tertiary));
+}
+
+.session-hub__history-btn {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  color: var(--elo-muted, var(--mac-tertiary));
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.session-hub__history-btn:hover:not(:disabled) {
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-hover, var(--sidebar-hover));
+}
+
+.session-hub__history-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* Dual-Mode Pill: sleek Claude Desktop segmented capsule [ 💭 | </> ] */
+.mode-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--elo-elevated, var(--mac-control));
+  border: 1px solid var(--elo-border, var(--mac-separator));
+  -webkit-app-region: no-drag;
+}
+
+.mode-switch-pill__btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--elo-muted, var(--mac-tertiary));
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+}
+
+.mode-switch-pill__btn:hover {
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.mode-switch-pill__btn--active {
+  background: var(--elo-pill-active-bg, var(--mac-card));
+  color: var(--elo-fg, var(--mac-text));
+  box-shadow: var(--elo-pill-active-shadow);
+}
+
+.mode-switch-pill__badge {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--elo-orange, var(--mac-orange));
+  flex: 0 0 auto;
+}
+
+/* Official ELO brand row displayed cleanly above New Task (Work) and New Chat (Chat) */
+.sidebar-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 10px 8px;
+  color: var(--elo-fg, var(--mac-text));
+  user-select: none;
+}
+
+.sidebar-brand-row__icon {
+  flex: 0 0 auto;
+  border-radius: 5px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+.sidebar-brand-row__name {
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1;
+}
+
+/* Top fixed nav rows — Claude Desktop optical alignment, 13.5px grounded ink */
+.sidebar-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0 6px;
+}
+
+.sidebar-nav-item {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--elo-fg, var(--mac-text));
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 450;
+  letter-spacing: -0.005em;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.sidebar-nav-item:hover {
+  background: var(--elo-hover, var(--sidebar-hover));
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.sidebar-nav-item--primary {
+  color: var(--elo-fg, var(--mac-text));
+  font-weight: 500;
+}
+
+.sidebar-nav-item--active,
+.sidebar-nav-item--active:hover {
+  background: var(--elo-active, var(--sidebar-active));
+  color: var(--elo-fg, var(--mac-text));
+  font-weight: 550;
+}
+
+.sidebar-nav-item__left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.sidebar-nav-item__left svg {
+  flex: 0 0 auto;
+  color: var(--elo-secondary, var(--mac-secondary));
+}
+
+.sidebar-nav-item--active .sidebar-nav-item__left svg,
+.sidebar-nav-item:hover .sidebar-nav-item__left svg {
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.sidebar-nav-item__kbd {
+  font-family: var(--mac-font);
+  font-size: 11.5px;
+  color: var(--elo-muted, var(--mac-tertiary));
+  opacity: 0.6;
+  flex: 0 0 auto;
+}
+
+.sidebar-nav-item__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--elo-orange, var(--mac-orange));
+  flex: 0 0 auto;
+}
+
+/* Bot & Autopilot two-section stacked sub-view inside Work sidebar */
+.sidebar-bots-subview {
+  --bot-text: var(--elo-fg, var(--mac-text));
+  --bot-secondary: var(--elo-muted, var(--mac-tertiary));
+  --bot-fill: var(--elo-hover, var(--sidebar-hover));
+  --bot-accent: var(--mac-accent, #30d158);
+  --bot-on-accent: var(--mac-on-accent, #ffffff);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0 12px;
+}
+
+.sidebar-bots-subview__section {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sidebar-bots-subview__section + .sidebar-bots-subview__section {
+  margin-top: 6px;
+  padding-top: 10px;
+}
+
+.sidebar-bots-subview__section + .sidebar-bots-subview__section::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 1px;
+  background: var(--elo-border, var(--mac-separator));
+}
+
+.sidebar-bots-subview__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 2px;
+}
+
+.sidebar-bots-subview__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--elo-muted, var(--mac-secondary));
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.sidebar-bots-subview__title:hover {
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-hover, var(--sidebar-hover));
+}
+
+.sidebar-bots-subview__title--active {
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-active, var(--mac-selection));
+  font-weight: 600;
+}
+
+.sidebar-bots-subview__title:focus-visible {
+  outline: 2px solid var(--mac-accent, #30d158);
+  outline-offset: -2px;
+}
+
+.sidebar-bots-subview__title > span:first-of-type {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-bots-subview__chevron {
+  flex: 0 0 auto;
+  opacity: 0.52;
+  margin-left: -2px;
+  transition: opacity 120ms ease;
+}
+
+.sidebar-bots-subview__title:hover .sidebar-bots-subview__chevron,
+.sidebar-bots-subview__title--active .sidebar-bots-subview__chevron {
+  opacity: 0.85;
+}
+
+.sidebar-bots-subview__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.sidebar-bots-subview__header .bot-sidebar-tree__tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sidebar-bots-subview__header .bot-toolbar-button,
+.sidebar-bots-subview__header .bot-sidebar-tree__tool,
+.sidebar-bots-subview__header .sidebar-icon-button {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--elo-muted, var(--mac-tertiary));
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.sidebar-bots-subview__header .bot-toolbar-button:hover,
+.sidebar-bots-subview__header .bot-sidebar-tree__tool:hover,
+.sidebar-bots-subview__header .sidebar-icon-button:hover,
+.sidebar-bots-subview__header .bot-sidebar-tool--on,
+.sidebar-bots-subview__header .bot-toolbar-button[aria-expanded="true"],
+.sidebar-bots-subview__header .bot-sidebar-tree__tool[aria-expanded="true"] {
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-hover, var(--sidebar-hover));
+}
+
+.sidebar-bots-subview .sidebar-section__bots {
+  min-height: 36px;
+}
+
+.sidebar-bots-subview .sidebar-section__bots .bot-sidebar-tree {
+  background: transparent;
+}
+
+.sidebar-bots-subview .sidebar-section__bots .bot-sidebar-tree__empty {
+  padding: 6px 10px 8px;
+  font-size: 12.5px;
+  color: var(--elo-muted, var(--mac-tertiary));
+}
+
+.sidebar-section__autopilot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 36px;
+}
+
+.sidebar-autopilot-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--elo-fg, var(--mac-text));
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.sidebar-autopilot-item:hover {
+  background: var(--elo-hover, var(--sidebar-hover));
+}
+
+.sidebar-autopilot-item--active {
+  background: var(--elo-active, var(--mac-selection));
+  font-weight: 550;
+}
+
+.sidebar-autopilot-item:focus-visible {
+  outline: 2px solid var(--mac-accent, #30d158);
+  outline-offset: -2px;
+}
+
+.sidebar-autopilot-item__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: var(--elo-muted, var(--mac-tertiary));
+}
+
+.sidebar-autopilot-item__dot[data-tone="active"] {
+  background: var(--mac-blue, #409cff);
+}
+
+.sidebar-autopilot-item__dot[data-tone="warn"] {
+  background: var(--elo-orange, var(--mac-orange, #ff9f0a));
+}
+
+.sidebar-autopilot-item__dot[data-tone="ok"] {
+  background: var(--mac-accent, #30d158);
+}
+
+.sidebar-autopilot-item__dot[data-tone="danger"] {
+  background: var(--mac-danger, #ff6961);
+}
+
+.sidebar-autopilot-item__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-autopilot-item__state {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--elo-muted, var(--mac-tertiary));
+  white-space: nowrap;
+}
+
+.sidebar-autopilot-empty {
+  margin: 0;
+  padding: 6px 10px 8px;
+  font-size: 12.5px;
+  color: var(--elo-muted, var(--mac-tertiary));
+}
+
+/* Clean v6 Workspaces section header — flush-aligned with nav left baseline */
+.sidebar-workspaces-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+  padding: 4px 4px 4px 10px;
+}
+
+.sidebar-workspaces-head__title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--elo-muted, var(--mac-tertiary));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-workspaces-head__actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.sidebar-workspaces-head .sidebar-icon-button {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  color: var(--elo-muted, var(--mac-tertiary));
+}
+
+.sidebar-workspaces-head .sidebar-icon-button:hover,
+.sidebar-workspaces-head .sidebar-icon-button--on {
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-hover, var(--sidebar-hover));
+}
+
+.sidebar-workspaces-head .sidebar-bell-count {
+  top: -2px;
+  right: -2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--elo-orange, var(--sidebar-waiting));
+}
+
+/* Workspace [+] quick-create popover menu */
+.workspace-add-menu {
+  position: fixed;
+  z-index: 120;
+  min-width: 214px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--elo-menu, var(--mac-menu));
+  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
+  backdrop-filter: blur(22px) saturate(1.2);
+  -webkit-backdrop-filter: blur(22px) saturate(1.2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: elo-pop-in 130ms var(--ease-out);
+}
+
+.workspace-add-menu__item {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--elo-fg, var(--mac-text));
+  font: inherit;
+  font-size: 13px;
+  font-weight: 450;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out);
+}
+
+.workspace-add-menu__item:hover,
+.workspace-add-menu__item:focus-visible {
+  background: var(--elo-hover, var(--sidebar-hover));
+  outline: none;
+}
+
+.workspace-add-menu__item svg {
+  color: var(--elo-secondary, var(--mac-secondary));
+  flex: 0 0 auto;
+}
+
+.workspace-add-menu__sep {
+  height: 1px;
+  margin: 4px;
+  border: 0;
+  background: var(--elo-border, var(--mac-separator));
 }
 
 .session-hub__brand {
@@ -217,7 +748,16 @@
   min-height: 0;
   flex: 1;
   overflow: auto;
-  padding: 0 8px 12px;
+  padding: 4px 8px 12px;
+}
+
+.session-hub__list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.session-hub__list::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.24);
+  border-radius: 999px;
 }
 
 .session-hub__list [data-glide-target],

@@ -1,0 +1,349 @@
+/*
+ * ELO v6 Sidebar Footer (52px), Account Menu Popover, and Dual-Ring Quota Button
+ * Crafted for Claude Desktop calm warmth (light) & obsidian glass (dark).
+ */
+
+.sidebar-footer {
+  height: var(--elo-footer-height, 52px);
+  padding: 0 8px;
+  border-top: 1px solid var(--elo-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: 0 0 auto;
+  background: transparent;
+}
+
+.sidebar-footer__account {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 38px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--elo-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out);
+}
+
+.sidebar-footer__account:hover,
+.sidebar-footer__account[aria-expanded="true"] {
+  background: var(--elo-hover);
+}
+
+.sidebar-footer__account:focus-visible,
+.sidebar-footer__voice-btn:focus-visible,
+.sidebar-footer__quota-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.sidebar-footer__avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: linear-gradient(145deg, #c29d4f 0%, #9b7934 100%);
+  color: var(--elo-avatar-fg, #ffffff);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+
+.sidebar-footer__avatar-img,
+.account-popover__avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.sidebar-footer__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--elo-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-footer__chevron {
+  color: var(--elo-muted);
+  flex: 0 0 auto;
+  transition: transform 150ms var(--ease-out);
+}
+
+.sidebar-footer__account[aria-expanded="true"] .sidebar-footer__chevron {
+  transform: rotate(180deg);
+}
+
+.sidebar-footer__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.sidebar-footer__voice-btn {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--elo-secondary);
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.sidebar-footer__voice-btn:hover {
+  background: var(--elo-hover);
+  color: var(--elo-fg);
+}
+
+.sidebar-footer__voice-btn:active {
+  transform: scale(0.95);
+}
+
+.sidebar-footer__voice-btn--active {
+  background: color-mix(in srgb, var(--elo-accent, #5b6cf9) 14%, transparent);
+  color: var(--elo-accent, #5b6cf9);
+}
+
+.sidebar-footer__voice-btn--active:hover {
+  background: color-mix(in srgb, var(--elo-accent, #5b6cf9) 20%, transparent);
+  color: var(--elo-accent, #5b6cf9);
+}
+
+.sidebar-footer__voice-btn--live {
+  background: color-mix(in srgb, #30d158 18%, transparent);
+  color: #248a3d;
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, #30d158 34%, transparent);
+}
+
+:root[data-theme="dark"] .sidebar-footer__voice-btn--live {
+  color: #30d158;
+}
+
+.sidebar-footer__voice-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--elo-orange, #ff9f0a);
+  color: #1c1200;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+.sidebar-footer__quota-btn {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--elo-secondary);
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.sidebar-footer__quota-btn:hover,
+.sidebar-footer__quota-btn[aria-expanded="true"] {
+  background: var(--elo-hover);
+  color: var(--elo-fg);
+}
+
+.sidebar-footer__quota-btn:active {
+  transform: scale(0.95);
+}
+
+.sidebar-footer__quota-ring {
+  display: block;
+  transform: rotate(-90deg);
+}
+
+.sidebar-footer__quota-ring-track {
+  stroke: currentColor;
+  stroke-opacity: 0.16;
+}
+
+/* ==================== Account Menu Popover (Portal) ==================== */
+
+.account-popover {
+  position: fixed;
+  z-index: 120;
+  width: 266px;
+  padding: 8px;
+  border-radius: var(--elo-radius-popover, 16px);
+  background: var(--elo-menu);
+  box-shadow: var(--elo-popover-shadow);
+  backdrop-filter: blur(22px) saturate(1.2);
+  -webkit-backdrop-filter: blur(22px) saturate(1.2);
+  color: var(--elo-fg);
+  animation: elo-pop-in 140ms var(--ease-out);
+  transform-origin: bottom left;
+}
+
+.account-popover__header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 8px 10px 9px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out);
+}
+
+.account-popover__header:hover {
+  background: var(--elo-hover);
+}
+
+.account-popover__header:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.account-popover__avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: linear-gradient(145deg, #c29d4f 0%, #9b7934 100%);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+
+.account-popover__identity {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.account-popover__username {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--elo-fg);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-popover__summary {
+  font-size: 11.5px;
+  color: var(--elo-muted);
+  line-height: 1.3;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-popover__sep {
+  height: 1px;
+  margin: 6px 4px;
+  border: 0;
+  background: var(--elo-border);
+}
+
+.account-popover__group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.account-popover__item {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--elo-fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out);
+}
+
+/* Strictly highlight on hover / keyboard focus only — never permanently tinted */
+.account-popover__item:hover,
+.account-popover__item:focus-visible {
+  background: var(--elo-hover);
+  outline: none;
+}
+
+.account-popover__item-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.account-popover__item-left svg {
+  color: var(--elo-secondary);
+  flex: 0 0 auto;
+}
+
+.account-popover__item-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-popover__shortcut {
+  font-family: var(--mac-font);
+  font-size: 11.5px;
+  color: var(--elo-muted);
+  flex: 0 0 auto;
+}
+
+.account-popover__arrow {
+  font-size: 15px;
+  line-height: 1;
+  color: var(--elo-muted);
+  flex: 0 0 auto;
+}

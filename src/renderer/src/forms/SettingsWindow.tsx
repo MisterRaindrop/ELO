@@ -18,6 +18,7 @@ import { StatsSettingsPage } from "./StatsSettingsPage";
 import { GitSettingsPage } from "./GitSettingsPage";
 import { terminalAgentLabel, type TerminalAgentId, type TerminalAgentSpec } from "../../../shared/agent-catalog";
 import { AgentLaunchSettingsPage } from "./AgentLaunchSettingsPage";
+import { ProfileSettingsPage } from "./ProfileSettingsPage";
 import { ProviderAccountsSettingsPage } from "./ProviderAccountsSettingsPage";
 import { WorktreeCleanupSettingsPage } from "../cleanup/WorktreeCleanupSettingsPage";
 import {
@@ -166,7 +167,7 @@ const chrome = {
   en: { title: "Settings", back: "Back to app", search: "Search settings", noMatch: "No matching settings", pages: "Settings pages", match: (term: string) => `Has “${term}”`, newHost: "Add host", bots: "Bots", botHint: "Identity, Agent, schedule, memory and access for this Bot.", botsLoading: "Loading Bots…", botsError: "Bots are unavailable" },
 } as const;
 
-const alwaysOffered: readonly SettingsPage[] = ["appearance", "chat", "sidebar", "terminal", "codeEditor", "notifications", "shortcuts"];
+const alwaysOffered: readonly SettingsPage[] = ["profile", "appearance", "chat", "sidebar", "terminal", "codeEditor", "notifications", "shortcuts"];
 
 /**
  * 设置 as a page over the whole window (Orca's layout): grouped pages on the left with 返回应用 and
@@ -355,6 +356,16 @@ export function SettingsWindow({
   switch (page) {
     case "floatingWorkspace":
       content = <FloatingWorkspaceSettingsPage language={language} invoke={invoke} />;
+      break;
+    case "profile":
+      content = (
+        <ProfileSettingsPage
+          language={language}
+          value={value}
+          onChange={onChange}
+          onOpenProviderAccounts={offered.has("providerAccounts") ? () => choose("providerAccounts") : undefined}
+        />
+      );
       break;
     case "appearance":
       content = <AppearancePage language={language} value={value} onChange={onChange} onLanguageChange={onLanguageChange} />;
@@ -590,7 +601,7 @@ export function SettingsWindow({
       <nav className="settings-screen__nav" aria-label={t.pages}>
         <div className="settings-screen__titlebar" />
         <button type="button" className="settings-screen__back" disabled={worktreeDeleting} onClick={onClose}>
-          <SettingsIcon name="back" />{t.back}<kbd>Esc</kbd>
+          <SettingsIcon name="back" />{t.back}
         </button>
         <RuntimeProfileBadge profile={runtimeProfile} language={language} />
         <label className="settings-screen__search">

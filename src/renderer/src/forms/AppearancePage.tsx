@@ -388,6 +388,15 @@ export function AppearancePage({
           <h4>{zh ? "状态栏" : "Status bar"}</h4>
         </div>
 
+        <SettingsSwitchRowControl
+          label={zh ? "显示经典底部状态栏" : "Show classic bottom status bar"}
+          description={zh
+            ? "默认关闭（额度与主机状态已收口至侧栏左下角圆环），需要常驻底部信息条时可开启"
+            : "Off by default (quota & host status live in the sidebar footer ring). Enable to restore the classic bottom bar."}
+          checked={value.showClassicStatusBar}
+          onChange={(showClassicStatusBar) => onChange({ ...value, showClassicStatusBar })}
+        />
+
         <SettingsRowControl
           label={zh ? "用量百分比" : "Usage percentage"}
           description={zh ? "选择以已用或剩余百分比显示提供商限额" : "Choose whether provider limits show used or remaining percentage."}

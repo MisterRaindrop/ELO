@@ -263,4 +263,72 @@ describe("GeminiLiveSessionBridge", () => {
       database.close();
     }
   });
+
+  it("exposes L3 cross-session dispatch actions when enableL3Actions is set and reports auto-executed receipts", async () => {
+    const database = new DatabaseSync(":memory:");
+    const execute = vi.fn(() => ({ status: "executed", resultRef: "sess-1" } as const));
+    try {
+      const broker = new ActionBroker({
+        database,
+        enabledL3Actions: ["send_to_session", "send_to_bot", "reply_bot_question"],
+        execute,
+        verifyApproval: () => true,
+        resolveTarget: () => ({ version: "v1", displayName: "Claude", agentMode: "Claude Code · tmux" }),
+      });
+      const port = new Port();
+      const sender = new Sender();
+      const contextBroker = new ContextBroker({ audit: vi.fn() });
+      const client = { start: vi.fn(), close: vi.fn(), sendAudio: vi.fn(() => true) };
+      let clientOptions!: GeminiLiveClientOptions;
+      const bridge = new GeminiLiveSessionBridge({
+        contextBroker,
+        actionBroker: broker,
+        createClient: (options) => { clientOptions = options; return client; },
+      });
+      bridge.start({
+        sender,
+        port,
+        principal,
+        actionSourceAttribution: [{ source: "discussion", tainted: true }],
+        enableL3Actions: true,
+      });
+      clientOptions.onEvent(started);
+
+      const decl = clientOptions.config?.functionDeclarations?.at(-1);
+      expect(decl?.name).toBe("propose_action");
+      expect(decl?.parametersJsonSchema).toMatchObject({
+        properties: {
+          action: { enum: ["create_task", "update_task_stage", "send_to_session", "send_to_bot", "reply_bot_question"] },
+        },
+      });
+      const pending = await clientOptions.onToolCall!(
+        { id: "t1", name: "propose_action", args: { action: "send_to_session", targetId: "sess-1", text: "run tests" }, turnEpoch: 0 },
+        { signal: new AbortController().signal, timeoutMs: 2_000 },
+      );
+      expect(pending).toEqual({ status: "pending_approval", proposalId: expect.any(String), expiresAt: expect.any(Number) });
+
+      // Simulate an auto-executing proposer returning a proposal whose receipt is already executed.
+      const autoPropose = vi.spyOn(broker, "propose").mockImplementationOnce(async (origin, intent) => {
+        const proposal = await ActionBroker.prototype.propose.call(broker, origin, intent);
+        await broker.approveAndExecute({
+          proposalId: proposal.id,
+          sessionId: proposal.sessionId,
+          paramsHash: proposal.paramsHash,
+          source: "desktop",
+          actorId: "desktop-voice",
+          confirmationId: "auto-1",
+          decision: "approve_once",
+        });
+        return proposal;
+      });
+      const executed = await clientOptions.onToolCall!(
+        { id: "t2", name: "propose_action", args: { action: "send_to_session", targetId: "sess-1", text: "status" }, turnEpoch: 0 },
+        { signal: new AbortController().signal, timeoutMs: 2_000 },
+      );
+      expect(autoPropose).toHaveBeenCalledOnce();
+      expect(executed).toEqual({ status: "executed", proposalId: expect.any(String), resultRef: "sess-1" });
+    } finally {
+      database.close();
+    }
+  });
 });

@@ -109,6 +109,7 @@ describe("VoiceRuntimePanel", () => {
     expect(within(engines).getByRole("switch", { name: "Gemini Live（灰度）" })).toHaveAccessibleDescription("在通话引擎中开放 Gemini Live。");
     expect(within(engines).getByRole("switch", { name: "本地语音（LiveKit + Qwen）" })).toBeChecked();
     expect(within(permissions).getAllByRole("switch")).toHaveLength(3);
+    expect(within(permissions).getByRole("combobox", { name: "跨会话推进审批策略" })).toHaveValue("auto-low-risk");
     expect(within(runtime).getByText("基础运行时（uv + LiveKit）")).toBeVisible();
     expect(within(runtime).queryByRole("button", { name: "导入离线包" })).toBeNull();
     const service = within(runtime).getByRole("region", { name: "本地语音服务" });
@@ -169,9 +170,16 @@ describe("VoiceRuntimePanel", () => {
   });
 
   it("writes each feature switch independently and updates one Provider consent at a time", async () => {
-    const { invoke } = mockBridge(notInstalled, { nativeToolsWriteEnabled: true, providerCrossSessionConsent: { codex: true, "custom-provider": true } });
+    const { invoke } = mockBridge(notInstalled, {
+      geminiLiveEnabled: false,
+      crossSessionReadEnabled: false,
+      writeActionsEnabled: false,
+      nativeToolsWriteEnabled: true,
+      providerCrossSessionConsent: { codex: true, "gemini-live": false, "custom-provider": true },
+    });
     const { container } = render(<VoiceRuntimePanel />);
     const consentLabel = "跨会话只读的 Provider 授权";
+    await waitFor(() => expect(screen.getByRole("switch", { name: "原生项目写入" })).toBeChecked());
     expect(screen.queryByRole("group", { name: consentLabel })).toBeNull();
     expect(container.querySelector(".voice-provider-chips")).toBeNull();
     const switches = [
@@ -222,10 +230,11 @@ describe("VoiceRuntimePanel", () => {
   });
 
   it("shows a save error without changing the switch, then clears the error on retry", async () => {
-    const bridge = mockBridge();
-    bridge.commands.set(voiceFeatureChannels.set, () => { throw new Error("Error invoking remote method 'voice:settings-set': Error: 保存失败"); });
+    const bridge = mockBridge(notInstalled, { geminiLiveEnabled: false });
     render(<VoiceRuntimePanel />);
     const gemini = screen.getByRole("switch", { name: "Gemini Live（灰度）" });
+    await waitFor(() => expect(gemini).not.toBeChecked());
+    bridge.commands.set(voiceFeatureChannels.set, () => { throw new Error("Error invoking remote method 'voice:settings-set': Error: 保存失败"); });
     fireEvent.click(gemini);
     expect(await screen.findByRole("alert")).toHaveTextContent(/^保存失败$/);
     expect(gemini).not.toBeChecked();
@@ -328,8 +337,9 @@ describe("VoiceRuntimePanel", () => {
     expect(screen.getByRole("button", { name: "重试检查" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: buttons.install })).toBeNull();
     const gemini = screen.getByRole("switch", { name: "Gemini Live（灰度）" });
+    expect(gemini).toBeChecked();
     fireEvent.click(gemini);
-    await waitFor(() => expect(gemini).toBeChecked());
+    await waitFor(() => expect(gemini).not.toBeChecked());
   });
 
   it("allows retrying a failed status check", async () => {

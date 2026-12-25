@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import type { VoiceRuntimeInstallStatus } from "../../../shared/voice-runtime-manifest";
-import { voiceRuntimeChannels, type VoiceFeatureSettings } from "../../../shared/voice-settings";
+import { voiceRuntimeChannels, type VoiceActionApprovalMode, type VoiceFeatureSettings } from "../../../shared/voice-settings";
 import { SettingsDisclosure } from "../forms/orca-settings-controls";
 import { activeLanguage } from "../locale";
 import { QwenRuntimeSettings } from "./QwenRuntimeSettings";
@@ -14,7 +14,14 @@ export { voiceRuntimeChannels };
 
 type RuntimeAction = Exclude<keyof typeof voiceRuntimeChannels, "status" | "importPackage">;
 type LocalizedText = Record<Language, string>;
-type FeatureSwitch = Exclude<keyof VoiceFeatureSettings, "providerCrossSessionConsent">;
+type FeatureSwitch = Exclude<keyof VoiceFeatureSettings, "providerCrossSessionConsent" | "actionApprovalMode">;
+
+const approvalModeOptions: readonly { value: VoiceActionApprovalMode; label: LocalizedText }[] = [
+  { value: "approve-each", label: { "zh-CN": "默认（写入或派发前询问你）", en: "Default (ask before writes or dispatches)" } },
+  { value: "read-only", label: { "zh-CN": "只读（禁止写入与派发）", en: "Read-only (no writes or dispatches)" } },
+  { value: "auto-low-risk", label: { "zh-CN": "自动（任务自动，跨会话派发前询问你）", en: "Auto (tasks auto, ask before cross-session dispatches)" } },
+  { value: "full-auto", label: { "zh-CN": "完全访问（自动执行并记审计）", en: "Full access (auto-execute with audit)" } },
+];
 
 const featureLabels: Record<FeatureSwitch, LocalizedText> = {
   realtimeVoiceEnabled: { "zh-CN": "实时语音", en: "Realtime voice" },
@@ -149,6 +156,27 @@ export function VoiceRuntimePanel({
         </div>
         {renderSwitch("nativeToolsWriteEnabled")}
         {renderSwitch("writeActionsEnabled")}
+        {settings.writeActionsEnabled && (
+          <label className="settings-row voice-runtime-panel__switch">
+            <span>
+              <strong>{t("跨会话推进审批策略", "Cross-session approval mode")}</strong>
+              <small>{t("控制语音助手对任务板和其他会话执行修改或推送时的确认方式。", "Controls how writes and cross-session dispatches are approved.")}</small>
+            </span>
+            <select
+              aria-label={t("跨会话推进审批策略", "Cross-session approval mode")}
+              value={settings.actionApprovalMode}
+              disabled={featureDisabled}
+              onChange={(event) => {
+                const mode = event.target.value as VoiceActionApprovalMode;
+                void update({ actionApprovalMode: mode, writeActionsEnabled: mode !== "read-only" });
+              }}
+            >
+              {approvalModeOptions.map((option) => (
+                <option key={option.value} value={option.value}>{option.label[lang]}</option>
+              ))}
+            </select>
+          </label>
+        )}
       </section>
       {featureError && <p role="alert" className="voice-runtime-panel__error">{voiceSettingsText(featureError, lang)}</p>}
       <RuntimeInstallationSettings language={lang} disabled={disabled} showLocalService={showLocalService}

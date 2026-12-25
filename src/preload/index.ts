@@ -2,6 +2,7 @@ import { activityInboxChannels, type ActivityMarksUpdate } from "../shared/activ
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import { localVoiceEventChannel, voiceChannels, voiceEventChannel, voiceProgressChannel, type LocalVoiceEvent, type VoiceLiveEvent, type VoiceProgressEvent } from "../shared/voice";
 import { voiceActionChannels, voiceFeatureChannels, voiceGeminiChannels, voiceRuntimeChannels, type VoiceFeatureSettings } from "../shared/voice-settings";
+import { voiceCompanionChannels, voiceCompanionInvokeChannels, type VoiceCompanionState } from "../shared/voice-companion";
 import type { GeminiLiveEvent } from "../shared/gemini-live";
 import {
   autopilotBrowserCommandChannel,
@@ -118,6 +119,7 @@ const invokeChannels = new Set<string>([
   voiceGeminiChannels.start,
   voiceGeminiChannels.stop,
   voiceGeminiChannels.sendText,
+  ...voiceCompanionInvokeChannels,
   ...Object.values(autopilotChannels),
   ...Object.values(botChannels),
   ...Object.values(botItemChannels),
@@ -256,6 +258,7 @@ const invokeChannels = new Set<string>([
 
 const sendChannels = new Set<string>([
   voiceChannels.localRun,
+  voiceCompanionChannels.moveBy,
   ipcChannels.terminalWrite,
   ipcChannels.terminalResize,
   ipcChannels.terminalAck,
@@ -406,6 +409,16 @@ const bridge = {
     const handler = (_event: Electron.IpcRendererEvent, event: { sessionId: string } & GeminiLiveEvent) => listener(event);
     ipcRenderer.on(voiceGeminiChannels.event, handler);
     return () => ipcRenderer.removeListener(voiceGeminiChannels.event, handler);
+  },
+  onVoiceCompanionChanged: (listener: (state: VoiceCompanionState) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: VoiceCompanionState) => listener(state);
+    ipcRenderer.on(voiceCompanionChannels.changed, handler);
+    return () => ipcRenderer.removeListener(voiceCompanionChannels.changed, handler);
+  },
+  onVoiceCompanionOpenSettings: (listener: () => void): (() => void) => {
+    const handler = (): void => listener();
+    ipcRenderer.on(voiceCompanionChannels.openSettingsRequested, handler);
+    return () => ipcRenderer.removeListener(voiceCompanionChannels.openSettingsRequested, handler);
   },
   onAutopilotChanged: (listener: (event: AutopilotChangedEvent) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: AutopilotChangedEvent): void => listener(payload);

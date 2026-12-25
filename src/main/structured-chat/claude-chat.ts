@@ -247,6 +247,7 @@ export class ClaudeChat implements ChatConnection {
     const given = claudeChatEnvironment(launch.env ?? {});
     const dailyPolicy = launch.dailyPolicy;
     const readOnly = dailyPolicy === "read-only";
+    const full = dailyPolicy === "full";
     const options: Options = {
       cwd: launch.cwd,
       env: given,
@@ -262,7 +263,8 @@ export class ClaudeChat implements ChatConnection {
       spawnClaudeCodeProcess: (spawned) => this.spawn(spawned, given),
       canUseTool: (toolName, input, permission) => this.canUseTool(toolName, input, permission),
       ...(dailyPolicy ? {
-        permissionMode: readOnly ? "plan" : "default",
+        permissionMode: full ? "bypassPermissions" : readOnly ? "plan" : "default",
+        ...(full ? { allowDangerouslySkipPermissions: true } : {}),
         settingSources: [],
         strictMcpConfig: true,
         tools: readOnly ? DAILY_READ_TOOLS : [...DAILY_READ_TOOLS, ...DAILY_WRITE_TOOLS],
@@ -270,11 +272,13 @@ export class ClaudeChat implements ChatConnection {
         settings: {
           disableAllHooks: true,
           autoMemoryEnabled: false,
-          ...(readOnly ? {} : { sandbox: { autoAllowBashIfSandboxed: false } }),
-          permissions: {
-            disableBypassPermissionsMode: "disable",
-            ...(readOnly ? {} : { ask: DAILY_WRITE_TOOLS }),
-          },
+          ...(dailyPolicy === "approve-each" ? { sandbox: { autoAllowBashIfSandboxed: false } } : {}),
+          ...(full ? {} : {
+            permissions: {
+              disableBypassPermissionsMode: "disable",
+              ...(readOnly ? {} : { ask: DAILY_WRITE_TOOLS }),
+            },
+          }),
         },
       } : {}),
     };
@@ -737,14 +741,15 @@ export class ClaudeChat implements ChatConnection {
 
   private canUseTool(toolName: string, input: Record_, options: Parameters<CanUseTool>[2]): Promise<PermissionResult> {
     const dailyPolicy = this.launch.dailyPolicy;
-    if (dailyPolicy && !DAILY_READ_TOOLS.includes(toolName) && !(dailyPolicy === "approve-each" && DAILY_WRITE_TOOLS.includes(toolName))) {
+    if (dailyPolicy && dailyPolicy !== "full" && !DAILY_READ_TOOLS.includes(toolName)
+      && !(dailyPolicy === "approve-each" && DAILY_WRITE_TOOLS.includes(toolName))) {
       return Promise.resolve({ behavior: "deny", message: "This tool is disabled in daily chat.", ...(options.toolUseID ? { toolUseID: options.toolUseID } : {}) });
     }
     // 完全访问, as Orca's Full access: Claude's own asks (ask rules, hooks, safety checks) are allowed
     // too. What only the person can answer — a question, a plan, a tool that needs them — never is.
     const personOnly = toolName === "AskUserQuestion" || toolName === "ExitPlanMode"
       || (options as { requiresUserInteraction?: boolean }).requiresUserInteraction === true;
-    if (!dailyPolicy && this.currentPermission === "full" && !personOnly) {
+    if ((dailyPolicy ?? this.currentPermission) === "full" && !personOnly) {
       return Promise.resolve({ behavior: "allow", updatedInput: input, ...(options.toolUseID ? { toolUseID: options.toolUseID } : {}) });
     }
     const questions = toolName === "AskUserQuestion" ? claudeQuestions(input) : [];

@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { reasoningEfforts } from "../../shared/bot-contracts";
 import type { Language } from "../../shared/contracts";
 import {
-  compareDailyChatSummaries, dailyChatChannels, DAILY_CHAT_MAX_TITLE_CHARS, DAILY_CHAT_STORE_MAX_RECORDS, isNativeDailyChatDriver, isValidDailyChatId,
+  compareDailyChatSummaries, dailyChatChannels, DAILY_CHAT_MAX_TITLE_CHARS, DAILY_CHAT_STORE_MAX_RECORDS,
+  isDailyChatPermission, isNativeDailyChatDriver, isValidDailyChatId,
   type DailyChatAdapterContract, type DailyChatAdapterOutcome, type DailyChatAdapterUpdate,
   type DailyChatCreateAndSendResponse, type DailyChatDriver, type DailyChatInvokeContract,
   type DailyChatModelsRequest, type DailyChatModelsResponse, type DailyChatPromotedTarget, type DailyChatRecord,
@@ -373,7 +374,7 @@ export class DailyChatService implements DailyChatOperations {
       if (!validKey(req.clientMessageId)) throw new Error("消息标识无效。");
       const message = checkChatMessage(req.text, req.images);
       const binding = await this.selectBinding(req.binding, message.images.length > 0);
-      if (req.permission !== undefined && req.permission !== "read-only" && req.permission !== "approve-each") {
+      if (req.permission !== undefined && !isDailyChatPermission(req.permission)) {
         throw new Error("日常 Chat 权限无效。");
       }
       this.requireOpen();
@@ -409,7 +410,7 @@ export class DailyChatService implements DailyChatOperations {
       if (priorId !== undefined) return this.turnResponse(chat, priorId);
       if (chat.turn) throw new Error("请先等待当前回合结束。");
       const message = checkChatMessage(req.text, req.images);
-      if (req.permission !== undefined && req.permission !== "read-only" && req.permission !== "approve-each") {
+      if (req.permission !== undefined && !isDailyChatPermission(req.permission)) {
         throw new Error("日常 Chat 权限无效。");
       }
       const nextBinding = req.binding !== undefined && !sameBinding(chat.record.binding, req.binding)

@@ -1,0 +1,200 @@
+/*
+ * ELO v6 Flat (repo, host) Project List
+ * Spacious 284px sidebar rhythm: 16px group gaps, 36px row min-height,
+ * zero nested tree boxes, zero leading row clutter icons.
+ */
+
+.flat-projects {
+  display: flex;
+  flex-direction: column;
+  gap: var(--elo-group-gap, 16px);
+  padding: 4px 0 14px;
+}
+
+.flat-project-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.flat-project-group__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  height: 28px;
+  padding: 0 4px 0 10px;
+  border-radius: 7px;
+  color: var(--elo-muted);
+  transition: color 130ms var(--ease-out);
+}
+
+.flat-project-group__header:hover {
+  color: var(--elo-fg);
+}
+
+.flat-project-group__toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.flat-project-group__toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+  border-radius: 6px;
+}
+
+.flat-project-group__repo {
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flat-project-group__host {
+  font-size: 11.5px;
+  opacity: 0.82;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.flat-project-group__chevron {
+  font-size: 11px;
+  opacity: 0.62;
+  margin-left: 1px;
+  flex: 0 0 auto;
+}
+
+.flat-project-group__add {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--elo-muted);
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 130ms var(--ease-out), background-color 130ms var(--ease-out), color 130ms var(--ease-out);
+}
+
+.flat-project-group__header:hover .flat-project-group__add,
+.flat-project-group__header:focus-within .flat-project-group__add {
+  opacity: 1;
+}
+
+.flat-project-group__add:hover {
+  background: var(--elo-hover);
+  color: var(--elo-fg);
+}
+
+.flat-project-group__items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Spacious 36px session row — Claude Desktop 13.5px optical density, NO leading clutter icon */
+.flat-project-row {
+  width: 100%;
+  min-height: var(--elo-row-min-height, 36px);
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--elo-fg);
+  font: inherit;
+  font-size: 13.5px;
+  line-height: 1.35;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.flat-project-row:hover {
+  background: var(--elo-hover);
+}
+
+.flat-project-row--active,
+.flat-project-row--active:hover {
+  background: var(--elo-active);
+  font-weight: 500;
+  color: var(--elo-fg);
+}
+
+.flat-project-row:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.flat-project-row__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flat-project-row__meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  max-width: 46%;
+}
+
+.flat-project-row__branch {
+  font-family: var(--mac-mono);
+  font-size: 11px;
+  color: var(--elo-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flat-projects__idle-toggle {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--elo-muted);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.flat-projects__idle-toggle:hover {
+  background: var(--elo-hover);
+  color: var(--elo-fg);
+}
+
+.flat-projects__empty {
+  padding: 8px 10px;
+  font-size: 12.5px;
+  color: var(--elo-muted);
+  text-align: left;
+}

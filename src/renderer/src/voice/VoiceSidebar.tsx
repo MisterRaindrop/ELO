@@ -51,8 +51,9 @@ import { appendTranscript } from "./voice-state";
 import { parseSpokenReply, splitSpokenText, type DiscussionReply } from "../../../shared/spoken-reply";
 import { ipcChannels } from "../../../shared/contracts";
 import { discussionContent, mergeDiscussionContent } from "../../../shared/discussion-content";
-import type { GeminiLiveEvent } from "../../../shared/gemini-live";
-import { voiceActionChannels, voiceGeminiChannels } from "../../../shared/voice-settings";
+import { GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE, type GeminiLiveEvent } from "../../../shared/gemini-live";
+import type { VoiceCompanionFocus } from "../../../shared/voice-companion";
+import { voiceActionChannels, voiceGeminiChannels, type VoiceActionApprovalMode } from "../../../shared/voice-settings";
 import type { ActionProposal } from "../../../main/voice/action-broker";
 import { GeminiLiveAudioClient } from "./gemini-live-audio-client";
 import { VoiceActionApprovalCard } from "./VoiceActionApprovalCard";
@@ -60,9 +61,9 @@ import { useVoiceFeatureSettings } from "./voice-plugin";
 
 type SidebarView = "live" | "history" | "settings" | "review";
 type ComposerMode = "voice" | "text";
-type CallEngine = "local" | "subscription" | "gemini-live";
+type CallEngine = "local" | "subscription" | "gemini-live" | "openai-api";
 // Keep the realtime frontend separate from the legacy engine sent with text requests.
-type SidebarVoiceSettings = LocalVoiceSettings & { realtimeFrontend?: "gemini-live" };
+type SidebarVoiceSettings = LocalVoiceSettings & { realtimeFrontend?: "gemini-live" | "openai-api" };
 
 interface GeminiCall {
   sessionId?: string;
@@ -85,11 +86,18 @@ interface VoiceSidebarProps {
   visible: boolean;
   language?: Language;
   source?: VoiceSource;
+  companion?: boolean;
+  approvalControl?: {
+    mode: VoiceActionApprovalMode;
+    onChange(mode: VoiceActionApprovalMode): void;
+  };
+  companionFocus?: VoiceCompanionFocus;
   openDocuments?: VoiceOpenDocument[];
   readTerminalContext?(source: { hostId: string; sessionId: string }): Pick<VoiceSource, "terminalSnapshot" | "sessionRuntimeState">;
   onClose(): void;
   onSendBack(sessionId: string, text: string): Promise<void>;
   onOpenVoiceSettings?(): void;
+  onCallActiveChange?(active: boolean): void;
 }
 const emptyOpenDocuments: VoiceOpenDocument[] = [];
 
@@ -97,6 +105,9 @@ const SETTINGS_KEY = "moshi-hub.local-voice.settings";
 const EXTERNAL_VOICE_KEY = "moshi-hub.local-voice.external-voice";
 const ACTIVE_DISCUSSIONS_KEY = "moshi-hub.voice.active-discussions";
 const DEFAULT_SETTINGS: LocalVoiceSettings = { voiceEngine: "local", backend: "ollama", voice: "vivian", playback: "steady", reasoningEffort: "auto", localModelUrl: DEFAULT_LOCAL_MODEL_URL, localModel: OLLAMA_DISCUSSION_MODEL, recognitionTerms: "", autoCorrection: true };
+const DEFAULT_COMPANION_SETTINGS: SidebarVoiceSettings = {
+  ...DEFAULT_SETTINGS, voiceEngine: "local", backend: "codex", realtimeFrontend: "gemini-live",
+};
 const backendNames: Record<LocalVoiceBackend, string> = { ollama: "Ollama", codex: "Codex", claude: "Claude" };
 const modelLabelForBackend = (backend: LocalVoiceBackend, localModel?: string, codexModel?: string): string => backend === "ollama"
   ? localModel?.trim() || OLLAMA_DISCUSSION_MODEL : backend === "codex" && codexModel ? `Codex · ${codexModel}` : backendNames[backend];
@@ -156,12 +167,16 @@ function validVoice(value: unknown): value is LocalVoiceRole {
   return typeof value === "string" && (Object.hasOwn(voiceNames, value) || /^custom_[0-9a-f]{16}$/u.test(value));
 }
 
-function loadSettings(): SidebarVoiceSettings {
+function loadSettings(companion = false): SidebarVoiceSettings {
   try {
-    const value = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "null") as Partial<SidebarVoiceSettings> | null;
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw && companion) return DEFAULT_COMPANION_SETTINGS;
+    const value = JSON.parse(raw ?? "null") as Partial<SidebarVoiceSettings> | null;
+    const realtimeFrontend = value?.realtimeFrontend === "gemini-live" || value?.realtimeFrontend === "openai-api"
+      ? value.realtimeFrontend : undefined;
     return {
-      voiceEngine: value?.voiceEngine === "subscription" ? "subscription" : "local",
-      ...(value?.realtimeFrontend === "gemini-live" ? { realtimeFrontend: value.realtimeFrontend } : {}),
+      voiceEngine: !realtimeFrontend && value?.voiceEngine === "subscription" ? "subscription" : "local",
+      ...(realtimeFrontend ? { realtimeFrontend } : {}),
       localBackend: value && ["ollama", "codex", "claude"].includes(String(value.localBackend)) ? value.localBackend : undefined,
       backend: value?.voiceEngine === "subscription" ? "codex" : value && ["ollama", "codex", "claude"].includes(String(value.backend)) ? value.backend! : "ollama",
       voice: validVoice(value?.voice) ? value.voice : DEFAULT_SETTINGS.voice,
@@ -174,7 +189,14 @@ function loadSettings(): SidebarVoiceSettings {
       recognitionModel: typeof value?.recognitionModel === "string" ? value.recognitionModel : undefined,
       autoCorrection: value?.autoCorrection !== false,
     };
-  } catch { return DEFAULT_SETTINGS; }
+  } catch {
+    return companion ? DEFAULT_COMPANION_SETTINGS : DEFAULT_SETTINGS;
+  }
+}
+
+function resolveCodexModel(models: LocalCodexModel[], currentModel: string, model?: string): LocalCodexModel | undefined {
+  if (model) return models.find((entry) => entry.model === model);
+  return models.find((entry) => entry.model === currentModel) ?? models.find((entry) => entry.isDefault) ?? models[0];
 }
 
 function sourceMatches(discussion: VoiceDiscussion, source?: VoiceSource): boolean {
@@ -287,7 +309,7 @@ function TranscriptMessages({ messages, fallbackModelLabel, language }: { messag
   </>;
 }
 
-export function VoiceSidebar({ visible, language, source, openDocuments = emptyOpenDocuments, readTerminalContext, onClose, onSendBack, onOpenVoiceSettings }: VoiceSidebarProps): React.JSX.Element {
+export function VoiceSidebar({ visible, language, source, companion = false, approvalControl, companionFocus: _companionFocus, openDocuments = emptyOpenDocuments, readTerminalContext, onClose, onSendBack, onOpenVoiceSettings, onCallActiveChange }: VoiceSidebarProps): React.JSX.Element {
   const lang = activeLanguage(language);
   const zh = lang !== "en";
   const langRef = useRef(lang);
@@ -360,10 +382,14 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
   const [decidingActions, setDecidingActions] = useState<ReadonlySet<string>>(new Set());
   const actionRequests = useRef(new Set<string>());
   const refreshActions = useRef<(() => Promise<void>) | undefined>(undefined);
-  const [settings, setSettings] = useState(loadSettings);
+  const [settingsDraft, setSettings] = useState(() => loadSettings(companion));
   const [subscriptionConfig, setSubscriptionConfig] = useState<VoiceConfig>();
   const [subscriptionLoading, setSubscriptionLoading] = useState(false);
   const [subscriptionNotice, setSubscriptionNotice] = useState("");
+  const [apiConfig, setApiConfig] = useState<VoiceConfig>();
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [apiKeyBusy, setApiKeyBusy] = useState(false);
+  const [apiNotice, setApiNotice] = useState("");
   const [subscriptionAuditionStatus, setSubscriptionAuditionStatus] = useState<AuditionStatus>("idle");
   const subscriptionAudition = useRef<VoiceAudition | undefined>(undefined);
   const subscriptionAuditionEnding = useRef<Promise<void>>(Promise.resolve());
@@ -372,7 +398,13 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
   const [codexModelsLoading, setCodexModelsLoading] = useState(false);
   const [codexModelsError, setCodexModelsError] = useState("");
   const [codexModelsRefresh, setCodexModelsRefresh] = useState(0);
-  const [activeSettings, setActiveSettings] = useState(loadSettings);
+  const [activeSettings, setActiveSettings] = useState(settingsDraft);
+  // The composer shows what the next call will use, even if Settings has unsaved edits.
+  const settings = companion && view !== "settings" ? activeSettings : settingsDraft;
+  const selectedEngine: CallEngine = settings.realtimeFrontend ?? settings.voiceEngine ?? "local";
+  const usesCodexModel = selectedEngine === "subscription" || (selectedEngine === "local" && settings.backend === "codex");
+  const showQuickCodex = companion && selectedEngine === "subscription";
+  const needsCodexModels = (view === "settings" && usesCodexModel) || (view === "live" && showQuickCodex && initialized);
   const activeSettingsRef = useRef(activeSettings);
   // Calls start from the last saved settings; edits in the settings view stay a draft until saved.
   const savedSettingsRef = useRef(activeSettings);
@@ -692,14 +724,16 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
     void Promise.all([
       window.moshi.invoke<VoiceDiscussion[]>(voiceChannels.list),
       client.health(),
-      window.moshi.invoke<LocalVoiceOption[]>(voiceChannels.localVoices).catch(() => []),
-    ]).then(async ([items, nextHealth, savedVoices]) => {
+    ]).then(async ([items, nextHealth]) => {
+      const savedVoices = nextHealth?.available
+        ? await window.moshi.invoke<LocalVoiceOption[]>(voiceChannels.localVoices).catch(() => [])
+        : [];
       if (cancelled) return;
       savedDiscussions.current = new Map(items.map((item) => [item.id, item]));
       setAll(items);
       setHealth(nextHealth);
       setCustomVoices(Array.isArray(savedVoices) ? savedVoices : []);
-      if (settings.backend === "ollama") {
+      if (selectedEngine === "local" && settings.backend === "ollama") {
         void window.moshi.invoke(voiceChannels.localAgentWarmup, settings).catch(() => undefined);
       }
       // Earlier versions created an empty discussion whenever a call was resumed.
@@ -815,20 +849,50 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
   };
 
   useEffect(() => {
-    if (!visible || view !== "settings" || settings.voiceEngine !== "subscription") return;
+    if (!visible || view !== "settings" || selectedEngine !== "subscription") return;
     let cancelled = false;
     setSubscriptionLoading(true);
-    void window.moshi.invoke<VoiceConfig>(voiceChannels.config, { provider: "subscription" }).then((config) => {
-      if (!cancelled) { setSubscriptionConfig(config); setSubscriptionNotice(""); }
-    }).catch((reason) => { if (!cancelled) setSubscriptionNotice(formatError(reason)); })
-      .finally(() => { if (!cancelled) setSubscriptionLoading(false); });
+    setCodexModelsLoading(true);
+    setCodexModelsError("");
+    void window.moshi.invoke<VoiceConfig>(voiceChannels.config, { provider: "subscription" }).then(async (config) => {
+      if (cancelled) return;
+      if (config.subscription.signedIn) {
+        try {
+          const { models, currentModel } = await window.moshi.invoke<LocalCodexModelCatalog>(voiceChannels.codexModels, { id: callId });
+          if (cancelled) return;
+          setSubscriptionConfig(config);
+          setSubscriptionNotice("");
+          setCodexModels(models);
+          setCodexCurrentModel(currentModel);
+        } catch (reason) {
+          if (cancelled) return;
+          setSubscriptionConfig(config);
+          setSubscriptionNotice("");
+          setCodexModels([]);
+          setCodexCurrentModel("");
+          setCodexModelsError(formatError(reason));
+        }
+      } else {
+        setSubscriptionConfig(config);
+        setSubscriptionNotice("");
+        setCodexModels([]);
+        setCodexCurrentModel("");
+      }
+    }).catch((reason) => {
+      if (!cancelled) setSubscriptionNotice(formatError(reason));
+    }).finally(() => {
+      if (!cancelled) {
+        setSubscriptionLoading(false);
+        setCodexModelsLoading(false);
+      }
+    });
     return () => { cancelled = true; };
-  }, [visible, view, settings.voiceEngine]);
+  }, [visible, view, selectedEngine, callId]);
 
   useEffect(() => {
-    if (visible && view === "settings" && !talking && settings.voiceEngine === "subscription") return;
+    if (visible && view === "settings" && !talking && selectedEngine === "subscription") return;
     void stopSubscriptionAudition();
-  }, [visible, view, talking, settings.voiceEngine]);
+  }, [visible, view, talking, selectedEngine]);
 
   const stopSubscriptionAudition = async (): Promise<void> => {
     const audition = subscriptionAudition.current;
@@ -878,7 +942,8 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
   };
 
   useEffect(() => {
-    if (!visible || view !== "settings" || settings.backend !== "codex") return;
+    if (!visible || !needsCodexModels) return;
+    if (view === "settings" && selectedEngine === "subscription" && codexModelsRefresh === 0) return;
     let cancelled = false;
     setCodexModelsLoading(true);
     setCodexModelsError("");
@@ -886,24 +951,13 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
       if (cancelled) return;
       setCodexModels(models);
       setCodexCurrentModel(currentModel);
-      setSettings((current) => {
-        if (current.backend !== "codex" || current.reasoningEffort === "auto") return current;
-        const chosen = current.codexModel ? models.find((model) => model.model === current.codexModel)
-          : models.find((model) => model.model === currentModel) ?? models.find((model) => model.isDefault) ?? models[0];
-        if (!chosen || chosen.supportedReasoningEfforts.includes(current.reasoningEffort!)) return current;
-        setSettingsNotice(tLive(
-          `所选模型不支持“${effortNames["zh-CN"][current.reasoningEffort!]}”，已改为自动。`,
-          `The selected model does not support "${effortNames.en[current.reasoningEffort!]}". Switched to Auto.`,
-        ));
-        return { ...current, reasoningEffort: "auto" };
-      });
     }).catch((reason) => { if (!cancelled) { setCodexModels([]); setCodexCurrentModel(""); setCodexModelsError(formatError(reason)); } })
       .finally(() => { if (!cancelled) setCodexModelsLoading(false); });
     return () => { cancelled = true; };
-  }, [visible, view, settings.backend, callId, codexModelsRefresh]);
+  }, [visible, needsCodexModels, view, selectedEngine, callId, codexModelsRefresh]);
 
   useEffect(() => {
-    if (!visible || view !== "settings") return;
+    if (!visible || view !== "settings" || selectedEngine !== "local") return;
     let cancelled = false;
     let pending = false;
     const refresh = (): void => {
@@ -920,7 +974,7 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
     refresh();
     const interval = setInterval(refresh, 1500);
     return () => { cancelled = true; clearInterval(interval); };
-  }, [visible, view, liveKitStatus, liveKit]);
+  }, [visible, view, selectedEngine, liveKitStatus, liveKit]);
 
   const controlSpeaker = async (action: "enroll" | "cancel" | "enable" | "disable" | "delete"): Promise<void> => {
     setSpeakerBusy(true);
@@ -954,14 +1008,28 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
   }, [talking, activeSettings.voiceEngine, activeSettings.backend, activeSettings.autoCorrection, activeSettings.localModel, activeSettings.localModelUrl]);
 
   useEffect(() => {
+    onCallActiveChange?.(talking);
+  }, [talking, onCallActiveChange]);
+
+  useEffect(() => {
+    if (!visible || view !== "settings" || selectedEngine !== "openai-api") return;
+    let active = true;
+    void window.moshi.invoke<VoiceConfig>(voiceChannels.config, { provider: "api" })
+      .then((config) => { if (active) setApiConfig(config); })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, [visible, view, selectedEngine]);
+
+  useEffect(() => {
     // A discussion left open behind another Session must not keep listening.
-    const shouldMute = !visible || muted || composerMode === "text";
+    // In companion mode, collapsing to the floating orb intentionally keeps the live call open.
+    const shouldMute = (!companion && !visible) || muted || composerMode === "text";
     geminiMuted.current = shouldMute;
     if (!talking) return;
-    if (callEngine.current === "subscription") subscriptionCall.current?.mute(shouldMute);
+    if (callEngine.current === "subscription" || callEngine.current === "openai-api") subscriptionCall.current?.mute(shouldMute);
     else if (callEngine.current === "gemini-live") geminiCall.current?.audio?.mute(shouldMute);
     else if (liveKit.connected) void liveKit.setMuted(shouldMute).catch(() => undefined);
-  }, [visible, talking, muted, composerMode, liveKitStatus, subscriptionStatus, liveKit]);
+  }, [companion, visible, talking, muted, composerMode, liveKitStatus, subscriptionStatus, liveKit]);
 
   useEffect(() => {
     if (geminiCall.current && (!geminiLiveEnabled || !realtimeVoiceEnabled)) void endCall();
@@ -995,12 +1063,16 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
   const subscriptionBusy = subscriptionStatus === "connecting" || subscriptionStatus === "closing";
   const busy = localBusy || liveKitBusy || subscriptionBusy || !!processingQueueId
     || geminiStatus === "connecting" || geminiStatus === "reconnecting";
-  const isSubscriptionCall = talking && callEngine.current === "subscription";
+  const isSubscriptionCall = talking && (callEngine.current === "subscription" || callEngine.current === "openai-api");
+  const isOpenAiApiCall = talking && callEngine.current === "openai-api";
   const isGeminiCall = talking && callEngine.current === "gemini-live";
-  const selectedEngine: CallEngine = geminiLiveEnabled && settings.realtimeFrontend === "gemini-live"
-    ? "gemini-live" : settings.voiceEngine ?? "local";
   const callStatus = loading ? t("正在打开讨论", "Opening discussion")
     : !call ? t("还没有讨论 · 点击右上角新建", "No discussion yet · Click + to start one")
+    : isOpenAiApiCall && subscriptionStatus === "connecting" ? t("正在连接 OpenAI API 语音", "Connecting OpenAI API voice")
+    : isOpenAiApiCall && subscriptionStatus === "closing" ? t("正在结束通话", "Ending call")
+    : isOpenAiApiCall && subscriptionTurnRunning ? t("OpenAI API 正在回答", "OpenAI API is replying")
+    : isOpenAiApiCall && muted ? t("麦克风已静音 · 通话仍保持", "Microphone muted · Call active")
+    : isOpenAiApiCall ? t("OpenAI API · 正在聆听", "OpenAI API · Listening")
     : isSubscriptionCall && subscriptionStatus === "connecting" ? t("正在连接 Codex 订阅语音", "Connecting Codex subscription voice")
     : isSubscriptionCall && subscriptionStatus === "closing" ? t("正在结束通话", "Ending call")
     : isSubscriptionCall && subscriptionTurnRunning ? t("Codex 正在回答", "Codex is replying")
@@ -1037,8 +1109,7 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
     && !isSubscriptionCall && !isGeminiCall
     && ((localBusy && status !== "preparing") || liveKitStatus === "thinking" || liveKitStatus === "speaking");
   const activityText = modelProgress || correctionProgress || (isSubscriptionCall && subscriptionTurnRunning ? t("Codex 正在回答", "Codex is replying") : talking && (liveKitStatus === "speaking" || status === "speaking") ? t("正在播放语音", "Playing speech") : "");
-  const selectedCodexModel = settings.codexModel ? codexModels.find((model) => model.model === settings.codexModel)
-    : codexModels.find((model) => model.model === codexCurrentModel) ?? codexModels.find((model) => model.isDefault) ?? codexModels[0];
+  const selectedCodexModel = resolveCodexModel(codexModels, codexCurrentModel, settings.codexModel);
 
   const runTextBackend = async (
     discussion: VoiceDiscussion,
@@ -1059,6 +1130,22 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
     try {
     discussion = await syncTerminalContext(discussion);
     const requestMessages = kind === "chat" ? withEarlierSessionHistory(discussion, messages, discussionsRef.current) : messages;
+    if (selected.realtimeFrontend === "openai-api") {
+      const result = await window.moshi.invoke<VoiceChatResult>(voiceChannels.chat, {
+        id: discussion.id,
+        requestId: id,
+        kind,
+        delivery,
+        provider: "api",
+        reasoningEffort: selected.reasoningEffort,
+        openDocuments: openDocumentsRef.current,
+        messages: requestMessages,
+      });
+      if (result.projectPath && result.projectPath !== discussion.context.projectPath) {
+        updateDiscussion(discussion.id, (current) => ({ ...current, context: { ...current.context, mode: "work", projectPath: result.projectPath } }));
+      }
+      return result;
+    }
     if (selected.backend === "codex") {
       const result = await window.moshi.invoke<VoiceChatResult>(voiceChannels.chat, {
         id: discussion.id,
@@ -1399,16 +1486,21 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
     });
   };
 
-  const startSubscriptionCall = async (discussion: VoiceDiscussion, selected: LocalVoiceSettings): Promise<void> => {
+  const startSubscriptionCall = async (discussion: VoiceDiscussion, selected: LocalVoiceSettings, provider: "subscription" | "api" = "subscription"): Promise<void> => {
     const generation = callGeneration.current;
     await stopSubscriptionAudition();
     discussion = await syncTerminalContext(discussion);
-    const config = await window.moshi.invoke<VoiceConfig>(voiceChannels.config, { provider: "subscription" });
+    const config = await window.moshi.invoke<VoiceConfig>(voiceChannels.config, { provider });
     // Closed or ended while starting: nobody would stop a call opened now, and it would keep the microphone.
     if (disposed.current) throw new Error(tLive("讨论已关闭。", "Discussion closed."));
     if (callGeneration.current !== generation) return;
-    setSubscriptionConfig(config);
-    if (!config.subscription.signedIn) throw new Error(config.subscription.error ? voiceSettingsText(config.subscription.error, langRef.current) : tLive("请先在语音设置中登录 ChatGPT，再开始订阅语音通话。", "Sign in to ChatGPT in Voice settings before starting a subscription voice call."));
+    if (provider === "api") {
+      setApiConfig(config);
+      if (!config.hasKey) throw new Error(tLive("请先在语音设置中保存 OpenAI API Key，再开始语音通话。", "Save an OpenAI API key in Voice settings before starting an API voice call."));
+    } else {
+      setSubscriptionConfig(config);
+      if (!config.subscription.signedIn) throw new Error(config.subscription.error ? voiceSettingsText(config.subscription.error, langRef.current) : tLive("请先在语音设置中登录 ChatGPT，再开始订阅语音通话。", "Sign in to ChatGPT in Voice settings before starting a subscription voice call."));
+    }
     const startedAt = Date.now();
     const live = new LiveClient({
       status: (next) => {
@@ -1429,7 +1521,7 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
           messages: (delta.role === "user" && current.messages.some((message) => message.origin === "text" && message.role === "user" && message.text === delta.text && message.timestamp >= startedAt)
             ? current.messages : appendTranscript(current.messages, delta, live.runId, startedAt)).map((message) =>
             message.liveRunId === live.runId && message.role === "assistant"
-              ? { ...message, modelLabel: modelLabelForBackend("codex", undefined, selected.codexModel) } : message),
+              ? { ...message, modelLabel: provider === "api" ? "OpenAI API" : modelLabelForBackend("codex", undefined, selected.codexModel) } : message),
         }));
       },
       turn: (running) => {
@@ -1442,14 +1534,14 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
       level: () => undefined,
       error: (message) => { if (subscriptionCall.current === live) setError(message); },
     });
-    callEngine.current = "subscription";
+    callEngine.current = provider === "api" ? "openai-api" : "subscription";
     subscriptionCall.current = live;
     progressRequestId.current = live.requestId;
     setSubscriptionStatus("connecting");
     await window.moshi.invoke(voiceChannels.openDocuments, { id: discussion.id, documents: openDocumentsRef.current });
     if (subscriptionCall.current !== live) return;
-    await live.start(discussion.id, withEarlierSessionHistory(discussion, discussion.messages, discussionsRef.current), "subscription", {
-      codexModel: selected.codexModel,
+    await live.start(discussion.id, withEarlierSessionHistory(discussion, discussion.messages, discussionsRef.current), provider, {
+      codexModel: provider === "subscription" ? selected.codexModel : undefined,
       reasoningEffort: selected.reasoningEffort,
     });
   };
@@ -1577,13 +1669,17 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
 
   const startVoiceCall = async (discussion: VoiceDiscussion, selected: SidebarVoiceSettings): Promise<void> => {
     if (!realtimeVoiceEnabled) throw new Error(tLive("实时语音已关闭，请在语音设置中开启。", "Realtime voice is off. Enable it in Voice settings."));
-    if (selected.realtimeFrontend === "gemini-live" && geminiLiveEnabled) {
+    if (selected.realtimeFrontend === "gemini-live") {
+      if (!geminiLiveEnabled) throw new Error(tLive("Gemini Live 已关闭，请在语音设置中开启。", "Gemini Live is off. Enable it in Voice settings."));
       callEngine.current = "gemini-live";
       await startGeminiCall(discussion);
+    } else if (selected.realtimeFrontend === "openai-api") {
+      callEngine.current = "openai-api";
+      await startSubscriptionCall(discussion, selected, "api");
     } else if (selected.voiceEngine === "subscription") {
       if (!codexVoiceEnabled) throw new Error(tLive("Codex 订阅语音已关闭，请在语音设置中开启。", "Codex subscription voice is off. Enable it in Voice settings."));
       callEngine.current = "subscription";
-      await startSubscriptionCall(discussion, selected);
+      await startSubscriptionCall(discussion, selected, "subscription");
     } else {
       if (!localVoiceEnabled) throw new Error(tLive("本地语音已关闭，请在语音设置中开启。", "Local voice is off. Enable it in Voice settings."));
       callEngine.current = "local";
@@ -1840,40 +1936,85 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
     finally { setStatus("idle"); }
   };
 
+  const applySettings = (next: SidebarVoiceSettings): boolean => {
+    let stored = true;
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(next)); } catch { stored = false; }
+    savedSettingsRef.current = next;
+    activeSettingsRef.current = next;
+    setActiveSettings(next);
+    publishVoiceSettings(next, sidebarId.current);
+    if (callId && hasQueuedMessages) updateDiscussion(callId, (discussion) => ({
+      ...discussion,
+      queue: (discussion.queue ?? []).map((item) => item.id === processingQueueId || item.status === "running"
+        ? item : { ...item, settings: { ...next } }),
+    }), true);
+    return stored;
+  };
+
+  const storageWarning = t("设置无法写入本机存储，仅本次运行有效。", "Settings could not be written to local storage and apply only to this session.");
+  const applyQuickSettings = (patch: Partial<SidebarVoiceSettings>): void => {
+    // Keep unrelated Settings edits in the draft without committing them from a pill.
+    setSettings((draft) => ({ ...draft, ...patch }));
+    if (!applySettings({ ...savedSettingsRef.current, ...patch })) setError(storageWarning);
+  };
+
+  // A refreshed catalog can drop an effort that was valid when the model was saved.
+  useEffect(() => {
+    const effort = settings.reasoningEffort;
+    if (!visible || !needsCodexModels || codexModelsLoading || !selectedCodexModel
+      || !effort || effort === "auto" || selectedCodexModel.supportedReasoningEfforts.includes(effort)) return;
+    if (view === "live") {
+      applyQuickSettings({ reasoningEffort: "auto" });
+      return;
+    }
+    setSettings((draft) => ({ ...draft, reasoningEffort: "auto" }));
+    setSettingsNotice(tLive(
+      `所选模型不支持“${effortNames["zh-CN"][effort]}”，已改为自动。`,
+      `The selected model does not support "${effortNames.en[effort]}". Switched to Auto.`,
+    ));
+  }, [visible, view, needsCodexModels, codexModelsLoading, selectedCodexModel, settings.reasoningEffort]);
+
+  const engineChange = (engine: CallEngine): Partial<SidebarVoiceSettings> => {
+    if (engine === "subscription") {
+      return { voiceEngine: "subscription", realtimeFrontend: undefined, backend: "codex", localBackend: settings.backend };
+    }
+    return {
+      voiceEngine: "local",
+      realtimeFrontend: engine === "local" ? undefined : engine,
+      backend: selectedEngine === "subscription" ? settings.localBackend ?? "ollama" : settings.backend,
+    };
+  };
+
+  const modelChange = (value: string): Partial<SidebarVoiceSettings> => {
+    const codexModel = value || undefined;
+    const chosen = resolveCodexModel(codexModels, codexCurrentModel, codexModel);
+    const effort = settings.reasoningEffort ?? "auto";
+    return { codexModel, reasoningEffort: chosen?.supportedReasoningEfforts.includes(effort) ? effort : "auto" };
+  };
+
   const saveSettings = (): void => {
     const recognitionModel = settings.recognitionModel?.trim() || "";
-    if (recognitionModel && (recognitionModel.length > 256 || /[\x00-\x1f\x7f]/u.test(recognitionModel)
+    if (selectedEngine === "local" && recognitionModel && (recognitionModel.length > 256 || /[\x00-\x1f\x7f]/u.test(recognitionModel)
       || !(recognitionModel.startsWith("/") || /^[\w.-]+\/[\w.-]+$/u.test(recognitionModel)))) {
       setSettingsNotice(tLive("识别模型请填写本地绝对路径或已缓存的 Hugging Face 模型 ID。", "Enter a local absolute path or cached Hugging Face model ID for the recognition model."));
       return;
     }
-    if (settings.voiceEngine !== "subscription" && settings.backend === "ollama"
+    if (selectedEngine === "local" && settings.backend === "ollama"
       && (!validModelUrl(settings.localModelUrl || DEFAULT_LOCAL_MODEL_URL) || !settings.localModel?.trim())) {
       setSettingsNotice(tLive("请检查模型地址和模型名。地址应为不含账号、参数和片段的 /v1 接口。", "Check the model URL and model name. Use a /v1 endpoint without credentials, query parameters, or fragments."));
       return;
     }
-    if (settings.backend === "codex" && settings.codexModel && codexModels.length
-      && !codexModels.some((model) => model.model === settings.codexModel)) {
+    if (usesCodexModel && settings.codexModel && codexModels.length && !selectedCodexModel) {
       setSettingsNotice(tLive("该 Codex 模型已不在当前列表中，请重新选择。", "This Codex model is no longer available. Choose another model."));
       return;
     }
-    let stored = true;
-    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { stored = false; }
-    savedSettingsRef.current = settings;
-    publishVoiceSettings(settings, sidebarId.current);
+    const stored = applySettings(settings);
     if (selectedEngine === "local" && settings.backend === "ollama") {
       void window.moshi.invoke(voiceChannels.localAgentWarmup, settings).catch(() => undefined);
     }
-    activeSettingsRef.current = settings;
-    setActiveSettings(settings);
-    const currentId = callIdRef.current;
-    if (currentId) updateDiscussion(currentId, (discussion) => ({
-      ...discussion,
-      queue: (discussion.queue ?? []).map((item) => item.id === processingQueueId || item.status === "running"
-        ? item : { ...item, settings: { ...settings } }),
-    }), true);
-    setSettingsNotice(!stored ? tLive("设置无法写入本机存储，仅本次运行有效。", "Settings could not be written to local storage and apply only to this session.")
+    setSettingsNotice(!stored ? storageWarning
       : selectedEngine === "gemini-live" ? tLive("已保存；下次通话使用 Gemini Live。", "Saved. Your next call will use Gemini Live.")
+      : selectedEngine === "openai-api" ? tLive("已保存；下次通话使用 OpenAI API。", "Saved. Your next call will use OpenAI API.")
       : selectedEngine === "subscription" ? tLive("已保存；下次通话使用 Codex 订阅语音。", "Saved. Your next call will use Codex subscription voice.")
       : tLive("已保存；回答设置下一轮生效，识别词与自动纠错下次通话生效。", "Saved. Reply settings apply on the next turn; terms and auto-correction apply on the next call."));
   };
@@ -1977,34 +2118,129 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
     ]);
   };
 
+  const currentCallLabel = isGeminiCall ? "Gemini Live" : isOpenAiApiCall ? "OpenAI API"
+    : isSubscriptionCall ? t("Codex 订阅语音", "Codex subscription voice")
+    : `${modelLabelForBackend(activeSettings.backend, activeSettings.localModel, activeSettings.codexModel)} · ${voiceNames[activeSettings.voice] ?? customVoices.find((voice) => voice.id === activeSettings.voice)?.label ?? activeSettings.voice}`;
+  const pluginSettingsLink = onOpenVoiceSettings ? (
+    <button type="button" className="local-voice-back" onClick={() => onOpenVoiceSettings()}>
+      {t("在插件中配置 →", "Configure in Plugins →")}
+    </button>
+  ) : <p>{t("设置 → 插件 → 语音助手", "Settings → Plugins → Voice Assistant")}</p>;
+
+  const engineOptions = (quick: boolean): React.JSX.Element => <>
+    {geminiLiveEnabled || selectedEngine === "gemini-live" ? <option value="gemini-live">Gemini Live</option> : null}
+    {!companion || selectedEngine === "openai-api" ? <option value="openai-api">OpenAI API (Realtime)</option> : null}
+    {!quick || codexVoiceEnabled || selectedEngine === "subscription" ? <option value="subscription">Codex</option> : null}
+    {!companion || selectedEngine === "local" ? (
+      <option value="local">{t("本地语音 · LiveKit 与 Qwen（备用）", "Local voice · LiveKit & Qwen (optional)")}</option>
+    ) : null}
+  </>;
+  const modelOptions = (compact: boolean): React.JSX.Element => <>
+    {settings.codexModel && !selectedCodexModel ? (
+      <option value={settings.codexModel}>{settings.codexModel}{t("（当前不可用）", " (unavailable)")}</option>
+    ) : null}
+    {codexModels.map((model) => (
+      <option value={model.model} key={model.model}>
+        {model.displayName}{!compact && model.displayName !== model.model ? ` · ${model.model}` : ""}
+      </option>
+    ))}
+  </>;
+  const codexModelField = (
+    <div className="local-voice-model-field">
+      <div className="local-voice-model-field__heading">
+        <span>{t("Codex 模型", "Codex model")}</span>
+        <button type="button" className="local-voice-settings__refresh" data-tooltip={t("刷新模型列表", "Refresh models")}
+          aria-label={t("刷新模型列表", "Refresh models")} title={t("刷新模型列表", "Refresh models")}
+          disabled={codexModelsLoading} onClick={() => setCodexModelsRefresh((value) => value + 1)}>
+          <RefreshIcon /><span>{t("刷新", "Refresh")}</span>
+        </button>
+      </div>
+      <select aria-label={t("Codex 模型", "Codex model")} value={settings.codexModel ?? ""} onChange={(event) => {
+        setSettings({ ...settings, ...modelChange(event.target.value) });
+        setSettingsNotice(t("有未保存的修改。", "Unsaved changes."));
+      }}>
+        <option value="">{t("跟随当前 Codex 设置", "Follow current Codex setting")}{codexCurrentModel ? ` · ${codexCurrentModel}` : ""}</option>
+        {modelOptions(false)}
+      </select>
+      {codexModelsLoading ? <p role="status">{t("正在读取 Codex 模型…", "Loading Codex models…")}</p> : null}
+      {codexModelsError ? <p role="alert">{codexModelsError}</p> : null}
+    </div>
+  );
+  const efforts: LocalVoiceReasoningEffort[] = usesCodexModel ? selectedCodexModel?.supportedReasoningEfforts ?? []
+    : selectedEngine === "local" && settings.backend === "claude" ? ["low", "medium", "high", "xhigh", "max"]
+    : ["low", "medium", "high"];
+  const effortOptions = <>
+    <option value="auto">{effortNames[lang].auto}</option>
+    {efforts.map((effort) => <option value={effort} key={effort}>{effortNames[lang][effort]}</option>)}
+  </>;
+  const reasoningField = (
+    <label>{t("思考深度", "Reasoning effort")}
+      <select value={settings.reasoningEffort ?? "auto"} disabled={usesCodexModel && (!selectedCodexModel || codexModelsLoading)}
+        onChange={(event) => {
+          setSettings({ ...settings, reasoningEffort: event.target.value as LocalVoiceReasoningEffort });
+          setSettingsNotice(t("有未保存的修改。", "Unsaved changes."));
+        }}>
+        {effortOptions}
+      </select>
+    </label>
+  );
+
+  const composerCard = companion || !!approvalControl;
+  const composerInput = (
+    <input value={draft} maxLength={220} disabled={!call} aria-label={t("输入文字参与讨论", "Type a message to join the discussion")} placeholder={!call ? t("先新建语音讨论…", "Start a new voice discussion first…") : talking ? t("也可以输入文字参与讨论…", "Or type a message to join in…") : t("输入消息，或开始语音通话…", "Type a message, or start a voice call…")} onChange={(event) => {
+      setDraft(event.target.value);
+      if (callIdRef.current) updateDiscussion(callIdRef.current, (current) => ({ ...current, draft: event.target.value }));
+      if (!talking && composerMode === "voice" && event.target.value.trim()) setComposerMode("text");
+    }} />
+  );
+  const composerActions = (
+    <div className={composerCard ? "local-voice-composer__actions" : undefined}>
+      {talking && (composerMode === "text"
+        ? <button className="local-voice-call-control" type="button" data-tooltip={t("结束通话", "End call")} aria-label={t("结束通话", "End call")} title={t("结束通话", "End call")} onClick={() => void endCall()}><EndCallIcon /></button>
+        : <button className={`local-voice-mic${muted ? " muted" : ""}`} type="button" disabled={isGeminiCall ? geminiStatus !== "listening" : isSubscriptionCall ? subscriptionStatus !== "listening" : !liveKit.connected || liveKitStatus === "connecting"} data-tooltip={muted ? t("打开麦克风", "Unmute microphone") : t("静音麦克风", "Mute microphone")} aria-label={muted ? t("打开麦克风", "Unmute microphone") : t("静音麦克风", "Mute microphone")} aria-pressed={muted} title={muted ? t("打开麦克风", "Unmute microphone") : t("静音麦克风", "Mute microphone")} onClick={() => void toggleMicrophone()}><MicIcon /></button>)}
+      <div className="local-voice-mode-picker" ref={modePickerRef}>
+        <button className="local-voice-mode-toggle" type="button" data-tooltip={t("切换输入方式", "Change input mode")} aria-label={t("切换输入方式", "Change input mode")} aria-haspopup="menu" aria-expanded={modeMenuOpen} title={t("切换语音或文字", "Switch between voice and text")} onClick={() => setModeMenuOpen(!modeMenuOpen)}><ChevronDownIcon /></button>
+        {modeMenuOpen ? <div className="local-voice-mode-menu" role="menu" aria-label={t("输入方式", "Input mode")}>
+          <button type="button" role="menuitemradio" aria-checked={composerMode === "voice"} onClick={() => void selectComposerMode("voice")}><VoiceIcon />{t("语音通话", "Voice call")}</button>
+          <button type="button" role="menuitemradio" aria-checked={composerMode === "text"} onClick={() => void selectComposerMode("text")}><ArrowIcon />{t("文字发送", "Send text")}</button>
+        </div> : null}
+      </div>
+      {composerMode === "text"
+        ? <button className="local-voice-primary" type="submit" disabled={!call || !draft.trim() || (call?.queue?.length ?? 0) >= 20} data-tooltip={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")} aria-label={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")} title={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")}><ArrowIcon /></button>
+        : <button className="local-voice-primary" type="button" disabled={loading} data-tooltip={!call ? t("新建语音讨论", "New voice discussion") : talking ? t("结束通话", "End call") : call.messages.length ? t("继续语音通话", "Resume voice call") : t("开始语音通话", "Start voice call")} aria-label={!call ? t("新建语音讨论", "New voice discussion") : talking ? t("结束通话", "End call") : call.messages.length ? t("继续语音通话", "Resume voice call") : t("开始语音通话", "Start voice call")} title={!call ? t("新建语音讨论", "New voice discussion") : talking ? t("结束通话", "End call") : call.messages.length ? t("继续语音通话", "Resume voice call") : t("开始语音通话", "Start voice call")} onClick={() => void (talking ? endCall() : call ? resumeCall() : newDiscussion(true))}>{talking ? <EndCallIcon /> : <VoiceIcon />}</button>}
+    </div>
+  );
+
   const prompts = speakerEnrollmentPrompts[lang];
 
   return (
     <VoiceLanguageContext.Provider value={lang}>
-    <section className="local-voice-sidebar" aria-label={t("语音讨论", "Voice discussion")} aria-hidden={!visible} hidden={!visible}>
+    <section className={`local-voice-sidebar${companion ? " local-voice-sidebar--companion" : ""}`} aria-label={t("语音讨论", "Voice discussion")} aria-hidden={!visible} hidden={!visible}>
       <header className="local-voice-sidebar__header">
-        <span>{view === "history" ? t("历史讨论", "Discussion history") : view === "settings" ? t("语音设置", "Voice settings") : view === "review" ? t("整理结论", "Summary") : t("语音讨论", "Voice discussion")}</span>
+        <span>{view === "history" ? t("历史讨论", "Discussion history") : view === "settings" ? t("语音设置", "Voice settings") : view === "review" ? t("整理结论", "Summary") : companion ? t("语音对话", "Voice chat") : t("语音讨论", "Voice discussion")}</span>
         <div>
           <button type="button" disabled={!initialized || loading || busy || !!modelProgress || !!call?.queue?.length} data-tooltip={call?.queue?.length ? t("先处理排队消息", "Handle queued messages first") : t("新建语音讨论", "New voice discussion")} aria-label={t("新建语音讨论", "New voice discussion")} title={call?.queue?.length ? t("请先处理或撤销排队消息", "Handle or remove queued messages first") : t("新建语音讨论", "New voice discussion")} onClick={() => void newDiscussion()}><NewDiscussionIcon /></button>
           <button type="button" className={view === "history" ? "active" : ""} data-tooltip={t(view === "history" ? "返回讨论" : "历史讨论", view === "history" ? "Back to discussion" : "Discussion history")} aria-label={t("历史讨论", "Discussion history")} title={t("历史讨论", "Discussion history")} onClick={() => setView(view === "history" ? "live" : "history")}><HistoryIcon /></button>
           <button type="button" data-voice-settings-toggle="true" className={view === "settings" ? "active" : ""} data-tooltip={t(view === "settings" ? "返回讨论" : "语音设置", view === "settings" ? "Back to discussion" : "Voice settings")} aria-label={t("语音设置", "Voice settings")} title={t("语音设置", "Voice settings")} onClick={() => {
             setView(view === "settings" ? "live" : "settings");
-            setSettingsNotice(JSON.stringify(settings) === JSON.stringify(savedSettingsRef.current)
+            setSettingsNotice(JSON.stringify(settingsDraft) === JSON.stringify(savedSettingsRef.current)
               ? t("保存后，下一轮回答使用新设置。", "After saving, the next reply uses the new settings.")
               : t("有未保存的修改，保存后生效。", "You have unsaved changes. Save to apply."));
           }}><SettingsIcon /></button>
-          <button type="button" data-tooltip={t("收起侧栏", "Collapse sidebar")} aria-label={t("收起侧栏", "Collapse sidebar")} title={t("收起侧栏", "Collapse sidebar")} onClick={onClose}><ClosePanelIcon /></button>
+          {!companion ? <button type="button" data-tooltip={t("收起侧栏", "Collapse sidebar")} aria-label={t("收起侧栏", "Collapse sidebar")} title={t("收起侧栏", "Collapse sidebar")} onClick={onClose}><ClosePanelIcon /></button> : null}
         </div>
       </header>
 
       <div className="local-voice-sidebar__body">
         <section className="local-voice-live" hidden={view !== "live"}>
           <div className="local-voice-call">
-            <div className="local-voice-call__title">
-              <strong><LinkIcon /><span>{call?.context.source?.sessionName ?? call?.title ?? t("本地讨论", "Local discussion")}</span></strong>
-              {call?.context.source && readTerminalContext ? <button type="button" className="local-voice-context-refresh" data-tooltip={t("刷新终端内容", "Refresh terminal context")} aria-label={t("刷新终端内容", "Refresh terminal context")} title={t("自动同步关联终端；点击立即刷新", "Syncs with the linked terminal automatically; click to refresh now")} disabled={refreshingContext} onClick={() => void refreshTerminal()}><RefreshIcon /></button> : null}
-            </div>
-            {call?.context.source ? <small className="local-voice-project-path" title={call.context.projectPath}>
+            {!companion ? (
+              <div className="local-voice-call__title">
+                <strong><LinkIcon /><span>{call?.context.source?.sessionName ?? call?.title ?? t("本地讨论", "Local discussion")}</span></strong>
+                {call?.context.source && readTerminalContext ? <button type="button" className="local-voice-context-refresh" data-tooltip={t("刷新终端内容", "Refresh terminal context")} aria-label={t("刷新终端内容", "Refresh terminal context")} title={t("自动同步关联终端；点击立即刷新", "Syncs with the linked terminal automatically; click to refresh now")} disabled={refreshingContext} onClick={() => void refreshTerminal()}><RefreshIcon /></button> : null}
+              </div>
+            ) : null}
+            {!companion && call?.context.source ? <small className="local-voice-project-path" title={call.context.projectPath}>
               {call.context.projectPathStatus === "unavailable" ? t("目录未同步 · ", "Directory not synced · ") : t("项目 · ", "Project · ")}{call.context.projectPath ?? t("尚未定位", "Not located yet")}
             </small> : null}
             {contextNotice ? <small className="local-voice-context-notice" role="status">{contextNotice}</small> : null}
@@ -2024,7 +2260,13 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
               <span>{activityText}</span>
               {canInterruptVoice ? <button type="button" onClick={() => void interruptReply()}>{t("打断回答", "Interrupt")}</button> : null}
             </div> : null}
-            {!call?.messages.length && !geminiTranscripts.length && !loading ? <p className="local-voice-empty">{call ? t("从当前 Session，接着聊。", "Pick up the conversation from this Session.") : t("还没有讨论，点击右上角＋新建。", "No discussion yet. Click + above to start one.")}</p> : null}
+            {!call?.messages.length && !geminiTranscripts.length && !loading ? (
+              companion && call ? (
+                <p className="local-voice-empty local-voice-empty--icon-only" role="img" aria-label={t("语音对话", "Voice chat")} />
+              ) : (
+                <p className="local-voice-empty">{call ? t("从当前 Session，接着聊。", "Pick up the conversation from this Session.") : t("还没有讨论，点击右上角＋新建。", "No discussion yet. Click + above to start one.")}</p>
+              )
+            ) : null}
             {proposals.filter((proposal) => proposal.sessionId === callId).map((proposal) => (
               <VoiceActionApprovalCard key={proposal.id} proposal={proposal} language={lang}
                 disabled={decidingActions.has(proposal.id)}
@@ -2058,27 +2300,66 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
                 </div>;
               })}
             </div> : null}
-            <form className="local-voice-composer" onSubmit={(event) => { event.preventDefault(); void send(); }}>
-              <input value={draft} maxLength={220} disabled={!call} aria-label={t("输入文字参与讨论", "Type a message to join the discussion")} placeholder={!call ? t("先新建语音讨论…", "Start a new voice discussion first…") : talking ? t("也可以输入文字参与讨论…", "Or type a message to join in…") : t("输入消息，或开始语音通话…", "Type a message, or start a voice call…")} onChange={(event) => {
-                setDraft(event.target.value);
-                if (callIdRef.current) updateDiscussion(callIdRef.current, (current) => ({ ...current, draft: event.target.value }));
-                if (!talking && composerMode === "voice" && event.target.value.trim()) setComposerMode("text");
-              }} />
-              <div>
-                {talking && (composerMode === "text"
-                  ? <button className="local-voice-call-control" type="button" data-tooltip={t("结束通话", "End call")} aria-label={t("结束通话", "End call")} title={t("结束通话", "End call")} onClick={() => void endCall()}><EndCallIcon /></button>
-                  : <button className={`local-voice-mic${muted ? " muted" : ""}`} type="button" disabled={isGeminiCall ? geminiStatus !== "listening" : isSubscriptionCall ? subscriptionStatus !== "listening" : !liveKit.connected || liveKitStatus === "connecting"} data-tooltip={muted ? t("打开麦克风", "Unmute microphone") : t("静音麦克风", "Mute microphone")} aria-label={muted ? t("打开麦克风", "Unmute microphone") : t("静音麦克风", "Mute microphone")} aria-pressed={muted} title={muted ? t("打开麦克风", "Unmute microphone") : t("静音麦克风", "Mute microphone")} onClick={() => void toggleMicrophone()}><MicIcon /></button>)}
-                <div className="local-voice-mode-picker" ref={modePickerRef}>
-                  <button className="local-voice-mode-toggle" type="button" data-tooltip={t("切换输入方式", "Change input mode")} aria-label={t("切换输入方式", "Change input mode")} aria-haspopup="menu" aria-expanded={modeMenuOpen} title={t("切换语音或文字", "Switch between voice and text")} onClick={() => setModeMenuOpen(!modeMenuOpen)}><ChevronDownIcon /></button>
-                  {modeMenuOpen ? <div className="local-voice-mode-menu" role="menu" aria-label={t("输入方式", "Input mode")}>
-                    <button type="button" role="menuitemradio" aria-checked={composerMode === "voice"} onClick={() => void selectComposerMode("voice")}><VoiceIcon />{t("语音通话", "Voice call")}</button>
-                    <button type="button" role="menuitemradio" aria-checked={composerMode === "text"} onClick={() => void selectComposerMode("text")}><ArrowIcon />{t("文字发送", "Send text")}</button>
-                  </div> : null}
+            <form
+              className={composerCard ? "local-voice-composer local-voice-composer--card" : "local-voice-composer"}
+              onSubmit={(event) => { event.preventDefault(); void send(); }}
+            >
+              {composerCard ? <>
+                <div className="local-voice-composer__input-row">{composerInput}</div>
+                <div className="local-voice-composer__footer">
+                  <div className="local-voice-composer__pills">
+                    {approvalControl ? (
+                      <label className="local-voice-composer__pill local-voice-composer__pill--permission" data-mode={approvalControl.mode}>
+                        <ShieldIcon />
+                        <select
+                          aria-label={t("跨会话权限模式", "Cross-session permission mode")}
+                          value={approvalControl.mode}
+                          onChange={(event) => approvalControl.onChange(event.target.value as VoiceActionApprovalMode)}
+                        >
+                          <option value="approve-each">{t("默认", "Default")}</option>
+                          <option value="read-only">{t("只读", "Read-only")}</option>
+                          <option value="auto-low-risk">{t("自动", "Auto")}</option>
+                          <option value="full-auto">{t("完全访问", "Full access")}</option>
+                        </select>
+                      </label>
+                    ) : null}
+                    {companion ? (
+                      <label className="local-voice-composer__pill local-voice-composer__pill--engine">
+                        <select
+                          aria-label={t("语音引擎", "Voice provider")}
+                          value={selectedEngine}
+                          onChange={(event) => applyQuickSettings(engineChange(event.target.value as CallEngine))}
+                        >
+                          {engineOptions(true)}
+                        </select>
+                      </label>
+                    ) : null}
+                    {showQuickCodex ? <>
+                      <label className="local-voice-composer__pill local-voice-composer__pill--model">
+                        <select
+                          aria-label={t("快捷切换 Codex 模型", "Quick Codex model")}
+                          value={settings.codexModel ?? ""}
+                          onChange={(event) => applyQuickSettings(modelChange(event.target.value))}
+                        >
+                          <option value="">{t("跟随默认", "Default")}</option>
+                          {modelOptions(true)}
+                        </select>
+                      </label>
+                      <label className="local-voice-composer__pill local-voice-composer__pill--effort">
+                        <select
+                          aria-label={t("快捷切换思考深度", "Quick reasoning effort")}
+                          value={settings.reasoningEffort ?? "auto"}
+                          disabled={!selectedCodexModel || codexModelsLoading}
+                          onChange={(event) => applyQuickSettings({ reasoningEffort: event.target.value as LocalVoiceReasoningEffort })}
+                        >
+                          {effortOptions}
+                        </select>
+                      </label>
+                    </> : null}
+                  </div>
+                  {composerActions}
                 </div>
-                {composerMode === "text"
-                  ? <button className="local-voice-primary" type="submit" disabled={!call || !draft.trim() || (call?.queue?.length ?? 0) >= 20} data-tooltip={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")} aria-label={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")} title={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")}><ArrowIcon /></button>
-                  : <button className="local-voice-primary" type="button" disabled={loading} data-tooltip={!call ? t("新建语音讨论", "New voice discussion") : talking ? t("结束通话", "End call") : call.messages.length ? t("继续语音通话", "Resume voice call") : t("开始语音通话", "Start voice call")} aria-label={!call ? t("新建语音讨论", "New voice discussion") : talking ? t("结束通话", "End call") : call.messages.length ? t("继续语音通话", "Resume voice call") : t("开始语音通话", "Start voice call")} title={!call ? t("新建语音讨论", "New voice discussion") : talking ? t("结束通话", "End call") : call.messages.length ? t("继续语音通话", "Resume voice call") : t("开始语音通话", "Start voice call")} onClick={() => void (talking ? endCall() : call ? resumeCall() : newDiscussion(true))}>{talking ? <EndCallIcon /> : <VoiceIcon />}</button>}
-              </div>
+              </> : <>{composerInput}{composerActions}</>}
             </form>
           </div>
         </section>
@@ -2097,24 +2378,60 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
         </section>
 
         <section className="local-voice-settings" hidden={view !== "settings"}>
-          {talking ? <div className="local-voice-settings__current"><PhoneIcon />{t(`当前使用 ${isGeminiCall ? "Gemini Live" : isSubscriptionCall ? "Codex 订阅语音" : `${modelLabelForBackend(activeSettings.backend, activeSettings.localModel, activeSettings.codexModel)} · ${voiceNames[activeSettings.voice] ?? customVoices.find((voice) => voice.id === activeSettings.voice)?.label ?? activeSettings.voice}`}；保存后下次通话生效。`, `Currently using ${isGeminiCall ? "Gemini Live" : isSubscriptionCall ? "Codex subscription voice" : `${modelLabelForBackend(activeSettings.backend, activeSettings.localModel, activeSettings.codexModel)} · ${voiceNames[activeSettings.voice] ?? customVoices.find((voice) => voice.id === activeSettings.voice)?.label ?? activeSettings.voice}`}. Saved changes apply on your next call.`)}</div> : null}
+          {talking ? (
+            <div className="local-voice-settings__current">
+              <PhoneIcon />
+              {callEngine.current === selectedEngine
+                ? t(`当前使用 ${currentCallLabel}；保存后下次通话生效。`, `Currently using ${currentCallLabel}. Saved changes apply on your next call.`)
+                : t("通话仍在继续，保存后下次通话生效。", "Call in progress. Saved changes apply on your next call.")}
+            </div>
+          ) : null}
           <div className="local-voice-settings__scroll">
             <section>
               <div className="local-voice-settings__heading"><h3>{t("语音方式", "Voice engine")}</h3><span>{t("下次通话生效", "Applies next call")}</span></div>
-              <label>{t("通话引擎", "Call engine")}<select aria-label={t("通话引擎", "Call engine")} value={selectedEngine} onChange={(event) => {
-                const engine = event.target.value as CallEngine;
-                const subscription = engine === "subscription";
-                setSettings({ ...settings, voiceEngine: subscription ? "subscription" : "local",
-                  realtimeFrontend: engine === "gemini-live" ? engine : undefined,
-                  localBackend: subscription ? settings.backend : settings.localBackend,
-                  backend: subscription ? "codex" : settings.voiceEngine === "subscription" ? settings.localBackend ?? "ollama" : settings.backend });
-                setSettingsNotice(t("有未保存的修改；下次通话生效。", "Unsaved changes. Save to apply on your next call."));
-              }}>
-                {localVoiceEnabled || selectedEngine === "local" ? <option value="local">{t("本地语音 · LiveKit 与 Qwen", "Local voice · LiveKit & Qwen")}</option> : null}
-                {codexVoiceEnabled || selectedEngine === "subscription" ? <option value="subscription">{t("Codex 订阅语音", "Codex subscription voice")}</option> : null}
-                {geminiLiveEnabled ? <option value="gemini-live">Gemini Live</option> : null}
-              </select></label>
-              {settings.voiceEngine === "subscription" ? <>
+              <label>{t("通话引擎", "Call engine")}
+                <select aria-label={t("通话引擎", "Call engine")} value={selectedEngine} onChange={(event) => {
+                  setSettings({ ...settings, ...engineChange(event.target.value as CallEngine) });
+                  setSettingsNotice(t("有未保存的修改；下次通话生效。", "Unsaved changes. Save to apply on your next call."));
+                }}>
+                  {engineOptions(false)}
+                </select>
+              </label>
+              {selectedEngine === "gemini-live" ? <>
+                <p>{t("使用 Gemini Live 实时语音对话，可通过跨会话工具查看进度、更新任务或派发指令。", "Talk in real time with Gemini Live. Use cross-session tools to check progress, update tasks, or send instructions.")}</p>
+                <strong>{GEMINI_LIVE_DEFAULT_MODEL} · {GEMINI_LIVE_DEFAULT_VOICE}</strong>
+                <p>{t("Gemini API Key 与「设置 → 代码编辑器 → 行级 AI 对话」共用。跨会话权限可在插件中调整。", "Gemini shares the API key set in Settings → Code editor → Inline AI Chat. Manage cross-session access in Plugins.")}</p>
+                {pluginSettingsLink}
+              </> : null}
+              {selectedEngine === "openai-api" ? <>
+                <div className="local-voice-subscription-account">
+                  <span>{apiConfig?.hasKey ? t(`OpenAI API Key 已配置（${apiConfig.keySource === "environment" ? "环境变量" : "钥匙串"}）`, `OpenAI API Key configured (${apiConfig.keySource ?? "saved"})`) : t("尚未配置 OpenAI API Key", "OpenAI API Key not configured")}</span>
+                  <input
+                    type="password"
+                    aria-label="OpenAI API Key"
+                    placeholder="sk-..."
+                    value={apiKeyDraft}
+                    onChange={(event) => setApiKeyDraft(event.target.value)}
+                  />
+                  <button type="button" disabled={apiKeyBusy || !apiKeyDraft.trim()} onClick={() => {
+                    setApiKeyBusy(true); setApiNotice("");
+                    void window.moshi.invoke<VoiceConfig>(voiceChannels.saveKey, { key: apiKeyDraft.trim() })
+                      .then((config) => { setApiConfig(config); setApiKeyDraft(""); setApiNotice(tLive("API Key 已保存到钥匙串。", "API Key saved to keychain.")); })
+                      .catch((reason) => setApiNotice(formatError(reason)))
+                      .finally(() => setApiKeyBusy(false));
+                  }}>{t("保存 Key", "Save key")}</button>
+                  {apiConfig?.keySource === "keychain" ? <button type="button" disabled={apiKeyBusy} onClick={() => {
+                    setApiKeyBusy(true); setApiNotice("");
+                    void window.moshi.invoke<VoiceConfig>(voiceChannels.deleteKey)
+                      .then((config) => { setApiConfig(config); setApiNotice(tLive("已移除保存的 API Key。", "Removed saved API Key.")); })
+                      .catch((reason) => setApiNotice(formatError(reason)))
+                      .finally(() => setApiKeyBusy(false));
+                  }}>{t("清除", "Clear")}</button> : null}
+                  {apiNotice ? <p role="status">{apiNotice}</p> : null}
+                </div>
+                {reasoningField}
+              </> : null}
+              {selectedEngine === "subscription" ? <>
                 <p>{t("直接用 Codex 听和说。对本机项目的操作沿用 Codex 审批；远程项目支持只读调研。记录保留在当前讨论。", "Listen and speak directly with Codex. Local project actions follow Codex approvals; remote projects support read-only research. Transcripts stay in this discussion.")}</p>
                 <div className="local-voice-subscription-account">
                   <span>{subscriptionLoading ? t("正在检查登录状态…", "Checking sign-in status…") : subscriptionConfig?.subscription.signedIn ? t(`ChatGPT 已登录${subscriptionConfig.subscription.plan ? ` · ${subscriptionConfig.subscription.plan}` : ""}`, `Signed in to ChatGPT${subscriptionConfig.subscription.plan ? ` · ${subscriptionConfig.subscription.plan}` : ""}`) : subscriptionConfig?.subscription.error ? voiceSettingsText(subscriptionConfig.subscription.error, lang) : t("尚未登录 ChatGPT", "Not signed in to ChatGPT")}</span>
@@ -2125,7 +2442,11 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
                   }}>{t("登录", "Sign in")}</button> : null}
                   <button type="button" disabled={subscriptionLoading} onClick={() => {
                     setSubscriptionLoading(true);
-                    void window.moshi.invoke<VoiceConfig>(voiceChannels.config, { provider: "subscription" }).then((config) => { setSubscriptionConfig(config); setSubscriptionNotice(config.subscription.signedIn ? tLive("登录状态已更新。", "Sign-in status updated.") : tLive("尚未登录 ChatGPT。 ", "Not signed in to ChatGPT.")); })
+                    void window.moshi.invoke<VoiceConfig>(voiceChannels.config, { provider: "subscription" }).then((config) => {
+                      setSubscriptionConfig(config);
+                      setSubscriptionNotice(config.subscription.signedIn ? tLive("登录状态已更新。", "Sign-in status updated.") : tLive("尚未登录 ChatGPT。 ", "Not signed in to ChatGPT."));
+                      if (config.subscription.signedIn) setCodexModelsRefresh((value) => value + 1);
+                    })
                       .catch((reason) => setSubscriptionNotice(formatError(reason))).finally(() => setSubscriptionLoading(false));
                   }}>{t("刷新状态", "Refresh status")}</button>
                 </div>
@@ -2142,35 +2463,20 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
                   {talking ? <p>{t("结束当前通话后可切换音色。", "End the current call to change the voice.")}</p> : null}
                 </div>
                 {subscriptionNotice ? <p role="status">{subscriptionNotice}</p> : null}
+                {codexModelField}
+                {reasoningField}
+                <p>{t("仅显示当前模型支持的档位。自动沿用 Codex 设置或模型默认值。", "Only supported levels are shown. Auto follows Codex settings or the model default.")}</p>
               </> : null}
-            </section>
-            <section>
-              <div className="local-voice-settings__heading"><h3>{t("对话后端", "Chat backend")}</h3><span>{t("下一轮生效", "Applies next turn")}</span></div>
-              <label>{t("选择后端", "Backend")}<select value={settings.backend} disabled={settings.voiceEngine === "subscription"} onChange={(event) => { const backend = event.target.value as LocalVoiceBackend; const effort = settings.reasoningEffort; setSettings({ ...settings, backend, reasoningEffort: backend === "ollama" && !["auto", "low", "medium", "high"].includes(String(effort)) || backend === "claude" && !["auto", "low", "medium", "high", "xhigh", "max"].includes(String(effort)) ? "auto" : effort }); setSettingsNotice(t("有未保存的修改。", "Unsaved changes.")); }}><option value="ollama">{t("本地兼容模型", "Local compatible model")}</option><option value="codex">{t("Codex（当前登录）", "Codex (signed in)")}</option><option value="claude">{t("Claude（本机登录）", "Claude (local login)")}</option></select></label>
-              {settings.backend === "ollama" ? <><label>{t("接口地址", "Endpoint URL")}<input aria-label={t("模型接口地址", "Model endpoint URL")} value={settings.localModelUrl ?? ""} onChange={(event) => { setSettings({ ...settings, localModelUrl: event.target.value }); setSettingsNotice(t("有未保存的修改。", "Unsaved changes.")); }} placeholder={DEFAULT_LOCAL_MODEL_URL} /></label><label>{t("模型名称", "Model name")}<input aria-label={t("本地模型名称", "Local model name")} value={settings.localModel ?? ""} onChange={(event) => { setSettings({ ...settings, localModel: event.target.value }); setSettingsNotice(t("有未保存的修改。", "Unsaved changes.")); }} placeholder={OLLAMA_DISCUSSION_MODEL} /></label></> : null}
-              {settings.backend === "codex" ? <>
-                <div className="local-voice-model-field">
-                  <div className="local-voice-model-field__heading">
-                    <span>{t("Codex 模型", "Codex model")}</span>
-                    <button type="button" className="local-voice-settings__refresh" data-tooltip={t("刷新模型列表", "Refresh models")} aria-label={t("刷新模型列表", "Refresh models")} title={t("刷新模型列表", "Refresh models")} disabled={codexModelsLoading} onClick={() => setCodexModelsRefresh((value) => value + 1)}><RefreshIcon /><span>{t("刷新", "Refresh")}</span></button>
-                  </div>
-                  <select aria-label={t("Codex 模型", "Codex model")} value={settings.codexModel ?? ""} onChange={(event) => {
-                    const codexModel = event.target.value || undefined;
-                    const chosen = codexModel ? codexModels.find((model) => model.model === codexModel)
-                      : codexModels.find((model) => model.model === codexCurrentModel) ?? codexModels.find((model) => model.isDefault) ?? codexModels[0];
-                    setSettings({ ...settings, codexModel, reasoningEffort: settings.reasoningEffort === "auto" || chosen?.supportedReasoningEfforts.includes(settings.reasoningEffort!) ? settings.reasoningEffort : "auto" });
-                    setSettingsNotice(t("有未保存的修改。", "Unsaved changes."));
-                  }}><option value="">{t("跟随当前 Codex 设置", "Follow current Codex setting")}{codexCurrentModel ? ` · ${codexCurrentModel}` : ""}</option>{settings.codexModel && !selectedCodexModel ? <option value={settings.codexModel}>{settings.codexModel}{t("（当前不可用）", " (unavailable)")}</option> : null}{codexModels.map((model) => <option value={model.model} key={model.model}>{model.displayName}{model.displayName !== model.model ? ` · ${model.model}` : ""}</option>)}</select>
-                  {codexModelsLoading ? <p role="status">{t("正在读取 Codex 模型…", "Loading Codex models…")}</p> : null}
-                  {codexModelsError ? <p role="alert">{codexModelsError}</p> : null}
-                </div>
-              </> : null}
-              <label>{t("思考深度", "Reasoning effort")}<select value={settings.reasoningEffort ?? "auto"} disabled={settings.backend === "codex" && (!selectedCodexModel || codexModelsLoading)} onChange={(event) => { setSettings({ ...settings, reasoningEffort: event.target.value as LocalVoiceReasoningEffort }); setSettingsNotice(t("有未保存的修改。", "Unsaved changes.")); }}><option value="auto">{effortNames[lang].auto}</option>{settings.backend === "codex"
-                ? selectedCodexModel?.supportedReasoningEfforts.map((effort) => <option value={effort} key={effort}>{effortNames[lang][effort]}</option>)
-                : <><option value="low">{effortNames[lang].low}</option><option value="medium">{effortNames[lang].medium}</option><option value="high">{effortNames[lang].high}</option>{settings.backend === "claude" ? <><option value="xhigh">{effortNames[lang].xhigh}</option><option value="max">{effortNames[lang].max}</option></> : null}</>}</select></label>
-              <p>{settings.backend === "ollama" ? t("本机 Ollama 的自动档在语音通话中优先快速回答；需要深入分析时可选择更高档位。其他兼容服务按模型能力运行。", "Auto prioritizes fast replies for local Ollama during voice calls; choose a higher level for deeper analysis. Other compatible servers run according to model capability.") : settings.backend === "codex" ? t("仅显示所选 Codex 模型支持的档位；自动沿用当前档位，不支持时使用模型默认值。", "Shows only levels supported by the selected Codex model. Auto follows your current level or falls back to the model default.") : t("使用 Claude CLI 的思考深度。", "Uses Claude CLI's reasoning effort setting.")}</p>
             </section>
             {selectedEngine === "local" ? <>
+            <section>
+              <div className="local-voice-settings__heading"><h3>{t("对话后端", "Chat backend")}</h3><span>{t("下一轮生效", "Applies next turn")}</span></div>
+              <label>{t("选择后端", "Backend")}<select value={settings.backend} onChange={(event) => { const backend = event.target.value as LocalVoiceBackend; const effort = settings.reasoningEffort; setSettings({ ...settings, backend, reasoningEffort: backend === "ollama" && !["auto", "low", "medium", "high"].includes(String(effort)) || backend === "claude" && !["auto", "low", "medium", "high", "xhigh", "max"].includes(String(effort)) ? "auto" : effort }); setSettingsNotice(t("有未保存的修改。", "Unsaved changes.")); }}><option value="ollama">{t("本地兼容模型", "Local compatible model")}</option><option value="codex">{t("Codex（当前登录）", "Codex (signed in)")}</option><option value="claude">{t("Claude（本机登录）", "Claude (local login)")}</option></select></label>
+              {settings.backend === "ollama" ? <><label>{t("接口地址", "Endpoint URL")}<input aria-label={t("模型接口地址", "Model endpoint URL")} value={settings.localModelUrl ?? ""} onChange={(event) => { setSettings({ ...settings, localModelUrl: event.target.value }); setSettingsNotice(t("有未保存的修改。", "Unsaved changes.")); }} placeholder={DEFAULT_LOCAL_MODEL_URL} /></label><label>{t("模型名称", "Model name")}<input aria-label={t("本地模型名称", "Local model name")} value={settings.localModel ?? ""} onChange={(event) => { setSettings({ ...settings, localModel: event.target.value }); setSettingsNotice(t("有未保存的修改。", "Unsaved changes.")); }} placeholder={OLLAMA_DISCUSSION_MODEL} /></label></> : null}
+              {settings.backend === "codex" ? codexModelField : null}
+              {reasoningField}
+              <p>{settings.backend === "ollama" ? t("本机 Ollama 的自动档在语音通话中优先快速回答；需要深入分析时可选择更高档位。其他兼容服务按模型能力运行。", "Auto prioritizes fast replies for local Ollama during voice calls; choose a higher level for deeper analysis. Other compatible servers run according to model capability.") : settings.backend === "codex" ? t("仅显示所选 Codex 模型支持的档位；自动沿用当前档位，不支持时使用模型默认值。", "Shows only levels supported by the selected Codex model. Auto follows your current level or falls back to the model default.") : t("使用 Claude CLI 的思考深度。", "Uses Claude CLI's reasoning effort setting.")}</p>
+            </section>
             <section>
               <div className="local-voice-settings__heading"><h3>{t("语音输入", "Voice input")}</h3><span>{voiceInputStatus}</span></div>
               <div className="local-voice-recognition-model">
@@ -2237,18 +2543,14 @@ export function VoiceSidebar({ visible, language, source, openDocuments = emptyO
               <button className="local-voice-preview" type="button" disabled={talking || busy || !localVoiceReady} onClick={() => void previewVoice()}>{status === "speaking" ? t("正在试听", "Playing preview") : t("试听当前音色", "Preview current voice")}</button>
             </section>
             <section><h3>{t("文字兼容播放", "Text playback compatibility")}</h3><p>{t("用于文字回复和音色试听；麦克风通话不受影响。", "Used for text replies and voice previews; microphone calls are not affected.")}</p><label>{t("缓冲策略", "Buffer strategy")}<select value={settings.playback} onChange={(event) => { setSettings({ ...settings, playback: event.target.value as LocalVoicePlayback }); setSettingsNotice(t("有未保存的修改。", "Unsaved changes.")); }}><option value="realtime">{t("实时 · 首段到达即播放", "Realtime · Play as soon as first chunk arrives")}</option><option value="fast">{t("快速 · 约 2 秒起声", "Fast · ~2s start delay")}</option><option value="steady">{t("稳定 · 约 4 秒起声", "Steady · ~4s start delay")}</option></select></label></section>
-            </> : null}
             <section>
               <h3>{t("权限、跨会话授权与本地运行时", "Permissions, cross-session access, and local runtime")}</h3>
               <p>
                 Gemini Live {featureStatus(geminiLiveEnabled)} · {t("跨会话只读", "Cross-session reads")} {featureStatus(crossSessionReadEnabled)} · {t("动作写操作", "Write actions")} {featureStatus(writeActionsEnabled)}
               </p>
-              {onOpenVoiceSettings ? (
-                <button type="button" className="local-voice-back" onClick={() => onOpenVoiceSettings()}>
-                  {t("在插件中配置 →", "Configure in Plugins →")}
-                </button>
-              ) : <p>{t("设置 → 插件 → 语音助手", "Settings → Plugins → Voice Assistant")}</p>}
+              {pluginSettingsLink}
             </section>
+            </> : null}
           </div>
           <div className="local-voice-settings__footer"><span>{settingsNotice || t("保存后，下一轮回答使用新设置。", "After saving, the next reply uses the new settings.")}</span><button type="button" onClick={saveSettings}>{t("保存设置", "Save settings")}</button></div>
         </section>
@@ -2286,6 +2588,7 @@ function PhoneIcon(): React.JSX.Element { return <Icon><path d="M5 4h4l2 5-2.5 1
 function VoiceIcon(): React.JSX.Element { return <Icon><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></Icon>; }
 function LinkIcon(): React.JSX.Element { return <Icon><path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1-1"/></Icon>; }
 function ReturnIcon(): React.JSX.Element { return <Icon><path d="M7 17 17 7M8 7h9v9"/></Icon>; }
+function ShieldIcon(): React.JSX.Element { return <Icon><path d="M12 3 4 6v6c0 4 3 7 8 9 5-2 8-5 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></Icon>; }
 function MicIcon(): React.JSX.Element { return <Icon><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 10v2a6 6 0 0 0 12 0v-2M12 18v3"/></Icon>; }
 function ArrowIcon(): React.JSX.Element { return <Icon><path d="m7 11 5-5 5 5M12 6v12"/></Icon>; }
 function ChevronDownIcon(): React.JSX.Element { return <Icon><path d="m6 9 6 6 6-6"/></Icon>; }

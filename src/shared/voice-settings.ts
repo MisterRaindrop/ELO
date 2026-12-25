@@ -68,6 +68,15 @@ export function voiceEngineFromRealtimeFrontend(
   return fallback;
 }
 
+export type VoiceActionApprovalMode = "read-only" | "approve-each" | "auto-low-risk" | "full-auto";
+
+export const voiceActionApprovalModes: readonly VoiceActionApprovalMode[] = Object.freeze([
+  "read-only",
+  "approve-each",
+  "auto-low-risk",
+  "full-auto",
+]);
+
 export interface VoiceFeatureSettings {
   /** Text discussions remain available independently of realtime voice. */
   realtimeVoiceEnabled: boolean;
@@ -77,6 +86,8 @@ export interface VoiceFeatureSettings {
   geminiLiveEnabled: boolean;
   crossSessionReadEnabled: boolean;
   writeActionsEnabled: boolean;
+  /** Controls whether write/advance actions require per-action approval or auto-execute. */
+  actionApprovalMode: VoiceActionApprovalMode;
   localRuntimeAutoStart: boolean;
   providerCrossSessionConsent: Partial<Record<string, boolean>>;
 }
@@ -86,11 +97,18 @@ export const defaultVoiceFeatureSettings: Readonly<VoiceFeatureSettings> = Objec
   codexVoiceEnabled: true,
   localVoiceEnabled: true,
   nativeToolsWriteEnabled: false,
-  geminiLiveEnabled: false,
-  crossSessionReadEnabled: false,
-  writeActionsEnabled: false,
+  geminiLiveEnabled: true,
+  crossSessionReadEnabled: true,
+  writeActionsEnabled: true,
+  actionApprovalMode: "auto-low-risk",
   localRuntimeAutoStart: false,
-  providerCrossSessionConsent: Object.freeze({}),
+  providerCrossSessionConsent: Object.freeze({
+    "gemini-live": true,
+    "openai-api": true,
+    codex: true,
+    claude: true,
+    ollama: true,
+  }),
 });
 
 const booleanSettings = [
@@ -108,13 +126,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Accepts explicit booleans at the IPC and disk boundaries. */
+/** Accepts explicit booleans and valid approval modes at the IPC and disk boundaries. */
 export function parseVoiceFeatureSettingsPatch(value: unknown): Partial<VoiceFeatureSettings> {
   const patch: Partial<VoiceFeatureSettings> = {};
   if (!isRecord(value)) return patch;
 
   for (const key of booleanSettings) {
     if (Object.hasOwn(value, key) && typeof value[key] === "boolean") patch[key] = value[key];
+  }
+
+  if (Object.hasOwn(value, "actionApprovalMode") && typeof value.actionApprovalMode === "string"
+    && (voiceActionApprovalModes as readonly string[]).includes(value.actionApprovalMode)) {
+    patch.actionApprovalMode = value.actionApprovalMode as VoiceActionApprovalMode;
   }
 
   const consent = value.providerCrossSessionConsent;

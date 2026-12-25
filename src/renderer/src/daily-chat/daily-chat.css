@@ -1,9 +1,9 @@
 .daily-chat-sidebar {
   min-width: 0;
   flex: none;
-  padding: 3px 6px 5px;
-  color: var(--mac-text);
-  font: 12px var(--mac-font);
+  padding: 4px 0 8px;
+  color: var(--elo-fg, var(--mac-text));
+  font: 13.5px var(--mac-font);
 }
 
 .daily-chat-sidebar button,
@@ -43,8 +43,9 @@
 .daily-chat-sidebar .daily-chat-sidebar__heading {
   height: 26px;
   gap: 4px;
-  margin-top: 8px;
-  color: var(--mac-tertiary);
+  margin-top: 10px;
+  padding: 0 10px;
+  color: var(--elo-muted, var(--mac-tertiary));
   font-size: 12px;
   font-weight: 500;
 }
@@ -78,13 +79,14 @@
 
 .daily-chat-sidebar__row {
   content-visibility: auto;
-  contain-intrinsic-block-size: auto 30px;
+  contain-intrinsic-block-size: auto 34px;
   display: flex;
   min-width: 0;
-  height: 30px;
+  min-height: 34px;
   align-items: center;
-  padding: 0 8px;
+  padding: 0 10px;
   border-radius: 8px;
+  transition: background-color 120ms var(--ease-out);
 }
 
 .daily-chat-sidebar button.daily-chat-sidebar__open {
@@ -94,7 +96,7 @@
   align-items: center;
   gap: 8px;
   padding: 0;
-  font-size: 13px;
+  font-size: 13.5px;
   text-align: start;
 }
 
@@ -172,49 +174,127 @@
   padding: 2px 5px;
 }
 
+/* The conversation menu is portalled to <body>, outside .daily-chat, so it reads global tokens
+   only. It stays on --mac-menu and --mac-text because a skin hands it those two inline. Its shape
+   follows the Work popovers: an 18px surface, a 6px inset and 12px rows, so the radii stay
+   concentric. */
 .daily-chat-menu {
   position: fixed;
   z-index: 65;
   display: grid;
-  width: min(204px, calc(100vw - 16px));
+  width: min(224px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
-  gap: 1px;
-  padding: 5px;
+  gap: 2px;
+  padding: 6px;
   overflow-y: auto;
-  border: 1px solid var(--mac-separator);
-  border-radius: var(--mac-radius-lg);
+  border: 0;
+  border-radius: 18px;
   color: var(--mac-text);
   background: var(--mac-menu);
-  box-shadow: var(--mac-shadow-popover);
-  font: 12.5px var(--mac-font);
+  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
+  -webkit-backdrop-filter: blur(22px);
+  backdrop-filter: blur(22px);
+  font: 13px var(--mac-font);
+  animation: daily-chat-pop-in 130ms var(--ease-out);
 }
 
 .daily-chat-menu button {
-  min-height: 29px;
-  padding: 5px 8px;
+  min-height: 34px;
+  padding: 6px 11px;
+  border-radius: 12px;
   text-align: start;
+  transition: background-color 110ms var(--ease-out);
 }
 
 .daily-chat-menu .daily-chat-menu__danger,
 .daily-chat__error { color: var(--mac-danger-text, var(--mac-danger)); }
+
+.daily-chat-menu .daily-chat-menu__danger:hover { background: var(--mac-danger-soft); }
+
+/* The menu and the model panel are both placed from their measured size, which a scale would
+   shrink on the first frame. They fade and rise instead. */
+@keyframes daily-chat-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
 
 .hub-layout > .daily-chat {
   grid-row: 1;
   grid-column: 3;
 }
 
+/*
+ * The soft geometry of the Work composer (new-session.css, .new-session--composer), whose scope
+ * does not reach this pane, so the recipes are declared again under the same names: one
+ * continuous-curve card, a circle to send, capsules for triggers, 18px popovers with 12px rows.
+ *
+ * The card's edge is a hairline mixed from the foreground colour, so it follows the theme and any
+ * skin, over layered ambient shadows that differ between the dark default and
+ * [data-theme="light"]. A resting recipe and its focused twin keep the same layers in the same
+ * order, so the change animates layer by layer instead of snapping.
+ */
 .daily-chat {
+  --fc-ink: var(--elo-fg, var(--mac-text));
+  --fc-ink-hover: var(--mac-primary-hover, var(--fc-ink));
+  --fc-on-ink: var(--elo-bg, var(--mac-on-primary));
+  --fc-warm: var(--elo-terracotta, #d97757);
+  --fc-ring: color-mix(in srgb, var(--fc-ink) 9.5%, transparent);
+  --fc-ring-focus: color-mix(in srgb, color-mix(in srgb, var(--fc-warm) 35%, var(--fc-ink)) 13%, transparent);
+  --fc-halo: color-mix(in srgb, var(--fc-warm) 15%, transparent);
+  --fc-card-shadow:
+    0 0 0 0 transparent,
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 1px 2px rgba(0, 0, 0, 0.26),
+    0 10px 28px -10px rgba(0, 0, 0, 0.5),
+    0 28px 56px -24px rgba(0, 0, 0, 0.46);
+  --fc-card-shadow-focus:
+    0 0 20px 1px var(--fc-halo),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 2px 4px rgba(0, 0, 0, 0.3),
+    0 14px 34px -10px rgba(0, 0, 0, 0.58),
+    0 34px 68px -26px rgba(0, 0, 0, 0.54);
+  --fc-send-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.36),
+    0 4px 12px -3px rgba(0, 0, 0, 0.5);
+  --fc-send-shadow-hover:
+    0 2px 4px rgba(0, 0, 0, 0.38),
+    0 8px 18px -4px rgba(0, 0, 0, 0.58);
   display: flex;
   min-width: 0;
   min-height: 0;
   flex-direction: column;
   overflow: hidden;
   color: var(--mac-text);
-  background: var(--mac-window);
+  background: var(--elo-bg, var(--mac-window));
+}
+
+[data-theme="light"] .daily-chat {
+  --fc-ring: color-mix(in srgb, var(--fc-ink) 7.5%, transparent);
+  --fc-ring-focus: color-mix(in srgb, color-mix(in srgb, var(--fc-warm) 35%, var(--fc-ink)) 10.5%, transparent);
+  --fc-halo: color-mix(in srgb, var(--fc-warm) 14%, transparent);
+  --fc-card-shadow:
+    0 0 0 0 transparent,
+    0 1px 2px rgba(20, 20, 19, 0.025),
+    0 8px 24px -8px rgba(20, 20, 19, 0.07),
+    0 24px 48px -20px rgba(20, 20, 19, 0.06);
+  --fc-card-shadow-focus:
+    0 0 16px 1px var(--fc-halo),
+    0 2px 4px rgba(20, 20, 19, 0.03),
+    0 12px 30px -10px rgba(20, 20, 19, 0.1),
+    0 30px 60px -22px rgba(20, 20, 19, 0.09);
+  --fc-send-shadow:
+    0 1px 2px rgba(20, 20, 19, 0.16),
+    0 4px 10px -3px rgba(20, 20, 19, 0.26);
+  --fc-send-shadow-hover:
+    0 2px 4px rgba(20, 20, 19, 0.18),
+    0 8px 16px -4px rgba(20, 20, 19, 0.32);
 }
 
 .daily-chat[hidden] { display: none; }
 
+/* A skin colours the pane through the --mac-* names; the --elo-* ones this file reads follow. */
 .hub-layout[data-skin] .daily-chat {
   --mac-window: var(--skin-base);
   --mac-elevated: var(--skin-card);
@@ -224,20 +304,42 @@
   --mac-tertiary: var(--skin-muted);
   --mac-field-border: var(--skin-border);
   --mac-separator: var(--skin-border);
+  --elo-bg: var(--skin-base);
+  --elo-menu: var(--skin-card);
+  --elo-secondary: var(--skin-muted);
 }
 
 .daily-chat > .chat-view { flex: 1; }
 
 .daily-chat .daily-chat__header {
   display: flex;
-  min-height: 42px;
+  min-height: var(--elo-topbar-height, 46px);
   flex: none;
   align-items: center;
   gap: 8px;
-  padding-inline: 10px;
-  border-bottom: 1px solid var(--mac-separator);
-  background: var(--mac-window);
+  padding-inline: 16px;
+  border-bottom: 1px solid transparent;
+  background: var(--elo-bg, var(--mac-window));
   -webkit-app-region: drag;
+}
+
+/* The draft page rests where the Work composer does: the larger bottom inset lifts the block above
+   the pane's centre, where it reads as centred. `safe` lets a draft taller than the pane start at
+   the top, so its heading stays within reach. */
+.daily-chat .new-session__page {
+  justify-content: safe center;
+  padding: 20px 28px clamp(56px, 11vh, 116px);
+}
+
+.daily-chat .new-session__heading {
+  display: block;
+  color: var(--elo-fg, var(--mac-text));
+  font-family: var(--elo-font-serif, "New York", "Iowan Old Style", "Songti SC", Georgia, serif);
+  font-size: 29px;
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  line-height: 1.28;
+  text-wrap: balance;
 }
 
 .hub-layout--sidebar-hidden .daily-chat .daily-chat__header { padding-left: 84px; }
@@ -294,12 +396,14 @@
 .daily-chat__targets button { padding: 0; color: var(--mac-accent-text); }
 .daily-chat__targets button:hover { text-decoration: underline; }
 .daily-chat__notice { padding-inline: 12px; }
-.daily-chat__recovery { padding: 0 12px 8px; text-align: end; }
+/* The dismiss button lines up with the dock's card above it and shares its capsule shape. */
+.daily-chat__recovery { padding: 0 clamp(20px, 3vw, 48px) 10px; text-align: end; }
+.daily-chat__recovery .daily-chat-button { padding-inline: 12px; border-radius: 999px; }
 
 .daily-chat-draft__content {
   container-type: inline-size;
   anchor-scope: all;
-  width: min(780px, 100%);
+  width: min(660px, 100%);
 }
 
 .daily-chat-draft__composer {
@@ -307,61 +411,263 @@
   anchor-name: --daily-chat-composer;
 }
 
+/* One card for the draft page and the conversation dock. Its edge is a hairline border that the
+   page shows through, because the fill stops at the padding box: it reads as the Work card's ring,
+   stays an edge in forced-colours modes, and is the border a focused card warms. */
 .daily-chat :is(.chat-composer, .daily-chat-draft__composer) {
-  border: 1px solid var(--mac-separator-strong, var(--mac-field-border));
-  border-radius: 18px;
-  background: var(--mac-card);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  border: 1px solid var(--fc-ring);
+  border-radius: 26px;
+  background: var(--elo-card, var(--mac-card));
+  background-clip: padding-box;
+  box-shadow: var(--fc-card-shadow);
+  transition: border-color 220ms var(--ease-out), box-shadow 220ms var(--ease-out);
+}
+
+/* Where the engine draws superellipse corners, trade the circular arc for a continuous curve.
+   A superellipse hugs its corner more tightly than an arc of the same radius, so the radius grows
+   by about 1.5x to keep the arc's depth: 40px here reads as the 26px arc above. */
+@supports (corner-shape: superellipse(1.7)) {
+  .daily-chat :is(.chat-composer, .daily-chat-draft__composer) {
+    border-radius: 40px;
+    corner-shape: superellipse(1.7);
+  }
 }
 
 .hub-layout[data-skin] .daily-chat :is(.chat-composer, .daily-chat-draft__composer) { --mac-card: var(--skin-card); }
 
+/* 匹配终端外观 paints the conversation from the terminal's palette, which need not share the app
+   theme's polarity. There the card takes its edge, text and send colours from that palette, over
+   shadows light enough to sit on either polarity. */
 .daily-chat :where(.chat-view[data-matching-terminal]) .chat-composer {
-  border-color: var(--chat-border);
-  background: color-mix(in srgb, var(--chat-text) 3%, var(--chat-canvas));
+  --fc-ink: var(--chat-text);
+  --fc-ink-hover: color-mix(in srgb, var(--chat-text) 86%, var(--chat-canvas));
+  --fc-on-ink: var(--chat-canvas);
+  --fc-ring: var(--chat-border);
+  --fc-ring-focus: color-mix(in srgb, var(--fc-warm) 28%, color-mix(in srgb, var(--chat-text) 26%, var(--chat-canvas)));
+  --fc-card-shadow:
+    0 0 0 0 transparent,
+    0 1px 2px rgb(0 0 0 / 6%),
+    0 12px 32px -12px rgb(0 0 0 / 20%);
+  --fc-card-shadow-focus:
+    0 0 18px 1px var(--fc-halo),
+    0 2px 4px rgb(0 0 0 / 8%),
+    0 16px 38px -12px rgb(0 0 0 / 26%);
+  --fc-send-shadow:
+    0 1px 2px rgb(0 0 0 / 18%),
+    0 4px 10px -3px rgb(0 0 0 / 28%);
+  --fc-send-shadow-hover:
+    0 2px 4px rgb(0 0 0 / 20%),
+    0 8px 16px -4px rgb(0 0 0 / 34%);
+  color: var(--chat-text);
+  background-color: color-mix(in srgb, var(--chat-text) 3%, var(--chat-canvas));
 }
 
+.daily-chat :where(.chat-view[data-matching-terminal]) .chat-composer > textarea::placeholder { color: var(--chat-fainter); }
+
+/* A focused card warms its hairline, gains a soft halo and lifts a touch; never an accent rim. */
 .daily-chat .chat-composer:focus-within,
 .daily-chat .new-session__composer:focus-within {
-  border-color: color-mix(in srgb, var(--mac-accent) 65%, var(--mac-field-border));
+  border-color: var(--fc-ring-focus);
+  box-shadow: var(--fc-card-shadow-focus);
 }
 
-.daily-chat .chat-composer {
-  grid-template-columns: minmax(0, 1fr);
-  container-type: inline-size;
+/* The draft card's padding is the text inset. The toolbar reaches out of it, so the send circle
+   rests 14px from the right and bottom edges, as in the Work card. */
+.daily-chat-draft__content > .daily-chat-draft__composer {
+  width: 100%;
+  margin-top: 26px;
+  padding: 20px 22px 14px;
 }
-
-.daily-chat .chat-composer textarea { padding-inline: 16px; }
-
-.daily-chat .chat-composer__bar {
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  padding: 4px 10px 9px 16px;
-}
-
-.daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop) {
-  width: 34px;
-  height: 34px;
-}
-
-.daily-chat .chat-composer__bar .new-session__agent { color: var(--chat-text); }
-.daily-chat .chat-composer__bar .new-session__muted { color: var(--chat-fainter); }
 
 .new-session__composer.daily-chat-draft__composer > textarea {
   field-sizing: content;
   height: auto;
-  min-height: 72px;
+  min-height: 78px;
   max-height: 40vh;
   box-shadow: none;
+  line-height: 1.55;
 }
 
-.daily-chat-draft__toolbar { justify-content: flex-end; }
+.new-session__composer.daily-chat-draft__composer > textarea::placeholder {
+  color: var(--elo-muted, var(--mac-tertiary));
+  opacity: 0.85;
+}
 
-.daily-chat-draft__toolbar .new-session__send {
+.daily-chat-draft__composer > .daily-chat-draft__toolbar {
+  justify-content: flex-end;
+  gap: 4px;
+  margin: 18px -8px 0 -6px;
+}
+
+.daily-chat-draft__composer > .daily-chat__error {
+  margin: 10px 0 2px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--mac-danger-soft);
+}
+
+/* The dock card keeps one 14px inset for everything it holds. The message box adds the rest of the
+   text inset, and the bar sits flush, which puts its controls where the draft card has them. */
+.daily-chat .chat-composer {
+  grid-template-columns: minmax(0, 1fr);
+  container-type: inline-size;
+  padding: 12px 14px 14px;
+}
+
+.daily-chat .chat-composer > textarea {
+  min-height: 30px;
+  padding: 4px 8px;
+}
+
+.daily-chat .chat-composer :is(.chat-citations, .chat-composer__snapshots, .chat-composer__images-wrap) { padding: 4px 8px 6px; }
+.daily-chat .chat-composer__image { border-radius: 12px; }
+
+.daily-chat .chat-composer__bar {
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 6px 0 0 2px;
+}
+
+/* The line above the dock card starts where the card's text does. */
+.daily-chat .chat-view__status { padding-inline: 23px; }
+
+/*
+ * The send circle, and the dock's stop circle beside it. Crisp ink that lifts a touch on hover and
+ * settles on press, so it reads as a button rather than a stamp. Elevation and the keyboard focus
+ * ring are separate shadow layers: a state swaps one without dropping the other.
+ */
+.daily-chat-draft__toolbar .new-session__send,
+.daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop) {
+  --send-elevation: var(--fc-send-shadow);
+  --send-ring: 0 0 0 0 transparent;
   width: 34px;
   height: 34px;
   flex: none;
+  margin-left: 2px;
+  border-radius: 999px;
+  box-shadow: var(--send-ring), var(--send-elevation);
+  cursor: pointer;
+  transition:
+    transform var(--dur-press, 160ms) var(--ease-out),
+    box-shadow var(--dur-press, 160ms) var(--ease-out),
+    background-color 130ms var(--ease-out),
+    opacity 130ms var(--ease-out);
+}
+
+.daily-chat-draft__toolbar .new-session__send,
+.daily-chat .chat-composer__bar .chat-composer__send {
+  color: var(--fc-on-ink);
+  background: var(--fc-ink);
+}
+
+/* A bolder arrow than a line icon: it has to carry a filled circle. */
+.daily-chat-draft__toolbar .new-session__send > svg,
+.daily-chat .chat-composer__bar .chat-composer__send > .bot-symbol {
+  width: 18px;
+  height: 18px;
+  stroke-width: 2;
+}
+
+.daily-chat-draft__toolbar .new-session__send:hover:not(:disabled),
+.daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop):hover:not(:disabled) {
+  --send-elevation: var(--fc-send-shadow-hover);
+  transform: scale(1.04);
+}
+
+.daily-chat-draft__toolbar .new-session__send:hover:not(:disabled),
+.daily-chat .chat-composer__bar .chat-composer__send:hover:not(:disabled) {
+  background: var(--fc-ink-hover);
+}
+
+.daily-chat-draft__toolbar .new-session__send:active:not(:disabled),
+.daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop):active:not(:disabled) {
+  --send-elevation: var(--fc-send-shadow);
+  transform: scale(0.96);
+  transition-duration: 90ms;
+}
+
+.daily-chat-draft__toolbar .new-session__send:focus-visible,
+.daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop):focus-visible {
+  --send-ring: var(--mac-focus-ring);
+  outline: none;
+  box-shadow: var(--send-ring), var(--send-elevation);
+}
+
+.daily-chat .chat-composer__bar .chat-composer__stop:focus-visible {
+  --send-ring: 0 0 0 3px color-mix(in srgb, var(--mac-danger) 34%, transparent);
+}
+
+.daily-chat-draft__toolbar .new-session__send:disabled,
+.daily-chat .chat-composer__bar .chat-composer__send:disabled {
+  opacity: 0.32;
+  box-shadow: none;
+  cursor: default;
+}
+
+/* Sending is work in progress, not an unavailable button. */
+.daily-chat-draft__toolbar .new-session__send[aria-busy="true"]:disabled { opacity: 0.6; }
+
+/* One keyboard focus ring in the dock's bar, the pane's own, instead of that and an outline. */
+.daily-chat .chat-composer__bar button:focus-visible { outline: none; }
+
+/* The dock's attach button is the Work card's icon button: a 32px circle, quiet until hovered. */
+.daily-chat .chat-composer__bar .chat-control-attach {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  color: color-mix(in srgb, var(--chat-text) 80%, var(--chat-canvas));
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+/*
+ * Capsule triggers: the model picker in either composer and the options under the draft card.
+ * Quiet at rest, full ink on hover and while their popover is open.
+ */
+.daily-chat .new-session__agent,
+.daily-chat-draft__options .new-session__option {
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-weight: 450;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.daily-chat .new-session__agent {
+  color: var(--elo-secondary, var(--mac-secondary));
+  font-size: 13px;
+}
+
+.daily-chat-draft__options .new-session__option {
+  color: var(--elo-muted, var(--mac-secondary));
+  font-size: 12.5px;
+}
+
+.daily-chat .new-session__agent:is(:hover, [aria-expanded="true"]):not(:disabled) {
+  color: var(--fc-ink);
+  background: var(--elo-hover, var(--mac-hover));
+}
+
+.daily-chat :is(.new-session__agent, .daily-chat-draft__options .new-session__option):active:not(:disabled) {
+  background: var(--elo-active, var(--mac-control-hover));
+}
+
+/* In the dock the bar's controls take the transcript's own colours, so 对比度 and 匹配终端外观
+   carry into them. */
+.daily-chat .chat-composer__bar .new-session__agent { color: color-mix(in srgb, var(--chat-text) 80%, var(--chat-canvas)); }
+.daily-chat .chat-composer__bar .new-session__mark { color: inherit; }
+.daily-chat .chat-composer__bar :is(.new-session__muted, .daily-chat-model-picker__trigger-account) { color: var(--chat-fainter); }
+
+.daily-chat .chat-composer__bar :is(.new-session__agent, .chat-control-attach):is(:hover, [aria-expanded="true"]):not(:disabled) {
+  color: var(--chat-text);
+  background: var(--chat-hover);
+}
+
+.daily-chat .chat-composer__bar :is(.new-session__agent, .chat-control-attach):active:not(:disabled) {
+  background: color-mix(in srgb, var(--chat-text) 9%, transparent);
 }
 
 .daily-chat-draft__send-status {
@@ -373,9 +679,12 @@
   white-space: nowrap;
 }
 
-.daily-chat-draft__options {
-  gap: 2px 8px;
-  min-height: 44px;
+/* The quiet strip under the draft card: 10px in from the card's edges, close beneath it. */
+.daily-chat .daily-chat-draft__options {
+  gap: 4px 8px;
+  width: 100%;
+  min-height: 0;
+  padding: 10px 10px 0;
 }
 
 .daily-chat-draft__meta {
@@ -385,7 +694,7 @@
   align-items: center;
   gap: 6px;
   padding-inline: 8px;
-  color: var(--mac-tertiary);
+  color: var(--elo-muted, var(--mac-tertiary));
   font-size: 12.5px;
 }
 
@@ -400,9 +709,9 @@
 
 .daily-chat-draft__shortcut {
   margin-inline-start: auto;
-  padding-inline: 4px;
-  color: var(--mac-tertiary);
-  font-size: 12px;
+  color: var(--elo-muted, var(--mac-tertiary));
+  font-size: 11.5px;
+  opacity: 0.65;
   text-align: end;
   white-space: nowrap;
 }
@@ -423,8 +732,9 @@
 .daily-chat-button:disabled { opacity: .48; cursor: default; }
 
 .daily-chat-button:not(:disabled):hover,
-.daily-chat-menu button:hover,
 .daily-chat .daily-chat__title:hover { background: var(--mac-control-hover); }
+
+.daily-chat-menu button:hover { background: var(--elo-hover, var(--mac-hover)); }
 
 .daily-chat-button--primary:not(:disabled):hover { background: var(--mac-primary-hover); }
 
@@ -433,9 +743,9 @@
 .daily-chat-draft__images {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
   max-height: 152px;
-  margin-bottom: 6px;
+  margin-bottom: 10px;
   overflow: auto;
   overscroll-behavior: contain;
 }
@@ -445,11 +755,13 @@
   display: block;
   width: 56px;
   height: 56px;
-  border-radius: var(--mac-radius);
+  border-radius: 12px;
   background: var(--mac-control);
 }
 
+/* A block, so no line gap hangs under the image and leaves the strip a few pixels to scroll. */
 .daily-chat-draft__image img {
+  display: block;
   width: 100%;
   height: 100%;
   border-radius: inherit;
@@ -484,20 +796,75 @@
 .daily-chat-popover--permission > button { anchor-name: --daily-chat-permission-trigger; }
 .daily-chat-popover > button > svg { flex: none; color: var(--mac-tertiary); }
 .daily-chat-popover > button > .new-session__muted { flex: none; white-space: nowrap; }
-.daily-chat-popover > button:disabled { opacity: 0.5; background: transparent; }
+.daily-chat-popover > button:disabled { opacity: 0.5; background: transparent; cursor: default; }
+
+/* The picker's trigger is also mounted outside this pane (the floating chat), which keeps the
+   rules above as they are. In the pane the capsule is tuned: :where() keeps these at the
+   specificity of the rules above, so the dock's own colours still win. */
+:where(.daily-chat) .daily-chat-popover > button > svg { color: inherit; }
+/* The chevron gives up part of its own side bearing, so the capsule's two ends weigh the same. */
+:where(.daily-chat) .daily-chat-popover > button > svg:last-child { margin-inline: -1px -2px; opacity: 0.58; }
+
+/* A default model is named 「Antigravity（默认）」. A full-width bracket carries half an em of blank,
+   which left a hole before the next segment; its half-width form closes it. */
+:where(.daily-chat) .daily-chat-popover > button > .daily-chat-model-picker__label { font-feature-settings: "halt"; }
+
+/* The account and the effort trail the model name in one quieter voice at one size. */
+:where(.daily-chat) .daily-chat-popover > button > :is(.new-session__muted, .daily-chat-model-picker__trigger-account) {
+  color: var(--elo-muted, var(--mac-tertiary));
+  font-size: inherit;
+}
+
 .daily-chat-popover > .new-session__option[aria-expanded="true"] {
   color: var(--mac-text);
   background: var(--mac-hover, var(--mac-control-hover));
 }
 
+/* The popovers join the Work family: an 18px frosted surface, a 6px inset and 12px rows. A panel
+   is its own themed surface and is also mounted outside this pane (the floating chat), so it
+   declares the tokens its contents read: the theme's ink, taken back from a terminal-matched dock
+   card, the warm accent, and a recessed well. On dark surfaces a field or a slider track sits
+   darker than the menu around it. */
 .new-session__menu.daily-chat-popover__panel {
+  --fc-ink: var(--elo-fg, var(--mac-text));
+  --fc-warm: var(--elo-terracotta, #d97757);
+  --fc-well: rgba(0, 0, 0, 0.26);
   top: calc(100% + 6px);
   min-width: 0;
   max-width: 100%;
   max-height: min(440px, 45dvh);
   margin: 0;
+  padding: 6px;
   border: 0;
+  border-radius: 18px;
+  background: var(--elo-menu, var(--mac-menu));
+  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
+  -webkit-backdrop-filter: blur(22px);
+  backdrop-filter: blur(22px);
+  font-size: 13px;
+  animation: daily-chat-pop-in 130ms var(--ease-out);
 }
+
+[data-theme="light"] .new-session__menu.daily-chat-popover__panel { --fc-well: var(--elo-elevated, var(--mac-control)); }
+
+/* 28px reads as the 18px arc above, by the same ratio as the card's 40px for 26px. */
+@supports (corner-shape: superellipse(1.7)) {
+  .new-session__menu.daily-chat-popover__panel,
+  .daily-chat-menu {
+    border-radius: 28px;
+    corner-shape: superellipse(1.7);
+  }
+}
+
+.daily-chat-popover__panel .new-session__item {
+  min-height: 36px;
+  gap: 10px;
+  padding: 7px 11px;
+  border-radius: 12px;
+  font-size: 13px;
+}
+
+.daily-chat-popover__panel .new-session__item small { font-size: 11.5px; }
 
 .daily-chat-popover .daily-chat-popover__panel--models {
   right: 0;
@@ -591,8 +958,18 @@
 
 .daily-chat-popover__panel--permission .new-session__item small { overflow-wrap: anywhere; }
 
+/* Anyone who asks the system for less motion keeps the colour and shadow feedback, not the
+   scale, the rise or the spin. */
 @media (prefers-reduced-motion: reduce) {
   .daily-chat-draft .new-session__spinner { animation: none; }
+
+  .daily-chat-menu,
+  .new-session__menu.daily-chat-popover__panel { animation: none; }
+
+  .daily-chat-draft__toolbar .new-session__send:is(:hover, :active):not(:disabled),
+  .daily-chat .chat-composer__bar :is(.chat-composer__send, .chat-composer__stop):is(:hover, :active):not(:disabled) {
+    transform: none;
+  }
 }
 
 .daily-chat-promote__backdrop {

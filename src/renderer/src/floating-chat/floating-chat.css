@@ -1,0 +1,309 @@
+/*
+ * ELO v6 Global Free-Floating Chat Window (⌘; / ⌥Space)
+ * True viewport-level portal glass surface: draggable header, free E/S/SE resize,
+ * double-click expand/restore, dual-layer composer with model + effort + circular ↑ send.
+ */
+
+.floating-chat {
+  position: fixed;
+  z-index: 75;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  background: var(--elo-float-bg);
+  box-shadow: var(--elo-float-shadow);
+  backdrop-filter: blur(24px) saturate(1.25);
+  -webkit-backdrop-filter: blur(24px) saturate(1.25);
+  color: var(--elo-fg);
+  overflow: visible;
+  animation: elo-pop-in 150ms var(--ease-out);
+}
+
+.floating-chat--dragging,
+.floating-chat--resizing {
+  user-select: none;
+  transition: none;
+}
+
+/* Draggable Header: ⠿ Chat + [ + | ⤢ | ✕ ] */
+.floating-chat__header {
+  height: 40px;
+  padding: 0 12px 0 14px;
+  border-bottom: 1px solid var(--elo-border);
+  border-radius: 16px 16px 0 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+  cursor: grab;
+  user-select: none;
+}
+
+.floating-chat--dragging .floating-chat__header {
+  cursor: grabbing;
+}
+
+.floating-chat__title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.floating-chat__grip {
+  color: var(--elo-muted);
+  opacity: 0.72;
+  flex: 0 0 auto;
+}
+
+.floating-chat__title {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--elo-fg);
+}
+
+.floating-chat__context-pill {
+  max-width: 170px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--elo-hover);
+  color: var(--elo-muted);
+  font-family: var(--mac-mono);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.floating-chat__actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.floating-chat__icon-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--elo-muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.floating-chat__icon-btn:hover {
+  background: var(--elo-hover);
+  color: var(--elo-fg);
+}
+
+.floating-chat__icon-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+/* Message stream */
+.floating-chat__messages {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.floating-chat__messages::-webkit-scrollbar {
+  width: 5px;
+}
+
+.floating-chat__messages::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.24);
+  border-radius: 999px;
+}
+
+.floating-chat__empty {
+  color: var(--elo-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.floating-chat__empty-hint {
+  opacity: 0.78;
+}
+
+.floating-chat__msg--user {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.floating-chat__bubble-user {
+  max-width: 86%;
+  padding: 7px 12px;
+  border-radius: 14px 14px 4px 14px;
+  background: var(--elo-elevated);
+  color: var(--elo-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.floating-chat__msg--assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.floating-chat__msg-meta {
+  font-family: var(--mac-mono);
+  font-size: 10.5px;
+  color: var(--elo-muted);
+}
+
+.floating-chat__bubble-assistant {
+  color: var(--elo-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.floating-chat__error {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+  font-size: 11.5px;
+}
+
+/* Dual-layer composer card */
+.floating-chat__composer-wrap {
+  padding: 6px 10px 10px;
+  flex: 0 0 auto;
+  position: relative;
+}
+
+.floating-chat__composer {
+  border-radius: 13px;
+  background: var(--elo-elevated);
+  border: 1px solid var(--elo-card-border);
+  padding: 10px 11px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+}
+
+.floating-chat__composer:focus-within {
+  border-color: var(--elo-border-strong);
+  box-shadow: 0 0 0 1px var(--elo-border);
+}
+
+.floating-chat__input {
+  width: 100%;
+  min-height: 38px;
+  max-height: 132px;
+  padding: 0;
+  border: 0;
+  resize: none;
+  background: transparent;
+  color: var(--elo-fg);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.floating-chat__input::placeholder {
+  color: var(--elo-muted);
+}
+
+.floating-chat__input:focus {
+  outline: none;
+}
+
+.floating-chat__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.floating-chat__pickers {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.floating-chat__send {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--elo-fg);
+  color: var(--elo-bg);
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: opacity 130ms var(--ease-out), transform 130ms var(--ease-out);
+}
+
+.floating-chat__send:hover:not(:disabled) {
+  opacity: 0.9;
+  transform: translateY(-0.5px);
+}
+
+.floating-chat__send:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* Free resize handles: right (e), bottom (s), corner (se) */
+.floating-chat__resize-e {
+  position: absolute;
+  top: 12px;
+  bottom: 16px;
+  right: -4px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.floating-chat__resize-s {
+  position: absolute;
+  left: 12px;
+  right: 16px;
+  bottom: -4px;
+  height: 8px;
+  cursor: ns-resize;
+}
+
+.floating-chat__resize-se {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  display: grid;
+  place-items: center;
+  color: var(--elo-muted);
+  opacity: 0.52;
+  transition: opacity 130ms var(--ease-out);
+}
+
+.floating-chat__resize-se:hover {
+  opacity: 1;
+}

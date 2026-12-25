@@ -88,7 +88,8 @@ export class VoiceFeatureSettingsStore extends EventEmitter<{ change: [settings:
   }
 
   async canUseWriteActions(): Promise<boolean> {
-    return (await this.get()).writeActionsEnabled;
+    const settings = await this.get();
+    return settings.writeActionsEnabled && settings.actionApprovalMode !== "read-only";
   }
 
   private exclusive<T>(operation: () => Promise<T>): Promise<T> {

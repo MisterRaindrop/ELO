@@ -25,7 +25,7 @@ interface SessionSender {
 
 interface BridgeOptions {
   contextBroker: Pick<ContextBroker, "query">;
-  actionBroker?: Pick<ActionBroker, "proposerFor">;
+  actionBroker?: Pick<ActionBroker, "proposerFor"> & Partial<Pick<ActionBroker, "getReceipt">>;
   clientOptions?: Omit<GeminiLiveClientOptions, "config" | "onEvent" | "onToolCall">;
   createClient?: (options: GeminiLiveClientOptions) => Pick<GeminiLiveClient, "start" | "close" | "sendAudio">;
 }
@@ -37,6 +37,8 @@ interface StartOptions {
   config?: Omit<GeminiLiveConfig, "functionDeclarations">;
   /** Supply only after an approval surface has been bound to this session. */
   actionSourceAttribution?: readonly ActionSourceAttribution[];
+  /** Expose L3 cross-session dispatch actions (send_to_session, send_to_bot, reply_bot_question). */
+  enableL3Actions?: boolean;
 }
 
 interface PortStats {
@@ -90,7 +92,7 @@ const contextDeclarations: GeminiLiveFunctionDeclaration[] = Object.entries(cont
     additionalProperties: false, ...(required && { required }),
   } };
 });
-const actionDeclaration: GeminiLiveFunctionDeclaration = {
+const l2ActionDeclaration: GeminiLiveFunctionDeclaration = {
   name: "propose_action",
   description: "Create a pending proposal for user approval. Supply a title for create_task and a stage for update_task_stage.",
   parametersJsonSchema: {
@@ -106,8 +108,25 @@ const actionDeclaration: GeminiLiveFunctionDeclaration = {
   },
 };
 
-function proposalIntent(args: Record<string, unknown>): ActionIntent | undefined {
-  const { action, targetId, title, description, stage, priority } = args;
+const fullActionDeclaration: GeminiLiveFunctionDeclaration = {
+  name: "propose_action",
+  description: "Propose a workspace or cross-session action (executes immediately when auto-approval permits, otherwise awaits user confirmation). Use board ID 'board' for create_task, task ID for update_task_stage, session ID for send_to_session, Bot conversation ID for send_to_bot, or execution ID for reply_bot_question.",
+  parametersJsonSchema: {
+    type: "object", additionalProperties: false, required: ["action", "targetId"],
+    properties: {
+      action: { type: "string", enum: ["create_task", "update_task_stage", "send_to_session", "send_to_bot", "reply_bot_question"] },
+      targetId: { ...refPart, description: "Target ID: 'board' for create_task, task ID for update_task_stage, session ID for send_to_session, Bot conversation ID for send_to_bot, execution ID for reply_bot_question." },
+      title: { type: "string", minLength: 1, maxLength: 500 },
+      description: { type: "string", maxLength: 16_000 },
+      stage: refPart,
+      priority: { type: "string", enum: ["low", "medium", "high"] },
+      text: { type: "string", minLength: 1, maxLength: 16_000, description: "Message or instruction text for send_to_session, send_to_bot, or reply_bot_question." },
+    },
+  },
+};
+
+function proposalIntent(args: Record<string, unknown>, allowL3 = false): ActionIntent | undefined {
+  const { action, targetId, title, description, stage, priority, text } = args;
   if (typeof targetId !== "string") return;
   if (action === "update_task_stage" && typeof stage === "string") {
     return { action, target: { kind: "task", id: targetId }, params: { stage } };
@@ -117,6 +136,11 @@ function proposalIntent(args: Record<string, unknown>): ActionIntent | undefined
     && (stage === undefined || typeof stage === "string")
     && (priority === undefined || priority === "low" || priority === "medium" || priority === "high")) {
     return { action, target: { kind: "board", id: targetId }, params: { title, description, stage, priority } };
+  }
+  if (allowL3 && typeof text === "string" && text.trim()) {
+    if (action === "send_to_session") return { action, target: { kind: "session", id: targetId }, params: { text } };
+    if (action === "send_to_bot") return { action, target: { kind: "bot", id: targetId }, params: { text } };
+    if (action === "reply_bot_question") return { action, target: { kind: "bot_question", id: targetId }, params: { text } };
   }
 }
 
@@ -164,7 +188,7 @@ export class GeminiLiveSessionBridge {
     for (const session of this.sessions.values()) session.close();
   }
 
-  start({ sender, port, principal, config, actionSourceAttribution }: StartOptions): BridgeSession {
+  start({ sender, port, principal, config, actionSourceAttribution, enableL3Actions = false }: StartOptions): BridgeSession {
     if (sender.isDestroyed()) {
       port.close();
       throw new Error("Gemini Live 窗口已关闭。");
@@ -263,13 +287,21 @@ export class GeminiLiveSessionBridge {
       const proposer = actionSourceAttribution && this.options.actionBroker?.proposerFor({
         sessionId: caller.sessionId, sourceAttribution: actionSourceAttribution,
       });
+      const activeActionDeclaration = enableL3Actions ? fullActionDeclaration : l2ActionDeclaration;
       const onToolCall = async (call: GeminiLiveToolCall, { signal, timeoutMs }: { signal: AbortSignal; timeoutMs: number }) => {
         if (closed || signal.aborted || call.turnEpoch !== turnEpoch) return { error: "tool_cancelled" };
-        if (call.name === actionDeclaration.name && proposer) {
-          const intent = proposalIntent(call.args);
+        if (call.name === activeActionDeclaration.name && proposer) {
+          const intent = proposalIntent(call.args, enableL3Actions);
           if (!intent) return { error: "invalid_proposal" };
-          const { id, expiresAt } = await proposer.propose(intent);
-          return { status: "pending_approval", proposalId: id, expiresAt };
+          const proposal = await proposer.propose(intent);
+          const receipt = this.options.actionBroker?.getReceipt?.(caller.sessionId, proposal.idempotencyKey);
+          if (receipt?.status === "executed") {
+            return { status: "executed", proposalId: proposal.id, ...(receipt.resultRef ? { resultRef: receipt.resultRef } : {}) };
+          }
+          if (receipt?.status === "rejected") {
+            return { status: "rejected", proposalId: proposal.id, ...(receipt.reason ? { reason: receipt.reason } : {}), ...(receipt.message ? { message: receipt.message } : {}) };
+          }
+          return { status: "pending_approval", proposalId: proposal.id, expiresAt: proposal.expiresAt };
         }
         if (!Object.hasOwn(contextToolSpecs, call.name)) return { error: "tool_unavailable" };
         const tool = call.name as ContextTool;
@@ -292,7 +324,7 @@ export class GeminiLiveSessionBridge {
       };
       const clientOptions: GeminiLiveClientOptions = {
         ...this.options.clientOptions,
-        config: { ...config, functionDeclarations: proposer ? [...contextDeclarations, actionDeclaration] : contextDeclarations },
+        config: { ...config, functionDeclarations: proposer ? [...contextDeclarations, activeActionDeclaration] : contextDeclarations },
         onEvent,
         onToolCall,
       };

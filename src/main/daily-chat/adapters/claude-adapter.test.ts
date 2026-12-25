@@ -13,7 +13,7 @@ import type { ResolvedDailyCliLaunch } from "./codex-adapter";
 const turn: DailyChatAdapterTurn = { chatId: "chat", turnId: "turn", clientMessageId: "msg", attempt: 1, text: "hello", history: [] };
 
 function fixture(binding: Extract<DailyChatRecord["binding"], { kind: "cli" }> =
-  { kind: "cli", provider: "claude", effort: "auto", accountId: "system" }, permission?: "approve-each") {
+  { kind: "cli", provider: "claude", effort: "auto", accountId: "system" }, permission?: DailyChatRecord["permission"]) {
   const record: DailyChatRecord = {
     id: turn.chatId, draftId: "draft", driver: "claude", binding, title: "Chat", pinned: false, createdAt: "",
     updatedAt: "", lastReplySeq: 0, readReplySeq: 0, scratchCwd: tmpdir(), permission, nativeSessionId: "resume-me",
@@ -33,13 +33,13 @@ function fixture(binding: Extract<DailyChatRecord["binding"], { kind: "cli" }> =
 }
 
 describe("Claude daily adapter", () => {
-  it("uses the daily default, resumes the bound session, and omits auto effort", async () => {
-    const f = fixture();
+  it.each([undefined, "full"] as const)("resumes the bound session with permission %s and omits auto effort", async (permission) => {
+    const f = fixture(undefined, permission);
     const result = f.adapter.sendTurn(turn, f.emit);
     await vi.waitFor(() => expect(f.connection.send).toHaveBeenCalledWith("hello", []));
     const launch = f.connect.mock.calls[0][0];
     expect(f.resolveCliLaunch).toHaveBeenCalledExactlyOnceWith("claude", "system");
-    expect(launch).toMatchObject({ dailyPolicy: "read-only", resume: "resume-me", env: { CLAUDE_CONFIG_DIR: tmpdir() } });
+    expect(launch).toMatchObject({ dailyPolicy: permission ?? "read-only", resume: "resume-me", env: { CLAUDE_CONFIG_DIR: tmpdir() } });
     expect(launch).not.toHaveProperty("effort");
     expect(launch).not.toHaveProperty("permission");
     expect(launch.env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");

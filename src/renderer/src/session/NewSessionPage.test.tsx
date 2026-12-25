@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrainModelOption } from "../../../shared/bot-contracts";
@@ -29,7 +31,7 @@ const hubSession: SessionRecord = {
   id: "manual:1", provider: "tmux", hostId: "host-a", remoteSessionId: "example-repo-pr", tmuxPane: "example-repo-pr",
   cwd: "/home/dev/work/example-repo", runtimeState: "working",
 };
-const gitStatus: RemoteGitStatus = {
+const gitStatus = {
   directory: "/home/dev/work/example-repo",
   repositoryPath: "/home/dev/work/example-repo",
   branch: "pr-1423-review",
@@ -37,7 +39,7 @@ const gitStatus: RemoteGitStatus = {
   detached: false,
   changes: [],
   commits: [],
-};
+} satisfies RemoteGitStatus;
 const models: BrainModelOption[] = [
   { provider: "claude", id: "", label: "Claude（默认）", isDefault: true, supportedEfforts: ["low", "medium", "high", "xhigh", "max"] },
   { provider: "claude", id: "opus", label: "Claude Opus（最新）", supportedEfforts: ["low", "medium", "high", "xhigh", "max"] },
@@ -72,6 +74,39 @@ const start = (): void => {
   fireEvent.keyDown(screen.getByRole("textbox", { name: /第一条消息/ }), { key: "Enter", metaKey: true });
 };
 
+function projectButton(): HTMLElement {
+  return document.querySelector<HTMLButtonElement>('[data-ns-menu="project"] > .fast-composer-trigger')!;
+}
+
+function openProjectDialog(): HTMLElement {
+  fireEvent.click(projectButton());
+  fireEvent.click(screen.getByRole("menuitem", { name: "新建项目" }));
+  return screen.getByRole("dialog", { name: "创建项目" });
+}
+
+function openOptions(): HTMLElement {
+  fireEvent.click(screen.getByRole("button", { name: "会话选项" }));
+  return screen.getByRole("menu", { name: "会话选项" });
+}
+
+function launchTerminal(): void {
+  fireEvent.click(within(openOptions()).getByRole("menuitem", { name: "直接启动终端" }));
+}
+
+function openAgentMenu(): HTMLElement {
+  fireEvent.click(screen.getByRole("button", { name: "Agent、模型与思考深度" }));
+  return screen.getByRole("menu", { name: "Agent" });
+}
+
+function openPermissions(): HTMLElement {
+  fireEvent.click(screen.getByRole("button", { name: /^权限 · / }));
+  return screen.getByRole("menu", { name: "权限" });
+}
+
+function checkedPermission(): HTMLElement {
+  return within(screen.getByRole("menu", { name: "权限" })).getByRole("menuitemradio", { checked: true });
+}
+
 let store: Map<string, string>;
 beforeEach(() => {
   store = new Map();
@@ -86,13 +121,490 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("NewSessionPage target selection", () => {
+  it("starts on this computer with an empty host list without waiting for the next snapshot", async () => {
+    const onEnsureLocalHost = vi.fn().mockResolvedValue(mac);
+    const { props } = renderPage({ hosts: [], sessions: [], context: undefined, onEnsureLocalHost });
+    const footer = within(document.querySelector<HTMLElement>(".fast-composer-footer")!);
+    expect(footer.getByRole("button", { name: "此计算机" })).toBeEnabled();
+    expect(footer.queryByRole("button", { name: /终端/ })).toBeNull();
+    expect(projectButton()).toHaveTextContent("选择项目");
+    expect(document.querySelector('[data-ns-menu="checkout"]')).toBeNull();
+    const box = screen.getByRole("textbox");
+    expect(box).toHaveFocus();
+    expect(onEnsureLocalHost).not.toHaveBeenCalled();
+    expect(props.onListSessions).not.toHaveBeenCalled();
+    fireEvent.change(box, { target: { value: "Check the build" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: mac.id, agent: "claude", checkout: "current", permission: "default", prompt: "Check the build",
+    }));
+    expect(onEnsureLocalHost).toHaveBeenCalledOnce();
+    expect(box).toHaveValue("");
+  });
+
+  it("registers and pins a native folder, preserving it across the first host snapshot and Git inspection", async () => {
+    const onEnsureLocalHost = vi.fn().mockResolvedValue(mac);
+    const onPinLocalDirectory = vi.fn();
+    const onPickLocalDirectory = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce("/Users/me/demo/");
+    const { props, view } = renderPage({
+      hosts: [], context: undefined, worktreeDrivenMode: true,
+      onEnsureLocalHost, onPinLocalDirectory, onPickLocalDirectory,
+    });
+    const dialog = openProjectDialog();
+    expect(within(dialog).getByRole("tab", { name: "此计算机", selected: true })).toBeInTheDocument();
+    const add = within(dialog).getByRole("button", { name: "添加文件夹" });
+    fireEvent.click(add);
+    await waitFor(() => expect(add).toBeEnabled());
+    expect(dialog).toBeInTheDocument();
+    expect(onEnsureLocalHost).not.toHaveBeenCalled();
+    expect(onPinLocalDirectory).not.toHaveBeenCalled();
+    fireEvent.click(add);
+    await waitFor(() => expect(onPinLocalDirectory).toHaveBeenCalledExactlyOnceWith(mac.id, "/Users/me/demo"));
+    expect(dialog).not.toBeInTheDocument();
+    expect(onPickLocalDirectory).toHaveBeenLastCalledWith(undefined);
+    expect(props.onListDirectory).not.toHaveBeenCalled();
+    expect(props.onInspectGit).toHaveBeenCalledWith(mac.id, "/Users/me/demo");
+    view.rerender(<NewSessionPage {...props} hosts={hosts} />);
+    expect(projectButton()).toHaveTextContent("demo");
+    await screen.findByRole("button", { name: "新 worktree" });
+    fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
+      hostId: mac.id, directory: "/Users/me/demo", checkout: "worktree",
+    })));
+    expect(onEnsureLocalHost).toHaveBeenCalledOnce();
+  });
+
+  it("starts only once when the host snapshot arrives during registration and forgets the host after deletion", async () => {
+    let finish!: (value: HostRecord) => void;
+    const onEnsureLocalHost = vi.fn(() => new Promise<HostRecord>((resolve) => { finish = resolve; }));
+    const { props, view } = renderPage({ hosts: [], context: undefined, onEnsureLocalHost });
+    const send = screen.getByRole("button", { name: "开始任务" });
+    fireEvent.click(send);
+    expect(send).toBeDisabled();
+    view.rerender(<NewSessionPage {...props} hosts={hosts} />);
+    expect(props.onStart).not.toHaveBeenCalled();
+    await act(async () => finish(mac));
+    expect(props.onStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ hostId: mac.id }));
+    view.rerender(<NewSessionPage {...props} hosts={[hosts[0]]} />);
+    fireEvent.click(send);
+    expect(onEnsureLocalHost).toHaveBeenCalledTimes(2);
+    view.unmount();
+    await act(async () => finish(mac));
+    expect(props.onStart).toHaveBeenCalledOnce();
+  });
+
+  it("prefers a registered local host to an online server, and pins new folders without re-registering", async () => {
+    const onPinLocalDirectory = vi.fn();
+    const { props } = renderPage({
+      context: undefined,
+      hosts: [hosts[0], { ...hosts[1], runtimeState: "offline" }],
+      onEnsureLocalHost: vi.fn(), onPinLocalDirectory, onPickLocalDirectory: vi.fn().mockResolvedValue("/Users/me/elo"),
+    });
+    expect(screen.getByRole("button", { name: "此计算机" })).toBeEnabled();
+    fireEvent.click(within(openProjectDialog()).getByRole("button", { name: "添加文件夹" }));
+    await waitFor(() => expect(onPinLocalDirectory).toHaveBeenCalledExactlyOnceWith(mac.id, "/Users/me/elo"));
+    expect(props.onEnsureLocalHost).not.toHaveBeenCalled();
+  });
+
+  it("honors the current session ahead of the default local host", async () => {
+    const { props } = renderPage({ context: undefined, currentSession: hubSession });
+    expect(screen.getByRole("button", { name: host.displayName })).toBeInTheDocument();
+    expect(projectButton()).toHaveTextContent("example-repo");
+    start();
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
+      hostId: host.id, directory: hubSession.cwd,
+    })));
+  });
+
+  it.each(["daemon", "tmux"] as const)("registers the local %s host for a direct terminal and keeps the prompt", async (sessionKeeper) => {
+    const ensured = { ...mac, sessionKeeper };
+    const onEnsureLocalHost = vi.fn().mockResolvedValue(ensured);
+    const { props } = renderPage({ hosts: [hosts[0]], context: undefined, onEnsureLocalHost });
+    expect(screen.getByRole("button", { name: "此计算机" })).toBeInTheDocument();
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "Keep my task" } });
+    launchTerminal();
+    await waitFor(() => expect(box).toBeEnabled());
+    expect(onEnsureLocalHost).toHaveBeenCalledOnce();
+    if (sessionKeeper === "daemon") {
+      expect(props.onStart).toHaveBeenCalledExactlyOnceWith({ hostId: mac.id, agent: "shell", checkout: "current" });
+      expect(props.onOpenShell).not.toHaveBeenCalled();
+    } else {
+      expect(props.onOpenShell).toHaveBeenCalledExactlyOnceWith(ensured);
+      expect(props.onStart).not.toHaveBeenCalled();
+    }
+    expect(box).toHaveValue("Keep my task");
+  });
+
+  it("keeps the draft and offers setup or an inline error when local registration is unavailable", async () => {
+    const onAddHost = vi.fn();
+    const { props, view } = renderPage({ hosts: [], onAddHost });
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "Keep this" } });
+    fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+    await waitFor(() => expect(box).toBeEnabled());
+    expect(onAddHost).toHaveBeenCalledOnce();
+    view.rerender(<NewSessionPage {...props} onAddHost={undefined} />);
+    launchTerminal();
+    expect(await screen.findByRole("alert")).toHaveClass("fast-composer-error");
+    expect(props.onOpenShell).not.toHaveBeenCalled();
+    expect(props.onStart).not.toHaveBeenCalled();
+    expect(box).toHaveValue("Keep this");
+  });
+
+  it("handles failed registration and retries without falling back to an available server", async () => {
+    const onEnsureLocalHost = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("Registration failed")).mockResolvedValueOnce(mac);
+    const { props } = renderPage({ hosts: [hosts[0]], context: undefined, onEnsureLocalHost });
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "Try again" } });
+    start();
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法连接此计算机");
+    start();
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Registration failed"));
+    expect(props.onStart).not.toHaveBeenCalled();
+    start();
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ hostId: mac.id, prompt: "Try again" })));
+  });
+
+  it("opens Cloud and SSH flyouts by hover or click, and resets them on close", () => {
+    const onEditHost = vi.fn();
+    const onAddHost = vi.fn();
+    renderPage({ context: undefined, onEditHost, onAddHost });
+    const trigger = screen.getByRole("button", { name: "此计算机" });
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu", { name: "连接到" });
+    expect(menu).toHaveClass("fast-composer-popover--env");
+    expect([...menu.querySelectorAll(".env-menu__title")].map((node) => node.textContent)).toEqual(["此计算机", "云端", "SSH 主机"]);
+    expect(menu.querySelector(".new-session__attach-list")).toBeNull();
+    expect(menu).not.toHaveTextContent(/后台进程|跟随主机|tmux/);
+    const local = within(menu).getByRole("menuitemradio", { name: "此计算机 在本机上运行", checked: true });
+    const cloud = within(menu).getByRole("menuitem", { name: "云端 在云端环境中运行", expanded: false });
+    const ssh = within(menu).getByRole("menuitem", { name: "SSH 主机", expanded: false });
+    expect(within(menu).queryByRole("menu")).toBeNull();
+    fireEvent.mouseEnter(cloud);
+    expect(cloud).toHaveAttribute("aria-expanded", "true");
+    const targets = within(within(menu).getByRole("menu", { name: "云端" })).getAllByRole("menuitemradio");
+    expect(targets.map((item) => item.textContent)).toEqual(["Codex 云端即将支持", "AGY 云端即将支持"]);
+    fireEvent.mouseEnter(local);
+    expect(cloud).toHaveAttribute("aria-expanded", "false");
+    fireEvent.mouseEnter(ssh);
+    expect(ssh).toHaveAttribute("aria-expanded", "true");
+    const servers = within(menu).getByRole("menu", { name: "SSH 主机" });
+    expect(within(servers).getByRole("menuitemradio", { name: /host-a.*dev@host-a.lab.example.*已连接/ })).toBeInTheDocument();
+    expect(servers).not.toHaveTextContent(/后台进程|tmux|127.0.0.1/);
+    fireEvent.click(within(servers).getByRole("button", { name: /编辑主机.*host-a/ }));
+    expect(onEditHost).toHaveBeenCalledExactlyOnceWith(host);
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "SSH 主机", expanded: false }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "添加新主机…" }));
+    expect(onAddHost).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("flips the environment flyout to the left when the right side overflows", () => {
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: host.displayName }));
+    const cloud = screen.getByRole("menuitem", { name: /^云端/ });
+    const stage = vi.spyOn(cloud.closest(".fast-composer")!, "getBoundingClientRect");
+    const rect = vi.spyOn(cloud.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(window.innerWidth - 280, 120, 240, 44));
+    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(232);
+    try {
+      fireEvent.click(cloud);
+      const flyout = screen.getByRole("menu", { name: "云端" });
+      expect(flyout).toHaveClass("env-menu__submenu--left");
+      rect.mockReturnValue(new DOMRect(50, 120, 240, 44));
+      fireEvent.resize(window);
+      expect(flyout).not.toHaveClass("env-menu__submenu--left");
+      stage.mockReturnValue(new DOMRect(0, 0, 420, 560));
+      fireEvent.scroll(cloud.closest(".fast-composer")!);
+      expect(flyout).toHaveClass("env-menu__submenu-inline");
+      expect(flyout.closest(".fast-composer-popover--env")).toHaveStyle({ overflowY: "auto" });
+      fireEvent.click(cloud);
+      expect(flyout).not.toBeInTheDocument();
+      expect(screen.getByRole("menu", { name: "连接到" }).style.overflowY).toBe("");
+    } finally {
+      stage.mockRestore();
+      rect.mockRestore();
+      width.mockRestore();
+    }
+  });
+
+  it.each(["Codex", "AGY"])("keeps %s cloud launches off the previous server and restores its project when reselected", async (provider) => {
+    const { props } = renderPage({ onEnsureLocalHost: vi.fn() });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Review" } });
+    fireEvent.click(screen.getByRole("button", { name: host.displayName }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^云端/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: new RegExp(provider + " 云端") }));
+    expect(document.querySelector('[data-ns-menu="checkout"]')).toBeNull();
+    const target = screen.getByRole("button", { name: provider + " 云端" });
+    fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("请先选择此计算机或服务器");
+    const options = openOptions();
+    expect(within(options).queryByRole("menuitem", { name: "直接启动终端" })).toBeNull();
+    expect(options.querySelector(".new-session__attach-list")).toBeNull();
+    expect(props.onStart).not.toHaveBeenCalled();
+    expect(props.onOpenShell).not.toHaveBeenCalled();
+    expect(props.onEnsureLocalHost).not.toHaveBeenCalled();
+    fireEvent.click(target);
+    fireEvent.click(screen.getByRole("menuitem", { name: /^云端/ }));
+    expect(screen.getByRole("menuitemradio", { checked: true })).toHaveTextContent(provider + " 云端");
+    fireEvent.click(screen.getByRole("menuitem", { name: "SSH 主机" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /^host-a/ }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    start();
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
+      hostId: host.id, directory: hubSession.cwd, prompt: "Review",
+    })));
+  });
+
+  it("shows the English greeting, empty server list and cloud choices", () => {
+    renderPage({ language: "en", hosts: [], userName: " Ada ", onAddHost: vi.fn() });
+    expect(screen.getByRole("heading", { name: "Good to see you — what shall we build?" })).toBeInTheDocument();
+    expect(projectButton()).toHaveTextContent("Select project");
+    fireEvent.click(screen.getByRole("button", { name: "Session options" }));
+    expect(screen.getByRole("menuitem", { name: "Start terminal" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "This computer" }));
+    const menu = within(screen.getByRole("menu", { name: "Connect to" }));
+    expect(menu.getByRole("menuitemradio", { name: "This computer Run on this machine" })).toBeInTheDocument();
+    fireEvent.click(menu.getByRole("menuitem", { name: "Cloud Run in a cloud environment" }));
+    expect(menu.getByText("Codex Cloud")).toBeInTheDocument();
+    expect(menu.getByText("AGY Cloud")).toBeInTheDocument();
+    fireEvent.click(menu.getByRole("menuitem", { name: "SSH Hosts" }));
+    expect(menu.queryByText("Codex Cloud")).toBeNull();
+    expect(menu.getByText("No servers added yet")).toBeInTheDocument();
+    expect(menu.getByRole("menuitem", { name: "Add host…" })).toBeEnabled();
+  });
+});
+
 describe("NewSessionPage", () => {
+  it("pairs the name-free greeting with the selected agent glyph and updates the send button", () => {
+    render(<style>{readFileSync(join(import.meta.dirname, "new-session.css"), "utf8")}</style>);
+    renderPage({ hosts: [], userName: "  小宇 " });
+    const heading = screen.getByRole("heading", { level: 1, name: "很高兴见到你，接下来想做什么？" });
+    expect(heading).toHaveClass("fast-composer__heading");
+    expect(getComputedStyle(heading).fontFamily).toContain("--elo-font-serif");
+    const hero = heading.closest(".fast-composer__hero")!.querySelector(".fast-composer__agent-mark[aria-hidden=true]")!;
+    const send = screen.getByRole("button", { name: "开始任务" });
+    const checkAgent = (agent: string, glyph = agent) => {
+      expect(hero).toHaveAttribute("data-agent", agent);
+      expect(hero.querySelector(".agent-glyph")).toHaveClass("agent-glyph--lg", "agent-glyph--" + glyph);
+      expect(send).toHaveAttribute("data-agent", agent);
+    };
+    checkAgent("claude");
+    const menu = within(openAgentMenu());
+    fireEvent.click(menu.getByRole("menuitemradio", { name: /^Codex/ }));
+    checkAgent("codex");
+    fireEvent.click(menu.getByRole("menuitemradio", { name: /^终端/ }));
+    checkAgent("shell", "terminal");
+    expect(document.querySelector(".fast-composer__emblem, .fast-composer-suggestions, .fast-composer-suggestion")).toBeNull();
+  });
+
+  it("keeps the prompt and launch toolbar in one card with workspace controls directly below", async () => {
+    renderPage({ worktreeDrivenMode: true });
+    const stage = screen.getByRole("region", { name: "新建会话" });
+    expect(stage).toHaveClass("new-session", "new-session--composer");
+    expect(stage.querySelector(".fast-composer-topbar")).toBeNull();
+    const prompt = screen.getByPlaceholderText("随时提问或描述编码任务，回车直接启动…");
+    expect(prompt).toHaveFocus();
+    expect(prompt).toHaveAttribute("rows", "3");
+    const shell = stage.querySelector<HTMLElement>(".fast-composer form > .fast-composer-shell")!;
+    expect(shell.querySelector(".fast-composer-body")).toContainElement(prompt);
+    const left = within(shell.querySelector<HTMLElement>(".fast-composer-toolbar__left")!);
+    expect(left.getByRole("button", { name: "会话选项" })).toHaveClass("fast-composer-icon-btn");
+    expect(left.getByRole("button", { name: "权限 · 默认" })).toHaveClass("fast-composer-trigger");
+    const right = within(shell.querySelector<HTMLElement>(".fast-composer-toolbar__right")!);
+    expect(right.getByRole("button", { name: "Agent、模型与思考深度" })).toHaveTextContent(/Claude.*默认模型.*自动/);
+    expect(right.getByRole("button", { name: "开始任务" })).toHaveClass("fast-composer-card__send");
+
+    const footer = shell.nextElementSibling!;
+    expect(footer).toHaveClass("fast-composer-footer");
+    const triggers = within(footer.querySelector<HTMLElement>(".fast-composer-footer__left")!).getAllByRole("button");
+    expect(triggers).toHaveLength(3);
+    for (const button of triggers) {
+      expect(button).toHaveClass("fast-composer-trigger", "fast-composer-trigger--footer");
+      expect(button).toHaveAttribute("aria-expanded", "false");
+    }
+    expect(triggers[0]).toHaveTextContent("host-a");
+    expect(triggers[1]).toBe(projectButton());
+    expect(triggers[1]).toHaveTextContent("example-repo");
+    await waitFor(() => expect(triggers[2]).toHaveTextContent("新 worktree"));
+    expect(footer.querySelector(".fast-composer-footer__right")).toBeNull();
+    expect(footer).not.toHaveTextContent("终端");
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(triggers[1]);
+    expect(triggers[1]).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByRole("menu", { name: "检出" })).toBeNull();
+    fireEvent.mouseDown(prompt);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it.each([
+    ["host", "连接到"],
+    ["project", "项目"],
+    ["checkout", "Worktree 策略"],
+    ["attach", "会话选项"],
+    ["permission", "权限"],
+    ["agent", "Agent"],
+  ])("keeps the %s popover within a narrow workspace and flips it when space is tight", (panel, label) => {
+    renderPage();
+    const trigger = document.querySelector<HTMLButtonElement>(`.new-session__anchor[data-ns-menu="${panel}"] > button`)!;
+    const stage = trigger.closest(".fast-composer")!;
+    const anchor = trigger.parentElement!;
+    const bounds = vi.spyOn(stage, "getBoundingClientRect").mockReturnValue(new DOMRect(300, 50, 420, 600));
+    const origin = vi.spyOn(trigger.closest(".fast-composer__inner")!, "getBoundingClientRect").mockReturnValue(new DOMRect(310, 95, 400, 500));
+    const rect = vi.spyOn(anchor, "getBoundingClientRect").mockReturnValue(new DOMRect(610, 420, 90, 30));
+    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(320);
+    try {
+      fireEvent.click(trigger);
+      const menu = screen.getByRole("menu", { name: label });
+      expect(menu.style.top).toBe("auto");
+      expect(menu.style.maxHeight).toBe("358px");
+      expect(menu.style.left).toBe(panel === "agent" ? "70px" : "84px");
+      expect(menu.style.bottom).toBe("181px");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(trigger).toHaveFocus();
+      rect.mockReturnValue(new DOMRect(310, 120, 90, 30));
+      fireEvent.click(trigger);
+      const reopened = screen.getByRole("menu", { name: label });
+      expect(reopened.style.bottom).toBe("auto");
+      expect(reopened.style.top).toBe("61px");
+      expect(reopened.style.left).toBe(panel === "agent" ? "-4px" : "0px");
+
+      // With space on both sides, toolbar menus open above and footer menus open below.
+      bounds.mockReturnValue(new DOMRect(300, 50, 420, 1000));
+      rect.mockReturnValue(new DOMRect(310, 500, 90, 30));
+      fireEvent.scroll(stage);
+      const toolbar = trigger.closest(".fast-composer-toolbar");
+      expect(reopened.style.top).toBe(toolbar ? "auto" : "441px");
+      expect(reopened.style.bottom).toBe(toolbar ? "101px" : "auto");
+    } finally {
+      width.mockRestore();
+      rect.mockRestore();
+      origin.mockRestore();
+      bounds.mockRestore();
+    }
+  });
+
+  it("anchors permissions above the left toolbar, moves keyboard focus inside, and returns it on Escape", () => {
+    renderPage();
+    const trigger = screen.getByRole("button", { name: "权限 · 默认" });
+    const bounds = vi.spyOn(trigger.closest(".fast-composer")!, "getBoundingClientRect").mockReturnValue(new DOMRect(260, 50, 1100, 950));
+    const origin = vi.spyOn(trigger.closest(".fast-composer__inner")!, "getBoundingClientRect").mockReturnValue(new DOMRect(450, 200, 720, 460));
+    const anchor = vi.spyOn(trigger.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(500, 610, 95, 30));
+    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(320);
+    try {
+      trigger.focus();
+      const menu = openPermissions();
+      expect(menu.style.left).toBe("50px");
+      expect(menu.style.bottom).toBe("56px");
+      expect(menu.style.maxHeight).toBe("400px");
+      expect(checkedPermission()).toHaveFocus();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(trigger).toHaveFocus();
+      expect(menu).not.toBeInTheDocument();
+    } finally {
+      width.mockRestore();
+      anchor.mockRestore();
+      origin.mockRestore();
+      bounds.mockRestore();
+    }
+  });
+
+  it("submits on Enter, leaving Shift+Enter to the textarea and composition to the IME", async () => {
+    const { props } = renderPage({ language: "en", context: { hostId: host.id } });
+    expect(screen.getByRole("heading")).toHaveTextContent("Good to see you — what shall we build?");
+    const box = screen.getByPlaceholderText("Ask or describe a coding task, press Enter to start…");
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.change(box, { target: { value: "  " } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.change(box, { target: { value: "First line" } });
+    expect(fireEvent.keyDown(box, { key: "Enter", isComposing: true })).toBe(true);
+    expect(fireEvent.keyDown(box, { key: "Enter", keyCode: 229 })).toBe(true);
+    // jsdom doesn't perform the textarea's default insertion. Assert it was allowed, then deliver its input event.
+    expect(fireEvent.keyDown(box, { key: "Enter", shiftKey: true })).toBe(true);
+    fireEvent.input(box, { target: { value: "First line\nSecond line" } });
+    expect(box).toHaveValue("First line\nSecond line");
+    expect(props.onStart).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(box, { key: "Enter" })).toBe(false);
+    expect(props.onStart).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: "First line\nSecond line" }));
+    expect(screen.getByRole("button", { name: "Start task" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Session options" })).toBeDisabled();
+    await waitFor(() => expect(box).toHaveValue(""));
+  });
+
+  it("opens a plain terminal on a tmux host without sending or clearing the task", async () => {
+    const { props } = renderPage();
+    const box = screen.getByRole("textbox", { name: /第一条消息/ });
+    fireEvent.change(box, { target: { value: "keep this task" } });
+    launchTerminal();
+    await waitFor(() => expect(box).toBeEnabled());
+    expect(props.onOpenShell).toHaveBeenCalledExactlyOnceWith(host);
+    expect(props.onStart).not.toHaveBeenCalled();
+    expect(box).toHaveValue("keep this task");
+  });
+
+  it("opens a kept shell in the selected directory on a daemon host without consuming the agent draft", async () => {
+    const draftStore = createNewSessionDraftStore();
+    const { props } = renderPage({ draftStore, context: { hostId: mac.id, directory: "/Users/me/demo" }, worktreeDrivenMode: true });
+    const box = screen.getByRole("textbox", { name: /第一条消息/ });
+    fireEvent.change(box, { target: { value: "review changes" } });
+    await screen.findByRole("button", { name: /新 worktree/ });
+    launchTerminal();
+    await waitFor(() => expect(box).toBeEnabled());
+    expect(props.onOpenShell).not.toHaveBeenCalled();
+    expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: mac.id, directory: "/Users/me/demo", agent: "shell", checkout: "current",
+    });
+    expect(draftStore.getSnapshot()).toMatchObject({ prompt: "review changes", checkout: "worktree" });
+  });
+
+  it("shows a count on the plus button and attaches the available session from its menu", async () => {
+    const session = { name: "debug", windows: 1, attachedClients: 0 };
+    const { props } = renderPage({ onListSessions: vi.fn().mockResolvedValue([session]) });
+    const options = screen.getByRole("button", { name: "会话选项" });
+    await waitFor(() => expect(options.querySelector(".fast-composer-popover__badge")).toHaveTextContent("1"));
+    fireEvent.click(options);
+    const menu = within(screen.getByRole("menu", { name: "会话选项" }));
+    expect(menu.queryByRole("menu", { name: "会话保留方式" })).toBeNull();
+    expect(menu.getByRole("menuitem", { name: "直接启动终端" })).toBeEnabled();
+    const attach = menu.getByRole("button", { name: "接入 debug" });
+    fireEvent.click(attach);
+    await waitFor(() => expect(props.onAttach).toHaveBeenCalledExactlyOnceWith(host, session));
+    expect(props.onStart).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes projects with the same leaf on different hosts and starts on the selected one", async () => {
+    const { props } = renderPage({ addedDirectories: [{ hostId: mac.id, path: "/Users/me/example-repo" }] });
+    fireEvent.click(projectButton());
+    const projects = within(screen.getByRole("menu", { name: "项目" }));
+    expect(projects.getAllByRole("menuitemradio", { name: /^example-repo/ })).toHaveLength(2);
+    expect(projects.getByRole("menuitemradio", { checked: true })).toHaveAttribute("title", "host-a:" + hubSession.cwd);
+    fireEvent.click(projects.getByTitle("本机:/Users/me/example-repo"));
+    expect(screen.getByRole("button", { name: "此计算机" })).toBeInTheDocument();
+    start();
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
+      hostId: mac.id, directory: "/Users/me/example-repo",
+    })));
+  });
+
+  it("offers host setup and close when no host exists", () => {
+    const { props } = renderPage({ hosts: [], onAddHost: vi.fn() });
+    fireEvent.click(screen.getByRole("button", { name: "此计算机" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "SSH 主机" }));
+    expect(screen.getByText("暂无已连接的服务器")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: "添加新主机…" }));
+    expect(props.onAddHost).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "关闭（Esc）" }));
+    expect(props.onClose).toHaveBeenCalledOnce();
+  });
+
   it("asks what to do in the project and starts Claude there with the composer's text", async () => {
     const { props } = renderPage();
-    expect(screen.getByRole("heading")).toHaveTextContent("在example-repo里做什么？");
-    expect(screen.getByRole("button", { name: "或者不选项目直接开始" })).toBeInTheDocument();
+    expect(screen.getByRole("heading")).toHaveTextContent("很高兴见到你，接下来想做什么？");
+    expect(projectButton()).toHaveAttribute("title", "host-a:/home/dev/work/example-repo");
     fireEvent.change(screen.getByRole("textbox", { name: /第一条消息/ }), { target: { value: "看一下 PR #1423 的审查意见" } });
-    await screen.findByRole("button", { name: /当前目录/ });
+    await screen.findByRole("button", { name: gitStatus.branch });
     start();
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith({
       hostId: "host-a",
@@ -106,17 +618,35 @@ describe("NewSessionPage", () => {
 
   it("starts without a project in the home directory", async () => {
     const { props } = renderPage();
-    fireEvent.click(screen.getByRole("button", { name: "或者不选项目直接开始" }));
-    expect(screen.getByRole("heading")).toHaveTextContent("新会话里做什么？");
-    expect(screen.getByRole("button", { name: "或者选一个项目" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "开始（⌘↩）" }));
+    fireEvent.click(projectButton());
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "无项目", checked: false }));
+    expect(projectButton()).toHaveTextContent("选择项目");
+    expect(document.querySelector('[data-ns-menu="checkout"]')).toBeNull();
+    fireEvent.click(projectButton());
+    expect(screen.getByRole("menuitemradio", { name: "无项目", checked: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith({ hostId: "host-a", agent: "claude", checkout: "current", permission: "default" }));
+  });
+
+  it("tags remote projects and edits the host without changing the selected project", () => {
+    const onEditHost = vi.fn();
+    renderPage({ context: { hostId: mac.id, directory: "/Users/me/elo" }, addedDirectories: [{ hostId: mac.id, path: "/Users/me/elo" }], onEditHost });
+    fireEvent.click(projectButton());
+    const menu = screen.getByRole("menu", { name: "项目" });
+    expect(menu).toHaveClass("fast-composer-popover--project");
+    const list = within(menu.querySelector<HTMLElement>(".project-menu__list")!);
+    expect(list.getByRole("menuitemradio", { name: "elo", checked: true })).toBeInTheDocument();
+    expect(list.getByRole("menuitemradio", { name: "example-repo host-a" })).toHaveAttribute("title", "host-a:" + hubSession.cwd);
+    expect(list.queryByRole("button", { name: /编辑主机.*本机/ })).toBeNull();
+    fireEvent.click(list.getByRole("button", { name: /编辑主机.*host-a/ }));
+    expect(onEditHost).toHaveBeenCalledExactlyOnceWith(host);
+    expect(menu).not.toBeInTheDocument();
+    expect(projectButton()).toHaveTextContent("elo");
   });
 
   it("offers a directory added in the sidebar as a project before any session runs there", async () => {
     const { props } = renderPage({ addedDirectories: [{ hostId: "host-a", path: "/home/dev/bench/" }] });
-    // The heading's project opens the list of projects.
-    fireEvent.click(within(screen.getByRole("heading")).getByRole("button", { name: /example-repo/ }));
+    fireEvent.click(projectButton());
     const menu = screen.getByRole("menu", { name: "项目" });
     fireEvent.click(within(menu).getByText("bench"));
     start();
@@ -128,15 +658,18 @@ describe("NewSessionPage", () => {
     const agentButton = screen.getByRole("button", { name: "Agent、模型与思考深度" });
     fireEvent.click(agentButton);
     const menu = screen.getByRole("menu", { name: "Agent" });
+    expect(menu).toHaveClass("fast-composer-popover--right", "fast-composer-popover--up");
     await within(menu).findByRole("menuitemradio", { name: "Claude Opus（最新）" });
     fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Claude Opus（最新）" }));
-    fireEvent.click(within(menu).getByRole("menuitemradio", { name: "很高" }));
-    expect(agentButton).toHaveTextContent("Opus（最新） · 很高");
+    fireEvent.click(within(menu).getByRole("menuitemradio", { name: "极高" }));
+    expect(agentButton).toHaveTextContent("Opus（最新） · 极高");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("menu", { name: "Agent" })).toBeNull();
     expect(props.onClose).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "权限: 默认" }));
+    const permissions = openPermissions();
+    expect(permissions).toHaveClass("fast-composer-popover--up");
+    expect(permissions).not.toHaveClass("fast-composer-popover--right");
     expect(screen.getByRole("menuitemradio", { name: /只读.*plan 模式/ })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("menuitemradio", { name: /只读/ }));
     start();
@@ -149,10 +682,11 @@ describe("NewSessionPage", () => {
     const { props } = renderPage();
     fireEvent.click(screen.getByRole("button", { name: "Agent、模型与思考深度" }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: /终端/ }));
-    expect(screen.queryByRole("button", { name: /权限/ })).toBeNull();
+    expect(screen.queryByRole("menu", { name: "权限" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^权限 · / })).toBeNull();
     const box = screen.getByRole("textbox", { name: "打开后先运行的命令（可选）" });
     fireEvent.change(box, { target: { value: "make -j8" } });
-    fireEvent.click(screen.getByRole("button", { name: "打开终端（⌘↩）" }));
+    fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith({
       hostId: "host-a", agent: "shell", directory: "/home/dev/work/example-repo", checkout: "current", prompt: "make -j8",
     }));
@@ -180,9 +714,9 @@ describe("NewSessionPage", () => {
     expect(vi.mocked(props.onStart).mock.calls[0][0]).not.toHaveProperty("model");
   });
 
-  it("starts in a new worktree from a chosen branch, and only offers one in a git repository", async () => {
+  it("starts in a new worktree from a chosen branch", async () => {
     const { props } = renderPage();
-    fireEvent.click(await screen.findByRole("button", { name: /当前目录/ }));
+    fireEvent.click(await screen.findByRole("button", { name: gitStatus.branch }));
     expect(screen.getByRole("menuitemradio", { name: /新 worktree.*从 pr-1423-review 开新分支/ })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
     fireEvent.click(screen.getByRole("button", { name: /pr-1423-review/ }));
@@ -195,16 +729,44 @@ describe("NewSessionPage", () => {
       checkout: "worktree", baseRef: "refs/heads/main", directory: "/home/dev/work/example-repo",
     })));
     expect(vi.mocked(props.onStart).mock.calls[0][0]).not.toHaveProperty("taskName");
+  });
 
-    cleanup();
-    renderPage({ onInspectGit: vi.fn().mockResolvedValue({ directory: "/srv/plain", detached: false, changes: [], commits: [] }) });
-    await waitFor(() => expect(screen.getByRole("button", { name: /tmux/ })).toBeInTheDocument());
-    expect(screen.queryByRole("button", { name: /当前目录|新 worktree/ })).toBeNull();
+  it("hides checkout after a non-Git result, even if its menu was open while checking", async () => {
+    let resolveGit!: (status: RemoteGitStatus) => void;
+    const onInspectGit = vi.fn(() => new Promise<RemoteGitStatus>((resolve) => { resolveGit = resolve; }));
+    renderPage({ context: { hostId: host.id, directory: "/srv/plain" }, onInspectGit });
+    fireEvent.click(screen.getByRole("button", { name: "检测 Git…" }));
+    expect(screen.getByRole("menu", { name: "Worktree 策略" })).toBeInTheDocument();
+    await act(async () => resolveGit({ directory: "/srv/plain", detached: false, changes: [], commits: [] }));
+    expect(document.querySelector('[data-ns-menu="checkout"]')).toBeNull();
+    expect(screen.queryByText("直接启动")).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("shows the real branch once a Git project is chosen, then the new worktree choice", async () => {
+    const onInspectGit = vi.fn().mockResolvedValue({ ...gitStatus, branch: "main" });
+    renderPage({ context: { hostId: host.id }, onInspectGit });
+    expect(onInspectGit).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-ns-menu="checkout"]')).toBeNull();
+    fireEvent.click(projectButton());
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "example-repo" }));
+    const checkout = await screen.findByRole("button", { name: "main" });
+    fireEvent.click(checkout);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
+    expect(checkout).toHaveTextContent("新 worktree");
+  });
+
+  it("uses the short commit hash for a detached checkout", async () => {
+    const onInspectGit = vi.fn().mockResolvedValue({
+      ...gitStatus, branch: undefined, detached: true, commits: [{ shortHash: "a123bcd" }],
+    });
+    renderPage({ onInspectGit });
+    expect(await screen.findByRole("button", { name: "a123bcd" })).toHaveAttribute("title", "Worktree 策略");
   });
 
   it("starts a new worktree from a remote branch or a commit", async () => {
     const { props } = renderPage();
-    fireEvent.click(await screen.findByRole("button", { name: /当前目录/ }));
+    fireEvent.click(await screen.findByRole("button", { name: gitStatus.branch }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
     fireEvent.click(screen.getByRole("button", { name: /pr-1423-review/ }));
     fireEvent.click(within(screen.getByRole("menu", { name: "新分支从这里开始" })).getByRole("menuitemradio", { name: "origin/main" }));
@@ -213,7 +775,7 @@ describe("NewSessionPage", () => {
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ checkout: "worktree", baseRemote: "refs/remotes/origin/main" })));
     expect(vi.mocked(props.onStart).mock.calls[0][0]).not.toHaveProperty("baseRef");
 
-    fireEvent.click(screen.getByRole("button", { name: /当前目录/ }));
+    fireEvent.click(screen.getByRole("button", { name: gitStatus.branch }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
     fireEvent.click(screen.getByRole("button", { name: /pr-1423-review/ }));
     const menu = screen.getByRole("menu", { name: "新分支从这里开始" });
@@ -224,6 +786,7 @@ describe("NewSessionPage", () => {
     fireEvent.change(commit, { target: { value: "ABCDEF1234" } });
     fireEvent.click(within(menu).getByRole("button", { name: "用这个提交" }));
     expect(screen.getByRole("button", { name: /abcdef1234/ })).toBeInTheDocument();
+    expect(props.onStart).toHaveBeenCalledTimes(1);
     start();
     await waitFor(() => expect(props.onStart).toHaveBeenCalledTimes(2));
     expect(vi.mocked(props.onStart).mock.calls[1][0]).toMatchObject({ checkout: "worktree", baseCommit: "abcdef1234" });
@@ -232,9 +795,10 @@ describe("NewSessionPage", () => {
   it("names a new worktree's branch after the task, or as typed under 高级, and refuses a bad one before starting", async () => {
     const onWorktreeSettings = vi.fn().mockResolvedValue({ hostId: "host-a", repo: "/home/dev/work/example-repo", sharedDirectories: ["node_modules"], setupScript: "pnpm install" });
     const { props } = renderPage({ onWorktreeSettings });
-    fireEvent.click(await screen.findByRole("button", { name: /当前目录/ }));
+    fireEvent.click(await screen.findByRole("button", { name: gitStatus.branch }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
     await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalledWith("host-a", "/home/dev/work/example-repo"));
+    expect(await screen.findByText("先运行设置脚本 · 共享目录 · node_modules")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "新分支: moshi/…" }));
     const dialog = screen.getByRole("dialog", { name: "新 worktree" });
     fireEvent.change(within(dialog).getByPlaceholderText("比如：修复登录"), { target: { value: "Fix login 登录" } });
@@ -245,14 +809,15 @@ describe("NewSessionPage", () => {
     start();
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ checkout: "worktree", taskName: "Fix login 登录", runSetup: false })));
 
-    fireEvent.click(screen.getByRole("button", { name: /当前目录/ }));
+    fireEvent.click(screen.getByRole("button", { name: gitStatus.branch }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
     fireEvent.click(screen.getByRole("button", { name: "新分支: moshi/…" }));
     fireEvent.change(screen.getByPlaceholderText("比如：修复登录"), { target: { value: "Fix login 登录" } });
     fireEvent.click(screen.getByRole("checkbox", { name: "先运行设置脚本" }));
     fireEvent.click(screen.getByRole("button", { name: /高级/ }));
     fireEvent.change(screen.getByPlaceholderText("feature/my-branch"), { target: { value: "bad branch" } });
-    expect(screen.getByRole("button", { name: "新分支: bad branch" })).toHaveClass("is-invalid");
+    expect(screen.getByPlaceholderText("feature/my-branch")).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByRole("button", { name: "开始任务" })).toBeDisabled();
     start();
     expect(await screen.findByRole("alert")).toHaveTextContent("分支名不能含空格");
     expect(props.onStart).toHaveBeenCalledTimes(1);
@@ -266,7 +831,7 @@ describe("NewSessionPage", () => {
     store.set("moshi-hub.new-session.v1", JSON.stringify({ agent: "qwen-code", models: {}, effort: "auto", permission: "default" }));
     const onWorktreeSettings = vi.fn().mockResolvedValue({ hostId: "host-a", repo: "/home/dev/work/example-repo", sharedDirectories: [], setupScript: "pnpm install" });
     const { props } = renderPage({ onWorktreeSettings });
-    fireEvent.click(await screen.findByRole("button", { name: /当前目录/ }));
+    fireEvent.click(await screen.findByRole("button", { name: gitStatus.branch }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
     await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalled());
     fireEvent.change(screen.getByRole("textbox", { name: /第一条消息/ }), { target: { value: "修一下 登录" } });
@@ -283,7 +848,7 @@ describe("NewSessionPage", () => {
   it("does not offer a repository's setup saved for another machine behind the host", async () => {
     const onWorktreeSettings = vi.fn().mockResolvedValue({ hostId: "host-a", repo: "/home/dev/work/example-repo", sharedDirectories: ["node_modules"], setupScript: "make", needsConfirmation: true });
     const { props } = renderPage({ onWorktreeSettings });
-    fireEvent.click(await screen.findByRole("button", { name: /当前目录/ }));
+    fireEvent.click(await screen.findByRole("button", { name: gitStatus.branch }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
     await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("button", { name: "新分支: moshi/…" }));
@@ -296,14 +861,17 @@ describe("NewSessionPage", () => {
     expect(vi.mocked(props.onStart).mock.calls[0][0]).not.toHaveProperty("runSetup");
   });
 
-  it("shows the host's keeper as following the host, and cannot change it here", async () => {
-    const { props } = renderPage({ onEditHost: vi.fn() });
-    fireEvent.click(screen.getByRole("button", { name: /tmux.*跟随主机/ }));
-    const keepers = screen.getByRole("menu", { name: "会话保留方式" });
-    expect(within(keepers).getByRole("menuitemradio", { name: /^✓?tmux/ })).toHaveAttribute("aria-checked", "true");
-    expect(within(keepers).getByRole("menuitemradio", { name: /后台进程/ })).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(within(keepers).getByRole("menuitem", { name: "编辑主机…" }));
-    expect(props.onEditHost).toHaveBeenCalledWith(host);
+  it("omits the keeper settings from both the environment and session options", () => {
+    renderPage({ context: { hostId: mac.id }, onEditHost: vi.fn() });
+    fireEvent.click(screen.getByRole("button", { name: "此计算机" }));
+    const environment = screen.getByRole("menu", { name: "连接到" });
+    fireEvent.click(within(environment).getByRole("menuitem", { name: "SSH 主机" }));
+    expect(environment).not.toHaveTextContent(/后台进程|跟随主机|tmux/);
+    expect(environment.querySelector(".new-session__attach-list")).toBeNull();
+    const options = openOptions();
+    expect(options).not.toHaveTextContent("跟随主机");
+    expect(within(options).queryByRole("menu", { name: "会话保留方式" })).toBeNull();
+    expect(within(options).queryByText("编辑主机…")).toBeNull();
   });
 
   it("lists only the host's sessions not yet in the Hub and attaches one", async () => {
@@ -313,8 +881,10 @@ describe("NewSessionPage", () => {
       { name: "htop", windows: 1, attachedClients: 0 },
     ];
     const { props } = renderPage({ onListSessions: vi.fn().mockResolvedValue(listed) });
-    expect(await screen.findByText("tmux 会话，还没接入 Hub 的有 2 个")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "接入 host-a 上已有的会话" }));
+    const attach = screen.getByRole("button", { name: "会话选项" });
+    await waitFor(() => expect(attach).toHaveTextContent("2"));
+    fireEvent.click(attach);
+    expect(screen.getByText("tmux 会话，还没接入 Hub 的有 2 个")).toBeInTheDocument();
     expect(screen.queryByText("example-repo-pr")).toBeNull();
     const row = screen.getByText("build-old").closest(".new-session__attach-row") as HTMLElement;
     expect(within(row).getByText("tmux · 2 个窗口")).toBeInTheDocument();
@@ -322,7 +892,11 @@ describe("NewSessionPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "接入 build-old" }));
     await waitFor(() => expect(props.onAttach).toHaveBeenCalledWith(host, listed[1]));
 
-    fireEvent.click(screen.getByRole("button", { name: "跳过 tmux，直接打开终端" }));
+    fireEvent.click(screen.getByRole("button", { name: "host-a" }));
+    expect(screen.queryByRole("button", { name: "接入 htop" })).toBeNull();
+    const options = openOptions();
+    expect(within(options).getByRole("button", { name: "接入 htop" })).toBeInTheDocument();
+    fireEvent.click(within(options).getByRole("menuitem", { name: "直接启动终端" }));
     await waitFor(() => expect(props.onOpenShell).toHaveBeenCalledWith(host));
   });
 
@@ -330,23 +904,20 @@ describe("NewSessionPage", () => {
     const daemonSession = { name: "work", windows: 1, attachedClients: 0, backend: "moshi" as const };
     const tmuxSession = { name: "work", windows: 2, attachedClients: 0, backend: "tmux" as const };
     const { props } = renderPage({ context: { hostId: "mac" }, onListSessions: vi.fn().mockResolvedValue([daemonSession, tmuxSession]) });
-    expect(screen.getByRole("button", { name: /后台进程.*跟随主机/ })).toBeInTheDocument();
+    expect(openOptions()).not.toHaveTextContent("后台进程 · 跟随主机");
     expect(await screen.findByText("后台进程和 tmux 会话，还没接入 Hub 的有 2 个")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "接入 本机 上已有的会话" }));
     const rows = [...document.querySelectorAll(".new-session__attach-row")] as HTMLElement[];
     expect(rows.map((row) => row.textContent)).toEqual(["work后台进程接入", "worktmux · 2 个窗口接入"]);
-    // A plain ssh shell is not offered: on a daemon host a terminal is a kept daemon session.
-    expect(screen.queryByRole("button", { name: /跳过 tmux/ })).toBeNull();
     fireEvent.click(screen.getAllByRole("button", { name: "接入 work" })[1]);
     await waitFor(() => expect(props.onAttach).toHaveBeenCalledWith(mac, tmuxSession));
   });
 
   it("keeps tmux on this Mac's record from before the keeper setting existed", async () => {
     const oldMac = { ...mac, sessionKeeper: undefined };
-    renderPage({ hosts: [{ host: oldMac, runtimeState: "online", sessions: [] }], context: { hostId: "mac" } });
-    expect(screen.getByRole("button", { name: /tmux.*跟随主机/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "接入 本机 上已有的会话" }));
-    expect(screen.getByRole("button", { name: "跳过 tmux，直接打开终端" })).toBeInTheDocument();
+    const { props } = renderPage({ hosts: [{ host: oldMac, runtimeState: "online", sessions: [] }], context: { hostId: "mac" } });
+    launchTerminal();
+    await waitFor(() => expect(props.onOpenShell).toHaveBeenCalledExactlyOnceWith(oldMac));
+    expect(props.onStart).not.toHaveBeenCalled();
   });
 
   it("does not show the previous host's sessions while another host loads", async () => {
@@ -354,14 +925,15 @@ describe("NewSessionPage", () => {
       ? Promise.resolve([{ name: "old-host-session", windows: 1, attachedClients: 0 }])
       : new Promise<never>(() => undefined));
     renderPage({ onListSessions });
-    fireEvent.click(screen.getByRole("button", { name: "接入 host-a 上已有的会话" }));
-    await screen.findByText("old-host-session");
+    fireEvent.click(screen.getByRole("button", { name: "会话选项" }));
+    await screen.findByRole("button", { name: "接入 old-host-session" });
     fireEvent.click(screen.getByRole("button", { name: /^host-a/ }));
     const hostMenu = screen.getByRole("menu", { name: "连接到" });
-    expect(within(hostMenu).getByRole("menuitemradio", { name: /本机.*me@127\.0\.0\.1 · 后台进程/ })).toBeInTheDocument();
-    fireEvent.click(within(hostMenu).getByRole("menuitemradio", { name: /本机/ }));
+    fireEvent.click(within(hostMenu).getByRole("menuitemradio", { name: "此计算机 在本机上运行" }));
+    expect(screen.queryByRole("button", { name: "接入 old-host-session" })).toBeNull();
+    openOptions();
     expect(screen.queryByText("old-host-session")).toBeNull();
-    expect(screen.getByText(/正在读取/)).toBeInTheDocument();
+    expect(screen.getByText(/后台进程和 tmux 会话，正在读取/)).toBeInTheDocument();
   });
 
   it("picks a directory by browsing the host", async () => {
@@ -371,15 +943,20 @@ describe("NewSessionPage", () => {
         { name: "src", path: "/home/dev/src", kind: "directory" as const, symbolicLink: false, size: 0 },
         { name: "notes.txt", path: "/home/dev/notes.txt", kind: "file" as const, symbolicLink: false, size: 1 },
       ] });
-    renderPage({ context: { hostId: "host-a" }, sessions: [], onListDirectory });
-    fireEvent.click(screen.getByRole("button", { name: /主目录/ }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "浏览…" }));
-    expect(onListDirectory).toHaveBeenLastCalledWith("host-a", undefined);
-    fireEvent.click(await screen.findByRole("menuitem", { name: "src" }));
-    expect(screen.queryByRole("menuitem", { name: "notes.txt" })).toBeNull();
-    await screen.findByText("没有子目录");
-    fireEvent.click(screen.getByRole("button", { name: "选这个目录" }));
-    expect(screen.getByRole("heading")).toHaveTextContent("在src里做什么？");
+    const { props } = renderPage({ context: { hostId: mac.id }, sessions: [], onListDirectory });
+    const dialog = openProjectDialog();
+    fireEvent.click(within(dialog).getByRole("tab", { name: "远程" }));
+    expect(within(dialog).queryByRole("button", { name: "本机" })).toBeNull();
+    expect(onListDirectory).toHaveBeenLastCalledWith(host.id);
+    fireEvent.click(await within(dialog).findByRole("button", { name: "src" }));
+    expect(within(dialog).queryByText("notes.txt")).toBeNull();
+    await within(dialog).findByText("没有子目录");
+    fireEvent.click(within(dialog).getByRole("button", { name: "选这个目录" }));
+    expect(dialog).not.toBeInTheDocument();
+    expect(projectButton()).toHaveTextContent("src");
+    expect(props.onInspectGit).toHaveBeenCalledWith(host.id, "/home/dev/src");
+    start();
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ hostId: host.id, directory: "/home/dev/src" })));
   });
 
   it("shows only the folder asked for last when an earlier listing answers late", async () => {
@@ -388,8 +965,8 @@ describe("NewSessionPage", () => {
       answers[path ?? "~"] = resolve;
     }));
     renderPage({ context: { hostId: "host-a" }, sessions: [], onListDirectory });
-    fireEvent.click(screen.getByRole("button", { name: /主目录/ }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "浏览…" }));
+    const dialog = openProjectDialog();
+    expect(within(dialog).getByRole("tab", { name: "远程", selected: true })).toBeInTheDocument();
     const field = screen.getByRole("textbox", { name: "主机上的绝对路径" });
     fireEvent.change(field, { target: { value: "/srv/a" } });
     fireEvent.submit(field.closest("form")!);
@@ -400,7 +977,7 @@ describe("NewSessionPage", () => {
     await act(async () => answers["~"]({ path: "/home/dev", parentPath: "/home", entries: [] }));
     expect(screen.getByRole("textbox", { name: "主机上的绝对路径" })).toHaveValue("/srv/b");
     fireEvent.click(screen.getByRole("button", { name: "选这个目录" }));
-    expect(screen.getByRole("heading")).toHaveTextContent("在b里做什么？");
+    expect(projectButton()).toHaveTextContent("b");
   });
 
   it("keeps the page and its text when starting fails, and says why", async () => {
@@ -414,7 +991,7 @@ describe("NewSessionPage", () => {
 
   it("refuses a session name tmux would not take", async () => {
     const { props } = renderPage();
-    fireEvent.click(screen.getByRole("button", { name: "名称: 自动命名" }));
+    fireEvent.click(screen.getByRole("button", { name: "会话选项" }));
     fireEvent.change(screen.getByRole("textbox", { name: "名称" }), { target: { value: "my session" } });
     start();
     expect(await screen.findByRole("alert")).toHaveTextContent("会话名只能包含");
@@ -422,6 +999,23 @@ describe("NewSessionPage", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "名称" }), { target: { value: "my-session" } });
     start();
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ name: "my-session" })));
+  });
+
+  it("keeps home open on Escape while allowing popovers to close and the draft to be cleared", () => {
+    const { props } = renderPage({ hideClose: true, context: undefined });
+    const prompt = screen.getByRole("textbox", { name: /第一条消息/ });
+    fireEvent.change(prompt, { target: { value: "keep me" } });
+    expect(screen.queryByRole("button", { name: "关闭（Esc）" })).toBeNull();
+
+    const menu = openPermissions();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(menu).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^权限 · / })).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(prompt).toHaveValue("keep me");
+    fireEvent.click(screen.getByRole("button", { name: "清空草稿" }));
+    expect(prompt).toHaveValue("");
+    expect(props.onClose).not.toHaveBeenCalled();
   });
 
   it("closes with Escape, and not while a session is being made", async () => {
@@ -436,30 +1030,108 @@ describe("NewSessionPage", () => {
     expect(props.onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("shows each host's connection status and offers to add one", () => {
-    const onAddHost = vi.fn();
-    renderPage({ hosts: [hosts[0], { host: { ...mac, autoConnect: false }, runtimeState: "disconnected", sessions: [] }], onAddHost });
-    fireEvent.click(screen.getByRole("button", { name: /^host-a/ }));
-    expect(screen.getByRole("menuitemradio", { name: /host-a.*已连接/ })).toBeInTheDocument();
-    expect(screen.getByRole("menuitemradio", { name: /本机.*已断开/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("menuitem", { name: "添加 SSH 主机…" }));
-    expect(onAddHost).toHaveBeenCalled();
+  it("shows SSH connection status and lets the user switch hosts", () => {
+    const other = { ...host, id: "other", displayName: "Other", autoConnect: false };
+    renderPage({ hosts: [...hosts, { host: other, runtimeState: "online", sessions: [] }] });
+    fireEvent.click(screen.getByRole("button", { name: host.displayName }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "SSH 主机" }));
+    expect(screen.getByRole("menuitemradio", { name: /host-a.*已连接/, checked: true })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "添加新主机…" })).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Other.*已断开/ }));
+    expect(screen.getByRole("button", { name: "Other" })).toBeInTheDocument();
+    expect(projectButton()).toHaveTextContent("选择项目");
   });
 });
 
 describe("NewSessionPage with other catalog Agents", () => {
   const detected = (installed: string[]) => vi.fn(async (hostId: string) => ({ hostId, installed, checkedAt: "2026-11-23T00:00:00.000Z" })) as unknown as NonNullable<NewSessionPageProps["onDetectAgents"]>;
-  const openAgents = async (): Promise<HTMLElement> => {
-    fireEvent.click(screen.getByRole("button", { name: "Agent、模型与思考深度" }));
-    return screen.getByRole("menu", { name: "Agent" });
-  };
+  const liveModels: BrainModelOption[] = [
+    ...models,
+    { provider: "antigravity", id: "", label: "Antigravity（默认）", isDefault: true, supportedEfforts: ["low", "high"] },
+    { provider: "antigravity", id: "gemini-4-neon", label: "Gemini 4 Neon", supportedEfforts: ["auto", "medium", "high"] },
+    { provider: "antigravity", id: "gemini-4-carbon", label: "Gemini 4 Carbon", supportedEfforts: ["xhigh", "max"] },
+    { provider: "gemini", id: "gemini-2.5-pro", label: "Gemini Pro（本机）", labelEn: "Gemini Pro (local)", supportedEfforts: [] },
+    { provider: "gemini", id: "gemini-4-neon", label: "Gemini Neon CLI", supportedEfforts: ["low", "medium"] },
+    { provider: "opencode", id: "local/model", label: "Local model", supportedEfforts: [] },
+  ];
+
+  it("offers live Antigravity models and their own efforts before local host registration", async () => {
+    const { props } = renderPage({
+      hosts: [], context: undefined, onEnsureLocalHost: vi.fn().mockResolvedValue(mac),
+      onModelOptions: vi.fn().mockResolvedValue(liveModels),
+    });
+    const menu = within(openAgentMenu());
+    fireEvent.click(await menu.findByRole("menuitemradio", { name: /^Antigravity/ }));
+    expect(menu.getByText("模型").querySelector(".agent-glyph--antigravity")).toBeInTheDocument();
+    const effortLabels = () => within(menu.getByRole("group", { name: "思考深度" }))
+      .getAllByRole("menuitemradio").map((item) => item.textContent);
+    expect(effortLabels()).toEqual(["自动", "低", "高"]);
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "Gemini 4 Neon" }));
+    expect(effortLabels()).toEqual(["自动", "中", "高"]);
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "高" }));
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "Gemini 4 Carbon" }));
+    expect(effortLabels()).toEqual(["自动", "极高", "最高"]);
+    expect(menu.getByRole("menuitemradio", { name: "自动", checked: true })).toBeInTheDocument();
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "最高" }));
+    expect(screen.getByRole("button", { name: "Agent、模型与思考深度" })).toHaveTextContent("Gemini 4 Carbon · 最高");
+    start();
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
+      agent: "antigravity", model: "gemini-4-carbon", effort: "max",
+    })));
+  });
+
+  it("prefers live Gemini labels and efforts while keeping static choices and custom input", async () => {
+    const { props } = renderPage({
+      language: "en", onDetectAgents: detected(["gemini"]), onModelOptions: vi.fn().mockResolvedValue(liveModels),
+    });
+    const trigger = screen.getByRole("button", { name: "Agent, model and thinking" });
+    fireEvent.click(trigger);
+    const menu = within(screen.getByRole("menu", { name: "Agent" }));
+    fireEvent.click(await menu.findByRole("menuitemradio", { name: /^Gemini/ }));
+    expect(menu.queryByText("Gemini 2.5 Pro")).toBeNull();
+    expect(menu.getByText("Gemini 2.5 Flash")).toBeInTheDocument();
+    expect(menu.getByRole("textbox", { name: "Other model" })).toBeEnabled();
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "Gemini Neon CLI" }));
+    const efforts = within(menu.getByRole("group", { name: "Thinking" }));
+    expect(efforts.getAllByRole("menuitemradio").map((item) => item.textContent)).toEqual(["Auto", "Low", "Medium"]);
+    fireEvent.click(efforts.getByRole("menuitemradio", { name: "Low" }));
+    fireEvent.click(menu.getByRole("menuitemradio", { name: "Gemini Pro (local)" }));
+    expect(menu.queryByRole("group", { name: "Thinking" })).toBeNull();
+    expect(trigger).toHaveTextContent("Gemini Pro (local)");
+    fireEvent.click(screen.getByRole("button", { name: "Start task" }));
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledOnce());
+    const [input] = vi.mocked(props.onStart).mock.calls[0];
+    expect(input).toMatchObject({ agent: "gemini", model: "gemini-2.5-pro" });
+    expect(input).not.toHaveProperty("effort");
+  });
+
+  it("uses catalog providers only until the host reports its installed Agents", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    renderPage({
+      onModelOptions: vi.fn().mockResolvedValue(liveModels),
+      onDetectAgents: async (hostId) => {
+        await pending;
+        return { hostId, installed: ["claude", "codex"], checkedAt: "2026-11-23T00:00:00.000Z" };
+      },
+    });
+    const menu = within(openAgentMenu());
+    fireEvent.click(await menu.findByRole("menuitemradio", { name: /^OpenCode/ }));
+    expect(menu.getByRole("menuitemradio", { name: "Local model" })).toBeInTheDocument();
+    expect(menu.getByRole("menuitemradio", { name: /^Antigravity/ })).toBeInTheDocument();
+    await act(async () => finish());
+    expect(menu.getByRole("menuitemradio", { name: /^OpenCode/, checked: true })).toBeInTheDocument();
+    expect(menu.queryByRole("menuitemradio", { name: /^Antigravity/ })).toBeNull();
+    fireEvent.click(menu.getByRole("menuitem", { name: /更多 Agent/ }));
+    expect(menu.getByRole("menuitem", { name: /^Antigravity.*没有装在这台主机上/ })).toBeInTheDocument();
+  });
 
   it("lists the Agents the host has, with each one's models, typed model and own permission levels", async () => {
     const onDetectAgents = detected(["claude", "gemini", "kimi"]);
     const { props } = renderPage({ onDetectAgents });
-    const menu = await openAgents();
-    expect(onDetectAgents).toHaveBeenCalledWith("host-a", false);
+    const menu = openAgentMenu();
     fireEvent.click(await within(menu).findByRole("menuitemradio", { name: /^Gemini/ }));
+    expect(onDetectAgents).toHaveBeenCalledWith("host-a", false);
     expect(within(menu).getByRole("menuitemradio", { name: /^Kimi/ })).toBeInTheDocument();
     expect(within(menu).queryByRole("menuitemradio", { name: /^Cursor/ })).toBeNull();
     // Gemini's catalog models, a typed one, and no thinking depth (it has no flag for it).
@@ -467,12 +1139,12 @@ describe("NewSessionPage with other catalog Agents", () => {
     expect(within(menu).queryByRole("group", { name: "思考深度" })).toBeNull();
     fireEvent.change(within(menu).getByRole("textbox", { name: "其他模型" }), { target: { value: "gemini-3-pro-preview-0611" } });
     fireEvent.submit(within(menu).getByRole("textbox", { name: "其他模型" }));
+    expect(props.onStart).not.toHaveBeenCalled();
     expect(within(menu).getByRole("menuitemradio", { name: /gemini-3-pro-preview-0611/ })).toHaveAttribute("aria-checked", "true");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.getByRole("button", { name: "Agent、模型与思考深度" })).toHaveTextContent("Gemini");
 
-    fireEvent.click(screen.getByRole("button", { name: "权限: 默认" }));
-    const permissions = screen.getByRole("menu", { name: "权限" });
+    const permissions = openPermissions();
     expect(within(permissions).getAllByRole("menuitemradio").map((item) => item.textContent)).toEqual([
       expect.stringContaining("默认"), expect.stringContaining("--yolo"),
     ]);
@@ -487,7 +1159,7 @@ describe("NewSessionPage with other catalog Agents", () => {
 
   it("still offers Claude and Codex where the check missed them, saying so", async () => {
     renderPage({ onDetectAgents: detected(["gemini"]) });
-    const menu = await openAgents();
+    const menu = openAgentMenu();
     expect(await within(menu).findByRole("menuitemradio", { name: /^Claude.*没有装在这台主机上（claude）/ })).toBeInTheDocument();
     expect(within(menu).getByRole("menuitemradio", { name: /^Codex.*没有装在这台主机上（codex）/ })).toBeInTheDocument();
   });
@@ -495,7 +1167,8 @@ describe("NewSessionPage with other catalog Agents", () => {
   it("drops a remembered level the chosen Agent has no flag for", async () => {
     store.set("moshi-hub.new-session.v1", JSON.stringify({ agent: "kimi", models: {}, effort: "high", permission: "read-only" }));
     const { props } = renderPage({ onDetectAgents: detected(["kimi"]) });
-    expect(screen.getByRole("button", { name: "权限: 默认" })).toBeInTheDocument();
+    openPermissions();
+    expect(checkedPermission()).toHaveTextContent("默认");
     start();
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith({ hostId: "host-a", agent: "kimi", directory: "/home/dev/work/example-repo", checkout: "current", permission: "default" }));
   });
@@ -503,11 +1176,11 @@ describe("NewSessionPage with other catalog Agents", () => {
   it("starts an Agent from its defaults in 设置 › Agent 启动", async () => {
     const onLaunchDefaults = vi.fn(async () => ({ agents: { grok: { model: "grok-4.6", effort: "xhigh" as const, permission: "full" as const } } }));
     const { props } = renderPage({ onDetectAgents: detected(["grok"]), onLaunchDefaults });
-    const menu = await openAgents();
+    const menu = openAgentMenu();
     await waitFor(() => expect(onLaunchDefaults).toHaveBeenCalled());
     fireEvent.click(await within(menu).findByRole("menuitemradio", { name: /^Grok/ }));
     expect(within(menu).getByRole("menuitemradio", { name: /Grok 4.6/ })).toHaveAttribute("aria-checked", "true");
-    expect(within(menu).getByRole("menuitemradio", { name: "很高" })).toHaveAttribute("aria-checked", "true");
+    expect(within(menu).getByRole("menuitemradio", { name: "极高" })).toHaveAttribute("aria-checked", "true");
     fireEvent.keyDown(window, { key: "Escape" });
     start();
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ agent: "grok", model: "grok-4.6", effort: "xhigh", permission: "full" })));
@@ -522,7 +1195,7 @@ describe("NewSessionPage with other catalog Agents", () => {
     const onOpenExternal = vi.fn();
     const onDetectAgents = detected(["claude", "codex"]);
     const { props } = renderPage({ onDetectAgents, onOpenExternal });
-    const menu = await openAgents();
+    const menu = openAgentMenu();
     fireEvent.click(await within(menu).findByRole("menuitem", { name: /更多 Agent（\d+ 个未安装）/ }));
     fireEvent.click(within(menu).getByRole("menuitem", { name: new RegExp(`^${name}.*没有装在这台主机上（${command}）`) }));
     const prompt = within(menu).getByRole("group", { name: `安装 ${name}` });
@@ -543,7 +1216,7 @@ describe("NewSessionPage with other catalog Agents", () => {
   it("points to the install guide for an Agent with no one-line install, and checks again on request", async () => {
     const onDetectAgents = detected([]);
     renderPage({ onDetectAgents });
-    const menu = await openAgents();
+    const menu = openAgentMenu();
     fireEvent.click(await within(menu).findByRole("menuitem", { name: /更多 Agent/ }));
     fireEvent.click(within(menu).getByRole("menuitem", { name: /^Aider/ }));
     const prompt = within(menu).getByRole("group", { name: "安装 Aider" });
@@ -557,7 +1230,7 @@ describe("NewSessionPage with other catalog Agents", () => {
   it("says when the check failed, and then lets any Agent be started", async () => {
     const onDetectAgents = vi.fn(async (hostId: string) => ({ hostId, installed: [], checkedAt: "", error: "没能检查 host-a 上装了哪些 Agent：The remote SSH command failed" })) as unknown as NonNullable<NewSessionPageProps["onDetectAgents"]>;
     const { props } = renderPage({ onDetectAgents });
-    const menu = await openAgents();
+    const menu = openAgentMenu();
     expect(await within(menu).findByText(/没能检查 host-a/)).toBeInTheDocument();
     fireEvent.click(within(menu).getByRole("menuitem", { name: /其他 Agent/ }));
     fireEvent.click(within(menu).getByRole("menuitem", { name: /^Cursor/ }));
@@ -592,19 +1265,22 @@ it("seeds a new session from global defaultPermission when the Agent has no over
     agents: { codex: { permission: "read-only" as const } },
   });
   const { props } = renderPage({ onDetectAgents, onLaunchDefaults });
-  await waitFor(() => expect(screen.getByRole("button", { name: "权限: Auto" })).toBeInTheDocument());
+  openPermissions();
+  await waitFor(() => expect(checkedPermission()).toHaveTextContent("自动"));
   start();
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ agent: "claude", permission: "auto" })));
 
   // Per-Agent override takes precedence over global defaultPermission.
   fireEvent.click(screen.getByRole("button", { name: "Agent、模型与思考深度" }));
   fireEvent.click(within(screen.getByRole("menu", { name: "Agent" })).getByRole("menuitemradio", { name: /^Codex/ }));
-  expect(screen.getByRole("button", { name: "权限: 只读" })).toBeInTheDocument();
+  openPermissions();
+  expect(checkedPermission()).toHaveTextContent("只读");
 
   // Unsupported global level ("auto" on Kimi, which only supports default/full) falls back to "default".
-  fireEvent.click(within(screen.getByRole("menu", { name: "Agent" })).getByRole("menuitemradio", { name: /^Kimi/ }));
+  fireEvent.click(within(openAgentMenu()).getByRole("menuitemradio", { name: /^Kimi/ }));
+  openPermissions();
+  expect(checkedPermission()).toHaveTextContent("默认");
   fireEvent.keyDown(window, { key: "Escape" });
-  expect(screen.getByRole("button", { name: "权限: 默认" })).toBeInTheDocument();
   start();
   await waitFor(() => expect(props.onStart).toHaveBeenCalledTimes(2));
   expect(vi.mocked(props.onStart).mock.calls[1][0]).toMatchObject({ agent: "kimi", permission: "default" });
@@ -616,11 +1292,12 @@ it("always sends explicit permission: 'default' when user switches back from glo
     agents: { claude: { permission: "full" as const } },
   });
   const { props } = renderPage({ onLaunchDefaults });
-  await waitFor(() => expect(screen.getByRole("button", { name: "权限: 完全访问" })).toBeInTheDocument());
-
-  fireEvent.click(screen.getByRole("button", { name: "权限: 完全访问" }));
+  openPermissions();
+  await waitFor(() => expect(checkedPermission()).toHaveTextContent("完全访问"));
   fireEvent.click(within(screen.getByRole("menu", { name: "权限" })).getByRole("menuitemradio", { name: /^默认/ }));
-  expect(screen.getByRole("button", { name: "权限: 默认" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "权限 · 默认" })).toBeInTheDocument();
+  openPermissions();
+  expect(checkedPermission()).toHaveTextContent("默认");
 
   start();
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
@@ -644,7 +1321,7 @@ it("auto-selects new worktree when global worktreeDrivenMode is enabled, and res
     onWorktreeSettings: vi.fn().mockResolvedValue({ hostId: "host-a", repo: "/home/dev/work/example-repo", sharedDirectories: [], launchMode: "direct" }),
   });
   await waitFor(() => expect(directRun.props.onWorktreeSettings).toHaveBeenCalledWith("host-a", "/home/dev/work/example-repo"));
-  expect(await screen.findByRole("button", { name: /当前目录/ })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: gitStatus.branch })).toBeInTheDocument();
   start();
   await waitFor(() => expect(directRun.props.onStart).toHaveBeenCalledWith(expect.objectContaining({ checkout: "current" })));
 });
@@ -666,7 +1343,7 @@ it("starts directly in the existing worktree when opened from a worktree row (fr
     onWorktreeSettings: vi.fn().mockResolvedValue({ hostId: "host-a", repo: "/home/dev/work/example-repo", sharedDirectories: [], launchMode: "worktree" }),
   });
   await waitFor(() => expect(props.onWorktreeSettings).toHaveBeenCalled());
-  expect(await screen.findByRole("button", { name: /当前目录/ })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: gitStatus.branch })).toBeInTheDocument();
   start();
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ checkout: "current" })));
 });
@@ -689,12 +1366,12 @@ it("keeps a manual checkout choice when repository worktree settings arrive late
     resolveSettings = resolve;
   }));
   const { props } = renderPage({ worktreeDrivenMode: false, onWorktreeSettings });
-  fireEvent.click(await screen.findByRole("button", { name: /当前目录/ }));
+  fireEvent.click(await screen.findByRole("button", { name: gitStatus.branch }));
   fireEvent.click(screen.getByRole("menuitemradio", { name: /当前目录/ }));
   await act(async () => {
     resolveSettings({ hostId: "host-a", repo: "/home/dev/work/example-repo", sharedDirectories: [], launchMode: "worktree" });
   });
-  expect(screen.getByRole("button", { name: /当前目录/ })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: gitStatus.branch })).toBeInTheDocument();
   start();
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ checkout: "current" })));
 });
@@ -706,7 +1383,7 @@ it("waits for pending repository worktree settings before launching with untouch
   }));
   const { props } = renderPage({ worktreeDrivenMode: false, onWorktreeSettings });
   // Wait for repository inspection to finish and start worktree settings load.
-  await screen.findByRole("button", { name: /当前目录/ });
+  await screen.findByRole("button", { name: gitStatus.branch });
   await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalled());
   // Submit BEFORE onWorktreeSettings resolves.
   start();
@@ -787,14 +1464,14 @@ it("refuses silent fallback to current checkout when git inspection fails even w
 it("refuses silent fallback to current checkout when repository worktree settings lookup fails", async () => {
   const onWorktreeSettings = vi.fn().mockRejectedValue(new Error("ssh timeout"));
   const { props } = renderPage({ worktreeDrivenMode: false, onWorktreeSettings });
-  await screen.findByRole("button", { name: /当前目录/ });
+  await screen.findByRole("button", { name: gitStatus.branch });
   await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalled());
   start();
   expect(await screen.findByRole("alert")).toHaveTextContent("worktree 设置");
   expect(props.onStart).not.toHaveBeenCalled();
 
   // Explicit choice allows launching in current directory.
-  fireEvent.click(screen.getByRole("button", { name: /当前目录/ }));
+  fireEvent.click(screen.getByRole("button", { name: gitStatus.branch }));
   fireEvent.click(screen.getByRole("menuitemradio", { name: /当前目录/ }));
   start();
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({ checkout: "current" })));
@@ -803,7 +1480,7 @@ it("refuses silent fallback to current checkout when repository worktree setting
 it("refuses silent fallback to current checkout when repository worktree settings resolves to undefined", async () => {
   const onWorktreeSettings = vi.fn().mockResolvedValue(undefined);
   const { props } = renderPage({ worktreeDrivenMode: false, onWorktreeSettings });
-  await screen.findByRole("button", { name: /当前目录/ });
+  await screen.findByRole("button", { name: gitStatus.branch });
   await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalled());
   start();
   expect(await screen.findByRole("alert")).toHaveTextContent("worktree 设置");
@@ -821,7 +1498,7 @@ it("invalidates cached git inspection and worktree launch defaults when the host
     onWorktreeSettings,
   });
   await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalledTimes(1));
-  expect(await screen.findByRole("button", { name: /当前目录/ })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: gitStatus.branch })).toBeInTheDocument();
 
   // Host record is edited to point to a different machine while NewSessionPage stays open.
   const editedHosts: HostSnapshot[] = [
@@ -878,7 +1555,7 @@ it("cancels pending launch preparation when NewSessionPage unmounts before looku
     }),
   );
   const { props, view } = renderPage({ worktreeDrivenMode: false, onWorktreeSettings });
-  await screen.findByRole("button", { name: /当前目录/ });
+  await screen.findByRole("button", { name: gitStatus.branch });
   await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalled());
 
   start();
@@ -901,7 +1578,7 @@ it("disables checkout editing while a pending launch awaits repository settings"
     }),
   );
   const { props } = renderPage({ worktreeDrivenMode: false, onWorktreeSettings });
-  const checkoutButton = await screen.findByRole("button", { name: /当前目录/ });
+  const checkoutButton = await screen.findByRole("button", { name: gitStatus.branch });
   await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalled());
   expect(checkoutButton).not.toBeDisabled();
 
@@ -942,7 +1619,7 @@ it("keeps fromWorktree direct checkout when switching to a worktree context on a
     />,
   );
   await waitFor(() => expect(onInspectGit).toHaveBeenCalledWith("mac", "/Users/me/wt-feature"));
-  expect(await screen.findByRole("button", { name: /当前目录/ })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: gitStatus.branch })).toBeInTheDocument();
   start();
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
     hostId: "mac",
@@ -952,8 +1629,6 @@ it("keeps fromWorktree direct checkout when switching to a worktree context on a
 });
 
 describe("NewSessionPage local folder picker and image paste", () => {
-  const dirButton = (): HTMLElement => within(document.querySelector('[data-ns-menu="dir"]') as HTMLElement).getByRole("button");
-
   it("opens the native folder picker instead of the inline browser when browsing on this Mac", async () => {
     const onPickLocalDirectory = vi.fn().mockResolvedValue("/Users/me/projects/demo/");
     const onListDirectory = vi.fn();
@@ -963,12 +1638,53 @@ describe("NewSessionPage local folder picker and image paste", () => {
       onPickLocalDirectory,
       onListDirectory,
     });
-    fireEvent.click(dirButton());
-    fireEvent.click(screen.getByRole("menuitem", { name: "浏览…" }));
+    fireEvent.click(within(openProjectDialog()).getByRole("button", { name: "添加文件夹" }));
     expect(onPickLocalDirectory).toHaveBeenCalledWith("/Users/me/work/moshihub");
     expect(onListDirectory).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "选这个目录" })).toBeNull();
-    await waitFor(() => expect(screen.getByRole("heading")).toHaveTextContent("在demo里做什么？"));
+    await waitFor(() => expect(projectButton()).toHaveTextContent("demo"));
+  });
+
+  it("registers this computer when picking a local project from an SSH draft", async () => {
+    const draftStore = createNewSessionDraftStore();
+    const other = { ...host, id: "other", displayName: "Other" };
+    const { props } = renderPage({
+      draftStore, hosts: [{ ...hosts[0], host: other }, hosts[0]],
+      onEnsureLocalHost: vi.fn().mockResolvedValue(mac),
+      onPinLocalDirectory: vi.fn(),
+      onPickLocalDirectory: vi.fn().mockResolvedValue("/Users/me/elo/"),
+      onListDirectory: vi.fn().mockResolvedValue({ path: "/home/dev", entries: [] }),
+    });
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Keep my task" } });
+    const dialog = openProjectDialog();
+    expect(within(dialog).getByRole("button", { name: host.displayName, pressed: true })).toBeInTheDocument();
+    expect(props.onListDirectory).toHaveBeenCalledWith(host.id);
+    fireEvent.click(within(dialog).getByRole("tab", { name: "此计算机" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "添加文件夹" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(props.onPickLocalDirectory).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(props.onEnsureLocalHost).toHaveBeenCalledOnce();
+    expect(props.onPinLocalDirectory).toHaveBeenCalledExactlyOnceWith(mac.id, "/Users/me/elo");
+    expect(draftStore.getSnapshot()).toMatchObject({ hostId: mac.id, directory: "/Users/me/elo", prompt: "Keep my task" });
+    expect(props.onInspectGit).toHaveBeenLastCalledWith(mac.id, "/Users/me/elo");
+  });
+
+  it("ignores a late local folder result after skipping and keeps shortcuts inside the dialog", async () => {
+    let finish!: (path: string) => void;
+    const onPickLocalDirectory = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
+    const { props } = renderPage({ context: { hostId: mac.id }, onPickLocalDirectory, onPinLocalDirectory: vi.fn() });
+    const dialog = openProjectDialog();
+    fireEvent.click(within(dialog).getByRole("button", { name: "添加文件夹" }));
+    fireEvent.keyDown(window, { key: "Enter", metaKey: true });
+    expect(props.onStart).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "跳过" }));
+    await act(async () => finish("/Users/me/late"));
+    expect(props.onPinLocalDirectory).not.toHaveBeenCalled();
+    expect(projectButton()).toHaveTextContent("选择项目");
+    const reopened = openProjectDialog();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(reopened).not.toBeInTheDocument();
+    expect(props.onClose).not.toHaveBeenCalled();
   });
 
   it("keeps the current directory when the native folder picker is cancelled", async () => {
@@ -978,10 +1694,9 @@ describe("NewSessionPage local folder picker and image paste", () => {
       sessions: [],
       onPickLocalDirectory,
     });
-    fireEvent.click(dirButton());
-    fireEvent.click(screen.getByRole("menuitem", { name: "浏览…" }));
+    fireEvent.click(within(openProjectDialog()).getByRole("button", { name: "添加文件夹" }));
     await waitFor(() => expect(onPickLocalDirectory).toHaveBeenCalledOnce());
-    expect(screen.getByRole("heading")).toHaveTextContent("在moshihub里做什么？");
+    expect(projectButton()).toHaveTextContent("moshihub");
   });
 
   it("attaches pasted images, previews and removes them, and passes them to onStart", async () => {
@@ -994,17 +1709,19 @@ describe("NewSessionPage local folder picker and image paste", () => {
 
     fireEvent.paste(box, { clipboardData: { files: [image], types: ["Files"], getData: () => "" } });
     expect(await screen.findByAltText("shot.png")).toHaveAttribute("src", "blob:preview-1");
+    expect(box.closest(".fast-composer-body")).toContainElement(screen.getByAltText("shot.png"));
 
     // Removing the image revokes its preview URL and drops it.
     fireEvent.click(screen.getByRole("button", { name: "移去图片" }));
     expect(screen.queryByAltText("shot.png")).toBeNull();
+    expect(document.querySelector(".new-session__images-wrap")).toBeNull();
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:preview-1");
 
     // Paste again, add prompt text, and start.
     fireEvent.paste(box, { clipboardData: { files: [image], types: ["Files"], getData: () => "" } });
     await screen.findByAltText("shot.png");
     fireEvent.change(box, { target: { value: "帮我看看这张截图" } });
-    await screen.findByRole("button", { name: /当前目录/ });
+    await screen.findByRole("button", { name: gitStatus.branch });
     start();
 
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(
@@ -1024,7 +1741,7 @@ describe("NewSessionPage local folder picker and image paste", () => {
     // Switch host to this Mac before starting.
     fireEvent.click(screen.getByRole("button", { name: /^host-a/ }));
     fireEvent.click(within(screen.getByRole("menu", { name: "连接到" })).getByRole("menuitemradio", { name: /本机/ }));
-    start();
+    fireEvent.keyDown(box, { key: "Enter" });
 
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(
       expect.objectContaining({ hostId: "mac" }),
@@ -1043,7 +1760,7 @@ describe("NewSessionPage local folder picker and image paste", () => {
     await waitFor(() => expect(onReadClipboardImage).toHaveBeenCalledOnce());
     expect(await screen.findByAltText("image.jpg")).toHaveAttribute("src", "blob:raw-paste");
 
-    await screen.findByRole("button", { name: /当前目录/ });
+    await screen.findByRole("button", { name: gitStatus.branch });
     start();
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(
       expect.objectContaining({ hostId: "host-a" }),
@@ -1056,7 +1773,7 @@ describe("NewSessionPage local folder picker and image paste", () => {
     vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:qwen"), revokeObjectURL: vi.fn() }));
     const onWorktreeSettings = vi.fn().mockResolvedValue({ hostId: "host-a", repo: "/home/dev/work/example-repo", sharedDirectories: [], setupScript: "pnpm install" });
     const { props } = renderPage({ onWorktreeSettings });
-    fireEvent.click(await screen.findByRole("button", { name: /当前目录/ }));
+    fireEvent.click(await screen.findByRole("button", { name: gitStatus.branch }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
     await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalled());
 
@@ -1078,7 +1795,7 @@ describe("NewSessionPage local folder picker and image paste", () => {
     const image = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "keep.png", { type: "image/png" });
     fireEvent.paste(box, { clipboardData: { files: [image], types: ["Files"], getData: () => "" } });
     await screen.findByAltText("keep.png");
-    await screen.findByRole("button", { name: /当前目录/ });
+    await screen.findByRole("button", { name: gitStatus.branch });
 
     start();
     expect(await screen.findByRole("alert")).toHaveTextContent("SSH 上传失败");
@@ -1092,7 +1809,7 @@ describe("NewSessionPage local folder picker and image paste", () => {
     const makeImage = (name: string) => new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], name, { type: "image/png" });
 
     // Paste onto the directory button (focus outside textarea, e.g. right after closing Finder).
-    fireEvent.paste(dirButton(), { clipboardData: { files: [makeImage("after-picker.png")], types: ["Files"], getData: () => "" } });
+    fireEvent.paste(projectButton(), { clipboardData: { files: [makeImage("after-picker.png")], types: ["Files"], getData: () => "" } });
     expect(await screen.findByAltText("after-picker.png")).toBeInTheDocument();
     expect(screen.getByText("1 / 30 张图片")).toBeInTheDocument();
 
@@ -1136,24 +1853,24 @@ describe("NewSessionPage local folder picker and image paste", () => {
     const onReadClipboardImage = vi.fn().mockResolvedValue({ mimeType: "image/png", data: "iVBORw==" });
     renderPage({ onReadClipboardImage });
 
-    fireEvent.paste(dirButton(), { clipboardData: { files: [], types: [], getData: () => "" } });
+    fireEvent.paste(projectButton(), { clipboardData: { files: [], types: [], getData: () => "" } });
     await waitFor(() => expect(onReadClipboardImage).toHaveBeenCalledOnce());
     expect(await screen.findByAltText("image.png")).toHaveAttribute("src", "blob:native-unfocused");
   });
 
-  it("waits for an in-flight clipboard image read before submitting so fast Cmd+Enter does not drop it", async () => {
+  it.each([false, true])("waits for an in-flight image read before submitting on Enter (metaKey=%s)", async (metaKey) => {
     vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: vi.fn(() => "blob:deferred"), revokeObjectURL: vi.fn() }));
     let resolveClipboard!: (value: { mimeType: "image/png"; data: string }) => void;
     const onReadClipboardImage = vi.fn(() => new Promise<{ mimeType: "image/png"; data: string }>((resolve) => {
       resolveClipboard = resolve;
     }));
     const { props } = renderPage({ onReadClipboardImage });
-    await screen.findByRole("button", { name: /当前目录/ });
+    await screen.findByRole("button", { name: gitStatus.branch });
 
     const box = screen.getByRole("textbox", { name: /第一条消息/ });
     fireEvent.paste(box, { clipboardData: { files: [], types: ["image/png"], getData: () => "" } });
     // Submit immediately before the native pasteboard read resolves.
-    start();
+    fireEvent.keyDown(box, { key: "Enter", metaKey });
     expect(props.onStart).not.toHaveBeenCalled();
 
     await act(async () => {
@@ -1163,6 +1880,19 @@ describe("NewSessionPage local folder picker and image paste", () => {
       expect.objectContaining({ hostId: "host-a" }),
       [{ name: "image.png", mimeType: "image/png", data: "iVBORw==" }],
     ));
+  });
+
+  it("does not launch an empty task when a pending paste turns out to contain no image", async () => {
+    let finish!: (value: null) => void;
+    const onReadClipboardImage = vi.fn(() => new Promise<null>((resolve) => { finish = resolve; }));
+    const { props } = renderPage({ onReadClipboardImage, context: { hostId: host.id } });
+    const box = screen.getByRole("textbox", { name: /第一条消息/ });
+    fireEvent.paste(box, { clipboardData: { files: [], types: [], getData: () => "" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box).toBeDisabled();
+    await act(async () => finish(null));
+    expect(box).toBeEnabled();
+    expect(props.onStart).not.toHaveBeenCalled();
   });
 
   it("aborts submission if an in-flight clipboard read fails while repository checks are still pending", async () => {
@@ -1192,7 +1922,7 @@ describe("NewSessionPage local folder picker and image paste", () => {
     let rejectClipboard!: (error: Error) => void;
     const onReadClipboardImage = vi.fn(() => new Promise<never>((_resolve, reject) => { rejectClipboard = reject; }));
     const { props } = renderPage({ onReadClipboardImage });
-    await screen.findByRole("button", { name: /当前目录/ });
+    await screen.findByRole("button", { name: gitStatus.branch });
 
     const box = screen.getByRole("textbox", { name: /第一条消息/ });
     fireEvent.change(box, { target: { value: "Explain the screenshot" } });
@@ -1252,13 +1982,15 @@ it("preserves the complete App-owned draft across unmounts and failed launches",
   draftStore.update({ initialized: true, prompt: "exact prompt\n", images: [{ key: 7, name: "kept.png", mimeType: "image/png", data: "aW1hZ2U=", preview: "blob:kept" }], hostId: "host-a", directory: "/home/dev/work/example-repo", checkout: "worktree", checkoutChosen: true, start: { kind: "remote", ref: "refs/remotes/origin/main" }, taskName: "my task", branchName: "feature/kept", runSetup: false, name: "kept-session" });
   const onStart = vi.fn().mockRejectedValue(new Error("launch failed"));
   const { view, props } = renderPage({ draftStore, onStart, onWorktreeSettings: vi.fn().mockResolvedValue({ hostId: "host-a", repo: "/home/dev/work/example-repo", sharedDirectories: [], setupScript: "pnpm install" }) });
-  expect(await screen.findByRole("button", { name: /origin\/main/ })).toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("button", { name: /新 worktree/ }));
+  expect(screen.getByRole("button", { name: /origin\/main/ })).toBeInTheDocument();
   view.unmount();
   expect(revoke).not.toHaveBeenCalled();
   render(<NewSessionPage {...props} currentSession={{ ...hubSession, hostId: "mac", cwd: "/another" }} />);
   expect(screen.getByRole("textbox", { name: /第一条消息/ })).toHaveValue("exact prompt\n");
   expect(screen.getByAltText("kept.png")).toHaveAttribute("src", "blob:kept");
-  await screen.findByRole("button", { name: /origin\/main/ });
+  fireEvent.click(await screen.findByRole("button", { name: /新 worktree/ }));
+  expect(screen.getByRole("button", { name: /origin\/main/ })).toBeInTheDocument();
   start();
   await waitFor(() => expect(onStart).toHaveBeenCalledWith(expect.objectContaining({ hostId: "host-a", directory: "/home/dev/work/example-repo", checkout: "worktree", baseRemote: "refs/remotes/origin/main", taskName: "my task", branchName: "feature/kept", runSetup: false, name: "kept-session", prompt: "exact prompt\n" }), [{ name: "kept.png", mimeType: "image/png", data: "aW1hZ2U=" }]));
   expect(await screen.findByRole("alert")).toHaveTextContent("launch failed");
@@ -1274,7 +2006,7 @@ it("does not clear a newer draft when an older launch finishes", async () => {
   let finish!: () => void;
   const onStart = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
   const { view } = renderPage({ draftStore, onStart });
-  await screen.findByRole("button", { name: /当前目录/ });
+  await screen.findByRole("button", { name: gitStatus.branch });
   start();
   await waitFor(() => expect(onStart).toHaveBeenCalledOnce());
   view.unmount();
@@ -1317,7 +2049,7 @@ it("defaults plain terminal (shell) sessions to current directory even under wor
   // Switching to terminal (shell) automatically switches default checkout to current directory.
   fireEvent.click(screen.getByRole("button", { name: "Agent、模型与思考深度" }));
   fireEvent.click(screen.getByRole("menuitemradio", { name: /终端/ }));
-  expect(await screen.findByRole("button", { name: /当前目录/ })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: gitStatus.branch })).toBeInTheDocument();
 
   // Switching back to a non-shell agent restores new worktree default when untouched.
   fireEvent.click(screen.getByRole("menuitemradio", { name: /Codex/ }));
@@ -1325,18 +2057,18 @@ it("defaults plain terminal (shell) sessions to current directory even under wor
 
   // Switching back to terminal (shell) defaults to current directory and launches there.
   fireEvent.click(screen.getByRole("menuitemradio", { name: /终端/ }));
-  expect(await screen.findByRole("button", { name: /当前目录/ })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "打开终端（⌘↩）" }));
+  expect(await screen.findByRole("button", { name: gitStatus.branch })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
     agent: "shell",
     checkout: "current",
   })));
 
   // Explicitly choosing new worktree for terminal (shell) is respected.
-  fireEvent.click(screen.getByRole("button", { name: /当前目录/ }));
+  fireEvent.click(screen.getByRole("button", { name: gitStatus.branch }));
   fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
   expect(screen.getByRole("button", { name: /新 worktree/ })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "打开终端（⌘↩）" }));
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
   await waitFor(() => expect(props.onStart).toHaveBeenLastCalledWith(expect.objectContaining({
     agent: "shell",
     checkout: "worktree",
@@ -1347,9 +2079,9 @@ it("does not block plain terminal (shell) launch when repository worktree settin
   window.localStorage.setItem("moshi-hub.new-session.v1", JSON.stringify({ agent: "shell", models: {}, effort: "auto", permission: "default" }));
   const onWorktreeSettings = vi.fn().mockRejectedValue(new Error("ssh timeout"));
   const { props } = renderPage({ worktreeDrivenMode: true, onWorktreeSettings });
-  await screen.findByRole("button", { name: /当前目录/ });
+  await screen.findByRole("button", { name: gitStatus.branch });
   await waitFor(() => expect(onWorktreeSettings).toHaveBeenCalled());
-  fireEvent.click(screen.getByRole("button", { name: "打开终端（⌘↩）" }));
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
     agent: "shell",
     checkout: "current",
@@ -1406,13 +2138,14 @@ it("lists custom agents grouped with protocol tags, displays the selected custom
   fireEvent.click(openaiItem);
   expect(agentButton).toHaveTextContent("Company LLM");
   expect(agentButton).toHaveTextContent("OpenAI");
-  expect(screen.queryByRole("button", { name: /权限/ })).toBeNull();
+  expect(screen.queryByRole("menu", { name: "权限" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^权限 · / })).toBeNull();
 
-  await screen.findByRole("button", { name: /当前目录/ });
+  await screen.findByRole("button", { name: gitStatus.branch });
   fireEvent.change(screen.getByRole("textbox", { name: /第一条消息.*Company LLM/u }), {
     target: { value: "Review the diff" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "开始（⌘↩）" }));
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith({
     hostId: "host-a",
     agent: "custom:company-openai",
@@ -1448,8 +2181,8 @@ it("loads custom agents through window.moshi.invoke when onCustomAgents is not p
   expect(agentButton).toHaveTextContent("Local CLI");
   expect(agentButton).toHaveTextContent("CLI");
 
-  await screen.findByRole("button", { name: /Current checkout/ });
-  fireEvent.click(screen.getByRole("button", { name: "Start (⌘↩)" }));
+  await screen.findByRole("button", { name: gitStatus.branch });
+  fireEvent.click(screen.getByRole("button", { name: "Start task" }));
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
     hostId: "host-a",
     agent: "custom:local-cli",
@@ -1477,8 +2210,8 @@ it("loads custom agents through window.moshi.customAgents.list when present", as
   expect(agentButton).toHaveTextContent("Bridge ACP");
   expect(agentButton).toHaveTextContent("ACP");
 
-  await screen.findByRole("button", { name: /当前目录/ });
-  fireEvent.click(screen.getByRole("button", { name: "开始（⌘↩）" }));
+  await screen.findByRole("button", { name: gitStatus.branch });
+  fireEvent.click(screen.getByRole("button", { name: "开始任务" }));
   await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
     hostId: "host-a",
     agent: "custom:bridge-acp",

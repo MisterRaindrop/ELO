@@ -272,6 +272,18 @@ describe("DailyChatStore", () => {
     expect(await new DailyChatStore(userData).getRecord(chat.id)).not.toHaveProperty("autoTitlePending");
   });
 
+  it("restores full access and falls back to read-only for an unknown saved permission", async () => {
+    const chat = record({ permission: "full" });
+    await store.createRecord(chat, first(chat));
+    expect((await new DailyChatStore(userData).getRecord(chat.id))?.permission).toBe("full");
+
+    const saved = JSON.parse(await readFile(index, "utf8"));
+    saved.records[0].permission = "invalid";
+    await writeFile(index, JSON.stringify(saved));
+    expect((await new DailyChatStore(userData).getRecord(chat.id))?.permission).toBe("read-only");
+    expect(JSON.parse(await readFile(index, "utf8")).records[0].permission).toBe("read-only");
+  });
+
   it("persists binding and permission changes and clears native state when leaving a native driver", async () => {
     const chat = record({ nativeSessionId: "original-thread" });
     const user = first(chat);

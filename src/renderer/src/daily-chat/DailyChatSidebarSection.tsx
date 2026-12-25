@@ -13,13 +13,13 @@ const collapsedKey = "moshi-hub.daily-chat.recents-collapsed.v1";
 
 const copy = {
   "zh-CN": {
-    section: "日常聊天", newChat: "新聊天", recent: "最近", more: (count: number) => `展开更多（共 ${count} 条）`, less: "收起",
+    section: "日常聊天", newChat: "新聊天", pinned: "置顶", recent: "最近", more: (count: number) => `展开更多（共 ${count} 条）`, less: "收起",
     write: "运行中", wait: "等待审批", unread: "未读", actions: "更多操作", rename: "重命名", pin: "置顶", unpin: "取消置顶",
     promote: "转入项目工作区…", remove: "删除",
     confirm: (title: string) => `删除「${title}」？这会删除 ELO 内的聊天记录和临时目录。Agent 的原生日志可能仍保留。`,
   },
   en: {
-    section: "Daily chat", newChat: "New chat", recent: "Recent", more: (count: number) => `Show more (${count} total)`, less: "Show less",
+    section: "Daily chat", newChat: "New chat", pinned: "Pinned", recent: "Recent", more: (count: number) => `Show more (${count} total)`, less: "Show less",
     write: "Working", wait: "Awaiting approval", unread: "Unread", actions: "More actions", rename: "Rename", pin: "Pin", unpin: "Unpin",
     promote: "Move to project workspace…", remove: "Delete",
     confirm: (title: string) => `Delete “${title}”? This removes the chat history and scratch directory in ELO. The Agent may retain its own logs.`,
@@ -31,6 +31,7 @@ export interface DailyChatSidebarSectionProps {
   chats: readonly DailyChatSummary[];
   activeChatId?: string;
   draftActive?: boolean;
+  hideNewAction?: boolean;
   sidebarVisible?: boolean;
   onNewChat(): void;
   onOpenChat(chatId: string): void;
@@ -48,7 +49,7 @@ interface MenuPosition {
 }
 
 export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
-  language, chats, activeChatId, draftActive = false, sidebarVisible = true,
+  language, chats, activeChatId, draftActive = false, hideNewAction = false, sidebarVisible = true,
   onNewChat, onOpenChat, onRename, onPin, onPromote, onDelete,
 }: DailyChatSidebarSectionProps): React.JSX.Element {
   const t = copy[language];
@@ -78,11 +79,14 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
   }, [sorted]);
   const rows = useMemo(() => expanded || recentCount <= RECENT_LIMIT ? sorted
     : sorted.slice(0, sorted.length - recentCount + RECENT_LIMIT), [expanded, sorted, recentCount]);
-  const menuChat = menu && sidebarVisible && !collapsed ? rows.find((chat) => chat.id === menu.chatId) : undefined;
+  // In Chat mode only the recents fold. The pinned rows keep their own menus and inline editors.
+  const pinnedCount = hideNewAction ? sorted.length - recentCount : 0;
+  const visibleRows = useMemo(() => collapsed ? rows.slice(0, pinnedCount) : rows, [collapsed, pinnedCount, rows]);
+  const menuChat = menu && sidebarVisible ? visibleRows.find((chat) => chat.id === menu.chatId) : undefined;
 
   useLayoutEffect(() => {
-    if (!sidebarVisible || collapsed) setRenaming(undefined);
-  }, [sidebarVisible, collapsed]);
+    if (renaming && (!sidebarVisible || !visibleRows.some((chat) => chat.id === renaming))) setRenaming(undefined);
+  }, [sidebarVisible, visibleRows, renaming]);
   useLayoutEffect(() => {
     if (menu && !menuChat) setMenu(undefined);
   }, [menu, menuChat?.id]);
@@ -125,14 +129,29 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
     }
   }, [onRename, run]);
 
+  const renderRow = (chat: DailyChatSummary) => (
+    <DailyChatRow key={chat.id} chat={chat} t={t} active={chat.id === activeChatId}
+      renaming={renaming === chat.id} menuOpen={menuChat?.id === chat.id} menuId={menuId}
+      sidebarVisible={sidebarVisible} onMenu={setMenu} onOpenChat={onOpenChat}
+      onPin={togglePin} onFinishRename={finishRename} />
+  );
+
   return (
     <section className="daily-chat-sidebar" aria-label={t.section}>
-      <button type="button" className="daily-chat-sidebar__new" aria-current={draftActive ? "page" : undefined} onClick={onNewChat}>
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M13 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-7m-8 2 1-4 6-6a2 2 0 0 1 3 3l-6 6-4 1Z" />
-        </svg>
-        {t.newChat}
-      </button>
+      {!hideNewAction ? (
+        <button type="button" className="daily-chat-sidebar__new" aria-current={draftActive ? "page" : undefined} onClick={onNewChat}>
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M13 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-7m-8 2 1-4 6-6a2 2 0 0 1 3 3l-6 6-4 1Z" />
+          </svg>
+          {t.newChat}
+        </button>
+      ) : null}
+      {pinnedCount > 0 ? (
+        <>
+          <div className="daily-chat-sidebar__heading" role="heading" aria-level={3}>{t.pinned}</div>
+          <ul className="daily-chat-sidebar__list" aria-label={t.pinned}>{rows.slice(0, pinnedCount).map(renderRow)}</ul>
+        </>
+      ) : null}
       <button type="button" className="daily-chat-sidebar__heading" aria-controls={listId} aria-expanded={!collapsed} onClick={() => {
         setCollapsed(!collapsed);
         try { window.localStorage.setItem(collapsedKey, String(!collapsed)); } catch { /* Storage is optional. */ }
@@ -141,13 +160,8 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
         <ChevronIcon size={12} open={!collapsed} />
       </button>
       <div id={listId} hidden={collapsed}>
-        <ul className="daily-chat-sidebar__list">
-          {rows.map((chat) => (
-            <DailyChatRow key={chat.id} chat={chat} t={t} active={chat.id === activeChatId}
-              renaming={renaming === chat.id} menuOpen={menuChat?.id === chat.id} menuId={menuId}
-              sidebarVisible={sidebarVisible} onMenu={setMenu} onOpenChat={onOpenChat}
-              onPin={togglePin} onFinishRename={finishRename} />
-          ))}
+        <ul className="daily-chat-sidebar__list" aria-label={hideNewAction ? t.recent : undefined}>
+          {(pinnedCount ? rows.slice(pinnedCount) : rows).map(renderRow)}
         </ul>
         {recentCount > RECENT_LIMIT ? (
           <button type="button" className="daily-chat-sidebar__more" onClick={() => { setMenu(undefined); setExpanded(!expanded); }}>

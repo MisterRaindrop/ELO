@@ -188,6 +188,21 @@ describe("DailyChatWorkspace", () => {
     expect(message()).toHaveValue("");
   });
 
+  it("offers full access on a read-only draft and sends the selected permission", async () => {
+    const client = renderDraftPicker([native]);
+    const trigger = await screen.findByRole("button", { name: "权限 · 只读" });
+    fireEvent.click(trigger);
+    const full = screen.getByRole("menuitemradio", { name: /完全访问/u, checked: false });
+    expect(full).toHaveTextContent("不经沙箱和审批，允许直接读写文件与执行命令。");
+    fireEvent.click(full);
+    expect(trigger).toHaveAccessibleName("权限 · 完全访问");
+    fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "写入文件" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+      draftId: "picker", text: "写入文件", permission: "full",
+    })));
+  });
+
   it("reports the original draft id when the first send finishes after switching routes", async () => {
     const client = mockClient();
     const onDraftSent = vi.fn();
@@ -281,7 +296,7 @@ describe("DailyChatWorkspace", () => {
     fireEvent.click(picker);
     fireEvent.click(screen.getByRole("button", { name: "自动 GPT" }));
     expect(screen.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual([
-      "Codex", "Gemini", "Antigravity", "OpenCode",
+      "Codex", "Antigravity", "Gemini", "OpenCode",
     ]);
 
     const gemini = within(screen.getByRole("region", { name: "Gemini" }));
@@ -764,6 +779,61 @@ describe("DailyChatWorkspace", () => {
     fireEvent(window, new Event("resize"));
     expect(more).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("switches an existing conversation to full access without reloading its transcript", async () => {
+    const client = {
+      ...mockClient(),
+      send: vi.fn<DailyChatClient["send"]>().mockResolvedValue({ ...created, chat: { ...summary, permission: "full" } }),
+    };
+    function View({ chat = summary }: { chat?: DailyChatSummary }) {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" summary={chat} onOpenSettings={() => {}} />;
+    }
+    const { rerender } = render(<View />);
+    await screen.findByText("这是已有回复");
+    const trigger = screen.getByRole("button", { name: "权限 · 按次审批" });
+    expect(trigger.closest(".chat-composer__bar")).toBeInTheDocument();
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /完全访问/u, checked: false }));
+    expect(trigger).toHaveAccessibleName("权限 · 完全访问");
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "继续" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    expect(trigger).toBeDisabled();
+    await waitFor(() => expect(client.send).toHaveBeenCalledWith({
+      chatId: summary.id, clientMessageId: expect.any(String), text: "继续", permission: "full",
+    }));
+    rerender(<View chat={{ ...summary, permission: "full" }} />);
+    expect(trigger).toHaveAccessibleName("权限 · 完全访问");
+    rerender(<View chat={{ ...summary, permission: "read-only" }} />);
+    expect(trigger).toHaveAccessibleName("权限 · 只读");
+    expect(client.snapshot).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a pending full access selection out of API messages when switching models", async () => {
+    const client = {
+      ...mockClient([native, { ...api, status: "ready", unavailableReason: undefined }]),
+      send: vi.fn<DailyChatClient["send"]>().mockResolvedValue(created),
+    };
+    function View() {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="en" summary={summary} onOpenSettings={() => {}} />;
+    }
+    render(<View />);
+    await screen.findByText("这是已有回复");
+    fireEvent.click(screen.getByRole("button", { name: "Permissions · Approve each time" }));
+    const full = screen.getByRole("menuitemradio", { name: /Full access/u });
+    expect(full).toHaveTextContent("Run commands and edit files directly without prompts or sandbox.");
+    fireEvent.click(full);
+    fireEvent.click(screen.getByRole("button", { name: /Choose model · GPT/u }));
+    fireEvent.click(screen.getByRole("button", { name: "Auto GPT" }));
+    fireEvent.click(screen.getByRole("button", { name: "DeepSeek R1" }));
+    expect(screen.queryByRole("button", { name: /Permissions/u })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Continue" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(client.send).toHaveBeenCalledWith({
+      chatId: summary.id, clientMessageId: expect.any(String), text: "Continue", binding: api.binding,
+    }));
   });
 
   it("sends the conversation's selected model and thinking effort and disables the picker while a turn runs", async () => {

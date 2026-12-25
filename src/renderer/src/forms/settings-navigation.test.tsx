@@ -20,7 +20,7 @@ it("orders the supported pages under the plan's groups in both languages", () =>
     ["AI 能力", ["Agent Client", "AI 提供商账户可选"]],
     ["准备", ["Agent 环境与分发", "Bots", "手机", "Worktree 清理"]],
     ["工作流", ["自动化", "终端", "代码编辑器", "Git", "知识库", "插件", "会话搜索", "浮动工作区"]],
-    ["界面", ["外观", "Chat", "侧边栏", "通知", "快捷键", "统计和使用情况"]],
+    ["界面", ["个人资料", "外观", "Chat", "侧边栏", "通知", "快捷键", "统计和使用情况"]],
     ["远程主机", ["SSH 主机"]], ["高级", ["网络", "孤立 worktree 清理"]],
   ]);
   view.rerender(<SettingsWindow {...full} language="en" />);
