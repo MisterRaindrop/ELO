@@ -255,6 +255,8 @@ jobs:
 
   typecheck-and-build:
     if: github.event_name == 'pull_request' || !github.event.deleted
+    # Serialize behind rust-daemon so CI requests at most one macos-15 runner at a time.
+    needs: [rust-daemon]
     strategy:
       fail-fast: false
       matrix:
