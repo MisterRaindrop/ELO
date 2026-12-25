@@ -548,7 +548,10 @@ mod tests {
         let mut command = Command::new("/bin/sleep");
         command.arg("30").env_clear();
         let (pty, reader) = Pty::spawn_direct(command, 80, 24).unwrap();
-        let chunk = vec![b'a'; 256 * 1024];
+        // Use newlines so canonical-mode PTYs (especially macOS with IMAXBEL) commit bytes
+        // into the kernel read queue and deterministically return WouldBlock instead of
+        // silently discarding non-newline input past MAX_CANON.
+        let chunk = vec![b'\n'; 256 * 1024];
         let accepted = (0..128).take_while(|_| pty.write(chunk.clone())).count();
         assert!(accepted > 0);
         // The writer thread may have one in-flight chunk plus the kernel PTY buffer drained
