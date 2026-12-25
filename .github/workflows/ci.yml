@@ -137,12 +137,17 @@ jobs:
         run: npm run check:i18n
 
   rust-daemon:
+    name: rust-daemon (${{ matrix.os }})
     if: github.event_name == 'pull_request' || !github.event.deleted
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: macos-15
+            runner: macos-15-intel
+          - os: ubuntu-24.04
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
       GIT_CONFIG_COUNT: "1"
@@ -254,14 +259,17 @@ jobs:
         run: python3 -m unittest discover -s services/qwen-voice
 
   typecheck-and-build:
+    name: typecheck-and-build (${{ matrix.os }})
     if: github.event_name == 'pull_request' || !github.event.deleted
-    # Serialize behind rust-daemon so CI requests at most one macos-15 runner at a time.
-    needs: [rust-daemon]
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: macos-15
+            runner: macos-15-intel
+          - os: ubuntu-24.04
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
       GIT_CONFIG_COUNT: "1"
