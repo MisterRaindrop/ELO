@@ -834,12 +834,20 @@ fn native_pane_runs_from_the_v16_registry_and_checks_root_pid() {
         Command::new("/bin/bash")
             .args([
                 "-c",
-                "exec -a codex /bin/bash -c 'while :; do sleep 0.05; done' app-server",
+                "exec -a codex /bin/bash -c 'echo ready; while :; do sleep 0.05; done' app-server",
             ])
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    std::thread::sleep(Duration::from_millis(80));
+    let mut ready = String::new();
+    let bytes = BufReader::new(shared.0.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert!(
+        bytes > 0 && ready.trim() == "ready",
+        "shared app-server fixture did not finish exec: {ready:?}"
+    );
     let pid = shared.0.id().to_string();
     assert_eq!(
         pane(&["hook", "codex", "Stop", &pid], raw, false)
