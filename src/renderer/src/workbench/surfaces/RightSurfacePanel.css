@@ -197,8 +197,8 @@
   flex: 0 0 auto;
   min-width: 0;
   min-height: 0;
-  background: var(--mac-window);
-  color: var(--mac-text);
+  background: var(--elo-sidebar, var(--mac-window));
+  color: var(--elo-fg, var(--mac-text));
   overflow: hidden;
 }
 
@@ -206,7 +206,7 @@
   min-width: 340px;
   max-width: 88%;
   height: 100%;
-  border-left: 1px solid var(--mac-separator);
+  border-left: 1px solid var(--elo-border, var(--mac-separator));
 }
 
 .right-surface-panel--dock-left {
@@ -270,11 +270,11 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 36px;
-  padding: 0 6px;
+  height: 40px;
+  padding: 0 10px;
   flex: 0 0 auto;
-  border-bottom: 1px solid var(--mac-separator);
-  background: var(--mac-window);
+  border-bottom: 1px solid var(--elo-border, var(--mac-separator));
+  background: var(--elo-sidebar, var(--mac-window));
   user-select: none;
   cursor: grab;
   touch-action: none;
@@ -619,22 +619,22 @@
   min-height: 0;
   flex-direction: column;
   overflow: hidden;
-  background: var(--mac-window);
+  background: var(--elo-sidebar, var(--mac-window));
 }
 
-/* Launcher (T3 Code inspired, 1:1 Moshi tokens) */
+/* Launcher (v6 airy vertical list — Open a surface) */
 .right-surface-launcher {
   display: flex;
   flex: 1;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: 28px 22px;
 }
 
 .right-surface-launcher__box {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
   width: min(352px, 100%);
 }
 
@@ -642,36 +642,48 @@
   margin-bottom: 14px;
   text-align: center;
   font-size: 13.5px;
-  font-weight: 550;
-  color: var(--mac-text);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--elo-fg, var(--mac-text));
 }
 
 .right-surface-launcher__row {
   display: flex;
   align-items: center;
   gap: 11px;
-  height: 36px;
-  padding: 0 10px;
+  min-height: 40px;
+  padding: 0 12px;
   border: 0;
-  border-radius: 8px;
-  color: var(--mac-text);
+  border-radius: 11px;
+  color: var(--elo-fg, var(--mac-text));
   background: transparent;
   text-align: left;
-  font-size: 13px;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out);
 }
 
-.right-surface-launcher__row:hover {
-  background: var(--mac-hover);
+.right-surface-launcher__row:hover,
+.right-surface-launcher__row:focus-visible {
+  background: var(--elo-hover, var(--mac-hover));
+  outline: none;
+}
+
+.right-surface-launcher__row svg {
+  color: var(--elo-secondary, var(--mac-secondary));
 }
 
 .right-surface-launcher__name {
-  flex: 1;
+  flex: 0 0 auto;
+  font-weight: 550;
 }
 
 .right-surface-launcher__hint {
+  flex: 1 1 auto;
+  text-align: right;
   margin-right: 4px;
-  font-size: 11px;
-  color: var(--mac-tertiary);
+  font-size: 11.5px;
+  color: var(--elo-muted, var(--mac-tertiary));
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -681,12 +693,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 21px;
-  height: 20px;
+  min-width: 22px;
+  height: 22px;
   padding: 0 5px;
-  border-radius: 4px;
-  background: var(--mac-control);
-  color: var(--mac-tertiary);
+  border-radius: 6px;
+  background: var(--elo-elevated, var(--mac-control));
+  border: 1px solid var(--elo-border, var(--mac-separator));
+  color: var(--elo-secondary, var(--mac-tertiary));
   font: 500 10.5px/1 var(--mac-mono);
 }
 

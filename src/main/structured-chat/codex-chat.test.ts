@@ -41,7 +41,8 @@ function startCodex(launch: Partial<ConnectionLaunch> = {}, configure?: (fake: F
             fake.send({ id: frame.id, result: {
               thread: { id: frame.params.threadId ?? fake.threadId },
               model: "gpt-fake",
-              sandbox: { type: frame.params.sandbox === "workspace-write" ? "workspaceWrite" : "readOnly" },
+              sandbox: { type: frame.params.sandbox === "danger-full-access" ? "dangerFullAccess"
+                : frame.params.sandbox === "workspace-write" ? "workspaceWrite" : "readOnly" },
               approvalPolicy: frame.params.approvalPolicy,
               approvalsReviewer: frame.params.approvalsReviewer,
             } });
@@ -160,6 +161,32 @@ describe("Codex structured chat", () => {
       { decision: "decline" }, { decision: "decline" }, { permissions: {}, scope: "turn" }, { action: "decline", content: null, _meta: null },
     ]);
     expect(sink.prompts.size).toBe(0);
+  });
+
+  it("resumes full-access daily threads without sandbox restrictions and still asks for user input", async () => {
+    const resume = "00000000-0000-7000-8000-000000000050";
+    const { chat, sink, fake } = startCodex({ dailyPolicy: "full", permission: "read-only", resume });
+    await chat.send("go", []);
+    expect(fake().args).toEqual(["app-server", "-c", "features.hooks=false", "-c", "features.plugins=false", "-c", "features.remote_plugin=false"]);
+    const request = await fake().next((frame) => frame.method === "thread/resume");
+    expect(request.params).toMatchObject({
+      threadId: resume, sandbox: "danger-full-access", approvalPolicy: "never", approvalsReviewer: "user",
+      config: { mcp_servers: { fixture: { enabled: false } } },
+    });
+    const command = await fake().request("item/commandExecution/requestApproval", { command: "ls", cwd: "/tmp" });
+    const files = await fake().request("item/fileChange/requestApproval", { changes: [{ path: "../notes.md" }] });
+    const permissions = await fake().request("item/permissions/requestApproval", { permissions: { network: true } });
+    expect([command.result, files.result, permissions.result]).toEqual([
+      { decision: "accept" }, { decision: "accept" }, { permissions: { network: true }, scope: "turn" },
+    ]);
+    expect(sink.prompts.size).toBe(0);
+    const answer = fake().request("item/tool/requestUserInput", { itemId: "ask", questions: [
+      { id: "q1", question: "Which?", options: [{ label: "A" }] },
+    ] });
+    await until(() => sink.prompts.size === 1);
+    expect(sink.prompts.current!.prompt).toMatchObject({ kind: "question", title: "Which?" });
+    sink.prompts.current!.answer(["option-0"], undefined);
+    expect((await answer).result).toEqual({ answers: { q1: { answers: ["A"] } } });
   });
 
   it("uses workspace-write and on-request, offering only single-action daily approvals", async () => {

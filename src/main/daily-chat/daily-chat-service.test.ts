@@ -260,12 +260,37 @@ describe("DailyChatService", () => {
     const bad = f.request();
     await expect(f.service.createAndSend({ ...bad, text: " " })).rejects.toThrow("请输入");
     await expect(f.service.createAndSend({ ...bad, images: [{ name: "a", data: "!!!", mimeType: "image/png" }] })).rejects.toThrow("图片");
-    await expect(f.service.createAndSend({ ...bad, permission: "full" as "read-only" })).rejects.toThrow("权限");
+    await expect(f.service.createAndSend({ ...bad, permission: "invalid" as "read-only" })).rejects.toThrow("权限");
     await expect(f.service.createAndSend({ ...bad, binding: { ...api, endpointFingerprint: "different" } })).rejects.toThrow("不可用");
     await expect(f.service.createAndSend({ ...bad, binding: { ...codex, effort: "xhigh" } })).rejects.toThrow("推理强度");
     await expect(f.service.createAndSend({ ...bad, binding: claude, images: [{ name: "a", data: "AA==", mimeType: "image/png" }] })).rejects.toThrow("不支持图片");
     await expect(f.service.send({ chatId: "../outside", clientMessageId: "m", text: "x" })).rejects.toThrow("标识");
     expect(f.store.createRecord).not.toHaveBeenCalled();
+    await f.service.closeAll();
+  });
+
+  it("starts a native chat with full access and replaces the adapter when permissions change", async () => {
+    const f = fixture();
+    const { chat } = await f.service.createAndSend({ ...f.request(codex), permission: "full" });
+    expect(chat.permission).toBe("full");
+    const first = await f.adapterFor(chat.id);
+    expect(f.createAdapter).toHaveBeenLastCalledWith("codex", expect.objectContaining({ permission: "full" }));
+    first.update({ kind: "native-session", nativeSessionId: "same-thread" });
+    first.resolve();
+    await status(f.service, chat.id, "idle");
+
+    const followUp = { chatId: chat.id, clientMessageId: "next", text: "Continue" };
+    await expect(f.service.send({ ...followUp, permission: "invalid" as "read-only" })).rejects.toThrow("权限");
+    for (const permission of ["read-only", "full"] as const) {
+      const previous = f.adapters.get(chat.id)!;
+      const next = await f.service.send({ ...followUp, clientMessageId: permission, permission });
+      expect(next.chat.permission).toBe(permission);
+      await vi.waitFor(() => expect(f.adapters.get(chat.id)).not.toBe(previous), { interval: 5 });
+      expect(previous.close).toHaveBeenCalledOnce();
+      expect(f.createAdapter).toHaveBeenLastCalledWith("codex", expect.objectContaining({ permission, nativeSessionId: "same-thread" }));
+      await completeReply(f, chat.id);
+    }
+    expect((await f.service.send(followUp)).chat.permission).toBe("full");
     await f.service.closeAll();
   });
 

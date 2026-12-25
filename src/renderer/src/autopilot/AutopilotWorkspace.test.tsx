@@ -14,7 +14,7 @@ import {
 import { ipcChannels, type HostSnapshot, type TaskRecord } from "../../../shared/contracts";
 import { surfaceWorkbenchChannels } from "../../../shared/surface-workbench";
 import type { AutopilotClient } from "./autopilot-client";
-import { AutopilotWorkspace, buildNativeResumeCommand } from "./AutopilotWorkspace";
+import { type AutopilotSidebarRun, AutopilotWorkspace, buildNativeResumeCommand } from "./AutopilotWorkspace";
 
 afterEach(() => {
   cleanup();
@@ -494,6 +494,107 @@ describe("AutopilotWorkspace", () => {
     expect(rail.getByRole("heading", { name: "Autopilot" }).previousElementSibling).toContainElement(toggle);
     fireEvent.click(toggle);
     expect(onToggle).toHaveBeenCalledOnce();
+  });
+
+  it("opens the creation dialog once per positive sidebar request, even after dispatch mode", async () => {
+    const { client } = createMockClient();
+    const handled = vi.fn();
+    const workspace = (request: number) => (
+      <AutopilotWorkspace
+        hosts={MOCK_HOSTS}
+        tasks={MOCK_TASKS}
+        client={client}
+        createTaskRequest={request}
+        onCreateTaskHandled={() => handled()}
+      />
+    );
+    const { rerender } = render(workspace(0));
+    await screen.findByText("CI 失败自动修复");
+    expect(handled).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "看板派发" }));
+    fireEvent.click(screen.getByRole("dialog", { name: "从看板任务派发到 Autopilot" }));
+
+    rerender(workspace(1));
+    const dialog = screen.getByRole("dialog", { name: "新建自治任务" });
+    expect(within(dialog).getByLabelText("任务目标")).toBeVisible();
+    expect(handled).toHaveBeenCalledOnce();
+    fireEvent.click(dialog);
+    rerender(workspace(1));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(handled).toHaveBeenCalledOnce();
+    rerender(workspace(2));
+    expect(screen.getByRole("dialog", { name: "新建自治任务" })).toBeVisible();
+    expect(handled).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports ordered, localized sidebar runs and selection separately from the summary", async () => {
+    const { client } = createMockClient();
+    const snapshot = buildMockSnapshot();
+    const [inbox, running, done] = snapshot.runs;
+    snapshot.runs = [done, { ...done, id: "discarded", state: "discarded" }, running, inbox];
+    vi.mocked(client.snapshot).mockResolvedValue(snapshot);
+    const onRunsChange = vi.fn();
+    const onSummaryChange = vi.fn();
+    const props = { hosts: MOCK_HOSTS, tasks: MOCK_TASKS, client, onRunsChange, onSummaryChange };
+    const { rerender } = render(<AutopilotWorkspace {...props} language="zh-CN" />);
+    expect(onRunsChange).toHaveBeenCalledWith([], undefined);
+    await waitFor(() => {
+      expect(onRunsChange).toHaveBeenLastCalledWith(
+        [
+          {
+            id: inbox.id,
+            title: inbox.title,
+            state: "inbox_ready",
+            stateLabel: "待 Review",
+            tone: "ok",
+            unread: false,
+            projectName: "moshihub",
+          },
+          {
+            id: running.id,
+            title: running.title,
+            state: "running",
+            stateLabel: "执行中",
+            tone: "active",
+            unread: false,
+            projectName: "trainer-cpp",
+          },
+          expect.objectContaining({ id: done.id, stateLabel: "静默完成", tone: "muted" }),
+        ],
+        inbox.id,
+      );
+    });
+    expect(onSummaryChange).toHaveBeenCalledWith({ unreadInbox: 1, running: 1, waitingAction: 0 });
+    expect(onSummaryChange).toHaveBeenLastCalledWith({ unreadInbox: 0, running: 1, waitingAction: 0 });
+
+    rerender(<AutopilotWorkspace {...props} language="en" focusRunId={running.id} />);
+    await screen.findByRole("heading", { name: running.title });
+    expect(onRunsChange).toHaveBeenLastCalledWith(
+      [
+        expect.objectContaining({ stateLabel: "Ready for Review" }),
+        expect.objectContaining({ stateLabel: "Running" }),
+        expect.objectContaining({ stateLabel: "Silent Done" }),
+      ],
+      running.id,
+    );
+  });
+
+  it("limits only sidebar history and keeps active runs across project filters", async () => {
+    const { client } = createMockClient();
+    const snapshot = buildMockSnapshot();
+    const [inbox, running, oldest] = snapshot.runs;
+    const recent = Array.from({ length: 8 }, (_, index) => ({ ...oldest, id: `done-${index}` }));
+    snapshot.runs = [{ ...oldest, id: "discarded", state: "discarded" }, ...recent, oldest, running, inbox];
+    vi.mocked(client.snapshot).mockResolvedValue(snapshot);
+    const onRunsChange = vi.fn<(runs: AutopilotSidebarRun[], selectedRunId?: string) => void>();
+    render(<AutopilotWorkspace hosts={MOCK_HOSTS} tasks={MOCK_TASKS} client={client} onRunsChange={onRunsChange} />);
+    fireEvent.click(await screen.findByRole("button", { name: /moshihub Local/ }));
+    expect(onRunsChange.mock.lastCall?.[0].map((run) => run.id)).toEqual([
+      inbox.id,
+      running.id,
+      ...recent.map((run) => run.id),
+    ]);
+    expect(screen.getByRole("button", { name: /历史记录 \(10\)/ })).toBeVisible();
   });
 
   it("loads snapshot, reports summary badges, renders 4-in-1 workbench, and handles decision/approval/ship", async () => {

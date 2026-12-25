@@ -29,6 +29,8 @@ interface MoshiBridge {
   onVoiceActionChanged?(listener: (proposals: unknown[]) => void): () => void;
   onGeminiLiveEvent?(listener: (event: { sessionId: string } & import("../../shared/gemini-live").GeminiLiveEvent) => void): () => void;
   onGeminiLivePort?(listener: (payload: { sessionId: string; port: MessagePort }) => void): () => void;
+  onVoiceCompanionChanged?(listener: (state: import("../../shared/voice-companion").VoiceCompanionState) => void): () => void;
+  onVoiceCompanionOpenSettings?(listener: () => void): () => void;
   onAutopilotChanged(listener: (event: AutopilotChangedEvent) => void): () => void;
   onAutopilotFocus?(listener: (runId: string) => void): () => void;
   onAutopilotBrowserCommand?(listener: (command: AutopilotBrowserCommand) => void): () => void;

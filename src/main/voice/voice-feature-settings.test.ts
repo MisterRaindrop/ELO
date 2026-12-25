@@ -22,14 +22,24 @@ describe("VoiceFeatureSettingsStore", () => {
   it("returns isolated default snapshots and leaves migration open on first read", async () => {
     const settings = await store.get();
     expect(settings).toEqual(defaultVoiceFeatureSettings);
+    expect(settings.actionApprovalMode).toBe("auto-low-risk");
     settings.realtimeVoiceEnabled = false;
     settings.providerCrossSessionConsent.codex = true;
     expect(await store.get()).toEqual(defaultVoiceFeatureSettings);
     await expect(fs.stat(store.filePath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it.each(["read-only", "approve-each", "auto-low-risk", "full-auto"])(
+    "preserves an explicit %s approval mode across restarts",
+    async (actionApprovalMode) => {
+      await store.set({ actionApprovalMode });
+      const reopened = new VoiceFeatureSettingsStore({ dataDirectory: directory });
+      expect((await reopened.get()).actionApprovalMode).toBe(actionApprovalMode);
+    },
+  );
+
   it("atomically replaces the file with private permissions and only then publishes changes", async () => {
-    await store.set({ geminiLiveEnabled: true });
+    await store.set({ geminiLiveEnabled: false, writeActionsEnabled: false });
     const previous = await fs.readFile(store.filePath, "utf8");
     const changes = vi.fn();
     const rename = fs.rename;
@@ -40,7 +50,7 @@ describe("VoiceFeatureSettingsStore", () => {
       expect(await fs.readFile(store.filePath, "utf8")).toBe(previous);
       expect(JSON.parse(await fs.readFile(source, "utf8"))).toMatchObject({
         version: 1,
-        geminiLiveEnabled: true,
+        geminiLiveEnabled: false,
         writeActionsEnabled: true,
       });
       if (process.platform !== "win32") expect((await fs.stat(source)).mode & 0o777).toBe(0o600);
@@ -73,7 +83,7 @@ describe("VoiceFeatureSettingsStore", () => {
   });
 
   it("keeps the last saved state and continues the queue when replacement fails", async () => {
-    await store.set({ nativeToolsWriteEnabled: true });
+    await store.set({ nativeToolsWriteEnabled: true, writeActionsEnabled: false });
     const saved = await fs.readFile(store.filePath, "utf8");
     const changes = vi.fn();
     store.on("change", changes);
@@ -197,17 +207,17 @@ describe("VoiceFeatureSettingsStore", () => {
   });
 
   it("requires both realtime and Gemini rollout and honors the Gemini kill switch", async () => {
-    expect(await store.canUseGeminiLive()).toBe(false);
-    await store.set({ geminiLiveEnabled: true });
     expect(await store.canUseGeminiLive()).toBe(true);
     await store.set({ realtimeVoiceEnabled: false });
     expect(await store.canUseGeminiLive()).toBe(false);
     await store.set({ realtimeVoiceEnabled: true, geminiLiveEnabled: false });
     expect(await store.canUseGeminiLive()).toBe(false);
+    await store.set({ geminiLiveEnabled: true });
+    expect(await store.canUseGeminiLive()).toBe(true);
   });
 
   it("requires the cross-session switch and exact provider consent independently of realtime", async () => {
-    await store.set({ realtimeVoiceEnabled: false, providerCrossSessionConsent: { codex: true, claude: false } });
+    await store.set({ realtimeVoiceEnabled: false, crossSessionReadEnabled: false, providerCrossSessionConsent: { codex: true, claude: false, ollama: false } });
     expect(await store.canUseCrossSessionRead("codex")).toBe(false);
 
     await store.set({ crossSessionReadEnabled: true });
@@ -222,7 +232,9 @@ describe("VoiceFeatureSettingsStore", () => {
     expect(await store.canUseCrossSessionRead("codex")).toBe(false);
   });
 
-  it("keeps write actions and native-tool write opt-ins independent", async () => {
+  it("keeps write actions, approval mode, and native-tool write opt-ins independent", async () => {
+    expect(await store.canUseWriteActions()).toBe(true);
+    await store.set({ writeActionsEnabled: false });
     expect(await store.canUseWriteActions()).toBe(false);
     await store.set({ nativeToolsWriteEnabled: true, writeActionsEnabled: "true" });
     expect(await store.canUseWriteActions()).toBe(false);
@@ -230,6 +242,10 @@ describe("VoiceFeatureSettingsStore", () => {
     await store.set({ nativeToolsWriteEnabled: false, writeActionsEnabled: true, realtimeVoiceEnabled: false });
     expect(await store.canUseWriteActions()).toBe(true);
     expect((await store.get()).nativeToolsWriteEnabled).toBe(false);
+    await store.set({ actionApprovalMode: "read-only" });
+    expect(await store.canUseWriteActions()).toBe(false);
+    await store.set({ actionApprovalMode: "full-auto" });
+    expect(await store.canUseWriteActions()).toBe(true);
     await store.set({ writeActionsEnabled: false });
     expect(await store.canUseWriteActions()).toBe(false);
   });

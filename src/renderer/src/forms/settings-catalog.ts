@@ -12,6 +12,7 @@ export type StaticSettingsPage =
   | TopLevelCoreSettingsPage
   | "providerAccounts"
   | "bots"
+  | "profile"
   | "appearance"
   | "chat"
   | "sidebar"
@@ -142,6 +143,19 @@ const pages: Record<StaticSettingsPage, SettingsPageInfo> = {
     "zh-CN": { label: "插件", hint: "ELO 自带的插件：启用或停用、自定义外观（外观工作室）、后台程序状态、定时任务与 MCP 工具。", terms: ["启用", "自定义外观", "外观工作室", "皮肤", "后台程序", "重启后台程序", "命令", "定时任务", "MCP 工具", "权限", "语音", "语音助手", "本地语音", "Gemini Live", "Qwen", "LiveKit"] },
     en: { label: "Plugins", hint: "Plugins bundled with ELO: on or off, Custom appearance (Skin studio), workers, schedules, and MCP tools.", terms: ["Enable", "Custom appearance", "Skin studio", "Skin", "Worker", "Commands", "Schedules", "MCP tools", "Permissions", "Voice", "Voice Assistant", "Local voice", "Gemini Live", "Qwen", "LiveKit"] },
   },
+  profile: {
+    id: "profile", icon: "accounts",
+    "zh-CN": {
+      label: "个人资料",
+      hint: "自定义用户名与头像，保存在本机；后续接入账户登录时可跨设备同步。",
+      terms: ["个人资料", "用户名", "昵称", "头像", "上传头像", "头像底色", "账户"],
+    },
+    en: {
+      label: "Profile",
+      hint: "Customize your display name and avatar locally. Ready for future account sign-in and sync.",
+      terms: ["Profile", "Display name", "Username", "Avatar", "Photo", "Avatar color", "Account"],
+    },
+  },
   appearance: {
     id: "appearance", icon: "palette",
     "zh-CN": { label: "外观", hint: "主题、缩放、应用与终端外观，以及侧边栏和状态栏。", terms: ["主题", "浅色主题", "深色主题", "编辑器主题", "语言", "用户界面缩放", "IDE 字体", "终端排版", "Ghostty", "Kitty", "Warp", "YAML", "终端主题", "终端字体", "终端字号", "光标", "字重", "终端行高", "终端内边距", "非活动分屏", "分隔线粗细", "连字", "颜色覆写", "左侧边栏外观", "状态栏", "用量百分比", "用量格式", "对话文字"] },
@@ -219,7 +233,7 @@ export const settingsGroups: readonly SettingsGroup[] = [
   { id: "ai", label: { "zh-CN": "AI 能力", en: "AI capabilities" }, pages: ["agentLaunch", "providerAccounts"] },
   { id: "setup", label: { "zh-CN": "准备", en: "Set up" }, pages: ["agents", "bots", "phone", "worktrees"] },
   { id: "workflow", label: { "zh-CN": "工作流", en: "Workflows" }, pages: ["automation", "terminal", "codeEditor", "git", "knowledge", "plugins", "search", "floatingWorkspace"] },
-  { id: "interface", label: { "zh-CN": "界面", en: "Interface" }, pages: ["appearance", "chat", "sidebar", "notifications", "shortcuts", "stats"] },
+  { id: "interface", label: { "zh-CN": "界面", en: "Interface" }, pages: ["profile", "appearance", "chat", "sidebar", "notifications", "shortcuts", "stats"] },
   { id: "remote", label: { "zh-CN": "远程主机", en: "Remote hosts" }, pages: ["hosts"] },
   { id: "advanced", label: { "zh-CN": "高级", en: "Advanced" }, pages: ["updates", "network", "cleanup"] },
 ];

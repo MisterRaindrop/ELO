@@ -1,13 +1,18 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostSnapshot, SessionRecord } from "../../../shared/contracts";
 import type { SessionSubagent } from "../../../shared/subagent-roster";
 import type { WorktreeOverview } from "../../../shared/worktrees";
+import { projectKey } from "./projects";
 import { SessionHub, type SessionHubProps } from "./SessionHub";
+import { worktreeKey } from "./worktree-groups";
 
+const redesignTokens = readFileSync(join(import.meta.dirname, "../shell/redesign-tokens.css"), "utf8");
 const REPO = "/srv/app";
 const WT = "/root/.moshi/worktrees/app-1234";
 const child = (id: string, overrides: Partial<SessionSubagent> = {}): SessionSubagent => ({
@@ -37,120 +42,104 @@ afterEach(() => {
 function hub(sessions: SessionRecord[], overrides: Partial<SessionHubProps> = {}): React.JSX.Element {
   return (
     <SessionHub
-      hosts={[host(sessions)]} language="zh-CN" projects={{ directories: [], expanded: ["host:host-1"] }}
+      hosts={[host(sessions)]} language="zh-CN" appMode="work"
       onSelectSession={vi.fn()} onDeleteSession={vi.fn()} onMoveSession={vi.fn()} onMoveHost={vi.fn()}
       onSyncHost={vi.fn()} onConnectHost={vi.fn()} onNewSession={vi.fn()} onSearch={vi.fn()}
-      onOpenAutomation={vi.fn()} onOpenPhone={vi.fn()} onOpenSettings={vi.fn()} onToggleBoard={vi.fn()}
+      onOpenSettings={vi.fn()}
       {...overrides}
     />
   );
 }
 
-const parentButton = (id = "parent"): HTMLElement => document.querySelector<HTMLElement>(`[data-session-id="${id}"] .sidebar-session`)!;
-const childRow = (id: string): HTMLElement => document.querySelector<HTMLElement>(`[data-subagent-id="${id}"]`)!;
-const childList = (id = "parent"): HTMLElement => document.querySelector(`[data-session-id="${id}"]`)!.nextElementSibling as HTMLElement;
-const folder = (name: string): HTMLElement => [...document.querySelectorAll<HTMLElement>(".sidebar-folder")]
-  .find((element) => element.querySelector(".sidebar-folder__name")?.textContent === name)!;
+const parentRow = () => screen.getByRole("button", { name: /^Antigravity terminal/ });
 
-describe("SessionHub subagent rows", () => {
-  it("keeps an idle Antigravity parent selectable above its indented working Codex child with a tooltip", () => {
-    const session = parent([child("nested", { detail: "rg --files" })]);
+describe("SessionHub subagent status in flat projects", () => {
+  it.each([
+    ["working", "工作中", "var(--elo-blue)"],
+    ["waiting", "等待处理", "var(--elo-orange)"],
+  ] as const)("shows a single %s dot on an otherwise idle parent", (state, label, color) => {
+    const session = parent([child("nested", { state, detail: "rg --files" })]);
+    render(<style>{redesignTokens}</style>);
+    render(hub([session]));
+
+    const row = parentRow();
+    expect(row).toHaveClass("flat-project-row");
+    expect(row).toHaveAttribute("data-session-id", session.id);
+    expect(row.querySelectorAll(".elo-status-dot")).toHaveLength(1);
+    const dot = within(row).getByRole("img", { name: label });
+    expect(dot).toHaveClass("elo-status-dot", `elo-status-dot--${state}`);
+    expect(dot.parentElement).toHaveClass("flat-project-row__meta");
+    expect(getComputedStyle(dot).background).toBe(color);
+    if (state === "working") expect(getComputedStyle(dot).animation).toContain("elo-dot-pulse");
+  });
+
+  it("selects and acknowledges the parent when its row is clicked during a child approval", () => {
+    const session = parent([child("approval", { state: "waiting", attention: "permission" })]);
     const onSelectSession = vi.fn();
     const onAcknowledgeSession = vi.fn();
-    render(hub([session], { onSelectSession, onAcknowledgeSession }));
-
-    expect(parentButton()).toHaveTextContent("Antigravity terminal");
-    expect(within(parentButton()).getByText("空闲")).toBeInTheDocument();
-    expect(parentButton().querySelector(".sidebar-session__state--working")).toBeNull();
-    const nested = childRow("nested");
-    expect(nested.tagName).toBe("BUTTON");
-    expect(nested.parentElement).toBe(childList());
-    expect(childList()).toHaveClass("sidebar-subagents");
-    expect(nested).toHaveAttribute("data-subagent-source", "hook-nested");
-    expect(within(nested).getByText("Codex")).toHaveClass("sidebar-subagent__name");
-    expect(nested.querySelector(".agent-glyph--codex")).toBeInTheDocument();
-    expect(within(nested).getByText("工作中")).toHaveClass("sidebar-session__state--working");
-    expect(within(nested).getByText("工作中")).toHaveAttribute("title", "嵌套代理 · Codex · 工作中 · rg --files");
-    fireEvent.click(nested);
+    const { rerender } = render(hub([session], { onSelectSession, onAcknowledgeSession }));
+    fireEvent.click(parentRow());
     expect(onSelectSession).toHaveBeenCalledExactlyOnceWith(session);
     expect(onAcknowledgeSession).toHaveBeenCalledExactlyOnceWith(session.id);
-    fireEvent.click(parentButton());
-    expect(onSelectSession).toHaveBeenLastCalledWith(session);
+    rerender(hub([session], { selectedSessionId: session.id }));
+    expect(parentRow()).toHaveClass("flat-project-row--active");
+    expect(parentRow()).toHaveAttribute("aria-current", "true");
   });
 
-  it("renders titles, details, zero progress, glyph fallbacks and waiting states from all four sources", () => {
-    render(hub([parent([
+  it("keeps many children from all four sources out of the flat list", () => {
+    const session = parent([
       child("nested", { state: "waiting", attention: "permission", detail: "git push" }),
-      child("hook", { source: "hook-subagent", agent: undefined, title: "Renderer review", detail: "Read" }),
-      child("osc", { source: "program-status", agent: "gemini", title: "Build checks", progress: 42, detail: "vitest" }),
+      child("hook", { source: "hook-subagent", title: "Renderer review" }),
+      child("osc", { source: "program-status", title: "Build checks", progress: 42 }),
       child("process", { source: "process-tree", agent: "claude", progress: 0 }),
-      child("finished", { state: "done" }),
-      child("errored", { state: "error" }),
-    ])]));
-
-    expect(document.querySelectorAll(".sidebar-subagent")).toHaveLength(4);
-    expect(within(childRow("nested")).getByText("等批准")).toHaveClass("sidebar-session__state--waiting");
-    expect(childRow("nested")).toHaveAttribute("title", "嵌套代理 · Codex · 等批准 · git push");
-    expect(childRow("hook")).toHaveAttribute("data-subagent-source", "hook-subagent");
-    expect(childRow("hook")).toHaveTextContent("Renderer review");
-    expect(childRow("hook").querySelector(".agent-glyph--antigravity")).toBeInTheDocument();
-    expect(childRow("hook").querySelector(".sidebar-subagent__detail")).toHaveTextContent("Read");
-    expect(childRow("osc")).toHaveAttribute("data-subagent-source", "program-status");
-    expect(childRow("osc")).toHaveTextContent("Build checks");
-    expect(childRow("osc").querySelector(".sidebar-subagent__detail")).toHaveTextContent("vitest · 42%");
-    expect(childRow("osc")).toHaveAttribute("title", "程序报告（OSC 7501） · Build checks · 工作中 · 42% · vitest");
-    expect(childRow("process")).toHaveAttribute("data-subagent-source", "process-tree");
-    expect(childRow("process")).toHaveTextContent("Claude Code");
-    expect(childRow("process").querySelector(".sidebar-subagent__detail")).toHaveTextContent("0%");
-    expect(childRow("finished")).toBeNull();
-    expect(childRow("errored")).toBeNull();
+      child("extra"),
+    ]);
+    render(hub([session]));
+    const projects = screen.getByRole("region", { name: "项目" });
+    const items = projects.querySelector<HTMLElement>(".flat-project-group__items")!;
+    expect(items.children).toHaveLength(1);
+    const row = parentRow();
+    expect(items.firstElementChild).toBe(row);
+    expect(row.firstElementChild).toHaveClass("flat-project-row__title");
+    expect(row.lastElementChild).toHaveClass("flat-project-row__meta");
+    expect(row).toHaveTextContent(/^Antigravity terminal$/);
+    expect(row.querySelector("svg, img, .agent-glyph")).toBeNull();
+    expect(projects.querySelector(".sidebar-subagents, .sidebar-subagent, [data-subagent-id]")).toBeNull();
+    expect(projects).not.toHaveTextContent(/Renderer review|Build checks|git push|子代理/);
   });
 
-  it.each(["zh-CN", "en"] as const)("limits fan-outs to four rows per session and toggles independently in %s", (language) => {
-    const first = parent(Array.from({ length: 6 }, (_, index) => child(`first-${index}`)));
-    const second = parent(Array.from({ length: 5 }, (_, index) => child(`second-${index}`)), { id: "other", remoteSessionId: "other" });
-    const onSelectSession = vi.fn();
-    render(hub([first, second], { language, onSelectSession }));
-    expect(childList().querySelectorAll(".sidebar-subagent")).toHaveLength(4);
-    expect(childList("other").querySelectorAll(".sidebar-subagent")).toHaveLength(4);
-    const more = within(childList()).getByRole("button", { name: language === "zh-CN" ? "+2 个子代理" : "+2 more" });
-    expect(more).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(more);
-    expect(childList().querySelectorAll(".sidebar-subagent")).toHaveLength(6);
-    expect(childList("other").querySelectorAll(".sidebar-subagent")).toHaveLength(4);
-    expect(onSelectSession).not.toHaveBeenCalled();
-    const less = within(childList()).getByRole("button", { name: language === "zh-CN" ? "收起" : "Show less" });
-    expect(less).toHaveAttribute("aria-expanded", "true");
-    fireEvent.click(less);
-    expect(childList().querySelectorAll(".sidebar-subagent")).toHaveLength(4);
+  it("prioritizes a waiting child over working siblings, then clears the dot as children finish", () => {
+    const working = child("build", { source: "process-tree" });
+    const waiting = child("approval", { source: "program-status", state: "waiting", attention: "permission" });
+    const { rerender } = render(hub([parent([working, waiting])], { language: "en" }));
+    expect(within(parentRow()).getByRole("img")).toHaveAccessibleName("Waiting");
+    const done = { ...waiting, state: "done" as const };
+    rerender(hub([parent([working, done])], { language: "en" }));
+    expect(within(parentRow()).getByRole("img")).toHaveAccessibleName("Working");
+    rerender(hub([parent([{ ...working, state: "error" }, done])], { language: "en" }));
+    expect(parentRow().querySelector(".elo-status-dot")).toBeNull();
   });
 
-  it("places a split pane's children one level below that pane", () => {
+  it("shows only the selected owner row when focusing a split pane with a subagent", () => {
     const owner = parent([]);
-    const pane = parent([child("pane-child")], { id: "pane", remoteSessionId: "pane", tmuxPane: "%2" });
-    render(hub([owner, pane], { paneParents: { pane: owner.id } }));
-    expect(parentButton("pane").parentElement).toHaveClass("sidebar-session-shell--pane");
-    expect(childList("pane")).toHaveClass("sidebar-subagents--pane");
-    expect(childRow("pane-child")).toBeInTheDocument();
+    const pane = parent([child("pane-child")], { id: "pane", remoteSessionId: "pane", displayName: "Pane", tmuxPane: "%2" });
+    const { container } = render(hub([owner, pane], { paneParents: { pane: owner.id }, focusedPaneId: pane.id }));
+    expect(container.querySelectorAll(".flat-project-row")).toHaveLength(1);
+    expect(parentRow()).toHaveAttribute("aria-current", "true");
+    expect(container.querySelector('[data-session-id="pane"], [data-subagent-id]')).toBeNull();
   });
 
-  it("owns horizontal swipes over child rows and deletes the parent terminal", () => {
+  it("deletes the parent terminal from its row menu even while a child is running", () => {
     const session = parent([child("nested")]);
     const onDeleteSession = vi.fn();
-    const globalWheel = vi.fn();
-    document.addEventListener("wheel", globalWheel);
-    try {
-      render(hub([session], { onDeleteSession }));
-      expect(childList()).toHaveAttribute("data-sidebar-swipe");
-      fireEvent.wheel(childRow("nested"), { deltaX: 50, deltaY: 0 });
-      expect(globalWheel).not.toHaveBeenCalled();
-      expect(parentButton().parentElement).toHaveAttribute("data-swipe-open", "true");
-      fireEvent.click(screen.getByRole("button", { name: "删除会话: Antigravity terminal" }));
-      expect(onDeleteSession).toHaveBeenCalledExactlyOnceWith(session);
-    } finally { document.removeEventListener("wheel", globalWheel); }
+    render(hub([session], { onDeleteSession }));
+    fireEvent.contextMenu(parentRow());
+    const menu = screen.getByRole("menu", { name: "会话操作" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "删除会话" }));
+    expect(onDeleteSession).toHaveBeenCalledExactlyOnceWith(session);
   });
 
-  it("reports child attention to the App badge and clears it when the child finishes", () => {
+  it("reports child attention to the app and clears it when the child finishes", () => {
     const onAttentionCount = vi.fn();
     const session = parent([child("waiting", { state: "waiting", attention: "permission" })]);
     const { rerender } = render(hub([session], { onAttentionCount }));
@@ -159,20 +148,22 @@ describe("SessionHub subagent rows", () => {
     expect(onAttentionCount).toHaveBeenLastCalledWith(0);
   });
 
-  it.each(["permission", "question"] as const)("auto-opens folders for child %s prompts and shows waiting indicators when folded", (attention) => {
+  it.each(["permission", "question"] as const)("reveals a folded project for a child's %s and respects manual collapse", (attention) => {
     const session = parent([child("waiting", { state: "waiting", attention })]);
-    render(hub([session], { projects: { directories: [], expanded: [], collapsed: [`host-1\u0000${REPO}`] } }));
-    expect(folder("dev").querySelector(".sidebar-folder__main")).toHaveAttribute("aria-expanded", "true");
-    expect(folder("app").querySelector(".sidebar-folder__main")).toHaveAttribute("aria-expanded", "true");
-    expect(childRow("waiting")).toBeInTheDocument();
-    fireEvent.click(folder("app").querySelector(".sidebar-folder__main")!);
-    expect(childRow("waiting")).toBeNull();
-    expect(folder("app").querySelector(".sidebar-folder__waiting")).toBeInTheDocument();
-    fireEvent.click(folder("dev").querySelector(".sidebar-folder__main")!);
-    expect(folder("dev").querySelector(".sidebar-folder__waiting")).toBeInTheDocument();
+    const projects = { directories: [], expanded: [], collapsed: [projectKey(session.hostId, REPO)] };
+    const { rerender } = render(hub([parent([])], { projects }));
+    const toggle = screen.getByRole("button", { name: "app ☁ dev" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    rerender(hub([session], { projects }));
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(parentRow()).toBeVisible();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Antigravity terminal")).toBeNull();
+    expect(screen.getByRole("button", { name: "查看收件箱（1）" })).toBeVisible();
   });
 
-  it("auto-opens a folded worktree for a nested approval and shows its aggregate waiting state when folded again", () => {
+  it("shows a nested approval next to its checkout branch without adding worktree or child rows", () => {
     const overview: WorktreeOverview = {
       hostId: "host-1", checkedAt: 1, directories: { [WT]: { repo: REPO, worktree: WT } },
       repos: [{ path: REPO, worktrees: [
@@ -180,15 +171,19 @@ describe("SessionHub subagent rows", () => {
         { path: WT, main: false, branch: "child-work", bare: false, locked: false, prunable: false, moshi: true },
       ] }],
     };
-    render(hub([parent([child("waiting", { state: "waiting", attention: "permission" })], { cwd: WT })], {
-      projects: { directories: [], expanded: [], collapsed: [`host-1\u0000${REPO}`, `host-1\u0000${WT}\u0000worktree`] },
+    const session = parent([child("waiting", { state: "waiting", attention: "permission" })], { cwd: WT });
+    const { container } = render(hub([session], {
+      projects: { directories: [], expanded: [], collapsed: [projectKey("host-1", REPO), worktreeKey("host-1", WT)] },
       worktreeState: { overviews: { "host-1": overview }, refresh: vi.fn(), receive: vi.fn() },
     }));
-    expect(childRow("waiting")).toBeInTheDocument();
-    const worktree = screen.getByText("child-work").closest<HTMLElement>(".sidebar-worktree")!;
-    expect(worktree.querySelector(".sidebar-folder__main")).toHaveAttribute("aria-expanded", "true");
-    fireEvent.click(worktree.querySelector(".sidebar-folder__main")!);
-    expect(childRow("waiting")).toBeNull();
-    expect(within(worktree).getByText("等你")).toHaveClass("sidebar-worktree__state", "sidebar-session__state--waiting");
+    expect(container.querySelectorAll(".flat-project-row")).toHaveLength(1);
+    const row = parentRow();
+    expect(row.parentElement).toHaveClass("flat-project-group__items");
+    expect(container.querySelector(".sidebar-worktree, [data-subagent-id]")).toBeNull();
+    const branch = within(row).getByText("⎇ child-work");
+    expect(branch).toHaveClass("flat-project-row__branch");
+    const dot = within(row).getByRole("img", { name: "等待处理" });
+    expect(dot).toHaveClass("elo-status-dot--waiting");
+    expect(branch.nextElementSibling).toBe(dot);
   });
 });

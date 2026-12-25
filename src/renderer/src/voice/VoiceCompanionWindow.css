@@ -1,0 +1,776 @@
+/*
+ * The floating ELO Voice Companion: a frameless, transparent window that is either the expanded
+ * chat panel or, collapsed, one of three small surfaces: the orb (84x84), the live-call pill
+ * (220x72) or the approval card (376x288).
+ *
+ * The window has no native shadow, so each surface paints its own inside the window's bounds and
+ * keeps a clear margin to the window edge. A shadow is sized to have faded out before it reaches
+ * that edge; anything larger would be cut off in a straight line.
+ *
+ * Surfaces are opaque. backdrop-filter cannot blur the desktop behind a transparent window, so a
+ * see-through panel only lets the apps underneath ghost through its text.
+ *
+ * Colours are the Rev 6 / Rev 8 grammar: warm alabaster and warm ink in the light theme, deep
+ * obsidian in the dark default. The --vc-* names are read by VoiceSidebar.css as well, which draws
+ * everything inside the panel.
+ */
+.voice-companion-document,
+.voice-companion-body,
+.voice-companion-body #root {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent !important;
+}
+
+.voice-companion {
+  --vc-surface: #1c1c20;
+  --vc-titlebar: #212126;
+  --vc-card: #25252b;
+  --vc-ink: var(--elo-fg, rgba(255, 255, 255, 0.94));
+  --vc-ink-2: var(--elo-secondary, rgba(235, 235, 245, 0.74));
+  --vc-ink-3: var(--elo-muted, rgba(235, 235, 245, 0.5));
+  --vc-hairline: rgba(255, 255, 255, 0.07);
+  --vc-rim: rgba(255, 255, 255, 0.115);
+  --vc-hover: rgba(255, 255, 255, 0.065);
+  --vc-press: rgba(255, 255, 255, 0.11);
+  --vc-well: rgba(0, 0, 0, 0.24);
+  --vc-bubble: #2d2d34;
+  --vc-primary: #f3f1ea;
+  --vc-primary-hover: #ffffff;
+  --vc-on-primary: #18181b;
+  --vc-warm: var(--elo-terracotta, #d97757);
+  --vc-emerald: #3ecf8e;
+  --vc-amber: #f0a94a;
+  --vc-blue: #6ea8ff;
+  --vc-crimson: #f47174;
+  --vc-crimson-fill: #e5484d;
+  /* Keyboard focus: a gap in the surface colour, then a neutral ink ring. */
+  --vc-focus-ring: 0 0 0 2px var(--vc-surface), 0 0 0 4px color-mix(in srgb, var(--vc-ink) 46%, transparent);
+  /* Each recipe fades out within the 10px the surface keeps to the window edge. */
+  --vc-panel-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.34),
+    0 1px 2px rgba(0, 0, 0, 0.3),
+    0 2px 6px -1px rgba(0, 0, 0, 0.3),
+    0 4px 9px -4px rgba(0, 0, 0, 0.4);
+  --vc-button-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.36),
+    0 4px 10px -3px rgba(0, 0, 0, 0.46);
+  --vc-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23ffffff' stroke-opacity='.6' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2 3.75 3 3 3-3'/%3E%3C/svg%3E");
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  color: var(--vc-ink);
+  font-family: var(--mac-font, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+[data-theme="light"] .voice-companion {
+  --vc-surface: #faf9f5;
+  --vc-titlebar: #f5f4ef;
+  --vc-card: #ffffff;
+  --vc-ink: var(--elo-fg, #141413);
+  --vc-ink-2: var(--elo-secondary, #3d3c38);
+  --vc-ink-3: var(--elo-muted, #73726c);
+  --vc-hairline: rgba(20, 20, 19, 0.07);
+  --vc-rim: rgba(20, 20, 19, 0.1);
+  --vc-hover: rgba(20, 20, 19, 0.055);
+  --vc-press: rgba(20, 20, 19, 0.09);
+  --vc-well: rgba(20, 20, 19, 0.04);
+  --vc-bubble: #f0eee6;
+  --vc-primary: #1a1918;
+  --vc-primary-hover: #33312d;
+  --vc-on-primary: #fbfaf6;
+  --vc-emerald: #12996b;
+  --vc-amber: #c47a14;
+  --vc-blue: #2f74d0;
+  --vc-crimson: #cf3a3f;
+  --vc-crimson-fill: #df4347;
+  --vc-panel-shadow:
+    0 0 0 0 transparent,
+    0 1px 2px rgba(20, 20, 19, 0.05),
+    0 2px 6px -1px rgba(20, 20, 19, 0.07),
+    0 4px 12px -3px rgba(20, 20, 19, 0.1);
+  --vc-button-shadow:
+    0 1px 2px rgba(20, 20, 19, 0.16),
+    0 4px 10px -3px rgba(20, 20, 19, 0.24);
+  --vc-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23141413' stroke-opacity='.58' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2 3.75 3 3 3-3'/%3E%3C/svg%3E");
+}
+
+/* The breathing room the panel's shadow fades out in. */
+.voice-companion--expanded {
+  padding: 10px;
+}
+
+/*
+ * Both halves of the window stay mounted. An author `display` beats the browser's own rule for the
+ * `hidden` attribute, so without this the whole chat panel stayed laid out inside the 84x84 orb
+ * window.
+ */
+.voice-companion__panel[hidden],
+.voice-companion__orb-shell[hidden] {
+  display: none !important;
+}
+
+/* ==================== Expanded panel ==================== */
+
+.voice-companion__panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--vc-rim);
+  border-radius: 22px;
+  background: var(--vc-surface);
+  box-shadow: var(--vc-panel-shadow);
+}
+
+/* Where the engine draws superellipse corners, trade the circular arc for a continuous curve.
+   A superellipse hugs its corner more tightly than an arc of the same radius, so the radius grows
+   by about 1.5x to keep the arc's depth: 33px here reads as the 22px arc above. */
+@supports (corner-shape: superellipse(1.7)) {
+  .voice-companion__panel {
+    border-radius: 33px;
+    corner-shape: superellipse(1.7);
+  }
+}
+
+/* The right inset seats the 28px circles on the panel corner's own centre, so the gap between the
+   last button and the corner is the same all the way round. */
+.voice-companion__titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 42px;
+  padding: 0 8px 0 16px;
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--vc-hairline);
+  background: var(--vc-titlebar);
+  user-select: none;
+  -webkit-app-region: drag;
+}
+
+.voice-companion__brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+/* The orb in miniature: an indigo core inside a faint halo. On a call it turns emerald and
+   sends out a slow ring. */
+.voice-companion__dot {
+  position: relative;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: radial-gradient(circle at 34% 28%, #b3a6ff 0%, #7462f2 46%, #4133b4 100%);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, #7b61ff 17%, transparent);
+  transition: background-color 200ms var(--ease-out, ease), box-shadow 200ms var(--ease-out, ease);
+}
+
+.voice-companion__dot.is-live {
+  background: var(--vc-emerald);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--vc-emerald) 20%, transparent);
+}
+
+.voice-companion__dot.is-live::after {
+  position: absolute;
+  inset: -2.5px;
+  border: 1px solid var(--vc-emerald);
+  border-radius: inherit;
+  content: "";
+  animation: companion-ripple 2s var(--ease-out, ease-out) infinite;
+}
+
+.voice-companion__title {
+  overflow: hidden;
+  color: var(--vc-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-companion__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  margin-left: -2px;
+  padding: 0 5.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--vc-amber) 17%, transparent);
+  color: var(--vc-amber);
+  font-size: 10.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.voice-companion__controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  -webkit-app-region: no-drag;
+}
+
+/* A quiet 28px circle. It is also the approval card's expand button, which sits inside a drag
+   region and so has to opt out of it itself to stay clickable. */
+.voice-companion__icon-btn {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--vc-ink-3);
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out, ease),
+    color 120ms var(--ease-out, ease),
+    transform var(--dur-press, 160ms) var(--ease-out, ease);
+  -webkit-app-region: no-drag;
+}
+
+.voice-companion__icon-btn:hover {
+  background: var(--vc-hover);
+  color: var(--vc-ink);
+}
+
+.voice-companion__icon-btn:active {
+  background: var(--vc-press);
+  transform: scale(0.94);
+}
+
+.voice-companion__icon-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--vc-focus-ring);
+}
+
+/* Pinned on top: ink on a faint ink disc, the glyph gently filled. Never an accent colour. */
+.voice-companion__icon-btn.is-active {
+  background: var(--vc-press);
+  color: var(--vc-ink);
+}
+
+.voice-companion__icon-btn.is-active svg {
+  fill: color-mix(in srgb, currentColor 22%, transparent);
+}
+
+.voice-companion__icon-btn.is-active:hover {
+  background: color-mix(in srgb, var(--vc-ink) 13%, transparent);
+}
+
+.voice-companion__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.voice-companion__body > .local-voice-sidebar--companion {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  border-left: 0;
+  background: transparent;
+}
+
+/* ==================== Collapsed: orb, live pill, approval card ==================== */
+
+/*
+ * The orb and the pill are one material in both themes: an obsidian-indigo glass body under a
+ * 1px rim that is lit from the top left, taken from the ELO mark.
+ */
+.voice-companion__orb-shell {
+  --vc-glass-body: linear-gradient(162deg, #1e2040 0%, #101122 46%, #07080f 100%);
+  --vc-glass-rim: linear-gradient(
+    152deg,
+    rgba(226, 220, 255, 0.82) 0%,
+    rgba(139, 118, 255, 0.5) 26%,
+    rgba(72, 190, 240, 0.24) 58%,
+    rgba(255, 255, 255, 0.1) 100%
+  );
+  --vc-glass-shadow:
+    0 0 0 0.5px rgba(5, 6, 12, 0.5),
+    0 1px 2px rgba(5, 6, 12, 0.34),
+    0 2px 6px -1px rgba(5, 6, 12, 0.3),
+    0 4px 9px -4px rgba(16, 17, 40, 0.44);
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  padding: 10px;
+  box-sizing: border-box;
+  background: transparent;
+}
+
+/* The orb itself handles pointer drag with a 4px click-vs-drag threshold so the user can grab
+   anywhere on the sphere to move it across any monitor, or click to expand. */
+.voice-companion__orb-frame {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  -webkit-app-region: no-drag;
+}
+
+/* 54px in the 84px window: 15px all round, which holds the shadow and the hover growth. */
+.voice-companion__orb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background:
+    radial-gradient(86% 72% at 30% 16%, rgba(150, 132, 255, 0.27) 0%, rgba(72, 190, 240, 0.07) 46%, transparent 70%)
+      padding-box,
+    var(--vc-glass-body) padding-box,
+    var(--vc-glass-rim) border-box;
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.2),
+    inset 0 -7px 12px -7px rgba(72, 190, 240, 0.26),
+    0 0 0 0.5px rgba(5, 6, 12, 0.5),
+    0 1px 2px rgba(5, 6, 12, 0.36),
+    0 3px 7px -1px rgba(5, 6, 12, 0.32),
+    0 6px 12px -5px rgba(16, 17, 40, 0.5);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  transition:
+    transform 180ms var(--ease-out, ease),
+    box-shadow 180ms var(--ease-out, ease),
+    filter 180ms var(--ease-out, ease);
+  -webkit-app-region: no-drag;
+}
+
+.voice-companion__orb[data-dragging="true"] {
+  cursor: grabbing;
+  transform: scale(1.02);
+  transition: none;
+}
+
+/* A soft window of light across the top of the sphere. */
+.voice-companion__orb::before {
+  position: absolute;
+  inset: 3px 10px auto;
+  height: 40%;
+  border-radius: 50%;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0) 100%);
+  content: "";
+  pointer-events: none;
+}
+
+.voice-companion__orb svg {
+  position: relative;
+  filter: drop-shadow(0 0 5px rgba(150, 132, 255, 0.5));
+}
+
+.voice-companion__orb:hover {
+  transform: scale(1.05);
+  filter: brightness(1.12);
+}
+
+.voice-companion__orb:active {
+  transform: scale(0.97);
+  transition-duration: 90ms;
+}
+
+.voice-companion__orb:focus-visible {
+  outline: 2px solid rgba(226, 220, 255, 0.9);
+  outline-offset: 2px;
+}
+
+/* On a call the orb breathes an emerald ring. */
+.voice-companion.is-live .voice-companion__orb::after {
+  position: absolute;
+  inset: -4px;
+  border: 1.5px solid #3ecf8e;
+  border-radius: inherit;
+  content: "";
+  pointer-events: none;
+  animation: companion-orb-pulse 2s var(--ease-out, ease-out) infinite;
+}
+
+/* 200x52 in the 220x72 window. The 30px button's round end shares its centre with the capsule's. */
+.voice-companion__pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  height: 52px;
+  padding: 0 10px 0 17px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background:
+    radial-gradient(60% 120% at 12% 0%, rgba(150, 132, 255, 0.2) 0%, transparent 70%) padding-box,
+    var(--vc-glass-body) padding-box,
+    var(--vc-glass-rim) border-box;
+  color: rgba(255, 255, 255, 0.94);
+  box-shadow:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.16),
+    var(--vc-glass-shadow);
+  -webkit-app-region: no-drag;
+}
+
+.voice-companion__pill-drag {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  white-space: nowrap;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.voice-companion__pill-drag[data-dragging="true"] {
+  cursor: grabbing;
+}
+
+.voice-companion__wave {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 2.5px;
+  height: 16px;
+}
+
+.voice-companion__wave i {
+  display: block;
+  width: 2.5px;
+  height: 14px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #7eedbb 0%, #3ecf8e 100%);
+  transform: scaleY(0.4);
+  animation: companion-wave 1.15s ease-in-out infinite;
+}
+
+.voice-companion__wave i:nth-child(2) { animation-duration: 0.95s; animation-delay: -0.42s; }
+.voice-companion__wave i:nth-child(3) { animation-duration: 1.3s; animation-delay: -0.18s; }
+.voice-companion__wave i:nth-child(4) { animation-duration: 1.05s; animation-delay: -0.66s; }
+
+.voice-companion__pill-expand {
+  height: 30px;
+  flex: 0 0 auto;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 999px;
+  background: #f3f1ea;
+  color: #15151a;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.7),
+    0 1px 2px rgba(0, 0, 0, 0.4);
+  font: 600 12px/1 inherit;
+  font-family: inherit;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out, ease),
+    transform var(--dur-press, 160ms) var(--ease-out, ease);
+  -webkit-app-region: no-drag;
+}
+
+.voice-companion__pill-expand:hover {
+  background: #ffffff;
+  transform: scale(1.03);
+}
+
+.voice-companion__pill-expand:active {
+  transform: scale(0.96);
+  transition-duration: 90ms;
+}
+
+.voice-companion__pill-expand:focus-visible {
+  outline: 2px solid rgba(226, 220, 255, 0.9);
+  outline-offset: 2px;
+}
+
+/* 356x268 in the 376x288 window: a calm card in the theme's own colours. */
+.voice-companion__approval-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 12px 14px 14px;
+  box-sizing: border-box;
+  border: 1px solid var(--vc-rim);
+  border-radius: 20px;
+  background: var(--vc-card);
+  color: var(--vc-ink);
+  box-shadow: var(--vc-panel-shadow);
+  -webkit-app-region: drag;
+}
+
+/* The same continuous curve as the panel: 30px reads as the 20px arc above. */
+@supports (corner-shape: superellipse(1.7)) {
+  .voice-companion__approval-popover {
+    border-radius: 30px;
+    corner-shape: superellipse(1.7);
+  }
+}
+
+.voice-companion__approval-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-right: -3px;
+}
+
+.voice-companion__approval-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13.5px;
+  letter-spacing: -0.01em;
+}
+
+.voice-companion__approval-title strong {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-companion__approval-level {
+  flex: 0 0 auto;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--vc-blue) 15%, transparent);
+  color: var(--vc-blue);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  line-height: 1;
+}
+
+.voice-companion__approval-level[data-level="L3"] {
+  background: color-mix(in srgb, var(--vc-amber) 16%, transparent);
+  color: var(--vc-amber);
+}
+
+.voice-companion__approval-count {
+  flex: 0 0 auto;
+  color: var(--vc-ink-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.voice-companion__approval-target {
+  overflow: hidden;
+  color: var(--vc-ink-3);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-companion__approval-target strong {
+  color: var(--vc-ink-2);
+  font-weight: 550;
+}
+
+.voice-companion__approval-preview {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 9px 12px;
+  overflow: auto;
+  border-radius: 12px;
+  background: var(--vc-well);
+  color: var(--vc-ink);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  -webkit-app-region: no-drag;
+}
+
+.voice-companion__approval-error {
+  margin: 0;
+  color: var(--vc-crimson);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.voice-companion__approval-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  -webkit-app-region: no-drag;
+}
+
+.voice-companion__approval-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+/* A capsule select. Its mode shows as one small dot, the same four colours as the composer's
+   shield, while the capsule itself stays neutral. */
+.voice-companion__permission-select {
+  --vc-mode: var(--vc-ink-3);
+  min-width: 0;
+  max-width: 124px;
+  height: 30px;
+  margin: 0;
+  padding: 0 24px 0 25px;
+  border: 1px solid var(--vc-rim);
+  border-radius: 999px;
+  outline: 0;
+  appearance: none;
+  background-color: var(--vc-well);
+  background-image: var(--vc-chevron), radial-gradient(circle, var(--vc-mode) 0 3px, transparent 3.6px);
+  background-repeat: no-repeat;
+  background-position:
+    right 9px center,
+    left 10px center;
+  background-size:
+    10px 10px,
+    8px 8px;
+  color: var(--vc-ink-2);
+  font: 500 12px/1 inherit;
+  font-family: inherit;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out, ease),
+    border-color 120ms var(--ease-out, ease),
+    color 120ms var(--ease-out, ease);
+}
+
+.voice-companion__permission-select:hover {
+  border-color: color-mix(in srgb, var(--vc-ink) 18%, transparent);
+  background-color: var(--vc-hover);
+  color: var(--vc-ink);
+}
+
+.voice-companion__permission-select:focus-visible {
+  box-shadow: 0 0 0 2px var(--vc-card), 0 0 0 4px color-mix(in srgb, var(--vc-ink) 46%, transparent);
+}
+
+.voice-companion__permission-select[data-mode="approve-each"] { --vc-mode: var(--vc-blue); }
+.voice-companion__permission-select[data-mode="auto-low-risk"] { --vc-mode: var(--vc-amber); }
+.voice-companion__permission-select[data-mode="full-auto"] { --vc-mode: var(--vc-emerald); }
+
+/* Reject is a quiet capsule; Confirm is the one ink button on the card. */
+.voice-companion__btn {
+  height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--vc-hover);
+  color: var(--vc-ink);
+  font: 500 12.5px/1 inherit;
+  font-family: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out, ease),
+    box-shadow var(--dur-press, 160ms) var(--ease-out, ease),
+    transform var(--dur-press, 160ms) var(--ease-out, ease);
+}
+
+.voice-companion__btn:hover:not(:disabled) {
+  background: var(--vc-press);
+}
+
+.voice-companion__btn:active:not(:disabled) {
+  transform: scale(0.97);
+  transition-duration: 90ms;
+}
+
+.voice-companion__btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--vc-card), 0 0 0 4px color-mix(in srgb, var(--vc-ink) 46%, transparent);
+}
+
+.voice-companion__btn--primary {
+  background: var(--vc-primary);
+  color: var(--vc-on-primary);
+  box-shadow: var(--vc-button-shadow);
+  font-weight: 600;
+}
+
+.voice-companion__btn--primary:hover:not(:disabled) {
+  background: var(--vc-primary-hover);
+}
+
+.voice-companion__btn--primary:focus-visible {
+  box-shadow:
+    0 0 0 2px var(--vc-card),
+    0 0 0 4px color-mix(in srgb, var(--vc-ink) 46%, transparent),
+    var(--vc-button-shadow);
+}
+
+.voice-companion__btn:disabled {
+  opacity: 0.45;
+  box-shadow: none;
+  cursor: default;
+}
+
+@keyframes companion-ripple {
+  0% { opacity: 0.7; transform: scale(1); }
+  70%, 100% { opacity: 0; transform: scale(1.8); }
+}
+
+@keyframes companion-orb-pulse {
+  0% { opacity: 0.75; transform: scale(0.94); }
+  70%, 100% { opacity: 0; transform: scale(1.14); }
+}
+
+@keyframes companion-wave {
+  0%, 100% { transform: scaleY(0.32); }
+  50% { transform: scaleY(1); }
+}
+
+/* Anyone who asks the system for less motion keeps the colour feedback, not the movement. */
+@media (prefers-reduced-motion: reduce) {
+  .voice-companion__dot.is-live::after,
+  .voice-companion.is-live .voice-companion__orb::after,
+  .voice-companion__wave i {
+    animation: none;
+  }
+
+  .voice-companion__wave i:nth-child(odd) { transform: scaleY(0.55); }
+  .voice-companion__wave i:nth-child(even) { transform: scaleY(0.9); }
+
+  .voice-companion__orb:hover,
+  .voice-companion__orb:active,
+  .voice-companion__icon-btn:active,
+  .voice-companion__pill-expand:hover,
+  .voice-companion__pill-expand:active,
+  .voice-companion__btn:active:not(:disabled) {
+    transform: none;
+  }
+}

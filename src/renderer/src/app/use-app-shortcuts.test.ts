@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from "vitest";
-import { matchPaneShortcut, shouldHandleCommandPalette } from "./use-app-shortcuts";
+import { cleanup, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { matchPaneShortcut, shouldHandleCommandPalette, useAppShortcuts, type UseAppShortcutsOptions } from "./use-app-shortcuts";
 
 function keyEvent(
   overrides: Partial<Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "isComposing" | "code" | "key">>,
@@ -16,6 +17,140 @@ function keyEvent(
     ...overrides,
   };
 }
+
+describe("useAppShortcuts", () => {
+  afterEach(() => {
+    cleanup();
+    document.body.replaceChildren();
+  });
+
+  function mountShortcuts(overrides: Partial<UseAppShortcutsOptions> = {}) {
+    const options = {
+      paneActions: {
+        splitTerminalPane: vi.fn(), requestClosePane: vi.fn(), focusTerminalPane: vi.fn(),
+        toggleExpandedPane: vi.fn(), frontTabSplit: false, toggleChat: vi.fn(), closeFrontChatTab: vi.fn(),
+      },
+      boardShown: false,
+      toggleBoard: vi.fn(),
+      closeBoard: vi.fn(),
+      openSearchPage: vi.fn(),
+      openNewDailyChat: vi.fn(),
+      requestRuntimeCenter: vi.fn(),
+      togglePalette: vi.fn(),
+      onSwitchMode: vi.fn(),
+      onToggleFloatingChat: vi.fn(),
+      ...overrides,
+    };
+    renderHook(() => useAppShortcuts(options));
+    return options;
+  }
+
+  function press(init: KeyboardEventInit, target = document.body) {
+    const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+    const received = vi.fn();
+    target.addEventListener("keydown", received);
+    target.dispatchEvent(event);
+    target.removeEventListener("keydown", received);
+    return { prevented: event.defaultPrevented, reachedTarget: received.mock.calls.length > 0 };
+  }
+
+  const handled = { prevented: true, reachedTarget: false };
+  const ignored = { prevented: false, reachedTarget: true };
+  const shortcuts = [
+    { metaKey: true, code: "Digit1" },
+    { metaKey: true, code: "Digit2" },
+    { metaKey: true, code: "Semicolon" },
+    { ctrlKey: true, key: ";" },
+    { altKey: true, code: "Space" },
+  ];
+
+  it("switches to Chat and Work with ⌘1 and ⌘2 by physical key or character", () => {
+    const { onSwitchMode, onToggleFloatingChat } = mountShortcuts();
+    for (const init of [{ code: "Digit1", key: "&" }, { code: "Digit2", key: "é" }, { key: "1" }, { key: "2" }]) {
+      expect(press({ metaKey: true, ...init })).toEqual(handled);
+    }
+    expect(onSwitchMode).toHaveBeenCalledTimes(4);
+    expect(onSwitchMode).toHaveBeenNthCalledWith(1, "chat");
+    expect(onSwitchMode).toHaveBeenNthCalledWith(2, "work");
+    expect(onSwitchMode).toHaveBeenNthCalledWith(3, "chat");
+    expect(onSwitchMode).toHaveBeenNthCalledWith(4, "work");
+    expect(onToggleFloatingChat).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { metaKey: true, code: "Semicolon", key: "；" },
+    { metaKey: true, key: ";" },
+    { ctrlKey: true, code: "Semicolon" },
+    { ctrlKey: true, key: ";" },
+    { altKey: true, code: "Space", key: "\u00a0" },
+  ])("toggles floating chat once for %o", (init) => {
+    const { onSwitchMode, onToggleFloatingChat } = mountShortcuts();
+    expect(press(init)).toEqual(handled);
+    expect(onToggleFloatingChat).toHaveBeenCalledOnce();
+    expect(onSwitchMode).not.toHaveBeenCalled();
+  });
+
+  it("leaves repeats, IME composition, Shift and unrelated modifiers alone", () => {
+    const { onSwitchMode, onToggleFloatingChat } = mountShortcuts();
+    for (const init of shortcuts) {
+      expect(press({ ...init, repeat: true })).toEqual(ignored);
+      expect(press({ ...init, isComposing: true })).toEqual(ignored);
+      expect(press({ ...init, shiftKey: true })).toEqual(ignored);
+    }
+    for (const init of [
+      { ctrlKey: true, key: "1" }, { metaKey: true, ctrlKey: true, code: "Digit2" },
+      { metaKey: true, altKey: true, key: "1" }, { metaKey: true, key: "3" },
+      { key: ";" }, { metaKey: true, altKey: true, code: "Semicolon" },
+      { altKey: true, metaKey: true, code: "Space" }, { altKey: true, ctrlKey: true, code: "Space" },
+      { altKey: true, key: " " }, { code: "Space" },
+    ]) expect(press(init)).toEqual(ignored);
+    expect(onSwitchMode).not.toHaveBeenCalled();
+    expect(onToggleFloatingChat).not.toHaveBeenCalled();
+  });
+
+  it.each(["settings-screen", "command-palette-backdrop"])("defers to a visible %s but ignores it in a hidden view", (className) => {
+    const { onSwitchMode, onToggleFloatingChat } = mountShortcuts();
+    const view = document.createElement("div");
+    const modal = document.createElement("div");
+    modal.className = className;
+    if (className === "settings-screen") modal.setAttribute("aria-modal", "true");
+    view.append(modal);
+    document.body.append(view);
+    for (const init of shortcuts) expect(press(init)).toEqual(ignored);
+    expect(onSwitchMode).not.toHaveBeenCalled();
+    expect(onToggleFloatingChat).not.toHaveBeenCalled();
+    view.hidden = true;
+    for (const init of shortcuts) expect(press(init)).toEqual(handled);
+  });
+
+  it("leaves the keys available to callers without the optional callbacks", () => {
+    mountShortcuts({ onSwitchMode: undefined, onToggleFloatingChat: undefined });
+    for (const init of shortcuts) expect(press(init)).toEqual(ignored);
+  });
+
+  it("preserves existing app and terminal shortcuts when both callbacks are supplied", () => {
+    const actions = mountShortcuts();
+    const terminal = document.createElement("div");
+    terminal.className = "workbench-terminal-layer";
+    document.body.append(terminal);
+    press({ metaKey: true, key: "k", code: "KeyK" });
+    press({ metaKey: true, shiftKey: true, code: "KeyB" });
+    press({ metaKey: true, shiftKey: true, code: "KeyF" });
+    press({ metaKey: true, code: "KeyD" }, terminal);
+    press({ metaKey: true, shiftKey: true, code: "KeyJ" }, terminal);
+    press({ metaKey: true, key: "n", code: "KeyN" });
+    press({ metaKey: true, altKey: true, code: "KeyR" });
+    expect(actions.togglePalette).toHaveBeenCalledOnce();
+    expect(actions.toggleBoard).toHaveBeenCalledOnce();
+    expect(actions.openSearchPage).toHaveBeenCalledOnce();
+    expect(actions.paneActions.splitTerminalPane).toHaveBeenCalledWith("vertical");
+    expect(actions.paneActions.toggleChat).toHaveBeenCalledOnce();
+    expect(actions.openNewDailyChat).toHaveBeenCalledOnce();
+    expect(actions.requestRuntimeCenter).toHaveBeenCalledWith(true);
+    expect(actions.onSwitchMode).not.toHaveBeenCalled();
+    expect(actions.onToggleFloatingChat).not.toHaveBeenCalled();
+  });
+});
 
 describe("matchPaneShortcut", () => {
   it("matches split vertical/horizontal and close pane shortcuts", () => {

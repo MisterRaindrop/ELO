@@ -9,9 +9,11 @@ import { VOICE_RUNTIME_PROTOCOL, type VoiceRuntimeManifest } from "../../shared/
 import { BotRepository } from "../bots/BotRepository";
 import type { ChatSocket } from "../connectors/chat-http";
 import { CoreDatabase } from "../core/database";
+import type { AgentTerminal } from "../executions/AgentTerminal";
 import { ExecutionStore } from "../executions/ExecutionStore";
 import { BoardStageStore } from "../tasks/BoardStageStore";
 import { TaskStore } from "../tasks/TaskStore";
+import type { ActionProposal } from "./action-broker";
 import { registerVoiceIpc } from "./ipc";
 import { LocalVoiceBridge } from "./local-voice-bridge";
 import { LocalVoiceStackManager } from "./local-voice-stack";
@@ -77,7 +79,16 @@ async function fixture(prepareRuntime?: Promise<{ manifest: VoiceRuntimeManifest
   const store = new ExecutionStore(database);
   const tasks = new TaskStore({ dataDirectory });
   const stages = new BoardStageStore({ dataDirectory });
-  const snapshot = (): AppSnapshot => ({ hosts: [], tasks: [], stages: [], language: "zh-CN" });
+  const hosts: AppSnapshot["hosts"] = [];
+  const snapshot = (): AppSnapshot => ({ hosts, tasks: [], stages: [], language: "zh-CN" });
+  const terminal = {
+    panes: vi.fn<AgentTerminal["panes"]>(),
+    resolveTarget: vi.fn<AgentTerminal["resolveTarget"]>((panes, target) => panes.find((pane) => pane.paneId === target)),
+    sendText: vi.fn<AgentTerminal["sendText"]>().mockResolvedValue("sent"),
+  };
+  const supervisor = {
+    submitUserMessage: vi.fn(), validateUserMessage: vi.fn(), onUserMessage: vi.fn(), replying: () => [],
+  };
   type Subscription = NonNullable<Parameters<typeof createVoiceModule>[0]["service"]["subscription"]>;
   const chat = vi.fn<Subscription["chat"]>(async () => "Codex queued reply");
   const codexDispose = vi.fn();
@@ -99,8 +110,7 @@ async function fixture(prepareRuntime?: Promise<{ manifest: VoiceRuntimeManifest
     context: { bots, store, snapshot, capture: vi.fn(), dailyChat: { list: vi.fn(), snapshot: vi.fn() } },
     auditContext: vi.fn(),
     actions: { boardId: "board", tasks, stages, snapshot, reloadTasks: vi.fn(async () => undefined), bots, executions: store,
-      canAccessTarget: () => true, supervisor: { submitUserMessage: vi.fn(), validateUserMessage: vi.fn(), onUserMessage: vi.fn(), replying: vi.fn() },
-      terminal: { panes: vi.fn(), resolveTarget: vi.fn(), sendText: vi.fn() } },
+      canAccessTarget: () => true, supervisor, terminal },
     isDeviceAuthorized: () => false,
     gemini: { apiKey: async () => "gemini-test-key", socketFactory },
   });
@@ -109,7 +119,8 @@ async function fixture(prepareRuntime?: Promise<{ manifest: VoiceRuntimeManifest
     cleanups.push(registerVoiceIpc(voice.service, dataDirectory, { voiceModule: voice, trustedSender: ({ sender }) => sender.id !== 3,
       trustedWindow: (window) => window.webContents.id !== 3 }));
   };
-  return { voice, tasks, chat, codexDispose, createRuntimeManagers, socket, socketEvents, socketFactory, registerIpc };
+  return { voice, tasks, hosts, terminal, bots, store, supervisor, chat, codexDispose, createRuntimeManagers,
+    socket, socketEvents, socketFactory, registerIpc };
 }
 
 function window(id: number) {
@@ -120,6 +131,27 @@ function window(id: number) {
 
 function invoke(channel: string, sender: WindowContents, payload?: unknown, senderFrame = sender.mainFrame) {
   return electron.handlers.get(channel)!({ sender, senderFrame }, payload);
+}
+
+async function actionFixture() {
+  const f = await fixture();
+  f.registerIpc();
+  const companion = window(1);
+  const { id } = await f.voice.service.create();
+  const broker = f.voice.actionBroker;
+  const proposer = broker.proposerFor({ sessionId: id, sourceAttribution: [{ source: "discussion", ref: id, tainted: true }] });
+  function expectPending(proposal: ActionProposal) {
+    expect(proposal.level).toBe("L3");
+    expect(broker.getReceipt(id, proposal.idempotencyKey)).toBeUndefined();
+    expect(broker.listProposals()).toEqual([proposal]);
+    expect(companion.send).toHaveBeenLastCalledWith(voiceActionChannels.changed, [proposal]);
+  }
+  async function approve(proposal: ActionProposal) {
+    const input = { proposalId: proposal.id, paramsHash: proposal.paramsHash };
+    await expect(invoke(voiceActionChannels.approve, companion, input)).resolves.toMatchObject({ status: "executed" });
+    expect(broker.listProposals()).toEqual([]);
+  }
+  return { ...f, broker, proposer, expectPending, approve, companion };
 }
 
 describe("createVoiceModule", () => {
@@ -196,8 +228,8 @@ describe("createVoiceModule", () => {
     registerIpc();
     const first = window(1), second = window(2), external = window(3);
     const id = (await voice.service.create()).id;
-    await invoke(voiceFeatureChannels.set, first, { writeActionsEnabled: true });
-    expect(second.send).toHaveBeenCalledWith(voiceFeatureChannels.changed, expect.objectContaining({ writeActionsEnabled: true }));
+    await invoke(voiceFeatureChannels.set, first, { actionApprovalMode: "approve-each", localRuntimeAutoStart: true });
+    expect(second.send).toHaveBeenCalledWith(voiceFeatureChannels.changed, expect.objectContaining({ localRuntimeAutoStart: true }));
     const proposal = await voice.actionBroker.propose({ sessionId: id, sourceAttribution: [] },
       { action: "create_task", target: { kind: "board", id: "board" }, params: { title: "Review the voice module" } });
     expect(second.send).toHaveBeenCalledWith(voiceActionChannels.changed, [proposal]);
@@ -208,6 +240,95 @@ describe("createVoiceModule", () => {
     expect(voice.actionBroker.getReceipt(id, proposal.idempotencyKey)?.status).toBe("executed");
     expect(await tasks.list()).toMatchObject([{ title: "Review the voice module" }]);
     expect(second.send).toHaveBeenLastCalledWith(voiceActionChannels.changed, []);
+  });
+
+  it("creates and moves tasks without a pending approval by default", async () => {
+    const { broker, proposer, tasks, companion } = await actionFixture();
+    const created = await proposer.propose({
+      action: "create_task", target: { kind: "board", id: "board" }, params: { title: "Review voice changes" },
+    });
+    const [task] = await tasks.list();
+    expect(task).toMatchObject({ title: "Review voice changes", stage: "plan" });
+    const moved = await proposer.propose({
+      action: "update_task_stage", target: { kind: "task", id: task.id }, params: { stage: "develop" },
+    });
+    expect(await tasks.list()).toMatchObject([{ id: task.id, stage: "develop" }]);
+    for (const proposal of [created, moved]) {
+      expect(proposal.level).toBe("L2");
+      expect(broker.getReceipt(proposal.sessionId, proposal.idempotencyKey)).toMatchObject({ status: "executed", resultRef: task.id });
+      expect(companion.send).not.toHaveBeenCalledWith(voiceActionChannels.changed, expect.arrayContaining([proposal]));
+    }
+    expect(broker.listProposals()).toEqual([]);
+  });
+
+  it("waits for confirmation before sending to a session by default and sends immediately in full-auto", async () => {
+    const { hosts, terminal, proposer, broker, companion, expectPending, approve } = await actionFixture();
+    const at = "2026-12-01T08:00:00.000Z";
+    hosts.push({
+      host: { id: "host", displayName: "Local", address: "127.0.0.1", sshPort: 22, username: "tester",
+        authKind: "ssh-agent", preferredTransport: "ssh", createdAt: at, updatedAt: at },
+      runtimeState: "online",
+      sessions: [{ hostId: "host", id: "session-1", provider: "tmux", remoteSessionId: "main", tmuxPane: "%1", runtimeState: "idle" }],
+    });
+    terminal.panes.mockResolvedValue([{ paneId: "%1", sessionName: "main", windowIndex: 0, paneIndex: 0,
+      active: true, windowActive: true, currentCommand: "codex", currentPath: "/work", agent: "codex", state: "idle", panePid: 42, seq: 12 }]);
+    const send = (text: string) => proposer.propose({
+      action: "send_to_session", target: { kind: "session", id: "session-1" }, params: { text },
+    });
+    const pending = await send("Review the changes");
+    expectPending(pending);
+    expect(terminal.sendText).not.toHaveBeenCalled();
+    await approve(pending);
+    expect(terminal.sendText).toHaveBeenCalledOnce();
+
+    await invoke(voiceFeatureChannels.set, companion, { actionApprovalMode: "full-auto" });
+    const automatic = await send("Run the tests");
+    expect(broker.getReceipt(automatic.sessionId, automatic.idempotencyKey)).toMatchObject({ status: "executed", resultRef: "session-1" });
+    expect(terminal.sendText).toHaveBeenCalledTimes(2);
+    expect(broker.listProposals()).toEqual([]);
+  });
+
+  it("requires separate confirmations for Bot messages and question replies by default", async () => {
+    const { bots, store, supervisor, proposer, expectPending, approve } = await actionFixture();
+    bots.initialize(null);
+    const [conversation] = bots.snapshot().conversations;
+    supervisor.submitUserMessage.mockResolvedValue({ id: "message-1" });
+    const message = await proposer.propose({
+      action: "send_to_bot", target: { kind: "bot", id: conversation.id }, params: { text: "Check the build" },
+    });
+    expectPending(message);
+    expect(supervisor.submitUserMessage).not.toHaveBeenCalled();
+    await approve(message);
+    expect(supervisor.submitUserMessage).toHaveBeenCalledOnce();
+
+    const { id } = store.create({ botId: conversation.memberIds[0], conversationId: conversation.id, hostId: "host",
+      target: "main", sessionId: "session-1", agent: "codex", mode: "chat", goal: "Check the build" });
+    store.transition(id, "waiting_user", { question: "Which branch?", waitingFor: "question" });
+    store.event(id, "question", { kind: "agent", text: "Which branch?" });
+    const reply = await proposer.propose({
+      action: "reply_bot_question", target: { kind: "bot_question", id }, params: { text: "release" },
+    });
+    expectPending(reply);
+    expect(supervisor.onUserMessage).not.toHaveBeenCalled();
+    await approve(reply);
+    expect(supervisor.onUserMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: "release" }), id);
+  });
+
+  it("auto-executes L2 in explicit auto-low-risk mode and blocks writes in read-only mode", async () => {
+    const { voice, tasks, registerIpc } = await fixture();
+    registerIpc();
+    const first = window(1);
+    const id = (await voice.service.create()).id;
+    await invoke(voiceFeatureChannels.set, first, { writeActionsEnabled: true, actionApprovalMode: "auto-low-risk" });
+    const l2 = await voice.actionBroker.propose({ sessionId: id, sourceAttribution: [] },
+      { action: "create_task", target: { kind: "board", id: "board" }, params: { title: "Auto L2 task" } });
+    expect(voice.actionBroker.getReceipt(id, l2.idempotencyKey)?.status).toBe("executed");
+    expect(voice.actionBroker.listProposals()).toEqual([]);
+    expect(await tasks.list()).toMatchObject([{ title: "Auto L2 task" }]);
+
+    await invoke(voiceFeatureChannels.set, first, { actionApprovalMode: "read-only" });
+    await expect(voice.actionBroker.propose({ sessionId: id, sourceAttribution: [] },
+      { action: "create_task", target: { kind: "board", id: "board" }, params: { title: "Blocked task" } })).rejects.toThrow();
   });
 
   it("asks for a runtime package in main and passes only selected supported paths to the installer", async () => {
@@ -232,6 +353,7 @@ describe("createVoiceModule", () => {
     await expect(invoke(voiceGeminiChannels.start, first, { discussionId: id }, {})).rejects.toThrow("unavailable");
     await expect(invoke(voiceGeminiChannels.start, external, { discussionId: id })).rejects.toThrow("unavailable");
     expect(electron.ports).toHaveLength(0);
+    await voice.featureSettings.set({ geminiLiveEnabled: false });
     await expect(invoke(voiceGeminiChannels.start, first, { discussionId: id })).rejects.toThrow("启用 Gemini Live");
     expect(electron.ports.shift()?.port2.close).toHaveBeenCalledOnce();
     await voice.featureSettings.set({ geminiLiveEnabled: true });

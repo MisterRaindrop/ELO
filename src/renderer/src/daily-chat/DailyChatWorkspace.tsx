@@ -32,8 +32,11 @@ const copy = {
     promote: "转入项目工作区…", promoted: "已转入", view: "查看",
     actions: "更多操作", pin: "置顶", unpin: "取消置顶", remove: "删除",
     confirmRemove: (title: string) => `删除「${title}」？这会删除 ELO 内的聊天记录和临时目录。Agent 的原生日志可能仍保留。`,
-    permission: "权限", permissions: { "read-only": "只读", "approve-each": "按次审批" },
-    permissionNotes: { "read-only": "可以读取文件，写入和执行命令受限。", "approve-each": "写入或执行命令前，逐次征求你的批准。" },
+    permission: "权限", permissions: { "read-only": "只读", "approve-each": "按次审批", full: "完全访问" },
+    permissionNotes: {
+      "read-only": "可以读取文件，写入和执行命令受限。", "approve-each": "写入或执行命令前，逐次征求你的批准。",
+      full: "不经沙箱和审批，允许直接读写文件与执行命令。",
+    },
     apiChat: "API 对话", sendTitle: "发送（⏎）",
     send: "发送", sending: "发送中…", newline: "⏎ 发送 · ⇧⏎ 换行", dismiss: "忽略中断回合",
     removeImage: "移除图片", image: "图片", imageFailed: "无法读取图片", imageLarge: "每张图片最多 20 MB",
@@ -45,8 +48,11 @@ const copy = {
     promote: "Move to project workspace…", promoted: "Moved to", view: "View",
     actions: "More actions", pin: "Pin", unpin: "Unpin", remove: "Delete",
     confirmRemove: (title: string) => `Delete “${title}”? This removes the chat history and scratch directory in ELO. The Agent may retain its own logs.`,
-    permission: "Permissions", permissions: { "read-only": "Read only", "approve-each": "Approve each time" },
-    permissionNotes: { "read-only": "Read files with edits and commands restricted.", "approve-each": "Ask before each edit or command." },
+    permission: "Permissions", permissions: { "read-only": "Read only", "approve-each": "Approve each time", full: "Full access" },
+    permissionNotes: {
+      "read-only": "Read files with edits and commands restricted.", "approve-each": "Ask before each edit or command.",
+      full: "Run commands and edit files directly without prompts or sandbox.",
+    },
     apiChat: "API chat", sendTitle: "Send (⏎)",
     send: "Send", sending: "Sending…", newline: "⏎ send · ⇧⏎ new line", dismiss: "Dismiss interrupted turn",
     removeImage: "Remove image", image: "Image", imageFailed: "Could not read the image", imageLarge: "Each image must be 20 MB or smaller",
@@ -54,7 +60,7 @@ const copy = {
   },
 };
 
-const permissions: DailyChatPermission[] = ["read-only", "approve-each"];
+const permissions: DailyChatPermission[] = ["read-only", "approve-each", "full"];
 
 type ViewOptions = Pick<ChatViewProps, "language" | "visible" | "takeFocus" | "appearance" | "revealPromptRequest" | "onPromptRevealed">;
 
@@ -179,6 +185,32 @@ function DraftImage({ file, name, remove, disabled, onRemove }: {
   );
 }
 
+function PermissionPicker({ language, permission, disabled, onSelect }: {
+  language: Language;
+  permission: DailyChatPermission;
+  disabled: boolean;
+  onSelect(value: DailyChatPermission): void;
+}): React.JSX.Element {
+  const t = copy[language];
+  return (
+    <DailyChatPopover kind="permission" label={t.permission}
+      triggerLabel={`${t.permission} · ${t.permissions[permission]}`} disabled={disabled}
+      trigger={<>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
+          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z" /></svg>
+        <span>{t.permissions[permission]}</span>
+        <ChevronIcon size={12} open />
+      </>}>
+      {(close) => permissions.map((value) => (
+        <MenuItem key={value} checked={permission === value} sub={t.permissionNotes[value]}
+          onSelect={() => { onSelect(value); close(); }}>
+          {t.permissions[value]}
+        </MenuItem>
+      ))}
+    </DailyChatPopover>
+  );
+}
+
 function Draft({
   dailyChats, draftId, language, visible = true, takeFocus, sidebarToggle, onOpenSettings, onDraftSent, appearance,
 }: DraftProps): React.JSX.Element {
@@ -203,7 +235,7 @@ function Draft({
 
   const model = models?.find((option) => option.id === draft.modelId) ?? selectableDefault(models ?? []);
   const effort = effortFor(model, draft.modelId === model?.id ? draft.effort : "auto");
-  const native = model?.driver === "codex" || model?.driver === "claude";
+  const native = model && isNativeDailyChatDriver(model.driver);
   const accountLabels = useMemo(() => dailyChatAccountLabels(models, language), [models, language]);
   const account = model && accountLabels.get(model.id);
   const imagesUnsupported = Boolean(model && draft.images.length && !model.capabilities.supportsImages);
@@ -301,21 +333,8 @@ function Draft({
           </form>
           <div className="new-session__options daily-chat-draft__options">
             {native ? (
-              <DailyChatPopover kind="permission" label={t.permission}
-                triggerLabel={`${t.permission} · ${t.permissions[draft.permission]}`} disabled={draft.sending || !visible}
-                trigger={<>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
-                    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z" /></svg>
-                  <span>{t.permissions[draft.permission]}</span>
-                  <ChevronIcon size={12} open />
-                </>}>
-                {(close) => permissions.map((value) => (
-                  <MenuItem key={value} checked={draft.permission === value} sub={t.permissionNotes[value]}
-                    onSelect={() => { update({ permission: value }); close(); }}>
-                    {t.permissions[value]}
-                  </MenuItem>
-                ))}
-              </DailyChatPopover>
+              <PermissionPicker language={language} permission={draft.permission} disabled={draft.sending || !visible}
+                onSelect={(permission) => update({ permission })} />
             ) : null}
             {account ? <span className="daily-chat-draft__meta" title={account}><span>{account}</span></span> : null}
             {model?.binding.kind === "api" ? (
@@ -344,7 +363,15 @@ function Conversation({
   } = dailyChats;
   const bindingOverride = useRef<DailyChatTargetBinding>(undefined);
   const [selectedBinding, setSelectedBinding] = useState<DailyChatTargetBinding>();
-  const feed = useMemo(() => createDailyChatFeed(summary.id, client, () => bindingOverride.current), [summary.id, client]);
+  const permissionOverride = useRef<DailyChatPermission>(undefined);
+  const [selectedPermission, setSelectedPermission] = useState<DailyChatPermission>();
+  const feed = useMemo(() => createDailyChatFeed(summary.id, {
+    ...client,
+    send: (request) => {
+      const permission = permissionOverride.current;
+      return client.send(permission ? { ...request, permission } : request);
+    },
+  }, () => bindingOverride.current), [summary.id, client]);
   const draft = useMemo(() => chatDraft(feed), [feed]);
   const sending = useSyncExternalStore(draft.subscribe, () => draft.getSnapshot().sending);
   const [renaming, setRenaming] = useState(false);
@@ -373,12 +400,21 @@ function Conversation({
   const binding = selectedBinding ?? summary.binding;
   const effort = binding.kind === "cli" ? binding.effort ?? "auto" : "auto";
   const model = conversationModel(binding, effort, models);
+  const native = isNativeDailyChatDriver(model.driver);
+  const controlsDisabled = sending || working || summary.status === "working" || !visible;
+  useLayoutEffect(() => {
+    setSelectedPermission(undefined);
+  }, [summary.permission]);
+  useLayoutEffect(() => {
+    permissionOverride.current = native ? selectedPermission : undefined;
+  }, [native, selectedPermission]);
   const accountLabels = useMemo(() => dailyChatAccountLabels(models, language), [models, language]);
   const selectModel = (selected: DailyChatModelOption, preferred: ReasoningEffort): void => {
     const effort = effortFor(selected, preferred);
     const next = bindingWithEffort(selected, effort);
     bindingOverride.current = next;
     setSelectedBinding(next);
+    if (!isNativeDailyChatDriver(selected.driver)) setSelectedPermission(undefined);
     updateDefaults({ modelId: selected.id, effort });
   };
   const run = async (action: () => Promise<unknown>): Promise<void> => {
@@ -425,13 +461,17 @@ function Conversation({
       ) : null}
       <ChatView key={feed.draftKey} feed={feed} language={language} visible={visible} takeFocus={takeFocus}
         appearance={appearance} revealPromptRequest={revealPromptRequest} onPromptRevealed={onPromptRevealed}
-        composerControls={
+        composerControls={<>
+          {native ? (
+            <PermissionPicker language={language} permission={selectedPermission ?? summary.permission ?? "read-only"}
+              disabled={controlsDisabled} onSelect={setSelectedPermission} />
+          ) : null}
           <DailyChatModelPicker language={language} models={models} accountLabels={accountLabels} selected={model}
             effort={effort} loading={modelsLoading} error={modelsError}
-            disabled={sending || working || summary.status === "working" || !visible} onOpenSettings={onOpenSettings}
+            disabled={controlsDisabled} onOpenSettings={onOpenSettings}
             onRefresh={() => { void loadModels(true).catch(() => {}); }}
             onSelect={(selected) => selectModel(selected, effort)} onEffort={(next) => selectModel(model, next)} />
-        } />
+        </>} />
       {dismissible ? (
         <div className="daily-chat__recovery">
           <button type="button" className="daily-chat-button" disabled={dismissing} onClick={() => { void dismiss(); }}>{t.dismiss}</button>

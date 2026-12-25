@@ -19,6 +19,7 @@ import {
   type VoiceProgressEvent,
 } from "../../shared/voice";
 import { voiceActionChannels, voiceFeatureChannels, voiceGeminiChannels, voiceRuntimeChannels, type VoiceFeatureSettings } from "../../shared/voice-settings";
+import { parseVoiceCompanionFocus, parseVoiceCompanionWindowMode, voiceCompanionChannels } from "../../shared/voice-companion";
 import { cleanMessages, type VoiceService } from "./voice-service";
 import { readVoiceCharacter } from "./character-pack";
 import { LocalVoiceBridge, type ClaudeApprovalRequest } from "./local-voice-bridge";
@@ -28,6 +29,7 @@ import type { LocalVoiceStackManager } from "./local-voice-stack";
 import type { QwenRuntimeManager } from "./qwen-runtime-manager";
 import type { ActionProposal } from "./action-broker";
 import type { VoiceModule } from "./voice-module";
+import type { VoiceCompanionWindowManager } from "./VoiceCompanionWindowManager";
 
 interface VoiceIpcOptions {
   approveClaude?: (request: ClaudeApprovalRequest) => Promise<boolean>;
@@ -38,6 +40,7 @@ interface VoiceIpcOptions {
   trustedSender?: (event: Electron.IpcMainEvent | IpcMainInvokeEvent) => boolean;
   trustedWindow?: (window: BrowserWindow) => boolean;
   voiceModule?: VoiceModule;
+  companion?: VoiceCompanionWindowManager;
   featureSettings?: Pick<VoiceModule["featureSettings"], "get" | "set" | "migrateLegacyToggle" | "on" | "off">;
   runtimeInstaller?: Pick<NonNullable<VoiceModule["runtimeInstaller"]>, "status" | "install" | "rollback" | "uninstallRuntime" | "clearModelCaches">;
   runtimeResolver?: Pick<VoiceModule["runtimeResolver"], "resolve">;
@@ -46,7 +49,7 @@ interface VoiceIpcOptions {
 }
 
 export function registerVoiceIpc(service: VoiceService, dataDirectory: string, options: VoiceIpcOptions = {}): () => void {
-  const { voiceModule } = options;
+  const { voiceModule, companion } = options;
   const featureSettings = options.featureSettings ?? voiceModule?.featureSettings;
   const installer = options.runtimeInstaller ?? voiceModule?.runtimeInstaller;
   const runtimeResolver = options.runtimeResolver ?? voiceModule?.runtimeResolver;
@@ -64,7 +67,10 @@ export function registerVoiceIpc(service: VoiceService, dataDirectory: string, o
     }
   };
   const settingsChanged = (settings: VoiceFeatureSettings) => broadcast(voiceFeatureChannels.changed, settings);
-  const proposalsChanged = (proposals: ActionProposal[]) => broadcast(voiceActionChannels.changed, proposals);
+  const proposalsChanged = (proposals: ActionProposal[]) => {
+    companion?.setPendingApprovalCount(proposals.length);
+    broadcast(voiceActionChannels.changed, proposals);
+  };
   featureSettings?.on("change", settingsChanged);
   const stopProposals = actionBroker?.onChanged(proposalsChanged);
 
@@ -275,6 +281,26 @@ export function registerVoiceIpc(service: VoiceService, dataDirectory: string, o
     [voiceActionChannels.approve]: (payload: unknown) => actionBroker.decide(payload, true),
     [voiceActionChannels.decline]: (payload: unknown) => actionBroker.decide(payload, false),
   });
+  if (companion) Object.assign(handlers, {
+    [voiceCompanionChannels.getState]: () => companion.getState(),
+    [voiceCompanionChannels.open]: (payload: { mode?: unknown; startCall?: unknown } | undefined) => companion.open({
+      mode: parseVoiceCompanionWindowMode(payload?.mode),
+      startCall: payload?.startCall === true,
+    }),
+    [voiceCompanionChannels.close]: () => companion.close(),
+    [voiceCompanionChannels.toggle]: () => companion.toggle(),
+    [voiceCompanionChannels.setMode]: (payload: { mode?: unknown } | undefined) => {
+      const mode = parseVoiceCompanionWindowMode(payload?.mode);
+      if (!mode) throw new Error(text("无效的悬浮窗模式。", "Invalid companion window mode."));
+      return companion.setMode(mode);
+    },
+    [voiceCompanionChannels.setAlwaysOnTop]: (payload: { alwaysOnTop?: unknown } | undefined) =>
+      companion.setAlwaysOnTop(payload?.alwaysOnTop !== false),
+    [voiceCompanionChannels.setCallActive]: (payload: { active?: unknown } | undefined) =>
+      companion.setCallActive(payload?.active === true),
+    [voiceCompanionChannels.updateFocus]: (payload: unknown) => companion.setFocus(parseVoiceCompanionFocus(payload)),
+    [voiceCompanionChannels.openSettings]: () => { companion.requestOpenSettings(); return { ok: true }; },
+  });
   if (gemini) Object.assign(handlers, {
     [voiceGeminiChannels.start]: async (payload: { discussionId?: unknown; id?: unknown } | undefined, sender: WebContents, event: IpcMainInvokeEvent) => {
       const { port1, port2 } = new MessageChannelMain();
@@ -370,10 +396,19 @@ export function registerVoiceIpc(service: VoiceService, dataDirectory: string, o
       }
     }).finally(() => { if (localRunIds.get(id) === runId) releaseLocal(id); });
   };
+  const handleCompanionMoveBy = (event: Electron.IpcMainEvent, payload: { dx?: unknown; dy?: unknown } | undefined): void => {
+    if (!companion || !isTrusted(event)) return;
+    const dx = typeof payload?.dx === "number" ? payload.dx : Number.NaN;
+    const dy = typeof payload?.dy === "number" ? payload.dy : Number.NaN;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    companion.moveBy(dx, dy);
+  };
   ipcMain.on(voiceChannels.localRun, startLocalRun);
+  if (companion) ipcMain.on(voiceCompanionChannels.moveBy, handleCompanionMoveBy);
   return () => {
     for (const channel of Object.keys(handlers)) ipcMain.removeHandler(channel);
     ipcMain.removeListener(voiceChannels.localRun, startLocalRun);
+    if (companion) ipcMain.removeListener(voiceCompanionChannels.moveBy, handleCompanionMoveBy);
     service.off("live", forward); service.off("progress", forwardProgress); owners.clear(); progressOwners.clear();
     local.off("progress", forwardProgress);
     local.off("event", forwardLocal); localOwners.clear(); localRunIds.clear();

@@ -211,7 +211,7 @@ export class NativeDailyChatAdapter implements DailyChatAdapterContract {
       slot.connection = this.connect({
         host: this.deps.host, local: true, cwd, executable: resolved.executable, env: resolved.env,
         ...(model ? { model } : {}), ...(effort && effort !== "auto" ? { effort } : {}),
-        dailyPolicy: this.record.permission === "approve-each" ? "approve-each" : "read-only",
+        dailyPolicy: this.record.permission === "full" ? "full" : this.record.permission === "approve-each" ? "approve-each" : "read-only",
         ...(this.resume ? { resume: this.resume } : {}),
         process: {
           spawnLocal: (command, args, options) => {

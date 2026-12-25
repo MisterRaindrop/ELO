@@ -12,7 +12,13 @@ import { setToolSidebar } from "../workbench";
 export type WorkspaceMode = "board" | "terminal";
 export type PrimaryWorkflow = "sessions" | "bot" | "daily-chat";
 export type ExperienceMode = PrimaryWorkflow | "autopilot";
+/** Top-level dual-mode pill in sidebar header (extensible for a future 3rd pill such as "bot"). */
+export type AppMode = "chat" | "work";
 export type DailyChatRoute = { chatId: string; draftId?: never } | { chatId?: never; draftId: string };
+
+export function appModeOf(mode: ExperienceMode): AppMode {
+  return mode === "daily-chat" ? "chat" : "work";
+}
 
 export interface WorkspaceRoute {
   mode: WorkspaceMode | "new-session";
@@ -57,11 +63,12 @@ export const SIDEBAR_PANEL_WIDTH_KEY = "moshi-hub.sidebar-panel-width";
 export const SIDEBAR_OPEN_KEY = "moshi-hub.sidebar-open";
 export const SETTINGS_DIALOG_OPEN_KEY = "moshi-hub.settings-dialog-open";
 export const EXPERIENCE_MODE_KEY = "moshi-hub.experience-mode";
-export const RAIL_WIDTH = 46;
+/** ActivityRail is retired in the v6 redesign; rail width is 0 and sidebar defaults to 284px. */
+export const RAIL_WIDTH = 0;
 export const RESIZER_WIDTH = 1;
 export const MIN_MAIN_WIDTH = 560;
-export const MIN_PANEL_WIDTH = 200;
-export const DEFAULT_PANEL_WIDTH = 244;
+export const MIN_PANEL_WIDTH = 220;
+export const DEFAULT_PANEL_WIDTH = 284;
 export const MAX_PANEL_WIDTH = 420;
 /** A little longer than the CSS slide (220ms), so the content holds its place until the slide is done. */
 export const SIDEBAR_MOTION_MS = 240;

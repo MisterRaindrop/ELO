@@ -133,15 +133,24 @@ describe("SettingsWindow", () => {
     expect(onChange).toHaveBeenLastCalledWith(defaultDisplaySettings);
   });
 
-  it("goes back to the app on Escape and from 返回应用", () => {
+  it("keeps the back button free of an Esc badge while Escape still closes Settings", () => {
+    const onClose = vi.fn();
+    render(<SettingsWindow {...base({ onClose })} />);
+    const back = within(nav()).getByRole("button", { name: "返回应用" });
+    expect(back).toHaveClass("settings-screen__back");
+    expect(back.querySelector("kbd")).toBeNull();
+    expect(back).not.toHaveTextContent("Esc");
+    fireEvent.keyDown(back, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("ignores Escape during composition and goes back from 返回应用", () => {
     const onClose = vi.fn();
     render(<SettingsWindow {...base({ onClose })} />);
     fireEvent.keyDown(screen.getByRole("dialog", { name: "设置" }), { key: "Escape", isComposing: true });
     expect(onClose).not.toHaveBeenCalled();
-    fireEvent.keyDown(screen.getByRole("dialog", { name: "设置" }), { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "返回应用" }));
     expect(onClose).toHaveBeenCalledOnce();
-    fireEvent.click(screen.getByRole("button", { name: /返回应用/ }));
-    expect(onClose).toHaveBeenCalledTimes(2);
   });
 
   it("changes the window and terminal appearance independently", () => {
@@ -169,7 +178,7 @@ describe("SettingsWindow", () => {
     expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 1, name: "Appearance" })).toBeInTheDocument();
     expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("Settings/Interface/Appearance");
-    expect(screen.getByRole("button", { name: /Back to app/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Back to app" })).toBeInTheDocument();
   });
 
   it("populates font family autocomplete suggestions from installed monospace fonts", async () => {
@@ -275,7 +284,7 @@ describe("SettingsWindow", () => {
       ["AI 能力", ["Agent Client", "AI 提供商账户可选"]],
       ["准备", ["Agent 环境与分发", "Bots", "手机", "Worktree 清理"]],
       ["工作流", ["自动化", "终端", "代码编辑器", "Git", "知识库", "插件", "会话搜索", "浮动工作区"]],
-      ["界面", ["外观", "Chat", "侧边栏", "通知", "快捷键", "统计和使用情况"]],
+      ["界面", ["个人资料", "外观", "Chat", "侧边栏", "通知", "快捷键", "统计和使用情况"]],
       ["远程主机", ["SSH 主机"]],
       ["高级", ["网络", "孤立 worktree 清理"]],
     ]);
@@ -284,8 +293,35 @@ describe("SettingsWindow", () => {
     render(<SettingsWindow {...base()} />);
     expect(groups()).toEqual([
       ["工作流", ["终端", "代码编辑器"]],
-      ["界面", ["外观", "Chat", "侧边栏", "通知", "快捷键"]],
+      ["界面", ["个人资料", "外观", "Chat", "侧边栏", "通知", "快捷键"]],
     ]);
+  });
+
+  it("finds the local profile by name or avatar, edits the display name and opens provider accounts", () => {
+    const onChange = vi.fn();
+    const onPageChange = vi.fn();
+    render(<SettingsWindow {...base({ onChange, onPageChange, renderCorePage: () => null })} />);
+    const navigation = within(nav());
+    const search = navigation.getByRole("searchbox", { name: "搜索设置" });
+    fireEvent.change(search, { target: { value: "个人资料" } });
+    expect(navigation.getByRole("button", { name: "个人资料" })).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "头像" } });
+    fireEvent.click(navigation.getByRole("button", { name: /个人资料.*含「头像」/ }));
+    expect(onPageChange).toHaveBeenLastCalledWith("profile");
+    expect(screen.getByRole("heading", { level: 1, name: "个人资料" })).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "用户名" }), { target: { value: "小雨" } });
+    expect(onChange).toHaveBeenLastCalledWith({ ...defaultDisplaySettings, profileDisplayName: "小雨" });
+
+    fireEvent.click(screen.getByRole("button", { name: "管理 AI 提供商账户" }));
+    expect(onPageChange).toHaveBeenLastCalledWith("providerAccounts");
+    expect(screen.getByRole("heading", { level: 1, name: "AI 提供商账户" })).toBeInTheDocument();
+  });
+
+  it("offers Profile without a bridge and hides the unavailable provider accounts link", () => {
+    render(<SettingsWindow {...base({ language: "en", initialPage: "profile" })} />);
+    expect(screen.getByRole("button", { name: "Profile" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("textbox", { name: "Display name" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Manage AI provider accounts" })).toBeNull();
   });
 
   it("finds voice under Plugins and launches the assistant from its card", () => {

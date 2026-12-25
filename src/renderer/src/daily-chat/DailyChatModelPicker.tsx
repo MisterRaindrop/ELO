@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import type { ReasoningEffort } from "../../../shared/bot-contracts";
+import { brainProviders as providerOrder, type ReasoningEffort } from "../../../shared/bot-contracts";
 import type { Language } from "../../../shared/contracts";
 import type { DailyChatModelOption, DailyChatTargetBinding } from "../../../shared/daily-chat";
 import { SYSTEM_ACCOUNT_ID } from "../../../shared/provider-accounts";
@@ -15,7 +15,6 @@ import "./daily-chat-model-picker.css";
 type PickerView = "effort" | "models";
 type Provider = DailyChatModelOption["provider"];
 
-const providerOrder: Provider[] = ["codex", "claude", "gemini", "antigravity", "opencode", "deepseek", "openai", "custom"];
 const flagshipCodexModels = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"];
 
 const copy = {
@@ -377,7 +376,7 @@ export function DailyChatModelPicker({
     const label = providerLabel(provider, language);
     return (
       <section className="daily-chat-model-picker__group" key={provider} aria-label={label}>
-        <h3>{label}</h3>
+        <h3><ProviderMark provider={provider} /><span>{label}</span></h3>
         <ul>
           {group.map((model) => {
             const active = model.id === selected?.id;

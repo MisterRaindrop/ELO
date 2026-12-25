@@ -45,7 +45,9 @@ export interface NewSessionAgentMenuProps {
   hostName: string;
   /** The host's installed Agents; `loading` while the check runs. */
   detection?: { loading: boolean; result?: AgentDetection };
-  /** Claude's or Codex's models from this Mac's CLI catalog (the chosen Agent's only). */
+  /** Local providers to show until the chosen host reports which CLIs it has. */
+  catalogProviders?: ReadonlySet<string>;
+  /** Named models from the live catalog for the chosen Agent. */
   builtinModels: readonly BrainModelOption[];
   launchDefaults?: AgentLaunchDefaults;
   /** Runtime-registered custom agents from CustomAgentRegistry. */
@@ -62,7 +64,7 @@ export interface NewSessionAgentMenuProps {
 }
 
 export function NewSessionAgentMenu({
-  t, agent, hostName, detection, builtinModels, launchDefaults, customAgents, model, efforts, shownEffort,
+  t, agent, hostName, detection, catalogProviders, builtinModels, launchDefaults, customAgents, model, efforts, shownEffort,
   onAgent, onModel, onEffort, onRefresh, onOpenGuide,
 }: NewSessionAgentMenuProps): React.JSX.Element {
   const [moreOpen, setMoreOpen] = useState(false);
@@ -71,9 +73,9 @@ export function NewSessionAgentMenu({
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
   const known = detection?.result && !detection.result.error ? new Set(detection.result.installed) : undefined;
-  // Claude Code and Codex stay listed as before; another Agent shows once the host is known to have it.
+  const available = known ?? catalogProviders;
   const others = terminalAgents.filter((entry) => !isBuiltinAgent(entry.id) && launchDefaults?.agents[entry.id]?.enabled !== false);
-  const installed = others.filter((entry) => known?.has(entry.id) || entry.id === agent);
+  const installed = others.filter((entry) => available?.has(entry.id) || entry.id === agent);
   const rest = others.filter((entry) => !installed.includes(entry));
 
   if (installFor) {
@@ -106,9 +108,13 @@ export function NewSessionAgentMenu({
     );
   }
 
-  const spec = agent === "shell" ? undefined : terminalAgent(agent);
-  const catalogModels = spec && !isBuiltinAgent(spec.id) && spec.modelFlag ? spec.models ?? [] : [];
-  const customModel = spec && !isBuiltinAgent(spec.id) && model && !catalogModels.some((entry) => entry.id === model) ? model : undefined;
+  const spec = terminalAgent(agent);
+  const builtin = isBuiltinAgent(agent);
+  const modelChoices = new Map<string, { label: string; sub?: string }>();
+  for (const { id, label } of builtinModels) modelChoices.set(id, { label });
+  for (const { id, label } of spec?.models ?? []) {
+    if (!modelChoices.has(id)) modelChoices.set(id, { label, sub: id });
+  }
   const useTyped = (): void => {
     const value = typed.trim();
     if (!isAgentModelId(value)) return;
@@ -185,35 +191,26 @@ export function NewSessionAgentMenu({
           })}
         </>
       ) : null}
-      {spec && isBuiltinAgent(spec.id) ? (
+      {spec && (builtin || spec.modelFlag || builtinModels.length > 0) ? (
         <>
           <hr />
-          <div className="new-session__menu-heading">{t.model}</div>
+          <div className="new-session__menu-heading"><AgentMark agent={spec.id} /> {t.model}</div>
           <MenuItem checked={!model} sub={t.defaultModelSub} onSelect={() => onModel("")}>{t.defaultModel}</MenuItem>
-          {model && !builtinModels.some((option) => option.id === model) ? <MenuItem checked sub={t.otherModel}>{model}</MenuItem> : null}
-          {builtinModels.map((option) => (
-            <MenuItem key={option.id} checked={model === option.id} onSelect={() => onModel(option.id)}>{option.label}</MenuItem>
+          {Array.from(modelChoices, ([id, { label, sub }]) => (
+            <MenuItem key={id} checked={model === id} sub={sub} onSelect={() => onModel(id)}>{label}</MenuItem>
           ))}
-        </>
-      ) : null}
-      {spec && !isBuiltinAgent(spec.id) && spec.modelFlag ? (
-        <>
-          <hr />
-          <div className="new-session__menu-heading">{t.model}</div>
-          <MenuItem checked={!model} sub={t.defaultModelSub} onSelect={() => onModel("")}>{t.defaultModel}</MenuItem>
-          {catalogModels.map((option) => (
-            <MenuItem key={option.id} checked={model === option.id} sub={option.id} onSelect={() => onModel(option.id)}>{option.label}</MenuItem>
-          ))}
-          {customModel ? <MenuItem checked sub={t.otherModel}>{customModel}</MenuItem> : null}
-          <form className="new-session__model-input" onSubmit={(event) => { event.preventDefault(); useTyped(); }}>
-            <input
-              aria-label={t.otherModel}
-              placeholder={t.otherModelPlaceholder}
-              value={typed}
-              aria-invalid={Boolean(typed.trim()) && !isAgentModelId(typed.trim())}
-              onChange={(event) => setTyped(event.target.value)}
-            />
-          </form>
+          {model && !modelChoices.has(model) ? <MenuItem checked sub={t.otherModel}>{model}</MenuItem> : null}
+          {!builtin && spec.modelFlag ? (
+            <form className="new-session__model-input" onSubmit={(event) => { event.preventDefault(); useTyped(); }}>
+              <input
+                aria-label={t.otherModel}
+                placeholder={t.otherModelPlaceholder}
+                value={typed}
+                aria-invalid={Boolean(typed.trim()) && !isAgentModelId(typed.trim())}
+                onChange={(event) => setTyped(event.target.value)}
+              />
+            </form>
+          ) : null}
         </>
       ) : null}
       {spec && efforts.length > 1 ? (

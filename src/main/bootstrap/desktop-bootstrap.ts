@@ -110,11 +110,12 @@ interface DesktopWindowOptions {
   detachWorkspaces(): void;
   closeTerminals(): void;
   onWindowFocused(): void;
+  extraTrustedWindows?: () => readonly (BrowserWindow | null)[];
 }
 
 export function createDesktopWindow({
   appName, development, testMode, rendererPath, preloadPath, logWindow, pluginFrames,
-  forgetPanelOwner, detachWorkspaces, closeTerminals, onWindowFocused,
+  forgetPanelOwner, detachWorkspaces, closeTerminals, onWindowFocused, extraTrustedWindows,
 }: DesktopWindowOptions) {
   let mainWindow: BrowserWindow | null = null;
   let windowFitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -300,9 +301,14 @@ export function createDesktopWindow({
   }
 
   function installPermissions(session: Session): void {
-    // Local fonts: the terminal's ligatures read the font's ligature table. Only Moshi's own window.
-    const ownWindow = (contents: Electron.WebContents | null): boolean =>
-      !!contents && !contents.isDestroyed() && contents === mainWindow?.webContents && isTrustedRendererUrl(contents.getURL(), rendererEntryUrl());
+    // Local fonts & audio: allowed only for Moshi's own trusted top-level renderer windows
+    // (main workspace + floating voice companion).
+    const ownWindow = (contents: Electron.WebContents | null): boolean => {
+      if (!contents || contents.isDestroyed()) return false;
+      const matchesMain = contents === mainWindow?.webContents;
+      const matchesExtra = extraTrustedWindows?.().some((win) => win && !win.isDestroyed() && contents === win.webContents) ?? false;
+      return (matchesMain || matchesExtra) && isTrustedRendererUrl(contents.getURL(), rendererEntryUrl());
+    };
     const trustedMainFrame = (
       contents: Electron.WebContents | null,
       details: { isMainFrame: boolean; requestingUrl?: string },

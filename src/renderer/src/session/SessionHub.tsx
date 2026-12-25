@@ -1,14 +1,14 @@
-import { moveKey, sidebarItems } from "./sidebar-order";
-import { hasReportedTurnState } from "../../../shared/session-turn-state";
-import { programStatusTooltip } from "../../../shared/program-status/presentation";
-import { hasUnknownTurnState, unknownTurnCopy, withoutGuessedTurnState } from "../../../shared/session-turn-state";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode, type Ref } from "react";
+import { moveKey, orderByKeys, sidebarItems } from "./sidebar-order";
+import { hasReportedTurnState, hasUnknownTurnState, unknownTurnCopy, withoutGuessedTurnState } from "../../../shared/session-turn-state";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
+import type { AppMode } from "../app/workspace-helpers";
+import type { AutopilotSidebarRun } from "../autopilot/AutopilotWorkspace";
+import { FlatProjectList } from "./FlatProjectList";
+import { buildFlatProjectGroups, type FlatProjectGroup, type FlatProjectItem } from "./flat-project-groups";
 import { SidebarViewSettingsPopover } from "./SidebarViewSettingsPopover";
-import { applySidebarViewSettings, groupSidebarView } from "./sidebar-view";
-import { useSidebarSwipe } from "./use-sidebar-swipe";
+import { applySidebarViewSettings } from "./sidebar-view";
 import { deleteCleanWorktree } from "./worktree-delete";
-import { WorkspaceStatusIcon, getWorkspaceStatusVisual } from "../workspace-board/status-visuals";
 import type { WorktreeCleanupRemoveResult } from "../../../shared/worktree-cleanup";
 import type {
   HostRecord,
@@ -20,36 +20,36 @@ import type {
   TaskRecord,
   TmuxSessionInfo,
 } from "../../../shared/contracts";
-import { hostConnectionKey, hostSessionKeeper, isKeptSession, isLocalHost, listedSessionLabel, listedSessionTarget } from "../../../shared/session-keeper";
+import { hostConnectionKey, isKeptSession, isLocalHost, listedSessionLabel, listedSessionTarget } from "../../../shared/session-keeper";
 import { isStructuredChatAgentId } from "../../../shared/agent-catalog";
-import { activeSubagentsOf, formatSubagentTitle, subagentAggregateState, subagentStateLabel, subagentTooltip } from "../../../shared/subagent-roster";
+import { subagentAggregateState } from "../../../shared/subagent-roster";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
-import { chatRowState } from "../chat/structured-chats";
-import { useGlide } from "../Glide";
 import { InlineTextEdit } from "../InlineTextEdit";
 import { Presence } from "../Presence";
 import {
-  AgentGlyph,
-  BellIcon,
-  InboxIcon,
+  AutopilotIcon,
+  BotCompanionIcon,
+  ChatModeIcon,
   ChevronIcon,
-  FolderClosedIcon,
+  EloBrandIcon,
   FolderOpenIcon,
   FolderPlusIcon,
-  LaptopIcon,
-  MoreIcon,
+  HistoryBackIcon,
+  HistoryForwardIcon,
+  InboxIcon,
   PanelLeftIcon,
   PlusIcon,
+  PuzzleIcon,
   SearchIcon,
   ServerIcon,
-  TargetIcon,
+  WorkModeIcon,
+  WorktreeBoardIcon,
 } from "../shell/icons";
 import {
   chatItem,
   createFolder,
   deleteFolder,
   deriveFolders,
-  directoryForListed,
   fileItem,
   freshFolderName,
   hostFolderKey,
@@ -65,15 +65,12 @@ import {
 } from "./folders";
 import { buildSessionDisplayNameMap, sessionDisplayName } from "./labels";
 import {
-  normalizeDirectory,
   formatDirectoryLabel,
   projectKey,
   projectName,
   sessionAgent,
-  sessionDirectory,
   type TerminalNotes,
 } from "./projects";
-import { endSessionDrag, onSessionDragEnd, startSessionDrag } from "../terminal/session-drag";
 import { NeedsYouHoverCard } from "./NeedsYouBell";
 import { ActivityPanel } from "../activity/ActivityPanel";
 import { type ActivityTerminalObservations, type DailyChatNeedRow } from "../activity/activity-threads";
@@ -82,7 +79,6 @@ import { useAccessRequests } from "../activity/use-access-requests";
 import { useWorktreeOverviewPolling, useWorktreeOverviews, type WorktreeInvoke, type WorktreeOverviews } from "./useWorktreeOverviews";
 import {
   addWorkspaceBoardKeys,
-  applyWorkspaceBoardMetaUpdates,
   cleanDeletedWorktreeState,
   directoryMainCheckout,
   directoryWorkspaceKey,
@@ -103,10 +99,9 @@ import {
   worktreeLabel,
   type SidebarWorktreeView,
 } from "./worktree-groups";
-import { copyText, FoldedEmptyWorktrees, HiddenWorktrees, WorktreeRows, worktreeSettingsLabel } from "./WorktreeRows";
-import { WorktreeVmBadge, type WorktreeVmBadgeProps } from "./WorktreeVmBadge";
-import { buildSparseManualOrderUpdates, endSidebarWorktreeDrag, startSidebarWorktreeDrag } from "../workspace-board";
-import { worktreeStatusLabel, WorktreeContextMenu } from "./WorktreeContextMenu";
+import { copyText, HiddenWorktrees, worktreeSettingsLabel } from "./WorktreeRows";
+import type { WorktreeVmBadgeProps } from "./WorktreeVmBadge";
+import { WorktreeContextMenu } from "./WorktreeContextMenu";
 import { WorktreeDetailsDialog, WorktreeParentPickerDialog, WorktreeProjectGroupDialog } from "./WorktreeDetailsDialog";
 import { WorktreeDeleteDialog, type WorktreeDeleteTarget } from "./WorktreeDeleteDialog";
 import { WorktreeSettingsDialog } from "./WorktreeSettingsDialog";
@@ -121,9 +116,6 @@ import {
 } from "../../../shared/worktrees";
 import type { NeedsYouRow } from "../../../shared/needs-you";
 import "./session-hub.css";
-
-/** Rows the sliding highlight leaves alone: in a folded group, or being dragged. */
-const sidebarGlideHidden = ".sidebar-section--collapsed, .sidebar-session-shell--dragging";
 
 export interface SidebarGlobalEntry {
   id: string;
@@ -173,7 +165,7 @@ export interface SessionHubProps {
   onSelectSession(session: SessionRecord): void;
   onDeleteSession(session: SessionRecord): void;
   onMoveSession(sessionId: string, beforeSessionId?: string): void;
-  /** Machine folders follow the hosts' order; dragging one moves its host. */
+  /** Moving a machine in its menu reorders the corresponding host. */
   onMoveHost(hostId: string, beforeHostId?: string): void;
   /** A machine folder's menu. Hosts are managed in Settings. */
   onSyncHost(hostId: string): void;
@@ -186,6 +178,10 @@ export interface SessionHubProps {
   /** 接入: adds to the Hub a session the host keeps that is not in it yet. */
   onAttachSession?(host: HostRecord, session: TmuxSessionInfo): Promise<void>;
   onNewSession(context?: NewSessionContext): void;
+  /** Opens the native folder picker to add a local project directory to the workspace sidebar. */
+  onAddLocalFolder?(): void | Promise<void>;
+  /** Opens the Add Host dialog to add a new server. */
+  onAddHost?(): void;
   /** 清理 worktree…: worktree cleanup, narrowed to a machine. */
   onCleanupWorktrees?(context: { hostId: string; directory?: string }): void;
   /** 搜索: the command palette. */
@@ -194,9 +190,33 @@ export interface SessionHubProps {
   sidebarVisible?: boolean;
   collapseSidebarRef?: Ref<HTMLButtonElement>;
   onCollapseSidebar?(): void;
+  appMode?: AppMode;
+  onChangeAppMode?(mode: AppMode): void;
+  workAttentionBadge?: boolean;
+  onHistoryBack?(): void;
+  onHistoryForward?(): void;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  chatActions?: {
+    draftActive?: boolean;
+    pluginsActive?: boolean;
+    onNewChat(): void;
+    onOpenPlugins(): void;
+  };
+  newSessionActive?: boolean;
+  autopilotActive?: boolean;
+  autopilotBadge?: number;
+  autopilotRuns?: readonly AutopilotSidebarRun[];
+  activeAutopilotRunId?: string;
+  onCreateAutopilotTask?(): void;
+  onSelectAutopilotRun?(runId: string): void;
+  onOpenAutopilot?(): void;
+  onOpenBots?(): void;
+  onBackFromBots?(): void;
+  footer?: ReactNode;
   /** The board needs worktree overviews even when the project tree is folded. */
   boardOpen?: boolean;
-  /** Navigation is now owned by ActivityRail. These props are retained for existing callers. */
+  /** Legacy navigation props retained for existing callers. */
   taskCount?: number;
   tasksActive?: boolean;
   onOpenTasks?(): void;
@@ -214,7 +234,7 @@ export interface SessionHubProps {
   revealSessions?: boolean;
   confirmDeleteWorktree?: boolean;
   onDisableWorktreeDeleteConfirm?(): void;
-  /** A Bot conversation is what the main area shows: 定位 reveals it rather than a session. */
+  /** A Bot conversation is open in the main area. */
   botActive?: boolean;
   dailyChatSection?: ReactNode;
   activityRuntimes?: ActivityTerminalObservations["runtimes"];
@@ -285,58 +305,36 @@ export interface SessionHubProps {
   }): Promise<void> | void;
 }
 
-/** Folders remembered as opened by hand. */
-const MAX_EXPANDED = 500;
-const SECTIONS_KEY = "moshi-hub.sidebar-sections";
-
-function readStorage(key: string): unknown {
-  try {
-    const getItem = window.localStorage?.getItem;
-    if (typeof getItem !== "function") return undefined;
-    return JSON.parse(getItem.call(window.localStorage, key) ?? "null");
-  } catch {
-    return undefined;
-  }
-}
-
-function writeStorage(key: string, value: unknown): void {
-  try {
-    const setItem = window.localStorage?.setItem;
-    if (typeof setItem === "function") setItem.call(window.localStorage, key, JSON.stringify(value));
-  } catch {
-    // The sidebar still works for this window when storage is unavailable.
-  }
-}
-
-/** The Bot group's fold, kept where the earlier grouped sidebar kept it. */
-/** Whether a sidebar group is folded: Bots start folded, the projects open. */
-function loadSectionCollapsed(section: "bots" | "projects"): boolean {
-  const stored = readStorage(SECTIONS_KEY) as { collapsed?: Record<string, unknown> } | null | undefined;
-  const value = stored?.collapsed?.[section];
-  return typeof value === "boolean" ? value : section === "bots";
-}
-
-function persistSectionCollapsed(section: "bots" | "projects", collapsed: boolean): void {
-  const stored = readStorage(SECTIONS_KEY);
-  const base = typeof stored === "object" && stored !== null && !Array.isArray(stored) ? stored as Record<string, unknown> : {};
-  const sections = typeof base.collapsed === "object" && base.collapsed !== null ? base.collapsed as Record<string, unknown> : {};
-  writeStorage(SECTIONS_KEY, { ...base, collapsed: { ...sections, [section]: collapsed } });
-}
+/** Bound the saved list of manually collapsed projects. */
+const MAX_COLLAPSED = 500;
 
 const copy = {
   "zh-CN": {
     sidebar: "侧栏",
     search: "搜索",
+    modeSwitch: "模式切换",
+    back: "后退 (⌘[)",
+    forward: "前进 (⌘])",
+    newChat: "新建",
+    plugins: "插件与知识库",
+    newTask: "新建任务",
+    board: "工作区看板",
+    workspaces: "工作区",
     projects: "项目",
+    backToWorkspace: "← 返回工作区",
+    newAutopilotTask: "新建 Autopilot 任务",
+    noAutopilotTasks: "还没有自治任务",
     hideSidebar: "隐藏侧栏",
     openActivity: "查看收件箱",
+    addProjectOrTask: "添加项目或任务",
+    addLocalFolder: "打开 / 添加本地文件夹…",
+    addFolderGroup: "新建侧栏分组",
+    newFolder: "新文件夹",
+    addHost: "添加新主机…",
     attentionHint: "等批准、等回答的 Bot 和会话，跑完没看、响过铃的会话",
-    newSession: "新建会话",
     newSessionHere: "在这里新建会话",
     cleanupWorktrees: "清理 worktree…",
     handToBot: "交给 Bot…",
-    addFolder: "新建文件夹",
-    newFolder: "新文件夹",
     folderName: "文件夹名称",
     folderMenu: "文件夹操作",
     renameFolder: "重命名",
@@ -344,20 +342,14 @@ const copy = {
     deleteFolderHint: "里面的会话回到各自机器的文件夹，会话本身不受影响",
     moveUp: "上移",
     moveDown: "下移",
-    moveFolder: "拖动以调整顺序；把会话拖到文件夹上就放进去",
     moveTo: (name: string) => `移到「${name}」`,
     moveBack: (name: string) => `移回「${name}」`,
-    folderEmpty: "把会话拖进来，或点 + 在这里新建会话",
-    waitingInside: "里面有会话在等你",
-    noFolders: "还没有会话。点 + 新建一个。",
-    noSessions: "暂无会话",
     unattached: (count: number, tmuxOnly: boolean) => `还没接入的${tmuxOnly ? " tmux" : "会话"} · ${count}`,
     attach: "接入",
     attaching: "正在接入…",
     unattachedMore: (count: number) => `其余 ${count} 个`,
     windows: (count: number) => `tmux · ${count} 个窗口`,
     daemonSession: "后台进程",
-    thisMac: "本机",
     directoryMenu: "目录操作",
     worktreeMenu: "worktree 操作",
     launchModeGlobalHeading: "启动方式（跟随全局）",
@@ -366,21 +358,14 @@ const copy = {
     launchDirect: "不通过 Worktree 启动",
     launchFollowGlobal: (globalEnabled: boolean) => `恢复跟随全局（${globalEnabled ? "Worktree" : "当前目录"}）`,
     unknownDirectory: "目录未知",
-    unknownDirectoryHint: "这些会话还没报告自己在哪个目录",
-    directoryEmpty: "这里还没有会话，点 + 新建一个",
     pinDirectory: "固定在列表里",
     pinDirectoryHint: "没有会话时也留在这台机器下面；子目录里的会话也归到这里",
     unpinDirectory: "取消固定",
     addToBoard: "加入工作区板",
     removeFromBoard: "移出看板",
     removeFromBoardHint: "仅从看板移出，不影响侧栏与本地文件",
-    bots: "Bot",
-    expand: "展开",
-    collapse: "收起",
-    reveal: "在侧栏定位当前会话",
     sessionMenu: "会话操作",
     chatMenu: "聊天操作",
-    chatTag: "聊天",
     continueInTerminal: "在终端里继续",
     continueInTerminalHint: "在同一目录新建终端接续对话；成功后会停止当前聊天进程并收起标签页（记录仍可在搜索中找回）。",
     continueInChat: "在聊天里继续",
@@ -399,28 +384,36 @@ const copy = {
     deleteOwningWorktree: "删除所属工作树…",
     deleteOwningWorktreeHint: "删除这个会话所在的 Git worktree 和分支，删除前会列出会丢失的内容",
     markRead: "标记完成通知为已读",
-    moveConnection: "拖到别的文件夹，或拖动调整顺序；拖到终端分格的边上可分屏",
-    movePane: "拖到终端分格的边上，移到那里分屏",
     sync: "同步",
     connectHost: "连接",
-    hostOffline: "连不上这台机器",
-    hostDisconnected: "这台机器已手动断开",
-    bell: "终端响过铃",
     connected: "已连接",
   },
   en: {
     sidebar: "Sidebar",
     search: "Search",
+    modeSwitch: "Mode switch",
+    back: "Back (⌘[)",
+    forward: "Forward (⌘])",
+    newChat: "New",
+    plugins: "Plugins & Knowledge",
+    newTask: "New task",
+    board: "Workspace board",
+    workspaces: "Workspaces",
     projects: "Projects",
+    backToWorkspace: "← Back to workspace",
+    newAutopilotTask: "New Autopilot task",
+    noAutopilotTasks: "No Autopilot tasks yet",
     hideSidebar: "Hide sidebar",
     openActivity: "Open inbox",
+    addProjectOrTask: "Add project or task",
+    addLocalFolder: "Open / add local folder…",
+    addFolderGroup: "New folder group",
+    newFolder: "New folder",
+    addHost: "Add host…",
     attentionHint: "Bots and sessions waiting for approval or an answer, sessions finished unseen or ringing",
-    newSession: "New session",
     newSessionHere: "New session here",
     cleanupWorktrees: "Clean up worktrees…",
     handToBot: "Hand to Bot…",
-    addFolder: "New folder",
-    newFolder: "New folder",
     folderName: "Folder name",
     folderMenu: "Folder actions",
     renameFolder: "Rename",
@@ -428,20 +421,14 @@ const copy = {
     deleteFolderHint: "What is in it goes back to its machines' folders; the sessions are not touched",
     moveUp: "Move Up",
     moveDown: "Move Down",
-    moveFolder: "Drag to reorder; drop a session on a folder to put it there",
     moveTo: (name: string) => `Move to “${name}”`,
     moveBack: (name: string) => `Move back to “${name}”`,
-    folderEmpty: "Drag sessions here, or press + to start one here",
-    waitingInside: "A session in here is waiting for you",
-    noFolders: "No sessions yet. Press + to start one.",
-    noSessions: "No sessions",
     unattached: (count: number, tmuxOnly: boolean) => `Not in the Hub yet${tmuxOnly ? " (tmux)" : ""} · ${count}`,
     attach: "Add",
     attaching: "Adding…",
     unattachedMore: (count: number) => `${count} more`,
     windows: (count: number) => `tmux · ${count} ${count === 1 ? "window" : "windows"}`,
     daemonSession: "Background process",
-    thisMac: "This Mac",
     directoryMenu: "Directory actions",
     worktreeMenu: "Worktree actions",
     launchModeGlobalHeading: "Launch mode (Global default)",
@@ -450,21 +437,14 @@ const copy = {
     launchDirect: "Start in current directory",
     launchFollowGlobal: (globalEnabled: boolean) => `Follow global default (${globalEnabled ? "Worktree" : "Current directory"})`,
     unknownDirectory: "Unknown directory",
-    unknownDirectoryHint: "These sessions have not said which directory they are in",
-    directoryEmpty: "No sessions here yet. Press + to start one",
     pinDirectory: "Keep in the list",
     pinDirectoryHint: "Stays under this machine with no sessions; sessions in its subdirectories go here too",
     unpinDirectory: "Stop keeping in the list",
     addToBoard: "Add to Workspace Board",
     removeFromBoard: "Remove from Board",
     removeFromBoardHint: "Removes it from the board only. The sidebar and local files are unaffected.",
-    bots: "Bots",
-    expand: "Expand",
-    collapse: "Collapse",
-    reveal: "Reveal the current session in the sidebar",
     sessionMenu: "Session actions",
     chatMenu: "Chat actions",
-    chatTag: "Chat",
     continueInTerminal: "Continue in a terminal",
     continueInTerminalHint: "Continue in a new terminal in the same directory; on success, stops this chat process and hides its tab (history stays searchable).",
     continueInChat: "Continue in chat",
@@ -483,13 +463,8 @@ const copy = {
     deleteOwningWorktree: "Delete Worktree…",
     deleteOwningWorktreeHint: "Delete the Git worktree and branch this session belongs to; what would be lost is listed first",
     markRead: "Mark completion notification as read",
-    moveConnection: "Drag to another folder, or to reorder; drag onto a terminal pane's edge to split",
-    movePane: "Drag onto a terminal pane's edge to move it there",
     sync: "Sync",
     connectHost: "Connect",
-    hostOffline: "This machine cannot be reached",
-    hostDisconnected: "This machine was disconnected by hand",
-    bell: "The terminal rang its bell",
     connected: "Connected",
   },
 } as const;
@@ -535,17 +510,10 @@ const noProjects: SidebarProjectsState = { directories: [], expanded: [] };
 
 type ContextMenu =
   | { kind: "session"; id: string; x: number; y: number }
-  | { kind: "folder"; id: string; x: number; y: number }
+  | { kind: "folder"; id: string; x: number; y: number; renaming?: boolean }
   | { kind: "directory"; id: string; x: number; y: number }
   | { kind: "worktree"; id: string; x: number; y: number }
   | { kind: "chat"; id: string; x: number; y: number };
-/** What is being dragged: a session or chat (by its item id), or a folder. */
-type Dragged =
-  | { kind: "item"; item: string; hostId: string; session?: SessionRecord }
-  | { kind: "directory"; key: string; hostId: string; path: string }
-  | { kind: "folder"; key: string; folderKind: SidebarFolderView["kind"]; id: string };
-type DropEdge = "before" | "after" | "into";
-
 /** Sessions tmux or the daemon may keep for the Hub (others are opened once and not kept). */
 const reorderable = (session: SessionRecord): boolean => isKeptSession(session) || session.provider === "shell";
 const newFolderId = (): string => `f-${globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`}`;
@@ -554,6 +522,54 @@ const UNATTACHED_REFRESH_MS = 60_000;
 const UNATTACHED_SHOWN = 5;
 const unattachedKey = (host: HostRecord, info: TmuxSessionInfo): string => `${hostConnectionKey(host)}\u0000${info.backend ?? "tmux"}\u0000${listedSessionTarget(info)}`;
 type ListedHost = [hostId: string, connectionKey: string];
+
+/** The flat projection emits sessions before chats. Restore mixed row order within each checkout. */
+function orderedProjectItems(group: FlatProjectGroup, orders: SidebarProjectsState["sessionOrders"]): FlatProjectItem[] {
+  if (!orders || group.items.length < 2) return group.items;
+  const byCheckout = new Map<string, FlatProjectItem[]>();
+  for (const item of group.items) {
+    const key = item.worktree ? projectKey(group.hostId, item.worktree.entry.path) : group.key;
+    const rows = byCheckout.get(key);
+    if (rows) rows.push(item);
+    else byCheckout.set(key, [item]);
+  }
+  return Array.from(byCheckout).flatMap(([key, rows]) =>
+    orders[key] ? orderByKeys(rows, (item) => `${item.kind}:${item.id}`, orders[key]) : rows);
+}
+
+function SidebarBrandRow(): React.JSX.Element {
+  return (
+    <div className="sidebar-brand-row">
+      <EloBrandIcon size={20} className="sidebar-brand-row__icon" />
+      <span className="sidebar-brand-row__name">ELO</span>
+    </div>
+  );
+}
+
+function SidebarNavItem({ label, icon, shortcut, active, primary, dot, testId, onClick }: {
+  label: string;
+  icon?: ReactNode;
+  shortcut?: string;
+  active?: boolean;
+  primary?: boolean;
+  dot?: boolean;
+  testId?: string;
+  onClick(): void;
+}): React.JSX.Element {
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      className={`sidebar-nav-item${primary ? " sidebar-nav-item--primary" : ""}${active ? " sidebar-nav-item--active" : ""}`}
+      aria-current={active ? "page" : undefined}
+      onClick={onClick}
+    >
+      <span className="sidebar-nav-item__left">{icon}<span>{label}</span></span>
+      {shortcut ? <kbd className="sidebar-nav-item__kbd" aria-hidden="true">{shortcut}</kbd> : null}
+      {dot ? <span className="sidebar-nav-item__dot" aria-hidden="true" /> : null}
+    </button>
+  );
+}
 
 export function SessionHub({
   hosts: sourceHosts,
@@ -567,7 +583,6 @@ export function SessionHub({
   paneParents = noPaneParents,
   focusedPaneId,
   relatedSessionId,
-  connectedSessionIds = noSessions,
   unreadCompletedSessionIds: sourceUnreadCompleted = noSessions,
   onAcknowledgeSession = () => undefined,
   onSelectSession,
@@ -581,16 +596,37 @@ export function SessionHub({
   listHostSessions,
   onAttachSession,
   onNewSession,
+  onAddLocalFolder,
+  onAddHost,
   onCleanupWorktrees,
   onSearch,
   onOpenSettings,
   sidebarVisible = true,
   collapseSidebarRef,
   onCollapseSidebar,
+  appMode: activeMode = "work",
+  onChangeAppMode,
+  workAttentionBadge,
+  onHistoryBack,
+  onHistoryForward,
+  canGoBack,
+  canGoForward,
+  chatActions,
+  newSessionActive,
+  autopilotActive = false,
+  autopilotBadge = 0,
+  autopilotRuns = [],
+  activeAutopilotRunId,
+  onCreateAutopilotTask,
+  onSelectAutopilotRun,
+  onOpenAutopilot,
+  onOpenBots,
+  onBackFromBots,
+  footer,
+  onToggleBoard,
   boardOpen = false,
   defaultWorkspaceStatuses,
   worktreeState: externalWorktreeState,
-  development = false,
   revealSessions = true,
   confirmDeleteWorktree = true,
   onDisableWorktreeDeleteConfirm,
@@ -608,8 +644,6 @@ export function SessionHub({
   onAttentionCount,
   worktrees: worktreeTools,
   worktreeDrivenMode = false,
-  worktreeVms,
-  sessionVms,
   onSleepWorktrees,
   onRemoveProject,
 }: SessionHubProps): React.JSX.Element {
@@ -626,61 +660,60 @@ export function SessionHub({
     }
     return unread;
   }, [sourceUnreadCompleted, hosts]);
-  const paneRank = useMemo(() => new Map(Object.keys(paneParents).map((id, index) => [id, index])), [paneParents]);
   const t = copy[language];
-  const [botsCollapsed, setBotsCollapsedState] = useState(() => loadSectionCollapsed("bots"));
-  const setBotsCollapsed = useCallback((collapsed: boolean): void => {
-    setBotsCollapsedState(collapsed);
-    persistSectionCollapsed("bots", collapsed);
-  }, []);
-  const [sessionsCollapsed, setSessionsCollapsedState] = useState(() => loadSectionCollapsed("projects"));
-  const setSessionsCollapsed = useCallback((collapsed: boolean): void => {
-    setSessionsCollapsedState(collapsed);
-    persistSectionCollapsed("projects", collapsed);
-  }, []);
+  const [workSubMode, setWorkSubMode] = useState<"projects" | "bots">(botActive || autopilotActive ? "bots" : "projects");
+  const [autopilotExpanded, setAutopilotExpanded] = useState(false);
+  const botTitleActive = botActive && !autopilotActive;
+  const [activityOpen, setActivityOpen] = useState(false);
+  const showActivity = activeMode === "work" && activityOpen && sidebarVisible;
+  const showProjects = activeMode === "work" && workSubMode === "projects" && !activityOpen;
+
+  useLayoutEffect(() => {
+    if (activeMode === "chat") setActivityOpen(false);
+    if (botActive || autopilotActive) {
+      setWorkSubMode("bots");
+      setActivityOpen(false);
+    } else {
+      setWorkSubMode("projects");
+    }
+  }, [activeMode, botActive, autopilotActive, selectedSessionId, chats?.activeId]);
 
   const chatList = chats?.list ?? noChats;
   const where = useMemo(() => ({ notes: terminalNotes, found: foundDirectories }), [terminalNotes, foundDirectories]);
   const baseFolders = useMemo(() => deriveFolders(hosts, projects, chatList, paneParents, where), [hosts, projects, chatList, paneParents, where]);
+  // A filed session still belongs to a checkout. Keep folder membership for the menus only.
   const pollingFolders = useMemo(
     () => (projects.folders?.length ? deriveFolders(hosts, { ...projects, folders: undefined }, chatList, paneParents, where) : baseFolders),
     [baseFolders, hosts, projects, chatList, paneParents, where],
   );
-  // A repository's worktrees go under its folder (worktree-groups.ts), read per open machine below.
   const localWorktreeState = useWorktreeOverviews(externalWorktreeState ? undefined : hosts);
   const worktreeState = externalWorktreeState ?? localWorktreeState;
   const overviews = worktreeState.overviews;
-  const folders = useMemo(() => groupWorktrees(baseFolders, overviews, projects, paneParents, where), [baseFolders, overviews, projects, paneParents, where]);
+  const folders = useMemo(() => groupWorktrees(pollingFolders, overviews, projects, paneParents, where), [pollingFolders, overviews, projects, paneParents, where]);
   const viewSettings = projects.sidebarViewSettings ?? {};
-  const projectGrouping = !viewSettings.groupBy || viewSettings.groupBy === "project";
-  const swipe = useSidebarSwipe();
   const [viewNow, setViewNow] = useState(Date.now);
   useEffect(() => {
-    if ((!viewSettings.hideInactiveDays && !viewSettings.hideEmptyWorktreesDays) || sessionsCollapsed || !sidebarVisible) return;
+    if ((!viewSettings.hideInactiveDays && !viewSettings.hideEmptyWorktreesDays) || !showProjects || !sidebarVisible) return;
     setViewNow(Date.now());
     const timer = window.setInterval(() => setViewNow(Date.now()), 60_000);
     return () => window.clearInterval(timer);
-  }, [viewSettings.hideInactiveDays, viewSettings.hideEmptyWorktreesDays, sessionsCollapsed, sidebarVisible]);
+  }, [viewSettings.hideInactiveDays, viewSettings.hideEmptyWorktreesDays, showProjects, sidebarVisible]);
   const visibleFolders = useMemo(() => applySidebarViewSettings(folders, projects.sidebarViewSettings, unreadCompletedSessionIds, viewNow, where, paneParents), [folders, projects.sidebarViewSettings, unreadCompletedSessionIds, viewNow, where, paneParents]);
-  const viewGroups = useMemo(() => groupSidebarView(visibleFolders, projects.sidebarViewSettings ?? {}, projects, unreadCompletedSessionIds, defaultWorkspaceStatuses), [visibleFolders, projects, unreadCompletedSessionIds, defaultWorkspaceStatuses]);
-  const [collapsedStatuses, setCollapsedStatuses] = useState<ReadonlySet<string>>(() => new Set());
-  const visibleDirectoryByKey = useMemo(() => new Map(visibleFolders.flatMap((folder) => folder.directories.map((directory) => [directory.key, { folder, directory }] as const))), [visibleFolders]);
   const allDirectoryPaths = useMemo(() => folders.flatMap((folder) => folder.directories.map((dir) => dir.path)), [folders]);
   const directoryLabel = (directory: SidebarDirectoryView, host: HostRecord): string => formatDirectoryLabel(directory.path, host, viewSettings.directoryPathDepth ?? 1, allDirectoryPaths, t.unknownDirectory);
   /** The folder each session (panes too) and chat (`chat:<id>`) is in, by key. */
   const keyByItem = useMemo(() => {
     const map = new Map<string, string>();
-    for (const folder of folders) {
+    for (const folder of baseFolders) {
       for (const session of folder.sessions) map.set(session.id, folder.key);
       for (const chat of folder.chats) map.set(chatItem(chat.id), folder.key);
     }
     return map;
-  }, [folders]);
-  const folderByKey = useMemo(() => new Map(folders.map((folder) => [folder.key, folder])), [folders]);
+  }, [baseFolders]);
+  const folderByKey = useMemo(() => new Map(baseFolders.map((folder) => [folder.key, folder])), [baseFolders]);
   const containers = useMemo(() => {
     const result = new Map<string, { folder: SidebarFolderView; sessions: SessionRecord[]; chats: StructuredChatSummary[]; path?: string }>();
     for (const folder of folders) {
-      if (folder.kind === "user") result.set(folder.key, { folder, sessions: folder.sessions, chats: folder.chats });
       for (const directory of folder.directories) {
         if (directory.worktrees?.worktrees.length) {
           for (const tree of directory.worktrees.worktrees) result.set(projectKey(folder.id, tree.entry.path), { folder, sessions: tree.sessions, chats: tree.chats, path: tree.entry.path });
@@ -697,42 +730,12 @@ export function SessionHub({
     }
     return result;
   }, [containers]);
-  // Filed items retain their natural directory/worktree; returning one never changes its cwd.
-  const { naturalScopeByItem, workspaceKeyByItem } = useMemo(() => {
-    const naturalScopeByItem = new Map<string, string>();
-    const workspaceKeyByItem = new Map<string, string>();
-    const naturalFolders = pollingFolders === baseFolders
-      ? folders : groupWorktrees(pollingFolders, overviews, projects, paneParents, where);
-    for (const folder of naturalFolders) {
-      for (const directory of folder.directories) {
-        const groups = directory.worktrees?.worktrees.length
-          ? directory.worktrees.worktrees.map((tree) => ({ ...tree, path: tree.entry.path }))
-          : [{ ...directory, key: directoryWorkspaceKey(directory, directoryMainCheckout(directory, overviews[folder.id])) }];
-        for (const group of groups) {
-          const scope = projectKey(folder.id, group.path);
-          const items = [...group.sessions.map((session) => session.id), ...group.chats.map((chat) => chatItem(chat.id))];
-          for (const item of items) {
-            naturalScopeByItem.set(item, scope);
-            if (group.path) workspaceKeyByItem.set(item, group.key);
-          }
-        }
-      }
-    }
-    return { naturalScopeByItem, workspaceKeyByItem };
-  }, [pollingFolders, baseFolders, folders, overviews, projects, paneParents, where]);
-  /** Every folder an item sits in, outermost first: a folder of the user's, or a machine and its directory. */
   const keysByItem = useMemo(() => {
-    const map = new Map<string, string[]>();
+    const map = new Map<string, string>();
     for (const folder of folders) {
-      for (const session of folder.sessions) map.set(session.id, [folder.key]);
-      for (const chat of folder.chats) map.set(chatItem(chat.id), [folder.key]);
       for (const directory of folder.directories) {
-        for (const session of directory.sessions) map.get(session.id)?.push(directory.key);
-        for (const chat of directory.chats) map.get(chatItem(chat.id))?.push(directory.key);
-        for (const worktree of directory.worktrees?.worktrees ?? []) {
-          for (const session of worktree.sessions) map.get(session.id)?.push(worktree.key);
-          for (const chat of worktree.chats) map.get(chatItem(chat.id))?.push(worktree.key);
-        }
+        for (const session of directory.sessions) map.set(session.id, directory.key);
+        for (const chat of directory.chats) map.set(chatItem(chat.id), directory.key);
       }
     }
     return map;
@@ -767,7 +770,6 @@ export function SessionHub({
   }, activityRuntimes);
   const activityThreads = activity.threads;
   const needsCount = activity.attention;
-  const [activityOpen, setActivityOpen] = useState(false);
   const bellRef = useRef<HTMLButtonElement>(null);
   const closeActivity = useCallback((): void => {
     setActivityOpen(false);
@@ -779,50 +781,34 @@ export function SessionHub({
 
   // What the main area shows, and the session a task on the board points at.
   const viewTarget = focusedPaneId ?? selectedSessionId;
-  // The session whose folder is open because it is being viewed (or was revealed by 定位).
+  const projectTarget = relatedSessionId ?? viewTarget;
+  const selectedProjectSessionId = projectTarget ? paneParents[projectTarget] ?? projectTarget : undefined;
+  const activeProjectChatId = relatedSessionId ? undefined : chats?.activeId;
+  // A new selection from outside the sidebar can temporarily reveal its project.
   const [revealedSessionId, setRevealedSessionId] = useState<string>();
   const [revealedRelatedId, setRevealedRelatedId] = useState<string>();
   // Folders the user folded while something kept them open; forgotten once nothing does.
   const [closedKeys, setClosedKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [expandedSubagents, setExpandedSubagents] = useState<ReadonlySet<string>>(() => new Set());
-  const [flashSessionId, setFlashSessionId] = useState<string>();
   const pickedInSidebar = useRef<string | undefined>(undefined);
   const previousTargets = useRef({ viewTarget, relatedSessionId });
   const revealMounted = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const flashAndScroll = useCallback((sessionId: string): void => {
-    setFlashSessionId(sessionId);
+  const scrollToSelection = useCallback((): void => {
     window.setTimeout(() => {
-      [...document.querySelectorAll<HTMLElement>("[data-session-id]")].find((element) => element.dataset.sessionId === sessionId)
-        ?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+      scrollRef.current?.querySelector<HTMLElement>(".flat-project-row--active")
+        ?.scrollIntoView?.({ block: "center", behavior: "smooth" });
     }, 0);
-    window.setTimeout(() => setFlashSessionId((current) => current === sessionId ? undefined : current), 1_400);
   }, []);
 
   const keysByItemRef = useRef(keysByItem);
   keysByItemRef.current = keysByItem;
-  const viewGroupsRef = useRef(viewGroups);
-  viewGroupsRef.current = viewGroups;
   const reopen = useCallback((sessionIds: readonly string[]): void => {
     const keys = sessionIds.flatMap((id) => keysByItemRef.current.get(id) ?? []);
     if (!keys.length) return;
-    setSessionsCollapsedState((collapsed) => {
-      if (collapsed) persistSectionCollapsed("projects", false);
-      return false;
-    });
     setClosedKeys((current) => keys.some((key) => current.has(key))
       ? new Set([...current].filter((key) => !keys.includes(key)))
       : current);
-    setCollapsedStatuses((current) => {
-      if (!current.size) return current;
-      const opened = viewGroupsRef.current.filter((group) => current.has(group.key) && group.entries.some((entry) =>
-        (entry.worktree ?? entry.directory).sessions.some((session) => sessionIds.includes(session.id))));
-      if (!opened.length) return current;
-      const next = new Set(current);
-      for (const group of opened) next.delete(group.key);
-      return next;
-    });
   }, []);
 
   useEffect(() => {
@@ -842,7 +828,7 @@ export function SessionHub({
       setRevealedSessionId(open ? viewTarget : undefined);
       if (open && viewTarget && !pickedHere) {
         reopen([viewTarget]);
-        flashAndScroll(viewTarget);
+        scrollToSelection();
       }
     }
     if (relatedChanged) {
@@ -854,19 +840,20 @@ export function SessionHub({
 
   useEffect(() => {
     if (!bots?.revealRequest) return;
-    setBotsCollapsed(false);
-    // Each request reveals once.
+    setWorkSubMode("bots");
+    setActivityOpen(false);
   }, [bots?.revealRequest]);
 
   const waitingKeys = useMemo(() => {
     const waits = (group: Pick<SidebarFolderView, "sessions" | "chats">): boolean =>
       group.sessions.some((session) => session.runtimeState === "waiting" || subagentAggregateState(session) === "waiting") || group.chats.some((chat) => chat.status === "waiting");
-    return new Set(folders.flatMap((folder) => [folder, ...folder.directories, ...folder.directories.flatMap((directory) => directory.worktrees?.worktrees ?? [])]).filter(waits).map((group) => group.key));
+    return new Set(folders.flatMap((folder) => folder.directories).filter(waits).map((group) => group.key));
   }, [folders]);
   const autoOpenKeys = useMemo(() => {
     const keys = new Set(waitingKeys);
     for (const id of [revealedSessionId, revealedRelatedId]) {
-      for (const key of id ? keysByItem.get(id) ?? [] : []) keys.add(key);
+      const key = id && keysByItem.get(id);
+      if (key) keys.add(key);
     }
     return keys;
   }, [keysByItem, revealedRelatedId, revealedSessionId, waitingKeys]);
@@ -902,55 +889,60 @@ export function SessionHub({
     bumpWorktreeLifecycleGen(key);
     commitProjects((current) => setWorktreeSleeping(current, [key], false));
   };
-  const manualExpanded = useMemo(() => new Set(projects.expanded), [projects.expanded]);
   const manualCollapsed = useMemo(() => new Set(projects.collapsed ?? []), [projects.collapsed]);
-  /** A directory inside a machine (`<hostId>\0<path>`): those start open, the rest start folded. */
-  const isDirectoryKey = (key: string): boolean => key.includes("\u0000");
-  const isOpen = useCallback((key: string): boolean => (key.includes("\u0000") ? !manualCollapsed.has(key) : manualExpanded.has(key))
-    || (autoOpenKeys.has(key) && !closedKeys.has(key)), [manualCollapsed, manualExpanded, autoOpenKeys, closedKeys]);
+  const isOpen = (key: string): boolean => !manualCollapsed.has(key) || (autoOpenKeys.has(key) && !closedKeys.has(key));
   const toggleFolder = (key: string): void => {
-    if (isDirectoryKey(key)) {
-      const open = isOpen(key);
-      commitProjects((current) => {
-        const collapsed = (current.collapsed ?? []).includes(key);
-        return open || collapsed ? setCollapsed(current, key, open, MAX_EXPANDED) : current;
-      });
-      if (open && autoOpenKeys.has(key)) setClosedKeys((current) => new Set([...current, key]));
-      if (!open) setClosedKeys((current) => current.has(key) ? new Set([...current].filter((candidate) => candidate !== key)) : current);
-      return;
-    }
-    if (isOpen(key)) {
-      commitProjects((current) => (
-        current.expanded.includes(key)
-          ? { ...current, expanded: current.expanded.filter((candidate) => candidate !== key) }
-          : current
-      ));
-      if (autoOpenKeys.has(key)) setClosedKeys((current) => new Set([...current, key]));
-      return;
-    }
-    // Keys of folders long gone would pile up; the oldest go first.
-    commitProjects((current) => (
-      current.expanded.includes(key)
-        ? current
-        : { ...current, expanded: [...current.expanded, key].slice(-MAX_EXPANDED) }
-    ));
-    setClosedKeys((current) => current.has(key) ? new Set([...current].filter((candidate) => candidate !== key)) : current);
-  };
-
-  const revealCurrent = (): void => {
-    if (botActive && bots) {
-      setBotsCollapsed(false);
-      window.setTimeout(() => document.querySelector<HTMLElement>(".sidebar-section__bots .bot-conversation.active")
-        ?.scrollIntoView?.({ block: "nearest", behavior: "smooth" }), 0);
-      return;
-    }
-    if (!viewTarget) return;
-    setRevealedSessionId(viewTarget);
-    reopen([viewTarget]);
-    flashAndScroll(viewTarget);
+    const open = isOpen(key);
+    commitProjects((current) => setCollapsed(current, key, open, MAX_COLLAPSED));
+    if (open && autoOpenKeys.has(key)) setClosedKeys((current) => new Set([...current, key]));
+    if (!open) setClosedKeys((current) => current.has(key) ? new Set([...current].filter((candidate) => candidate !== key)) : current);
   };
 
   const [menu, setMenu] = useState<ContextMenu>();
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const addMenuId = useId();
+  const addBtnRef = useRef<HTMLButtonElement>(null);
+  const addMenuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!sidebarVisible || !showProjects) {
+      setMenu(undefined);
+      setAddMenuOpen(false);
+    }
+  }, [sidebarVisible, showProjects]);
+  useLayoutEffect(() => {
+    const button = addBtnRef.current;
+    const panel = addMenuRef.current;
+    if (!addMenuOpen || !button || !panel) return;
+    const position = (): void => {
+      const rect = button.getBoundingClientRect();
+      // Layout dimensions are stable while the popover scales into view.
+      const width = panel.offsetWidth;
+      const height = panel.offsetHeight;
+      panel.style.left = `${Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))}px`;
+      panel.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - height - 8))}px`;
+    };
+    const outside = (event: Event): void => {
+      if (event.target instanceof Node && !button.contains(event.target) && !panel.contains(event.target)) setAddMenuOpen(false);
+    };
+    const escape = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setAddMenuOpen(false);
+      button.focus({ preventScroll: true });
+    };
+    position();
+    panel.querySelector("button")?.focus({ preventScroll: true });
+    const listeners = new window.AbortController();
+    const capture = { capture: true, signal: listeners.signal };
+    window.addEventListener("resize", position, capture);
+    window.addEventListener("scroll", position, capture);
+    window.addEventListener("pointerdown", outside, capture);
+    window.addEventListener("focusin", outside, capture);
+    window.addEventListener("keydown", escape, capture);
+    window.addEventListener("blur", () => setAddMenuOpen(false), { signal: listeners.signal });
+    return () => listeners.abort();
+  }, [addMenuOpen]);
   useEffect(() => {
     if (!sidebarVisible || !menu) return;
     const close = (event: PointerEvent): void => {
@@ -977,6 +969,7 @@ export function SessionHub({
   }, [menu, sidebarVisible]);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const openMenu = (next: ContextMenu): void => {
+    setAddMenuOpen(false);
     setMenu({
       ...next,
       x: Math.max(8, Math.min(next.x, window.innerWidth - 220)),
@@ -984,41 +977,47 @@ export function SessionHub({
     });
   };
 
-  // A folder being named in place: a new one, or one renamed from its menu.
-  const [renaming, setRenaming] = useState<string>();
   const addFolder = (): void => {
     const id = newFolderId();
-    onProjectsChange(createFolder(projects, id, freshFolderName(projects, t.newFolder)));
-    setSessionsCollapsed(false);
-    setRenaming(userFolderKey(id));
+    commitProjects((current) => createFolder(current, id, freshFolderName(current, t.newFolder)));
+    const panel = addMenuRef.current;
+    setMenu({ kind: "folder", id: userFolderKey(id), renaming: true, x: panel?.offsetLeft ?? 8, y: panel?.offsetTop ?? 8 });
   };
+  const addMenuItem = (icon: ReactNode, label: string, action: () => void): React.JSX.Element => (
+    <button type="button" role="menuitem" className="workspace-add-menu__item" onClick={() => {
+      setAddMenuOpen(false);
+      addBtnRef.current?.focus({ preventScroll: true });
+      action();
+    }}>
+      {icon}{label}
+    </button>
+  );
   const renameTo = (folder: SidebarFolderView, name: string): void => {
-    setRenaming(undefined);
+    setMenu(undefined);
     if (folder.kind === "user") onProjectsChange(renameFolder(projects, folder.id, name));
     else if (folder.host) onProjectsChange(renameHostFolder(projects, folder.host.host, name));
   };
 
-  // Sessions on an open machine folder's host that are not in the Hub yet, refreshed now and then.
+  // Only query unattached sessions while the machine menu is open.
   const [listed, setListed] = useState<Readonly<Record<string, { connectionKey: string; sessions: readonly TmuxSessionInfo[] }>>>({});
   const [attaching, setAttaching] = useState<Readonly<Record<string, true | string>>>({});
   const [allUnattached, setAllUnattached] = useState<ReadonlySet<string>>(() => new Set());
-  const sessionsVisible = sidebarVisible && !sessionsCollapsed && !activityOpen;
+  const sessionsVisible = sidebarVisible && showProjects;
   const filteredHostIds = projects.sidebarViewSettings?.hostIds;
   const liveHostIds = useMemo(() => {
     if (!boardOpen && !sessionsVisible) return noHosts;
     const filtered = !boardOpen && filteredHostIds?.length ? new Set(filteredHostIds) : undefined;
     return pollingFolders.flatMap((folder) => {
       const state = folder.host?.runtimeState;
-      return (state === "online" || state === "syncing") && (!filtered || filtered.has(folder.id))
-        && (boardOpen || !projectGrouping || isOpen(folder.key)) ? [folder.id] : [];
+      return (state === "online" || state === "syncing") && (!filtered || filtered.has(folder.id)) ? [folder.id] : [];
     });
-  }, [boardOpen, sessionsVisible, pollingFolders, filteredHostIds, projectGrouping, isOpen]);
-  const liveFolders = sessionsVisible && projectGrouping && onAttachSession
-    ? JSON.stringify(visibleFolders.flatMap((folder): ListedHost[] => {
-      const machine = folder.host;
-      return machine && (machine.runtimeState === "online" || machine.runtimeState === "syncing") && isOpen(folder.key)
-        ? [[folder.id, hostConnectionKey(machine.host)]] : [];
-    })) : "[]";
+  }, [boardOpen, sessionsVisible, pollingFolders, filteredHostIds]);
+  const listedMachine = menu?.kind === "folder" ? folderByKey.get(menu.id)?.host : undefined;
+  const listedHost = sessionsVisible && onAttachSession && listedMachine
+    && (listedMachine.runtimeState === "online" || listedMachine.runtimeState === "syncing")
+    ? listedMachine.host : undefined;
+  const listedHostId = listedHost?.id;
+  const listedConnection = listedHost && hostConnectionKey(listedHost);
   useWorktreeOverviewPolling(worktreeState, {
     ...(worktreeTools ? { invoke: worktreeTools.invoke } : {}),
     folders: pollingFolders,
@@ -1131,21 +1130,16 @@ export function SessionHub({
     }, () => undefined);
   }, [listHostSessions]);
   useEffect(() => {
-    if (!listHostSessions || liveFolders === "[]") return;
-    const live: ListedHost[] = JSON.parse(liveFolders);
+    if (!listHostSessions || !listedHostId || !listedConnection) return;
     let stopped = false;
-    const load = (): void => {
-      for (const machine of live) {
-        refreshHostListed(machine, () => stopped);
-      }
-    };
+    const load = (): void => refreshHostListed([listedHostId, listedConnection], () => stopped);
     load();
     const timer = window.setInterval(load, UNATTACHED_REFRESH_MS);
     return () => {
       stopped = true;
       window.clearInterval(timer);
     };
-  }, [liveFolders, listHostSessions, refreshHostListed]);
+  }, [listedHostId, listedConnection, listHostSessions, refreshHostListed]);
   const previousHostSessionsRef = useRef<Map<string, readonly SessionRecord[]>>(new Map());
   useLayoutEffect(() => {
     const previous = previousHostSessionsRef.current;
@@ -1183,13 +1177,11 @@ export function SessionHub({
       }
       return changed ? next : current;
     });
-    if (!removedByConnection.size || !listHostSessions || liveFolders === "[]") return;
-    const live: ListedHost[] = JSON.parse(liveFolders);
     // Removal refreshes survive subsequent snapshots of the same connection.
-    for (const machine of live) {
-      if (removedByConnection.has(machine[1])) refreshHostListed(machine);
+    if (listedHostId && listedConnection && removedByConnection.has(listedConnection)) {
+      refreshHostListed([listedHostId, listedConnection]);
     }
-  }, [hosts, liveFolders, listHostSessions, refreshHostListed]);
+  }, [hosts, listedHostId, listedConnection, refreshHostListed]);
   const attach = (host: HostRecord, info: TmuxSessionInfo): void => {
     if (!onAttachSession) return;
     const key = unattachedKey(host, info);
@@ -1200,135 +1192,17 @@ export function SessionHub({
     );
   };
 
-  // Dragging: a session or chat into a folder or among a folder's rows; a folder among its kind.
-  const dragged = useRef<Dragged | undefined>(undefined);
-  const [draggingId, setDraggingId] = useState<string>();
-  const [dropTarget, setDropTarget] = useState<{ target: string; edge: DropEdge }>();
-  const endDrag = useCallback((): void => {
-    endSidebarWorktreeDrag();
-    dragged.current = undefined;
-    setDraggingId(undefined);
-    setDropTarget(undefined);
-  }, []);
-  // A session dropped on a terminal pane can move its row elsewhere in the sidebar first, and the
-  // row's dragend then never comes.
-  useEffect(() => onSessionDragEnd(endDrag), [endDrag]);
-  useLayoutEffect(() => {
-    if (sidebarVisible) return;
-    setMenu(undefined);
-    const drag = dragged.current;
-    if (drag?.kind === "item" && drag.session) endSessionDrag();
-    else endDrag();
-  }, [endDrag, sidebarVisible]);
-  const markDrop = (target: string, edge: DropEdge): void => {
-    // dragover repeats while the pointer rests; re-render only when the drop place moves.
-    setDropTarget((current) => current?.target === target && current.edge === edge ? current : { target, edge });
-  };
-  const halfEdge = (event: DragEvent<HTMLElement>): "before" | "after" => {
-    const bounds = event.currentTarget.getBoundingClientRect();
-    return event.clientY < bounds.top + bounds.height / 2 ? "before" : "after";
-  };
-  /** A session or chat can go into any folder the user made, and back into its own machine's. */
-  const acceptsItem = (folder: SidebarFolderView, drag: Dragged | undefined): drag is Extract<Dragged, { kind: "item" }> =>
-    drag?.kind === "item" && (folder.kind === "user" || folder.id === drag.hostId);
   const typedItem = (item: string): string => item.startsWith("chat:") ? item : `session:${item}`;
   const containerOrder = (scope: string): string[] => {
     const container = containers.get(scope);
     if (!container) return [];
-    const order = container.folder.kind === "user"
-      ? projects.folders?.find((entry) => entry.id === container.folder.id)?.items.map(typedItem)
-      : projects.sessionOrders?.[scope];
-    return sidebarItems(container.sessions.filter((session) => !paneParents[session.id]), container.chats, order).map((item) => item.key);
-  };
-  const acceptsRow = (folder: SidebarFolderView, item: string, drag: Dragged | undefined): drag is Extract<Dragged, { kind: "item" }> => {
-    if (!acceptsItem(folder, drag) || drag.item === item || paneParents[item]) return false;
-    if (folder.kind === "user") return true;
-    const scope = scopeByItem.get(item);
-    return scope !== undefined && (scopeByItem.get(drag.item) === scope
-      || (folderByKey.get(keyByItem.get(drag.item) ?? "")?.kind === "user" && naturalScopeByItem.get(drag.item) === scope));
-  };
-  const dropItem = (folder: SidebarFolderView, drag: Extract<Dragged, { kind: "item" }>, target?: { item: string; edge: "before" | "after" }): void => {
-    if (folder.kind === "user") {
-      const items = (projects.folders?.find((candidate) => candidate.id === folder.id)?.items ?? []).filter((item) => item !== drag.item);
-      const before = !target ? undefined : target.edge === "before" ? target.item : items[items.indexOf(target.item) + 1];
-      commitProjects((current) => fileItem(current, drag.item, folder.id, before));
-      return;
-    }
-    const scope = target && scopeByItem.get(target.item);
-    const order = scope && target ? moveKey(containerOrder(scope), typedItem(drag.item), typedItem(target.item), target.edge) : undefined;
-    commitProjects((current) => ({
-      ...fileItem(current, drag.item),
-      directoryOrders: { ...current.directoryOrders, [folder.id]: current.directoryOrders?.[folder.id] ?? folder.directories.map((directory) => directory.path) },
-      ...(scope && order ? { sessionOrders: { ...current.sessionOrders, [scope]: order } } : {}),
-    }));
-    // Keep the backend's order useful to other views; sidebar orders above remain authoritative.
-    if (scope && order && drag.session && reorderable(drag.session)) {
-      const after = order.slice(order.indexOf(typedItem(drag.item)) + 1).find((key) => key.startsWith("session:"));
-      onMoveSession(drag.session.id, after?.slice(8));
-    }
+    return sidebarItems(container.sessions.filter((session) => !paneParents[session.id]), container.chats, projects.sessionOrders?.[scope])
+      .map((item) => item.key);
   };
   const dropDirectory = (machine: SidebarFolderView, moving: string, target: string, edge: "before" | "after"): void => {
     const order = moveKey(machine.directories.map((directory) => directory.path), moving, target, edge);
     commitProjects((current) => ({ ...current, directoryOrders: { ...current.directoryOrders, [machine.id]: order } }));
   };
-  const leaveDrop = (event: DragEvent<HTMLElement>, target: string): void => {
-    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
-    setDropTarget((current) => current?.target === target ? undefined : current);
-  };
-  const dropFolder = (folder: SidebarFolderView, drag: Extract<Dragged, { kind: "folder" }>, edge: "before" | "after"): void => {
-    const peers = folders.filter((candidate) => candidate.kind === folder.kind && candidate.key !== drag.key);
-    const before = edge === "before" ? folder.id : peers[peers.findIndex((candidate) => candidate.key === folder.key) + 1]?.id;
-    if (folder.kind === "user") onProjectsChange(moveFolder(projects, drag.id, before));
-    else onMoveHost(drag.id, before);
-  };
-  /**
-   * Drag handlers for one session or chat row in `folder`. A terminal session can also be dropped on
-   * a pane of the terminal tab in front, to split it there. Pane rows stay under their own tab
-   * in the sidebar. Either kind of row can add its workspace to the board.
-   */
-  const rowDrag = (folder: SidebarFolderView, item: string, hostId: string, session?: SessionRecord) => ({
-    draggable: true,
-    onDragStart: (event: DragEvent<HTMLElement>) => {
-      swipe.close();
-      event.stopPropagation();
-      if (session) startSessionDrag(event.dataTransfer, session.id);
-      setDraggingId(item);
-      event.dataTransfer.effectAllowed = "move";
-      const workspaceKey = workspaceKeyByItem.get(item);
-      if (workspaceKey) startSidebarWorktreeDrag({ keys: [workspaceKey] }, event.dataTransfer);
-      if (session && paneParents[session.id]) return;
-      dragged.current = { kind: "item", item, hostId, ...(session ? { session } : {}) };
-      event.dataTransfer.setData("text/plain", item);
-    },
-    onDragEnd: () => {
-      endDrag();
-      if (session) endSessionDrag();
-    },
-    onDragOver: (event: DragEvent<HTMLElement>) => {
-      const drag = dragged.current;
-      if (!acceptsRow(folder, item, drag)) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
-      event.stopPropagation();
-      markDrop(item, halfEdge(event));
-    },
-    onDragLeave: (event: DragEvent<HTMLElement>) => leaveDrop(event, item),
-    onDrop: (event: DragEvent<HTMLElement>) => {
-      const drag = dragged.current;
-      if (!acceptsRow(folder, item, drag)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const edge = dropTarget?.target === item && dropTarget.edge !== "into" ? dropTarget.edge : halfEdge(event);
-      dropItem(folder, drag, { item, edge });
-      endDrag();
-      // The row may move away before its dragend, which then never comes: the terminals let go now.
-      endSessionDrag();
-    },
-  });
-
-  const glideRef = useRef<HTMLDivElement>(null);
-  useGlide(scrollRef, glideRef, [".bot-conversation.active", ".sidebar-session--active"], sidebarGlideHidden);
-
   const hostById = useMemo(() => new Map(hosts.map((snapshot) => [snapshot.host.id, snapshot])), [hosts]);
   const sessionNamesById = useMemo(() => {
     const map = new Map<string, string>();
@@ -1337,207 +1211,58 @@ export function SessionHub({
     }
     return map;
   }, [hosts]);
-  /** The last part of where a session works ("~" for home), its row's grey tag. */
-  const directoryTag = (host: HostRecord | undefined, directory: string): string | undefined =>
-    host && directory ? projectName({ host, directory }, "") || undefined : undefined;
 
-  const renderSessionRow = (session: SessionRecord, folder: SidebarFolderView, shown: ReadonlySet<string>, directoryPath?: string): React.JSX.Element => {
-    const snapshot = hostById.get(session.hostId);
-    const name = sessionNamesById.get(session.id) ?? sessionDisplayName(session, snapshot?.sessions ?? [session]);
-    const connected = connectedSessionIds.has(session.id);
-    const unread = unreadCompletedSessionIds.has(session.id);
-    const bell = Boolean(terminalNotes?.[session.id]?.bell);
-    const paneOf = paneParents[session.id];
-    const activeSubagents = activeSubagentsOf(session);
-    const subagentsExpanded = expandedSubagents.has(session.id);
-    const taskRelated = relatedSessionId === session.id;
-    const active = !relatedSessionId && viewTarget === session.id;
-    const label = runtimeLabel(session, language, connected, unread);
-    const state = session.runtimeState === "working" || session.runtimeState === "waiting" ? session.runtimeState : unread ? "unread" : connected && session.runtimeState === "ready" ? "connected" : session.runtimeState;
-    const edge = dropTarget?.target === session.id ? dropTarget.edge : undefined;
-    // Inside its directory's folder a session names its directory only when it works somewhere else (deeper, or a pane elsewhere).
-    const own = sessionDirectory(session, terminalNotes, foundDirectories);
-    const tag = directoryPath !== undefined && own === directoryPath ? undefined : directoryTag(snapshot?.host, own);
-    const select = (): void => {
-      swipe.close();
-      onAcknowledgeSession(session.id);
-      const owningWorktree = sessionWorktreeById.get(session.id);
-      if (owningWorktree && (owningWorktree.sleeping || owningWorktree.manualUnread)) {
-        let next = projectsRef.current;
-        if (owningWorktree.sleeping) next = setWorktreeSleeping(next, [owningWorktree.key], false);
-        if (owningWorktree.manualUnread) next = setWorktreeUnread(next, owningWorktree.key, false);
-        onProjectsChange(next);
-      }
-      pickedInSidebar.current = session.id;
-      onSelectSession(session);
-    };
-    return (
-      <Fragment key={session.id}>
-        <div
-          className={`sidebar-session-shell${paneOf && shown.has(paneOf) ? " sidebar-session-shell--pane" : ""}${draggingId === session.id ? " sidebar-session-shell--dragging" : ""}${edge && edge !== "into" ? ` sidebar-session-shell--drop-${edge}` : ""}${flashSessionId === session.id ? " sidebar-session-shell--flash" : ""}`}
-          data-sidebar-swipe=""
-          data-swipe-open={swipe.openKey === session.id ? "true" : undefined}
-          onWheel={(event) => swipe.onWheel(session.id, event)}
-          data-session-id={session.id}
-          title={`${name} · ${paneOf ? t.movePane : t.moveConnection}`}
-          {...rowDrag(folder, session.id, session.hostId, session)}
-        >
-          <button
-            type="button"
-            className={`sidebar-session${active ? " sidebar-session--active" : ""}${taskRelated ? " sidebar-session--task-related" : ""}`}
-            aria-current={active ? "true" : undefined}
-            onClick={select}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              openMenu({ kind: "session", id: session.id, x: event.clientX, y: event.clientY });
-            }}
-          >
-            <AgentGlyph agent={sessionAgent(session)} />
-            <span className="sidebar-session__name">{name}</span>
-            {tag ? <span className="sidebar-session__tag">{tag}</span> : null}
-            {bell ? <span className="sidebar-session__bell" role="img" aria-label={t.bell} title={t.bell}><BellIcon size={12} /></span> : null}
-            <span className={`sidebar-session__state sidebar-session__state--${state}`} title={hasUnknownTurnState(session) ? unknownTurnCopy[language].explanation : programStatusTooltip(session, language)}>
-              <i aria-hidden="true" />
-              {label}
-            </span>
-          </button>
-          {sessionVms?.[session.id] ? (
-            <WorktreeVmBadge language={language} {...sessionVms[session.id]!} />
-          ) : null}
-          {swipe.openKey === session.id ? <button type="button" className="sidebar-swipe-delete" aria-label={`${t.deleteConnection}: ${name}`} onClick={() => { swipe.close(); onDeleteSession(session); }}>{language === "zh-CN" ? "删除" : "Delete"}</button> : null}
-          {unread ? (
-            <button
-              className="sidebar-session__unread"
-              type="button"
-              aria-label={`${t.markRead}: ${name}`}
-              title={t.markRead}
-              onClick={() => onAcknowledgeSession(session.id)}
-            />
-          ) : null}
-        </div>
-        {activeSubagents.length > 0 ? (
-          <div className={`sidebar-subagents${paneOf && shown.has(paneOf) ? " sidebar-subagents--pane" : ""}`}
-            data-sidebar-swipe="" onWheel={(event) => swipe.onWheel(session.id, event)}>
-            {(subagentsExpanded ? activeSubagents : activeSubagents.slice(0, 4)).map((subagent) => (
-              <button
-                key={subagent.id}
-                type="button"
-                className="sidebar-subagent"
-                data-subagent-id={subagent.id}
-                data-subagent-source={subagent.source}
-                title={subagentTooltip(subagent, language)}
-                onClick={select}
-              >
-                <AgentGlyph agent={subagent.agent ?? sessionAgent(session)} />
-                <span className="sidebar-subagent__name">{formatSubagentTitle(subagent, language)}</span>
-                {subagent.detail || subagent.progress !== undefined ? (
-                  <span className="sidebar-subagent__detail">
-                    {[subagent.detail?.trim(), subagent.progress !== undefined ? `${subagent.progress}%` : undefined].filter(Boolean).join(" · ")}
-                  </span>
-                ) : null}
-                <span className={`sidebar-session__state sidebar-session__state--${subagent.state}`} title={subagentTooltip(subagent, language)}>
-                  <i aria-hidden="true" />
-                  {subagentStateLabel(subagent, language)}
-                </span>
-              </button>
-            ))}
-            {activeSubagents.length > 4 ? (
-              <button
-                type="button"
-                className="sidebar-subagents__more"
-                aria-expanded={subagentsExpanded}
-                onClick={() => setExpandedSubagents((current) => {
-                  const next = new Set(current);
-                  if (next.has(session.id)) next.delete(session.id);
-                  else next.add(session.id);
-                  return next;
-                })}
-              >
-                {subagentsExpanded ? (language === "zh-CN" ? "收起" : "Show less")
-                  : language === "zh-CN" ? `+${activeSubagents.length - 4} 个子代理` : `+${activeSubagents.length - 4} more`}
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-      </Fragment>
-    );
-  };
-
-  const renderChatRow = (chat: StructuredChatSummary, folder: SidebarFolderView, directoryPath?: string): React.JSX.Element => {
-    const item = chatItem(chat.id);
-    const active = !relatedSessionId && chats?.activeId === chat.id;
-    const { state, label } = chatRowState(chat.status, language);
-    const edge = dropTarget?.target === item ? dropTarget.edge : undefined;
-    const own = normalizeDirectory(chat.cwd);
-    const tag = directoryPath !== undefined && own === directoryPath ? undefined : directoryTag(hostById.get(chat.hostId)?.host, own);
-    return (
-      <div
-        key={item}
-        className={`sidebar-session-shell${draggingId === item ? " sidebar-session-shell--dragging" : ""}${edge && edge !== "into" ? ` sidebar-session-shell--drop-${edge}` : ""}`}
-        data-sidebar-swipe=""
-        data-swipe-open={swipe.openKey === item ? "true" : undefined}
-        onWheel={(event) => swipe.onWheel(item, event)}
-        data-chat-id={chat.id}
-        title={chat.reason ? `${chat.title} · ${chat.reason}` : chat.title}
-        {...rowDrag(folder, item, chat.hostId)}
-      >
-        <button
-          type="button"
-          className={`sidebar-session${active ? " sidebar-session--active" : ""}`}
-          aria-current={active ? "true" : undefined}
-          onClick={() => {
-            swipe.close();
-            const owningWorktree = chatWorktreeById.get(chat.id);
-            if (owningWorktree && (owningWorktree.sleeping || owningWorktree.manualUnread)) {
-              let next = projectsRef.current;
-              if (owningWorktree.sleeping) next = setWorktreeSleeping(next, [owningWorktree.key], false);
-              if (owningWorktree.manualUnread) next = setWorktreeUnread(next, owningWorktree.key, false);
-              onProjectsChange(next);
-            }
-            chats?.onSelect(chat);
-          }}
-          onContextMenu={(event) => {
-            event.preventDefault();
-            openMenu({ kind: "chat", id: chat.id, x: event.clientX, y: event.clientY });
-          }}
-        >
-          <AgentGlyph agent={chat.agent} />
-          <span className="sidebar-session__name">{chat.title}</span>
-          <span className="sidebar-session__tag sidebar-session__tag--kind">{t.chatTag}</span>
-          {tag ? <span className="sidebar-session__tag">{tag}</span> : null}
-          <span className={`sidebar-session__state sidebar-session__state--${state}`}>
-            <i aria-hidden="true" />
-            {label}
-          </span>
-        </button>
-        {swipe.openKey === item ? <button type="button" className="sidebar-swipe-delete" aria-label={`${t.deleteChat}: ${chat.title}`} onClick={() => { swipe.close(); chats?.onDelete(chat); }}>{language === "zh-CN" ? "删除" : "Delete"}</button> : null}
-      </div>
-    );
-  };
-
-  const renderItems = (sessions: readonly SessionRecord[], list: readonly StructuredChatSummary[], folder: SidebarFolderView, path?: string): ReactNode => {
-    const shown = new Set(sessions.map((session) => session.id));
-    const panesByTab = new Map<string, SessionRecord[]>();
-    const tabs = sessions.filter((session) => {
-      const tabId = paneParents[session.id];
-      if (!tabId || tabId === session.id || !shown.has(tabId)) return true;
-      const panes = panesByTab.get(tabId);
-      if (panes) panes.push(session);
-      else panesByTab.set(tabId, [session]);
-      return false;
+  const flatGroups = useMemo(() => {
+    if (!showProjects) return [];
+    const groups = buildFlatProjectGroups({
+      folders: visibleFolders,
+      localUser,
+      sessionNamesById,
+      unreadCompletedSessionIds,
+      selectedSessionId: selectedProjectSessionId,
+      activeChatId: activeProjectChatId,
+      paneParents,
+      overviews,
+      language,
     });
-    for (const panes of panesByTab.values()) panes.sort((a, b) => paneRank.get(a.id)! - paneRank.get(b.id)!);
-    const scope = folder.kind === "user" ? folder.key : projectKey(folder.id, path ?? "");
-    const order = folder.kind === "user"
-      ? projects.folders?.find((entry) => entry.id === folder.id)?.items.map(typedItem) : projects.sessionOrders?.[scope];
-    return sidebarItems(tabs, list, order).flatMap((item) =>
-      item.kind === "chat" ? [renderChatRow(item.chat, folder, path)] : [
-        renderSessionRow(item.session, folder, shown, path),
-        ...(panesByTab.get(item.session.id) ?? []).map((pane) => renderSessionRow(pane, folder, shown, path)),
-      ]);
+    const depth = viewSettings.directoryPathDepth;
+    for (const group of groups) {
+      group.items = orderedProjectItems(group, projects.sessionOrders);
+      const host = hostById.get(group.hostId)?.host;
+      if (host && depth && depth !== 1 && group.directoryPath) {
+        const label = formatDirectoryLabel(group.directoryPath, host, depth, allDirectoryPaths);
+        if (label && label !== "~") group.repo = label;
+      }
+    }
+    return groups;
+  }, [
+    showProjects, visibleFolders, localUser, sessionNamesById, unreadCompletedSessionIds, selectedProjectSessionId,
+    activeProjectChatId, paneParents, overviews, language, projects.sessionOrders, viewSettings.directoryPathDepth,
+    hostById, allDirectoryPaths,
+  ]);
+
+  const visitWorktree = (tree?: SidebarWorktreeView): void => {
+    if (!tree || (!tree.sleeping && !tree.manualUnread)) return;
+    if (tree.sleeping) bumpWorktreeLifecycleGen(tree.key);
+    commitProjects((current) => {
+      const awake = tree.sleeping ? setWorktreeSleeping(current, [tree.key], false) : current;
+      return tree.manualUnread ? setWorktreeUnread(awake, tree.key, false) : awake;
+    });
+  };
+  const selectProjectSession = (session: SessionRecord): void => {
+    setWorkSubMode("projects");
+    onAcknowledgeSession(session.id);
+    visitWorktree(sessionWorktreeById.get(session.id));
+    pickedInSidebar.current = session.id;
+    onSelectSession(session);
+  };
+  const selectProjectChat = (chat: StructuredChatSummary): void => {
+    setWorkSubMode("projects");
+    visitWorktree(chatWorktreeById.get(chat.id));
+    chats?.onSelect(chat);
   };
 
-  /** Sessions the machine keeps that are not in the Hub yet, at the end of `scope` (a directory's folder, or the machine). */
+  /** Offer the machine's other kept sessions from its menu. */
   const renderUnattached = (snapshot: HostSnapshot, waiting: readonly TmuxSessionInfo[], scope: string): React.JSX.Element | null => {
     if (!waiting.length || !onAttachSession) return null;
     const tmuxOnly = waiting.every((info) => info.backend !== "moshi");
@@ -1576,433 +1301,6 @@ export function SessionHub({
       </div>
     );
   };
-
-  /** Dragging a folder row of the user's or a machine's, and dropping sessions or folders on it. */
-  const folderRowEvents = (folder: SidebarFolderView) => ({
-    draggable: renaming !== folder.key,
-    onDragStart: (event: DragEvent<HTMLElement>) => {
-      event.stopPropagation();
-      dragged.current = { kind: "folder", key: folder.key, folderKind: folder.kind, id: folder.id };
-      setDraggingId(folder.key);
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", folder.key);
-    },
-    onDragEnd: endDrag,
-    onDragOver: (event: DragEvent<HTMLElement>) => {
-      const drag = dragged.current;
-      if (acceptsItem(folder, drag) && keyByItem.get(drag.item) !== folder.key) {
-        event.preventDefault();
-        event.dataTransfer.dropEffect = "move";
-        event.stopPropagation();
-        markDrop(folder.key, "into");
-        return;
-      }
-      if (drag?.kind === "folder" && drag.folderKind === folder.kind && drag.key !== folder.key) {
-        event.preventDefault();
-        event.dataTransfer.dropEffect = "move";
-        event.stopPropagation();
-        markDrop(folder.key, halfEdge(event));
-      }
-    },
-    onDragLeave: (event: DragEvent<HTMLElement>) => leaveDrop(event, folder.key),
-    onDrop: (event: DragEvent<HTMLElement>) => {
-      event.stopPropagation();
-      const drag = dragged.current;
-      if (acceptsItem(folder, drag) && keyByItem.get(drag.item) !== folder.key) {
-        event.preventDefault();
-        dropItem(folder, drag);
-      } else if (drag?.kind === "folder" && drag.folderKind === folder.kind && drag.key !== folder.key) {
-        event.preventDefault();
-        dropFolder(folder, drag, dropTarget?.target === folder.key && dropTarget.edge !== "into" ? dropTarget.edge : halfEdge(event));
-      }
-      endDrag();
-      endSessionDrag();
-    },
-  });
-
-  /** A folder's + and ⋯, shown on hover in place of its count. */
-  const folderActions = (name: string, onNew: () => void, menuFor: (x: number, y: number) => ContextMenu, menuLabel: string): React.JSX.Element => (
-    <span className="sidebar-folder__actions">
-      <button
-        type="button"
-        className="sidebar-icon-button"
-        aria-label={`${t.newSessionHere}: ${name}`}
-        title={t.newSessionHere}
-        onClick={onNew}
-      ><PlusIcon size={14} /></button>
-      <button
-        type="button"
-        className="sidebar-icon-button"
-        aria-label={`${menuLabel}: ${name}`}
-        title={menuLabel}
-        onClick={(event) => {
-          const bounds = event.currentTarget.getBoundingClientRect();
-          openMenu(menuFor(bounds.left, bounds.bottom + 4));
-        }}
-      ><MoreIcon size={14} /></button>
-    </span>
-  );
-
-  const folderIcon = (open: boolean): React.JSX.Element => (
-    <span className="sidebar-folder__icon" aria-hidden="true">{open ? <FolderOpenIcon size={16} /> : <FolderClosedIcon size={16} />}</span>
-  );
-
-  /** A folder the user made. */
-  const renderFolder = (folder: SidebarFolderView): React.JSX.Element => {
-    if (folder.kind === "host") return renderMachine(folder);
-    const open = isOpen(folder.key);
-    const count = folder.sessions.filter((session) => !paneParents[session.id]).length + folder.chats.length;
-    const current = !open && (folder.sessions.some((session) => session.id === viewTarget) || folder.chats.some((chat) => chat.id === chats?.activeId));
-    const waiting = !open && waitingKeys.has(folder.key);
-    const edge = dropTarget?.target === folder.key ? dropTarget.edge : undefined;
-    const groupedRepos = Object.entries(projects.worktreeGroups ?? {})
-      .filter(([, groupId]) => groupId === folder.id)
-      .map(([repoKey]) => visibleDirectoryByKey.get(repoKey))
-      .filter((entry): entry is { folder: SidebarFolderView; directory: SidebarDirectoryView } => Boolean(entry));
-    const totalCount = count + groupedRepos.length;
-    return (
-      <section
-        key={folder.key}
-        className={`sidebar-folder${open ? " sidebar-folder--open" : ""}${current ? " sidebar-folder--current" : ""}${draggingId === folder.key ? " sidebar-folder--dragging" : ""}${edge ? ` sidebar-folder--drop-${edge}` : ""}`}
-        data-folder-key={folder.key}
-        onDragOver={(event) => { if (dragged.current?.kind === "folder") folderRowEvents(folder).onDragOver(event); }}
-        onDrop={(event) => { if (dragged.current?.kind === "folder") folderRowEvents(folder).onDrop(event); }}
-        onDragLeave={(event) => leaveDrop(event, folder.key)}
-        aria-label={folder.name}
-      >
-        <div className="sidebar-folder__row" title={`${folder.name} · ${t.moveFolder}`} {...folderRowEvents(folder)}>
-          {renaming === folder.key ? (
-            <span className="sidebar-folder__main sidebar-folder__main--editing">
-              {folderIcon(open)}
-              <InlineTextEdit
-                className="sidebar-folder__rename"
-                value={folder.name}
-                label={t.folderName}
-                onSave={(name) => renameTo(folder, name)}
-                onCancel={() => setRenaming(undefined)}
-              />
-            </span>
-          ) : (
-            <button
-              type="button"
-              className="sidebar-folder__main"
-              aria-expanded={open}
-              onClick={() => toggleFolder(folder.key)}
-              onDoubleClick={() => setRenaming(folder.key)}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                openMenu({ kind: "folder", id: folder.key, x: event.clientX, y: event.clientY });
-              }}
-            >
-              {folderIcon(open)}
-              <span className="sidebar-folder__name">{folder.name}</span>
-              {waiting ? <span className="sidebar-folder__waiting" role="img" aria-label={t.waitingInside} title={t.waitingInside} /> : null}
-              {totalCount ? <span className="sidebar-folder__count">{totalCount}</span> : null}
-            </button>
-          )}
-          {renaming === folder.key ? null
-            : folderActions(folder.name, () => onNewSession({ folderId: folder.id }), (x, y) => ({ kind: "folder", id: folder.key, x, y }), t.folderMenu)}
-        </div>
-        {open ? (
-          <div className="sidebar-folder__items">
-            {renderItems(folder.sessions, folder.chats, folder)}
-            {groupedRepos.map(({ folder: machine, directory }) => {
-              const repoLabel = directoryLabel(directory, machine.host!.host);
-              return (
-                <button
-                  key={directory.key}
-                  type="button"
-                  className="sidebar-session"
-                  title={`${machine.host!.host.displayName}:${directory.path}`}
-                  onClick={() => {
-                    if (!isOpen(machine.key)) toggleFolder(machine.key);
-                    if (!isOpen(directory.key)) toggleFolder(directory.key);
-                    window.setTimeout(() => {
-                      document.querySelector<HTMLElement>(`[data-folder-key="${CSS.escape(directory.key)}"]`)?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-                    }, 0);
-                  }}
-                >
-                  <span className="sidebar-folder__icon" aria-hidden="true"><FolderClosedIcon size={14} /></span>
-                  <span className="sidebar-session__name">{repoLabel}</span>
-                  <span className="sidebar-session__tag">{machine.name}</span>
-                </button>
-              );
-            })}
-            {totalCount === 0 ? <div className="sidebar-empty">{t.folderEmpty}</div> : null}
-          </div>
-        ) : null}
-      </section>
-    );
-  };
-
-  /** A machine: its host's name and details, then its sessions in a folder per directory. */
-  const renderMachine = (folder: SidebarFolderView): React.JSX.Element => {
-    const snapshot = folder.host!;
-    const host = snapshot.host;
-    const open = isOpen(folder.key);
-    const count = folder.sessions.filter((session) => !paneParents[session.id]).length + folder.chats.length;
-    const current = !open && (folder.sessions.some((session) => session.id === viewTarget) || folder.chats.some((chat) => chat.id === chats?.activeId));
-    const waiting = !open && waitingKeys.has(folder.key);
-    const edge = dropTarget?.target === folder.key ? dropTarget.edge : undefined;
-    const reachable = snapshot.runtimeState === "online" || snapshot.runtimeState === "syncing" || snapshot.runtimeState === "connecting";
-    const dot = snapshot.runtimeState === "online" ? "online" : reachable ? "busy" : "off";
-    const status = snapshot.error ?? (snapshot.runtimeState === "offline" ? t.hostOffline : snapshot.runtimeState === "disconnected" ? t.hostDisconnected : undefined);
-    const local = isLocalHost(host, localUser);
-    const keeper = hostSessionKeeper(host, localUser) === "daemon" ? t.daemonSession : "tmux";
-    const meta = local ? `${t.thisMac} · ${keeper}` : `${keeper} · ${host.preferredTransport}`;
-    const icon = (
-      <span className={`sidebar-machine__icon sidebar-machine__icon--${dot}`} aria-hidden="true">
-        {local ? <LaptopIcon size={16} /> : <ServerIcon size={16} />}
-        <i />
-      </span>
-    );
-    const chevron = <span className="sidebar-machine__chevron" aria-hidden="true"><ChevronIcon open={open} size={11} /></span>;
-    // Sessions tmux or the daemon keeps here that are not in the Hub: in their directory's folder when it is listed.
-    const unlisted = new Map<string, TmuxSessionInfo[]>();
-    const elsewhere: TmuxSessionInfo[] = [];
-    if (open && onAttachSession) {
-      const answer = listed[host.id];
-      for (const info of answer?.connectionKey === hostConnectionKey(host) ? answer.sessions : []) {
-        if (listedInHub(snapshot.sessions, host.id, info)) continue;
-        const directory = directoryForListed(folder, info, overviews[host.id]);
-        if (directory) unlisted.set(directory.key, [...(unlisted.get(directory.key) ?? []), info]);
-        else elsewhere.push(info);
-      }
-    }
-    return (
-      <section
-        key={folder.key}
-        className={`sidebar-folder sidebar-machine${open ? " sidebar-folder--open" : ""}${current ? " sidebar-folder--current" : ""}${reachable ? "" : " sidebar-folder--offline"}${draggingId === folder.key ? " sidebar-folder--dragging" : ""}${edge ? ` sidebar-folder--drop-${edge}` : ""}`}
-        data-folder-key={folder.key}
-        onDragOver={(event) => { if (dragged.current?.kind === "folder") folderRowEvents(folder).onDragOver(event); }}
-        onDrop={(event) => { if (dragged.current?.kind === "folder") folderRowEvents(folder).onDrop(event); }}
-        onDragLeave={(event) => leaveDrop(event, folder.key)}
-        aria-label={folder.name}
-      >
-        <div className="sidebar-folder__row" title={`${host.username}@${host.address} · ${status ?? t.moveFolder}`} {...folderRowEvents(folder)}>
-          {renaming === folder.key ? (
-            <span className="sidebar-folder__main sidebar-folder__main--editing sidebar-machine__main">
-              {chevron}
-              {icon}
-              <InlineTextEdit
-                className="sidebar-folder__rename"
-                value={folder.name}
-                label={t.folderName}
-                onSave={(name) => renameTo(folder, name)}
-                onCancel={() => setRenaming(undefined)}
-              />
-            </span>
-          ) : (
-            <button
-              type="button"
-              className="sidebar-folder__main sidebar-machine__main"
-              aria-expanded={open}
-              onClick={() => toggleFolder(folder.key)}
-              onDoubleClick={() => setRenaming(folder.key)}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                openMenu({ kind: "folder", id: folder.key, x: event.clientX, y: event.clientY });
-              }}
-            >
-              {chevron}
-              {icon}
-              <span className="sidebar-folder__name sidebar-machine__name">{folder.name}</span>
-              <span className="sidebar-machine__meta">{meta}</span>
-              {waiting ? <span className="sidebar-folder__waiting" role="img" aria-label={t.waitingInside} title={t.waitingInside} /> : null}
-              {count ? <span className="sidebar-folder__count">{count}</span> : null}
-            </button>
-          )}
-          {renaming === folder.key ? null
-            : folderActions(folder.name, () => onNewSession({ hostId: host.id }), (x, y) => ({ kind: "folder", id: folder.key, x, y }), t.folderMenu)}
-        </div>
-        {snapshot.notice && open ? <p className="sidebar-folder__notice" role="status" title={snapshot.notice}>{snapshot.notice}</p> : null}
-        {open ? (
-          <div className="sidebar-folder__items sidebar-machine__items">
-            {folder.directories.map((directory) => renderDirectory(folder, directory, unlisted.get(directory.key) ?? []))}
-            {folder.directories.length || elsewhere.length ? null : <div className="sidebar-empty">{t.noSessions}</div>}
-            {renderUnattached(snapshot, elsewhere, folder.key)}
-          </div>
-        ) : null}
-      </section>
-    );
-  };
-
-  /** One directory inside a machine. Its sessions can be dragged out to a folder of the user's, and back here. */
-  const renderDirectory = (machine: SidebarFolderView, directory: SidebarDirectoryView, unlisted: readonly TmuxSessionInfo[]): React.JSX.Element => {
-    const snapshot = machine.host!;
-    const open = isOpen(directory.key);
-    const count = directory.sessions.filter((session) => !paneParents[session.id]).length + directory.chats.length;
-    const name = directoryLabel(directory, snapshot.host);
-    const mainWorktree = directory.worktrees?.worktrees.find((tree) => tree.entry.main);
-    const mainEntry = directoryMainCheckout(directory, overviews[directory.hostId]);
-    const current = !open && (directory.sessions.some((session) => session.id === viewTarget) || directory.chats.some((chat) => chat.id === chats?.activeId));
-    const waiting = !open && waitingKeys.has(directory.key);
-    const edge = dropTarget?.target === directory.key ? dropTarget.edge : undefined;
-    // Dropping here takes a session out of a folder of the user's, back to its machine.
-    const accepts = (drag: Dragged | undefined): drag is Extract<Dragged, { kind: "item" }> =>
-      acceptsItem(machine, drag) && keyByItem.get(drag.item) !== machine.key
-      && (naturalScopeByItem.get(drag.item) === directory.key || Boolean(directory.worktrees?.worktrees.some((tree) =>
-        naturalScopeByItem.get(drag.item) === projectKey(machine.id, tree.entry.path))));
-    const newHere = (): void => onNewSession({ hostId: snapshot.host.id, ...(directory.path ? { directory: directory.path } : {}) });
-    return (
-      <section
-        key={directory.key}
-        className={`sidebar-folder sidebar-directory${open ? " sidebar-folder--open" : ""}${current ? " sidebar-folder--current" : ""}${draggingId === directory.key ? " sidebar-folder--dragging" : ""}${edge ? ` sidebar-folder--drop-${edge}` : ""}`}
-        data-folder-key={directory.key}
-        aria-label={name}
-      >
-        <div
-          className="sidebar-folder__row"
-          title={directory.path ? `${snapshot.host.displayName}:${directory.path}` : t.unknownDirectoryHint}
-          draggable
-          onDragStart={(event) => {
-            event.stopPropagation();
-            dragged.current = { kind: "directory", hostId: machine.id, path: directory.path, key: directory.key };
-            setDraggingId(directory.key);
-            event.dataTransfer.effectAllowed = "move";
-            event.dataTransfer.setData("text/plain", directory.key);
-            if (directory.path) {
-              const key = directoryWorkspaceKey(directory, mainEntry);
-              startSidebarWorktreeDrag({ keys: [key], repoKey: directory.key }, event.dataTransfer);
-            }
-          }}
-          onDragEnd={endDrag}
-          onDragLeave={(event) => leaveDrop(event, directory.key)}
-          onDragOver={(event) => {
-            const drag = dragged.current;
-            if (drag?.kind === "directory" && drag.hostId === machine.id && drag.key !== directory.key) {
-              event.preventDefault();
-              event.stopPropagation();
-              event.dataTransfer.dropEffect = "move";
-              markDrop(directory.key, halfEdge(event));
-              return;
-            }
-            if (!accepts(drag)) return;
-            event.preventDefault();
-            event.dataTransfer.dropEffect = "move";
-            event.stopPropagation();
-            markDrop(directory.key, "into");
-          }}
-          onDrop={(event) => {
-            const drag = dragged.current;
-            if (drag?.kind === "folder") return;
-            event.stopPropagation();
-            if (drag?.kind === "directory" && drag.hostId === machine.id && drag.key !== directory.key) {
-              event.preventDefault();
-              dropDirectory(machine, drag.path, directory.path, halfEdge(event));
-            } else if (accepts(drag)) {
-              event.preventDefault();
-              dropItem(machine, drag);
-            }
-            endDrag();
-            endSessionDrag();
-          }}
-        >
-          <button
-            type="button"
-            className="sidebar-folder__main"
-            aria-expanded={open}
-            onClick={() => toggleFolder(directory.key)}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              openMenu({ kind: "directory", id: directory.key, x: event.clientX, y: event.clientY });
-            }}
-          >
-            {folderIcon(open)}
-            <span className="sidebar-folder__name sidebar-directory__name">{name}</span>
-            {viewSettings.hideMainCheckout && mainEntry ? <span className="sidebar-directory__main-branch">{mainEntry.branch ? `${mainEntry.branch} · checkout` : language === "zh-CN" ? "主 checkout" : "Main checkout"}</span> : null}
-            {waiting ? <span className="sidebar-folder__waiting" role="img" aria-label={t.waitingInside} title={t.waitingInside} /> : null}
-            {count ? <span className="sidebar-folder__count">{count}</span> : null}
-          </button>
-          {folderActions(name, newHere, (x, y) => ({ kind: "directory", id: directory.key, x, y }), t.directoryMenu)}
-        </div>
-        {open ? (
-          <div className="sidebar-folder__items">
-            {directory.worktrees?.worktrees.length ? (
-              <>
-                {viewSettings.hideMainCheckout && mainWorktree && (mainWorktree.sessions.length > 0 || mainWorktree.chats.length > 0)
-                  ? renderItems(mainWorktree.sessions, mainWorktree.chats, machine, mainWorktree.entry.path)
-                  : null}
-                {(viewSettings.hideMainCheckout
-                  ? directory.worktrees.worktrees.some((tree) => !tree.entry.main)
-                  : true) ? renderWorktrees(machine, directory) : (
-                    count === 0 && !unlisted.length && !directory.worktrees.foldedEmpty?.length ? <div className="sidebar-empty">{t.directoryEmpty}</div> : null
-                  )}
-              </>
-            ) : (
-              <>
-                {renderItems(directory.sessions, directory.chats, machine, directory.path)}
-                {count === 0 && !unlisted.length && !directory.worktrees?.foldedEmpty?.length ? <div className="sidebar-empty">{t.directoryEmpty}</div> : null}
-              </>
-            )}
-            {directory.worktrees?.foldedEmpty?.length && viewSettings.hideEmptyWorktreesDays ? (
-              <FoldedEmptyWorktrees language={language} count={directory.worktrees.foldedEmpty.length} days={viewSettings.hideEmptyWorktreesDays}>
-                {renderWorktrees(machine, directory, directory.worktrees.foldedEmpty)}
-              </FoldedEmptyWorktrees>
-            ) : null}
-            {!viewSettings.hideHiddenWorktreesSection && directory.worktrees?.hidden.length ? (
-              <HiddenWorktrees language={language} hidden={directory.worktrees.hidden} onShow={(entry) => commitProjects((current) => setWorktreeShown(current, directory.hostId, entry.path, true))} />
-            ) : null}
-            {renderUnattached(snapshot, unlisted, directory.key)}
-          </div>
-        ) : null}
-      </section>
-    );
-  };
-
-  /** A repository folder's worktrees, each over its sessions; the rows are the sidebar's own. */
-  const renderWorktrees = (
-    machine: SidebarFolderView,
-    directory: SidebarDirectoryView,
-    overrideWorktrees?: SidebarWorktreeView[],
-  ): React.JSX.Element => (
-    <WorktreeRows
-      language={language}
-      repo={overrideWorktrees ? { ...directory.worktrees!, worktrees: overrideWorktrees } : directory.worktrees!}
-      hideMainCheckout={overrideWorktrees ? false : viewSettings.hideMainCheckout}
-      swipe={swipe}
-      onDelete={worktreeTools ? (worktree) => requestWorktreeDelete({ hostId: worktree.hostId, repo: worktree.repo, path: worktree.entry.path, label: worktreeLabel(worktree.entry, worktree.details) }) : undefined}
-      worktreeParents={projects.worktreeParents}
-      workspaceStatuses={projects.workspaceStatuses?.length ? projects.workspaceStatuses : defaultWorkspaceStatuses}
-      isOpen={isOpen}
-      onToggle={toggleFolder}
-      {...(viewTarget ? { viewTarget } : {})}
-      {...(chats?.activeId ? { activeChatId: chats.activeId } : {})}
-      unread={unreadCompletedSessionIds}
-      waitingKeys={waitingKeys}
-      renderItems={(sessions, list, path) => renderItems(sessions, list, machine, path)}
-      onNewSession={(worktree) => {
-        if (worktree.sleeping) wakeWorktree(worktree.key);
-        onNewSession({ hostId: worktree.hostId, directory: worktree.entry.path, fromWorktree: true });
-      }}
-      onMenu={(worktree, x, y) => openMenu({ kind: "worktree", id: worktree.key, x, y })}
-      onWake={(worktree) => wakeWorktree(worktree.key)}
-      worktreeVms={worktreeVms}
-      onReorderWorktrees={overrideWorktrees || (viewSettings.sortBy && viewSettings.sortBy !== "manual") ? undefined : (orderedKeys, movedKeys) => {
-        if (orderedKeys.length < 2) return;
-        const moved = movedKeys?.length ? movedKeys : orderedKeys;
-        commitProjects((current) => {
-          const existingRanks = new Map<string, number>();
-          for (const [key, rank] of Object.entries(current.worktreeManualOrders ?? {})) {
-            existingRanks.set(key, rank);
-          }
-          const updates = buildSparseManualOrderUpdates({
-            orderedIds: orderedKeys,
-            movedIds: moved,
-            rankByWorktreeId: existingRanks,
-            allWorktreeIds: orderedKeys,
-            now: Date.now(),
-          });
-          if (updates.size === 0) return current;
-          const manualOrderByKey = new Map<string, number>();
-          for (const [key, update] of updates) {
-            manualOrderByKey.set(key, update.manualOrder);
-          }
-          return applyWorkspaceBoardMetaUpdates(current, { manualOrderByKey });
-        });
-      }}
-    />
-  );
 
   /** A deleted worktree: read its host again, and forget it where the sidebar kept it. */
   const worktreeDeleted = (target: WorktreeDeleteTarget): void => {
@@ -2176,14 +1474,14 @@ export function SessionHub({
           onOpenParentPicker: () => setWorktreeDialog({ kind: "parent", worktree, eligibleParents }),
           onOpenParent: () => {
             if (!validParent) return;
-            if (!isOpen(validParent.key)) toggleFolder(validParent.key);
-            if (validParent.sessions[0]) {
-              pickedInSidebar.current = validParent.sessions[0].id;
-              onSelectSession(validParent.sessions[0]);
+            if (!isOpen(directory.key)) toggleFolder(directory.key);
+            if (validParent.sessions[0]) selectProjectSession(validParent.sessions[0]);
+            else if (validParent.chats[0]) selectProjectChat(validParent.chats[0]);
+            else {
+              openMenu({ kind: "worktree", id: validParent.key, x: menu?.x ?? 8, y: menu?.y ?? 8 });
+              return;
             }
-            window.setTimeout(() => {
-              document.querySelector<HTMLElement>(`[data-worktree-key="${CSS.escape(validParent.key)}"]`)?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-            }, 0);
+            scrollToSelection();
           },
           onRemoveParentLink: () => commitProjects((current) => setWorktreeParent(current, worktree.key, undefined)),
           onCreateProjectGroup: () => setWorktreeDialog({
@@ -2198,6 +1496,15 @@ export function SessionHub({
     );
   };
 
+  // Flat rows have no separate machine or occupied checkout row. Keep those menus reachable here.
+  const relatedMenu = (kind: "folder" | "worktree", id: string, name: string): ReactNode => menu && (
+    <button type="button" role="menuitem" key={id} onClick={() => openMenu({ kind, id, x: menu.x, y: menu.y })}>
+      {kind === "folder" ? t.folderMenu : t.worktreeMenu} · {name} →
+    </button>
+  );
+  const checkoutActions = (tree?: SidebarWorktreeView): ReactNode =>
+    tree ? relatedMenu("worktree", tree.key, worktreeLabel(tree.entry, tree.details)) : null;
+
   /** 移到「…」 for each folder the user made that the item is not in, and 移回 its machine's folder. */
   const moveItems = (item: string, hostId: string): ReactNode => {
     const currentKey = keyByItem.get(item);
@@ -2205,9 +1512,10 @@ export function SessionHub({
       setMenu(undefined);
       onProjectsChange(next);
     };
-    const targets = folders.filter((folder) => folder.kind === "user" && folder.key !== currentKey);
+    const targets = baseFolders.filter((folder) => folder.kind === "user" && folder.key !== currentKey);
     const home = folderByKey.get(hostFolderKey(hostId));
-    const filed = currentKey !== undefined && folderByKey.get(currentKey)?.kind === "user";
+    const currentFolder = currentKey ? folderByKey.get(currentKey) : undefined;
+    const filed = currentFolder?.kind === "user";
     if (!targets.length && !filed) return null;
     return (
       <>
@@ -2215,6 +1523,7 @@ export function SessionHub({
         {targets.slice(0, 12).map((folder) => (
           <button key={folder.key} type="button" role="menuitem" onClick={run(fileItem(projects, item, folder.id))}>{t.moveTo(folder.name)}</button>
         ))}
+        {filed ? relatedMenu("folder", currentFolder.key, currentFolder.name) : null}
         {filed && home ? <button type="button" role="menuitem" onClick={run(fileItem(projects, item))}>{t.moveBack(home.name)}</button> : null}
       </>
     );
@@ -2240,14 +1549,30 @@ export function SessionHub({
     if (!scope || !container) return null;
     const keys = containerOrder(scope);
     return reorderMenu(keys, typedItem(item), (peer, edge) => {
-      const targetItem = peer.startsWith("session:") ? peer.slice(8) : peer;
-      dropItem(container.folder, { kind: "item", item, hostId, ...(session ? { session } : {}) }, { item: targetItem, edge });
+      const order = moveKey(keys, typedItem(item), peer, edge);
+      commitProjects((current) => ({
+        ...current,
+        directoryOrders: {
+          ...current.directoryOrders,
+          [hostId]: current.directoryOrders?.[hostId] ?? container.folder.directories.map((directory) => directory.path),
+        },
+        sessionOrders: { ...current.sessionOrders, [scope]: order },
+      }));
+      if (session && reorderable(session)) {
+        const after = order.slice(order.indexOf(typedItem(item)) + 1).find((key) => key.startsWith("session:"));
+        onMoveSession(session.id, after?.slice(8));
+      }
     });
   };
-  const folderReorderMenu = (folder: SidebarFolderView): ReactNode => reorderMenu(
-    folders.filter((peer) => peer.kind === folder.kind).map((peer) => peer.key), folder.key,
-    (key, edge) => dropFolder(folderByKey.get(key)!, { kind: "folder", key: folder.key, folderKind: folder.kind, id: folder.id }, edge),
-  );
+  const folderReorderMenu = (folder: SidebarFolderView): ReactNode => {
+    const ids = baseFolders.filter((peer) => peer.kind === folder.kind).map((peer) => peer.id);
+    return reorderMenu(ids, folder.id, (peer, edge) => {
+      const order = moveKey(ids, folder.id, peer, edge);
+      const before = order[order.indexOf(folder.id) + 1];
+      if (folder.kind === "user") onProjectsChange(moveFolder(projects, folder.id, before));
+      else onMoveHost(folder.id, before);
+    });
+  };
 
   const menuContent = ((): ReactNode => {
     if (!menu) return null;
@@ -2273,6 +1598,7 @@ export function SessionHub({
             ? <button type="button" role="menuitem" onClick={run(() => chats.onShare?.(chat))}>{t.shareChat}</button> : null}
           {running ? <button type="button" role="menuitem" title={t.endChatHint} onClick={run(() => chats.onEnd(chat))}>{t.endChat}</button> : null}
           <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteChatHint} onClick={run(() => chats.onDelete(chat))}>{t.deleteChat}</button>
+          {checkoutActions(chatWorktreeById.get(chat.id))}
           {itemReorderMenu(chatItem(chat.id), chat.hostId)}
           {moveItems(chatItem(chat.id), chat.hostId)}
         </>
@@ -2313,6 +1639,7 @@ export function SessionHub({
               {t.deleteOwningWorktree}
             </button>
           ) : null}
+          {checkoutActions(owningWorktree)}
           {paneParents[session.id] ? null : <>{itemReorderMenu(session.id, session.hostId, session)}{moveItems(session.id, session.hostId)}</>}
         </>
       );
@@ -2384,65 +1711,126 @@ export function SessionHub({
           {onHandToBot && directory.sessions.length ? (
             <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: projectName({ host: found.folder.host!.host, directory: directory.path }, t.unknownDirectory), sessions: directory.sessions }))}>{t.handToBot}</button>
           ) : null}
+          {directory.worktrees?.worktrees.filter((tree) => tree.entry.main || tree.sleeping).map(checkoutActions)}
+          {!viewSettings.hideHiddenWorktreesSection && directory.worktrees?.hidden.length ? (
+            <HiddenWorktrees language={language} hidden={directory.worktrees.hidden}
+              onShow={(entry) => commitProjects((current) => setWorktreeShown(current, hostId, entry.path, true))} />
+          ) : null}
+          <hr />
+          {relatedMenu("folder", found.folder.key, found.folder.name)}
         </>
       );
     }
     const folder = folderByKey.get(menu.id);
     if (!folder) return null;
+    if (menu.renaming) {
+      return <InlineTextEdit className="sidebar-folder__rename" label={t.folderName} value={folder.name}
+        onSave={(name) => renameTo(folder, name)} onCancel={() => setMenu(undefined)} />;
+    }
     if (folder.kind === "user") {
       return (
         <>
           {folderReorderMenu(folder)}
           <button type="button" role="menuitem" onClick={run(() => onNewSession({ folderId: folder.id }))}>{t.newSessionHere}</button>
-          <button type="button" role="menuitem" onClick={run(() => setRenaming(folder.key))}>{t.renameFolder}</button>
+          <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameFolder}</button>
           {onHandToBot && folder.sessions.length ? <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: folder.name, sessions: folder.sessions }))}>{t.handToBot}</button> : null}
           <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteFolderHint} onClick={run(() => onProjectsChange(deleteFolder(projects, folder.id)))}>{t.deleteFolder}</button>
         </>
       );
     }
-    const host = folder.host!.host;
+    const snapshot = folder.host!;
+    const host = snapshot.host;
+    const answer = listed[host.id];
+    const unattached = answer?.connectionKey === hostConnectionKey(host)
+      ? answer.sessions.filter((info) => !listedInHub(snapshot.sessions, host.id, info)) : [];
     return (
       <>
         {folderReorderMenu(folder)}
         <button type="button" role="menuitem" onClick={run(() => onNewSession({ hostId: host.id }))}>{t.newSessionHere}</button>
-        <button type="button" role="menuitem" onClick={run(() => setRenaming(folder.key))}>{t.renameFolder}</button>
+        <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameFolder}</button>
         {host.autoConnect === false
           ? <button type="button" role="menuitem" onClick={run(() => onConnectHost(host))}>{t.connectHost}</button>
           : <button type="button" role="menuitem" onClick={run(() => onSyncHost(host.id))}>{t.sync}</button>}
         {onCleanupWorktrees ? <button type="button" role="menuitem" onClick={run(() => onCleanupWorktrees({ hostId: host.id }))}>{t.cleanupWorktrees}</button> : null}
         {onHandToBot && folder.sessions.length ? <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: folder.name, sessions: folder.sessions }))}>{t.handToBot}</button> : null}
+        {renderUnattached(snapshot, unattached, folder.key)}
       </>
     );
   })();
+
+  const filteredHosts = filteredHostIds?.map((id) => hostById.get(id)?.host.displayName ?? id) ?? [];
+  const projectsTitle = filteredHosts.length
+    ? `${t.workspaces} · ${filteredHosts[0]}${filteredHosts.length > 1 ? ` +${filteredHosts.length - 1}` : ""}`
+    : t.workspaces;
 
   return (
     <section className="session-hub" aria-label={t.sidebar}>
       <header className="session-hub__header">
         <div className="session-hub__titlebar">
-          <p className="session-hub__brand">
-            <AppMark />
-            ELO
-            {development ? <span className="eyebrow__dev">Dev</span> : null}
-          </p>
-          <button
-            type="button"
-            className="session-hub__header-button session-hub__search"
-            aria-label={t.search}
-            aria-keyshortcuts="Meta+K"
-            title={`${t.search}（⌘K）`}
-            onClick={onSearch}
-          >
-            <SearchIcon size={15} />
-          </button>
-          {sidebarVisible && onCollapseSidebar ? (
-            <button ref={collapseSidebarRef} type="button" className="session-hub__header-button session-hub__collapse" aria-label={t.hideSidebar} title={t.hideSidebar} onClick={onCollapseSidebar}>
-              <PanelLeftIcon size={17} />
+          <div className="session-hub__titlebar-left">
+            {sidebarVisible && onCollapseSidebar ? (
+              <button
+                ref={collapseSidebarRef}
+                type="button"
+                className="session-hub__header-button session-hub__collapse"
+                aria-label={t.hideSidebar}
+                title={t.hideSidebar}
+                onClick={onCollapseSidebar}
+              >
+                <PanelLeftIcon size={16} />
+              </button>
+            ) : null}
+            <div className="session-hub__history-nav">
+              <button
+                type="button"
+                className="session-hub__history-btn"
+                title={t.back}
+                disabled={canGoBack === false}
+                onClick={() => (onHistoryBack ? onHistoryBack() : window.history.back())}
+              >
+                <HistoryBackIcon size={13} />
+              </button>
+              <button
+                type="button"
+                className="session-hub__history-btn"
+                title={t.forward}
+                disabled={canGoForward === false}
+                onClick={() => (onHistoryForward ? onHistoryForward() : window.history.forward())}
+              >
+                <HistoryForwardIcon size={13} />
+              </button>
+            </div>
+          </div>
+          <div className="mode-switch-pill" role="tablist" aria-label={t.modeSwitch}>
+            <button
+              type="button"
+              className={`mode-switch-pill__btn${activeMode === "chat" ? " mode-switch-pill__btn--active" : ""}`}
+              role="tab"
+              aria-selected={activeMode === "chat"}
+              aria-label="Chat"
+              title="Chat (⌘1)"
+              onClick={() => onChangeAppMode?.("chat")}
+            >
+              <ChatModeIcon size={14} />
             </button>
-          ) : null}
+            <button
+              type="button"
+              className={`mode-switch-pill__btn${activeMode === "work" ? " mode-switch-pill__btn--active" : ""}`}
+              role="tab"
+              aria-selected={activeMode === "work"}
+              aria-label="Work"
+              title="Work (⌘2)"
+              onClick={() => onChangeAppMode?.("work")}
+            >
+              <WorkModeIcon size={14} />
+              {activeMode === "chat" && (workAttentionBadge ?? needsCount > 0)
+                ? <span className="mode-switch-pill__badge" aria-hidden="true" /> : null}
+            </button>
+          </div>
         </div>
       </header>
 
-      {activityOpen && sidebarVisible ? (
+      {showActivity ? (
         <ActivityPanel
           language={language}
           threads={activityThreads}
@@ -2453,11 +1841,13 @@ export function SessionHub({
           onClose={closeActivity}
           onAcknowledgeSession={onAcknowledgeSession}
           onOpenSession={(session) => {
-            // Opened from the feed: the hidden folders do not jump to it.
+            setWorkSubMode("projects");
+            // Opening from the feed leaves the inbox in place.
             pickedInSidebar.current = session.id;
             onSelectSession(session);
           }}
           onOpenChat={chats ? (chat) => {
+            setWorkSubMode("projects");
             const open = chat.status === "waiting" ? chats.onOpenPrompt ?? chats.onSelect : chats.onSelect;
             open(chat);
           } : undefined}
@@ -2467,114 +1857,233 @@ export function SessionHub({
           onOpenAiSummarySettings={() => onOpenSettings("models")}
           onAccessChanged={access.refresh}
         />
-      ) : null}
-      <div className="session-hub__list" ref={scrollRef} hidden={activityOpen}>
-        <div className="glide glide--sidebar" ref={glideRef} aria-hidden="true" />
-        {dailyChatSection}
-        {bots ? (
-          <section className={`sidebar-section sidebar-section--bots${botsCollapsed ? " sidebar-section--collapsed" : ""}`} aria-label={t.bots}>
-            <div className="sidebar-section__header">
-              <button
-                type="button"
-                className="sidebar-section__toggle"
-                aria-expanded={!botsCollapsed}
-                title={botsCollapsed ? t.expand : t.collapse}
-                onClick={() => setBotsCollapsed(!botsCollapsed)}
-              >
-                <span className="sidebar-section__title">{t.bots}</span>
-                <span className="sidebar-section__count">{bots.count}</span>
-                <ChevronIcon open={!botsCollapsed} size={12} />
-                {botsCollapsed && bots.current ? <span className="sidebar-section__current">· {bots.current}</span> : null}
-              </button>
-              <div className="sidebar-section__actions" ref={bots.actionsRef} />
-            </div>
-            <div className="sidebar-section__body" hidden={botsCollapsed}>
-              <div className="sidebar-section__bots" ref={bots.listRef} />
-            </div>
-          </section>
-        ) : null}
-        <section className={`sidebar-section sidebar-section--sessions${bots ? " sidebar-section--after-bots" : ""}${sessionsCollapsed ? " sidebar-section--collapsed" : ""}`} aria-label={t.projects}>
-          <div className="sidebar-list-header">
-            <button
-              type="button"
-              className="sidebar-list-header__toggle"
-              aria-expanded={!sessionsCollapsed}
-              title={sessionsCollapsed ? t.expand : t.collapse}
-              onClick={() => setSessionsCollapsed(!sessionsCollapsed)}
-            >
-              <span className="sidebar-list-header__title">{t.projects}</span>
-              <ChevronIcon open={!sessionsCollapsed} size={12} />
-            </button>
-            <span className="sidebar-list-header__spacer" />
-            {sidebarVisible ? <SidebarViewSettingsPopover language={language} value={viewSettings} hosts={hosts.map((snapshot) => snapshot.host)}
-              projects={folders.flatMap((folder) => folder.host ? folder.directories.map((directory) => ({ key: directory.key, label: `${directoryLabel(directory, folder.host!.host)} · ${folder.name}`, detail: directory.path })) : [])}
-              onChange={(sidebarViewSettings) => commitProjects((current) => {
-                const { sidebarViewSettings: _old, ...rest } = current;
-                return Object.keys(sidebarViewSettings).length ? { ...rest, sidebarViewSettings } : rest;
-              })} /> : null}
-            <span className="sidebar-popover-anchor">
-              <button
-                ref={bellRef}
-                data-no-tooltip={needsCount > 0 ? "true" : undefined}
-                type="button"
-                className={`sidebar-icon-button${activityOpen ? " sidebar-icon-button--on" : ""}`}
-                aria-label={needsCount ? `${t.openActivity}（${needsCount}）` : t.openActivity}
-                aria-pressed={activityOpen}
-                title={needsCount ? undefined : t.attentionHint}
-                onClick={() => {
-                  setMenu(undefined);
-                  setActivityOpen(true);
-                }}
-              >
-                <InboxIcon size={15} />
-                {needsCount ? <span className="sidebar-bell-count" aria-hidden="true">{needsCount > 99 ? "99+" : needsCount}</span> : null}
-              </button>
-              {sidebarVisible ? <NeedsYouHoverCard language={language} entries={activity.threads
-                .filter((thread) => !thread.settled && (thread.status === "waiting" || thread.unread || thread.bell))
-                .map((thread) => ({
-                  key: thread.key,
-                  kind: thread.row?.kind ?? "session" as const,
-                  approval: thread.approval,
-                  title: thread.title,
-                  detail: thread.row?.detail ?? thread.detail,
-                }))} /> : null}
-            </span>
-            <button type="button" className="sidebar-icon-button" aria-label={t.reveal} title={t.reveal} onClick={revealCurrent}>
-              <TargetIcon size={15} />
-            </button>
-            <button type="button" className="sidebar-icon-button" aria-label={t.addFolder} title={t.addFolder} onClick={addFolder}>
-              <FolderPlusIcon size={15} />
-            </button>
-            <button type="button" className="sidebar-icon-button" aria-label={t.newSession} title={t.newSession} onClick={() => onNewSession()}>
-              <PlusIcon size={15} />
-            </button>
-          </div>
-          <div className="sidebar-section__body" hidden={sessionsCollapsed}>
-            {projectGrouping ? (
-              visibleFolders.length === 0 ? <p className="sidebar-empty sidebar-empty--list">{t.noFolders}</p> : visibleFolders.map(renderFolder)
-            ) : <>
-              {visibleFolders.filter((folder) => folder.kind === "user").map(renderFolder)}
-              {viewGroups.length === 0 && visibleFolders.filter((folder) => folder.kind === "user").length === 0 ? (
-                <p className="sidebar-empty sidebar-empty--list">{language === "zh-CN" ? "没有符合筛选条件的项目" : "No matching workspaces"}</p>
+      ) : (
+        <div className="session-hub__list" key={activeMode === "chat" ? "chat" : workSubMode} ref={scrollRef}>
+          {activeMode === "chat" ? (
+            <>
+              <div className="sidebar-nav-list">
+                <SidebarBrandRow />
+                <SidebarNavItem label={t.newChat} icon={<PlusIcon size={16} />} primary active={chatActions?.draftActive}
+                  onClick={() => chatActions?.onNewChat()} />
+                <SidebarNavItem label={t.search} icon={<SearchIcon size={16} />} shortcut="⌘K" onClick={() => onSearch()} />
+                <SidebarNavItem label={t.plugins} icon={<PuzzleIcon size={16} />} active={chatActions?.pluginsActive}
+                  onClick={() => chatActions?.onOpenPlugins()} />
+              </div>
+              {dailyChatSection}
+            </>
+          ) : workSubMode === "bots" ? (
+            <div className="sidebar-bots-subview">
+              <SidebarNavItem label={t.backToWorkspace} onClick={() => {
+                setWorkSubMode("projects");
+                onBackFromBots?.();
+              }} />
+              {onOpenAutopilot ? (
+                <section
+                  className="sidebar-bots-subview__section sidebar-bots-subview__section--autopilot"
+                  aria-label="Autopilot"
+                >
+                  <div className="sidebar-bots-subview__header">
+                    <button
+                      type="button"
+                      className={`sidebar-bots-subview__title${autopilotActive ? " sidebar-bots-subview__title--active" : ""}`}
+                      aria-current={autopilotActive ? "page" : undefined}
+                      aria-expanded={autopilotExpanded}
+                      onClick={() => {
+                        setAutopilotExpanded((open) => !open);
+                        onOpenAutopilot();
+                      }}
+                    >
+                      <AutopilotIcon size={16} />
+                      <span>Autopilot</span>
+                      <ChevronIcon size={12} open={autopilotExpanded} className="sidebar-bots-subview__chevron" />
+                      {autopilotBadge > 0 ? <span className="sidebar-nav-item__dot" aria-hidden="true" /> : null}
+                    </button>
+                    <div className="sidebar-bots-subview__actions">
+                      <button
+                        type="button"
+                        className="sidebar-icon-button"
+                        aria-label={t.newAutopilotTask}
+                        title={t.newAutopilotTask}
+                        onClick={() => {
+                          setAutopilotExpanded(true);
+                          (onCreateAutopilotTask ?? onOpenAutopilot)();
+                        }}
+                      >
+                        <PlusIcon size={15} />
+                      </button>
+                    </div>
+                  </div>
+                  {autopilotExpanded ? (
+                    <div className="sidebar-section__autopilot">
+                      {autopilotRuns.length === 0 ? (
+                        <p className="sidebar-autopilot-empty">{t.noAutopilotTasks}</p>
+                      ) : (
+                        autopilotRuns.map((run) => {
+                          const active = autopilotActive && activeAutopilotRunId === run.id;
+                          return (
+                            <button
+                              key={run.id}
+                              type="button"
+                              className={`sidebar-autopilot-item${active ? " sidebar-autopilot-item--active" : ""}`}
+                              aria-current={active ? "true" : undefined}
+                              title={run.projectName ? `${run.projectName} · ${run.title}` : run.title}
+                              onClick={() => (onSelectAutopilotRun ? onSelectAutopilotRun(run.id) : onOpenAutopilot())}
+                            >
+                              <span className="sidebar-autopilot-item__dot" data-tone={run.tone} aria-hidden="true" />
+                              <span className="sidebar-autopilot-item__title">{run.title}</span>
+                              <span className="sidebar-autopilot-item__state">{run.stateLabel}</span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  ) : null}
+                </section>
               ) : null}
-              {viewGroups.map((group) => {
-                const visual = group.status ? getWorkspaceStatusVisual(group.status) : undefined;
-                const open = !collapsedStatuses.has(group.key);
-                return <section key={group.key} className="sidebar-status-group">
-                  {group.status ? <button type="button" className="sidebar-status-group__header" style={{ color: visual?.color.accent }} aria-expanded={open} onClick={() => setCollapsedStatuses((current) => { const next = new Set(current); if (next.has(group.key)) next.delete(group.key); else next.add(group.key); return next; })}>
-                    <ChevronIcon open={open} size={11} /><WorkspaceStatusIcon iconId={group.status.icon} size={13} />{worktreeStatusLabel(group.status.id, language, projects.workspaceStatuses?.length ? projects.workspaceStatuses : defaultWorkspaceStatuses)}<span>{group.entries.length}</span>
-                  </button> : null}
-                  {open ? group.entries.map((entry) => entry.worktree
-                    ? <div key={entry.key}>{renderWorktrees(entry.machine, { ...entry.directory, worktrees: { path: entry.directory.path, worktrees: [entry.worktree], hidden: [] } })}</div>
-                    : renderDirectory(entry.machine, entry.directory, [])) : null}
-                </section>;
-              })}
-            </>}
-          </div>
-        </section>
-      </div>
+              <section className="sidebar-bots-subview__section sidebar-bots-subview__section--bot" aria-label="Bot">
+                <div className="sidebar-bots-subview__header">
+                  <button
+                    type="button"
+                    className={`sidebar-bots-subview__title${botTitleActive ? " sidebar-bots-subview__title--active" : ""}`}
+                    aria-current={botTitleActive ? "page" : undefined}
+                    onClick={() => onOpenBots?.()}
+                  >
+                    <BotCompanionIcon size={16} />
+                    <span>Bot</span>
+                  </button>
+                  <div className="sidebar-bots-subview__actions">
+                    <div className="sidebar-section__actions" ref={bots?.actionsRef} />
+                  </div>
+                </div>
+                <div className="sidebar-section__bots" ref={bots?.listRef} />
+              </section>
+            </div>
+          ) : (
+            <>
+              <div className="sidebar-nav-list" style={{ position: "sticky", top: 0, zIndex: 1, background: "var(--elo-sidebar, var(--mac-sidebar))" }}>
+                <SidebarBrandRow />
+                <SidebarNavItem label={t.newTask} icon={<PlusIcon size={16} />} primary active={newSessionActive}
+                  testId="titlebar-new-session" onClick={() => onNewSession()} />
+                <SidebarNavItem label={t.search} icon={<SearchIcon size={16} />} shortcut="⌘K" onClick={onSearch} />
+                <SidebarNavItem label={t.board} icon={<WorktreeBoardIcon size={16} />} shortcut="⇧⌘B"
+                  testId="titlebar-workspace-board" active={boardOpen} onClick={() => onToggleBoard?.()} />
+                {bots || onOpenBots || onOpenAutopilot ? (
+                  <SidebarNavItem label="Bot" icon={<BotCompanionIcon size={16} />}
+                    dot={botNeedRows.length + autopilotBadge > 0}
+                    onClick={() => {
+                      setWorkSubMode("bots");
+                      onOpenBots?.();
+                    }} />
+                ) : null}
+              </div>
+              <div className="sidebar-workspaces-head">
+                <span className="sidebar-workspaces-head__title" title={filteredHosts.join(", ") || undefined}>
+                  {projectsTitle}
+                </span>
+                <div className="sidebar-workspaces-head__actions">
+                  {sidebarVisible ? (
+                    <SidebarViewSettingsPopover
+                      language={language}
+                      value={viewSettings}
+                      hosts={hosts.map((snapshot) => snapshot.host)}
+                      projects={folders.flatMap((folder) => folder.host ? folder.directories.map((directory) => ({
+                        key: directory.key,
+                        label: `${directoryLabel(directory, folder.host!.host)} · ${folder.name}`,
+                        detail: directory.path,
+                      })) : [])}
+                      onChange={(sidebarViewSettings) => commitProjects((current) => {
+                        const { sidebarViewSettings: _old, ...rest } = current;
+                        return Object.keys(sidebarViewSettings).length ? { ...rest, sidebarViewSettings } : rest;
+                      })}
+                    />
+                  ) : null}
+                  <span className="sidebar-popover-anchor">
+                    <button
+                      ref={bellRef}
+                      data-no-tooltip={needsCount > 0 ? "true" : undefined}
+                      type="button"
+                      className="sidebar-icon-button"
+                      aria-label={needsCount ? `${t.openActivity}（${needsCount}）` : t.openActivity}
+                      aria-pressed={activityOpen}
+                      title={needsCount ? undefined : t.attentionHint}
+                      onClick={() => {
+                        setMenu(undefined);
+                        setActivityOpen(true);
+                      }}
+                    >
+                      <InboxIcon size={15} />
+                      {needsCount > 0 ? (
+                        <span className="sidebar-bell-count" aria-hidden="true">{needsCount > 99 ? "99+" : needsCount}</span>
+                      ) : null}
+                    </button>
+                    {sidebarVisible ? <NeedsYouHoverCard language={language} entries={activityThreads
+                      .filter((thread) => !thread.settled && (thread.status === "waiting" || thread.unread || thread.bell))
+                      .map((thread) => ({
+                        key: thread.key,
+                        kind: thread.row?.kind ?? "session" as const,
+                        approval: thread.approval,
+                        title: thread.title,
+                        detail: thread.row?.detail ?? thread.detail,
+                      }))} /> : null}
+                  </span>
+                  <button
+                    ref={addBtnRef}
+                    type="button"
+                    className={`sidebar-icon-button${addMenuOpen ? " sidebar-icon-button--on" : ""}`}
+                    aria-label={t.addProjectOrTask}
+                    title={t.addProjectOrTask}
+                    aria-haspopup="menu"
+                    aria-controls={addMenuOpen ? addMenuId : undefined}
+                    aria-expanded={addMenuOpen}
+                    onClick={() => {
+                      setMenu(undefined);
+                      setAddMenuOpen((open) => !open);
+                    }}
+                  >
+                    <PlusIcon size={15} />
+                  </button>
+                </div>
+              </div>
+              <section aria-label={t.projects}>
+                <FlatProjectList
+                  groups={flatGroups}
+                  language={language}
+                  selectedSessionId={selectedProjectSessionId}
+                  activeChatId={activeProjectChatId}
+                  isGroupCollapsed={projects === noProjects ? undefined : (key) => !isOpen(key)}
+                  onToggleGroup={toggleFolder}
+                  onNewSession={onNewSession}
+                  onSelectSession={selectProjectSession}
+                  onSelectChat={selectProjectChat}
+                  onDirectoryMenu={(id, x, y) => openMenu({ kind: "directory", id, x, y })}
+                  onSessionMenu={(id, x, y) => openMenu({ kind: "session", id, x, y })}
+                  onChatMenu={(id, x, y) => openMenu({ kind: "chat", id, x, y })}
+                  onWorktreeMenu={(id, x, y) => openMenu({ kind: "worktree", id, x, y })}
+                />
+              </section>
+            </>
+          )}
+        </div>
+      )}
 
-      {sidebarVisible && createPortal(<Presence open={Boolean(menu && menuContent)}>
+      {addMenuOpen && sidebarVisible && showProjects && createPortal(
+        <div
+          id={addMenuId}
+          ref={addMenuRef}
+          className="workspace-add-menu"
+          role="menu"
+          aria-label={t.addProjectOrTask}
+          style={{ maxHeight: "calc(100vh - 16px)", overflowY: "auto" }}
+        >
+          {addMenuItem(<FolderOpenIcon size={15} />, t.addLocalFolder, onAddLocalFolder ?? onNewSession)}
+          {addMenuItem(<PlusIcon size={15} />, t.newTask, onNewSession)}
+          {addMenuItem(<FolderPlusIcon size={15} />, t.addFolderGroup, addFolder)}
+          <hr className="workspace-add-menu__sep" />
+          {addMenuItem(<ServerIcon size={15} />, t.addHost, onAddHost ?? (() => onOpenSettings("hosts")))}
+        </div>,
+        document.body,
+      )}
+      {sidebarVisible && showProjects && createPortal(<Presence open={Boolean(menu && menuContent)}>
         {menu && menuContent ? (
           <div
             ref={contextMenuRef}
@@ -2634,7 +2143,7 @@ export function SessionHub({
           onCreate={(name) => {
             const id = newFolderId();
             commitProjects((current) => setProjectGroup(createFolder(current, id, name), worktreeDialog.repoKey, id));
-            setSessionsCollapsed(false);
+            setWorkSubMode("projects");
           }}
           onClose={() => setWorktreeDialog(undefined)}
         />
@@ -2662,24 +2171,7 @@ export function SessionHub({
           </span>
         </button>
       ) : null}
+      {footer}
     </section>
-  );
-}
-
-/** The ELO app icon (build/icon.svg) reduced to what reads cleanly at 16px: the dark tile and sliced luminous ring. */
-function AppMark(): React.JSX.Element {
-  return (
-    <svg className="app-mark" aria-hidden="true" viewBox="0 0 1024 1024">
-      <defs>
-        <linearGradient id="elo-mark-ring" x1="0.12" y1="0.10" x2="0.88" y2="0.90">
-          <stop offset="0%" stopColor="#ffffff" />
-          <stop offset="45%" stopColor="#8b7dff" />
-          <stop offset="100%" stopColor="#28d7f5" />
-        </linearGradient>
-      </defs>
-      <rect x="44" y="44" width="936" height="936" rx="224" fill="#0b0c18" stroke="#ffffff" strokeWidth="24" strokeOpacity="0.18" />
-      <circle cx="512" cy="512" r="244" fill="none" stroke="url(#elo-mark-ring)" strokeWidth="148" />
-      <line x1="210" y1="776" x2="814" y2="248" stroke="#0b0c18" strokeWidth="64" />
-    </svg>
   );
 }
