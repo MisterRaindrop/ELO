@@ -300,13 +300,12 @@ jobs:
       - name: Build the app
         run: npm run build:app
 
-      - name: Install tmux (macOS)
+      - name: Run macOS model, isolation, and E2E script suites
         if: matrix.os == 'macos-15'
-        run: if ! command -v tmux >/dev/null; then brew install tmux; fi
-
-      - name: Run unit tests (macOS)
-        if: matrix.os == 'macos-15'
-        run: npx --no-install vitest run --configLoader runner
+        run: |
+          npm run test:models
+          npm run test:e2e-scripts
+          npx --no-install vitest run --configLoader runner src/main/moshi-home.test.ts
 
   test:
     if: github.event_name == 'pull_request' || !github.event.deleted
