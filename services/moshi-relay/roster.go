@@ -68,6 +68,7 @@ func (u *uplink) readSpace(w http.ResponseWriter, r *http.Request, token string)
 // Finish all network reads before acquiring the membership gate or SQLite
 // write lock. The original signed JSON is also the representation we store.
 func readRequest(w http.ResponseWriter, r *http.Request, limit int64) []byte {
+	defer boundBody(w, r)()
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
 		fail(w, 413, "request_too_large")

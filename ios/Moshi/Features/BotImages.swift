@@ -5,12 +5,18 @@ import SwiftUI
 /// Serializing ImageIO here also bounds peak decode work when a page of photos appears.
 actor ChatImageDecoder {
     static let shared = ChatImageDecoder()
-    private let thumbnails = NSCache<NSString, UIImage>()
+    // NSCache supports concurrent access. The memory warning must release cached
+    // images immediately, even if this actor is busy decoding a large original.
+    private final class Thumbnails: @unchecked Sendable {
+        let cache = NSCache<NSString, UIImage>()
+    }
+    private nonisolated let thumbnails = Thumbnails()
+    nonisolated func clearThumbnails() { thumbnails.cache.removeAllObjects() }
     static let previewPixels = 2048
 
     init() {
-        thumbnails.countLimit = 96
-        thumbnails.totalCostLimit = 24 * 1024 * 1024
+        thumbnails.cache.countLimit = 96
+        thumbnails.cache.totalCostLimit = 24 * 1024 * 1024
     }
 
     nonisolated static func decode(_ bytes: Data, pixels: Int) -> UIImage? {
@@ -50,10 +56,10 @@ actor ChatImageDecoder {
     /// Nil requests the full-screen preview. Its lifetime is limited to the presented view.
     private func image(key: String, pixels: Int?, data: () -> Data?) -> UIImage? {
         let cacheKey = pixels.map { "\($0):\(key)" as NSString }
-        if let cacheKey, let hit = thumbnails.object(forKey: cacheKey) { return hit }
+        if let cacheKey, let hit = thumbnails.cache.object(forKey: cacheKey) { return hit }
         guard let data = data(), let image = Self.decode(data, pixels: pixels ?? Self.previewPixels) else { return nil }
         if let cacheKey, let cg = image.cgImage {
-            thumbnails.setObject(image, forKey: cacheKey, cost: cg.bytesPerRow * cg.height + 2 * cacheKey.length)
+            thumbnails.cache.setObject(image, forKey: cacheKey, cost: cg.bytesPerRow * cg.height + 2 * cacheKey.length)
         }
         return image
     }
@@ -71,6 +77,12 @@ actor ChatImageDecoder {
 
     private let originals = NSCache<NSString, NSData>()
     private var pending: [Key: Task<Data?, Never>] = [:]
+    private var generation = 0
+
+    func clearOriginals() {
+        generation &+= 1
+        originals.removeAllObjects()
+    }
 
     init() {
         originals.countLimit = 32
@@ -82,6 +94,7 @@ actor ChatImageDecoder {
     }
 
     func image(for key: Key, pixels: Int?, load: @escaping @MainActor () async -> String?) async -> UIImage? {
+        let requestGeneration = generation
         let decoder = ChatImageDecoder.shared
         if let pixels, let hit = await decoder.botImage(key: key.identifier, pixels: pixels) { return hit }
         guard !Task.isCancelled else { return nil }
@@ -98,7 +111,7 @@ actor ChatImageDecoder {
             pending[key] = task
             data = await task.value
             pending[key] = nil
-            if let data { store(data, for: key) }
+            if let data, requestGeneration == generation { store(data, for: key) }
         }
         guard !Task.isCancelled, let data else { return nil }
         return await decoder.botImage(key: key.identifier, pixels: pixels, data: data)

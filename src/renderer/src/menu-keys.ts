@@ -1,3 +1,5 @@
+import { focusedMenu } from "./focus-scope";
+
 const ITEMS = '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
 
 /** The open menu the keyboard drives: the last one shown that is not leaving. */
@@ -8,7 +10,8 @@ function openMenu(): HTMLElement | undefined {
 }
 
 function items(menu: HTMLElement): HTMLElement[] {
-  return [...menu.querySelectorAll<HTMLElement>(ITEMS)].filter((item) => !item.hasAttribute("disabled") && item.getAttribute("aria-disabled") !== "true");
+  return [...menu.querySelectorAll<HTMLElement>(ITEMS)].filter((item) => item.closest('[role="menu"]') === menu
+    && !item.closest('[inert], [hidden], [aria-hidden="true"]') && !item.matches(':disabled, [aria-disabled="true"]'));
 }
 
 /**
@@ -20,7 +23,7 @@ export function installMenuKeys(): () => void {
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    const menu = openMenu();
+    const menu = focusedMenu() ?? openMenu();
     if (!menu) return;
     const focused = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     // A field inside a menu (the workspace picker's path, its host select) keeps its own keys.

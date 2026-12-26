@@ -1,6 +1,8 @@
-// Coordinates dragging a worktree row from the sidebar onto the open Workspace Board
-// (or reordering worktrees inside a repository in the sidebar).
+// Shared by the flat sidebar, legacy worktree rows and the lazy board. Directory keys
+// describe a project, whereas checkout keys identify a specific worktree within it.
+import { SESSION_DRAG_TYPE } from "../terminal/session-drag";
 
+export const PROJECT_DRAG_MIME = "application/x-moshi-project";
 export const WORKTREE_DRAG_MIME = "application/x-moshi-worktree-keys";
 
 export interface ActiveSidebarWorktreeDrag {
@@ -8,46 +10,78 @@ export interface ActiveSidebarWorktreeDrag {
   repoKey?: string;
 }
 
-let activeSidebarDrag: ActiveSidebarWorktreeDrag | null = null;
+let activeSidebarDrag: ActiveSidebarWorktreeDrag | { project: string } | null = null;
 
-export function startSidebarWorktreeDrag(drag: ActiveSidebarWorktreeDrag, dataTransfer?: DataTransfer): void {
-  activeSidebarDrag = drag;
+function startDrag(payload: ActiveSidebarWorktreeDrag | { project: string }, dataTransfer?: DataTransfer): void {
+  activeSidebarDrag = payload;
+  if (!dataTransfer) return;
+  dataTransfer.effectAllowed = "move";
   try {
-    dataTransfer?.setData(WORKTREE_DRAG_MIME, JSON.stringify(drag.keys));
+    if ("project" in payload) dataTransfer.setData(PROJECT_DRAG_MIME, JSON.stringify(payload.project));
+    else dataTransfer.setData(WORKTREE_DRAG_MIME, JSON.stringify(payload.keys));
   } catch {
     // The local payload is still available if the native transfer rejects a custom type.
   }
 }
 
+export function startSidebarProjectDrag(project: string, dataTransfer: DataTransfer): void {
+  startDrag({ project }, dataTransfer);
+}
+
+export function startSidebarWorktreeDrag(drag: ActiveSidebarWorktreeDrag, dataTransfer?: DataTransfer): void {
+  startDrag(drag, dataTransfer);
+}
+
 export function getActiveSidebarWorktreeDrag(): ActiveSidebarWorktreeDrag | null {
-  return activeSidebarDrag;
+  return activeSidebarDrag && "keys" in activeSidebarDrag ? activeSidebarDrag : null;
 }
 
 export function endSidebarWorktreeDrag(): void {
   activeSidebarDrag = null;
 }
 
+/** An explicit session or external file must never inherit a stale local checkout.
+ * Chromium can withhold custom types during dragover, so fall back to this renderer. */
+function workspaceDragType(dataTransfer: DataTransfer | null): string | undefined {
+  const types = dataTransfer?.types ?? [];
+  if (types.includes("Files") || types.includes(SESSION_DRAG_TYPE)) return undefined;
+  if (types.includes(PROJECT_DRAG_MIME)) return PROJECT_DRAG_MIME;
+  if (types.includes(WORKTREE_DRAG_MIME)) return WORKTREE_DRAG_MIME;
+  if (!activeSidebarDrag) return undefined;
+  if ("project" in activeSidebarDrag) return PROJECT_DRAG_MIME;
+  return activeSidebarDrag.keys.length ? WORKTREE_DRAG_MIME : undefined;
+}
+
 export function hasSidebarWorktreeDragPayload(dataTransfer: DataTransfer | null): boolean {
-  const types = Array.from(dataTransfer?.types ?? []);
-  // Chromium can withhold custom types while crossing native drop targets. The source in this
-  // renderer still knows its keys. A native file drag is never a sidebar drag.
-  return !types.includes("Files") && (types.includes(WORKTREE_DRAG_MIME) || Boolean(activeSidebarDrag?.keys.length));
+  return workspaceDragType(dataTransfer) === WORKTREE_DRAG_MIME;
+}
+
+export function hasSidebarWorkspaceDrag(dataTransfer: DataTransfer | null): boolean {
+  return Boolean(workspaceDragType(dataTransfer));
+}
+
+export function readSidebarWorkspaceKeys(dataTransfer: DataTransfer | null): string[] {
+  const type = workspaceDragType(dataTransfer);
+  if (!type) return [];
+  let raw: string | undefined;
+  try {
+    raw = dataTransfer?.getData(type);
+  } catch {
+    // Reading from a protected native drag store can throw. The local source still knows its keys.
+  }
+  if (!raw) {
+    if (!activeSidebarDrag) return [];
+    return "project" in activeSidebarDrag ? [activeSidebarDrag.project] : [...activeSidebarDrag.keys];
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    const keys = type === PROJECT_DRAG_MIME ? [parsed] : parsed;
+    return Array.isArray(keys) && keys.every((key) => typeof key === "string" && key.length > 0) ? keys : [];
+  } catch {
+    return [];
+  }
 }
 
 export function readSidebarWorktreeDragKeys(dataTransfer: DataTransfer | null): string[] {
-  if (Array.from(dataTransfer?.types ?? []).includes("Files")) return [];
-  if (dataTransfer) {
-    try {
-      const raw = dataTransfer.getData(WORKTREE_DRAG_MIME);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          return parsed.filter((item): item is string => typeof item === "string" && item.length > 0);
-        }
-      }
-    } catch {
-      // Ignore malformed external drag data.
-    }
-  }
-  return activeSidebarDrag ? [...activeSidebarDrag.keys] : [];
+  return hasSidebarWorktreeDragPayload(dataTransfer) ? readSidebarWorkspaceKeys(dataTransfer) : [];
 }

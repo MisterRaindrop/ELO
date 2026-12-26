@@ -78,7 +78,9 @@ interface AutopilotAgentRunExtras {
 export interface AutopilotStorePort {
   getSettings(): AutopilotSettings;
   getProject(projectId: string): AutopilotProject | undefined;
-  listRuns(): AutopilotRun[];
+  listQueuedRunIds(limit: number, blocked: readonly string[], probing: readonly string[]): string[];
+  listRecoverableRuns(): Pick<AutopilotRun, "id" | "projectId" | "state" | "rateLimitResetsAt">[];
+  listDirectLockCandidates(): AutopilotRun[];
   getRun(runId: string): AutopilotRun | undefined;
   createRun(run: AutopilotRun): AutopilotRun;
   updateRun(runId: string, patch: Partial<AutopilotRun>): AutopilotRun;
@@ -432,15 +434,19 @@ export class AutopilotEngine {
     return new Date(this.now()).toISOString();
   }
 
+  private probingHosts = new Map<string, Promise<void>>();
+
   /** Starts the concurrency pump and recovers interrupted or rate-limited runs. */
-  start(): void {
+  start(probes: ReadonlyMap<string, Promise<void>> = new Map()): void {
     if (this.started) return;
     this.started = true;
     this.stopping = false;
     this.stopTimedOut = false;
 
     const settings = this.deps.store.getSettings();
-    const runs = this.deps.store.listRuns();
+    const probing = this.probingHosts = new Map(probes);
+    const deferredRollbacks = new Map<string, string[]>();
+    const runs = this.deps.store.listRecoverableRuns();
     for (const run of runs) {
       if (isRunActiveState(run.state)) {
         this.deps.store.updateRun(run.id, {
@@ -449,7 +455,13 @@ export class AutopilotEngine {
         });
         this.recordEvent(run.id, "state", "Recovered interrupted run and re-queued");
       } else if (run.state === "failed" || run.state === "cancelled") {
-        this.scheduleRollback(run.id);
+        // The project may have been rebound since this worktree was created.
+        const location = probing.size ? this.deps.store.getRun(run.id)?.worktree?.location : undefined;
+        if (location?.kind === "ssh" && probing.has(location.hostId)) {
+          const pending = deferredRollbacks.get(location.hostId) ?? [];
+          pending.push(run.id);
+          deferredRollbacks.set(location.hostId, pending);
+        } else this.scheduleRollback(run.id);
       } else if (run.state === "rate_limited" && settings.autoResumeRateLimits) {
         const resetsAtMs = run.rateLimitResetsAt ? Date.parse(run.rateLimitResetsAt) : NaN;
         if (!Number.isFinite(resetsAtMs) || resetsAtMs <= this.now()) {
@@ -468,7 +480,7 @@ export class AutopilotEngine {
     // Recover direct_lock ownership for all unshipped shared-directory runs (notably inbox_ready,
     // paused, waiting_decision, waiting_approval, rate_limited) before pumping the queue.
     const lockCandidates = this.deps.store
-      .listRuns()
+      .listDirectLockCandidates()
       .filter((run) => {
         if (run.readOnly || !run.worktree || run.worktree.cleaned) return false;
         if (terminalAutopilotStates.includes(run.state)) return false;
@@ -498,6 +510,17 @@ export class AutopilotEngine {
       }
     }
 
+    for (const [hostId, ready] of probing) {
+      void ready.then(() => {
+        if (!this.started || this.probingHosts !== probing) return;
+        probing.delete(hostId);
+        for (const id of deferredRollbacks.get(hostId) ?? []) {
+          const state = this.deps.store.getRun(id)?.state;
+          if (state === "failed" || state === "cancelled") this.scheduleRollback(id);
+        }
+        this.pump();
+      }).catch((error) => console.error("Autopilot host recovery failed", hostId, error));
+    }
     this.emitChanged(undefined, "engine_started");
     this.pump();
   }
@@ -1712,20 +1735,14 @@ export class AutopilotEngine {
     const maxConcurrent = Math.max(1, this.deps.store.getSettings().maxConcurrentRuns);
     if (this.activeRuns.size >= maxConcurrent) return;
 
-    const queued = this.deps.store
-      .listRuns()
-      .filter(
-        (run) =>
-          run.state === "queued" &&
-          !this.activeRuns.has(run.id) &&
-          !this.shippingRuns.has(run.id) &&
-          !this.lockBackoffTimers.has(run.id),
-      )
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-
-    for (const run of queued) {
+    const queued = this.deps.store.listQueuedRunIds(
+      maxConcurrent - this.activeRuns.size,
+      [...this.activeRuns.keys(), ...this.shippingRuns.keys(), ...this.lockBackoffTimers.keys()],
+      [...this.probingHosts.keys()],
+    );
+    for (const id of queued) {
       if (this.activeRuns.size >= maxConcurrent) break;
-      this.startRunTask(run.id);
+      this.startRunTask(id);
     }
   }
 

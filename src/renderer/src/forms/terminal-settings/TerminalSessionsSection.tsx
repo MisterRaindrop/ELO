@@ -1,5 +1,5 @@
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import type { HostSnapshot, Language } from "../../../../shared/contracts";
 import {
   terminalSettingsChannels as channels,
@@ -9,14 +9,8 @@ import {
 } from "../../../../shared/settings/terminal-channels";
 import { SettingsGroupCard } from "../orca-settings-controls";
 
-export interface TerminalSettingsContextValue {
-  hosts: HostSnapshot[];
-  skinName?: string;
-  invoke: (channel: string, payload?: unknown) => Promise<unknown>;
-  onOpen(session: TerminalSettingsSession): void | Promise<void>;
-  onCloseView(session: TerminalSettingsSession): void | Promise<void>;
-}
-export const TerminalSettingsContext = createContext<TerminalSettingsContextValue | undefined>(undefined);
+import { TerminalSettingsContext } from "./context";
+export { TerminalSettingsContext, type TerminalSettingsContextValue } from "./context";
 
 const copy = {
   "zh-CN": { title: "会话管理", desc: "按主机与后端查看并管理活跃的终端会话。", host: "主机", backend: "后端", daemon: "ELO 后台进程", plain: "普通终端", refresh: "刷新", jump: "跳转会话", close: "关闭视图", end: "结束 tmux 会话", restart: "重启后台进程", cancel: "取消", confirm: "确认", empty: "没有会话", unavailable: "请从工作台打开设置以管理会话。", error: "操作失败，请重试。", closeHint: "只关闭 ELO 里的视图和连接。普通终端的进程会随连接结束；tmux 和后台进程中的会话继续运行。", endHint: "结束这个 tmux 会话及其中运行的所有程序。", restartHint: "重启所选主机的 ELO 后台进程；其中的终端会中断并尝试恢复，tmux 不受影响。", loading: "正在刷新…" },

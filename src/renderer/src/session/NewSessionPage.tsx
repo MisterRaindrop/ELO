@@ -1,3 +1,4 @@
+import { allowsAppShortcut } from "../focus-scope";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { listedInHub } from "./folders";
 import { botChannels, type BrainModelOption } from "../../../shared/bot-contracts";
@@ -991,7 +992,7 @@ export function NewSessionPage({
   const submitRef = useRef<() => void>(() => undefined);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (!visible || createProjectOpen || event.isComposing || event.keyCode === 229 || event.defaultPrevented || previewIndex !== null) return;
+      if (!allowsAppShortcut() || !visible || createProjectOpen || event.isComposing || event.keyCode === 229 || event.defaultPrevented || previewIndex !== null) return;
       const root = rootRef.current;
       if (!root) return;
       const target = event.target instanceof Element ? event.target : null;

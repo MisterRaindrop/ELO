@@ -3,7 +3,6 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Mutex,
     time::UNIX_EPOCH,
 };
 
@@ -14,8 +13,8 @@ use serde_json::json;
 use walkdir::WalkDir;
 
 use crate::{
-    Error, Result,
-    engine::{Engine, lock, safe_name},
+    Error, KnowledgeModule, Result,
+    engine::{Engine, safe_name},
     files,
     knowledge::{DAY_MS, hash, reserved_name},
     now_ms,
@@ -80,7 +79,7 @@ pub(crate) struct HostResult {
 }
 
 pub(crate) struct Collector<'a> {
-    pub engine: &'a Mutex<Engine>,
+    pub module: &'a KnowledgeModule,
     pub runner: Option<&'a dyn RemoteCommandRunnerApi>,
     pub documents: Option<&'a dyn WrittenFileReader>,
     pub quiet_ms: i64,
@@ -89,6 +88,12 @@ pub(crate) struct Collector<'a> {
 }
 
 impl Collector<'_> {
+    async fn redact_error(&self, detail: String) -> Result<String> {
+        self.module
+            .with_engine(move |engine| Ok(engine.redactor.redact(&detail)))
+            .await
+    }
+
     pub async fn collect(
         &self,
         hosts: &[CollectionHost],
@@ -117,7 +122,7 @@ impl Collector<'_> {
                     });
                 }
                 Err(error) => {
-                    let error = lock(self.engine)?.redactor.redact(&error.to_string());
+                    let error = self.redact_error(error.to_string()).await?;
                     result.errors.push(error.clone());
                     result.host_results.push(HostResult {
                         host_id: host.id.clone(),
@@ -129,7 +134,10 @@ impl Collector<'_> {
         }
         self.finalize(&reached, &mut changed, &mut result.errors)
             .await?;
-        self.evict()?;
+        let cap = self.disk_cap_bytes;
+        self.module
+            .with_engine(move |engine| Self::evict(engine, cap))
+            .await?;
         result.changed_sessions = changed.len();
         let status = if result.host_results.is_empty() {
             "skipped"
@@ -142,9 +150,13 @@ impl Collector<'_> {
         };
         let payload = json!({"startedAt":started,"finishedAt":now_ms(),"status":status,"changedSessions":result.changed_sessions,
             "bytesRead":result.bytes_read,"errorCount":result.errors.len(),"errors":result.errors,"hostResults":result.host_results});
-        lock(self.engine)?
-            .db
-            .transaction(|tx| store::set_meta(tx, "collect.last", &payload.to_string()))?;
+        self.module
+            .with_engine(move |engine| {
+                engine
+                    .db
+                    .transaction(|tx| store::set_meta(tx, "collect.last", &payload.to_string()))
+            })
+            .await?;
         Ok(result)
     }
 
@@ -188,7 +200,11 @@ impl Collector<'_> {
                     .push(format!("Transcript listing limit reached on {}", host.id));
             }
         }
-        let pending = store::pending_cursors(lock(self.engine)?.db.connection(), &host.id)?;
+        let host_id = host.id.clone();
+        let pending = self
+            .module
+            .with_engine(move |engine| store::pending_cursors(engine.db.connection(), &host_id))
+            .await?;
         for row in pending {
             let agent = if row.agent == "claude" {
                 AgentKind::Claude
@@ -241,9 +257,9 @@ impl Collector<'_> {
                 )
                 .await
             {
-                let error = lock(self.engine)?
-                    .redactor
-                    .redact(&format!("{}: {error}", entry.path));
+                let error = self
+                    .redact_error(format!("{}: {error}", entry.path))
+                    .await?;
                 result.errors.push(error);
             }
         }
@@ -275,7 +291,12 @@ impl Collector<'_> {
         total: &mut u64,
         changed: &mut HashSet<String>,
     ) -> Result<()> {
-        let mut saved = store::cursor(lock(self.engine)?.db.connection(), &host.id, &entry.path)?;
+        let host_id = host.id.clone();
+        let path = entry.path.clone();
+        let mut saved = self
+            .module
+            .with_engine(move |engine| store::cursor(engine.db.connection(), &host_id, &path))
+            .await?;
         let fresh = || CursorRow {
             host_id: host.id.clone(),
             path: entry.path.clone(),
@@ -442,7 +463,8 @@ impl Collector<'_> {
                 || (*budget == 0 && carry.is_empty())
                 || row.kind == "skip"
             {
-                self.flush(&mut row, &context, &mut batch, saved.as_ref(), changed)?;
+                self.flush(&mut row, &context, &mut batch, saved.take(), changed)
+                    .await?;
                 saved = Some(row.clone());
                 batch_bytes = 0;
             }
@@ -456,19 +478,44 @@ impl Collector<'_> {
             saved.offset != row.offset || saved.size != row.size || saved.mtime != row.mtime
         }) || !batch.is_empty()
         {
-            self.flush(&mut row, &context, &mut batch, saved.as_ref(), changed)?;
+            self.flush(&mut row, &context, &mut batch, saved.take(), changed)
+                .await?;
         }
         Ok(())
     }
 
-    fn flush(
+    async fn flush(
         &self,
         row: &mut CursorRow,
         context: &ParseContext,
         batch: &mut Vec<ParsedLine>,
-        previous: Option<&CursorRow>,
+        previous: Option<CursorRow>,
         changed: &mut HashSet<String>,
     ) -> Result<()> {
+        // Move the batch rather than cloning transcript bodies. Keep preparation,
+        // raw durability, and cursor compare-and-commit in one serialized job.
+        let mut next = std::mem::take(row);
+        let batch = std::mem::take(batch);
+        let context = context.clone();
+        let (committed, ids) = self
+            .module
+            .with_engine(move |engine| {
+                let ids = Self::persist(engine, &mut next, &context, batch, previous.as_ref())?;
+                Ok((next, ids))
+            })
+            .await?;
+        *row = committed;
+        changed.extend(ids);
+        Ok(())
+    }
+
+    fn persist(
+        engine: &mut Engine,
+        row: &mut CursorRow,
+        context: &ParseContext,
+        batch: Vec<ParsedLine>,
+        previous: Option<&CursorRow>,
+    ) -> Result<Vec<String>> {
         row.updated_at =
             now_ms().max(previous.map_or(0, |saved| saved.updated_at.saturating_add(1)));
         row.max_line = row.max_line.max(row.line);
@@ -476,12 +523,11 @@ impl Collector<'_> {
         row.context_json = (row.offset > 0 && row.kind != "skip")
             .then(|| serde_json::to_string(context))
             .transpose()?;
-        let mut engine = lock(self.engine)?;
         let Engine {
             db, root, redactor, ..
-        } = &mut *engine;
+        } = engine;
         let mut groups: BTreeMap<String, Vec<ParsedLine>> = BTreeMap::new();
-        for line in batch.drain(..) {
+        for line in batch {
             groups
                 .entry(line.session_id.clone())
                 .or_default()
@@ -565,14 +611,13 @@ impl Collector<'_> {
                 }
             };
             let existed = existing.is_some();
-            let mut session = existing.unwrap_or_else(|| {
-                let mut session = SessionRow::default();
-                session.id = id.clone();
-                session.host_id = row.host_id.clone();
-                session.agent = row.agent.clone();
-                session.agent_session_id = agent_id.clone();
-                session.raw_path = raw_path.clone();
-                session
+            let mut session = existing.unwrap_or_else(|| SessionRow {
+                id: id.clone(),
+                host_id: row.host_id.clone(),
+                agent: row.agent.clone(),
+                agent_session_id: agent_id,
+                raw_path,
+                ..SessionRow::default()
             });
             let base_raw_bytes = session.raw_bytes;
             let base_raw_members = session.raw_members;
@@ -704,7 +749,7 @@ impl Collector<'_> {
             group.new_raw_members = group.base_raw_members.saturating_add(1);
         }
 
-        let changed_ids = db.transaction(|tx| {
+        db.transaction(|tx| {
             let stored = store::cursor(tx, &row.host_id, &row.path)?;
             if cursor_stamp(stored.as_ref()) != cursor_stamp(previous) {
                 return Err(Error::Conflict(
@@ -796,9 +841,7 @@ impl Collector<'_> {
             }
             store::save_cursor(tx, row)?;
             Ok(changed)
-        })?;
-        changed.extend(changed_ids);
-        Ok(())
+        })
     }
 
     async fn finalize(
@@ -808,17 +851,18 @@ impl Collector<'_> {
         errors: &mut Vec<String>,
     ) -> Result<()> {
         let now = now_ms();
-        let candidates = {
-            let engine = lock(self.engine)?;
-            store::finalizable_sessions(engine.db.connection(), now.saturating_sub(self.quiet_ms))?
-        };
+        let before = now.saturating_sub(self.quiet_ms);
+        let candidates = self
+            .module
+            .with_engine(move |engine| store::finalizable_sessions(engine.db.connection(), before))
+            .await?;
         for snapshot in candidates {
             let reachable = reached.contains(&snapshot.host_id);
             if !reachable && snapshot.last_activity > now - DAY_MS {
                 continue;
             }
             if let Err(error) = self.finalize_one(&snapshot, reachable).await {
-                errors.push(lock(self.engine)?.redactor.redact(&error.to_string()));
+                errors.push(self.redact_error(error.to_string()).await?);
             } else {
                 changed.insert(snapshot.id);
             }
@@ -827,20 +871,24 @@ impl Collector<'_> {
     }
 
     async fn finalize_one(&self, row: &SessionRow, reachable: bool) -> Result<()> {
-        let writes = {
-            let engine = lock(self.engine)?;
-            let mut stmt = engine.db.connection().prepare(
-                "SELECT path,transcript_path,content FROM writes WHERE session_id=?1 ORDER BY ts",
-            )?;
-            stmt.query_map([&row.id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+        let id = row.id.clone();
+        let writes = self
+            .module
+            .with_engine(move |engine| {
+                let mut stmt = engine.db.connection().prepare(
+                    "SELECT path,transcript_path,content FROM writes WHERE session_id=?1 ORDER BY ts",
+                )?;
+                Ok(stmt
+                    .query_map([&id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
         for (path, transcript, fallback) in
             writes.into_iter().filter(|(path, ..)| is_document(path))
         {
@@ -854,48 +902,78 @@ impl Collector<'_> {
                     .filter(|body| body.len() <= MIB && !body.contains('\0'));
             }
             if let Some(body) = content.or(fallback) {
-                let mut engine = lock(self.engine)?;
-                let Engine {
-                    db, redactor, root, ..
-                } = &mut *engine;
-                let content = redactor.redact(&body);
-                db.transaction(|tx| {
-                    if !snapshot_current(tx,row)? {return Ok(());}
-                    let id=sha1_short(&format!("{}\0{path}",row.id));
-                    let shown=redactor.redact(&path);
-                    let mut name=safe_name(shown.rsplit(['/', '\\']).next().unwrap_or("document"));
-                    let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM documents WHERE session_id=?1 AND name=?2 AND id!=?3)",
-                        params![row.id,name,id],|r|r.get(0))?;
-                    if duplicate {name=format!("{}-{name}",&id[..6]);}
-                    let relative=format!("docs/{}/{}/{}/{}",safe_segment(&row.host_id),row.agent,safe_segment(&row.agent_session_id),name);
-                    let file=files::inside(root,&relative)?;
-                    let prior:Option<i64>=tx.query_row("SELECT created_at FROM documents WHERE id=?1",[&id],|r|r.get(0)).optional()?;
-                    files::write_text(&file,&content)?;
-                    store::save_document(tx,&DocumentRow {id,session_id:Some(row.id.clone()),source_host_id:Some(row.host_id.clone()),
-                        origin:"collected".into(),name,rel_path:relative,source_path:Some(shown),size:content.len() as u64,
-                        created_at:prior.unwrap_or_else(now_ms),updated_at:now_ms()})
-                })?;
+                let row = row.clone();
+                self.module.with_engine(move |engine| {
+                    let Engine { db, redactor, root, .. } = engine;
+                    let content = redactor.redact(&body);
+                    db.transaction(|tx| {
+                        if !snapshot_current(tx, &row)? {
+                            return Ok(());
+                        }
+                        let id = sha1_short(&format!("{}\0{path}", row.id));
+                        let shown = redactor.redact(&path);
+                        let mut name = safe_name(shown.rsplit(['/', '\\']).next().unwrap_or("document"));
+                        let duplicate: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM documents WHERE session_id=?1 AND name=?2 AND id!=?3)",
+                            params![row.id, name, id], |r| r.get(0),
+                        )?;
+                        if duplicate {
+                            name = format!("{}-{name}", &id[..6]);
+                        }
+                        let relative = format!(
+                            "docs/{}/{}/{}/{}", safe_segment(&row.host_id), row.agent,
+                            safe_segment(&row.agent_session_id), name
+                        );
+                        let file = files::inside(root, &relative)?;
+                        let prior: Option<i64> = tx.query_row(
+                            "SELECT created_at FROM documents WHERE id=?1", [&id], |r| r.get(0),
+                        ).optional()?;
+                        files::write_text(&file, &content)?;
+                        store::save_document(tx, &DocumentRow {
+                            id,
+                            session_id: Some(row.id.clone()),
+                            source_host_id: Some(row.host_id.clone()),
+                            origin: "collected".into(),
+                            name,
+                            rel_path: relative,
+                            source_path: Some(shown),
+                            size: content.len() as u64,
+                            created_at: prior.unwrap_or_else(now_ms),
+                            updated_at: now_ms(),
+                        })
+                    })
+                }).await?;
             }
         }
-        let mut engine = lock(self.engine)?;
-        let Engine { db, root, .. } = &mut *engine;
-        db.transaction(|tx| {
-            if !snapshot_current(tx,row)? {return Ok(());}
-            let new_bytes=if row.raw_members>1 {rawfiles::compact(&files::inside(root,&row.raw_path)?,row.raw_bytes)?} else {row.raw_bytes};
-            tx.execute("UPDATE sessions SET ended=1,raw_bytes=?2,raw_members=MIN(raw_members,1) WHERE id=?1",params![row.id,new_bytes])?;
-            Ok(())
-        })
+        let row = row.clone();
+        self.module.with_engine(move |engine| {
+            let Engine { db, root, .. } = engine;
+            db.transaction(|tx| {
+                if !snapshot_current(tx, &row)? {
+                    return Ok(());
+                }
+                let new_bytes = if row.raw_members > 1 {
+                    rawfiles::compact(&files::inside(root, &row.raw_path)?, row.raw_bytes)?
+                } else {
+                    row.raw_bytes
+                };
+                tx.execute(
+                    "UPDATE sessions SET ended=1,raw_bytes=?2,raw_members=MIN(raw_members,1) WHERE id=?1",
+                    params![row.id, new_bytes],
+                )?;
+                Ok(())
+            })
+        }).await
     }
 
-    fn evict(&self) -> Result<()> {
-        let mut engine = lock(self.engine)?;
-        let Engine { db, root, .. } = &mut *engine;
+    fn evict(engine: &mut Engine, cap: u64) -> Result<()> {
+        let Engine { db, root, .. } = engine;
         crate::engine::remove_queued_files(db, root)?;
-        if self.disk_cap_bytes == 0 {
+        if cap == 0 {
             return Ok(());
         }
         let protected = now_ms() - 7 * DAY_MS;
-        let evicted = db.transaction(|tx| evict_over_cap(tx, self.disk_cap_bytes, protected))?;
+        let evicted = db.transaction(|tx| evict_over_cap(tx, cap, protected))?;
         if evicted {
             crate::engine::remove_queued_files(db, root)?;
             db.connection()
@@ -1409,6 +1487,41 @@ fn sha1_block(state: &mut [u32; 5], bytes: &[u8; 64]) {
 mod tests {
     use super::*;
     use crate::store::RawStore;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn collection_yields_while_another_storage_job_holds_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = KnowledgeModule::open(
+            crate::KnowledgeOptions::new(dir.path(), "test-key"),
+            None,
+            None,
+        )
+        .unwrap();
+        let (locked, acquired) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let other = module.clone();
+        let writer = tokio::spawn(async move {
+            other
+                .with_engine(move |_| {
+                    locked.send(()).unwrap();
+                    // The timeout makes a regression fail instead of deadlocking the test.
+                    wait.recv_timeout(std::time::Duration::from_secs(3))
+                        .unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        acquired.await.unwrap();
+        let mut collecting = std::pin::pin!(module.collect(None));
+        tokio::select! {
+            biased;
+            _ = &mut collecting => panic!("collection bypassed the engine lock"),
+            () = std::future::ready(()) => release.send(()).unwrap(),
+        }
+        writer.await.unwrap();
+        collecting.await.unwrap();
+    }
 
     #[test]
     fn prepared_raw_member_is_durable_before_cursor_commit() {

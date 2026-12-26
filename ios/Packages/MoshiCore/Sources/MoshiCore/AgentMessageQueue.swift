@@ -11,10 +11,18 @@ public struct QueuedAgentMessage: Identifiable, Codable, Equatable, Sendable {
     /// Set when delivery failed or was uncertain. A failed head stops the
     /// queue until the user retries, edits or removes it.
     public var failure: String?
+    /// A durable transfer may have written its draft before the queue entry
+    /// was removed. Only explicit completion or deletion is safe on restart.
+    public var movingToDraft: Bool?
     /// Older queues omit this value. Nil has normal priority.
     public var priority: QueuePriority?
     /// A message approved for a particular Guest Link must stay on that transcript.
     public var transcriptIdentity: String?
+    public var scope: ConversationScope?
+
+    public func matches(_ target: ConversationScope) -> Bool {
+        target.isAgent && scope == target && transcriptIdentity == target.transcriptIdentity
+    }
     public init(id: String = UUID().uuidString, text: String, createdAt: Date = .now, transcriptIdentity: String? = nil) {
         self.id = id; self.text = text; self.createdAt = createdAt
         self.transcriptIdentity = transcriptIdentity
@@ -26,15 +34,18 @@ public struct QueuedAgentMessage: Identifiable, Codable, Equatable, Sendable {
 /// for the sequence to move after each delivery so two queued messages are
 /// never typed into the same turn.
 public struct AgentMessageQueue: Codable, Equatable, Sendable {
+    public static let unconfirmedDelivery = "发送结果未确认，请查看原会话后决定重试或删除。"
     public var macFingerprint: String
     public var messages: [QueuedAgentMessage] = []
     public var lastSentSequence: Int?
+    public var lastSentIdentity: String?
     public init(macFingerprint: String) { self.macFingerprint = macFingerprint }
 
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         macFingerprint = try values.decode(String.self, forKey: .macFingerprint)
         lastSentSequence = try values.decodeIfPresent(Int.self, forKey: .lastSentSequence)
+        lastSentIdentity = try values.decodeIfPresent(String.self, forKey: .lastSentIdentity)
         // A repeated record is the same operation. Two identical texts with
         // different IDs are intentional and must both survive a restart.
         let saved = try values.decode([QueuedAgentMessage].self, forKey: .messages)
@@ -54,34 +65,46 @@ public struct AgentMessageQueue: Codable, Equatable, Sendable {
         }
     }
 
-    public func next(state: String, sequence: Int) -> QueuedAgentMessage? {
-        guard state == "idle", let head = messages.first, head.failure == nil else { return nil }
-        // Equal means the Agent has not reported anything since the last delivery.
-        // A lower value means the Mac's counter restarted, which is also movement.
-        if let last = lastSentSequence, sequence == last { return nil }
+    /// Never infer an original destination from the current pane.
+    public func next(state: String, sequence: Int, in target: ConversationScope) -> QueuedAgentMessage? {
+        guard state == "idle", let head = messages.first, head.failure == nil, head.movingToDraft != true, head.matches(target) else { return nil }
+        if let last = lastSentSequence, lastSentIdentity == nil || lastSentIdentity == target.transcriptIdentity,
+           sequence <= last { return nil }
         return head
     }
-    public mutating func enqueue(_ text: String, transcriptIdentity: String? = nil) {
-        guard text.contains(where: { !$0.isWhitespace }) else { return }
-        messages.append(QueuedAgentMessage(text: text, transcriptIdentity: transcriptIdentity))
+
+    public mutating func enqueue(_ text: String, in target: ConversationScope) {
+        guard target.isAgent, text.contains(where: { !$0.isWhitespace }) else { return }
+        var message = QueuedAgentMessage(text: text, transcriptIdentity: target.transcriptIdentity)
+        message.scope = target
+        messages.append(message)
     }
+
     public mutating func delivered(_ id: String, atSequence sequence: Int) {
         // A late duplicate acknowledgement must not reopen or block a newer turn.
-        let previousCount = messages.count
+        guard let item = messages.first(where: { $0.id == id }) else { return }
+        lastSentIdentity = item.transcriptIdentity
         messages.removeAll { $0.id == id }
-        if messages.count != previousCount { lastSentSequence = sequence }
+        lastSentSequence = sequence
     }
     public mutating func failed(_ id: String, reason: String) {
         if let index = messages.firstIndex(where: { $0.id == id }) { messages[index].failure = reason }
     }
+    public mutating func beginDraftTransfer(_ id: String) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        messages[index].movingToDraft = true
+        messages[index].failure = "已暂停，请核对草稿后完成转移或删除。"
+    }
+
     public mutating func retry(_ id: String) {
-        if let index = messages.firstIndex(where: { $0.id == id }) { messages[index].failure = nil }
+        guard let index = messages.firstIndex(where: { $0.id == id }), messages[index].movingToDraft != true else { return }
+        messages[index].failure = nil
     }
     /// An edited message is eligible for delivery again. Blank or unchanged edits are ignored.
     @discardableResult public mutating func edit(id: String, text: String) -> Bool {
         guard text.contains(where: { !$0.isWhitespace }),
               let index = messages.firstIndex(where: { $0.id == id }),
-              messages[index].text != text else { return false }
+              messages[index].movingToDraft != true, messages[index].text != text else { return false }
         messages[index].text = text
         messages[index].failure = nil
         return true

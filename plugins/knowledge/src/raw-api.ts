@@ -151,6 +151,8 @@ export interface RawLayerApi {
   /** One collection pass over the hosts in settings; returns how many sessions changed. */
   collect(options?: { hostIds?: string[] }): Promise<{ changedSessions: number; bytesRead: number; errors: string[] }>;
   listSessions(filter: { from?: number; to?: number; hostId?: string; project?: string; limit?: number }): Promise<SessionSummary[]>;
+  /** Feed and panel rows without document or summary-array loading. */
+  listSessionPreviews?: RawLayerApi["listSessions"];
   getSession(id: string, hostId?: string): Promise<SessionSummary | undefined>;
   search(query: string, filter?: { from?: number; to?: number; hostId?: string; project?: string; limit?: number }): Promise<RawSearchHit[]>;
   /** Records around `aroundIndex` (or from the start), cut to `maxChars`. */

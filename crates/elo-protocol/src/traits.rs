@@ -58,9 +58,27 @@ pub trait HostStoreApi: Send + Sync {
     async fn remove_host(&self, host_id: &str) -> CoreResult<bool>;
 }
 
+/// Synchronous, nonblocking consumer. Chunks may split UTF-8 and records.
+pub type StdoutSink<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
+
 #[async_trait]
 pub trait RemoteCommandRunnerApi: Send + Sync {
     async fn exec_command(&self, req: CommandRequest) -> CoreResult<CommandOutput>;
+    /// Transfers ownership of stdout bytes to the consumer. Buffered runners
+    /// can use the default without replaying the command or duplicating output.
+    async fn exec_command_stream(
+        &self,
+        req: CommandRequest,
+        sink: StdoutSink<'_>,
+    ) -> CoreResult<CommandOutput> {
+        let mut output = self.exec_command(req).await?;
+        for chunk in output.stdout.chunks(16 * 1024) {
+            sink(chunk);
+        }
+        output.stdout = Vec::new();
+        Ok(output)
+    }
+
     async fn list_directory(
         &self,
         host_id: &str,

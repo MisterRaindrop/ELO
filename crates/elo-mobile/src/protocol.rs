@@ -33,6 +33,9 @@ pub struct CommandRequest {
     pub input: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Opt in to a response containing only the command result.
+    #[serde(default)]
+    pub result_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +56,7 @@ pub struct WorkspaceResponse {
 pub struct CommandResponse {
     pub result: Value,
     #[serde(flatten)]
-    pub workspace: WorkspaceResponse,
+    pub workspace: Option<WorkspaceResponse>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

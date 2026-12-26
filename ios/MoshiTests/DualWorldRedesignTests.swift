@@ -38,7 +38,7 @@ import XCTest
     }
 
     func testReselectingWorldPopsOnlyItsOwnStack() {
-        let nav = NavigationCoordinator()
+        let nav = NavigationCoordinator(compact: false)
         nav.openServer("local")
         nav.push(.dailyChat(chatID: "day"))
         nav.drawerOpen = true
@@ -280,7 +280,7 @@ import XCTest
         let store = makeStore()
         let home = WorkHomeEngine.build(
             topology: store.topology, isRemote: true, macName: store.macName, botSnapshot: botSnapshot,
-            localBots: store.snapshot.bots, localMessages: store.snapshot.messages, now: now
+            botStatuses: BotMonitor.statuses(in: botSnapshot), localBots: store.snapshot.bots, localMessages: store.snapshot.messages, now: now
         )
         XCTAssertEqual(home.waitingCount, 1)
         XCTAssertEqual(home.active.map(\.target), [
@@ -292,7 +292,7 @@ import XCTest
         XCTAssertEqual(home.active.map(\.metaMonoText), ["ELO · 本机", "Bot · 本机", "ELO · Build Cloud", "ELO · 本机"])
         XCTAssertEqual(home.active.map(\.timeText), ["2h", "2m", "5m", "30m"])
         XCTAssertEqual(home.idle.map(\.target), [.session(id: "notes"), .botConversation(id: "team"), .session(id: "docs")])
-        XCTAssertEqual(home.idle.map(\.status), [.idle, .idle, .idle])
+        XCTAssertEqual(home.idle.map(\.status), [.idle, .idle, .done])
         XCTAssertEqual(home.idle.map(\.timeText), ["1m", "15m", "1h"])
     }
 
@@ -300,7 +300,7 @@ import XCTest
         let store = makeStore()
         let home = WorkHomeEngine.build(
             topology: store.topology, isRemote: false, macName: store.macName, botSnapshot: botSnapshot,
-            localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
+            botStatuses: BotMonitor.statuses(in: botSnapshot), localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
             archivedSessionIDs: ["approval", "docs"], now: now
         )
         XCTAssertEqual(home.waitingCount, 0)
@@ -391,9 +391,10 @@ import XCTest
             ])
         ]
         let snapshot = try MobileInboxSnapshot.parse(inboxJSON)
+        let statuses = BotMonitor.statuses(in: botSnapshot)
         let projection = WorkHomeEngine.buildInbox(
             inboxSnapshot: snapshot, topology: store.topology, isRemote: true, macName: store.macName,
-            botSnapshot: botSnapshot, localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
+            botSnapshot: botSnapshot, botStatuses: statuses, localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
             now: now
         )
 
@@ -417,7 +418,7 @@ import XCTest
         // Local archive mark moves an inbox item to archived; a newer eventId resurfaces it automatically.
         let archivedLocally = WorkHomeEngine.buildInbox(
             inboxSnapshot: snapshot, topology: store.topology, isRemote: true, macName: store.macName,
-            botSnapshot: botSnapshot, localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
+            botSnapshot: botSnapshot, botStatuses: statuses, localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
             localArchivedEvents: ["session:done-1": "ev-done"], now: now
         )
         XCTAssertFalse(archivedLocally.inbox.contains { $0.id == "session:done-1" })
@@ -425,10 +426,266 @@ import XCTest
 
         let resurfaced = WorkHomeEngine.buildInbox(
             inboxSnapshot: snapshot, topology: store.topology, isRemote: true, macName: store.macName,
-            botSnapshot: botSnapshot, localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
+            botSnapshot: botSnapshot, botStatuses: statuses, localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
             localArchivedEvents: ["session:done-1": "ev-older"], now: now
         )
         XCTAssertTrue(resurfaced.inbox.contains { $0.id == "session:done-1" })
+    }
+
+    func testWorkInboxKeepsOfflineSessionsVisibleAndRejectsPreviousConnection() async throws {
+        let cache = WorkProjectionCache(defaults: try isolatedDefaults())
+        var snapshot = makeStore().snapshot
+        snapshot.hosts[1].online = false
+        let store = WorkspaceStore(initialSnapshot: snapshot)
+        let initial = WorkInboxState(cache: cache, store: store)
+        XCTAssertEqual(initial.phase, .connecting)
+        XCTAssertFalse(initial.canShowEmpty)
+        await cache.inbox.prepare(initial.key, cache: cache, store: store)
+        let loaded = WorkInboxState(cache: cache, store: store)
+        XCTAssertEqual(loaded.phase, .partial)
+        XCTAssertFalse(loaded.canShowEmpty)
+        XCTAssertEqual(loaded.offlineHosts, ["Build Cloud"])
+        let unavailable = try XCTUnwrap(loaded.projection?.inbox.first { $0.sessionID == "publish" })
+        XCTAssertEqual(unavailable.hostID, "cloud")
+        XCTAssertEqual(unavailable.statusLabel, "不可用")
+        XCTAssertFalse(loaded.projection?.archived.contains { $0.id == unavailable.id } ?? true)
+
+        store.preferences.terminalSize += 1
+        XCTAssertEqual(WorkInboxState(cache: cache, store: store).key, loaded.key)
+        store.detach()
+        let disconnected = WorkInboxState(cache: cache, store: store)
+        XCTAssertEqual(disconnected.phase, .disconnected)
+        XCTAssertNil(disconnected.projection)
+        await cache.inbox.prepare(disconnected.key, cache: cache, store: store)
+        await cache.inbox.prepare(loaded.key, cache: cache, store: store)
+        XCTAssertEqual(cache.inbox.entry?.key, disconnected.key)
+    }
+
+    func testProjectionCacheTracksOnlyRelevantRevisionsAndRejectsStaleResults() async throws {
+        let cache = WorkProjectionCache(defaults: try isolatedDefaults())
+        let store = makeStore()
+        let firstHome = cache.homeKey(store)
+        let firstDrawer = cache.drawerKey(store)
+        await cache.prepareHome(firstHome, store: store)
+        await cache.prepareDrawer(firstDrawer, store: store)
+        let initial = try XCTUnwrap(cache.visibleHome(store))
+        let drawer = try XCTUnwrap(cache.visibleDrawer(store))
+        XCTAssertEqual(initial.waitingCount, 1)
+        XCTAssertEqual(drawer.waitingCount, 1)
+        XCTAssertEqual(cache.visibleBotCount(store), 1)
+        store.preferences.terminalSize += 1
+        cache.preferences.toggleCollapsed("ELO@local")
+        XCTAssertEqual(firstHome, cache.homeKey(store))
+        XCTAssertEqual(firstDrawer, cache.drawerKey(store))
+        await cache.prepareHome(firstHome, store: store)
+        let reused = try XCTUnwrap(cache.visibleHome(store))
+        initial.active.withUnsafeBufferPointer { left in
+            reused.active.withUnsafeBufferPointer { right in
+                XCTAssertEqual(left.baseAddress, right.baseAddress)
+            }
+        }
+
+        try store.savePreviewMessage("changed", botID: "reviewer")
+        XCTAssertNotEqual(firstHome, cache.homeKey(store))
+        XCTAssertEqual(firstDrawer, cache.drawerKey(store))
+        cache.preferences.sortBy = .name
+        XCTAssertNotEqual(firstDrawer, cache.drawerKey(store))
+        cache.updateArchive(["approval"])
+        let revision = cache.archiveRevision
+        cache.updateArchive(["approval"])
+        XCTAssertEqual(cache.archiveRevision, revision)
+        await cache.prepareHome(cache.homeKey(store), store: store)
+        await cache.prepareDrawer(cache.drawerKey(store), store: store)
+        await cache.prepareHome(firstHome, store: store)
+        await cache.prepareDrawer(firstDrawer, store: store)
+        XCTAssertEqual(cache.visibleHome(store)?.waitingCount, 0)
+        XCTAssertEqual(cache.visibleDrawer(store)?.waitingCount, 0)
+
+        store.detach()
+        XCTAssertNil(cache.visibleHome(store))
+        XCTAssertNil(cache.visibleDrawer(store))
+        XCTAssertEqual(cache.visibleBotCount(store), 0)
+        await cache.prepareHome(firstHome, store: store)
+        XCTAssertNil(cache.visibleHome(store))
+    }
+
+    func testBoardReusesGroupedRowsAcrossColumnSwitchAndUpdatesArchivesAndTopology() async throws {
+        let cache = WorkProjectionCache(defaults: try isolatedDefaults())
+        var snapshot = makeStore().snapshot
+        snapshot.sessions[0].state = "failed"
+        snapshot.hosts[1].online = false
+        let store = WorkspaceStore(initialSnapshot: snapshot)
+        let nav = NavigationCoordinator()
+        let key = cache.workspaceKey(store)
+        await cache.prepareBoard(key, store: store)
+        let board = try XCTUnwrap(cache.board?.value)
+        XCTAssertEqual(board.columns, [.waiting, .running, .paused, .done, .failed, .unavailable])
+        XCTAssertEqual(board.sessionsByColumn[.failed]?.map(\.id), ["notes"])
+        XCTAssertEqual(board.sessionsByColumn[.unavailable]?.map(\.id), ["publish"])
+        let first = try XCTUnwrap(board.sessionsByColumn[.running])
+        for column in board.columns {
+            nav.boardColumn = column
+            await cache.prepareBoard(cache.workspaceKey(store), store: store)
+            XCTAssertEqual(cache.board?.key, key)
+        }
+        let after = try XCTUnwrap(cache.board?.value.sessionsByColumn[.running])
+        first.withUnsafeBufferPointer { left in
+            after.withUnsafeBufferPointer { right in XCTAssertEqual(left.baseAddress, right.baseAddress) }
+        }
+        cache.updateArchive(["notes", "publish"])
+        await cache.prepareBoard(cache.workspaceKey(store), store: store)
+        XCTAssertEqual(cache.board?.value.columns, [.waiting, .running, .paused, .done])
+        store.removeHost("local")
+        await cache.prepareBoard(cache.workspaceKey(store), store: store)
+        await cache.prepareBoard(key, store: store)
+        XCTAssertEqual(cache.board?.value.sessionsByColumn[.unavailable]?.count, 3)
+        XCTAssertNil(cache.board?.value.sessionsByColumn[.running])
+    }
+
+    func testWorkHomeDistinguishesFirstLoadCacheFailurePartialAndEmptyAfterRecovery() {
+        let original = makeStore().snapshot
+        var snapshot = original
+        snapshot.hosts[1].online = false
+        snapshot.sessions[0].state = "failed"
+        func project(_ value: WorkspaceSnapshot) -> WorkHomeProjection {
+            WorkHomeEngine.build(topology: WorkspaceTopology(snapshot: value, preferences: Preferences()),
+                                 isRemote: true, macName: "Studio", botSnapshot: [:], botStatuses: [:],
+                                 localBots: [], localMessages: [], now: now)
+        }
+        let partial = project(snapshot)
+        XCTAssertEqual(partial.exceptions.map(\.id), ["session:notes", "session:publish"])
+        XCTAssertEqual(partial.exceptions.map(\.status), [.failed, .unavailable])
+        XCTAssertEqual(partial.idle.map(\.id), ["session:docs"])
+        XCTAssertEqual(partial.offlineHosts, ["Build Cloud"])
+        XCTAssertEqual(WorkHomePhase.resolve(projection: nil, synced: false, failed: false), .connecting)
+        XCTAssertEqual(WorkHomePhase.resolve(projection: partial, synced: false, failed: false), .syncingCache)
+        XCTAssertEqual(WorkHomePhase.resolve(projection: partial, synced: false, failed: true), .failed)
+        XCTAssertEqual(WorkHomePhase.resolve(projection: partial, synced: true, failed: false), .partial)
+        XCTAssertEqual(WorkHomePhase.resolve(projection: project(original), synced: true, failed: false), .active)
+        let empty = project(.empty)
+        XCTAssertEqual(WorkHomePhase.resolve(projection: empty, synced: false, failed: false), .connecting)
+        XCTAssertEqual(WorkHomePhase.resolve(projection: empty, synced: true, failed: true), .failed)
+        XCTAssertEqual(WorkHomePhase.resolve(projection: empty, synced: true, failed: false), .empty)
+        XCTAssertEqual(WorkHomePhase.resolve(projection: empty, synced: true, failed: false, disconnected: true), .disconnected)
+        let groups = SidebarGroupingEngine.buildGroups(
+            topology: WorkspaceTopology(snapshot: snapshot, preferences: Preferences()), macName: "Studio",
+            groupBy: .status, sortBy: .recent, hideIdle: false
+        )
+        XCTAssertEqual(groups.first { $0.id == "status:exceptions" }?.items.map(\.id), ["notes", "publish"])
+    }
+
+    func testHomeUsesTheProvidedIndexForEveryBotAndHandlesLargeSessionGroups() {
+        var workspace = makeStore().snapshot
+        workspace.sessions = (0..<500).map {
+            TerminalSession(id: "s\($0)", hostID: "local", name: "session \($0)", kind: .tmux,
+                            directory: "/project", state: "running")
+        }
+        let topology = WorkspaceTopology(snapshot: workspace, preferences: Preferences())
+        let groups = SidebarGroupingEngine.buildGroups(topology: topology, macName: "Studio", groupBy: .host,
+                                                       sortBy: .recent, hideIdle: false)
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertEqual(groups.first?.items.count, 500)
+        let conversations: [JSONValue] = (0..<100).map { ["id": .string("bot\($0)"), "kind": "direct"] }
+        let statuses = Dictionary(uniqueKeysWithValues: (0..<100).map { ("bot\($0)", BotMonitor.Status.needsYou("等确认")) })
+        // There are deliberately no threads/executions in this snapshot.
+        let result = WorkHomeEngine.build(topology: topology, isRemote: true, macName: "Studio",
+                                          botSnapshot: ["conversations": .array(conversations)], botStatuses: statuses,
+                                          localBots: [], localMessages: [])
+        XCTAssertEqual(result.active.count, 600)
+        XCTAssertEqual(result.waitingCount, 100)
+        XCTAssertEqual(result.botCount, 100)
+        let buckets = WorkHomeEngine.buildInbox(
+            inboxSnapshot: nil, topology: topology, isRemote: true, macName: "Studio",
+            botSnapshot: ["conversations": .array(conversations)], botStatuses: statuses,
+            localBots: [], localMessages: []
+        )
+        XCTAssertEqual(buckets.working.count, 500)
+        XCTAssertEqual(buckets.waitingCount, 100)
+        XCTAssertTrue(buckets.archived.isEmpty)
+    }
+
+    func testInteractiveDrawerHasSymmetricProgressAndGestureBoundaries() {
+        let right = CGPoint(x: 250, y: 10)
+        XCTAssertTrue(DrawerInteraction.accepts(open: false, root: true, startX: 12, velocity: right))
+        XCTAssertFalse(DrawerInteraction.accepts(open: false, root: false, startX: 12, velocity: right))
+        XCTAssertFalse(DrawerInteraction.accepts(open: false, root: true, startX: 32, velocity: right))
+        XCTAssertFalse(DrawerInteraction.accepts(open: false, root: true, startX: 5, velocity: CGPoint(x: 10, y: 60)))
+        XCTAssertTrue(DrawerInteraction.accepts(open: true, root: false, startX: 200, velocity: CGPoint(x: -250, y: 10)))
+        XCTAssertFalse(DrawerInteraction.accepts(open: true, root: true, startX: 25, velocity: right))
+        for distance: CGFloat in [-20, 0, 60, 150, 400] {
+            let opening = DrawerInteraction.progress(open: false, translation: distance, width: 300)
+            let closing = DrawerInteraction.progress(open: true, translation: -distance, width: 300)
+            XCTAssertEqual(opening + closing, 1, accuracy: 0.001)
+            XCTAssertTrue((0...1).contains(opening))
+        }
+        XCTAssertFalse(DrawerInteraction.target(open: false, translation: 70, velocity: 0, width: 300))
+        XCTAssertTrue(DrawerInteraction.target(open: true, translation: -70, velocity: 0, width: 300))
+        XCTAssertTrue(DrawerInteraction.target(open: false, translation: 70, velocity: 900, width: 300))
+        XCTAssertFalse(DrawerInteraction.target(open: true, translation: -70, velocity: -900, width: 300))
+    }
+
+    func testWorkRowWrapsBilingualSessionAndHostNamesAtAccessibilitySizes() {
+        let item = WorkInboxRowItem(
+            id: "session:s", target: .session(id: "s"),
+            title: "云数据库 Large model integration · Claude Sonnet 4.6",
+            projectLabel: "ELO/feature/worktree/远程访问优化", hostLabel: "Build Cloud · 上海主机",
+            tone: .failed, statusLabel: "不可用", timeText: "2m", sortDate: now, unread: false,
+            priorityRank: 2, canArchive: true, canUnarchive: false, sessionID: "s", inboxItem: nil, hostID: "cloud"
+        )
+        func measure(_ size: DynamicTypeSize) -> CGSize {
+            let view = WorkHomeRowLabel(item: item, dimmed: false).environment(\.dynamicTypeSize, size)
+            let host = UIHostingController(rootView: view)
+            return host.sizeThatFits(in: CGSize(width: 276, height: 2000))
+        }
+        let standard = measure(.large)
+        let accessible = measure(.accessibility3)
+        XCTAssertGreaterThan(standard.height, 44)
+        XCTAssertLessThanOrEqual(ceil(accessible.width), 276)
+        XCTAssertGreaterThan(accessible.height, standard.height * 2)
+    }
+
+    func testCancellingVoiceStartupIsSilentInBothComposerModes() async {
+        let input = VoiceInput()
+        for mode in [VoiceInput.InteractionMode.tap, .hold] {
+            input.begin(context: VoiceContext(), canEdit: true, releaseTitle: "松手 发送", interactionMode: mode)
+            XCTAssertEqual(input.interactionMode, mode)
+            XCTAssertEqual(input.phase, .starting)
+            let result = await input.release(as: .cancel)
+            XCTAssertNil(result)
+            XCTAssertEqual(input.phase, .idle)
+            XCTAssertNil(input.lastError)
+            XCTAssertEqual(input.bufferedSampleCount, 0)
+        }
+    }
+
+    func testCancellingWhileFinishingDiscardsLateDictation() async {
+        @MainActor final class Recognizer: SpeechRecognizing {
+            var onText: ((VolcanoFrame.Response) -> Void)?
+            var onFailure: ((Error) -> Void)?
+            let heardBack = true
+            let audioSink: VoiceSampleSink = { _ in true }
+            var onFinish: (() async -> Void)?
+            func start(plan: HotwordPlan) async throws {}
+            func finish() async -> String {
+                await onFinish?()
+                return "late transcript"
+            }
+            func cancel() {}
+        }
+        let input = VoiceInput()
+        let recognizer = Recognizer()
+        recognizer.onFinish = {
+            XCTAssertEqual(input.phase, .finishing)
+            await input.release(as: .cancel)
+        }
+        input.use(recognizer, engine: .apple,
+                  plan: HotwordPlan(preferences: VoicePreferences(), context: VoiceContext()), fallback: false)
+        await input.waitForStartup()
+        let result = await input.release(as: .send)
+        XCTAssertNil(result)
+        XCTAssertNil(recognizer.onText)
+        XCTAssertNil(recognizer.onFailure)
+        XCTAssertEqual(input.phase, .idle)
     }
 
     // MARK: - Dual quota rings
@@ -891,12 +1148,6 @@ import XCTest
     private let cloud = WorkEnvSelection(kind: .cloud, label: "Build Cloud", hostID: "cloud")
     private let ssh = WorkEnvSelection(kind: .ssh, label: "Atlas", hostID: "ssh")
 
-    private struct FixtureWorkspace: WorkspacePersistence {
-        let snapshot: WorkspaceSnapshot
-        func load() -> WorkspaceDocument? { WorkspaceDocument(snapshot: snapshot) }
-        func save(_ document: WorkspaceDocument) {}
-    }
-
     private func makeStore() -> WorkspaceStore {
         let hosts = [
             MoshiCore.Host(id: "local", name: "Studio", address: "localhost", username: "dev", port: 22, online: true),
@@ -922,7 +1173,7 @@ import XCTest
             ChatMessage(id: "last", botID: bot.id, author: .bot, text: "Ready", createdAt: now.addingTimeInterval(-120))
         ]
         let snapshot = WorkspaceSnapshot(hosts: hosts, stages: [], tasks: [], sessions: sessions, bots: [bot], messages: messages)
-        return WorkspaceStore(persistence: FixtureWorkspace(snapshot: snapshot))
+        return WorkspaceStore(initialSnapshot: snapshot)
     }
 
     private var botSnapshot: JSONValue {

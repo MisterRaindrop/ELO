@@ -1,4 +1,6 @@
-use super::direct_exec::DirectExec;
+#[cfg(test)]
+use super::input::MAX_INPUT_BYTES;
+use super::{direct_exec::DirectExec, input::Input};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -6,20 +8,17 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    mpsc::{self, SyncSender},
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
 // POLLIN/HUP wake immediately. Check waitpid as a fallback when a descendant
 // inherited the slave after the session leader exited.
 const CHILD_CHECK_MS: i32 = 500;
-const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct Pty {
     master: File,
-    input: SyncSender<Vec<u8>>,
-    input_bytes: Arc<AtomicUsize>,
+    input: Arc<Input>,
     stopped: Arc<AtomicBool>,
     process: Arc<Mutex<ProcessGroup>>,
     pub pid: u32,
@@ -31,6 +30,7 @@ pub struct Reader {
     stopped: Arc<AtomicBool>,
     process: Arc<Mutex<ProcessGroup>>,
     ephemeral: bool,
+    input: Arc<Input>,
 }
 
 #[derive(Default)]
@@ -97,17 +97,15 @@ impl Pty {
         }
         let stopped = Arc::new(AtomicBool::new(false));
         let process = Arc::new(Mutex::new(ProcessGroup::default()));
-        let input_bytes = Arc::new(AtomicUsize::new(0));
-        let (input, pending) = mpsc::sync_channel::<Vec<u8>>(128);
+        let input = Arc::new(Input::default());
         let writer_stopped = Arc::clone(&stopped);
-        let writer_bytes = Arc::clone(&input_bytes);
+        let pending = Arc::clone(&input);
         // Reserve the writer before exec so any startup error guarantees that
         // no program ran.
         std::thread::Builder::new()
             .name("pty-write".into())
             .spawn(move || {
-                while let Ok(bytes) = pending.recv() {
-                    let mut remaining = &bytes[..];
+                pending.run(|mut remaining| {
                     while !remaining.is_empty() && !writer_stopped.load(Ordering::Relaxed) {
                         match write_master.write(remaining) {
                             Ok(0) => {
@@ -125,17 +123,16 @@ impl Pty {
                             }
                         }
                     }
-                    writer_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
-                }
+                    remaining.is_empty()
+                });
             })?;
-        let child = command.spawn()?;
+        let child = command.spawn().inspect_err(|_| input.close())?;
         drop(command);
         let pid = child.id();
         Ok((
             Self {
                 master,
-                input,
-                input_bytes,
+                input: Arc::clone(&input),
                 stopped: Arc::clone(&stopped),
                 process: Arc::clone(&process),
                 pid,
@@ -146,23 +143,17 @@ impl Pty {
                 stopped,
                 process,
                 ephemeral,
+                input,
             },
         ))
     }
 
+    pub(crate) fn input(&self) -> &Arc<Input> {
+        &self.input
+    }
+
     pub fn write(&self, bytes: Vec<u8>) -> bool {
-        let len = bytes.len();
-        if self.stopped.load(Ordering::Relaxed)
-            || self.input_bytes.load(Ordering::Relaxed) + len > MAX_INPUT_BYTES
-        {
-            return false;
-        }
-        self.input_bytes.fetch_add(len, Ordering::Relaxed);
-        if self.input.try_send(bytes).is_err() {
-            self.input_bytes.fetch_sub(len, Ordering::Relaxed);
-            return false;
-        }
-        true
+        self.input.try_write(bytes).is_ok()
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
@@ -206,6 +197,7 @@ impl Pty {
 
     pub fn signal_ephemeral(&self, signal: i32) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.input.close();
         let mut process = self.process.lock().unwrap();
         if !process.reaped {
             process.signal(&self.master, self.pid, signal);
@@ -235,6 +227,7 @@ impl ProcessGroup {
 impl Drop for Pty {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.input.close();
     }
 }
 
@@ -275,6 +268,7 @@ impl Reader {
             }
         }
         self.stopped.store(true, Ordering::Relaxed);
+        self.input.close();
         let status = exited.or_else(|| {
             // The only route here is a wait error. Stop signaling before retrying.
             self.process.lock().unwrap().reaped = true;
@@ -299,6 +293,7 @@ impl Reader {
                     Ok(false) => {}
                     Ok(true) => {
                         self.stopped.store(true, Ordering::Relaxed);
+                        self.input.close();
                         status = self.reap_group().ok();
                         if status.is_none() {
                             break;

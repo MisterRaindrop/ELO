@@ -6,6 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import { ipcChannels, type HostSnapshot, type SessionRecord, type SidebarProjectsState } from "../../../shared/contracts";
 import { worktreeCleanupChannels, type WorktreeCleanupCandidate } from "../../../shared/worktree-cleanup";
 import { worktreeChannels, type WorktreeOverview, type WorktreeOverviewInput } from "../../../shared/worktrees";
+import { canFocusTerminal } from "../focus-scope";
+import { installMenuKeys } from "../menu-keys";
+import { WorkspaceBoard } from "../workspace-board/WorkspaceBoard";
+import { endSidebarWorktreeDrag, PROJECT_DRAG_MIME, WORKTREE_DRAG_MIME } from "../workspace-board/sidebar-drag-bridge";
 import { endSessionDrag, SESSION_DRAG_TYPE } from "../terminal/session-drag";
 import { projectKey } from "./projects";
 import { SessionHub, type SessionHubProps } from "./SessionHub";
@@ -82,9 +86,15 @@ beforeEach(() => {
 });
 afterEach(() => {
   endSessionDrag();
+  endSidebarWorktreeDrag();
   cleanup();
   vi.unstubAllGlobals();
 });
+
+// A background overview poll may finish between a settings save and the assertion.
+function savedSettings(): unknown[] {
+  return invoke.mock.calls.filter(([channel]) => channel === worktreeChannels.settingsSave).map(([, value]) => value);
+}
 
 function overviewState(...answers: WorktreeOverview[]) {
   return {
@@ -162,6 +172,124 @@ function openSubmenu(menu: HTMLElement, name: string): HTMLElement {
 }
 
 describe("SessionHub worktrees", () => {
+  it("owns the keyboard across a real sidebar menu, a portal submenu and two Escapes back to xterm", () => {
+    const uninstall = installMenuKeys();
+    try {
+      const terminalKey = vi.fn();
+      render(<><div className="xterm"><textarea aria-label="xterm" onKeyDown={terminalKey} /></div>{hub()}</>);
+      const terminal = screen.getByRole("textbox", { name: "xterm" });
+      terminal.focus();
+      expect(fireEvent.mouseDown(row("s-wt"), { button: 2 })).toBe(false);
+      expect(fireEvent.mouseDown(row("s-wt"), { button: 0, ctrlKey: true })).toBe(false);
+      expect(fireEvent.mouseDown(row("s-wt"), { button: 0 })).toBe(true);
+      const sessionMenu = openSessionMenu("s-wt");
+      const first = sessionMenu.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')!;
+      expect(first).toHaveFocus();
+      expect(canFocusTerminal()).toBe(false);
+      // Simulate an activation that was already queued before the context menu opened.
+      terminal.focus();
+      expect(first).toHaveFocus();
+      fireEvent.keyDown(first, { key: "ArrowDown" });
+      expect(first).not.toHaveFocus();
+      fireEvent.click(menuItem(sessionMenu, `worktree 操作 · ${BRANCH} →`));
+      const menu = screen.getByRole("menu", { name: "worktree 操作" });
+      const copy = menuItem(menu, "复制");
+      const navigate = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
+      for (let i = 0; i < 24 && document.activeElement !== copy; i++) navigate("ArrowDown");
+      expect(copy).toHaveFocus();
+      navigate("ArrowRight");
+      const sub = screen.getByRole("menu", { name: "复制" });
+      expect(menuItem(sub, "复制路径")).toHaveFocus();
+      navigate("ArrowDown");
+      expect(menuItem(sub, "复制分支名")).toHaveFocus();
+      navigate("x");
+      fireEvent.keyDown(document.activeElement!, { key: "Escape", isComposing: true });
+      expect(sub).toBeInTheDocument();
+      navigate("Escape");
+      expect(sub).not.toBeInTheDocument();
+      expect(copy).toHaveFocus();
+      expect(canFocusTerminal()).toBe(false);
+      navigate("Escape");
+      expect(menu).not.toBeInTheDocument();
+      expect(terminal).toHaveFocus();
+      expect(canFocusTerminal()).toBe(true);
+      expect(terminalKey).not.toHaveBeenCalled();
+    } finally {
+      uninstall();
+    }
+  });
+
+  it("passes the original focus through a menu replaced by a modal and wraps Tab at its edges", () => {
+    render(<><button type="button">Outside</button>{hub()}</>);
+    const before = screen.getByRole("button", { name: "Outside" });
+    before.focus();
+    fireEvent.click(menuItem(openSessionWorktree(), "编辑详情…"));
+    const dialog = screen.getByRole("dialog", { name: "编辑工作树详情" });
+    const first = within(dialog).getAllByRole("textbox")[0]!;
+    const last = within(dialog).getByRole("button", { name: "保存" });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Escape" });
+    expect(dialog).not.toBeInTheDocument();
+    expect(before).toHaveFocus();
+  });
+
+  it("drags actual project, branch and empty checkout rows onto the board, leaving session drag to panes", () => {
+    const sessions = [session("s-main", REPO), session("s-wt", WT, { runtimeState: "working" })];
+    stored.shownWorktrees = [{ hostId: "host-1", path: EXTERNAL }];
+    const view = () => (
+      <>
+        {hub({ boardOpen: true }, sessions)}
+        <WorkspaceBoard
+          open language="zh-CN" hosts={[host(sessions)]} projects={stored} chats={[]}
+          overviews={{ "host-1": overview }} paneParents={{}} where={{}} connectedSessionIds={new Set()}
+          unreadCompletedSessionIds={new Set()} onProjectsChange={(next) => { stored = next; }}
+          onOpenSession={vi.fn()} onOpenChat={vi.fn()} onNewSession={vi.fn()} onClose={vi.fn()}
+        />
+      </>
+    );
+    const { rerender } = render(view());
+    const lane = screen.getByRole("region", { name: "Done" });
+    const drag = (source: HTMLElement, expectedMime: string) => {
+      expect(source).toHaveAttribute("draggable", "true");
+      const contents = new Map<string, string>();
+      const dataTransfer = {
+        get types() { return [...contents.keys()]; },
+        getData: (mime: string) => contents.get(mime) ?? "",
+        setData: (mime: string, value: string) => contents.set(mime, value),
+        dropEffect: "none",
+      };
+      fireEvent.pointerDown(source, { button: 0, pointerId: 1 });
+      fireEvent.dragStart(source, { dataTransfer });
+      expect(dataTransfer.types).toEqual([expectedMime]);
+      fireEvent.dragOver(lane, { dataTransfer });
+      if (expectedMime === SESSION_DRAG_TYPE) {
+        expect(dataTransfer.dropEffect).toEqual("none");
+        expect(lane).not.toHaveClass("wb-lane--drag-over");
+        expect(screen.getByText(/请拖动侧栏的项目名/)).toBeVisible();
+      } else {
+        expect(lane).toHaveClass("wb-lane--drag-over");
+        expect(dataTransfer.dropEffect).toEqual("move");
+      }
+      fireEvent.drop(lane, { dataTransfer });
+      fireEvent.dragEnd(source, { dataTransfer });
+      rerender(view());
+    };
+    drag(row("s-wt"), SESSION_DRAG_TYPE);
+    expect(stored.workspaceBoardKeys).toBeUndefined();
+    drag(within(row("s-wt")).getByText(`⎇ ${BRANCH}`), WORKTREE_DRAG_MIME);
+    expect(stored.workspaceBoardKeys).toEqual([WT_KEY]);
+    expect(within(lane).getByText(BRANCH)).toBeVisible();
+    drag(row("review"), WORKTREE_DRAG_MIME);
+    drag(screen.getByRole("button", { name: "app ☁ dev" }), PROJECT_DRAG_MIME);
+    expect(stored.worktreeStatuses).toEqual({
+      [WT_KEY]: "completed", [worktreeKey("host-1", EXTERNAL)]: "completed", [MAIN_KEY]: "completed",
+    });
+  });
+
   it("keeps the same repo and branch on two hosts separate and starts sessions in the chosen checkout", () => {
     const onNewSession = vi.fn();
     const props = { ...sameRepoHosts(), onNewSession };
@@ -668,11 +796,14 @@ describe("SessionHub worktrees", () => {
     const dialog = await screen.findByRole("dialog");
     await within(dialog).findByRole("textbox", { name: /设置脚本/u });
     await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "保存" })); });
-    expect(invoke).toHaveBeenLastCalledWith(worktreeChannels.settingsSave, expect.objectContaining({ machine: "m-a" }));
+    expect(savedSettings()).toEqual([expect.objectContaining({ machine: "m-a" })]);
     expect(within(dialog).getByRole("alert")).toHaveTextContent("这台主机连到的机器变了，刚才没有保存");
     expect(within(dialog).getByRole("textbox", { name: /共享目录/u })).toHaveValue("vendor");
     await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "确认并保存" })); });
-    expect(invoke).toHaveBeenLastCalledWith(worktreeChannels.settingsSave, expect.objectContaining({ machine: "m-b", sharedDirectories: ["vendor"] }));
+    expect(savedSettings()).toEqual([
+      expect.objectContaining({ machine: "m-a" }),
+      expect.objectContaining({ machine: "m-b", sharedDirectories: ["vendor"] }),
+    ]);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
@@ -732,9 +863,12 @@ describe("SessionHub worktrees", () => {
     await act(async () => {
       fireEvent.click(within(menu).getByRole("menuitemradio", { name: "通过 Worktree 启动" }));
     });
-    expect(invoke).toHaveBeenCalledWith(worktreeChannels.settingsSave, {
-      hostId: "host-1", repo: REPO, machine: "m-a", sharedDirectories: ["node_modules"], setupScript: "pnpm install\n", launchMode: "worktree",
-    });
+    const baseSettings = {
+      hostId: "host-1", repo: REPO, machine: "m-a", sharedDirectories: ["node_modules"], setupScript: "pnpm install\n",
+    };
+    const worktree = { ...baseSettings, launchMode: "worktree" };
+    const direct = { ...baseSettings, launchMode: "direct" };
+    expect(savedSettings()).toEqual([worktree]);
 
     // Reopening shows the project override checked and offers resetting back to global default.
     const reopened = openDirectoryMenu();
@@ -748,18 +882,14 @@ describe("SessionHub worktrees", () => {
     expect(select).toHaveValue("worktree");
     fireEvent.change(select, { target: { value: "direct" } });
     await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "保存" })); });
-    expect(invoke).toHaveBeenLastCalledWith(worktreeChannels.settingsSave, {
-      hostId: "host-1", repo: REPO, machine: "m-a", sharedDirectories: ["node_modules"], setupScript: "pnpm install\n", launchMode: "direct",
-    });
+    expect(savedSettings()).toEqual([worktree, direct]);
 
     // Resetting back to global default from the menu omits launchMode.
     openDirectoryMenu();
     await act(async () => {
       fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "恢复跟随全局（当前目录）" }));
     });
-    expect(invoke).toHaveBeenLastCalledWith(worktreeChannels.settingsSave, {
-      hostId: "host-1", repo: REPO, machine: "m-a", sharedDirectories: ["node_modules"], setupScript: "pnpm install\n",
-    });
+    expect(savedSettings()).toEqual([worktree, direct, baseSettings]);
   });
 
   it("clamps a tall repository context menu inside the viewport when opened near the bottom", async () => {

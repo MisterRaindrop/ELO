@@ -41,6 +41,8 @@ use crate::protocol::{
 use crate::relay::UplinkPrincipal;
 use crate::terminal_stream::{FrameKind, TerminalFrame, gzip};
 
+mod snapshot;
+use snapshot::{SnapshotCache, snapshot};
 mod stream_body;
 use stream_body::{StreamWriter, streaming_body};
 
@@ -105,11 +107,13 @@ struct Inner {
     events: EventHub,
     instance_id: String,
     revision: AtomicU64,
+    snapshots: Mutex<SnapshotCache>,
     writes: Mutex<WriteRequests>,
     event_clients: Mutex<HashMap<String, usize>>,
     streams: Arc<Semaphore>,
     uploads: Semaphore,
     auth_changed: watch::Sender<()>,
+    auth_gate: Arc<Semaphore>,
     stopping: watch::Sender<bool>,
     relay_sync: Mutex<Option<crate::relay::client::RelaySync>>,
 }
@@ -171,11 +175,13 @@ impl MobileServer {
                 events,
                 instance_id: Uuid::new_v4().to_string(),
                 revision: AtomicU64::new(0),
+                snapshots: Mutex::default(),
                 writes: Mutex::new(WriteRequests::default()),
                 event_clients: Mutex::new(HashMap::new()),
                 streams: Arc::new(Semaphore::new(128)),
                 uploads: Semaphore::new(2),
                 auth_changed: watch::channel(()).0,
+                auth_gate: Arc::new(Semaphore::new(1)),
                 stopping: watch::channel(false).0,
                 relay_sync: Mutex::new(None),
             }),
@@ -201,8 +207,45 @@ impl MobileServer {
         sync.refresh().await
     }
 
+    // The auth store owns a single SQLite connection. Wait for admission
+    // asynchronously, and hold the permit in the worker even on cancellation.
+    pub(crate) async fn auth_worker<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&AuthService) -> T + Send + 'static,
+    ) -> Result<T, AuthError> {
+        let auth = self.0.auth.clone();
+        let permit = self
+            .0
+            .auth_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AuthError::Unavailable)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            operation(&auth)
+        })
+        .await
+        .map_err(|_| AuthError::Unavailable)
+    }
+
+    pub(crate) async fn authenticate_device(
+        &self,
+        token: String,
+        owner: Option<String>,
+    ) -> Result<Device, AuthError> {
+        self.auth_worker(move |auth| auth.authenticate(&token, owner.as_deref()))
+            .await?
+    }
+
     pub async fn revoke(&self, device_id: Option<&str>) -> CoreResult<usize> {
-        let revoked = self.0.auth.revoke(device_id).map_err(ApiError::from);
+        let id = device_id.map(str::to_owned);
+        let revoked = self
+            .auth_worker(move |auth| auth.revoke(id.as_deref()))
+            .await
+            .and_then(|result| result)
+            .map_err(ApiError::from);
+        self.0.snapshots.lock().unwrap().invalidate(device_id);
         self.0.auth_changed.send_replace(());
         let sync = self.0.relay_sync.lock().unwrap().clone();
         if let Some(sync) = sync {
@@ -513,10 +556,10 @@ impl MobileServer {
         }
         firewall::authorize(&device.scope, command)?;
         self.check_host(&request.input)?;
-        self.require_active(&device)?;
+        self.require_active(&device).await?;
         let auth = Authorized { device, relay };
         let execute = move |state: MobileServer, auth: Authorized, input: Value| async move {
-            state.require_active(&auth.device)?;
+            state.require_active(&auth.device).await?;
             handlers::run_command(
                 state.0.handlers.as_ref(),
                 &auth.device,
@@ -573,19 +616,24 @@ impl MobileServer {
             )
             .await?
         };
-        self.require_active(&auth.device)?;
+        self.require_active(&auth.device).await?;
         if command.name() == "mobile:sessions" {
             self.filter_sessions(&mut result);
         }
-        let workspace = self.workspace(&auth.device, true).await?;
-        self.require_active(&auth.device)?;
+        let workspace = if request.result_only {
+            None
+        } else {
+            let workspace = self.workspace(&auth.device, true).await?;
+            self.require_active(&auth.device).await?;
+            Some(workspace)
+        };
         Ok(CommandResponse { result, workspace })
     }
 
     pub(crate) async fn snapshot_value(&self, device: &Device, advance: bool) -> CoreResult<Value> {
-        self.require_active(device)?;
+        self.require_active(device).await?;
         let workspace = self.workspace(device, advance).await?;
-        self.require_active(device)?;
+        self.require_active(device).await?;
         let mut capabilities: Vec<_> = firewall::commands()
             .chain(self.gateway_commands())
             .filter(|command| {
@@ -595,6 +643,9 @@ impl MobileServer {
             .map(|command| command.name())
             .collect();
         let scoped = device.scope.projects().is_some();
+        if !self.host_native() {
+            capabilities.push("mobile:result-only");
+        }
         if !scoped && !self.host_native() {
             capabilities.push("mobile:events");
             if !self.0.config.direct_endpoints.is_empty() {
@@ -663,12 +714,17 @@ impl MobileServer {
         })
     }
 
-    fn require_active(&self, device: &Device) -> CoreResult<()> {
+    async fn require_active(&self, device: &Device) -> CoreResult<()> {
         let active = match &self.1 {
             Some(connection) => {
                 !*connection.revoked.borrow() && connection.revoked.has_changed().is_ok()
             }
-            None => self.auth().is_active(device),
+            None => {
+                let device = device.clone();
+                self.auth_worker(move |auth| auth.is_active(&device))
+                    .await
+                    .unwrap_or(false)
+            }
         };
         if active {
             Ok(())
@@ -680,12 +736,12 @@ impl MobileServer {
         }
     }
 
-    fn require_guest_device(
+    async fn require_guest_device(
         &self,
         auth: &Authorized,
         mutation: bool,
     ) -> Result<(), GuestLinkError> {
-        if !self.auth().is_active(&auth.device) {
+        if self.require_active(&auth.device).await.is_err() {
             return Err(GuestLinkError::Unauthorized);
         }
         if auth.device.scope.projects().is_some() || (mutation && auth.device.scope.read_only()) {
@@ -826,7 +882,7 @@ impl MobileServer {
             }
             return;
         }
-        while !*stopping.borrow() && self.auth().is_active(device) {
+        while !*stopping.borrow() && self.require_active(device).await.is_ok() {
             tokio::select! {
                 _ = tokio::time::sleep(REVALIDATE) => {},
                 _ = changed.changed() => {},
@@ -1144,10 +1200,10 @@ async fn create_guest_link(
     Extension(auth): Extension<Authorized>,
     Json(request): Json<CreateGuestLinkRequest>,
 ) -> Result<(StatusCode, Json<CreatedGuestLink>), GuestLinkError> {
-    state.require_guest_device(&auth, true)?;
+    state.require_guest_device(&auth, true).await?;
     validate_thread_id(&request.thread_id)?;
     state.read_guest_thread(&request.thread_id).await?;
-    state.require_guest_device(&auth, true)?;
+    state.require_guest_device(&auth, true).await?;
     let link = state.0.guest_links.create(&request.thread_id)?;
     Ok((StatusCode::CREATED, Json(link)))
 }
@@ -1156,7 +1212,7 @@ async fn list_guest_links(
     State(state): State<MobileServer>,
     Extension(auth): Extension<Authorized>,
 ) -> Result<Json<Vec<ActiveGuestLink>>, GuestLinkError> {
-    state.require_guest_device(&auth, false)?;
+    state.require_guest_device(&auth, false).await?;
     Ok(Json(state.0.guest_links.list()?))
 }
 
@@ -1165,7 +1221,7 @@ async fn revoke_guest_link(
     Extension(auth): Extension<Authorized>,
     RoutePath(id): RoutePath<String>,
 ) -> Result<StatusCode, GuestLinkError> {
-    state.require_guest_device(&auth, true)?;
+    state.require_guest_device(&auth, true).await?;
     state.0.guest_links.revoke(&id)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1175,7 +1231,7 @@ async fn approve_guest_message(
     Extension(auth): Extension<Authorized>,
     RoutePath(id): RoutePath<String>,
 ) -> Result<Json<PendingGuestMessage>, GuestLinkError> {
-    state.require_guest_device(&auth, true)?;
+    state.require_guest_device(&auth, true).await?;
     Ok(Json(state.0.guest_links.approve(&id)?))
 }
 
@@ -1184,7 +1240,7 @@ async fn dismiss_guest_message(
     Extension(auth): Extension<Authorized>,
     RoutePath(id): RoutePath<String>,
 ) -> Result<Json<PendingGuestMessage>, GuestLinkError> {
-    state.require_guest_device(&auth, true)?;
+    state.require_guest_device(&auth, true).await?;
     Ok(Json(state.0.guest_links.dismiss(&id)?))
 }
 
@@ -1235,7 +1291,7 @@ async fn authenticate_uplink(
         return Err(AuthError::Unauthorized.into());
     }
     let device = principal.device().map_err(|_| AuthError::Unauthorized)?;
-    state.require_active(&device)?;
+    state.require_active(&device).await?;
     request.extensions_mut().insert(Authorized {
         device,
         relay: true,
@@ -1261,7 +1317,10 @@ async fn authenticate(
         .get::<RelayOwner>()
         .map(|owner| owner.0.as_str());
     let relay = owner.is_some();
-    match state.auth().authenticate(token, owner) {
+    match state
+        .authenticate_device(token.to_owned(), owner.map(str::to_owned))
+        .await
+    {
         Ok(device) => {
             request
                 .extensions_mut()
@@ -1279,11 +1338,11 @@ async fn pair(
 ) -> ApiResult<Response> {
     let (parts, body) = request.into_parts();
     let input: PairRequest = read_json(body, JSON_LIMIT).await?;
-    let response = state.auth().redeem(
-        input,
-        &state.0.config.name,
-        owner.as_ref().map(|owner| owner.0.0.as_str()),
-    )?;
+    let name = state.0.config.name.clone();
+    let relay_owner = owner.as_ref().map(|owner| owner.0.0.clone());
+    let response = state
+        .auth_worker(move |auth| auth.redeem(input, &name, relay_owner.as_deref()))
+        .await??;
     if owner.is_some()
         && let Err(error) = state.sync_relay().await
     {
@@ -1291,36 +1350,6 @@ async fn pair(
         return Err(error.into());
     }
     Ok(json_reply(&parts.headers, &response))
-}
-
-async fn snapshot(
-    State(state): State<MobileServer>,
-    Extension(auth): Extension<Authorized>,
-    headers: HeaderMap,
-) -> ApiResult<Response> {
-    let mut body = state.snapshot_value(&auth.device, false).await?;
-    let etag = etag(&body);
-    if body["sync"]["revision"] != 0
-        && headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|tag| tag.trim().trim_start_matches("W/") == etag)
-            })
-    {
-        return Ok(with_etag(StatusCode::NOT_MODIFIED.into_response(), &etag));
-    }
-    body["sync"]["revision"] = (state.0.revision.fetch_add(1, Ordering::Relaxed) + 1).into();
-    Ok(with_etag(json_reply(&headers, &body), &self::etag(&body)))
-}
-
-fn etag(body: &Value) -> String {
-    let digest = hex::encode(Sha256::digest(
-        serde_json::to_vec(body).expect("serializing JSON value"),
-    ));
-    format!("\"{}\"", &digest[..24])
 }
 
 fn with_etag(mut response: Response, etag: &str) -> Response {
@@ -1421,7 +1450,7 @@ async fn endpoint(
     let run_auth = auth.clone();
     let run_input = input.clone();
     let execute = async move {
-        run_state.require_active(&run_auth.device)?;
+        run_state.require_active(&run_auth.device).await?;
         let operation = run_state
             .0
             .handlers
@@ -1466,7 +1495,7 @@ async fn endpoint(
     } else {
         execute.await?
     };
-    state.require_active(&auth.device)?;
+    state.require_active(&auth.device).await?;
     Ok(json_reply(&parts.headers, &result))
 }
 
@@ -1515,7 +1544,11 @@ fn json_reply(headers: &HeaderMap, value: &impl serde::Serialize) -> Response {
         None
     };
     let gzipped = compressed.is_some();
-    let mut response = Response::new(Body::from(compressed.unwrap_or(bytes)));
+    json_bytes(compressed.unwrap_or(bytes), gzipped)
+}
+
+fn json_bytes(bytes: impl Into<Body>, gzipped: bool) -> Response {
+    let mut response = Response::new(bytes.into());
     let output = response.headers_mut();
     output.insert(
         header::CONTENT_TYPE,
@@ -1738,7 +1771,7 @@ async fn terminal_stream(
             query.resync.as_deref() == Some("1"),
         )
         .await?;
-    state.require_active(&auth.device)?;
+    state.require_active(&auth.device).await?;
     let mut frames = subscription.frames;
     let mut cursor = subscription.initial_cursor;
     if let Ok(upgrade) = upgrade {
@@ -1790,7 +1823,9 @@ async fn terminal_stream(
 }
 
 fn end_terminal(frame: &TerminalFrame) -> bool {
-    matches!(frame.kind, FrameKind::Exit | FrameKind::GapError)
+    // A strict gap closes its producer. An unrecoverable final gap can
+    // additionally carry the exit status in the next ordered frame.
+    frame.kind == FrameKind::Exit
 }
 
 #[derive(Deserialize)]
@@ -1836,7 +1871,7 @@ async fn simulator_stream(
         .handlers
         .simulator_h264(auth.context(), &query.simulator_id)
         .await?;
-    state.require_active(&auth.device)?;
+    state.require_active(&auth.device).await?;
     let body = streaming_body(move |mut writer| async move {
         let _guard = guard;
         let mut queue = VideoQueue::default();
@@ -1891,7 +1926,7 @@ async fn send_chunks(
     mut chunks: tokio::sync::mpsc::Receiver<axum::body::Bytes>,
     media_type: &'static str,
 ) -> ApiResult<Response> {
-    state.require_active(&auth.device)?;
+    state.require_active(&auth.device).await?;
     let body = streaming_body(move |mut writer| async move {
         let _guard = guard;
         tokio::select! {
@@ -1941,7 +1976,7 @@ async fn download(
     let (input, folder) = transfer_input(query, "path")?;
     state.check_transfer(Endpoint::FileDownload, &input)?;
     let guard = state.claim_stream()?;
-    state.require_active(&auth.device)?;
+    state.require_active(&auth.device).await?;
     let file = match handlers::scoped_download(
         state.0.handlers.as_ref(),
         &auth.device,
@@ -2026,12 +2061,12 @@ async fn upload(
     {
         input["directory"] = path.into();
     }
-    state.require_active(&auth.device)?;
+    state.require_active(&auth.device).await?;
     let value = state
         .0
         .handlers
         .upload(auth.context(), input, Body::from(data))
         .await?;
-    state.require_active(&auth.device)?;
+    state.require_active(&auth.device).await?;
     Ok(json_reply(&parts.headers, &public_result(value)))
 }

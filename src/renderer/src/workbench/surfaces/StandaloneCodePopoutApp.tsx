@@ -12,6 +12,7 @@ import {
   type SurfaceWorkbenchEvent,
 } from "../../../../shared/surface-workbench";
 import { LazyCodeSurface } from "./LazyCodeSurface";
+import { readRemoteDirectory } from "../read-remote-directory";
 import type { MonacoCodeOpenTarget } from "./monaco/types";
 import { HoverTooltip } from "../../components/HoverTooltip";
 import "./RightSurfacePanel.css";
@@ -127,18 +128,11 @@ export function StandaloneCodePopoutApp(): React.JSX.Element {
   }, [payload?.activeFilePath, payload?.activeLine]);
 
   const handleReadRemoteDirectory = useCallback(
-    async (path: string): Promise<RemoteDirectoryListing> => {
+    async (path: string, signal?: AbortSignal): Promise<RemoteDirectoryListing> => {
       if (!payload?.hostId) {
         throw new Error("No active Host");
       }
-      const listing = await window.moshi.invoke<RemoteDirectoryListing>(
-        ipcChannels.remoteDirectoryList,
-        { hostId: payload.hostId, ...(path ? { path } : {}) },
-      );
-      if (!listing || typeof listing.path !== "string" || !Array.isArray(listing.entries)) {
-        throw new Error("Remote directory returned an invalid response");
-      }
-      return listing;
+      return readRemoteDirectory(payload.hostId, path, signal);
     },
     [payload?.hostId],
   );

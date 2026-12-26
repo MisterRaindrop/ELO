@@ -21,7 +21,7 @@ import Testing
         let disk = FileWorkspacePersistence(url: root.appending(path: "cache.json"))
         let original = Data([0, 255, 3, 123]); try original.write(to: disk.url)
         let store = WorkspaceStore(); let mac = client()
-        #expect(throws: (any Error).self) { try store.connect(to: mac, persistence: disk) }
+        await #expect(throws: (any Error).self) { try await store.connect(to: mac, persistence: disk) }
         store.preferences.appearance = .beige
         store.preferences.focusedTaskIDs = ["v1", "deleted"]
         store.preferences.terminalAlwaysDark = true
@@ -34,21 +34,22 @@ import Testing
         let backup = try #require(store.cacheBackups.first)
         #expect(try Data(contentsOf: backup) == original)
         store.preferences.terminalSize = 19
-        let reopened = WorkspaceStore(); try reopened.connect(to: mac, persistence: disk)
+        await store.flushPersistence()
+        let reopened = WorkspaceStore(); try await reopened.connect(to: mac, persistence: disk)
         #expect(reopened.cacheBackups == [backup])
         #expect(reopened.preferences.terminalSize == 19 && reopened.preferences.appearance == .beige)
         #expect(reopened.preferences.focusedTaskIDs == ["v1"])
         #expect(reopened.preferences.terminalAlwaysDark == true)
         #expect(try Data(contentsOf: backup) == original)
         await #expect(throws: (any Error).self) { try await reopened.repairRemoteCache(using: response) }
-        #expect(try disk.recoveryBackups().count == 1)
+        #expect(try await disk.recoveryBackups().count == 1)
     }
     @Test func networkFailureOrCancellationNeverReplacesTheOriginal() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let disk = FileWorkspacePersistence(url: root.appending(path: "cache.json"))
         let original = Data("broken cache".utf8); try original.write(to: disk.url)
         let store = WorkspaceStore()
-        #expect(throws: (any Error).self) { try store.connect(to: client(), persistence: disk) }
+        await #expect(throws: (any Error).self) { try await store.connect(to: client(), persistence: disk) }
         await #expect(throws: URLError(.notConnectedToInternet)) {
             try await store.repairRemoteCache(using: { throw URLError(.notConnectedToInternet) })
         }
@@ -56,7 +57,7 @@ import Testing
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
         #expect(store.cacheNeedsRepair && !store.isRepairingCache)
-        #expect(try disk.recoveryBackups().isEmpty)
+        #expect(try await disk.recoveryBackups().isEmpty)
         #expect(try Data(contentsOf: disk.url) == original)
     }
     @Test func switchedConnectionAndDuplicateRepairCannotCommitOldSnapshot() async throws {
@@ -64,7 +65,7 @@ import Testing
         let disk = FileWorkspacePersistence(url: root.appending(path: "cache.json"))
         let original = Data("damaged".utf8); try original.write(to: disk.url)
         let store = WorkspaceStore(); let mac = client()
-        #expect(throws: (any Error).self) { try store.connect(to: mac, persistence: disk) }
+        await #expect(throws: (any Error).self) { try await store.connect(to: mac, persistence: disk) }
         var resume: CheckedContinuation<MacSnapshotResponse, Never>?
         let repair = Task { try await store.repairRemoteCache(using: { await withCheckedContinuation { resume = $0 } }) }
         while resume == nil { await Task.yield() }
@@ -72,44 +73,45 @@ import Testing
         await #expect(throws: (any Error).self) { try await store.repairRemoteCache(using: response) }
         // Even reconnecting the same client creates a new storage scope.
         let other = FileWorkspacePersistence(url: root.appending(path: "new.json"))
-        try store.connect(to: mac, persistence: other)
+        try await store.connect(to: mac, persistence: other)
         resume?.resume(returning: response())
         await #expect(throws: MacError.disconnected) { try await repair.value }
         #expect(store.snapshot.tasks.isEmpty && !store.isRepairingCache)
         #expect(try Data(contentsOf: disk.url) == original)
-        #expect(try disk.recoveryBackups().isEmpty)
-        #expect(try other.load() == nil)
+        #expect(try await disk.recoveryBackups().isEmpty)
+        #expect(try await other.load() == nil)
     }
     @Test func backupFailureLeavesCacheLockedAndCanRetry() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let disk = FileWorkspacePersistence(url: root.appending(path: "cache.json"))
         let original = Data("bad JSON".utf8); try original.write(to: disk.url)
         let store = WorkspaceStore()
-        #expect(throws: (any Error).self) { try store.connect(to: client(), persistence: disk) }
+        await #expect(throws: (any Error).self) { try await store.connect(to: client(), persistence: disk) }
         let obstruction = root.appending(path: "CacheBackups"); try Data("not a directory".utf8).write(to: obstruction)
         await #expect(throws: (any Error).self) { try await store.repairRemoteCache(using: response) }
         #expect(store.cacheNeedsRepair && store.persistenceError != nil)
         store.preferences.appearance = .black
         #expect(try Data(contentsOf: disk.url) == original)
-        #expect(throws: (any Error).self) { try store.retrySavingRemoteCache() }
+        await #expect(throws: (any Error).self) { try await store.retrySavingRemoteCache() }
         try FileManager.default.removeItem(at: obstruction)
         try await store.repairRemoteCache(using: response)
-        #expect(try disk.load()?.preferences.appearance == .black)
+        #expect(try await disk.load()?.preferences.appearance == .black)
     }
-    @Test func ordinaryWriteFailureRetriesWithoutDiscardingPendingCreation() throws {
+    @Test func ordinaryWriteFailureRetriesWithoutDiscardingPendingCreation() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let disk = FailingCachePersistence(url: root.appending(path: "cache.json"))
-        let store = WorkspaceStore(); try store.connect(to: client(), persistence: disk)
+        let store = WorkspaceStore(); try await store.connect(to: client(), persistence: disk)
         disk.fail = true
         let draft = TaskCreationDraft(deviceID: "one", title: "uncertain result", note: "", stageID: "plan", priority: "medium", repo: "", completed: false, checklist: [], sessionID: "")
         store.preferences.pendingTaskCreation = draft
+        await store.flushPersistence()
         #expect(store.persistenceError != nil && !store.cacheNeedsRepair && !store.canRepairCache)
-        #expect(throws: (any Error).self) { try store.retrySavingRemoteCache() }
-        disk.fail = false; try store.retrySavingRemoteCache()
+        await #expect(throws: (any Error).self) { try await store.retrySavingRemoteCache() }
+        disk.fail = false; try await store.retrySavingRemoteCache()
         #expect(store.persistenceError == nil)
-        #expect(try disk.load()?.preferences.pendingTaskCreation == draft)
+        #expect(try await disk.load()?.preferences.pendingTaskCreation == draft)
     }
-    @Test func failedReplacementKeepsBothOriginalAndCompletedBackup() throws {
+    @Test func failedReplacementKeepsBothOriginalAndCompletedBackup() async throws {
         let root = try directory()
         defer {
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
@@ -121,9 +123,9 @@ import Testing
         // atomic replacement file, reproducing failure after a successful copy.
         try FileManager.default.createDirectory(at: root.appending(path: "CacheBackups/cache.json"), withIntermediateDirectories: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
-        #expect(throws: (any Error).self) { try disk.rebuild(WorkspaceDocument(snapshot: response().workspace)) }
+        await #expect(throws: (any Error).self) { try await disk.rebuild(WorkspaceDocument(snapshot: response().workspace)) }
         #expect(try Data(contentsOf: disk.url) == original)
-        let backup = try #require(disk.recoveryBackups().first)
+        let backup = try #require(try await disk.recoveryBackups().first)
         #expect(try Data(contentsOf: backup) == original)
     }
 }
@@ -132,9 +134,9 @@ import Testing
     let disk: FileWorkspacePersistence
     var fail = false
     init(url: URL) { disk = FileWorkspacePersistence(url: url) }
-    func load() throws -> WorkspaceDocument? { try disk.load() }
-    func save(_ document: WorkspaceDocument) throws {
+    func load(defaultSnapshot: WorkspaceSnapshot) async throws -> WorkspaceDocument? { try await disk.load(defaultSnapshot: defaultSnapshot) }
+    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) async throws {
         if fail { throw CocoaError(.fileWriteOutOfSpace) }
-        try disk.save(document)
+        try await disk.save(document, changes: changes)
     }
 }

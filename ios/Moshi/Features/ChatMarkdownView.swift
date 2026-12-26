@@ -52,7 +52,9 @@ struct ChatMarkdownDocument {
                 var rows: [[String]] = []
                 while index < lines.count && lines[index].contains("|") && !lines[index].trimmingCharacters(in: .whitespaces).isEmpty {
                     let cells = Self.tableCells(lines[index])
-                    rows.append(Array((cells + Array(repeating: "", count: max(0, headers.count - cells.count))).prefix(headers.count)))
+                    // A wide header followed by many sparse rows must not allocate
+                    // a rectangular matrix of padding. Supply empty cells on display.
+                    rows.append(cells.count > headers.count ? Array(cells.prefix(headers.count)) : cells)
                     index += 1
                 }
                 result.append(.table(headers, rows)); continue
@@ -176,14 +178,35 @@ struct ChatMarkdownView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.moshiPalette) private var palette
 
+    private struct Request: Equatable {
+        let source: String
+        let dark: Bool
+    }
+    @State private var prepared: (Request, ChatRenderedDocument)?
+
     var body: some View {
-        let rendered = ChatMarkdownCache.shared.renderedDocument(for: source, dark: palette.dark)
+        let key = Request(source: source, dark: palette.dark)
+        let current = prepared?.0 == key ? prepared?.1 : ChatMarkdownCache.shared.cachedDocument(for: source, dark: key.dark)
+        if let current {
+            document(current)
+        } else {
+            // A recycled cell can change text or theme before a worker returns.
+            Color.clear.frame(height: 66).accessibilityHidden(true)
+                .task(id: key) {
+                    guard let result = await ChatMarkdownCache.shared.prepareDocument(for: key.source, dark: key.dark),
+                          !Task.isCancelled else { return }
+                    prepared = (key, result)
+                }
+        }
+    }
+
+    private func document(_ rendered: ChatRenderedDocument) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(rendered.segments.indices, id: \.self) { index in
                 segmentView(rendered.segments[index])
             }
             if !rendered.mediaLinks.isEmpty {
-                let visibleMedia = rendered.mediaLinks.prefix(3)
+                let visibleMedia = ChatRenderBudget.inlineMedia(rendered.mediaLinks)
                 ForEach(visibleMedia, id: \.self) { media in
                     InlineMediaCard(url: media.url, title: media.title, kind: media.isVideo ? .video : .pdf)
                 }
@@ -253,31 +276,204 @@ struct ChatMarkdownView: View {
         case .code(let language, let value):
             HighlightedCodeCard(language: language, value: value)
         case .table(let headers, let rows):
-            ScrollView(.horizontal) {
-                Grid(alignment: .leading, horizontalSpacing: 1, verticalSpacing: 1) {
-                    tableRow(headers, header: true)
-                    ForEach(rows.indices, id: \.self) { index in tableRow(rows[index], header: false) }
-                }.background(palette.ink.opacity(0.18))
-            }.accessibilityLabel("Markdown 表格")
+            ChatTableCard(headers: headers, rows: rows)
+        }
+    }
+
+    static func linkified(_ source: String) -> AttributedString {
+        ChatMarkdownCache.shared.linkified(for: source)
+    }
+}
+
+/// The preview and the cache warmer must agree about the work done for each card.
+enum ChatRenderBudget {
+    static let tableRows = 12
+    static let tableColumns = 8
+    static let tableCells = (tableRows + 1) * tableColumns
+    static let tableCellsPerWindow = tableCells * 3
+    static let highlightedBytes = 64 * 1024
+    static let diagramBytes = 32 * 1024
+
+    static func inlineMedia(_ media: [CachedMediaLink]) -> [CachedMediaLink] {
+        var videos = 2, pdfs = 1
+        var result: [CachedMediaLink] = []
+        for link in media {
+            if link.isVideo, videos > 0 { videos -= 1 }
+            else if !link.isVideo, pdfs > 0 { pdfs -= 1 }
+            else { continue }
+            result.append(link)
+            if videos + pdfs == 0 { break }
+        }
+        return result
+    }
+}
+
+private struct ChatTableCard: View {
+    let headers: [String]
+    let rows: [[String]]
+    @Environment(\.moshiPalette) private var palette
+    @State private var expanded = false
+    @State private var selection: IndexPath?
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            Grid(alignment: .leading, horizontalSpacing: 1, verticalSpacing: 1) {
+                tableRow(headers, header: true)
+                ForEach(rows.indices.prefix(ChatRenderBudget.tableRows), id: \.self) { index in
+                    tableRow(rows[index], header: false)
+                }
+            }
+            .background(palette.ink.opacity(0.18))
+        }
+        .accessibilityLabel("Markdown 表格")
+        if rows.count > ChatRenderBudget.tableRows || headers.count > ChatRenderBudget.tableColumns {
+            Button { expanded = true } label: {
+                Label("展开完整表格（\(rows.count) 行 × \(headers.count) 列）", systemImage: "tablecells")
+                    .font(.subheadline).frame(minHeight: 44)
+            }
+            .accessibilityIdentifier("markdown.table.expand")
+            .sheet(isPresented: $expanded, onDismiss: { selection = nil }) {
+                NavigationStack {
+                    ChatTableViewport(headers: headers, rows: rows, palette: palette) { selection = $0 }
+                        .navigationTitle("表格 · \(rows.count) × \(headers.count)")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar { Button("完成") { expanded = false } }
+                        .navigationDestination(item: $selection) { path in
+                            let column = headers.indices.contains(path.item) ? headers[path.item] : ""
+                            let value = ChatTableViewport.text(at: path, headers: headers, rows: rows)
+                            ScrollView {
+                                Text(ChatMarkdownView.linkified(value))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading).padding()
+                            }
+                            .navigationTitle(path.section == 0 ? "表头" : "第 \(path.section) 行 · \(column)")
+                        }
+                }
+            }
         }
     }
 
     private func tableRow(_ cells: [String], header: Bool) -> some View {
         GridRow {
-            ForEach(cells.indices, id: \.self) { index in
-                inline(cells[index]).font(.caption).fontWeight(header ? .semibold : .regular)
+            ForEach(headers.indices.prefix(ChatRenderBudget.tableColumns), id: \.self) { index in
+                Text(ChatMarkdownView.linkified(cells.indices.contains(index) ? cells[index] : "")).font(.caption).fontWeight(header ? .semibold : .regular)
                     .frame(minWidth: 80, maxWidth: 220, alignment: .leading).padding(8)
                     .background(palette.card)
             }
         }
     }
+}
 
-    private func inline(_ source: String) -> Text {
-        Text(Self.linkified(source))
+/// Fixed-size tiles let UIKit calculate the visible rectangle in constant time
+/// without measuring, creating or retaining views for offscreen rows or columns.
+final class ChatTableLayout: UICollectionViewLayout {
+    var rows = 0
+    var columns = 0
+    var tile = CGSize(width: 184, height: 76)
+
+    override var collectionViewContentSize: CGSize {
+        CGSize(width: CGFloat(columns) * tile.width, height: CGFloat(rows) * tile.height)
     }
 
-    static func linkified(_ source: String) -> AttributedString {
-        ChatMarkdownCache.shared.linkified(for: source)
+    override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
+        let visible = rect.intersection(CGRect(origin: .zero, size: collectionViewContentSize))
+        guard !visible.isEmpty else { return [] }
+        let first = max(0, Int(floor(visible.minX / tile.width)))
+        let last = min(columns, Int(ceil(visible.maxX / tile.width)))
+        let top = max(0, Int(floor(visible.minY / tile.height)))
+        let bottom = min(rows, Int(ceil(visible.maxY / tile.height)))
+        var result: [UICollectionViewLayoutAttributes] = []
+        for row in top..<bottom {
+            for column in first..<last {
+                if let item = layoutAttributesForItem(at: IndexPath(item: column, section: row)) { result.append(item) }
+            }
+        }
+        return result
+    }
+
+    override func layoutAttributesForItem(at path: IndexPath) -> UICollectionViewLayoutAttributes? {
+        guard path.section < rows, path.item < columns else { return nil }
+        let result = UICollectionViewLayoutAttributes(forCellWith: path)
+        result.frame = CGRect(x: CGFloat(path.item) * tile.width, y: CGFloat(path.section) * tile.height,
+                              width: tile.width - 1, height: tile.height - 1)
+        return result
+    }
+}
+
+private struct ChatTableViewport: UIViewRepresentable {
+    let headers: [String]
+    let rows: [[String]]
+    let palette: Palette
+    let select: (IndexPath) -> Void
+    @ScaledMetric(relativeTo: .body) private var tileHeight: CGFloat = 88
+    @ScaledMetric(relativeTo: .body) private var tileWidth: CGFloat = 184
+
+    init(headers: [String], rows: [[String]], palette: Palette, select: @escaping (IndexPath) -> Void) {
+        self.headers = headers
+        self.rows = rows
+        self.palette = palette
+        self.select = select
+    }
+
+    static func text(at path: IndexPath, headers: [String], rows: [[String]]) -> String {
+        guard headers.indices.contains(path.item) else { return "" }
+        if path.section == 0 { return headers[path.item] }
+        let index = path.section - 1
+        guard rows.indices.contains(index), rows[index].indices.contains(path.item) else { return "" }
+        return rows[index][path.item]
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UICollectionView {
+        let view = UICollectionView(frame: .zero, collectionViewLayout: ChatTableLayout())
+        view.dataSource = context.coordinator
+        view.delegate = context.coordinator
+        view.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "cell")
+        view.accessibilityIdentifier = "markdown.table.viewport"
+        return view
+    }
+
+    func updateUIView(_ view: UICollectionView, context: Context) {
+        context.coordinator.parent = self
+        guard let layout = view.collectionViewLayout as? ChatTableLayout else { return }
+        layout.rows = rows.count + 1
+        layout.columns = headers.count
+        layout.tile = CGSize(width: tileWidth, height: tileHeight)
+        view.backgroundColor = UIColor(palette.line)
+        layout.invalidateLayout()
+        view.reloadData()
+    }
+
+    @MainActor final class Coordinator: NSObject, UICollectionViewDataSource, UICollectionViewDelegate {
+        var parent: ChatTableViewport
+        init(_ parent: ChatTableViewport) { self.parent = parent }
+        func numberOfSections(in collectionView: UICollectionView) -> Int { parent.rows.count + 1 }
+        func collectionView(_ view: UICollectionView, numberOfItemsInSection section: Int) -> Int { parent.headers.count }
+
+        func collectionView(_ view: UICollectionView, cellForItemAt path: IndexPath) -> UICollectionViewCell {
+            let cell = view.dequeueReusableCell(withReuseIdentifier: "cell", for: path)
+            let header = path.section == 0
+            let text = ChatTableViewport.text(at: path, headers: parent.headers, rows: parent.rows)
+            let palette = parent.palette
+            cell.backgroundColor = UIColor(header ? palette.fill : palette.card)
+            cell.contentConfiguration = UIHostingConfiguration {
+                Text(ChatMarkdownView.linkified(text)).font(.body.weight(header ? .semibold : .regular))
+                    .lineLimit(3).foregroundStyle(palette.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .allowsHitTesting(false)
+            }.margins(.all, 8)
+            cell.isAccessibilityElement = true
+            cell.accessibilityLabel = header ? text : "第 \(path.section) 行，\(parent.headers[path.item])，\(text)"
+            cell.accessibilityTraits = .button
+            cell.accessibilityHint = "查看完整单元格"
+            return cell
+        }
+
+        func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+            collectionView.deselectItem(at: indexPath, animated: false)
+            parent.select(indexPath)
+        }
     }
 }
 
@@ -314,7 +510,7 @@ private struct HighlightedCodeCard: View {
                         .foregroundStyle(palette.secondary)
                 }
                 Spacer()
-                if special != nil {
+                if special != nil && value.utf8.count <= ChatRenderBudget.diagramBytes {
                     Button(showFullPreview ? "收起" : "渲染预览") {
                         showFullPreview.toggle()
                     }
@@ -414,7 +610,8 @@ private struct HighlightedCodeCard: View {
     }
 
     private func highlightedAttributedString(for text: String) -> AttributedString {
-        ChatMarkdownCache.shared.highlightedCode(for: text, language: language, dark: palette.dark)
+        guard text.utf8.count <= ChatRenderBudget.highlightedBytes else { return AttributedString(text) }
+        return ChatMarkdownCache.shared.highlightedCode(for: text, language: language, dark: palette.dark)
     }
 }
 

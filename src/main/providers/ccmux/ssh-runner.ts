@@ -47,8 +47,8 @@ export interface RemoteProcessSpawner {
 }
 
 export interface RemoteFileTransport {
-  uploadFile(host: HostRecord, localPath: string, remotePath: string): Promise<void>;
-  downloadFile(host: HostRecord, remotePath: string, localPath: string): Promise<void>;
+  uploadFile(host: HostRecord, localPath: string, remotePath: string, options?: { signal?: AbortSignal }): Promise<void>;
+  downloadFile(host: HostRecord, remotePath: string, localPath: string, options?: { signal?: AbortSignal }): Promise<void>;
 }
 
 export interface LocalProcessRunner {

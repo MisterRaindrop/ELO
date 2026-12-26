@@ -7,6 +7,10 @@ import UIKit
 final class ChatTextLayoutEngine: @unchecked Sendable {
     static let shared = ChatTextLayoutEngine()
 
+    // A native row must always fit its layout cache, otherwise refreshing its
+    // placeholder would immediately enqueue the same oversized measurement.
+    static let maxNativeBytes = 128 * 1024
+
     enum Style: Hashable {
         case prose
     }
@@ -30,23 +34,29 @@ final class ChatTextLayoutEngine: @unchecked Sendable {
         let width: CGFloat
         let dark: Bool
         let category: UIContentSizeCategory
+        var mode: ChatMarkdownCache.PrewarmMode = .nativeProseLayout
 
         /// Run alongside the transcript projection, before UIKit asks for its
         /// first cells. Keep initial work bounded to the near edge of the page.
         func prepareVisibleRows(_ candidates: ArraySlice<AgentTranscriptEntry>) {
             var budget = 16_384
+            var cells = ChatRenderBudget.tableCellsPerWindow
             for entry in candidates.suffix(8).reversed() {
                 guard !Task.isCancelled, budget > 0 else { break }
                 guard entry.kind == "assistant" || entry.kind == "user" else { continue }
+                guard entry.text.utf8.count <= budget else { continue }
                 budget -= entry.text.utf8.count
                 if entry.kind == "user" {
                     let cache = ChatMarkdownCache.shared
                     let user = cache.userMessage(for: entry.text)
-                    _ = cache.linkified(for: cache.userPreview(for: user.cleanText).preview)
+                    let prefix = mode == .markdownOnly ? "> " : ""
+                    _ = cache.linkified(for: prefix + cache.userPreview(for: user.cleanText).preview)
+                } else if mode == .markdownOnly {
+                    _ = ChatMarkdownCache.shared.prewarmMarkdown(for: entry.text, dark: dark, cells: &cells)
                 } else {
                     let engine = ChatTextLayoutEngine.shared
                     if engine.cachedProseLayout(for: entry.text, width: width, dark: dark, category: category) == nil {
-                        _ = engine.markdown.prewarmSource(for: entry.text, dark: dark, category: category)
+                        _ = engine.markdown.prewarmSource(for: entry.text, dark: dark, category: category, cells: &cells)
                         _ = engine.proseLayout(for: entry.text, width: width, dark: dark, category: category)
                     }
                 }
@@ -85,8 +95,22 @@ final class ChatTextLayoutEngine: @unchecked Sendable {
 
     private let markdown: ChatMarkdownCache
     private let lock = NSLock()
-    private let layouts = ChatLRUCache<LayoutKey, ProseLayout?>(capacity: 1024)
-    private let measuredHeights = ChatLRUCache<HeightKey, CGFloat>(capacity: 4096)
+    private let layouts = ChatLRUCache<LayoutKey, ProseLayout?>(capacity: 1024, byteLimit: 6 << 20) {
+        320 + $0.source.utf8.count + ($1?.attributed.length ?? 0) * 8
+    }
+    private let measuredHeights = ChatLRUCache<HeightKey, CGFloat>(capacity: 4096, byteLimit: 1 << 20) { key, _ in
+        192 + key.blockID.utf8.count
+    }
+    private var generation = 0
+    func clear() {
+        lock.withLock {
+            generation &+= 1
+            layouts.removeAll()
+            measuredHeights.removeAll()
+            pendingByID.removeAll()
+            pendingByKey.removeAll()
+        }
+    }
     private var pendingByKey: [LayoutKey: Pending] = [:]
     private var pendingByID: [String: LayoutKey] = [:]
     private var nextTicket: UInt64 = 0
@@ -109,14 +133,42 @@ final class ChatTextLayoutEngine: @unchecked Sendable {
         return lock.withLock { layouts.cachedValue(for: key) ?? nil }
     }
 
+    /// The outer optional of the layout cache records whether a lookup
+    /// completed. An explicit nil result means the rich card is required.
+    func requiresHybridCell(for source: String, width: CGFloat, dark: Bool, category: UIContentSizeCategory) -> Bool {
+        guard let key = LayoutKey(source: source, width: width, dark: dark, category: category, style: .prose) else {
+            return true
+        }
+        return lock.withLock {
+            if case .some(.none) = layouts.cachedValue(for: key) { return true }
+            return false
+        }
+    }
+
+    @concurrent func prepareForDisplay(for source: String, width: CGFloat, dark: Bool,
+                                       category: UIContentSizeCategory) async {
+        guard !Task.isCancelled, let key = LayoutKey(source: source, width: width, dark: dark,
+                                                     category: category, style: .prose),
+              let ticket = lock.withLock({ layouts.cachedValue(for: key) == nil ? generation : nil }) else { return }
+        var cells = ChatRenderBudget.tableCells
+        let attributed = markdown.prewarmSource(for: key.source, dark: key.dark, category: key.category, cells: &cells)
+        guard !Task.isCancelled else { return }
+        let layout = attributed.map { Self.makeLayout($0, width: key.width) }
+        guard !Task.isCancelled else { return }
+        lock.withLock {
+            if ticket == generation { _ = layouts.value(for: key) { layout } }
+        }
+    }
+
     func proseLayout(
         for source: String, width: CGFloat, dark: Bool, category: UIContentSizeCategory
     ) -> ProseLayout? {
         guard let key = LayoutKey(source: source, width: width, dark: dark, category: category, style: .prose) else { return nil }
-        if let cached = lock.withLock({ layouts.cachedValue(for: key) }) { return cached }
+        let (ticket, cached) = lock.withLock { (generation, layouts.cachedValue(for: key)) }
+        if let cached { return cached }
         let attributed = markdown.proseAttributedString(for: source, dark: dark, category: category)
         let layout = attributed.map { Self.makeLayout($0, width: key.width) }
-        return lock.withLock { layouts.value(for: key) { layout } }
+        return lock.withLock { ticket == generation ? layouts.value(for: key) { layout } : layout }
     }
 
     func measuredHeight(forKey key: HeightKey) -> CGFloat? {
@@ -136,7 +188,7 @@ final class ChatTextLayoutEngine: @unchecked Sendable {
         guard Self.widthBucket(for: width) != nil else { return nil }
         let jobs = lock.withLock {
             items.compactMap { item -> PrefetchJob? in
-                guard let key = LayoutKey(source: item.text, width: width, dark: dark, category: category, style: .prose),
+                guard item.text.utf8.count <= Self.maxNativeBytes, let key = LayoutKey(source: item.text, width: width, dark: dark, category: category, style: .prose),
                       pendingByID[item.id] != key else { return nil }
                 removePrefetch(id: item.id)
                 guard layouts.cachedValue(for: key) == nil else { return nil }
@@ -153,6 +205,7 @@ final class ChatTextLayoutEngine: @unchecked Sendable {
         guard !jobs.isEmpty else { return nil }
 
         return Task.detached(priority: .userInitiated) {
+            var cells = ChatRenderBudget.tableCellsPerWindow
             for job in jobs {
                 let key = job.key
                 guard self.lock.withLock({ self.pendingByKey[key]?.ticket == job.ticket }) else { continue }
@@ -160,7 +213,7 @@ final class ChatTextLayoutEngine: @unchecked Sendable {
                     self.finish(job)
                     continue
                 }
-                let attributed = self.markdown.prewarmSource(for: key.source, dark: key.dark, category: key.category)
+                let attributed = self.markdown.prewarmSource(for: key.source, dark: key.dark, category: key.category, cells: &cells)
                 guard !Task.isCancelled,
                       self.lock.withLock({ self.pendingByKey[key]?.ticket == job.ticket }) else {
                     self.finish(job)

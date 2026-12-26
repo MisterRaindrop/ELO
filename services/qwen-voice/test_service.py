@@ -57,7 +57,7 @@ class StartsWithItsOwnInterpreter(unittest.TestCase):
         with mock.patch("live_control.subprocess.Popen", side_effect=FileNotFoundError("stop")) as popen, \
                 mock.patch("builtins.open", mock.mock_open()):
             with self.assertRaises(FileNotFoundError):
-                controller._ensure_started()
+                controller._ensure_started(controller.epoch)
         self.assertEqual(popen.call_args.args[0][0], sys.executable)
 
 

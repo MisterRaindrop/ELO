@@ -116,7 +116,7 @@ struct MoshiLiveActivity: Widget {
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
                             Text(subtitleLabel(context.attributes))
-                                .font(.system(size: 10, weight: .medium))
+                                .font(.system(.caption2, weight: .medium))
                                 .foregroundStyle(secondaryText)
                                 .lineLimit(1)
                         }
@@ -171,7 +171,7 @@ private struct LockCard: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     Text(subtitleLabel(attributes))
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(.caption2, weight: .medium))
                         .foregroundStyle(secondaryText)
                         .lineLimit(1)
                 }
@@ -241,7 +241,7 @@ private struct StatusPill: View {
                 if !compact { Text("快照") }
             }
         }
-        .font(.system(size: 11, weight: .semibold))
+        .font(.system(.caption2, weight: .semibold))
         .foregroundStyle(phase.accent)
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
@@ -317,7 +317,7 @@ private struct StepProgressRow: View {
             }
             .frame(height: 3.5)
             Text("\(step)/\(steps)")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .font(.system(.caption2, design: .monospaced, weight: .semibold))
                 .foregroundStyle(secondaryText)
                 .monospacedDigit()
         }
@@ -378,7 +378,7 @@ private struct MetadataFooter: View {
                     .foregroundStyle(phase == .done ? phase.accent : secondaryText)
                     .lineLimit(1)
             }
-            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+            .font(.system(.caption2, design: .monospaced, weight: .medium))
         }
     }
 }
@@ -394,7 +394,7 @@ private struct DecisionButtons: View {
             Button(intent: DecideActivityIntent(activityID: activityID, approve: false, approvalToken: approvalToken)) {
                 HStack(spacing: 5) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11.5, weight: .bold))
+                        .font(.system(.caption, weight: .bold))
                     Text("拒绝")
                         .font(.subheadline.weight(.semibold))
                 }
@@ -408,7 +408,7 @@ private struct DecisionButtons: View {
             Button(intent: DecideActivityIntent(activityID: activityID, approve: true, approvalToken: approvalToken)) {
                 HStack(spacing: 5) {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 11.5, weight: .bold))
+                        .font(.system(.caption, weight: .bold))
                     Text("批准执行")
                         .font(.subheadline.weight(.bold))
                 }
@@ -431,14 +431,14 @@ private struct CompactStatus: View {
         case .running:
             if let step = state.step, let steps = state.steps, steps > 0 {
                 Text("\(step)/\(steps)")
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .font(.system(.caption, design: .monospaced, weight: .bold))
                     .foregroundStyle(.white)
                     .monospacedDigit()
             } else if let started = state.startedAt {
                 HStack(spacing: 4) {
                     Circle().fill(Color.white).frame(width: 5, height: 5)
                     Text(Date(timeIntervalSince1970: started), style: .timer)
-                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .font(.system(.caption, design: .monospaced, weight: .bold))
                         .foregroundStyle(.white)
                         .monospacedDigit()
                         .multilineTextAlignment(.trailing)
@@ -453,16 +453,16 @@ private struct CompactStatus: View {
             HStack(spacing: 4) {
                 Circle().fill(phase.accent).frame(width: 5.5, height: 5.5)
                 Text("审批")
-                    .font(.system(size: 11.5, weight: .bold))
+                    .font(.system(.caption, weight: .bold))
                     .foregroundStyle(phase.accent)
             }
         case .done:
             Image(systemName: "checkmark")
-                .font(.system(size: 12, weight: .heavy))
+                .font(.system(.caption, weight: .heavy))
                 .foregroundStyle(phase.accent)
         case .failed:
             Image(systemName: "xmark")
-                .font(.system(size: 12, weight: .heavy))
+                .font(.system(.caption, weight: .heavy))
                 .foregroundStyle(phase.accent)
         case .offline:
             Image(systemName: "wifi.slash")
@@ -470,7 +470,7 @@ private struct CompactStatus: View {
                 .foregroundStyle(phase.accent)
         case .stale:
             Text("快照")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(.caption2, weight: .semibold))
                 .foregroundStyle(phase.accent)
         }
     }

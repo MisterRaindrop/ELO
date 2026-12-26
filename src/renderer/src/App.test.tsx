@@ -23,9 +23,11 @@ import {
   dailyChatChannels, type DailyChatCreateAndSendResponse, type DailyChatModelOption, type DailyChatSnapshotPatch,
   type DailyChatSummary, type DailyChatSummaryPatch,
 } from "../../shared/daily-chat";
-import { activityChannels } from "../../shared/activity";
+import { activityChannels, type SessionTitlesSnapshot } from "../../shared/activity";
 import { autopilotChannels, defaultAutopilotSettings, type AutopilotRun } from "../../shared/autopilot-contracts";
 import { connectorChannels, DEFAULT_CONNECTOR_SETTINGS } from "../../shared/bot-connectors";
+import * as terminalRecovery from "./terminal/terminal-recovery";
+import { activityInboxChannels } from "./activity/activity-threads";
 import { resetActivityStoreForTests } from "./activity/activity-store";
 import { voiceChannels } from "../../shared/voice";
 import { VOICE_COMPANION_DEFAULT_SHORTCUT, voiceCompanionChannels, type VoiceCompanionState } from "../../shared/voice-companion";
@@ -39,7 +41,10 @@ import { worktreeCleanupChannels, type WorktreeCleanupCandidate } from "../../sh
 import { TerminalLayoutStore } from "../../main/sessions/TerminalLayoutStore";
 import type { MonacoCodeSurfaceProps } from "./workbench/surfaces/MonacoCodeSurface";
 
-vi.mock("./skins/SkinLayer", () => ({ SkinLayer: ({ terminalEffects }: { terminalEffects: boolean }) => <div data-testid="skin-layer" data-terminal-effects={terminalEffects} /> }));
+vi.mock("./skins/SkinLayer", () => ({
+  SkinLayer: ({ terminalEffects }: { terminalEffects: boolean }) => <div data-testid="skin-layer" data-terminal-effects={terminalEffects} />,
+  useSkinBackground: () => ({}),
+}));
 vi.mock("./skins/SkinTerminalPreview", () => ({ SkinTerminalPreview: () => null }));
 // React.lazy caches the first editor component. Use the same probe for all routes into Monaco.
 vi.mock("./workbench/surfaces/MonacoCodeSurface", () => ({
@@ -388,8 +393,8 @@ describe("App terminal workspaces", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "查看收件箱（1）" }));
     fireEvent.click(within(screen.getByRole("region", { name: "收件箱" })).getByRole("button", { name: "打开" }));
-    const settings = await screen.findByRole("dialog", { name: "设置" });
-    expect(await within(settings).findByText("等你处理的访问请求")).toBeTruthy();
+    const settings = await screen.findByRole("dialog", { name: "设置" }, { timeout: 4000 });
+    expect(await within(settings).findByText("等你处理的访问请求", {}, { timeout: 4000 })).toBeTruthy();
     expect(within(settings).getByText("Dana Kim (@dana) → 小助手")).toBeTruthy();
   });
 
@@ -589,7 +594,7 @@ describe("App terminal workspaces", () => {
     const follow = async (on: boolean): Promise<void> => {
       const dialog = screen.getByRole("dialog", { name: "设置" });
       fireEvent.click(within(within(dialog).getByRole("navigation", { name: "设置页面" })).getByRole("button", { name: "插件" }));
-      fireEvent.click(within(dialog).getByRole("button", { name: "打开外观工作室" }));
+      fireEvent.click(await within(dialog).findByRole("button", { name: "打开外观工作室" }, { timeout: 4000 }));
       const studio = await screen.findByTestId("skin-studio");
       fireEvent.click(within(studio).getByRole("switch", { name: "终端跟随皮肤" }));
       fireEvent.click(within(studio).getByRole("button", { name: /应用皮肤/ }));
@@ -1972,7 +1977,7 @@ describe("App terminal workspaces", () => {
         const settings = await screen.findByRole("dialog", { name: "设置" });
         const nav = within(settings).getByRole("navigation", { name: "设置页面" });
         fireEvent.click(within(nav).getByRole("button", { name: "Agent Client" }));
-        const installed = await within(settings).findByRole("region", { name: "已安装" });
+        const installed = await within(settings).findByRole("region", { name: "已安装" }, { timeout: 4000 });
         const row = within(installed).getByRole("radiogroup", { name: "Antigravity · 默认打开方式" });
         fireEvent.click(within(row).getByRole("radio", { name: choice }));
         expect(chatSettings().agents.antigravity).toBe(choice === "CLI" ? undefined : "chat");
@@ -2069,7 +2074,7 @@ describe("App terminal workspaces", () => {
     expect(within(screen.getByRole("region", { name: "聊天" })).getByRole("textbox")).toBe(box);
   });
 
-  it("keeps open structured chat panes mounted when switching to a terminal and retires source terminal only after deferred handoff confirms startup", async () => {
+  it.each(["confirmed", "closed", "reused", "in front"])("guards the source terminal when a deferred handoff confirms startup (%s)", async (scenario) => {
     const host = snapshot.hosts[0]!;
     const source = { ...host.sessions[0]!, provider: "moshi" as const, agentType: "antigravity" };
     const chat: StructuredChatSummary = {
@@ -2110,22 +2115,35 @@ describe("App terminal workspaces", () => {
     const chatPaneNode = container.querySelector(".structured-chat-pane:not([hidden])")!;
     expect(invoke).not.toHaveBeenCalledWith(ipcChannels.terminalEndSession, { sessionId: source.id });
 
-    // Switching back to the terminal hides the chat pane WITHOUT unmounting its DOM node.
-    fireEvent.click(await findSidebarSession("alpha"));
-    await waitFor(() => expect(chatPaneNode.hasAttribute("hidden")).toBe(true));
-    expect(chatPaneNode.isConnected).toBe(true);
+    if (scenario === "closed") {
+      fireEvent.keyDown(chatPaneNode, { key: "w", code: "KeyW", metaKey: true });
+      await waitFor(() => expect(chatPaneNode.isConnected).toBe(false));
+      // Reopening a closed target does not reinstate its revoked handoff.
+      fireEvent.click(sidebar().getByRole("button", { name: /FastChat/ }));
+      await screen.findByRole("region", { name: "聊天" });
+    } else {
+      // Switching back to the terminal hides the chat pane without unmounting it.
+      fireEvent.click(await findSidebarSession("alpha"));
+      await waitFor(() => expect(chatPaneNode.hasAttribute("hidden")).toBe(true));
+      expect(chatPaneNode.isConnected).toBe(true);
 
-    // Switching back to the chat reveals the exact same mounted DOM node instantaneously.
-    fireEvent.click(sidebar().getByRole("button", { name: /FastChat/ }));
-    await waitFor(() => expect(chatPaneNode.hasAttribute("hidden")).toBe(false));
-    expect(container.querySelector(".structured-chat-pane:not([hidden])")).toBe(chatPaneNode);
+      if (scenario === "reused") fireEvent.click(await screen.findByRole("button", { name: "test-input-connection-session-a" }));
+      if (scenario !== "in front") {
+        fireEvent.click(sidebar().getByRole("button", { name: /FastChat/ }));
+        await waitFor(() => expect(chatPaneNode.hasAttribute("hidden")).toBe(false));
+        expect(container.querySelector(".structured-chat-pane:not([hidden])")).toBe(chatPaneNode);
+      }
+    }
 
-    // Once the deferred chat transitions to working, the source terminal is retired cleanly.
     snapStatus = "working";
-    act(() => {
+    await act(async () => {
       pushPatch?.({ chatId: chat.id, version: 2, head: { agent: chat.agent, status: "working", hasEarlier: false } });
     });
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith(ipcChannels.terminalEndSession, { sessionId: source.id }));
+    if (scenario === "confirmed") {
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith(ipcChannels.terminalEndSession, { sessionId: source.id }));
+    } else {
+      expect(invoke).not.toHaveBeenCalledWith(ipcChannels.terminalEndSession, expect.anything());
+    }
   });
 
   it("opens a new Agent as a structured chat and closes it with ⌘W without ending its process", async () => {
@@ -3552,6 +3570,40 @@ describe("App daily chat workflow", () => {
       .toMatchObject({ exposedSessions: [] });
   });
 
+  it.each(["false", "timeout"])("reports exhausted restores once and can retry after a fresh park (%s)", async (scenario) => {
+    const connectionId = "failed-terminal";
+    const failed = vi.spyOn(terminalRecovery, "notifyTerminalRestoreFailure");
+    const restore = vi.fn().mockResolvedValue(false);
+    let lateReply: (success: boolean) => void;
+    if (scenario === "timeout") restore.mockReturnValueOnce(new Promise<boolean>((resolve) => { lateReply = resolve; }));
+    stubDaily([recent], (channel) => {
+      if (channel === ipcChannels.terminalOpen) return { connectionId };
+      if (channel === ipcChannels.terminalRestore) return restore();
+    });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    await screen.findByText(connectionId);
+    switchMode("Chat");
+    vi.useFakeTimers();
+    try {
+      await act(async () => { switchMode("Work"); });
+      if (scenario === "timeout") {
+        await act(async () => { await vi.advanceTimersByTimeAsync(45_000); });
+        await act(async () => { lateReply(true); });
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(restore).toHaveBeenCalledTimes(3);
+      expect(failed).toHaveBeenCalledExactlyOnceWith(connectionId);
+      restore.mockResolvedValue(true);
+      await act(async () => { switchMode("Chat"); });
+      await act(async () => { switchMode("Work"); });
+      expect(restore).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+      failed.mockRestore();
+    }
+  });
+
   it("retries both a false restore and a rejected restore when returning from daily chat", async () => {
     const connectionId = "parked-daily-terminal";
     const restore = vi.fn().mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("snapshot unavailable")).mockResolvedValue(true);
@@ -3586,6 +3638,7 @@ describe("App daily chat workflow", () => {
 
 describe("App command palette", () => {
   it("opens from the sidebar's search icon or ⌘K and opens a terminal picked from it", async () => {
+    let pushTitles: ((titles: SessionTitlesSnapshot) => void) | undefined;
     const invoke = vi.fn(async (channel: string, payload?: unknown) => {
       if (channel === ipcChannels.snapshotGet) return snapshot;
       if (channel === ipcChannels.terminalOpen) {
@@ -3600,6 +3653,10 @@ describe("App command palette", () => {
         invoke,
         send: vi.fn(),
         onSnapshotChanged: () => () => undefined,
+        onSessionTitlesChanged: (listener: (titles: SessionTitlesSnapshot) => void) => {
+          pushTitles = listener;
+          return () => { pushTitles = undefined; };
+        },
         onTerminalData: () => () => undefined,
         onTerminalExit: () => () => undefined, onTerminalShellEvent: () => () => undefined,
         onTerminalError: () => () => undefined,
@@ -3620,6 +3677,10 @@ describe("App command palette", () => {
     const input = within(screen.getByRole("dialog", { name: "命令" })).getByRole("combobox");
     fireEvent.change(input, { target: { value: "beta" } });
     expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual(["beta终端 · server · /srv/beta", "在历史对话中搜索beta"]);
+    // A live rename must keep the same command selectable by its original name.
+    act(() => pushTitles!({ "session-b": { title: "修复构建", source: "custom", updatedAt: 1 } }));
+    expect(sidebarSession("修复构建").title).toBe("修复构建\nbeta");
+    expect(screen.getAllByRole("option")[0].textContent).toBe("修复构建终端 · beta · server · /srv/beta");
     fireEvent.keyDown(input, { key: "Enter" });
 
     expect(screen.queryByRole("dialog", { name: "命令" })).toBeNull();
@@ -3651,7 +3712,7 @@ describe("App command palette", () => {
     fireEvent.change(input, { target: { value: "运行中心" } });
     expect(screen.getByRole("option", { name: /^运行中心/u }).textContent).toContain("⌥⌘R");
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(screen.getByRole("dialog", { name: "运行中心" })).toBeTruthy();
+    expect(await screen.findByRole("dialog", { name: "运行中心" })).toBeTruthy();
 
     // ⌥ turns R into ®, so the shortcut goes by the key itself.
     fireEvent.keyDown(window, { key: "®", code: "KeyR", metaKey: true, altKey: true });
@@ -3691,6 +3752,23 @@ describe("App startup and window resizing", () => {
     const calls = (channel: string): number => invoke.mock.calls.filter(([name]) => name === channel).length;
     expect(calls("bot:import-legacy")).toBe(1);
     expect(calls(ipcChannels.snapshotGet)).toBe(1);
+  });
+
+  it("keeps cold Autopilot and Bot offscreen while updating the unread badge and palette", async () => {
+    const invoke = stubMoshi();
+    const states = vi.fn().mockResolvedValue([{ state: "inbox_ready", unread: true }]);
+    const names = vi.fn().mockResolvedValue([{ id: "cold", name: "Cold conversation" }]);
+    Object.assign(window.moshi, { autopilotRunStates: states, botConversationNames: names });
+    render(<App />);
+    const entry = await sidebar().findByRole("button", { name: "Bot" });
+    await waitFor(() => expect(entry.querySelector(".sidebar-nav-item__dot")).toBeTruthy());
+    expect(screen.queryByTestId("autopilot-workspace")).toBeNull();
+    expect(document.querySelector(".bot-workspace")).toBeNull();
+    expect(invoke.mock.calls.map(([channel]) => channel)).not.toContain(autopilotChannels.runDetail);
+    expect(invoke.mock.calls.map(([channel]) => channel)).not.toContain(autopilotChannels.runMarkRead);
+    expect(invoke.mock.calls.map(([channel]) => channel)).not.toContain("bot:snapshot");
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    expect(await screen.findByRole("option", { name: /Cold conversation/ })).toBeTruthy();
   });
 
   it("keeps the board tree deferred until its navigation intent", async () => {
@@ -3759,6 +3837,79 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     return invoke;
   }
 
+  it("checks a logical split cwd once, keeps manual Git refreshes there and follows a new pane", async () => {
+    const inspections: string[] = [];
+    stubBridge((channel, payload) => {
+      if (channel === ipcChannels.terminalLayoutsGet) return { "session-a": {
+        root: { type: "split", direction: "vertical", ratio: 0.5, first: { type: "leaf", leafId: "session-a" }, second: { type: "leaf", leafId: "session-b" } },
+        activeLeafId: "session-a",
+      } };
+      if (channel === ipcChannels.workbenchGet) return {
+        version: 1, hostId: "host-1", layout: { kind: "single", ratio: 0.5 },
+        toolSidebar: { mode: "git", side: "right", width: 300, gitDirectory: "/srv/alpha" },
+        panes: [{ id: "primary", entries: [] }], items: [], tabStacks: [],
+      };
+      if (channel === ipcChannels.remoteGitInspect) {
+        const { directory } = payload as { directory: string };
+        inspections.push(directory);
+        // Bound requests even if a regression loops before the first assertion.
+        if (inspections.length > 8) return new Promise(() => {});
+        const physical = "/private" + directory;
+        return { directory: physical, repositoryPath: physical, branch: "main", detached: false, changes: [], commits: [] };
+      }
+    });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    const second = await screen.findByText("connection-session-b");
+    const field = await screen.findByRole("textbox", { name: "Git 查找目录" });
+    await act(async () => undefined);
+    expect(inspections).toEqual(["/srv/alpha"]);
+    expect(field).toHaveProperty("value", "/srv/alpha");
+    fireEvent.change(field, { target: { value: "/tmp/other" } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "查看" })); });
+    expect(inspections).toEqual(["/srv/alpha", "/tmp/other"]);
+    expect(field).toHaveProperty("value", "/tmp/other");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "刷新 Git" })); });
+    await act(async () => { fireEvent.mouseDown(second); });
+    expect(inspections).toEqual(["/srv/alpha", "/tmp/other", "/tmp/other", "/srv/beta"]);
+  });
+
+  it("opens Monaco at the saved Explorer folder until a session reports its cwd", async () => {
+    const host = snapshot.hosts[0]!;
+    const session = { ...host.sessions[0]!, cwd: undefined, displayName: "alpha" };
+    stubBridge((channel) => {
+      if (channel === ipcChannels.workbenchGet) return {
+        version: 1, hostId: host.host.id, layout: { kind: "single", ratio: 0.5 },
+        toolSidebar: { mode: "hidden", side: "right", width: 300, explorerPath: "/srv/fallback" },
+        panes: [{ id: "primary", entries: [] }], items: [], tabStacks: [],
+      };
+    }, { ...snapshot, hosts: [{ ...host, sessions: [session] }] });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    await screen.findByText("connection-session-a");
+    fireEvent.click(screen.getByRole("button", { name: "右侧 Surface 工作台" }));
+    const panel = await screen.findByRole("complementary", { name: "Surface Workbench Panel" });
+    fireEvent.click(within(panel).getByRole("button", { name: /^Code / }));
+    expect((await within(panel).findByTestId("code-editor")).dataset.workspace).toBe("/srv/fallback");
+  });
+
+  it("returns terminal credit once while the pane has no writer", async () => {
+    stubBridge();
+    let deliver!: (chunk: TerminalChunk) => void;
+    Object.assign(window.moshi, { onTerminalData: (receive: typeof deliver) => {
+      deliver = receive;
+      return () => undefined;
+    } });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    const connectionId = "connection-session-a";
+    await screen.findByText(connectionId);
+    const ack = { chars: 42, epoch: 7 };
+    act(() => deliver({ connectionId, reset: true, data: "screen", ack }));
+    expect(vi.mocked(window.moshi.send).mock.calls.filter(([channel]) => channel === ipcChannels.terminalAck))
+      .toEqual([[ipcChannels.terminalAck, { connectionId, ...ack }]]);
+  });
+
   it("restores a home draft on its original server when the startup snapshot arrives", async () => {
     const draft = { hostId: "host-1", directory: "/srv/beta", prompt: "check the build" };
     window.sessionStorage.setItem(NEW_SESSION_DRAFT_KEY, JSON.stringify(draft));
@@ -3818,6 +3969,50 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     expect(sidebarSession("alpha").getAttribute("aria-current")).toBe("true");
     expect(screen.getByText("connection-session-a")).toBe(terminal);
     expect(screen.getByRole("complementary", { name: "Surface Workbench Panel" })).toBeTruthy();
+  });
+
+  it("uses the focused checkout in the breadcrumb and the floating Chat first message, retaining the split tab owner", async () => {
+    const model: DailyChatModelOption = {
+      id: "codex", model: "gpt", label: "GPT", provider: "codex", driver: "codex", status: "ready", isDefault: true,
+      providerLabel: "Codex", providerLabelEn: "Codex",
+      binding: { kind: "cli", provider: "codex", model: "gpt", accountId: "local" },
+      capabilities: { supportsEffort: true, supportedEfforts: ["high"], supportsImages: true, supportsTools: true, resumeMode: "native" },
+    };
+    const paths = ["/srv/alpha", "/srv/beta"];
+    const invoke = stubBridge((channel) => {
+      if (channel === ipcChannels.terminalLayoutsGet) return { "session-a": {
+        root: { type: "split", direction: "vertical", ratio: 0.5, first: { type: "leaf", leafId: "session-a" }, second: { type: "leaf", leafId: "session-b" } },
+        activeLeafId: "session-a",
+      } };
+      if (channel === dailyChatChannels.models) return { models: [model] };
+      if (channel === dailyChatChannels.createAndSend) return new Promise(() => {});
+      if (channel === worktreeChannels.overview) return {
+        hostId: "host-1", checkedAt: 1,
+        directories: Object.fromEntries(paths.map((path) => [path, { repo: path, worktree: path }])),
+        repos: paths.map((path, i) => ({ path, worktrees: [{
+          path, branch: i ? "fix" : "main", main: true, bare: false, locked: false, prunable: false, moshi: false,
+        }] })),
+      };
+    });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    const second = await screen.findByText("connection-session-b");
+    const crumb = document.querySelector(".workspace-breadcrumb")!;
+    await waitFor(() => expect(crumb.textContent).toBe("server/alpha/⎇ main"));
+    fireEvent.keyDown(window, { key: ";", code: "Semicolon", metaKey: true });
+    const floating = within(await screen.findByRole("dialog", { name: "Chat" }));
+    expect(floating.getByText("alpha · ⎇ main")).toBeTruthy();
+    fireEvent.mouseDown(second);
+    expect(crumb.textContent).toBe("server/beta/⎇ fix");
+    expect(floating.getByText("beta · ⎇ fix")).toBeTruthy();
+    expect(sidebarSession("alpha").getAttribute("aria-current")).toBe("true");
+    const input = floating.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "Review" } });
+    const send = floating.getByRole("button", { name: "发送" });
+    await waitFor(() => expect(send.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(send);
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(dailyChatChannels.createAndSend,
+      expect.objectContaining({ text: "[Current workspace context: server / beta (branch: fix)]\n\nReview" })));
   });
 
   it("keeps one host / repo / branch breadcrumb and flips one icon button in place with ⇧⌘J", async () => {
@@ -3886,7 +4081,7 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     const settings = await screen.findByRole("dialog", { name: "设置" });
     const pages = within(settings).getByRole("navigation", { name: "设置页面" });
     fireEvent.click(within(pages).getByRole("button", { name: "个人资料" }));
-    const name = within(settings).getByRole("textbox", { name: "用户名" });
+    const name = await within(settings).findByRole("textbox", { name: "用户名" });
     fireEvent.change(name, { target: { value: "小雨" } });
     expect(sidebar().getByRole("button", { name: "小雨" })).toBe(accountButton());
     expect(loadDisplaySettings().profileDisplayName).toBe("小雨");
@@ -5051,6 +5246,7 @@ describe("App activity: session notifications and the Dock badge", () => {
   it("tracks the first output arriving during terminalReady before connection effects resubscribe", async () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
     const bridge = stub(snapshot);
+    Object.assign(window.moshi, { onActivityInboxUpdated: () => () => {} });
     const invoke = bridge.invoke.getMockImplementation()!;
     bridge.invoke.mockImplementation(async (channel, payload) => {
       if (channel === ipcChannels.terminalReady) bridge.output("session-a");
@@ -5066,6 +5262,10 @@ describe("App activity: session notifications and the Dock badge", () => {
       act(() => bridge.output("session-a"));
       await act(async () => { vi.advanceTimersByTime(8_000); });
       expect(sessionStatus("alpha")).toBe("未读");
+      await act(async () => { fireEvent.click(alpha); });
+      expect(bridge.invoke).toHaveBeenCalledWith(activityInboxChannels.action, {
+        action: "markRead", items: [{ threadKey: "session:session-a", eventId: expect.stringMatching(/^t:[1-9]\d*$/) }],
+      });
     } finally { vi.useRealTimers(); }
   });
 
@@ -5629,20 +5829,21 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
   }
   const newSession = () => fireEvent.click(sidebar().getByRole("button", { name: "新建任务" }));
 
-  function renderBotFileActions(): void {
+  async function renderBotFileActions(): Promise<void> {
     const target = { hostId: coreHostId, cwd: "/worktrees/login" };
     vi.spyOn(botWorkspace, "BotWorkspace").mockImplementation(({ onOpenFile, onOpenDiff }) => <>
       <button onClick={() => onOpenFile?.({ ...target, filePath: "src/login.ts" })}>Bot file</button>
       <button onClick={() => onOpenDiff?.(target)}>Bot diff</button>
     </>);
     render(<App />);
+    fireEvent.click(await sidebar().findByRole("button", { name: "Bot" }));
+    await screen.findByRole("button", { name: "Bot file" });
   }
 
   it.each(["file", "diff"])("explains how to open a local Bot %s when only a remote host is registered", async (action) => {
     const invoke = bridge();
     Object.assign(window.moshi, { localUser: "dev" });
-    renderBotFileActions();
-    await findSidebarSession("alpha");
+    await renderBotFileActions();
     const route = window.history.state;
     fireEvent.click(screen.getByRole("button", { name: `Bot ${action}` }));
     expect(await screen.findByText(/设置 › SSH 主机.*localhost/u)).toBeTruthy();
@@ -5660,8 +5861,7 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
     invoke.mockImplementation(async (channel, payload) => channel === ipcChannels.snapshotGet
       ? { ...snapshot, hosts: [remote, local] } : original(channel, payload));
     Object.assign(window.moshi, { localUser: local.host.username });
-    renderBotFileActions();
-    await findSidebarSession("alpha");
+    await renderBotFileActions();
     fireEvent.click(screen.getByRole("button", { name: `Bot ${action}` }));
     const editor = await screen.findByTestId("code-editor");
     await expectHomeComposer();

@@ -4,18 +4,18 @@ import Testing
 @testable import MoshiCore
 
 @MainActor struct WorkspaceSyncTests {
-    @Test func rePairingOnTheSameMacDropsOldWorkspacePreferences() throws {
+    @Test func rePairingOnTheSameMacDropsOldWorkspacePreferences() async throws {
         let store = WorkspaceStore()
         let full = client()
         let restricted = client(deviceID: "restricted")
-        try store.connect(to: full, persistence: SyncMemoryPersistence())
+        try await store.connect(to: full, persistence: SyncMemoryPersistence())
         store.preferences.appLanguage = .en
         store.preferences.customWorktrees = [.init(hostID: "private", projectName: "Private", worktreeName: "Private",
                                                     branch: "main", path: "/tmp/previous-project")]
         store.preferences.pinnedConversationIDs = ["old-chat"]
         store.preferences.lastTerminalSessionID = "old-session"
 
-        try store.connect(to: restricted, persistence: SyncMemoryPersistence())
+        try await store.connect(to: restricted, persistence: SyncMemoryPersistence())
         #expect(full.credentials.pairingCacheKey != restricted.credentials.pairingCacheKey)
         #expect(store.preferences.customWorktrees == nil)
         #expect(store.preferences.pinnedConversationIDs == nil)
@@ -31,7 +31,7 @@ import Testing
             scriptedHTTPResponse(status: 304),
         ]))
         let store = WorkspaceStore()
-        try store.connect(to: scriptedMacClient(using: connection), persistence: SyncMemoryPersistence())
+        try await store.connect(to: scriptedMacClient(using: connection), persistence: SyncMemoryPersistence())
         #expect(!store.hasCompletedInitialSync)
         await store.refreshRemote()
         #expect(store.hasCompletedInitialSync)
@@ -43,7 +43,7 @@ import Testing
             #expect(store.hasCompletedInitialSync)
             #expect(store.snapshot == snapshot)
         }
-        try store.disconnect(removingCredentials: {})
+        try await store.disconnect(removingCredentials: {})
         #expect(!store.hasCompletedInitialSync)
         #expect(store.lastSyncedAt == nil)
     }
@@ -57,7 +57,7 @@ import Testing
         let mac = scriptedMacClient(using: connection)
         let store = WorkspaceStore()
         let disk = SyncMemoryPersistence()
-        try store.connect(to: mac, persistence: disk)
+        try await store.connect(to: mac, persistence: disk)
         await store.refreshRemote()
         #expect(store.snapshot.tasks.first?.title == "Initial")
         #expect(store.macName == "Test Mac")
@@ -66,6 +66,7 @@ import Testing
         store.toggleFocus(initial.tasks[0].id)
         let snapshot = store.snapshot
         let preferences = store.preferences
+        await store.flushPersistence()
         let saved = disk.saveCalls
 
         await store.refreshRemote(using: { throw URLError(.notConnectedToInternet) })
@@ -78,10 +79,11 @@ import Testing
         #expect(store.lastSyncedAt != nil)
         #expect(store.snapshot == snapshot)
         #expect(store.preferences == preferences)
+        await store.flushPersistence()
         #expect(disk.saveCalls == saved)
         #expect(store.persistenceError == nil)
 
-        try store.connect(to: mac, persistence: SyncMemoryPersistence())
+        try await store.connect(to: mac, persistence: SyncMemoryPersistence())
         #expect(!store.hasCompletedInitialSync)
         await store.refreshRemote()
         #expect(store.snapshot.tasks.first?.title == "Reconnected")
@@ -102,7 +104,7 @@ import Testing
         let store = WorkspaceStore()
         let disk = SyncMemoryPersistence()
         disk.failLoad = true
-        #expect(throws: URLError(.cannotDecodeContentData)) { try store.connect(to: scriptedMacClient(using: connection), persistence: disk) }
+        await #expect(throws: URLError(.cannotDecodeContentData)) { try await store.connect(to: scriptedMacClient(using: connection), persistence: disk) }
         await store.refreshRemote()
         #expect(store.cacheNeedsRepair)
         let beforeRepair = try #require(store.lastSyncedAt)
@@ -118,12 +120,12 @@ import Testing
     @Test(arguments: [false, true]) func obsoleteUnchangedReplyCannotRecoverConnection(reconnect: Bool) async throws {
         let store = WorkspaceStore()
         let mac = client()
-        try store.connect(to: mac, persistence: SyncMemoryPersistence())
+        try await store.connect(to: mac, persistence: SyncMemoryPersistence())
         let delayed = SuspendedReply<MacSnapshotFetchResult>()
         let refresh = Task { await store.refreshRemoteConditional(using: delayed.get) }
         await delayed.waitUntilStarted()
         if reconnect {
-            try store.connect(to: mac, persistence: SyncMemoryPersistence())
+            try await store.connect(to: mac, persistence: SyncMemoryPersistence())
         } else {
             refresh.cancel()
         }
@@ -152,19 +154,101 @@ import Testing
         let connection = TestPinnedConnection(.scripted([tagged, try reply("Newer", 3), try reply("Older", 2), final]))
         let store = WorkspaceStore()
         let disk = SyncMemoryPersistence()
-        try store.connect(to: scriptedMacClient(using: connection), persistence: disk)
+        try await store.connect(to: scriptedMacClient(using: connection), persistence: disk)
         await store.refreshRemote()
         let newer: Result = try await store.command("mobile:task-read")
         let older = try await store.command("mobile:task-read", as: Result.self)
         #expect(newer.title == "Newer")
         #expect(older.title == "Older")
         #expect(store.snapshot.tasks.first?.title == "Newer")
+        await store.flushPersistence()
         #expect(disk.document?.snapshot.tasks.first?.title == "Newer")
         #expect(disk.saveCalls == 2)
         await store.refreshRemote()
         #expect(store.snapshot.tasks.first?.title == "Initial")
         let lastRequest = String(decoding: try #require(connection.sent.last), as: UTF8.self).lowercased()
         #expect(!lastRequest.contains("if-none-match:"))
+    }
+
+    @Test func messageUpdatesLeaveTopologySessionsAndBotDirectoryObservedIndependently() async throws {
+        let store = WorkspaceStore()
+        let bot = try store.createBot(name: "Helper", symbol: "eye", responsibility: "", runHostID: nil, hostIDs: [])
+        let before = store.localBotRevision
+        let topology = store.topologyRevision
+        try await confirmation(expectedCount: 0) { unrelated in
+            withObservationTracking {
+                _ = store.host(nil)
+                _ = store.session(nil)
+                _ = store.workTasks
+                _ = store.stages
+                _ = store.bots
+                _ = store.topology
+            } onChange: { unrelated() }
+            try await confirmation { messages in
+                withObservationTracking { _ = store.messages } onChange: { messages() }
+                try store.savePreviewMessage("Only a message", botID: bot.id)
+            }
+        }
+        #expect(store.messages == store.snapshot.messages)
+        #expect(store.localBotRevision == before + 1)
+        #expect(store.topologyRevision == topology)
+    }
+
+    @Test func preferencesObserveAppearanceNavigationSystemAndQueuesSeparately() async {
+        let store = WorkspaceStore()
+        #expect(store.navigationPreferences.focusedTaskIDs == store.preferences.focusedTaskIDs)
+        await confirmation(expectedCount: 0) { unrelated in
+            withObservationTracking {
+                _ = store.navigationPreferences
+                _ = store.appearancePreferences
+                _ = store.systemPreferences
+                _ = store.topologyRevision
+            } onChange: { unrelated() }
+            await confirmation { queues in
+                withObservationTracking { _ = store.agentMessageQueues } onChange: { queues() }
+                store.preferences.agentMessageQueues = ["one": AgentMessageQueue(macFingerprint: "mac")]
+            }
+        }
+        await confirmation(expectedCount: 3) { changed in
+            withObservationTracking { _ = store.appearancePreferences } onChange: { changed() }
+            withObservationTracking { _ = store.navigationPreferences } onChange: { changed() }
+            withObservationTracking { _ = store.systemPreferences } onChange: { changed() }
+            store.preferences.terminalSize += 1
+            store.preferences.mode = .chat
+            store.preferences.liveActivityEnabled = true
+        }
+        #expect(store.appearancePreferences.terminalSize == store.preferences.terminalSize)
+        #expect(store.navigationPreferences.mode == .chat)
+        #expect(store.systemPreferences.liveActivityEnabled == true)
+    }
+
+    @Test func topologyRevisionsAdvanceBeforeFirstReadAndDiscardStaleBuilds() async throws {
+        let store = WorkspaceStore()
+        let first = store.topologyRevision
+        let host = try store.addHost(name: "Build", address: "example.test", username: "dev", port: "22")
+        #expect(store.hostsRevision == 1 && store.sessionsRevision == 0)
+        let second = store.topologyRevision
+        #expect(second != first)
+        #expect(await store.topology(for: first) == nil)
+        let added = try store.createSession(hostID: host.id, name: "check", directory: "/repo", kind: .tmux)
+        #expect(store.sessionsRevision == 1 && store.hostsRevision == 1)
+        #expect(store.session(added.id) == added)
+        #expect(await store.topology(for: second) == nil)
+        let third = store.topologyRevision
+        async let left = store.topology(for: third)
+        async let right = store.topology(for: third)
+        let (a, b) = await (left, right)
+        let firstBuild = try #require(a)
+        let sharedBuild = try #require(b)
+        #expect(firstBuild.sessionsByID[added.id]?.session == added)
+        firstBuild.sessions.withUnsafeBufferPointer { first in
+            sharedBuild.sessions.withUnsafeBufferPointer { second in
+                #expect(first.baseAddress == second.baseAddress)
+            }
+        }
+        store.preferences.lastTerminalSessionID = added.id
+        #expect(await store.topology(for: third) == nil)
+        #expect(store.topology.sessionsByID[added.id]?.isCurrent == true)
     }
 
     @Test func cachedTopologyTracksBothSnapshotAndPreferencesOnCacheHits() async throws {
@@ -207,7 +291,7 @@ import Testing
     }
     @Test(arguments: [false, true]) func lateRefreshCannotEraseNewTaskOrItsFocusAndCache(stamped: Bool) async throws {
         let store = WorkspaceStore(); let disk = SyncMemoryPersistence()
-        try store.connect(to: client(), persistence: disk)
+        try await store.connect(to: client(), persistence: disk)
         let delayed = SuspendedReply<MacSnapshotResponse>()
         let refresh = Task { await store.refreshRemote(using: delayed.get) }
         await delayed.waitUntilStarted()
@@ -219,12 +303,13 @@ import Testing
         delayed.finish(.success(old)); await refresh.value
         #expect(store.snapshot == fresh)
         #expect(store.preferences.focusedTaskIDs == [fresh.tasks[0].id])
+        await store.flushPersistence()
         #expect(disk.document?.snapshot == fresh)
         #expect(disk.document?.preferences.focusedTaskIDs == [fresh.tasks[0].id])
         #expect(store.macName == "Temporary Mac")
     }
     @Test func refreshProgressFinishesAfterFailureAndReconnectClearsTheError() async throws {
-        let store = WorkspaceStore(); try store.connect(to: client(), persistence: SyncMemoryPersistence())
+        let store = WorkspaceStore(); try await store.connect(to: client(), persistence: SyncMemoryPersistence())
         let delayed = SuspendedReply<MacSnapshotResponse>()
         #expect(!store.isRefreshing)
         let refresh = Task { await store.refreshRemote(using: delayed.get) }
@@ -238,7 +323,7 @@ import Testing
         #expect(store.connectionError == nil && store.snapshot.tasks[0].title == "Recovered")
     }
     @Test func commandsApplySnapshotOrderButAlwaysReturnTheirOwnResults() async throws {
-        let store = WorkspaceStore(); try store.connect(to: client(), persistence: SyncMemoryPersistence())
+        let store = WorkspaceStore(); try await store.connect(to: client(), persistence: SyncMemoryPersistence())
         let delayed = SuspendedReply<MacCommandResponse>()
         let older = Task { try await store.performRemoteCommand(using: delayed.get) }
         await delayed.waitUntilStarted()
@@ -258,7 +343,7 @@ import Testing
 
     @Test func unchangedCommandDoesNotInvalidateWorkspaceOrConnectionObservers() async throws {
         let store = WorkspaceStore()
-        try store.connect(to: client(), persistence: SyncMemoryPersistence())
+        try await store.connect(to: client(), persistence: SyncMemoryPersistence())
         await store.refreshRemote(using: { response("Initial", revision: 1) })
         let syncedAt = try #require(store.lastSyncedAt)
         let unchanged = MacCommandResponse(
@@ -282,7 +367,7 @@ import Testing
 
     @Test func unchangedCommandAdvancesSyncTimeWhenRecoveringFromFailure() async throws {
         let store = WorkspaceStore()
-        try store.connect(to: client(), persistence: SyncMemoryPersistence())
+        try await store.connect(to: client(), persistence: SyncMemoryPersistence())
         let unchanged = MacCommandResponse(result: [:], workspace: store.snapshot, sync: nil)
         try await store.performRemoteCommand(using: { unchanged })
         #expect(store.hasCompletedInitialSync)
@@ -299,7 +384,7 @@ import Testing
     @Test func pollResponsesOnlySaveChangedWorkspaceOrRetryFailedSave() async throws {
         let store = WorkspaceStore()
         let disk = SyncMemoryPersistence()
-        try store.connect(to: client(), persistence: disk)
+        try await store.connect(to: client(), persistence: disk)
         let initial = workspace("Initial")
         var changed = initial
         changed.tasks[0].title = "Updated"
@@ -308,6 +393,7 @@ import Testing
             let response = MacCommandResponse(result: [:], workspace: snapshot,
                                               sync: MacWorkspaceStamp(instanceID: "first", revision: revision))
             try await store.performRemoteCommand(using: { response })
+            await store.flushPersistence()
         }
 
         try await poll(initial, revision: 1)
@@ -329,7 +415,7 @@ import Testing
         #expect(disk.document?.snapshot == changed)
     }
     @Test func supersededRefreshFailureDoesNotMarkNewerSuccessOffline() async throws {
-        let store = WorkspaceStore(); try store.connect(to: client(), persistence: SyncMemoryPersistence())
+        let store = WorkspaceStore(); try await store.connect(to: client(), persistence: SyncMemoryPersistence())
         let delayed = SuspendedReply<MacSnapshotResponse>()
         let refresh = Task { await store.refreshRemote(using: delayed.get) }
         await delayed.waitUntilStarted()
@@ -341,11 +427,11 @@ import Testing
     }
     @Test func reconnectStartsRefreshImmediatelyAndOldCompletionCannotReleaseItsLock() async throws {
         let store = WorkspaceStore(); let mac = client()
-        try store.connect(to: mac, persistence: SyncMemoryPersistence())
+        try await store.connect(to: mac, persistence: SyncMemoryPersistence())
         let old = SuspendedReply<MacSnapshotResponse>(); let current = SuspendedReply<MacSnapshotResponse>()
         let before = Task { await store.refreshRemote(using: old.get) }
         await old.waitUntilStarted()
-        let disk = SyncMemoryPersistence(); try store.connect(to: mac, persistence: disk)
+        let disk = SyncMemoryPersistence(); try await store.connect(to: mac, persistence: disk)
         let after = Task { await store.refreshRemote(using: current.get) }
         await current.waitUntilStarted()
         old.finish(.success(response("Old connection", revision: 100))); await before.value
@@ -360,17 +446,17 @@ import Testing
     }
     @Test func oldCommandCannotWriteReconnectedCacheEvenWithSameClientObject() async throws {
         let store = WorkspaceStore(); let mac = client()
-        try store.connect(to: mac, persistence: SyncMemoryPersistence())
+        try await store.connect(to: mac, persistence: SyncMemoryPersistence())
         let delayed = SuspendedReply<MacCommandResponse>()
         let commandTask = Task { try await store.performRemoteCommand(using: delayed.get) }
         await delayed.waitUntilStarted()
-        let disk = SyncMemoryPersistence(); try store.connect(to: mac, persistence: disk)
+        let disk = SyncMemoryPersistence(); try await store.connect(to: mac, persistence: disk)
         delayed.finish(.success(command("Old connection", revision: 99)))
         await #expect(throws: MacError.disconnected) { try await commandTask.value }
         #expect(store.snapshot.tasks.isEmpty && disk.document == nil)
     }
     @Test func serviceRestartAcceptsNewCounterAndRejectsBothKnownAndUnseenOldInstances() async throws {
-        let store = WorkspaceStore(); try store.connect(to: client(), persistence: SyncMemoryPersistence())
+        let store = WorkspaceStore(); try await store.connect(to: client(), persistence: SyncMemoryPersistence())
         await store.refreshRemote(using: { response("Initial", revision: 100) })
         let delayed = SuspendedReply<MacCommandResponse>()
         let earlier = Task { try await store.performRemoteCommand(using: delayed.get) }
@@ -387,7 +473,7 @@ import Testing
     }
     @Test func repairRebuildsNewestAcceptedStateWhenItsFetchArrivesLate() async throws {
         let store = WorkspaceStore(); let disk = SyncMemoryPersistence(); disk.failLoad = true
-        #expect(throws: URLError(.cannotDecodeContentData)) { try store.connect(to: client(), persistence: disk) }
+        await #expect(throws: URLError(.cannotDecodeContentData)) { try await store.connect(to: client(), persistence: disk) }
         let delayed = SuspendedReply<MacSnapshotResponse>()
         let repair = Task { try await store.repairRemoteCache(using: delayed.get) }
         await delayed.waitUntilStarted()
@@ -400,7 +486,7 @@ import Testing
         #expect(!store.cacheNeedsRepair && !store.isRepairingCache)
     }
     @Test func cancelledRefreshCannotOverwriteWorkspaceOrConnectionStatus() async throws {
-        let store = WorkspaceStore(); try store.connect(to: client(), persistence: SyncMemoryPersistence())
+        let store = WorkspaceStore(); try await store.connect(to: client(), persistence: SyncMemoryPersistence())
         await store.refreshRemote(using: { response("Initial", revision: 1) })
         let delayed = SuspendedReply<MacSnapshotResponse>()
         let refresh = Task { await store.refreshRemote(using: delayed.get) }
@@ -417,8 +503,8 @@ import Testing
     var failLoad = false
     var failSave = false
     private(set) var saveCalls = 0
-    func load() throws -> WorkspaceDocument? { if failLoad { throw URLError(.cannotDecodeContentData) }; return document }
-    func save(_ value: WorkspaceDocument) throws {
+    func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { if failLoad { throw URLError(.cannotDecodeContentData) }; return document }
+    func save(_ value: WorkspaceDocument, changes: WorkspaceChanges) throws {
         saveCalls += 1
         if failSave { throw CocoaError(.fileWriteUnknown) }
         document = value

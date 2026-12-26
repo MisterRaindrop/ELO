@@ -1,8 +1,11 @@
+import { once } from "node:events";
+import { MessageChannel } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActivityFocusQueue } from "../main/activity/focus-queue";
 import { botFocusChannel } from "../shared/bot-contracts";
-import { autopilotFocusChannel } from "../shared/autopilot-contracts";
-import type { TerminalExitListener } from "../shared/contracts";
+import { autopilotBrowserCommandChannel, autopilotFocusChannel } from "../shared/autopilot-contracts";
+import type { TerminalChunk, TerminalExitListener } from "../shared/contracts";
+import type { CoreTransportStats } from "./message-channel-bridge";
 import { dailyChatEventChannels, dailyChatInvokeChannels, type DailyChatSnapshotPatch, type DailyChatSummaryPatch } from "../shared/daily-chat";
 import { tailscaleChannels, uplinkChannels } from "../shared/uplink/channels";
 import { voiceActionChannels, voiceFeatureChannels, voiceGeminiChannels, voiceRuntimeChannels } from "../shared/voice-settings";
@@ -51,6 +54,43 @@ async function loadPreload(url: string, trusted: string, extra: string[] = []): 
 }
 
 describe("preload bridge", () => {
+  it("retains early browser commands once per request through the App subscription handoff", async () => {
+    const entry = "file:///moshi/renderer/index.html";
+    await loadPreload(entry, entry);
+    const api = bridge.exposeInMainWorld.mock.calls[0][1];
+    const receive = bridge.ipcRenderer.on.mock.calls.find(([name]) => name === autopilotBrowserCommandChannel)![1];
+    const open = { requestId: "first", runId: "run", action: "open", url: "https://example.org" };
+    const inspect = { requestId: "second", runId: "run", action: "inspect" };
+    receive({}, open);
+    receive({}, open);
+    receive({}, inspect);
+    const initial = vi.fn(), remounted = vi.fn();
+    const stop = api.onAutopilotBrowserCommand(initial);
+    expect(initial.mock.calls).toEqual([[open], [inspect]]);
+    stop();
+    const capture = { requestId: "third", runId: "run", action: "screenshot" };
+    receive({}, capture);
+    api.onAutopilotBrowserCommand(remounted);
+    expect(remounted).toHaveBeenCalledExactlyOnceWith(capture);
+  });
+
+  it.each(["#voice-companion", "#surface-popout=code"])("does not queue broadcasts for %s", async (hash) => {
+    const entry = "file:///moshi/renderer/index.html";
+    await loadPreload(entry + hash, entry);
+    expect(bridge.ipcRenderer.on).not.toHaveBeenCalledWith(autopilotBrowserCommandChannel, expect.anything());
+  });
+
+  it("projects cold workspace snapshots before crossing the isolated bridge", async () => {
+    const entry = "file:///moshi/renderer/index.html";
+    await loadPreload(entry, entry);
+    const api = bridge.exposeInMainWorld.mock.calls[0][1];
+    bridge.ipcRenderer.invoke.mockResolvedValueOnce({ runs: [{ state: "inbox_ready", unread: true, goal: "long" }] })
+      .mockResolvedValueOnce({ conversations: [{ id: "bot", name: "Bot", workspace: {} }] });
+    expect(await api.autopilotRunStates()).toEqual([{ state: "inbox_ready", unread: true }]);
+    expect(await api.botConversationNames()).toEqual([{ id: "bot", name: "Bot" }]);
+    expect(bridge.ipcRenderer.invoke.mock.calls).toEqual([["autopilot:snapshot"], ["bot:snapshot"]]);
+  });
+
   it.each([
     ["bot", "onBotFocus", botFocusChannel],
     ["autopilot", "onAutopilotFocus", autopilotFocusChannel],
@@ -541,6 +581,70 @@ describe("preload bridge", () => {
     expect(typedListener).toHaveBeenCalledExactlyOnceWith(sampleSnapshot);
     offTyped();
     expect(bridge.ipcRenderer.removeListener).toHaveBeenLastCalledWith(typedChannel, typedHandler);
+  });
+
+  it("delivers a Mi of UTF-16 output and its credits once across IPC, real MessagePorts and disconnect", async () => {
+    const { ipcChannels } = await import("../shared/contracts");
+    const { CORE_TRANSPORT_PORT_CHANNEL } = await import("./message-channel-bridge");
+    const entry = "file:///moshi/renderer/index.html";
+    await loadPreload(entry, entry);
+    const api = bridge.exposeInMainWorld.mock.calls[0][1] as {
+      onTerminalData(listener: (chunk: TerminalChunk) => void): () => void;
+      send(channel: string, payload: unknown): void;
+      getStreamTransportStats(): CoreTransportStats;
+    };
+    const received: TerminalChunk[] = [];
+    const off = api.onTerminalData(chunk => {
+      received.push(chunk);
+      if (chunk.ack) api.send(ipcChannels.terminalAck, { connectionId: chunk.connectionId, ...chunk.ack });
+    });
+    const listener = (name: string) => bridge.ipcRenderer.on.mock.calls.find(([channel]) => channel === name)![1];
+    const transfer = listener(CORE_TRANSPORT_PORT_CHANNEL);
+    const fromIpc = listener(ipcChannels.terminalData);
+    const first = new MessageChannel();
+    const second = new MessageChannel();
+    const reset: TerminalChunk = { connectionId: "term", reset: true, data: "reset", outputSeq: 0 };
+    const data = "中🙂x".repeat(16_384);
+    const chunks: TerminalChunk[] = Array.from({ length: 16 }, (_, i) => ({
+      connectionId: "term", data, outputSeq: (i + 1) * data.length, ack: { chars: data.length, epoch: 3 },
+    }));
+    const frame = (payload: TerminalChunk) => ({ channel: ipcChannels.terminalData, payload });
+    try {
+      fromIpc({}, reset);
+      transfer({ ports: [first.port2] }, { acceptsRendererMessages: false });
+      first.port1.postMessage({ type: "batch", frames: chunks.slice(0, 15).map(frame) });
+      await vi.waitFor(() => expect(received).toHaveLength(16));
+      expect(bridge.ipcRenderer.send).toHaveBeenCalledTimes(15);
+      expect(bridge.ipcRenderer.send).toHaveBeenLastCalledWith(ipcChannels.terminalAck, {
+        connectionId: "term", chars: data.length, epoch: 3,
+      });
+      transfer({ ports: [second.port2] }, { acceptsRendererMessages: true });
+      const ack = once(second.port1, "message");
+      second.port1.postMessage(frame(chunks[15]));
+      expect(await ack).toEqual([{
+        channel: ipcChannels.terminalAck, payload: { connectionId: "term", chars: data.length, epoch: 3 },
+      }]);
+      expect(api.getStreamTransportStats()).toMatchObject({
+        mode: "message-port", portGeneration: 2, acceptsRendererMessages: true,
+        terminal: { chunksViaPort: 16, charsViaPort: 1_048_576, chunksViaIpc: 1, acksViaIpc: 15, acksViaPort: 1 },
+      });
+      const closed = once(second.port2, "close");
+      second.port1.close();
+      await closed;
+      const tail = { connectionId: "term", data: "!", outputSeq: 1_048_577, ack: { chars: 1, epoch: 3 } };
+      fromIpc({}, tail);
+      expect(received).toEqual([reset, ...chunks, tail]);
+      expect(bridge.ipcRenderer.send).toHaveBeenCalledTimes(16);
+      expect(api.getStreamTransportStats()).toMatchObject({
+        mode: "ipc", acceptsRendererMessages: false, terminal: { chunksViaIpc: 2, acksViaIpc: 16 },
+      });
+    } finally {
+      off();
+      first.port1.close();
+      first.port2.close();
+      second.port1.close();
+      second.port2.close();
+    }
   });
 
   it("delivers every terminal control frame once before and after a receive-only port attaches", async () => {

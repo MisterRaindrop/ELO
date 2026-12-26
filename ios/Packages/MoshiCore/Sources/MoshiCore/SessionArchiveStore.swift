@@ -1,6 +1,7 @@
 import Foundation
 
 public struct SessionArchiveStore: Sendable {
+    public static let didChange = Notification.Name("moshi.session-archive.changed")
     private static let key = "moshi.archivedSessionIDs.v1"
 
     public static func archivedIDs(defaults: UserDefaults = .standard) -> Set<String> {
@@ -13,11 +14,15 @@ public struct SessionArchiveStore: Sendable {
 
     @discardableResult
     public static func setArchived(_ archived: Bool, sessionID: String, defaults: UserDefaults = .standard) -> Set<String> {
-        StoredSessionIDs.update(key: key, defaults: defaults) { ids in
+        var changed = false
+        let result = StoredSessionIDs.update(key: key, defaults: defaults) { ids in
             guard !sessionID.isEmpty else { return }
-            if archived { ids.insert(sessionID) }
-            else { ids.remove(sessionID) }
+            if archived { changed = ids.insert(sessionID).inserted }
+            else { changed = ids.remove(sessionID) != nil }
         }
+        // Post outside the lock so readers can immediately reload their own suite.
+        if changed { NotificationCenter.default.post(name: didChange, object: defaults) }
+        return result
     }
 }
 

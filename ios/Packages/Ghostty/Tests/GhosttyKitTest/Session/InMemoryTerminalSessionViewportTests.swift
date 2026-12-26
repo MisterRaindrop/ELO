@@ -6,6 +6,49 @@ import Testing
 
 @MainActor
 struct InMemoryTerminalSessionViewportTests {
+    @Test
+    func `keyboard probes only its tail and stops at the last occupied row`() {
+        let rows = 61 ..< 80
+        for last in rows {
+            var probes: [Range<Int>] = []
+            let actual = TerminalSurface.lastNonBlankRow(in: rows) { range in
+                probes.append(range)
+                return range.contains(last) || range.contains(61)
+            }
+            #expect(actual == last)
+            #expect(probes.allSatisfy { $0.count <= 8 && $0.lowerBound >= 61 && $0.upperBound <= 80 })
+            if last == 79 { #expect(probes == [79 ..< 80]) }
+        }
+        var emptyReads = 0
+        #expect(TerminalSurface.lastNonBlankRow(in: rows) { _ in emptyReads += 1; return false } == nil)
+        #expect(emptyReads == 4)
+        #expect(TerminalSurface.lastNonBlankRow(in: 80 ..< 80) { _ in Issue.record("no hidden rows"); return true } == nil)
+        var tallProbes: [Range<Int>] = []
+        let oldest = TerminalSurface.lastNonBlankRow(in: 1 ..< 1024) { range in
+            tallProbes.append(range)
+            return range.contains(991)
+        }
+        #expect(oldest == 991)
+        #expect(tallProbes.count == 8)
+        #expect(tallProbes.allSatisfy { $0.count <= 8 && $0.lowerBound >= 991 })
+    }
+
+    @Test
+    func `viewport tail respects soft wraps wide text whitespace and erasure`() throws {
+        let harness = ViewportHarness()
+        defer { harness.tearDown() }
+        let size = try #require(harness.surface.size())
+        let row = Int(size.rows) - 4
+        #expect(row > 0)
+        harness.receive("\u{1B}[\(row);1H" + String(repeating: "x", count: Int(size.columns)) + "中文\r\n  \u{3000} ")
+        #expect(harness.surface.lastNonBlankViewportRow(startingAt: row - 1) == row)
+        #expect(harness.surface.lastNonBlankViewportRow(startingAt: row + 1) == nil)
+        #expect(harness.surface.lastNonBlankViewportRow(startingAt: Int(size.rows)) == nil)
+        harness.receive("\u{1B}[\(row + 1);1H\u{1B}[J")
+        #expect(harness.surface.lastNonBlankViewportRow(startingAt: row - 1) == row - 1)
+        #expect(harness.surface.lastNonBlankViewportRow(startingAt: row) == nil)
+    }
+
     /// One line per viewport row is the contract callers index by. A single
     /// read over the whole viewport unwraps a soft-wrapped row into the line
     /// above it, shifting every row below.

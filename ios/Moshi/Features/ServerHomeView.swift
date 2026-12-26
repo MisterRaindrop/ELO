@@ -217,15 +217,7 @@ struct ServerHomeView: View {
                 do { try await Task.sleep(for: .seconds(120)) } catch { return }
             }
         }
-        .onChange(of: store.macClient.map(ObjectIdentifier.init)) { _, _ in
-            QuotaAlertCenter.shared.syncSessionsOnly(store: store)
-        }
-        .onChange(of: store.hasCompletedInitialSync) { _, synced in
-            if synced { QuotaAlertCenter.shared.syncSessionsOnly(store: store) }
-        }
-        .onChange(of: store.snapshot.sessions) { _, _ in
-            QuotaAlertCenter.shared.syncSessionsOnly(store: store)
-        }
+
     }
 
     private func snoozeSession(_ sessionID: String, minutes: Int = 30) {

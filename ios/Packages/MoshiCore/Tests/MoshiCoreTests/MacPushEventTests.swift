@@ -107,7 +107,7 @@ struct MacPushEventTests {
         let connections = PushTestConnections([events, snapshot])
         let client = phase2Client(using: { _, _, _ in connections.next() })
         let store = WorkspaceStore()
-        try store.connect(to: client, persistence: PushTestPersistence())
+        try await store.connect(to: client, persistence: PushTestPersistence())
         let worker = Task { await store.runEventStream() }
         defer { worker.cancel() }
         await Task.yield()
@@ -121,7 +121,7 @@ struct MacPushEventTests {
         #expect(store.unscopedDailyChatEventVersion == 2)
         #expect(store.dailyChatEventVersions == ["a": 2, "b": 1])
         #expect(String(decoding: try #require(snapshot.sent.first), as: UTF8.self).hasPrefix("GET /v1/snapshot HTTP/1.1\r\n"))
-        try store.disconnect(removingCredentials: {})
+        try await store.disconnect(removingCredentials: {})
         await worker.value
         #expect(events.cancelCount == 1)
         #expect(!store.isEventStreamConnected)
@@ -137,14 +137,14 @@ struct MacPushEventTests {
         let connections = PushTestConnections(responses.map { TestPinnedConnection(.scripted([$0])) })
         let delays = PushRetryDelays()
         let store = WorkspaceStore()
-        try store.connect(to: phase2Client(using: { _, _, _ in connections.next() }), persistence: PushTestPersistence())
+        try await store.connect(to: phase2Client(using: { _, _, _ in connections.next() }), persistence: PushTestPersistence())
         await store.refreshRemote(using: { snapshotResponse() })
         let worker = Task {
-            await store.runEventStream { delay in
+            await store.runEventStream(reconnectSleep: { delay in
                 let attempt = await delays.record(delay)
                 if attempt == 7 { try await waitForPhase2 { connections.count == 8 } }
                 if attempt == 8 { try await Task.sleep(for: .seconds(30)) }
-            }
+            })
         }
         defer { worker.cancel() }
         try await waitForPhase2 { await delays.values.count == 8 }
@@ -163,7 +163,7 @@ struct MacPushEventTests {
             replacement,
             TestPinnedConnection(.scripted([try snapshotPacket(name: "Restored")]))])
         let store = WorkspaceStore()
-        try store.connect(to: phase2Client(using: { _, _, _ in connections.next() }), persistence: PushTestPersistence())
+        try await store.connect(to: phase2Client(using: { _, _, _ in connections.next() }), persistence: PushTestPersistence())
         await store.refreshRemote(using: { snapshotResponse() })
         let worker = Task { await store.runEventStream() }
         defer { worker.cancel() }
@@ -197,7 +197,7 @@ struct MacPushEventTests {
         }, probe: { _, _ in 10 })
         let client = phase2Client(using: { _, _, _ in primary.next() }, dualPath: controller)
         let store = WorkspaceStore()
-        try store.connect(to: client, persistence: PushTestPersistence())
+        try await store.connect(to: client, persistence: PushTestPersistence())
         #expect(store.activeRoute.kind == .relay)
         let worker = Task { await store.runEventStream() }
         defer { worker.cancel() }
@@ -237,8 +237,8 @@ private func snapshotPacket(name: String, capabilities: [String] = ["mobile:even
 }
 
 @MainActor private final class PushTestPersistence: WorkspacePersistence {
-    func load() throws -> WorkspaceDocument? { nil }
-    func save(_ document: WorkspaceDocument) throws {}
+    func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { nil }
+    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {}
 }
 
 private final class PushTestConnections: @unchecked Sendable {

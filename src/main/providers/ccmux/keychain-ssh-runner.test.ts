@@ -80,6 +80,31 @@ describe("KeychainSshRunner", () => {
     expect(options).toEqual(expect.arrayContaining(["ServerAliveInterval=15", "ServerAliveCountMax=4"]));
   });
 
+  it.each(["upload", "download"])("aborts a live SSH %s and disposes its credential lease", async (direction) => {
+    const { sshPath, argvFile } = await fakeSsh();
+    await writeFile(sshPath, `#!/bin/sh\nprintf '%s' "$$" > "${argvFile}"\nexec sleep 30\n`);
+    const dispose = vi.fn(async () => {});
+    const runner = new KeychainSshRunner({ acquireForHost: async () => ({ env: {}, dispose }) }, sshPath, join(directory!, "control", "%C"));
+    const file = join(directory!, "file");
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    if (direction === "upload") await writeFile(file, "tiny");
+    const transfer = direction === "upload"
+      ? runner.uploadFile(passwordHost, file, "/remote", options)
+      : runner.downloadFile(passwordHost, "/remote", file, options);
+    const rejected = expect(transfer).rejects.toMatchObject({ name: "AbortError" });
+    try {
+      await vi.waitFor(async () => expect(await readFile(argvFile, "utf8")).toMatch(/^\d+$/u), { timeout: 8_000 });
+    } finally {
+      controller.abort();
+      await rejected;
+    }
+    expect(dispose).toHaveBeenCalledOnce();
+    const pid = Number(await readFile(argvFile, "utf8"));
+    expect(() => process.kill(pid, 0)).toThrow();
+    await expect(runner.downloadFile(host, "/another", join(directory!, "other"), options)).rejects.toMatchObject({ name: "AbortError" });
+  });
+
   it("reports upload progress and gives up on an upload that stalls", async () => {
     const { sshPath } = await fakeSsh();
     const source = join(directory!, "source.bin");

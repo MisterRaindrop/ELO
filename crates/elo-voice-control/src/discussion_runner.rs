@@ -1,3 +1,4 @@
+use crate::speech::{SpeechPage, SpeechStream};
 use crate::{conflict, valid_id};
 use async_trait::async_trait;
 use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
@@ -52,11 +53,15 @@ pub struct RunRegistry {
     active: Mutex<BTreeMap<String, RunEntry>>,
     revision: watch::Sender<u64>,
     capacity: usize,
+    reserved_live: usize,
 }
 
 impl Default for RunRegistry {
     fn default() -> Self {
-        Self::new(16)
+        Self {
+            reserved_live: 1,
+            ..Self::new(16)
+        }
     }
 }
 
@@ -66,6 +71,7 @@ impl RunRegistry {
             active: Mutex::new(BTreeMap::new()),
             revision: watch::channel(0).0,
             capacity: capacity.max(1),
+            reserved_live: 0,
         }
     }
 
@@ -124,6 +130,13 @@ impl RunRegistry {
         let mut active = self.active();
         if cancellation.is_cancelled()
             || active.len() == self.capacity
+            || (kind != RunKind::Live
+                && self.reserved_live != 0
+                && active
+                    .values()
+                    .filter(|entry| entry.kind != RunKind::Live)
+                    .count()
+                    >= self.capacity - self.reserved_live)
             || active.contains_key(discussion_id)
             || active.values().any(|entry| entry.id == id)
         {
@@ -213,6 +226,19 @@ pub trait DiscussionDispatcher: Send + Sync {
         job: DiscussionJob,
         cancellation: Cancellation,
     ) -> CoreResult<DiscussionReply>;
+
+    async fn dispatch_stream(
+        &self,
+        job: DiscussionJob,
+        cancellation: Cancellation,
+        stream: SpeechStream,
+    ) -> CoreResult<DiscussionReply> {
+        let reply = self.dispatch(job, cancellation).await?;
+        if let Some(speech) = &reply.speech {
+            stream.push(speech);
+        }
+        Ok(reply)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -236,11 +262,16 @@ pub struct QueuedRun {
     pub id: String,
     pub discussion_id: String,
     status: watch::Receiver<RunStatus>,
+    speech: SpeechStream,
 }
 
 impl QueuedRun {
     pub fn status(&self) -> RunStatus {
         self.status.borrow().clone()
+    }
+
+    pub async fn speech_from(&self, sequence: u64, wait: Duration) -> SpeechPage {
+        self.speech.page(sequence, wait).await
     }
 
     pub async fn wait(mut self) -> RunStatus {
@@ -256,6 +287,7 @@ impl QueuedRun {
 struct Job {
     data: DiscussionJob,
     status: watch::Sender<RunStatus>,
+    speech: SpeechStream,
     cancellation: Cancellation,
 }
 
@@ -265,6 +297,7 @@ impl Job {
             id: self.data.id.clone(),
             discussion_id: self.data.discussion_id.clone(),
             status: self.status.subscribe(),
+            speech: self.speech.clone(),
         }
     }
 }
@@ -333,10 +366,12 @@ impl DiscussionQueueRunner {
             return Err(conflict("Voice discussion queue is full"));
         }
 
+        let cancellation = Cancellation::default();
         let job = Arc::new(Job {
             data,
             status: watch::channel(RunStatus::Queued).0,
-            cancellation: Cancellation::default(),
+            speech: SpeechStream::new(cancellation.clone()),
+            cancellation,
         });
         queue.pending.push_back(job.clone());
         state.jobs.insert(job.data.id.clone(), job.clone());
@@ -406,6 +441,8 @@ impl DiscussionQueueRunner {
     }
 
     fn finish(state: &mut QueueState, job: &Job, status: RunStatus) {
+        job.speech
+            .finish(matches!(status, RunStatus::Completed { .. }));
         job.status.send_replace(status);
         state.completed.push_back(job.data.id.clone());
         if state.completed.len() > 256
@@ -459,7 +496,11 @@ impl DiscussionQueueRunner {
         let dispatcher = self.dispatcher.clone();
         let data = job.data.clone();
         let cancellation = job.cancellation.clone();
-        let mut task = tokio::spawn(async move { dispatcher.dispatch(data, cancellation).await });
+        let stream = job.speech.clone();
+        let mut task =
+            tokio::spawn(
+                async move { dispatcher.dispatch_stream(data, cancellation, stream).await },
+            );
         let result = tokio::select! {
             biased;
             () = job.cancellation.cancelled() => {

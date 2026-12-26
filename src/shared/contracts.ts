@@ -411,7 +411,7 @@ export interface TerminalSubscription extends TerminalSubscribeInput {
 export type TerminalDisconnectReason = "daemon-disconnected" | "route-changed" | "rpc-timeout";
 export type TerminalExitReason = "process-exit" | TerminalDisconnectReason;
 /** Older senders and PTYs without a reason send just the connection ID. */
-export type TerminalExitPayload = string | { connectionId: string; reason: TerminalExitReason };
+export type TerminalExitPayload = string | { connectionId: string; reason: TerminalExitReason; outputGap?: "ack-timeout" };
 export type TerminalExitListener = (connectionId: string, reason?: TerminalExitReason) => void;
 
 export interface TerminalAckInput extends TerminalSubscribeInput {
@@ -437,10 +437,14 @@ export interface TerminalChunk {
   /** Report `chars` back on `terminalAck` with this `epoch` once drawn; the main process waits on it before sending more. */
   ack?: { chars: number; epoch: number };
   restoreLayer?: "viewport" | "full";
+  /** This recovery skipped output. The next live chunk follows outputSeq, not the old screen. */
+  outputGap?: "restore-overflow" | "restore-failed";
   /** Exclusive UTF-16 stream offset. A redraw does not advance the stream. */
   outputSeq?: number;
   snapshotId?: string;
   hasOlderHistory?: boolean;
+  /** The daemon omitted earlier rows even though a full snapshot was requested. */
+  scrollbackTruncated?: boolean;
   /** Number of normal-buffer rows in a viewport snapshot, before renderer clipping or reflow. */
   snapshotTailLines?: number;
   /** OSC 133 marks, with negative line offsets from the end of the replayed buffer. */
@@ -461,6 +465,8 @@ export interface TerminalHistoryPageResponse {
   nextCursor: string | null;
   done: boolean;
   staleSnapshot?: boolean;
+  /** Older rows have expired, but the returned lines and earlier pages are still usable. */
+  truncated?: boolean;
 }
 
 /** What a shell with Moshi's prompt marks (or any program ringing the bell) tells about itself. */
@@ -693,11 +699,18 @@ export interface RemoteDirectoryListing {
   parentPath?: string;
   entries: RemoteDirectoryEntry[];
   truncated?: boolean;
+  nextCursor?: string;
 }
 
 export interface ListRemoteDirectoryInput {
   hostId: string;
   path?: string;
+  /** Omit to use the original bounded, single-page listing. */
+  pageSize?: number;
+  cursor?: string;
+  /** Reusing a request ID supersedes a pending read in this window. */
+  requestId?: string;
+  cancel?: boolean;
 }
 
 export interface PickLocalDirectoryInput {

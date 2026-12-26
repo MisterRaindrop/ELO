@@ -6,15 +6,23 @@ import MoshiCore
 /// folded clipboard snippets, and pending weak-network attachment uploads.
 struct ComposerContextChipsBar: View {
     @Binding var attachments: [ComposerContextAttachment]
-    let sessionID: String
+    let scope: ConversationScope?
+    let currentScope: () -> ConversationScope?
     var onRetryUpload: ((QueuedAttachmentItem) -> Void)? = nil
+    @State private var managing = false
+    @State private var confirmingRetry: QueuedAttachmentItem?
 
     @Environment(\.moshiPalette) private var palette
     private let uploadQueue = AttachmentUploadQueue.shared
 
     var body: some View {
-        let queued = uploadQueue.items(for: sessionID).filter { $0.status != .uploaded }
-        if !attachments.isEmpty || !queued.isEmpty {
+        let queued = scope.map { target in
+            uploadQueue.items(for: target).filter { $0.status != .uploaded }
+        } ?? []
+        let recoverable = scope.map { target in
+            uploadQueue.items.contains { $0.canAdopt(into: target) }
+        } ?? false
+        if !attachments.isEmpty || !queued.isEmpty || recoverable {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(attachments) { item in
@@ -41,56 +49,75 @@ struct ComposerContextChipsBar: View {
                         .foregroundStyle(palette.ink)
                     }
 
+                    if recoverable, let scope {
+                        Button("核对历史附件") { managing = true }
+                            .sheet(isPresented: $managing) {
+                                NavigationStack {
+                                    PendingAttachmentManager(destination: scope, currentScope: currentScope)
+                                        .toolbar { Button("完成") { managing = false } }
+                                }
+                            }
+                    }
                     ForEach(queued) { item in
-                        Button {
-                            if item.status == .failed || item.status == .queued {
-                                onRetryUpload?(item)
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                switch item.status {
-                                case .uploading:
-                                    ProgressView().controlSize(.mini)
-                                case .failed:
-                                    Image(systemName: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                case .queued:
-                                    Image(systemName: "clock.arrow.circlepath")
-                                        .font(.caption2)
-                                        .foregroundStyle(palette.secondary)
-                                case .uploaded:
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(.green)
+                        HStack(spacing: 5) {
+                            Button {
+                                if item.status == .failed { confirmingRetry = item }
+                                else if item.status == .queued { onRetryUpload?(item) }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    switch item.status {
+                                    case .uploading:
+                                        ProgressView().controlSize(.mini)
+                                    case .failed:
+                                        Image(systemName: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    case .queued:
+                                        Image(systemName: "clock.arrow.circlepath")
+                                            .font(.caption2)
+                                            .foregroundStyle(palette.secondary)
+                                    case .uploaded:
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.green)
+                                    }
+                                    Text(item.fileName)
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
                                 }
-                                Text(item.fileName)
-                                    .font(.caption2.weight(.medium))
-                                    .lineLimit(1)
-                                Button {
-                                    uploadQueue.remove(id: item.id)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .padding(3)
-                                }
-                                .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(palette.card, in: Capsule())
-                            .overlay(
-                                Capsule().strokeBorder(
-                                    item.status == .failed ? Color.orange.opacity(0.6) : palette.line,
-                                    lineWidth: 0.75
-                                )
-                            )
-                            .foregroundStyle(palette.ink)
+                            .disabled(item.status == .uploading)
+                            Button {
+                                Task { await uploadQueue.remove(id: item.id) }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .padding(3)
+                            }
+                            .buttonStyle(.plain)
                         }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(palette.card, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(
+                                item.status == .failed ? Color.orange.opacity(0.6) : palette.line,
+                                lineWidth: 0.75
+                            )
+                        )
+                        .foregroundStyle(palette.ink)
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 2)
+            }
+            .alert(item: $confirmingRetry) { item in
+                Alert(title: Text("重新上传 \(item.fileName)？"),
+                      message: Text("上次上传可能已完成。重试会在 Mac 上使用新的文件名，请先核对。"),
+                      primaryButton: .default(Text("重新上传")) {
+                          guard item.scope == currentScope(), uploadQueue.items.contains(item) else { return }
+                          onRetryUpload?(item)
+                      }, secondaryButton: .cancel())
             }
         }
     }

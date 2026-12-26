@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useFocusScope } from "../focus-scope";
 import { createPortal } from "react-dom";
 import type { HostRecord, Language } from "../../../shared/contracts";
 import type { SidebarViewSettings } from "../../../shared/worktrees";
@@ -58,21 +59,17 @@ export function SidebarViewSettingsPopover({ language, value, hosts, projects, o
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const active = hasActiveSidebarViewSettings(value);
-  const close = (): void => { setOpen(false); trigger.current?.focus(); };
+  useFocusScope(panel, { kind: "popover", enabled: open, returnFocus: trigger, onEscape: () => setOpen(false) });
   useEffect(() => {
     if (!open) return;
     const outside = (event: Event): void => {
       if (event.target instanceof Node && !panel.current?.contains(event.target) && !trigger.current?.contains(event.target)) setOpen(false);
     };
-    const escape = (event: KeyboardEvent): void => { if (event.key === "Escape" && !event.isComposing) { event.preventDefault(); event.stopPropagation(); close(); } };
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("mousedown", outside, true);
-    document.addEventListener("keydown", escape, true);
-    panel.current?.focus();
     return () => {
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("mousedown", outside, true);
-      document.removeEventListener("keydown", escape, true);
     };
   }, [open]);
   useLayoutEffect(() => {

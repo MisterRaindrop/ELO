@@ -3,11 +3,15 @@ pub use terminal_host::init_history;
 #[cfg(unix)]
 pub(crate) mod agent_relay;
 mod ephemeral;
+mod history_writer;
 #[cfg(unix)]
 mod mcp_relay;
 mod router;
+mod runtime;
+use runtime::Terminal;
 mod screen;
 mod terminal_host;
+mod writes;
 
 use crate::endpoint::{Paths, PeerStream};
 use crate::history::{Journal, owner::Claimant};
@@ -16,9 +20,9 @@ use crate::protocol::{
 };
 use crate::session::HistoryBatch;
 use crate::session::{Session, process};
-use crate::transport::{Stream, event};
+use crate::transport::Stream;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader};
 use std::net::Shutdown;
 use std::path::PathBuf;
@@ -87,10 +91,10 @@ struct Client {
 }
 
 struct State {
-    sessions: HashMap<String, Session>,
+    sessions: HashMap<String, Arc<Terminal>>,
+    restoring: HashMap<String, Arc<terminal_host::Pending>>,
+    restore_order: std::collections::VecDeque<Arc<terminal_host::Pending>>,
     attached_counts: HashMap<String, usize>,
-    screens: HashMap<String, screen::ScreenState>,
-    screen_history: VecDeque<screen::HistorySnapshot>,
     clients: HashMap<String, Client>,
     mcp_connections: usize,
     retired: bool,
@@ -100,13 +104,19 @@ struct State {
     idle_since: Option<Instant>,
     had_connection: bool,
     stopping: Option<(bool, Instant)>,
+    stop_dispatched: bool,
+    shutdown_failed: bool,
 }
 
 pub struct Server {
     config: Config,
     claimant: Claimant,
     state: Mutex<State>,
+    audience: Mutex<Arc<[Arc<Stream>]>>,
+    quiet_shutdown: AtomicBool,
     recovery: Mutex<()>,
+    recovered: std::sync::Condvar,
+    history_writer: history_writer::Writer,
     main_thread: std::thread::Thread,
     next_socket: AtomicU64,
     transports: AtomicUsize,
@@ -148,6 +158,8 @@ impl Server {
             config,
             claimant,
             recovery: Mutex::new(()),
+            recovered: Default::default(),
+            history_writer: history_writer::Writer::new(),
             main_thread: std::thread::current(),
             next_socket: AtomicU64::new(1),
             transports: AtomicUsize::new(0),
@@ -156,11 +168,13 @@ impl Server {
             process_cache: Default::default(),
             ephemeral: Arc::default(),
             started: Instant::now(),
+            audience: Mutex::default(),
+            quiet_shutdown: AtomicBool::new(false),
             state: Mutex::new(State {
                 sessions: HashMap::new(),
+                restoring: HashMap::new(),
+                restore_order: Default::default(),
                 attached_counts: HashMap::new(),
-                screens: HashMap::new(),
-                screen_history: VecDeque::new(),
                 clients: HashMap::new(),
                 mcp_connections: 0,
                 retired: false,
@@ -170,6 +184,8 @@ impl Server {
                 idle_since: None,
                 had_connection: false,
                 stopping: None,
+                stop_dispatched: false,
+                shutdown_failed: false,
             }),
         })
     }
@@ -294,9 +310,26 @@ impl Server {
             let stream = Arc::new(Stream::new(socket.try_clone()?, binary, authority));
             let control_generation = client.generation;
             client.stream = Some((generation, Arc::clone(&stream)));
+            let attached: Vec<_> = client.attached.keys().cloned().collect();
             state.adopted = true;
             state.idle_after_disconnect = false;
+            self.refresh_audience(&state);
             drop(state);
+            for terminal_id in attached {
+                let Ok(terminal) = self.state.lock().unwrap().session(&terminal_id) else {
+                    continue;
+                };
+                let mut session = terminal.lock();
+                let state = self.state.lock().unwrap();
+                if let Some(enabled) = state
+                    .clients
+                    .get(&id)
+                    .filter(|c| c.generation == control_generation)
+                    .and_then(|c| c.attached.get(&terminal_id))
+                {
+                    session.set_subscriber(control_generation, Some(stream.clone()), *enabled);
+                }
+            }
             let result = (|| {
                 protocol::send(&mut socket, &ready)?;
                 socket.set_read_timeout(None)?;
@@ -337,6 +370,7 @@ impl Server {
                 },
             );
             if let Some(previous) = &previous {
+                self.refresh_audience(&state);
                 for session in previous.attached.keys() {
                     state.remove_attachment(session);
                 }
@@ -363,6 +397,7 @@ impl Server {
         writer: &Arc<Mutex<PeerStream>>,
         reader: &mut BufReader<PeerStream>,
     ) -> io::Result<()> {
+        let mut writes = writes::Writes::default();
         loop {
             let frame = match protocol::read_frame(reader) {
                 Ok(Some(frame)) => frame,
@@ -394,6 +429,13 @@ impl Server {
             let notify = request.id.starts_with("notify_");
             if notify && !matches!(request.method.as_str(), "write" | "resize") {
                 continue;
+            }
+            if !self.config.relay_only {
+                let cold = self.restoring_target(&request);
+                if request.method == "write" || cold.is_some() {
+                    writes.dispatch(self, client, generation, writer, request, cold)?;
+                    continue;
+                }
             }
             if request.method == "processInfo" && !self.config.relay_only {
                 if let Err(error) = self.queue_process_info(client, generation, &request, writer) {
@@ -430,6 +472,13 @@ impl Server {
                 }
             } else {
                 let result = self.route(client, generation, &request);
+                if let Ok(value) = &result {
+                    match request.method.as_str() {
+                        "attach" => writes.rebind(&value["info"]),
+                        "create" => writes.rebind(value),
+                        _ => {}
+                    }
+                }
                 let shutdown = if request.method == "shutdown" && result.is_ok() {
                     Some(
                         request
@@ -440,11 +489,7 @@ impl Server {
                 } else {
                     None
                 };
-                let response = if notify {
-                    Ok(())
-                } else {
-                    respond(writer, &request.id, result)
-                };
+                let response = writes::finish(writer, &request, result);
                 if let Some(kill) = shutdown {
                     self.stop(kill);
                 }
@@ -500,9 +545,7 @@ impl Server {
                 })
         }) {
             let client = state.clients.remove(id).unwrap();
-            state
-                .screen_history
-                .retain(|page| page.generation != generation);
+            self.refresh_audience(&state);
             for session in client.attached.keys() {
                 state.remove_attachment(session);
             }
@@ -520,44 +563,68 @@ impl Server {
         self.state.lock().unwrap().displaced = true;
     }
 
-    // Always acquire this writer *outside* state. Creation, periodic flush,
-    // shutdown and PTY exit can race, but only for the same terminal.
+    fn refresh_audience(&self, state: &State) {
+        *self.audience.lock().unwrap() = state
+            .clients
+            .values()
+            .filter_map(|c| c.stream.as_ref().map(|(_, s)| s.clone()))
+            .collect();
+    }
+
     fn flush_history(&self, id: &str) {
+        let Ok(terminal) = self.state.lock().unwrap().session(id) else {
+            return;
+        };
+        self.flush_terminal(&terminal);
+    }
+
+    fn flush_terminal(&self, terminal: &Terminal) {
         let writer = {
-            let state = self.state.lock().unwrap();
-            let Some(session) = state.sessions.get(id).filter(|s| s.history_dirty()) else {
+            let session = terminal.lock();
+            if session.closed || !session.history_dirty() {
                 return;
-            };
+            }
             Arc::clone(&session.journal)
         };
         let mut journal = writer.lock().unwrap();
-        if let Err(error) = self.write_history(id, &writer, &mut journal) {
-            eprintln!("flush terminal {id}: {error}");
+        if terminal.lock().closed {
+            return;
+        }
+        if let Err(error) = self.write_history(terminal, &mut journal) {
+            eprintln!("flush terminal {}: {error}", terminal.lock().id);
         }
     }
 
-    fn write_history(
-        &self,
-        id: &str,
-        writer: &Arc<Mutex<Option<Journal>>>,
-        journal: &mut Option<Journal>,
-    ) -> io::Result<()> {
+    fn write_history(&self, terminal: &Terminal, journal: &mut Option<Journal>) -> io::Result<()> {
         let mut force = false;
         let mut lines = usize::MAX;
         loop {
-            let (batch, dir, claim) = {
-                let mut state = self.state.lock().unwrap();
-                let Some(session) = state
-                    .sessions
-                    .get_mut(id)
-                    .filter(|s| Arc::ptr_eq(&s.journal, writer))
-                else {
+            let (batch, dir, claim, viewport) = {
+                let mut prefix = crate::emulation::HistoryRows::default();
+                let mut session = terminal.lock();
+                if force || session.needs_checkpoint() {
+                    // Bound retries under continuous reflow. The last iteration
+                    // takes any remaining rows together with the live viewport.
+                    const MAX_BLOCKS: usize = 320; // 10,000 rows at >=32 rows/block
+                    for block in 1..=MAX_BLOCKS {
+                        if prefix.collect(&session.emulator, session.resize_generation(), lines)
+                            || block == MAX_BLOCKS
+                        {
+                            break;
+                        }
+                        drop(session);
+                        std::thread::yield_now();
+                        session = terminal.lock();
+                    }
+                }
+                let Some(batch) = session.take_history(force, lines, prefix) else {
                     return Ok(());
                 };
-                let Some(batch) = session.take_history(force, lines) else {
-                    return Ok(());
-                };
-                (batch, session.dir.clone(), session.claim.clone())
+                terminal.history_progress.notify_all();
+                let viewport = (usize::from(session.meta.cols) * usize::from(session.meta.rows)
+                    <= 32 * 1024)
+                    .then(|| session.emulator.snapshot_capture(0));
+                (batch, session.dir.clone(), session.claim.clone(), viewport)
             };
             if claim.is_some_and(|claim| !claim.holds()) {
                 return Ok(());
@@ -565,7 +632,10 @@ impl Server {
             force = true;
             let snapshot = match batch {
                 HistoryBatch::Append(records) => {
-                    if journal.as_mut().is_some_and(|j| j.append(&records).is_ok()) {
+                    if let Some(active) = journal.as_mut()
+                        && active.append(&records).is_ok()
+                    {
+                        active.cache_viewport(viewport);
                         return Ok(());
                     }
                     // A full or damaged log requires a fresh snapshot. Include
@@ -581,6 +651,7 @@ impl Server {
             };
             match result {
                 Ok(next) => {
+                    next.cache_viewport(viewport);
                     *journal = Some(next);
                     return Ok(());
                 }
@@ -594,61 +665,172 @@ impl Server {
                     // Rename may have succeeded before fsync failed. Reconcile
                     // the disk generation and retry a full snapshot next time.
                     *journal = None;
-                    if let Some(session) = self
-                        .state
-                        .lock()
-                        .unwrap()
-                        .sessions
-                        .get_mut(id)
-                        .filter(|s| Arc::ptr_eq(&s.journal, writer))
-                    {
-                        session.retry_checkpoint();
-                    }
+                    terminal.lock().retry_checkpoint();
                     return Err(error);
                 }
             }
         }
     }
 
-    fn flush_all(&self) {
-        let ids: Vec<_> = self
-            .state
+    fn terminals(&self) -> Vec<Arc<Terminal>> {
+        self.state
             .lock()
             .unwrap()
             .sessions
             .values()
-            .filter(|s| s.history_dirty())
-            .map(|s| s.id.clone())
-            .collect();
-        for id in ids {
-            self.flush_history(&id);
+            .cloned()
+            .collect()
+    }
+
+    fn flush_all(&self) {
+        for terminal in self.terminals() {
+            self.flush_terminal(&terminal);
         }
     }
 
     pub fn stop(&self, kill: bool) {
+        // Finish admitting claims already in discovery before closing admission.
+        let discovery = self.recovery.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         if state.stopping.is_some() {
             return;
         }
         state.stopping = Some((kill, Instant::now() + Duration::from_secs(5)));
+        self.quiet_shutdown.store(!kill, Ordering::Release);
+        self.recovered.notify_all();
+        drop(state);
+        drop(discovery);
         self.main_thread.unpark();
         self.ephemeral.stop();
         if !kill {
-            drop(state);
+            for terminal in self.terminals() {
+                let _record = terminal.resume_io.lock().unwrap();
+                // Some shells omit OSC marks. Probe once while an active
+                // agent can still be distinguished from our own SIGHUP.
+                self.check_agents_locked(&terminal, true);
+            }
             self.flush_all();
-            state = self.state.lock().unwrap();
         }
-        for session in state.sessions.values_mut() {
-            if kill {
-                if let Err(error) = terminal_host::end_history(session, None) {
-                    eprintln!("mark terminal {} ended: {error}", session.id);
-                }
+        for terminal in self.terminals() {
+            let mut session = terminal.lock();
+            if session.closed {
+                continue;
+            }
+            if kill && let Err(error) = terminal_host::end_history(&mut session, None) {
+                eprintln!("mark terminal {} ended: {error}", session.id);
             }
             session.kill();
         }
+        self.state.lock().unwrap().stop_dispatched = true;
+        self.main_thread.unpark();
     }
 
-    pub fn tick(&self, flush: bool, check_agents: bool) -> bool {
+    pub fn shutdown_failed(&self) -> bool {
+        self.state.lock().unwrap().shutdown_failed
+    }
+
+    fn tick_terminal(&self, terminal: &Terminal, stopping: bool, check_agents: bool) {
+        let _record = terminal.resume_io.lock().unwrap();
+        let mut session = terminal.lock();
+        if session.closed {
+            return;
+        }
+        if !session.escalated
+            && session
+                .killing
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            session.pty.signal(crate::session::FORCE_KILL);
+            session.escalated = true;
+        }
+        if stopping || session.killing.is_some() {
+            return;
+        }
+        if session.resume.is_some() {
+            let probe = session.resume_probe();
+            drop(session);
+            let shell_at = probe
+                .filter(|(_, pid)| process::is_shell(&process::process_name(*pid)))
+                .map(|(seq, _)| seq);
+            session = terminal.lock();
+            if session.killing.is_some() {
+                return;
+            }
+            session.tick_resume(&self.config.home, &self.claimant, shell_at);
+        }
+        drop(session);
+        self.check_agents_locked(terminal, check_agents);
+    }
+
+    // The caller serializes probes, hooks, and writes with resume_io. A
+    // shutdown must drain real shell boundaries before terminating the child.
+    fn check_agents_locked(&self, terminal: &Terminal, periodic: bool) {
+        let mut session = terminal.lock();
+        if session.closed || !periodic && !session.agent_check_pending {
+            return;
+        }
+        session.agent_check_pending = false;
+        let pid = session
+            .record
+            .as_ref()
+            .and_then(|record| record.probe_pid());
+        let claim = session.claim.clone();
+        let mut children: Vec<_> = session
+            .subagents
+            .iter()
+            .filter_map(|(id, entry)| Some((id.clone(), entry["pid"].as_u64()? as u32)))
+            .collect();
+        if pid.is_none() && children.is_empty() {
+            return;
+        }
+        drop(session);
+
+        // Process checks and durable record writes never hold the VT lock.
+        children.retain(|(_, pid)| !process::alive(*pid));
+        let dead = pid.filter(|pid| !process::alive(*pid));
+        let mut session = terminal.lock();
+        if session.closed
+            || session.killing.is_some() && !self.quiet_shutdown.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let before = session.subagents.len();
+        for (id, pid) in children {
+            if session
+                .subagents
+                .get(&id)
+                .is_some_and(|entry| entry["pid"] == pid)
+            {
+                session.subagents.remove(&id);
+            }
+        }
+        if before != session.subagents.len() {
+            session.broadcast_roster(self);
+        }
+        if let Some(pid) = dead
+            && let Some(record) = session
+                .record
+                .as_mut()
+                .filter(|r| r.probe_pid() == Some(pid))
+        {
+            let mut exited = record.clone();
+            exited.mark_exited();
+            let id = session.id.clone();
+            drop(session);
+            if claim.as_ref().is_some_and(|claim| !claim.holds()) {
+                return;
+            }
+            match exited.write(&self.config.home, &id) {
+                Ok(()) => terminal.lock().record = Some(exited),
+                Err(error) => {
+                    eprintln!("record exited agent {id}: {error}");
+                    terminal.lock().agent_check_pending = true;
+                }
+            }
+        }
+    }
+
+    pub fn tick(self: &Arc<Self>, flush: bool, check_agents: bool) -> bool {
         #[cfg(unix)]
         self.mcp_relay.tick();
         // Tick the isolated Agent Relay outside `self.state` so relay lock contention can never
@@ -660,69 +842,28 @@ impl Server {
             .is_none_or(|host| host.tick(Instant::now()));
         #[cfg(not(unix))]
         let agent_relay_idle = true;
-        if flush && self.state.lock().unwrap().stopping.is_none() {
-            self.flush_all();
-        }
-        let mut state = self.state.lock().unwrap();
-        let probes: Vec<_> = if state.stopping.is_none() {
-            state
-                .sessions
-                .values()
-                .filter(|session| session.killing.is_none())
-                .filter_map(|session| {
-                    let (seq, pid) = session.resume_probe()?;
-                    Some((session.id.clone(), session.identity.clone(), seq, pid))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut shell_prompts = HashMap::new();
-        if !probes.is_empty() {
-            drop(state);
-            for (id, identity, seq, pid) in probes {
-                if process::is_shell(&process::process_name(pid)) {
-                    shell_prompts.insert(id, (identity, seq));
-                }
+        let stopping = self.state.lock().unwrap().stopping;
+        let terminals = self.terminals();
+        for terminal in &terminals {
+            if flush && stopping.is_none() {
+                self.schedule_history(terminal, &mut terminal.lock());
             }
-            state = self.state.lock().unwrap();
+            self.tick_terminal(terminal, stopping.is_some(), check_agents);
         }
         let now = Instant::now();
         let ephemeral_idle = self.ephemeral.tick(now);
-        let stopping = state.stopping;
-        let mut roster_changes = Vec::new();
-        for session in state.sessions.values_mut() {
-            if !session.escalated && session.killing.is_some_and(|deadline| now >= deadline) {
-                session.pty.signal(crate::session::FORCE_KILL);
-                session.escalated = true;
-            }
-            if stopping.is_none() && session.killing.is_none() {
-                let shell_at = shell_prompts
-                    .get(&session.id)
-                    .filter(|(identity, _)| *identity == session.identity)
-                    .map(|(_, seq)| *seq);
-                session.tick_resume(&self.config.home, &self.claimant, shell_at);
-                if check_agents && session.check_agent(&self.config.home, true) {
-                    roster_changes.push(session.id.clone());
-                }
-            }
-        }
-        for id in roster_changes {
-            state.broadcast_roster(&id);
-        }
-        if let Some((_, deadline)) = stopping {
-            if now >= deadline {
-                for session in state.sessions.values() {
-                    session.pty.signal(crate::session::FORCE_KILL);
-                }
-                return true;
-            }
-            return state.sessions.is_empty()
-                && ephemeral_idle
-                && agent_relay_idle
-                && state.streams_drained();
+        let mut state = self.state.lock().unwrap();
+        if let Some((_, deadline)) = state.stopping {
+            // A deadline can cut short stream draining, never persistence or
+            // PTY reaping. tick_terminal escalates stuck processes separately.
+            return state.stop_dispatched
+                && state.sessions.is_empty()
+                && state.restoring.is_empty()
+                && (now >= deadline
+                    || ephemeral_idle && agent_relay_idle && state.streams_drained());
         }
         let idle = state.sessions.is_empty()
+            && state.restoring.is_empty()
             && ephemeral_idle
             && agent_relay_idle
             && (state.retired
@@ -754,6 +895,14 @@ impl Server {
     }
 
     fn close_client(&self, client: Client, force: bool) {
+        for id in client.attached.keys() {
+            let terminal = self.state.lock().unwrap().session(id);
+            if let Ok(terminal) = terminal {
+                let mut session = terminal.lock();
+                session.set_subscriber(client.generation, None, false);
+                session.forget_pages(client.generation);
+            }
+        }
         let draining = self.ephemeral.revoke(client.generation, &client.leased);
         client.close(force || !draining);
     }
@@ -810,25 +959,19 @@ impl State {
         !self.retired && !self.displaced && self.stopping.is_none()
     }
 
-    fn session(&self, id: &str) -> protocol::Result<&Session> {
+    fn session(&self, id: &str) -> protocol::Result<Arc<Terminal>> {
         self.sessions
             .get(id)
-            .ok_or_else(|| protocol::Error::missing(id))
-    }
-
-    fn session_mut(&mut self, id: &str) -> protocol::Result<&mut Session> {
-        self.sessions
-            .get_mut(id)
+            .cloned()
             .ok_or_else(|| protocol::Error::missing(id))
     }
 
     fn info(&self, session: &Session) -> Value {
-        session.info(
-            self.attached_counts
-                .get(&session.id)
-                .copied()
-                .unwrap_or_default(),
-        )
+        session.info(self.attachments(&session.id))
+    }
+
+    fn attachments(&self, id: &str) -> usize {
+        self.attached_counts.get(id).copied().unwrap_or_default()
     }
 
     fn add_attachment(&mut self, id: &str) {
@@ -843,44 +986,6 @@ impl State {
         if *count == 0 {
             self.attached_counts.remove(id);
         }
-    }
-
-    fn next_seq(&mut self, id: &str) -> u64 {
-        self.sessions.get_mut(id).map_or(0, |session| {
-            session.stream_seq += 1;
-            session.stream_seq
-        })
-    }
-
-    fn broadcast(&mut self, id: &str, value: &Value, attached_only: bool) {
-        let seq = self.next_seq(id);
-        for client in self.clients.values() {
-            if (!attached_only || client.attached.contains_key(id))
-                && let Some((_, stream)) = &client.stream
-            {
-                stream.control(id, seq, value);
-            }
-        }
-    }
-
-    fn broadcast_options(&mut self, id: &str) {
-        let Some(session) = self.sessions.get(id) else {
-            return;
-        };
-        let mut frame = event(id, "options");
-        frame["options"] = json!(session.options);
-        self.broadcast(id, &frame, false);
-    }
-
-    fn broadcast_roster(&mut self, id: &str) {
-        let Some(session) = self.sessions.get(id) else {
-            return;
-        };
-        let mut frame = event(id, "subagents");
-        let (observed_at, subagents) = session.subagent_snapshot();
-        frame["subagents"] = subagents;
-        frame["observedAtMs"] = json!(observed_at);
-        self.broadcast(id, &frame, false);
     }
 
     fn streams_drained(&self) -> bool {
@@ -930,6 +1035,342 @@ mod history_tests {
     }
 
     #[test]
+    fn prompt_exit_checks_run_without_a_tick_and_drain_before_quiet_shutdown() {
+        use crate::agent::resume::Record;
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for id in ["prompt", "shutdown"] {
+            let command = r"read ready; printf '\033]133;D;0\007'; exec sleep 30";
+            let req = json!({"id":id,"cols":40,"rows":4,"command":command});
+            let terminal = {
+                let mut state = server.state.lock().unwrap();
+                assert!(server.create(&mut state, req.as_object().unwrap()).is_ok());
+                state.sessions[id].clone()
+            };
+            let record: Record = serde_json::from_value(json!({
+                "version":2,"pid":pid,"agent":"codex","running":true,
+                "session":{"id":"c5e6276a-6d40-421d-aca4-601d5d25b89b"}
+            }))
+            .unwrap();
+            record.write(root.path(), id).unwrap();
+            let mut session = terminal.lock();
+            session.record = Some(record);
+            if id == "prompt" {
+                assert!(session.write(b"go\r".to_vec()));
+                drop(session);
+                // No main tick: the PTY reader must persist D immediately.
+                while Record::read(root.path(), id).unwrap().running {
+                    assert!(
+                        Instant::now() < deadline,
+                        "shell exit did not invalidate resume"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                // Freeze between decoding A and the reader taking resume_io.
+                session.output(b"\x1b]133;A\x07", false);
+                assert!(session.agent_check_pending);
+            }
+        }
+        server.stop(false);
+        while !server.tick(false, false) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for id in ["prompt", "shutdown"] {
+            assert!(!Record::read(root.path(), id).unwrap().running);
+        }
+    }
+
+    #[test]
+    fn resize_at_journal_capacity_checkpoints_the_final_grid() {
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        let terminal = {
+            let mut state = server.state.lock().unwrap();
+            let req = json!({"id":"resize","cols":40,"rows":4,"command":"exec sleep 30"});
+            assert!(server.create(&mut state, req.as_object().unwrap()).is_ok());
+            state.sessions["resize"].clone()
+        };
+        server.flush_history("resize");
+        let dir = {
+            let mut session = terminal.lock();
+            // No history writer can drain this batch until we release the VT.
+            session.output(&vec![0; 2 * 1024 * 1024 - 64], false);
+            assert!(session.history_full());
+            assert!(!session.needs_checkpoint());
+            for i in 0..256 {
+                session.resize(48 + i % 2, 4).unwrap();
+            }
+            assert!(session.needs_checkpoint());
+            assert!(session.history_full());
+            session.output(b"after-resize", false);
+            session.dir.clone()
+        };
+        server.flush_history("resize");
+        assert!(!terminal.lock().history_full());
+        let cut = history::read_checkpoint(&dir).unwrap().unwrap();
+        assert_eq!(cut.snapshot.cols, 49);
+        assert!(cut.snapshot.snapshot_ansi.contains("after-resize"));
+        server.stop(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.tick(false, false) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn independent_readers_advance_while_registry_and_another_terminal_are_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        {
+            let mut registry = server.state.lock().unwrap();
+            for index in 0..8 {
+                let request = json!({"id":format!("term-{index}"),"cols":80,"rows":12,"command":"exec /bin/cat"});
+                assert!(
+                    server
+                        .create(&mut registry, request.as_object().unwrap())
+                        .is_ok()
+                );
+            }
+        }
+        let terminals = server.terminals();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let _slow = terminals[0].lock();
+            let _registry = server.state.lock().unwrap();
+            for (index, terminal) in terminals.iter().enumerate().skip(1) {
+                assert!(
+                    terminal
+                        .lock()
+                        .write(format!("independent-{index}\n").into_bytes())
+                );
+            }
+            for (index, terminal) in terminals.iter().enumerate().skip(1) {
+                while !terminal
+                    .lock()
+                    .emulator
+                    .capture(0, false)
+                    .contains(&format!("independent-{index}"))
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "reader {index} blocked on another session"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        server.stop(true);
+        while !server.tick(false, false) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn shared_stream_replays_each_delta_once_after_the_cut_and_aborts_on_overflow() {
+        use super::runtime::Delta;
+        use crate::protocol::stream_v2::Kind;
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        let terminal = {
+            let mut state = server.state.lock().unwrap();
+            let request = json!({"id":"term","cols":80,"rows":12,"command":"exec /bin/sleep 30"});
+            assert!(
+                server
+                    .create(&mut state, request.as_object().unwrap())
+                    .is_ok()
+            );
+            state.sessions["term"].clone()
+        };
+        let (socket, mut peer) = PeerStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let stream = Arc::new(Stream::new(socket, true, true));
+        let mut session = terminal.lock();
+        session.set_subscriber(1, Some(stream.clone()), true);
+        let original = session.subscribers.clone();
+        let cut = session.next_seq();
+        session.start_replay(1, stream.clone(), cut);
+        session.deliver(Delta::Data(Arc::from("first"), 5));
+        session.broadcast(&server, &crate::transport::event("term", "programStatus"));
+        session.deliver(Delta::Shell(Arc::new(
+            json!({"type":"event","event":"shell","sessionId":"term","shell":{"kind":"bell"}}),
+        )));
+        assert!(Arc::ptr_eq(&session.subscribers, &original));
+        assert!(stream.drained());
+        assert!(session.replay_ready(cut));
+        stream.attach("term", cut, Some("view"), 1);
+        session.finish_replay(cut, true);
+        session.deliver(Delta::Data(Arc::from("live"), 4));
+        let writer = stream.clone();
+        let thread = std::thread::spawn(move || writer.write_loop().unwrap());
+        for (index, kind) in [
+            Kind::AttachBarrier,
+            Kind::Data,
+            Kind::ControlJson,
+            Kind::ControlJson,
+            Kind::Data,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = stream_v2::read(&mut peer).unwrap().unwrap();
+            assert_eq!(event.seq, cut + index as u64);
+            assert_eq!(event.kind, kind);
+            if index == 1 {
+                assert_eq!(event.payload, b"first");
+            }
+            if index == 4 {
+                assert_eq!(event.payload, b"live");
+            }
+        }
+        session.set_subscriber(1, None, false);
+        assert!(session.subscribers.is_empty());
+        assert_eq!(original.len(), 1);
+        let cut = session.next_seq();
+        session.start_replay(1, stream.clone(), cut);
+        let chunk = Delta::Data(Arc::from("x".repeat(16384)), 16384);
+        for _ in 0..40 {
+            session.deliver(chunk.clone());
+        }
+        assert!(
+            !session.replay_ready(cut),
+            "an oversized journal must force a new cut"
+        );
+        drop(session);
+        stream.close();
+        thread.join().unwrap();
+        server.stop(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.tick(false, false) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn attach_and_snapshot_finish_during_continuous_output_and_page_at_the_original_cut() {
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        let (socket, _peer) = PeerStream::pair().unwrap();
+        let (control, _requests) = PeerStream::pair().unwrap();
+        let stream = Arc::new(Stream::new(socket, true, true));
+        let terminal = {
+            let mut state = server.state.lock().unwrap();
+            let request = json!({"id":"term","cols":120,"rows":40,"command":"exec /bin/sleep 30"});
+            assert!(
+                server
+                    .create(&mut state, request.as_object().unwrap())
+                    .is_ok()
+            );
+            state.clients.insert(
+                "viewer".into(),
+                Client {
+                    generation: 1,
+                    leased: Arc::new(AtomicBool::new(true)),
+                    control,
+                    connection_generation: None,
+                    authority: true,
+                    stream: Some((2, stream.clone())),
+                    attached: HashMap::new(),
+                },
+            );
+            state.sessions["term"].clone()
+        };
+        let call = |method: &str, payload| {
+            server
+                .route(
+                    "viewer",
+                    1,
+                    &Request {
+                        id: "request".into(),
+                        method: method.into(),
+                        payload: Some(payload),
+                    },
+                )
+                .map_err(|e| e.reply("test"))
+                .unwrap()
+        };
+        let history = (0..2500)
+            .map(|i| format!("row-{i:04}\r\n"))
+            .collect::<String>();
+        terminal.lock().output(history.as_bytes(), false);
+        let running = Arc::new(AtomicBool::new(true));
+        let writer = terminal.clone();
+        let flag = running.clone();
+        let producer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut count = 0;
+            while flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let mut session = writer.lock();
+                let (data, _, _, _) = session.output(b"\rrepainting", true);
+                if session.wants_output() {
+                    session.deliver(super::runtime::Delta::Data(Arc::from(data), 11));
+                }
+                drop(session);
+                count += 1;
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            count
+        });
+        let start = Instant::now();
+        let value = call("snapshot", json!({"id":"term"}));
+        assert!(value["snapshotAnsi"].as_str().unwrap().contains("row-0000"));
+        let attached = call(
+            "attach",
+            json!({"id":"term","attachmentId":"cut","screenViewport":true}),
+        );
+        running.store(false, Ordering::Relaxed);
+        assert!(producer.join().unwrap() > 1);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(attached["screen"]["snapshotTailLines"], 350);
+        assert!(
+            !attached["snapshot"]["snapshotAnsi"]
+                .as_str()
+                .unwrap()
+                .contains("row-0000")
+        );
+        let page = || {
+            call(
+                "screenHistoryPage",
+                json!({"id":"term","snapshotId":"cut","lines":2}),
+            )
+        };
+        let earlier = page();
+        assert_eq!(earlier["lines"], json!(["row-2149", "row-2150"]));
+        terminal.lock().output(&b"new row\r\n".repeat(100), false);
+        assert_eq!(page(), earlier);
+        terminal.lock().output(b"\x1b[?1049halternate", false);
+        let alternate = call(
+            "attach",
+            json!({"id":"term","attachmentId":"alt","screenViewport":true}),
+        );
+        assert_eq!(alternate["screen"]["snapshotTailLines"], 350);
+        assert_eq!(alternate["snapshot"]["modes"]["alternateScreen"], true);
+        assert!(
+            !alternate["snapshot"]["scrollbackAnsi"]
+                .as_str()
+                .unwrap()
+                .contains("row-0000")
+        );
+        call("resize", json!({"id":"term","cols":80,"rows":40}));
+        assert_eq!(page()["staleSnapshot"], true);
+        stream.close();
+        server.stop(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.tick(false, false) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn slow_process_info_does_not_block_write_resize_or_attach_on_the_same_socket() {
         let root = tempfile::tempdir().unwrap();
         let server = test_server(&root);
@@ -947,6 +1388,7 @@ mod history_tests {
         let pid = read()["payload"]["pid"].as_u64().unwrap() as u32;
         let deadline = Instant::now() + Duration::from_secs(5);
         while server.state.lock().unwrap().sessions["term"]
+            .lock()
             .pty
             .foreground()
             != Some(pid)
@@ -1086,11 +1528,20 @@ mod history_tests {
             .unwrap_or_else(|error| panic!("create failed: {}", error.reply("test")));
         state.add_attachment("term");
         state.add_attachment("term");
-        assert_eq!(state.info(&state.sessions["term"])["attachedClients"], 2);
+        assert_eq!(
+            state.info(&state.sessions["term"].lock())["attachedClients"],
+            2
+        );
         state.remove_attachment("term");
-        assert_eq!(state.info(&state.sessions["term"])["attachedClients"], 1);
+        assert_eq!(
+            state.info(&state.sessions["term"].lock())["attachedClients"],
+            1
+        );
         state.remove_attachment("term");
-        assert_eq!(state.info(&state.sessions["term"])["attachedClients"], 0);
+        assert_eq!(
+            state.info(&state.sessions["term"].lock())["attachedClients"],
+            0
+        );
         drop(state);
         server.stop(true);
         while !server.tick(false, false) {
@@ -1113,7 +1564,7 @@ mod history_tests {
                         .is_ok()
                 );
             }
-            let slow = state.sessions.get_mut("slow").unwrap();
+            let mut slow = state.sessions["slow"].lock();
             slow.output(b"before-cut ", false);
             slow.dir.clone()
         };
@@ -1140,7 +1591,7 @@ mod history_tests {
             }
         };
         {
-            let mut state = loop {
+            let state = loop {
                 match server.state.try_lock() {
                     Ok(state) => break state,
                     Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
@@ -1152,17 +1603,20 @@ mod history_tests {
             assert!(
                 state
                     .sessions
-                    .get_mut("live")
+                    .get("live")
                     .unwrap()
+                    .lock()
                     .write(b"active-pty\n".to_vec())
             );
             state
                 .sessions
-                .get_mut("slow")
+                .get("slow")
                 .unwrap()
+                .lock()
                 .output(b"after-cut", false);
         }
         while !server.state.lock().unwrap().sessions["live"]
+            .lock()
             .emulator
             .capture(0, false)
             .contains("active-pty")

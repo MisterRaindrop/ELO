@@ -61,6 +61,9 @@ func newUplink(h *hub, opts uplinkSettings) *uplink {
 		err = u.store.migrateToV4()
 	}
 	if err == nil {
+		_, err = u.store.db.Exec(pushAuthIndex)
+	}
+	if err == nil {
 		u.artifacts, err = openArtifacts(opts)
 	}
 	if err != nil {
@@ -202,7 +205,24 @@ type registration struct {
 	Meta   json.RawMessage `json:"meta"`
 }
 
+// Keep the deadline in force through net/http's drain on early decode errors.
+func boundBody(w http.ResponseWriter, r *http.Request) func() {
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(10 * time.Second)
+	if end, ok := r.Context().Deadline(); ok && end.Before(deadline) {
+		deadline = end
+	}
+	if rc.SetReadDeadline(deadline) != nil {
+		return func() {}
+	}
+	return func() {
+		_ = r.Body.Close()
+		_ = rc.SetReadDeadline(time.Time{})
+	}
+}
+
 func decodeRegistration(w http.ResponseWriter, r *http.Request) (registration, bool) {
+	defer boundBody(w, r)()
 	var req registration
 	limit := int64(8192)
 	if r.URL.Path == "/api/v2/hosts/register" {

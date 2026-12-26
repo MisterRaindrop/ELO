@@ -144,7 +144,7 @@ struct MinimalNewWorkView: View {
 
             if let errorMessage = flow.errorMessage, !errorMessage.isEmpty {
                 Text(errorMessage)
-                    .font(.system(size: 12.5, weight: .regular))
+                    .font(.system(.caption, weight: .regular))
                     .foregroundStyle(palette.bad)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
@@ -232,7 +232,7 @@ struct MinimalNewWorkView: View {
                 EloLineIcon(kind: .chevronDown, size: 9, lineWidth: 2.4)
             }
             .padding(.horizontal, 7)
-            .frame(height: 22)
+            .frame(minHeight: 22)
         }
         .buttonStyle(NewWorkContextChipStyle(palette: palette))
         .accessibilityLabel(accessibilityLabel)
@@ -252,6 +252,10 @@ struct MinimalNewWorkView: View {
         guard zone == .send,
               VoiceSettings.shared.preferences.afterRelease == .send,
               flow.canSubmit else { return }
+        submitWork()
+    }
+
+    private func submitWork() {
         Task {
             if let session = await flow.submit(store: store) {
                 Haptics.success()
@@ -283,10 +287,11 @@ struct MinimalNewWorkView: View {
                         VoiceSettings.shared.preferences.talkBar = false
                     } label: {
                         Image(systemName: "keyboard")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.callout.weight(.medium))
                             .foregroundStyle(palette.ink)
                             .frame(width: 38, height: 38)
                             .background(palette.fill, in: Circle())
+                            .controlHitTarget()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("切换到键盘")
@@ -303,20 +308,13 @@ struct MinimalNewWorkView: View {
                     )
 
                     if flow.canSubmit {
-                        Button {
-                            Haptics.tap()
-                            Task {
-                                if let session = await flow.submit(store: store) {
-                                    Haptics.success()
-                                    onCreated(session)
-                                }
-                            }
-                        } label: {
+                        Button(action: submitWork) {
                             Image(systemName: "arrow.up")
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(palette.invertedFg)
                                 .frame(width: 38, height: 38)
                                 .background(palette.invertedBg, in: Circle())
+                                .controlHitTarget()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("发送")
@@ -332,6 +330,7 @@ struct MinimalNewWorkView: View {
                 selectedModelID: $flow.selectedAgentID,
                 effort: $flow.effort,
                 permissionLabel: flow.permission.rawValue,
+                playsSendHaptic: false,
                 canSend: flow.canSubmit,
                 isSendingOrRunning: flow.isSubmitting,
                 voice: MinimalCapsuleVoiceConfig(
@@ -353,14 +352,7 @@ struct MinimalNewWorkView: View {
                         activeSheet = .permission
                     }
                 ),
-                onSend: {
-                    Task {
-                        if let session = await flow.submit(store: store) {
-                            Haptics.success()
-                            onCreated(session)
-                        }
-                    }
-                }
+                onSend: submitWork
             )
         }
     }
@@ -442,13 +434,13 @@ struct MinimalNewWorkView: View {
                 activeSheet = nil
             } content: {
                 Text("此计算机")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(.subheadline, weight: .medium))
                     .tracking(-0.15)
                     .foregroundStyle(palette.ink)
                 Spacer(minLength: 8)
                 if flow.env.kind == .local {
                     Text("当前")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(.footnote, weight: .semibold))
                         .foregroundStyle(palette.ink)
                 }
             }
@@ -460,14 +452,14 @@ struct MinimalNewWorkView: View {
                 }
             } content: {
                 Text("云端")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(.subheadline, weight: .medium))
                     .tracking(-0.15)
                     .foregroundStyle(palette.ink)
                 Spacer(minLength: 8)
                 HStack(spacing: 6) {
                     if flow.env.kind == .cloud {
                         Text(flow.env.label)
-                            .font(.system(size: 12.5, weight: .regular))
+                            .font(.system(.caption, weight: .regular))
                             .foregroundStyle(palette.secondary)
                             .lineLimit(1)
                     }
@@ -483,14 +475,14 @@ struct MinimalNewWorkView: View {
                 }
             } content: {
                 Text(sshTitle)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(.subheadline, weight: .medium))
                     .tracking(-0.15)
                     .foregroundStyle(palette.ink)
                 Spacer(minLength: 8)
                 HStack(spacing: 6) {
                     if flow.env.kind == .ssh {
                         Text(flow.env.label)
-                            .font(.system(size: 12.5, weight: .regular))
+                            .font(.system(.caption, weight: .regular))
                             .foregroundStyle(palette.secondary)
                             .lineLimit(1)
                     }
@@ -507,10 +499,10 @@ struct MinimalNewWorkView: View {
             if choices.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("暂无可用云端环境")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(.subheadline, weight: .medium))
                         .foregroundStyle(palette.secondary)
                     Text("在 Mac 端启用云端沙箱或 Cloud VM 后将自动同步。")
-                        .font(.system(size: 12))
+                        .font(.caption)
                         .foregroundStyle(palette.muted)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -530,7 +522,7 @@ struct MinimalNewWorkView: View {
                         HStack(spacing: 8) {
                             EloStatusDot(tone: .ok, size: 7.5)
                             Text(choice.label)
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.system(.subheadline, weight: .medium))
                                 .tracking(-0.15)
                                 .foregroundStyle(palette.ink)
                                 .lineLimit(1)
@@ -538,11 +530,11 @@ struct MinimalNewWorkView: View {
                         Spacer(minLength: 8)
                         if isSelected {
                             Text("当前")
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(.system(.footnote, weight: .semibold))
                                 .foregroundStyle(palette.ink)
                         } else {
                             Text("云端")
-                                .font(.system(size: 12))
+                                .font(.caption)
                                 .foregroundStyle(palette.secondary)
                         }
                     }
@@ -557,10 +549,10 @@ struct MinimalNewWorkView: View {
             if hosts.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("暂无远端 SSH 主机")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(.subheadline, weight: .medium))
                         .foregroundStyle(palette.secondary)
                     Text("可在设置 › 主机与 Mosh 连接中配置远端主机。")
-                        .font(.system(size: 12))
+                        .font(.caption)
                         .foregroundStyle(palette.muted)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -585,7 +577,7 @@ struct MinimalNewWorkView: View {
                         HStack(spacing: 8) {
                             EloStatusDot(tone: host.online ? .ok : .off, size: 7.5)
                             Text(host.name)
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.system(.subheadline, weight: .medium))
                                 .tracking(-0.15)
                                 .foregroundStyle(palette.ink)
                                 .lineLimit(1)
@@ -593,7 +585,7 @@ struct MinimalNewWorkView: View {
                         Spacer(minLength: 8)
                         HStack(spacing: 6) {
                             Text(host.online ? sshHostMeta(host) : "离线")
-                                .font(.system(size: 12, weight: .regular))
+                                .font(.system(.caption, weight: .regular))
                                 .foregroundStyle(palette.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -647,7 +639,7 @@ struct MinimalNewWorkView: View {
                         activeSheet = nil
                     } content: {
                         Text(item)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(.subheadline, weight: .medium))
                             .tracking(-0.15)
                             .foregroundStyle(palette.ink)
                             .lineLimit(1)
@@ -655,7 +647,7 @@ struct MinimalNewWorkView: View {
                         Spacer(minLength: 8)
                         if isSelected {
                             Text("当前")
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(.system(.footnote, weight: .semibold))
                                 .foregroundStyle(palette.ink)
                         }
                     }
@@ -694,13 +686,13 @@ struct MinimalNewWorkView: View {
                         activeSheet = nil
                     } content: {
                         Text(mode.rawValue)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(.subheadline, weight: .medium))
                             .tracking(-0.15)
                             .foregroundStyle(palette.ink)
                         Spacer(minLength: 8)
                         if isSelected {
                             Text("当前")
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(.system(.footnote, weight: .semibold))
                                 .foregroundStyle(palette.ink)
                         }
                     }
@@ -740,7 +732,7 @@ private struct NewWorkContextChipStyle: ButtonStyle {
                 Capsule()
                     .strokeBorder(palette.subtleLine, lineWidth: 0.5)
             )
-            .contentShape(Capsule())
+            .controlHitTarget()
             .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
@@ -770,7 +762,7 @@ private struct NewWorkInsetSheetContainer<Content: View>: View {
                 }
 
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(.subheadline, weight: .semibold))
                     .tracking(-0.2)
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
@@ -871,6 +863,7 @@ private struct NewWorkSheetIconButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(Circle().fill(configuration.isPressed ? fill : Color.clear))
+            .controlHitTarget()
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

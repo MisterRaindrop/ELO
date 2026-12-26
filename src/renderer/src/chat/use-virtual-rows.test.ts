@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { computeVirtualWindow } from "./use-virtual-rows";
 
 describe("computeVirtualWindow", () => {
-  it("disables virtualization below threshold or when viewport height is zero", () => {
+  it("bypasses virtualization only below the threshold, even before layout", () => {
     const smallKeys = Array.from({ length: 20 }, (_, i) => `r-${i}`);
     expect(computeVirtualWindow({
       keys: smallKeys,
@@ -18,12 +18,14 @@ describe("computeVirtualWindow", () => {
     });
 
     const largeKeys = Array.from({ length: 200 }, (_, i) => `r-${i}`);
-    expect(computeVirtualWindow({
+    const win = computeVirtualWindow({
       keys: largeKeys,
       heights: new Map(),
       scrollTop: 0,
       viewportHeight: 0,
-    }).virtualized).toBe(false);
+    });
+    expect(win.virtualized).toBe(true);
+    expect(win.endIndex).toBeLessThan(20);
   });
 
   it("windows a 500-row conversation to only visible rows plus overscan with exact spacers", () => {

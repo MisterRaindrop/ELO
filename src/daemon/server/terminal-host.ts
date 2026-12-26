@@ -75,6 +75,7 @@ export class TerminalHost {
     if (this.sessions.has(id)) {
       throw Object.assign(new Error(`Terminal ${id} already exists`), { code: 'EEXIST' })
     }
+    this.options.history?.assertCanOpen(id)
     const session = new Session({
       id,
       name: request.name ?? id,
@@ -300,7 +301,7 @@ export class TerminalHost {
     this.sessions.delete(id)
     session.dispose()
     if (!this.stopping) {
-      void this.options.history?.close(id)
+      void this.options.history?.close(id, exitCode)
       this.options.agentResume?.forget(id)
       if (this.options.hookStateHome) {
         try {

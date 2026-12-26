@@ -141,7 +141,12 @@ impl RelayClientConfig {
         ]);
         let mut socket =
             connect(&url, &[("X-Moshi-Access", &self.access_token)], connector).await?;
-        let (initiator, first) = Initiator::start(&relay.public_key, &relay.server_id, kind, 0)?;
+        let (initiator, first) = Initiator::start(
+            &relay.public_key,
+            &relay.server_id,
+            kind,
+            noise::FLAG_WIDE_MUX,
+        )?;
         socket.send(Message::Binary(first.to_vec().into())).await?;
         let reply = read_handshake(&mut socket).await?;
         let noise = initiator.finish(&reply)?.transport;
@@ -441,14 +446,14 @@ fn allowlist(auth: &AuthService, control_gen: u64, revision: u64) -> Result<Allo
     let devices = auth
         .active_devices()
         .unwrap_or_default()
-        .into_iter()
+        .iter()
         .filter(|device| {
             device.identity_scope.is_some() && device.identity_scope == auth.relay_identity
         })
         .filter_map(|device| device.relay_digest.map(|digest| (device, digest)))
         .map(|(device, digest)| {
             Ok(AllowlistDevice {
-                device_id: device.id,
+                device_id: device.id.clone(),
                 token_hash: hex::encode(digest),
                 expires_at: timestamp(device.expires_at_ms)?,
             })
@@ -513,8 +518,11 @@ async fn control(
             dirty = false;
             revision = revision.checked_add(1).ok_or(RelayError::Invalid)?;
             confirming = std::mem::take(&mut waiters);
-            let message = serde_json::to_string(&allowlist(server.auth(), control_gen, revision)?)
-                .map_err(|_| RelayError::Invalid)?;
+            let list = server
+                .auth_worker(move |auth| allowlist(auth, control_gen, revision))
+                .await
+                .map_err(|_| RelayError::Invalid)??;
+            let message = serde_json::to_string(&list).map_err(|_| RelayError::Invalid)?;
             socket.send(Message::Text(message.into())).await?;
             ack_deadline = Some(tokio::time::Instant::now() + ACK_TIMEOUT);
         }
@@ -552,7 +560,8 @@ async fn control(
                                 && super::valid_identifier(&device_id) => {
                             data.retain(|_, task| !task.task.is_finished());
                             if data.len() >= MAX_DATA_CONNECTIONS || data.contains_key(&connection_id) { continue; }
-                            if device_id != "pairing" && !server.auth().active_devices().is_ok_and(|devices| devices.iter()
+                            if device_id != "pairing" && !server.auth_worker(AuthService::active_devices)
+                                .await.map_err(|_| RelayError::Invalid)?.is_ok_and(|devices| devices.iter()
                                 .any(|device| device.id == device_id && device.identity_scope == server.auth().relay_identity))
                             {
                                 continue;
@@ -605,8 +614,13 @@ async fn serve_data(
 ) -> Result<(), RelayError> {
     let mut socket = config.dial(Some((&connection, generation))).await?;
     let hello = read_handshake(&mut socket).await?;
-    let (reply, handshake) =
-        noise::respond(&private_key, &config.endpoint.server_id, kind, &hello, 0)?;
+    let (reply, handshake) = noise::respond(
+        &private_key,
+        &config.endpoint.server_id,
+        kind,
+        &hello,
+        noise::FLAG_WIDE_MUX,
+    )?;
     socket.send(Message::Binary(reply.to_vec().into())).await?;
     let mut session = RelaySession::start(socket, handshake.transport, Role::Responder);
     let listener = session.take_listener().ok_or(RelayError::Closed)?;

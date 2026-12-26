@@ -1,13 +1,20 @@
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
-import { useEffect, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import type { FloatingWorkspace } from "../../../shared/floating-workspace";
 import { floatingWorkspaceChannels as ch } from "../../../shared/settings/floating-workspace-channels";
+import type { Bounds } from "./geometry";
 import { invokeFloating } from "./client";
 
 const HIGH_CHURN_CONTENT = ".xterm, .monaco-editor, .chat-messages, .bot-messages";
 
 /** Native child views must yield to app dialogs and follow DOM split/resize geometry. */
-export function useBrowserSurfaces(root: RefObject<HTMLElement | null>, open: boolean, workspace: FloatingWorkspace | undefined, blocked: boolean): void {
+export function useBrowserSurfaces(root: RefObject<HTMLElement | null>, open: boolean, workspace: FloatingWorkspace | undefined, blocked: boolean, bounds: Bounds, dragging: boolean): void {
+  const scheduleSync = useRef<(() => void) | null>(null);
+  // Moving the panel changes no observed dimensions. Share the existing RAF
+  // with resize/mutation events, including the final committed bounds.
+  useLayoutEffect(() => {
+    scheduleSync.current?.();
+  }, [bounds.left, bounds.top, bounds.width, bounds.height, dragging]);
   useEffect(() => {
     const panel = root.current;
     if (!panel) return;
@@ -32,6 +39,7 @@ export function useBrowserSurfaces(root: RefObject<HTMLElement | null>, open: bo
       void invokeFloating(ch.browserSync, surfaces).catch(() => undefined);
     };
     const schedule = (): void => { if (!frame) frame = requestAnimationFrame(sync); };
+    scheduleSync.current = schedule;
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
     observer?.observe(panel); surfaceNodes.forEach((node) => observer?.observe(node));
     const mutations = new MutationObserver((records) => {
@@ -44,6 +52,6 @@ export function useBrowserSurfaces(root: RefObject<HTMLElement | null>, open: bo
     });
     mutations.observe(document.body, { childList: true, attributes: true, subtree: true, attributeFilter: ["class", "hidden", "inert", "aria-hidden", "aria-modal"] });
     window.addEventListener("resize", schedule); sync();
-    return () => { observer?.disconnect(); mutations.disconnect(); window.removeEventListener("resize", schedule); if (frame) cancelAnimationFrame(frame); void invokeFloating(ch.browserSync, []).catch(() => undefined); };
+    return () => { scheduleSync.current = null; observer?.disconnect(); mutations.disconnect(); window.removeEventListener("resize", schedule); if (frame) cancelAnimationFrame(frame); void invokeFloating(ch.browserSync, []).catch(() => undefined); };
   }, [root, open, workspace, blocked]);
 }

@@ -42,7 +42,7 @@ import { agentLaunchFlags, applySandboxToCommand, readAgentSandboxSettings, type
 import { AgentProcess, describeAgentExit, type AgentExit, type AgentLaunch } from "./agent-process";
 import { recentUserInstructions, StructuredChatAutoReviewer, type AutoReviewRequest } from "./auto-review";
 import { clipText, MAX_TOOL_CHARS, type PendingPrompt } from "./chat-timeline";
-import { checkBacklog, messageBytes, promptId, textOf, type ChatConnection, type ChatSink, type ConnectionLaunch } from "./connection";
+import { checkBacklog, DeliveryUnknownError, messageBytes, promptId, textOf, type ChatConnection, type ChatSink, type ChatTurnOutcome, type ConnectionLaunch } from "./connection";
 import type { FramedLine } from "./json-lines";
 
 type Record_ = Record<string, any>;
@@ -171,7 +171,9 @@ export class CodexChat implements ChatConnection {
   private nextId = 0;
   private readonly calls = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout>; onReply?: (result: unknown) => void }>();
   /** Turns already completed (a late reply must not mark one running again); the last few. */
-  private readonly endedTurns = new Set<string>();
+  private readonly endedTurns = new Map<string, ChatTurnOutcome>();
+  private readonly turnSequences = new Map<string, number>();
+  private tracked = false;
   /** Server request (by JSON id) → the prompt showing it. */
   private readonly requestPrompts = new Map<string, string>();
   /** Server requests currently being evaluated asynchronously by the Auto classifier. */
@@ -291,7 +293,7 @@ export class CodexChat implements ChatConnection {
   }
 
   /** One message at a time: the next one sees whether the turn the last one started is running. */
-  async send(text: string, images: readonly ChatImage[]): Promise<void | "steer"> {
+  async send(text: string, images: readonly ChatImage[], seq?: number): Promise<void | "steer"> {
     if (this.finished || this.closing) throw new Error("Codex 已停止");
     // Messages waiting their turn here and input Codex has not read yet are bounded together.
     const bytes = messageBytes(text, images);
@@ -303,12 +305,13 @@ export class CodexChat implements ChatConnection {
       counted = false;
       this.waitingBytes -= bytes;
     };
-    const sent = this.sending.then(() => this.deliver(text, images, written)).finally(written);
+    if (seq !== undefined) this.tracked = true;
+    const sent = this.sending.then(() => this.deliver(text, images, written, seq)).finally(written);
     this.sending = sent.catch(() => undefined);
     return sent;
   }
 
-  private async deliver(text: string, images: readonly ChatImage[], written: () => void): Promise<void | "steer"> {
+  private async deliver(text: string, images: readonly ChatImage[], written: () => void, seq?: number): Promise<void | "steer"> {
     if (this.finished || this.closing) throw new Error("Codex 已停止");
     try {
       await this.ready;
@@ -324,10 +327,13 @@ export class CodexChat implements ChatConnection {
       ...images.map((image) => ({ type: "image", url: `data:${image.mimeType};base64,${image.data}` })),
     ];
     if (this.turnId) {
+      const joinedTo = this.turnSequences.get(this.turnId);
       try {
-        await this.call("turn/steer", { threadId: this.threadId, expectedTurnId: this.turnId, input }, CALL_TIMEOUT_MS);
+        await this.call("turn/steer", { threadId: this.threadId, expectedTurnId: this.turnId, input }, CALL_TIMEOUT_MS,
+          () => this.sink.turnAccepted?.(seq, joinedTo));
         return "steer";
       } catch (error) {
+        if (error instanceof DeliveryUnknownError) throw error;
         // The turn ended meanwhile: the message starts the next one instead.
         if (this.turnId || this.finished) throw new Error(`Codex 正在工作，这条消息没能加进这一轮（${errorText(error)}）。请等它说完，或先停止。`);
       }
@@ -346,7 +352,7 @@ export class CodexChat implements ChatConnection {
         optionOverrides.effort = this.effortOverride === "auto" ? null : this.effortOverride;
       }
       await this.call("turn/start", { threadId: this.threadId, input, ...permissionOverrides, ...optionOverrides }, CALL_TIMEOUT_MS, (reply) => {
-        this.sink.turnAccepted?.();
+        this.sink.turnAccepted?.(seq);
         if (this.modelOverridePending || this.effortOverridePending) {
           this.modelOverridePending = false;
           this.effortOverridePending = false;
@@ -356,12 +362,20 @@ export class CodexChat implements ChatConnection {
           });
         }
         const turnId = (reply as Record_ | undefined)?.turn?.id;
-        if (typeof turnId === "string" && turnId && !this.finished && !this.endedTurns.has(turnId)) {
+        if (typeof turnId === "string" && turnId && !this.finished) {
+          const early = this.endedTurns.get(turnId);
+          if (early) {
+            // Notifications can precede the start response. Only that response proves ownership.
+            if (seq !== undefined) this.sink.turnEnded?.(early, seq);
+            return;
+          }
+          if (seq !== undefined) this.turnSequences.set(turnId, seq);
           this.turnId = turnId;
           this.sink.activity("working");
         }
       });
     } catch (error) {
+      if (error instanceof DeliveryUnknownError) throw error;
       throw new Error(`Codex 没有接受这条消息：${errorText(error)}`);
     }
   }
@@ -519,7 +533,7 @@ export class CodexChat implements ChatConnection {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.calls.delete(id);
-        reject(new Error(`Codex 没有回应 ${method}`));
+        reject(new DeliveryUnknownError(`Codex 没有回应 ${method}`));
       }, timeoutMs);
       this.calls.set(id, { resolve, reject, timer, ...(onReply ? { onReply } : {}) });
       if (!this.write({ id, method, params })) {
@@ -591,16 +605,16 @@ export class CodexChat implements ChatConnection {
     const timeline = this.sink.timeline;
     switch (method) {
       case "turn/started":
-        if (typeof params.turn?.id === "string" && !this.endedTurns.has(params.turn.id)) this.turnId = params.turn.id;
+        if (typeof params.turn?.id === "string" && this.endedTurns.has(params.turn.id)) return;
+        if (typeof params.turn?.id === "string") this.turnId = params.turn.id;
         this.lastError = undefined;
         this.sink.activity("working");
         return;
       case "turn/completed": {
         const turn = params.turn ?? {};
-        if (typeof turn.id === "string") {
-          this.endedTurns.add(turn.id);
-          if (this.endedTurns.size > 20) this.endedTurns.delete(this.endedTurns.values().next().value!);
-        }
+        const seq = this.turnSequences.get(turn.id);
+        if (this.tracked && this.endedTurns.has(turn.id)) return;
+        const stale = this.turnId && turn.id !== this.turnId;
         if (!this.turnId || turn.id === this.turnId) this.turnId = undefined;
         if (turn.status === "interrupted") this.sink.notice("已中断这一轮。");
         if (turn.status === "failed") {
@@ -613,10 +627,17 @@ export class CodexChat implements ChatConnection {
           this.turnActivity.delete(turn.id);
         }
         const failure = errorText(turn.error) || this.lastError || "这一轮出错了";
-        this.sink.turnEnded?.(turn.status === "interrupted" ? { kind: "interrupted" }
+        const outcome: ChatTurnOutcome = turn.status === "interrupted" ? { kind: "interrupted" }
           : turn.status === "failed" && turn.error?.codexErrorInfo === "usageLimitExceeded"
             ? { kind: "usage_limit", message: failure, ...(codexLimitResetsAt([this.rateLimits]) !== undefined ? { resetsAt: codexLimitResetsAt([this.rateLimits])! } : {}) }
-            : turn.status === "failed" ? { kind: "failed", message: failure } : { kind: "completed" });
+            : turn.status === "failed" ? { kind: "failed", message: failure } : { kind: "completed" };
+        if (typeof turn.id === "string") {
+          this.turnSequences.delete(turn.id);
+          this.endedTurns.set(turn.id, outcome);
+          if (this.endedTurns.size > 20) this.endedTurns.delete(this.endedTurns.keys().next().value!);
+        }
+        if (!this.tracked || seq !== undefined) this.sink.turnEnded?.(outcome, seq);
+        if (stale) return;
         this.lastError = undefined;
         // Codex settles whatever it still asked in this turn; the questions go with it.
         this.autoReviewEpoch += 1;
@@ -1066,7 +1087,7 @@ export class CodexChat implements ChatConnection {
     this.finished = true;
     for (const call of this.calls.values()) {
       clearTimeout(call.timer);
-      call.reject(new Error("Codex 已停止"));
+      call.reject(new DeliveryUnknownError("Codex 已停止"));
     }
     this.calls.clear();
     for (const id of this.requestPrompts.values()) this.sink.prompts.remove(id);

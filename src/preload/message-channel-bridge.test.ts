@@ -65,6 +65,57 @@ function createFakePort() {
 }
 
 describe("createMessageChannelBridge", () => {
+  it("dispatches a final bare reset before an overtaking IPC exit without inventing ACK credit", async () => {
+    vi.useFakeTimers();
+    const fake = createFakeIpc();
+    const bridge = createMessageChannelBridge(fake.ipc);
+    const port = createFakePort();
+    try {
+      bridge.attachPort(port);
+      const events: unknown[] = [];
+      const stop = bridge.subscribe(ipcChannels.terminalData, value => events.push(value));
+      bridge.subscribe(ipcChannels.terminalExit, value => { stop(); events.push(value); });
+      const reset = { connectionId: "pty", data: "final", reset: true };
+      fake.emit(ipcChannels.terminalExit, "pty");
+      await vi.advanceTimersByTimeAsync(1);
+      port.emit("message", { data: { channel: ipcChannels.terminalData, payload: reset } });
+      await vi.runAllTimersAsync();
+      expect(events).toEqual([reset, "pty"]);
+      expect(fake.send).not.toHaveBeenCalled();
+    } finally { bridge.dispose(); vi.useRealTimers(); }
+  });
+
+  it.each([true, false])("holds an IPC exit through the newest reset's parse acknowledgment (exit first: %s)", async (exitFirst) => {
+    vi.useFakeTimers();
+    const fake = createFakeIpc();
+    const bridge = createMessageChannelBridge(fake.ipc);
+    const port = createFakePort();
+    try {
+      bridge.attachPort(port);
+      const exit = { connectionId: "pty", reason: "process-exit", outputGap: "ack-timeout" };
+      const seen = vi.fn();
+      bridge.subscribe(ipcChannels.terminalData, () => {});
+      bridge.subscribe(ipcChannels.terminalExit, seen);
+      if (exitFirst) fake.emit(ipcChannels.terminalExit, exit);
+      for (const epoch of [7, 8]) {
+        const data = exitFirst ? "x".repeat(100) : "";
+        const payload = { connectionId: "pty", reset: true, data, ack: { epoch, chars: data.length || 1 } };
+        port.emit("message", { data: { channel: ipcChannels.terminalData, payload } });
+      }
+      if (!exitFirst) fake.emit(ipcChannels.terminalExit, exit);
+      fake.emit(ipcChannels.terminalExit, "other");
+      const ack = (epoch: number, chars: number) => bridge.send(ipcChannels.terminalAck, { connectionId: "pty", epoch, chars });
+      ack(7, exitFirst ? 100 : 1);
+      if (exitFirst) ack(8, 30);
+      await vi.advanceTimersByTimeAsync(12_380);
+      expect(seen).toHaveBeenCalledExactlyOnceWith("other");
+      ack(8, exitFirst ? 70 : 1);
+      await vi.runAllTimersAsync();
+      expect(seen.mock.calls).toEqual([["other"], [exit]]);
+      expect(fake.send).toHaveBeenCalledTimes(exitFirst ? 3 : 2);
+    } finally { bridge.dispose(); vi.useRealTimers(); }
+  });
+
   it("falls back to ipcRenderer before any MessagePort is attached and cleans up unused IPC listeners", () => {
     const fake = createFakeIpc();
     const bridge = createMessageChannelBridge(fake.ipc);
@@ -202,6 +253,62 @@ describe("createMessageChannelBridge", () => {
       sentViaIpc: 1,
     });
 
+    bridge.dispose();
+  });
+
+  it("keeps IPC live when port startup fails, without leaking a partial listener", () => {
+    const fake = createFakeIpc();
+    const bridge = createMessageChannelBridge(fake.ipc);
+    const received = vi.fn();
+    bridge.subscribe(ipcChannels.terminalData, received);
+    const failed = createFakePort();
+    failed.start.mockImplementation(() => { throw new Error("already closed"); });
+    bridge.attachPort(failed, true);
+    expect(failed.close).toHaveBeenCalledOnce();
+    failed.emit("message", { data: { channel: ipcChannels.terminalData, payload: "stale" } });
+    fake.emit(ipcChannels.terminalData, "current");
+    expect(received).toHaveBeenCalledExactlyOnceWith("current");
+    bridge.send(ipcChannels.terminalWrite, "input");
+    expect(fake.send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalWrite, "input");
+    expect(failed.postMessage).not.toHaveBeenCalled();
+    bridge.dispose();
+  });
+
+  it("ignores repeated handoffs and stops an obsolete batch when the consumer replaces the port", () => {
+    const fake = createFakeIpc();
+    const bridge = createMessageChannelBridge(fake.ipc);
+    const first = createFakePort(), next = createFakePort();
+    const seen: number[] = [];
+    bridge.subscribe<number>(ipcChannels.terminalData, value => {
+      seen.push(value);
+      if (value === 1) bridge.attachPort(next);
+    });
+    bridge.attachPort(first);
+    bridge.attachPort(first);
+    expect(first.start).toHaveBeenCalledOnce();
+    const frame = (payload: number) => ({ channel: ipcChannels.terminalData, payload });
+    first.emit("message", { data: [frame(1), frame(2)] });
+    next.emit("message", { data: frame(2) });
+    fake.emit(ipcChannels.terminalData, 3);
+    expect(seen).toEqual([1, 2, 3]);
+    bridge.dispose();
+  });
+
+  it("finishes an already received batch over IPC when the first ACK loses the port", () => {
+    const fake = createFakeIpc();
+    const bridge = createMessageChannelBridge(fake.ipc);
+    const port = createFakePort();
+    port.postMessage.mockImplementationOnce(() => { throw new Error("closed"); });
+    bridge.attachPort(port, true);
+    bridge.subscribe<number>(ipcChannels.terminalData, chars => {
+      bridge.send(ipcChannels.terminalAck, { chars, epoch: 7 });
+    });
+    port.emit("message", { data: [1, 2].map(payload => ({ channel: ipcChannels.terminalData, payload })) });
+    expect(port.postMessage).toHaveBeenCalledOnce();
+    expect(fake.send.mock.calls).toEqual([
+      [ipcChannels.terminalAck, { chars: 1, epoch: 7 }],
+      [ipcChannels.terminalAck, { chars: 2, epoch: 7 }],
+    ]);
     bridge.dispose();
   });
 

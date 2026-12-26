@@ -15,7 +15,8 @@ def main():
     if not question:
         raise ValueError("The question is empty")
     prompt = ("You are speaking in a live call. Reply in the user's language in one to three short, natural sentences. "
-              "Give a complete first sentence promptly. Output only what should be spoken, with normal punctuation. "
+              "Give a complete first sentence promptly (15–40 characters in Chinese), keeping any conditions and negation. "
+              "Output only what should be spoken, with normal punctuation. "
               "Omit labels, stage directions, quotation marks, and Markdown.\n"
               f"User: {question}\nReply:")
     payload = json.dumps({

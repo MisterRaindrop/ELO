@@ -490,7 +490,7 @@ export function createMobileNotifications(
     ...options,
     getLanguage: () => getSnapshot().language,
     isAuthorized: (deviceID) => isDeviceAuthorized(deviceID),
-    needsYou: () => mobileBots?.needsYou().rows ?? [],
+    needsYou: () => mobileBots?.needsYouRows() ?? [],
     subscribeNeedsYou: (notify) => mobileBots?.onNeedsYouChanged(notify) ?? (() => undefined),
   });
 }
@@ -515,15 +515,16 @@ interface MobileRuntimeDependencies {
   fileTransfers: RemoteFileTransferService;
   checkpoints?: MobileServerOptions["checkpoints"];
   resolveProject?: MobileServerOptions["resolveProject"];
+  workspaceSourceVersion?: MobileServerOptions["workspaceSourceVersion"];
   subscribeEvents: MobileServerOptions["subscribeEvents"];
 }
 
 export function createMobileRuntime({
   dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalActivity, keychain, localCliHost,
   hostStore, askpass, mobileNotifications, getSnapshot, localUser, mobileVoiceLibrary, voiceService, fileTransfers,
-  checkpoints, resolveProject, subscribeEvents, uplinkRouteResolver, uplinkHostIdFor,
+  checkpoints, resolveProject, subscribeEvents, uplinkRouteResolver, uplinkHostIdFor, workspaceSourceVersion,
 }: MobileRuntimeDependencies): MobileRuntime {
-  return new MobileRuntime({ dataDirectory, language: initialLanguage, commands: commandRegistry, terminal: mobileTerminal, terminalActivity, checkpoints, resolveProject, subscribeEvents,
+  return new MobileRuntime({ dataDirectory, language: initialLanguage, commands: commandRegistry, terminal: mobileTerminal, terminalActivity, checkpoints, resolveProject, subscribeEvents, workspaceSourceVersion,
     secrets: {
       get: (ref) => keychain.getSecret(keychain.referenceForMobile(ref)),
       set: (ref, value) => keychain.setSecret(keychain.referenceForMobile(ref), value),
@@ -549,13 +550,13 @@ export function createMobileRuntime({
     terminalDiscussionOnce: (source, connectionID, key, screen) => voiceService.createFromPhoneTerminalOnce(source, connectionID, key, screen),
     snapshot: () => mobileSnapshot(getSnapshot(), (host) => isLocalHost(host, localUser), uplinkHostIdFor), files: {
     supportsFolders: true,
-    upload: async (hostId, directory, localPath) => {
+    upload: async (hostId, directory, localPath, signal) => {
       const host = await hostStore.get(hostId); if (!host) throw new Error("主机不存在");
-      return fileTransfers.upload(host, localPath, directory);
+      return fileTransfers.upload(host, localPath, directory, signal);
     },
-    download: async (hostId, remotePath, localPath, kind) => {
+    download: async (hostId, remotePath, localPath, kind, signal) => {
       const host = await hostStore.get(hostId); if (!host) throw new Error("主机不存在");
-      return fileTransfers.download(host, remotePath, localPath, { maximumBytes: 64 * 1024 * 1024, fileOnly: kind !== "directory", maximumEntries: 1_000, maximumDepth: 32 });
+      return fileTransfers.download(host, remotePath, localPath, { maximumBytes: 64 * 1024 * 1024, fileOnly: kind !== "directory", maximumEntries: 1_000, maximumDepth: 32 }, signal);
     },
   } });
 }

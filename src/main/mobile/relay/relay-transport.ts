@@ -155,6 +155,7 @@ interface Control {
   lastPong: number;
   heartbeat?: NodeJS.Timeout;
   ping?: NodeJS.Timeout;
+  wakeProbe?: NodeJS.Timeout;
   helloTimer?: NodeJS.Timeout;
   ack?: { revision: number; finish(error?: Error): void };
 }
@@ -200,12 +201,30 @@ export class RelayTransport {
     this.connect();
   }
 
-  wake(): void {
+  wake(retryNow = true): void {
     if (this.stopped) return;
+    const control = this.control;
+    if (control) {
+      // Handshakes have their own timeout. A wake/network notification alone
+      // says nothing about the health of an established data session.
+      if (this.state !== "connected" || control.gen === undefined || control.wakeProbe) return;
+      const failed = () => {
+        if (this.control !== control || control.wakeProbe !== probe) return;
+        this.dropControl(control);
+        this.reconnect("中继心跳失败");
+      };
+      const probe = setTimeout(failed, 5_000).unref();
+      control.wakeProbe = probe;
+      if (control.socket.readyState !== WebSocket.OPEN) return failed();
+      control.socket.ping((error?: Error) => { if (error) failed(); });
+      return;
+    }
+    // Repeated notifications must not bypass the jittered retry timer.
+    if (!retryNow && this.retry) return;
     clearTimeout(this.retry);
+    this.retry = undefined;
     this.backoff = 500;
     this.error = undefined;
-    if (this.control) this.dropControl(this.control);
     this.connect();
   }
 
@@ -257,7 +276,11 @@ export class RelayTransport {
       this.reconnect(message);
     };
     control.helloTimer = setTimeout(() => fail("中继握手超时", "hello-timeout"), 10_000).unref();
-    socket.on("pong", () => { control.lastPong = Date.now(); });
+    socket.on("pong", () => {
+      clearTimeout(control.wakeProbe);
+      control.wakeProbe = undefined;
+      control.lastPong = Date.now();
+    });
     socket.on("error", (error) => fail(safeError(error), describeRelayError(error)));
     socket.once("close", (code) => fail("中继连接已断开", typeof code === "number" ? `close-${code}` : "closed"));
     socket.on("message", (raw, binary) => {
@@ -269,7 +292,7 @@ export class RelayTransport {
           control.gen = event.controlGen;
           control.lastPong = Date.now();
           control.heartbeat = setInterval(() => {
-            if (Date.now() - control.lastPong >= 35_000) fail("中继心跳超时");
+            if (!control.wakeProbe && Date.now() - control.lastPong >= 35_000) fail("中继心跳超时");
           }, 1_000).unref();
           control.ping = setInterval(() => {
             if (socket.readyState === WebSocket.OPEN) socket.ping((error?: Error) => { if (error) fail("中继心跳失败"); });
@@ -311,6 +334,7 @@ export class RelayTransport {
   private dropControl(control: Control): void {
     this.control = undefined;
     clearTimeout(control.helloTimer);
+    clearTimeout(control.wakeProbe);
     clearInterval(control.heartbeat);
     clearInterval(control.ping);
     control.ack?.finish(new Error("中继连接已断开"));
@@ -322,7 +346,10 @@ export class RelayTransport {
     if (this.stopped) return;
     this.state = "reconnecting";
     this.error = message;
-    this.retry = setTimeout(() => this.connect(), this.backoff * (1 + Math.random() * 0.2)).unref();
+    this.retry = setTimeout(() => {
+      this.retry = undefined;
+      if (!this.stopped && !this.control) this.connect();
+    }, this.backoff * (1 + Math.random() * 0.2)).unref();
     this.backoff = Math.min(this.backoff * 2, 15_000);
   }
 

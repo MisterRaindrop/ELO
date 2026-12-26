@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppSnapshot, HostRecord, HostSnapshot, SessionRecord } from "../../shared/contracts";
 import { RemoteCommandError, type RemoteCommandOptions, type RemoteCommandResult, type RemoteCommandRunner } from "../remote";
-import { sessionSearchScript } from "./session-search-script";
+import { sessionIndexScript, sessionQueryScript } from "./session-search-script";
 import { cleanSessionSearchQuery, SessionSearchService, type SessionSearchServiceOptions } from "./session-search-service";
 import { SessionSearchSettings } from "./session-search-settings";
 
@@ -89,7 +89,7 @@ describe("SessionSearchService", () => {
     // Rounds until nothing is due.
     expect(local.calls.map((call) => call.request.op)).toEqual(["index", "index", "index"]);
     expect(local.calls[0]!.request).toMatchObject({ v: 1, op: "index", seconds: 20, dir: join(dataDirectory, "session-search") });
-    expect(local.calls[0]!.argv).toEqual(["python3", "-I", "-B", "-c", sessionSearchScript]);
+    expect(local.calls[0]!.argv).toEqual(["python3", "-I", "-B", "-c", sessionIndexScript]);
     await search.setEnabled({ source: "host:h1", enabled: true });
     await search.whenIdle();
     expect(remote.calls).toHaveLength(1);
@@ -127,10 +127,10 @@ describe("SessionSearchService", () => {
     const result = await search.query({ source: "host:h1", query: "登录\n超时\u0000; rm -rf ~", agents: ["claude"], sort: "newest" });
     expect(result).toMatchObject({ source: "host:h1", outcome: "searched", status: { built: true } });
     expect(result.hits).toEqual([expect.objectContaining({ source: "host:h1", sessionId: SID, title: "修复登录超时", updatedAt: "2023-11-14T22:13:20.000Z", snippet: [{ text: "登录", mark: true }] })]);
-    expect(remote.calls[0]!.argv).toEqual(["python3", "-I", "-B", "-c", sessionSearchScript]);
-    expect(remote.calls[0]!.request).toEqual({ v: 1, op: "search", seconds: 3, querySeconds: 8, query: "登录 超时 ; rm -rf ~", agents: ["claude"], sort: "newest", limit: 50 });
-    expect(remote.calls[0]!.options?.timeoutMs).toBe((3 + 8 + 20) * 1000);
-    // A search's own short pass is not a background change: it would have the window search again.
+    expect(remote.calls[0]!.argv).toEqual(["python3", "-I", "-B", "-c", sessionQueryScript]);
+    expect(remote.calls[0]!.request).toEqual({ v: 1, op: "search", querySeconds: 8, query: "登录 超时 ; rm -rf ~", agents: ["claude"], sort: "newest", limit: 50 });
+    expect(remote.calls[0]!.options?.timeoutMs).toBe((8 + 20) * 1000);
+    expect(remote.calls).toHaveLength(1);
     expect((await search.list())[1]!.changedAt).toBeUndefined();
     expect(cleanSessionSearchQuery("x".repeat(900))).toHaveLength(500);
   });
@@ -155,6 +155,18 @@ describe("SessionSearchService", () => {
     expect((await search.list()).find((source) => source.key === "host:h3")?.problem).toMatchObject({ code: "no-python" });
   });
 
+  it("throttles background writer retries when a cold index stays locked", async () => {
+    let now = 0;
+    const remote = runner(request => ({ v: 1, op: request.op, index: { built: false }, hits: [], pass: { locked: true } }));
+    const { search, settings } = await service({ remote, now: () => now });
+    await settings.set(new Map([["host:h1", true]]));
+    for (now of [0, 100, 400, 19_999, 20_000]) {
+      expect((await search.query({ source: "host:h1", query: "partial" })).outcome).toBe("searched");
+      await search.whenIdle();
+    }
+    expect(remote.calls.map(call => call.request.op)).toEqual(["search", "index", "search", "search", "search", "search", "index"]);
+  });
+
   it("runs one search per computer at a time; a newer query takes the place of one still waiting", async () => {
     const releases: Array<() => void> = [];
     const remote = runner(async (request) => {
@@ -168,6 +180,7 @@ describe("SessionSearchService", () => {
     const second = search.query({ source: "host:h1", query: "two" });
     const third = search.query({ source: "host:h1", query: "three" });
     expect(await second).toEqual({ source: "host:h1", outcome: "superseded", hits: [] });
+    expect(remote.calls[0].options?.signal?.aborted).toBe(true);
     releases.shift()!();
     expect((await first).outcome).toBe("searched");
     await vi.waitFor(() => expect(releases).toHaveLength(1));
@@ -345,15 +358,38 @@ describe("SessionSearchService", () => {
     };
     const { search, settings, dataDirectory } = await service({ local: python });
     await settings.set(new Map([["local", true]]));
+    const cold = await search.query({ source: "local", query: "连接池" });
+    expect(cold).toMatchObject({ hits: [], status: { built: false } });
+    await search.whenIdle();
     const result = await search.query({ source: "local", query: "连接池" });
     expect(result.outcome).toBe("searched");
     expect(result.hits.map((hit) => hit.title)).toEqual(["数据库连接池满了怎么办"]);
     const before = await search.query({ source: "local", query: "releaseaudit" });
     expect(before.hits.map((hit) => hit.sessionId).sort()).toEqual([normalClaude, normalCodex]);
+    const refresh = async () => {
+      await search.setEnabled({ source: "local", enabled: true });
+      await search.whenIdle();
+      return (await search.list())[0]!;
+    };
+    const original = (await search.list())[0]!;
+    await appendFile(join(claudeDir, `${normalClaude}.jsonl`), jsonl({ type: "custom-title", customTitle: "changed title" }));
+    const renamed = await refresh();
+    expect(renamed.status).toMatchObject({ sessions: original.status!.sessions, messages: original.status!.messages });
+    expect(renamed.status!.revision).toBeGreaterThan(original.status!.revision!);
+    expect(renamed.changedAt).toBeGreaterThan(original.changedAt!);
+    const updated = await search.query({ source: "local", query: "releaseaudit" });
+    expect(updated.hits.find(hit => hit.sessionId === normalClaude)?.title).toBe("changed title");
+    expect(updated.status?.revision).toBe(renamed.status?.revision);
+    expect((await refresh()).changedAt).toBe(renamed.changedAt);
     // If Codex reports the actual scratch directory late, remove messages already indexed for it.
     await appendFile(codexPath(normalCodex), jsonl({ type: "turn_context", payload: { cwd: join(scratchRoot, normalCodex) } }));
+    // The query sees the previous committed index until background maintenance runs.
+    expect((await search.query({ source: "local", query: "releaseaudit" })).hits).toEqual(updated.hits);
+    await search.setEnabled({ source: "local", enabled: true });
+    await search.whenIdle();
     const after = await search.query({ source: "local", query: "releaseaudit" });
     expect(after.hits.map((hit) => hit.sessionId)).toEqual([normalClaude]);
+    expect(after.status!.revision).toBeGreaterThan(renamed.status!.revision!);
     expect(await readdir(join(dataDirectory, "session-search"))).toContain("index.sqlite");
     await expect(readdir(join(home, ".moshi"))).rejects.toThrow();
   });

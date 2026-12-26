@@ -4,7 +4,7 @@ use crate::protocol::{
     stream_v2::{self, Kind},
 };
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::net::Shutdown;
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,6 +17,11 @@ const BATCH_WINDOW: Duration = Duration::from_millis(2);
 const HIGH_WATER: usize = 128 * 1024;
 const LOW_WATER: usize = 32 * 1024;
 const MAX_BACKLOG: usize = 4 * 1024 * 1024;
+// Keep space for other sessions, small interactive writes and recovery controls.
+const SESSION_BACKLOG: usize = MAX_BACKLOG / 4;
+const DATA_BACKLOG: usize = MAX_BACKLOG - 256 * 1024;
+const BULK_BACKLOG: usize = DATA_BACKLOG - HIGH_WATER;
+const PRIORITY_BURST: usize = 3;
 const STALL: Duration = Duration::from_secs(10);
 const WRITE_STALL: Duration = Duration::from_secs(30);
 const ENTRY_COST: usize = 256;
@@ -28,7 +33,7 @@ enum Event {
 }
 
 /// A PTY chunk is shared by every subscriber. Coalescing appends Arc pointers and never copies
-/// the UTF-8 payload, while the writer performs one final join for the wire frame.
+/// the UTF-8 payload. Binary frames copy directly into the reusable wire buffer.
 struct DataPayload {
     chunks: Vec<Arc<str>>,
     bytes: usize,
@@ -48,6 +53,10 @@ impl DataPayload {
         self.chunks.push(Arc::clone(data));
         self.bytes += data.len();
         self.utf16_units += utf16_units;
+    }
+
+    fn cost(&self) -> usize {
+        self.bytes.max(2 * self.utf16_units) + self.chunks.len() * std::mem::size_of::<Arc<str>>()
     }
 
     fn joined(&self) -> String {
@@ -72,22 +81,177 @@ impl Entry {
     fn cost(&self) -> usize {
         ENTRY_COST
             + match &self.event {
-                Event::Data(data) => data.bytes.max(2 * data.utf16_units),
+                Event::Data(data) => data.cost(),
                 Event::Control(data) | Event::Binary(_, data) => data.len(),
             }
     }
 }
 
 #[derive(Default)]
-struct Queue {
+struct SessionQueue {
     entries: VecDeque<Entry>,
-    gapped: HashSet<String>,
+    // Charge each entry through completion of write_all, including in-flight bytes.
     bytes: usize,
     inflight: usize,
     pressure: Option<Instant>,
     ready_at: Option<Instant>,
     last_fast: Option<Instant>,
+    attached: bool,
+    gapped: bool,
+}
+
+impl SessionQueue {
+    fn update_pressure(&mut self) {
+        if self.bytes >= HIGH_WATER {
+            self.pressure.get_or_insert_with(Instant::now);
+        } else if self.bytes <= LOW_WATER {
+            self.pressure = None;
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.bytes == 0 && !self.attached && !self.gapped
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    sessions: HashMap<String, SessionQueue>,
+    // Exactly one slot per nonempty session. A control cannot overtake its own data.
+    active: VecDeque<String>,
+    bytes: usize,
+    priority_run: usize,
     closed: bool,
+}
+
+impl Queue {
+    fn lane(&mut self, id: &str) -> &mut SessionQueue {
+        if !self.sessions.contains_key(id) {
+            self.sessions.insert(id.to_owned(), SessionQueue::default());
+        }
+        self.sessions.get_mut(id).unwrap()
+    }
+
+    fn enqueue(&mut self, entry: Entry, fast: bool) {
+        let cost = entry.cost();
+        let lane = self.lane(&entry.session);
+        let activate = lane.entries.is_empty();
+        let now = Instant::now();
+        if let Event::Data(data) = &entry.event {
+            if activate {
+                let fast = fast
+                    && data.utf16_units <= FAST_UNITS
+                    && lane.inflight == 0
+                    && lane
+                        .last_fast
+                        .is_none_or(|at| now.duration_since(at) >= FAST_COOLDOWN);
+                lane.ready_at = Some(if fast { now } else { now + BATCH_WINDOW });
+                if fast {
+                    lane.last_fast = Some(now);
+                }
+            }
+        } else {
+            lane.ready_at = Some(now);
+        }
+        lane.bytes += cost;
+        lane.update_pressure();
+        lane.entries.push_back(entry);
+        if activate {
+            let id = lane.entries.front().unwrap().session.clone();
+            self.active.push_back(id);
+        }
+        self.bytes += cost;
+    }
+
+    fn clear_data(&mut self, id: &str) {
+        let Some(lane) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let before = lane.bytes;
+        lane.entries
+            .retain(|entry| !matches!(entry.event, Event::Data(..)));
+        lane.bytes = lane.inflight + lane.entries.iter().map(Entry::cost).sum::<usize>();
+        self.bytes -= before - lane.bytes;
+        lane.update_pressure();
+        if lane.entries.is_empty() {
+            self.active.retain(|sid| sid != id);
+            lane.ready_at = None;
+        }
+        if lane.idle() {
+            self.sessions.remove(id);
+        }
+    }
+
+    fn capacity(&self, id: &str) -> Capacity {
+        if self.closed {
+            return Capacity::Closed;
+        }
+        match self.sessions.get(id) {
+            Some(lane) if lane.gapped => Capacity::Gapped,
+            Some(lane) if lane.pressure.is_some_and(|at| at.elapsed() < STALL) => {
+                Capacity::Saturated
+            }
+            _ => Capacity::Ready,
+        }
+    }
+
+    // Prefer control and small interactive heads, then force a round-robin turn.
+    // A delayed bulk batch never sleeps on behalf of another ready session.
+    fn next(&mut self, now: Instant) -> Result<Entry, Option<Duration>> {
+        let mut delay = None;
+        let mut first = None;
+        let mut priority = None;
+        for (index, id) in self.active.iter().enumerate() {
+            let lane = &self.sessions[id];
+            if let Some(wait) = lane.ready_at.and_then(|at| at.checked_duration_since(now))
+                && !wait.is_zero()
+            {
+                delay = Some(delay.map_or(wait, |d: Duration| d.min(wait)));
+                continue;
+            }
+            first.get_or_insert(index);
+            if self.priority_run == PRIORITY_BURST {
+                break;
+            }
+            if !matches!(&lane.entries[0].event, Event::Data(data) if data.utf16_units > FAST_UNITS)
+            {
+                priority = Some(index);
+                break;
+            }
+        }
+        let index = priority.or(first).ok_or(delay)?;
+        self.priority_run = if priority.is_some() {
+            self.priority_run + 1
+        } else {
+            0
+        };
+        let id = self.active.remove(index).unwrap();
+        let lane = self.sessions.get_mut(&id).unwrap();
+        let entry = lane.entries.pop_front().unwrap();
+        lane.inflight += entry.cost();
+        lane.ready_at = None;
+        if !lane.entries.is_empty() {
+            self.active.push_back(id);
+        }
+        Ok(entry)
+    }
+
+    fn complete(&mut self, entries: &[Entry]) {
+        if self.closed {
+            return;
+        }
+        for entry in entries {
+            let lane = self.sessions.get_mut(&entry.session).unwrap();
+            let cost = entry.cost();
+            lane.inflight -= cost;
+            lane.bytes -= cost;
+            self.bytes -= cost;
+            lane.update_pressure();
+            if lane.idle() {
+                self.sessions.remove(&entry.session);
+            }
+        }
+    }
 }
 
 pub struct Stream {
@@ -134,61 +298,77 @@ impl Stream {
         units: usize,
     ) {
         let mut queue = self.queue.lock().unwrap();
-        if queue.closed || queue.gapped.contains(session) || data.is_empty() {
+        if queue.closed || data.is_empty() {
             return;
         }
-        if queue.bytes + queue.inflight + ENTRY_COST + data.len().max(units * 2) > MAX_BACKLOG
-            || queue.pressure.is_some_and(|at| at.elapsed() >= STALL)
+        let cost = ENTRY_COST + data.len().max(units * 2) + std::mem::size_of::<Arc<str>>();
+        if !self.admit_output(&mut queue, session, stream_seq, cost, units <= FAST_UNITS) {
+            return;
+        }
+        let lane = queue.lane(session);
+        if let Some(entry) = lane.entries.back_mut()
+            && let Event::Data(previous) = &mut entry.event
+            && previous.utf16_units + units <= SLICE_UNITS
         {
-            queue.gapped.insert(session.to_owned());
-            queue.entries.retain(|entry| {
-                entry.session != session || !matches!(entry.event, Event::Data(..))
-            });
-            queue.bytes = queue.entries.iter().map(Entry::cost).sum();
-            self.push_control(&mut queue, session, stream_seq, &event(session, "dataGap"));
-            return;
-        }
-        let previous = queue.entries.back_mut().and_then(|entry| {
-            if entry.session == session
-                && let Event::Data(previous) = &mut entry.event
-                && previous.utf16_units + units <= SLICE_UNITS
-            {
-                let old_cost = previous.bytes.max(previous.utf16_units * 2);
-                previous.append(data, units);
-                entry.stream_seq = stream_seq;
-                return Some(previous.bytes.max(previous.utf16_units * 2) - old_cost);
-            }
-            None
-        });
-        if let Some(delta) = previous {
+            let old_cost = previous.cost();
+            previous.append(data, units);
+            entry.stream_seq = stream_seq;
+            let delta = previous.cost() - old_cost;
+            lane.bytes += delta;
+            lane.update_pressure();
             queue.bytes += delta;
         } else {
-            let entry = Entry {
-                session: session.to_owned(),
-                stream_seq,
-                event: Event::Data(DataPayload::new(data, units)),
-            };
-            queue.bytes += entry.cost();
-            if queue.entries.is_empty() {
-                let now = Instant::now();
-                let fast = self.fast
-                    && units <= FAST_UNITS
-                    && queue.inflight == 0
-                    && queue
-                        .last_fast
-                        .is_none_or(|last| now.duration_since(last) >= FAST_COOLDOWN);
-                queue.ready_at = Some(if fast { now } else { now + BATCH_WINDOW });
-                if fast {
-                    queue.last_fast = Some(now);
-                }
-            }
-            queue.entries.push_back(entry);
+            queue.enqueue(
+                Entry {
+                    session: session.to_owned(),
+                    stream_seq,
+                    event: Event::Data(DataPayload::new(data, units)),
+                },
+                self.fast,
+            );
         }
-        update_pressure(&mut queue);
         self.changed.notify_all();
     }
 
+    // Shell events share the PTY's pressure and gap state. A stream of bells
+    // must not consume the reserved capacity for barriers or another session.
+    fn admit_output(
+        &self,
+        queue: &mut Queue,
+        session: &str,
+        stream_seq: u64,
+        cost: usize,
+        small: bool,
+    ) -> bool {
+        let total = queue.bytes;
+        let lane = queue.lane(session);
+        if lane.gapped {
+            return false;
+        }
+        let limit = if small && lane.bytes < LOW_WATER {
+            DATA_BACKLOG
+        } else {
+            BULK_BACKLOG
+        };
+        if lane.bytes + cost > SESSION_BACKLOG
+            || total + cost > limit
+            || lane.pressure.is_some_and(|at| at.elapsed() >= STALL)
+        {
+            lane.gapped = true;
+            queue.clear_data(session);
+            self.push_control(queue, session, stream_seq, &event(session, "dataGap"));
+            return false;
+        }
+        true
+    }
+
     fn push_control(&self, queue: &mut Queue, session: &str, stream_seq: u64, control: &Value) {
+        if let Some(entry) = self.encode_control(session, stream_seq, control) {
+            self.push(queue, entry);
+        }
+    }
+
+    fn encode_control(&self, session: &str, stream_seq: u64, control: &Value) -> Option<Entry> {
         let bytes = if self.binary {
             serde_json::to_vec(control).map_err(io::Error::from)
         } else {
@@ -198,7 +378,7 @@ impl Stream {
             Ok(bytes) => bytes,
             Err(error) => {
                 eprintln!("warning: dropped daemon stream control frame: {error}");
-                return;
+                return None;
             }
         };
         let event = if self.binary {
@@ -206,31 +386,42 @@ impl Stream {
         } else {
             Event::Control(bytes)
         };
-        self.push(
-            queue,
-            Entry {
-                session: session.to_owned(),
-                stream_seq,
-                event,
-            },
-        );
+        Some(Entry {
+            session: session.to_owned(),
+            stream_seq,
+            event,
+        })
     }
 
     fn push(&self, queue: &mut Queue, entry: Entry) {
-        if queue.closed || queue.bytes + queue.inflight + entry.cost() > MAX_BACKLOG {
+        if queue.closed || queue.bytes + entry.cost() > MAX_BACKLOG {
             self.close_queue(queue);
             return;
         }
-        queue.bytes += entry.cost();
-        queue.entries.push_back(entry);
-        queue.ready_at = Some(Instant::now());
-        update_pressure(queue);
+        queue.enqueue(entry, false);
         self.changed.notify_all();
     }
 
     pub fn control(&self, session: &str, stream_seq: u64, control: &Value) {
+        let Some(entry) = self.encode_control(session, stream_seq, control) else {
+            return;
+        };
         let mut queue = self.queue.lock().unwrap();
-        self.push_control(&mut queue, session, stream_seq, control);
+        if queue.closed
+            || (control["event"] == "shell"
+                && !self.admit_output(&mut queue, session, stream_seq, entry.cost(), false))
+        {
+            return;
+        }
+        // Closed is broadcast even to detached viewers. Release cooldown and gap
+        // state after the last ordered frame so a reused id starts clean.
+        if control["event"] == "closed"
+            && let Some(lane) = queue.sessions.get_mut(session)
+        {
+            lane.attached = false;
+            lane.gapped = false;
+        }
+        self.push(&mut queue, entry);
     }
 
     pub fn attach(
@@ -241,7 +432,9 @@ impl Stream {
         generation: u64,
     ) {
         let mut queue = self.queue.lock().unwrap();
-        queue.gapped.remove(session);
+        let lane = queue.lane(session);
+        lane.gapped = false;
+        lane.attached = true;
         if let Some(attachment) = attachment {
             let barrier = json!({"attachmentId": attachment, "generation": generation, "snapshotSeq": stream_seq});
             if self.binary {
@@ -266,112 +459,90 @@ impl Stream {
                 self.push_control(&mut queue, session, stream_seq, &marker);
             }
         } else {
-            Self::clear_data(&mut queue, session);
+            queue.clear_data(session);
         }
     }
 
     pub fn detach(&self, session: &str) {
         let mut queue = self.queue.lock().unwrap();
-        queue.gapped.remove(session);
-        Self::clear_data(&mut queue, session);
+        if let Some(lane) = queue.sessions.get_mut(session) {
+            lane.gapped = false;
+            lane.attached = false;
+        }
+        queue.clear_data(session);
         self.changed.notify_all();
-    }
-
-    fn clear_data(queue: &mut Queue, session: &str) {
-        queue
-            .entries
-            .retain(|entry| entry.session != session || !matches!(entry.event, Event::Data(..)));
-        queue.bytes = queue.entries.iter().map(Entry::cost).sum();
-        update_pressure(queue);
     }
 
     pub fn wait_for_capacity(&self, session: &str) -> bool {
         let queue = self.queue.lock().unwrap();
-        if !queue.closed
-            && queue.pressure.is_some_and(|at| at.elapsed() < STALL)
-            && !queue.gapped.contains(session)
-        {
+        if queue.capacity(session) == Capacity::Saturated {
             let (queue, _) = self
                 .changed
                 .wait_timeout(queue, Duration::from_millis(25))
                 .unwrap();
-            return !queue.closed
-                && queue.pressure.is_some_and(|at| at.elapsed() < STALL)
-                && !queue.gapped.contains(session);
+            return queue.capacity(session) == Capacity::Saturated;
         }
         false
     }
 
     pub(crate) fn capacity(&self, session: &str) -> Capacity {
-        let queue = self.queue.lock().unwrap();
-        if queue.closed {
-            Capacity::Closed
-        } else if queue.gapped.contains(session) {
-            Capacity::Gapped
-        } else if queue.pressure.is_some_and(|at| at.elapsed() < STALL) {
-            Capacity::Saturated
-        } else {
-            Capacity::Ready
-        }
+        self.queue.lock().unwrap().capacity(session)
     }
 
     pub fn write_loop(&self) -> io::Result<()> {
         let mut socket = &self.socket;
         socket.set_write_timeout(Some(WRITE_STALL))?;
+        let mut batch = Vec::new();
+        let mut entries = Vec::new();
         loop {
+            batch.clear();
+            entries.clear();
+            let mut pending = 0;
             let mut queue = self.queue.lock().unwrap();
-            let mut entries = Vec::new();
-            loop {
+            while pending < HIGH_WATER {
                 if queue.closed {
                     return Ok(());
                 }
-                if queue.entries.is_empty() {
-                    queue = self.changed.wait(queue).unwrap();
-                } else if let Some(delay) = queue
-                    .ready_at
-                    .and_then(|at| at.checked_duration_since(Instant::now()))
-                {
-                    queue = self.changed.wait_timeout(queue, delay).unwrap().0;
-                } else {
-                    break;
+                match queue.next(Instant::now()) {
+                    Ok(entry) => {
+                        pending += entry.cost();
+                        entries.push(entry);
+                    }
+                    Err(_) if !entries.is_empty() => break,
+                    Err(Some(delay)) => queue = self.changed.wait_timeout(queue, delay).unwrap().0,
+                    Err(None) => queue = self.changed.wait(queue).unwrap(),
                 }
             }
-            while let Some(entry) = queue.entries.pop_front() {
-                let cost = entry.cost();
-                queue.bytes -= cost;
-                queue.inflight += cost;
-                entries.push(entry);
-                if queue.inflight >= HIGH_WATER {
-                    break;
-                }
-            }
-            queue.ready_at = None;
             drop(queue);
-            let mut batch = Vec::new();
-            for entry in entries {
+            for entry in &entries {
                 let start = batch.len();
-                let encoded = match entry.event {
-                    Event::Data(data) if self.binary => stream_v2::encode(
+                let encoded = match &entry.event {
+                    Event::Data(data) if self.binary => stream_v2::encode_header(
                         Kind::Data,
                         &entry.session,
                         entry.stream_seq,
-                        data.joined().as_bytes(),
+                        data.bytes,
                         &mut batch,
-                    ),
+                    )
+                    .map(|()| {
+                        for chunk in &data.chunks {
+                            batch.extend_from_slice(chunk.as_bytes());
+                        }
+                    }),
                     Event::Data(data) => {
                         let mut frame = event(&entry.session, "data");
-                        frame["data"] = json!(data.joined());
+                        frame["data"] = Value::String(data.joined());
                         protocol::encode(&frame).map(|line| batch.extend(line))
                     }
                     Event::Control(frame) => {
-                        batch.extend(frame);
+                        batch.extend_from_slice(frame);
                         Ok(())
                     }
                     Event::Binary(kind, payload) => stream_v2::encode(
-                        kind,
+                        *kind,
                         &entry.session,
                         entry.stream_seq,
-                        &payload,
+                        payload,
                         &mut batch,
                     ),
                 };
@@ -381,16 +552,13 @@ impl Stream {
                 }
             }
             socket.write_all(&batch)?;
-            let mut queue = self.queue.lock().unwrap();
-            queue.inflight = 0;
-            update_pressure(&mut queue);
+            self.queue.lock().unwrap().complete(&entries);
             self.changed.notify_all();
         }
     }
 
     pub fn drained(&self) -> bool {
-        let queue = self.queue.lock().unwrap();
-        queue.entries.is_empty() && queue.inflight == 0
+        self.queue.lock().unwrap().bytes == 0
     }
 
     pub fn close(&self) {
@@ -399,18 +567,11 @@ impl Stream {
 
     fn close_queue(&self, queue: &mut Queue) {
         queue.closed = true;
-        queue.entries.clear();
+        queue.sessions.clear();
+        queue.active.clear();
+        queue.bytes = 0;
         let _ = self.socket.shutdown(Shutdown::Both);
         self.changed.notify_all();
-    }
-}
-
-fn update_pressure(queue: &mut Queue) {
-    let bytes = queue.bytes + queue.inflight;
-    if bytes >= HIGH_WATER {
-        queue.pressure.get_or_insert_with(Instant::now);
-    } else if bytes <= LOW_WATER {
-        queue.pressure = None;
     }
 }
 
@@ -451,6 +612,7 @@ mod tests {
         stream.data("term", 4, "tail");
         stream.control("term", 5, &event("term", "exit"));
         let queue = stream.queue.lock().unwrap();
+        let queue = &queue.sessions["term"];
         assert_eq!(
             queue
                 .entries
@@ -473,7 +635,7 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let stream = std::sync::Arc::new(Stream::new(server, true, true));
         stream.data("term", 1, "stale");
-        stream.queue.lock().unwrap().pressure = Some(Instant::now() - STALL);
+        stream.queue.lock().unwrap().lane("term").pressure = Some(Instant::now() - STALL);
         stream.data("term", 2, "dropped");
         stream.data("term", 3, "also dropped");
         stream.attach("term", 4, Some("replacement"), 11);
@@ -539,12 +701,13 @@ mod tests {
         let (server, _) = PeerStream::pair().unwrap();
         let stream = Stream::new(server, false, false);
         stream.data("term", 1, "stale");
-        stream.queue.lock().unwrap().pressure = Some(Instant::now() - STALL);
+        stream.queue.lock().unwrap().lane("term").pressure = Some(Instant::now() - STALL);
         assert!(!stream.wait_for_capacity("term"));
         stream.data("term", 2, "dropped");
         stream.data("term", 3, "also dropped");
         {
             let queue = stream.queue.lock().unwrap();
+            let queue = &queue.sessions["term"];
             assert_eq!(queue.entries.len(), 1);
             assert!(
                 matches!(&queue.entries[0].event, Event::Control(line) if line.windows(7).any(|s| s == b"dataGap"))
@@ -553,6 +716,7 @@ mod tests {
         stream.attach("term", 4, Some("new-snapshot"), 1);
         stream.data("term", 5, "live");
         let queue = stream.queue.lock().unwrap();
+        let queue = &queue.sessions["term"];
         assert_eq!(queue.entries.len(), 3);
         assert!(
             matches!(&queue.entries[2].event, Event::Data(text) if text.joined() == "live" && text.utf16_units == 4)
@@ -569,23 +733,128 @@ mod tests {
         let units = payload.encode_utf16().count();
 
         slow.data_shared("term", 1, &payload, units);
-        slow.queue.lock().unwrap().pressure = Some(Instant::now() - STALL);
+        slow.queue.lock().unwrap().lane("term").pressure = Some(Instant::now() - STALL);
         slow.data_shared("term", 2, &payload, units);
         healthy.data_shared("term", 2, &payload, units);
 
         let slow_queue = slow.queue.lock().unwrap();
-        assert!(slow_queue.gapped.contains("term"));
-        assert!(slow_queue.entries.iter().any(|entry| {
+        assert!(slow_queue.sessions["term"].gapped);
+        assert!(slow_queue.sessions["term"].entries.iter().any(|entry| {
             matches!(&entry.event, Event::Control(frame) if String::from_utf8_lossy(frame).contains("dataGap"))
         }));
         drop(slow_queue);
         let healthy_queue = healthy.queue.lock().unwrap();
-        assert!(!healthy_queue.gapped.contains("term"));
-        assert!(healthy_queue.entries.iter().any(|entry| {
+        assert!(!healthy_queue.sessions["term"].gapped);
+        assert!(healthy_queue.sessions["term"].entries.iter().any(|entry| {
             matches!(&entry.event, Event::Data(data) if data.joined() == "live output 😺")
         }));
         drop(healthy_queue);
         assert_eq!(slow.capacity("term"), Capacity::Gapped);
         assert_eq!(healthy.capacity("term"), Capacity::Ready);
+    }
+
+    #[test]
+    fn saturated_session_does_not_delay_or_gap_another_on_the_same_stream() {
+        let (socket, _) = PeerStream::pair().unwrap();
+        let stream = Stream::new(socket, true, true);
+        stream.data("bulk", 1, &"x".repeat(SLICE_UNITS));
+        stream.data("bulk", 2, &"x".repeat(SLICE_UNITS));
+        assert_eq!(stream.capacity("bulk"), Capacity::Saturated);
+        assert_eq!(stream.capacity("edit"), Capacity::Ready);
+        assert!(!stream.wait_for_capacity("edit"));
+        stream.data("edit", 1, "a");
+        stream.data("bulk", 3, "b");
+        stream.data("edit", 2, "字");
+        stream.control("other", 1, &event("other", "exit"));
+        let mut queue = stream.queue.lock().unwrap();
+        let now = Instant::now() + BATCH_WINDOW;
+        let edit = queue.next(now).unwrap();
+        assert_eq!(edit.session, "edit");
+        assert!(matches!(&edit.event, Event::Data(data) if data.joined() == "a字"));
+        let exit = queue.next(now).unwrap();
+        assert_eq!(exit.session, "other");
+        let bulk = queue.next(now).unwrap();
+        assert_eq!(bulk.session, "bulk");
+        queue.sessions.get_mut("bulk").unwrap().pressure = Some(Instant::now() - STALL);
+        drop(queue);
+        stream.data("edit", 3, "echo");
+        stream.data("bulk", 4, "excess");
+        assert_eq!(stream.capacity("bulk"), Capacity::Gapped);
+        assert_eq!(stream.capacity("edit"), Capacity::Ready);
+        stream.detach("bulk");
+        let mut queue = stream.queue.lock().unwrap();
+        queue.complete(&[edit, exit, bulk]);
+        let mut rest = Vec::new();
+        while let Ok(entry) = queue.next(Instant::now() + BATCH_WINDOW) {
+            rest.push(entry);
+        }
+        assert_eq!(rest.len(), 2);
+        assert!(
+            rest.iter()
+                .any(|e| e.session == "edit" && e.stream_seq == 3)
+        );
+        assert!(
+            rest.iter()
+                .any(|e| e.session == "bulk" && e.stream_seq == 4)
+        );
+        queue.complete(&rest);
+        assert_eq!(queue.bytes, 0);
+        assert!(queue.sessions.is_empty());
+    }
+
+    #[test]
+    fn priority_is_bounded_and_bulk_queues_take_turns() {
+        let (socket, _) = PeerStream::pair().unwrap();
+        let stream = Stream::new(socket, true, true);
+        for session in ["first", "second"] {
+            for seq in 1..=2 {
+                stream.data(session, seq, &"x".repeat(SLICE_UNITS));
+            }
+        }
+        for seq in 1..=10 {
+            stream.control("interactive", seq, &event("interactive", "shell"));
+        }
+        let mut queue = stream.queue.lock().unwrap();
+        let now = Instant::now() + BATCH_WINDOW;
+        for expected in ["first", "second"] {
+            for _ in 0..PRIORITY_BURST {
+                assert_eq!(queue.next(now).unwrap().session, "interactive");
+            }
+            assert_eq!(queue.next(now).unwrap().session, expected);
+        }
+    }
+
+    #[test]
+    fn backlog_reserves_capacity_for_a_new_interactive_session() {
+        let (socket, _) = PeerStream::pair().unwrap();
+        let stream = Stream::new(socket, true, true);
+        let chunk: Arc<str> = Arc::from("x".repeat(SLICE_UNITS));
+        for i in 0..32 {
+            let id = i.to_string();
+            stream.data_shared(&id, 1, &chunk, SLICE_UNITS);
+        }
+        assert_eq!(stream.capacity("31"), Capacity::Gapped);
+        stream.data("interactive", 1, "typed");
+        assert_eq!(stream.capacity("interactive"), Capacity::Ready);
+        assert!(stream.queue.lock().unwrap().bytes <= MAX_BACKLOG);
+    }
+
+    #[test]
+    fn bell_flood_cannot_exhaust_another_terminals_exit_reserve() {
+        let (socket, _) = PeerStream::pair().unwrap();
+        let stream = Stream::new(socket, true, true);
+        let mut bell = event("bulk", "shell");
+        bell["shell"] = json!({"kind": "bell"});
+        for seq in 0..15_000 {
+            stream.control("bulk", seq, &bell);
+        }
+        assert_eq!(stream.capacity("bulk"), Capacity::Gapped);
+        assert_eq!(stream.capacity("edit"), Capacity::Ready);
+        stream.control("edit", 1, &event("edit", "exit"));
+        let mut queue = stream.queue.lock().unwrap();
+        assert!(!queue.closed);
+        let now = Instant::now() + BATCH_WINDOW;
+        let _first = queue.next(now).unwrap();
+        assert_eq!(queue.next(now).unwrap().session, "edit");
     }
 }

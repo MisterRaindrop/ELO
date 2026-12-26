@@ -31,7 +31,7 @@ import type { ExecutionStore } from "../executions/ExecutionStore";
 // Real HTTPS, discussion service and JSON persistence. Providers, SSH and
 // Keychain are replaced. Explicit project tests read newly created temp folders.
 describe("persisted mobile assistant workflow", () => {
-  let directory: string; let server: MobileServer; let token: string;
+  let directory: string; let server: MobileServer; let serverCertificate: string; let token: string;
   let service: VoiceService; let approvals: MobileApprovals; let discussions: MobileDiscussions;
   let projects: ProjectReader;
   let subscription: NonNullable<ConstructorParameters<typeof VoiceService>[0]["subscription"]>;
@@ -206,6 +206,7 @@ describe("persisted mobile assistant workflow", () => {
       list: () => botExecutions,
       active: () => botExecutions.filter((execution) => !["done", "failed", "cancelled"].includes(String(execution.state))),
       pendingApproval: (id: string) => botApprovals.find((approval) => approval.executionId === id),
+      pendingApprovals: () => botApprovals,
     } as unknown as ExecutionStore,
       new BotScheduleStore(botDatabase), () => structuredClone(state), async () => "GPT-6 Sol", async () => [{ provider: "codex", id: "gpt-6-sol", label: "GPT-6 Sol", supportedEfforts: ["low", "medium", "high"] }],
       botImages = new BotImageStore(join(directory, "bot-images")));
@@ -246,7 +247,9 @@ describe("persisted mobile assistant workflow", () => {
     };
     commands.set("tmux:list", () => []);
     createPhone = (source, connectionID, key, read) => service.createFromPhoneTerminalOnce(source, connectionID, key, read);
-    server = new MobileServer({ dataDirectory: join(directory, "mobile"), address: "127.0.0.1", port: 0, certificate: await readFile(join(directory, "cert.pem"), "utf8"), privateKey: await readFile(join(directory, "key.pem"), "utf8"), name: "Temporary assistant Mac", version: "test", snapshot: () => mobileSnapshot(state), commands,
+    const certificate = await readFile(join(directory, "cert.pem"), "utf8");
+    serverCertificate = certificate;
+    server = new MobileServer({ dataDirectory: join(directory, "mobile"), address: "127.0.0.1", port: 0, certificate, privateKey: await readFile(join(directory, "key.pem"), "utf8"), name: "Temporary assistant Mac", version: "test", snapshot: () => mobileSnapshot(state), commands,
       terminal: phoneTerminal, terminalDiscussion: (source, read) => service.createFromPhoneTerminal(source, read),
       terminalDiscussionOnce: (...args) => createPhone(...args),
     });
@@ -256,7 +259,7 @@ describe("persisted mobile assistant workflow", () => {
   afterEach(async () => { modelBridge?.dispose(); if (modelServer) { modelServer.closeAllConnections(); await new Promise<void>((resolve) => modelServer!.close(() => resolve())); } approvals?.close(); service?.dispose(); await server?.stop(); botDatabase?.close(); await rm(directory, { recursive: true, force: true }); });
   async function call(path: string, body: unknown): Promise<{ status: number; body: any }> {
     return new Promise((resolve, reject) => {
-      const req = request(server.url + path, { method: "POST", rejectUnauthorized: false, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) } }, (response) => {
+      const req = request(server.url + path, { method: "POST", ca: serverCertificate, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) } }, (response) => {
         const chunks: Buffer[] = []; response.on("data", (chunk) => chunks.push(chunk)); response.on("end", () => resolve({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString()) }));
       }); req.on("error", reject); req.end(JSON.stringify(body));
     });

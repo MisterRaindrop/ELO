@@ -51,11 +51,61 @@ export type BotItemBotActor = Extract<BotItemActor, { kind: "bot" }>;
 export type BotItemOwnerActor = Extract<BotItemActor, { kind: "owner" }>;
 
 /** What the store reads from the rest of Core to show an item: names, conversations, executions, tasks. */
+interface ItemReferences {
+  botIds: string[];
+  conversationIds: string[];
+  executionIds: string[];
+  taskIds: string[];
+}
+
 export interface BotItemContext {
+  batch?(refs: ItemReferences): BotItemContext;
   botName(botId: string): string | null;
   conversation(conversationId: string): { kind: BotItemChatKind; title: string | null } | undefined;
   execution(executionId: string): { goal: string; state: ExecutionState; waitingFor?: WaitingFor; botId: string } | undefined;
   task(taskId: string): { title: string; completed: boolean } | undefined;
+}
+
+/** Only the display fields used by item views. Thread titles must disappear
+ * when either the thread or the parent conversation has been archived. */
+export function coreItemContext(
+  core: CoreDatabase,
+  tasks: () => readonly { id: string; title: string; completed?: boolean; stage: string }[],
+): BotItemContext {
+  const batch = ({ botIds, conversationIds, executionIds, taskIds }: ItemReferences): BotItemContext => {
+    const ids = (values: string[]) => JSON.stringify([...new Set(values)]);
+    const bots = new Map((botIds.length ? core.db.prepare(`
+      SELECT id, name FROM bots WHERE archived_at IS NULL AND id IN (SELECT value FROM json_each(?))
+    `).all(ids(botIds)) : []).map((r) => [r.id, r.name as string]));
+    const conversations = new Map((conversationIds.length ? core.db.prepare(`
+      SELECT c.id, CASE WHEN c.parent_id IS NULL THEN c.kind ELSE 'thread' END AS kind,
+        CASE WHEN c.parent_id IS NULL THEN c.name ELSE p.name || ' › ' || c.name END AS title
+      FROM conversations c LEFT JOIN conversations p ON p.id = c.parent_id
+      WHERE c.id IN (SELECT value FROM json_each(?)) AND c.archived_at IS NULL
+        AND (c.parent_id IS NULL OR (p.id IS NOT NULL AND p.archived_at IS NULL))
+    `).all(ids(conversationIds)) : []).map((r) => [r.id, { kind: r.kind as BotItemChatKind, title: r.title as string }]));
+    const executions = new Map((executionIds.length ? core.db.prepare(`
+      SELECT id, goal, state, waiting_for, bot_id FROM executions WHERE id IN (SELECT value FROM json_each(?))
+    `).all(ids(executionIds)) : []).map((r) => [r.id, {
+      goal: r.goal as string, state: r.state as ExecutionState, botId: r.bot_id as string,
+      ...(r.waiting_for ? { waitingFor: r.waiting_for as WaitingFor } : {}),
+    }]));
+    const wanted = new Set(taskIds);
+    const byId = new Map((wanted.size ? tasks() : []).filter((t) => wanted.has(t.id))
+      .map((t) => [t.id, { title: t.title, completed: t.completed === true || t.stage === "done" }]));
+    return {
+      botName: (id) => bots.get(id) ?? null, conversation: (id) => conversations.get(id),
+      execution: (id) => executions.get(id), task: (id) => byId.get(id),
+    };
+  };
+  const empty: ItemReferences = { botIds: [], conversationIds: [], executionIds: [], taskIds: [] };
+  return {
+    batch,
+    botName: (id) => batch({ ...empty, botIds: [id] }).botName(id),
+    conversation: (id) => batch({ ...empty, conversationIds: [id] }).conversation(id),
+    execution: (id) => batch({ ...empty, executionIds: [id] }).execution(id),
+    task: (id) => batch({ ...empty, taskIds: [id] }).task(id),
+  };
 }
 
 export interface BotItemAddInput {
@@ -219,8 +269,10 @@ export class BotItemStore {
       AND status IN ('planned', 'working', 'waiting', 'needs_you') ORDER BY last_activity_at DESC`).all(ids) as unknown as ItemRow[];
     const closed = this.core.db.prepare(`SELECT * FROM bot_items WHERE owner_bot_id IN (SELECT value FROM json_each(?))
       AND status IN ('done', 'canceled') ORDER BY closed_at DESC, number DESC LIMIT ?`).all(ids, CLOSED_IN_LIST) as unknown as ItemRow[];
-    const seen = Object.fromEntries(botIds.map((botId) => [botId, botItemEventId(this.seenEvent(botId))]));
-    return { items: [...open, ...closed].map((row) => this.view(row)), seen,
+    const read = this.core.db.prepare("SELECT bot_id, event_id FROM bot_item_seen WHERE bot_id IN (SELECT value FROM json_each(?))").all(ids);
+    const events = new Map(read.map((row) => [row.bot_id, row.event_id as number]));
+    const seen = Object.fromEntries(botIds.map((botId) => [botId, botItemEventId(events.get(botId) ?? 0)]));
+    return { items: this.views([...open, ...closed]), seen,
       boardCompletions: this.boardCompletions().filter((prompt) => prompt.source === "inline" && botIds.includes(prompt.botId)) };
   }
 
@@ -254,8 +306,8 @@ export class BotItemStore {
 
   /** Every Bot's open items: what Needs you reads. */
   openItems(): BotItem[] {
-    return (this.core.db.prepare("SELECT * FROM bot_items WHERE status IN ('planned', 'working', 'waiting', 'needs_you') ORDER BY last_activity_at DESC")
-      .all() as unknown as ItemRow[]).map((row) => this.view(row));
+    return this.views(this.core.db.prepare("SELECT * FROM bot_items WHERE status IN ('planned', 'working', 'waiting', 'needs_you') ORDER BY last_activity_at DESC")
+      .all() as unknown as ItemRow[]);
   }
 
   /** One Bot's items for its own tool: open ones, then the latest closed when asked for. */
@@ -263,7 +315,7 @@ export class BotItemStore {
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
     const rows = this.core.db.prepare(`SELECT * FROM bot_items WHERE owner_bot_id = ? ${options.closed ? "" : "AND status IN ('planned', 'working', 'waiting', 'needs_you')"}
       ORDER BY CASE WHEN status IN ('done', 'canceled') THEN 1 ELSE 0 END, last_activity_at DESC LIMIT ?`).all(botId, limit) as unknown as ItemRow[];
-    return rows.map((row) => this.view(row));
+    return this.views(rows);
   }
 
   /** The item and a page of its events, oldest first: the newest page, or the one before `before`. */
@@ -666,9 +718,9 @@ export class BotItemStore {
     }
   }
 
-  private waitOf(item: ItemRow): { reason: BotItemWaitReason; text: string; at: number } | null {
+  private waitOf(item: ItemRow, events?: Map<number, BotItemEvent>): { reason: BotItemWaitReason; text: string; at: number } | null {
     if (item.status !== "waiting" || item.wait_event === null) return null;
-    const event = this.event(item.wait_event);
+    const event = events ? events.get(item.wait_event) : this.event(item.wait_event);
     const note = event?.data.note;
     if (!event || typeof note !== "string") return null;
     const reason = event.data.reason;
@@ -715,11 +767,6 @@ export class BotItemStore {
     if (until > now) this.appendEvent(item.uid, "unsnoozed", actor, { early: true }, now);
   }
 
-  private seenEvent(botId: string): number {
-    const row = this.core.db.prepare("SELECT event_id FROM bot_item_seen WHERE bot_id = ?").get(botId) as { event_id: number } | undefined;
-    return row?.event_id ?? 0;
-  }
-
   private parseAsk(ask: BotItemAsk): BotItemAsk {
     try {
       return parseBotItemAsk(ask);
@@ -728,11 +775,43 @@ export class BotItemStore {
     }
   }
 
-  private view(row: ItemRow): BotItem {
-    const { context } = this;
+  private views(rows: ItemRow[]): BotItem[] {
+    if (!rows.length) return [];
+    const links = new Map<string, BotItemLinkInput[]>();
+    const refs: ItemReferences = { botIds: [], conversationIds: [], executionIds: [], taskIds: [] };
+    const linkRows = this.core.db.prepare(`SELECT item_uid, kind, ref FROM bot_item_links
+      WHERE item_uid IN (SELECT value FROM json_each(?)) ORDER BY item_uid, added_event, rowid`)
+      .all(JSON.stringify(rows.map((row) => row.uid))) as unknown as (BotItemLinkInput & { item_uid: string })[];
+    for (const { item_uid, kind, ref } of linkRows) {
+      const list = links.get(item_uid) ?? [];
+      list.push({ kind, ref });
+      links.set(item_uid, list);
+      if (kind === "execution") refs.executionIds.push(ref);
+      if (kind === "task") refs.taskIds.push(ref);
+    }
+    const ids: number[] = [];
+    for (const row of rows) {
+      refs.botIds.push(row.owner_bot_id);
+      const maker = this.madeBy(row);
+      if (maker) refs.botIds.push(maker.botId);
+      refs.conversationIds.push(row.conversation_id);
+      if (row.question_event !== null) ids.push(row.question_event);
+      if (row.wait_event !== null) ids.push(row.wait_event);
+    }
+    const events = new Map<number, BotItemEvent>();
+    if (ids.length) {
+      const result = this.core.db.prepare("SELECT * FROM bot_item_events WHERE id IN (SELECT value FROM json_each(?))")
+        .all(JSON.stringify(ids)) as unknown as EventRow[];
+      for (const row of result) events.set(row.id, eventOf(row));
+    }
+    const context = this.context.batch?.(refs) ?? this.context;
+    return rows.map((row) => this.view(row, context, links.get(row.uid) ?? [], events));
+  }
+
+  private view(row: ItemRow, context = this.context, links = this.links(row.uid), events?: Map<number, BotItemEvent>): BotItem {
     const conversation = context.conversation(row.conversation_id);
     const madeBy = this.madeBy(row);
-    const questionEvent = row.status === "needs_you" && row.question_event !== null ? this.event(row.question_event) : undefined;
+    const questionEvent = row.status === "needs_you" && row.question_event !== null ? (events ? events.get(row.question_event) : this.event(row.question_event)) : undefined;
     return {
       uid: row.uid,
       number: row.number,
@@ -747,8 +826,8 @@ export class BotItemStore {
       madeBy: madeBy ? { ...madeBy, name: context.botName(madeBy.botId) } : null,
       question: questionEvent ? botItemQuestionView(questionEvent.id, questionEvent.data) : null,
       closeNote: row.close_note,
-      wait: this.waitOf(row),
-      links: this.links(row.uid).map((link) => this.linkView(link)),
+      wait: this.waitOf(row, events),
+      links: links.map((link) => this.linkView(link, context)),
       version: row.version,
       lastEventId: botItemEventId(row.last_event_id),
       othersLastEventId: botItemEventId(row.others_last_event_id),
@@ -760,14 +839,14 @@ export class BotItemStore {
     };
   }
 
-  private linkView(link: BotItemLinkInput): BotItemLinkView {
+  private linkView(link: BotItemLinkInput, context: BotItemContext): BotItemLinkView {
     switch (link.kind) {
       case "execution": {
-        const execution = this.context.execution(link.ref);
+        const execution = context.execution(link.ref);
         return { kind: "execution", ref: link.ref, title: execution ? clip(execution.goal, 120) : null, state: workerState(execution?.state) };
       }
       case "task": {
-        const task = this.context.task(link.ref);
+        const task = context.task(link.ref);
         return { kind: "task", ref: link.ref, title: task?.title ?? null, completed: task?.completed ?? false };
       }
       case "pr": {

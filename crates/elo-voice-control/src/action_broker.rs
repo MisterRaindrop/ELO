@@ -16,6 +16,7 @@ const TTL_MS: i64 = 300_000;
 
 pub struct AuditStore {
     db: Mutex<Connection>,
+    admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl AuditStore {
@@ -35,10 +36,48 @@ impl AuditStore {
                 proposal_json TEXT NOT NULL, approval_hash TEXT UNIQUE, receipt_json TEXT
             );
             CREATE INDEX IF NOT EXISTS voice_action_proposals_session ON voice_action_proposals(session_id);
+            CREATE INDEX IF NOT EXISTS voice_pending_expiry ON voice_action_proposals(
+                session_id, json_extract(proposal_json,'$.expiresAt')
+            ) WHERE receipt_json IS NULL;
             CREATE TABLE IF NOT EXISTS voice_action_audit (seq INTEGER PRIMARY KEY, event_json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS voice_context_audit (seq INTEGER PRIMARY KEY, event_json TEXT NOT NULL);",
         ).map_err(db_error)?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self {
+            db: Mutex::new(db),
+            admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        })
+    }
+
+    // Queue behind the connection before starting a blocking task. The permit
+    // belongs to the task even if the awaiting RPC disconnects.
+    pub(crate) async fn offload<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> CoreResult<T> + Send + 'static,
+    ) -> CoreResult<T> {
+        let slot = self
+            .admission
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::internal("Voice database closed"))?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            work()
+        })
+        .await
+        .map_err(|_| CoreError::internal("Voice database worker failed"))?
+    }
+
+    async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&mut Connection) -> CoreResult<T> + Send + 'static,
+    ) -> CoreResult<T> {
+        let store = self.clone();
+        self.offload(move || store.with(work)).await
+    }
+
+    async fn record(self: &Arc<Self>, value: Value) -> CoreResult<()> {
+        self.run(move |db| audit(db, value)).await
     }
 
     pub(crate) fn with<T>(
@@ -53,8 +92,8 @@ impl AuditStore {
         )
     }
 
-    pub(crate) fn context_audit(&self, event: &Value) -> CoreResult<()> {
-        self.with(|db| {
+    pub(crate) async fn context_audit(self: &Arc<Self>, event: Value) -> CoreResult<()> {
+        self.run(move |db| {
             db.execute(
                 "INSERT INTO voice_context_audit(event_json) VALUES (?)",
                 [event.to_string()],
@@ -62,6 +101,7 @@ impl AuditStore {
             .map_err(db_error)?;
             Ok(())
         })
+        .await
     }
 
     pub fn action_audit(&self, after: i64, limit: usize) -> CoreResult<Vec<AuditEntry>> {
@@ -410,28 +450,25 @@ impl ActionBroker {
         let proposal = match self.prepare(origin, intent).await {
             Ok(proposal) => proposal,
             Err(error) => {
-                self.store.with(|db| {
-                    audit(
-                        db,
-                        json!({
-                            "phase": "proposal_rejected", "at": now_ms(),
-                            "sessionId": hash(&origin.session_id), "reason": error.code,
-                        }),
-                    )
-                })?;
+                self.store
+                    .record(json!({
+                        "phase": "proposal_rejected", "at": now_ms(),
+                        "sessionId": hash(&origin.session_id), "reason": error.code,
+                    }))
+                    .await?;
                 return Err(error);
             }
         };
-        self.store.with(|db| {
+        self.store.run(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
             tx.execute(
                 "INSERT INTO voice_action_proposals (id,session_id,idempotency_key,proposal_json) VALUES (?,?,?,?)",
                 params![proposal.id, proposal.session_id, proposal.idempotency_key, encode(&proposal)?],
             ).map_err(db_error)?;
             audit(&tx, event("proposed", &proposal, None, None))?;
-            tx.commit().map_err(db_error)
-        })?;
-        Ok(proposal)
+            tx.commit().map_err(db_error)?;
+            Ok(proposal)
+        }).await
     }
 
     async fn prepare(
@@ -516,11 +553,11 @@ impl ActionBroker {
         let (proposal, raw) = match self.review(actor, &approval, approve).await {
             Ok(reviewed) => reviewed,
             Err(error) => {
-                self.store.with(|db| audit(db, json!({
+                self.store.record(json!({
                     "phase": "approval_rejected", "at": now_ms(), "reason": error.code,
                     "sessionId": hash(&actor.session_id), "proposalId": hash(&approval.proposal_id),
                     "approvalSource": actor.source, "actorId": hash(&actor.actor_id),
-                })))?;
+                })).await?;
                 return Err(error);
             }
         };
@@ -534,51 +571,50 @@ impl ActionBroker {
                 None,
             )
         };
-        self.store.with(|db| {
-            let tx = db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(db_error)?;
-            let changed = tx
-                .execute(
-                    "UPDATE OR IGNORE voice_action_proposals SET approval_hash=?, receipt_json=?
-                 WHERE id=? AND proposal_json=? AND receipt_json IS NULL",
-                    params![
-                        hash(&approval.confirmation_id),
-                        encode(&receipt)?,
-                        proposal.id,
-                        raw
-                    ],
-                )
-                .map_err(db_error)?;
-            if changed == 0 {
-                audit(
-                    &tx,
-                    event("approval_replayed", &proposal, Some(actor), None),
-                )?;
-                tx.commit().map_err(db_error)?;
-                return Err(conflict("Voice proposal or confirmation already handled"));
-            }
-            audit(
-                &tx,
-                event(
-                    if approve { "approved" } else { "denied" },
-                    &proposal,
-                    Some(actor),
-                    Some(&receipt),
-                ),
-            )?;
-            tx.commit().map_err(db_error)
-        })?;
-        if !approve {
-            return Ok(receipt);
-        }
-
-        // Once claimed, keep the write and its receipt alive even if the caller disconnects.
+        // Keep the claim and dispatch in the same owned task. Cancellation at
+        // the database await must never strand a committed InProgress claim.
         let broker = self.clone();
         let actor = actor.clone();
-        tokio::spawn(async move { broker.dispatch(&actor, &approval, &proposal).await })
-            .await
-            .map_err(|_| CoreError::internal("Voice action outcome could not be recorded"))?
+        tokio::spawn(async move {
+            let (proposal, actor, approval, receipt) = broker
+                .store
+                .run(move |db| {
+                    let tx = db
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(db_error)?;
+                    let changed = tx.execute(
+                        "UPDATE OR IGNORE voice_action_proposals SET approval_hash=?, receipt_json=?
+                         WHERE id=? AND proposal_json=? AND receipt_json IS NULL",
+                        params![hash(&approval.confirmation_id), encode(&receipt)?, proposal.id, raw],
+                    ).map_err(db_error)?;
+                    if changed == 0 {
+                        audit(
+                            &tx,
+                            event("approval_replayed", &proposal, Some(&actor), None),
+                        )?;
+                        tx.commit().map_err(db_error)?;
+                        return Err(conflict("Voice proposal or confirmation already handled"));
+                    }
+                    audit(
+                        &tx,
+                        event(
+                            if approve { "approved" } else { "denied" },
+                            &proposal,
+                            Some(&actor),
+                            Some(&receipt),
+                        ),
+                    )?;
+                    tx.commit().map_err(db_error)?;
+                    Ok((proposal, actor, approval, receipt))
+                })
+                .await?;
+            if !approve {
+                return Ok(receipt);
+            }
+            broker.dispatch(&actor, &approval, &proposal).await
+        })
+        .await
+        .map_err(|_| CoreError::internal("Voice action outcome could not be recorded"))?
     }
 
     async fn actor_authorized(&self, actor: &ActionActor) -> bool {
@@ -605,11 +641,13 @@ impl ActionBroker {
                 "Voice action requires a trusted user confirmation",
             ));
         }
-        let row = self.store.with(|db| db.query_row(
+        let proposal_id = approval.proposal_id.clone();
+        let session_id = actor.session_id.clone();
+        let row = self.store.run(move |db| db.query_row(
             "SELECT proposal_json,receipt_json,idempotency_key FROM voice_action_proposals WHERE id=? AND session_id=?",
-            params![approval.proposal_id, actor.session_id],
+            params![proposal_id, session_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?)),
-        ).optional().map_err(db_error))?;
+        ).optional().map_err(db_error)).await?;
         let (raw, existing, idempotency_key) =
             row.ok_or_else(|| CoreError::not_found("Voice action proposal not found"))?;
         if existing.is_some() {
@@ -686,10 +724,17 @@ impl ActionBroker {
             ActionExecution::Rejected(ReceiptReason::Expired)
         } else {
             self.store
-                .with(|db| audit(db, event("dispatching", proposal, Some(actor), None)))?;
-            tokio::time::timeout(Duration::from_secs(60), self.port.execute(actor, proposal))
-                .await
-                .unwrap_or(ActionExecution::Unknown)
+                .record(event("dispatching", proposal, Some(actor), None))
+                .await?;
+            // The audit write can wait for another transaction. Check the
+            // deadline again before handing the operation to the action port.
+            if now_ms() >= proposal.expires_at {
+                ActionExecution::Rejected(ReceiptReason::Expired)
+            } else {
+                tokio::time::timeout(Duration::from_secs(60), self.port.execute(actor, proposal))
+                    .await
+                    .unwrap_or(ActionExecution::Unknown)
+            }
         };
         let receipt = match result {
             ActionExecution::Executed { result_ref } => receipt(
@@ -708,36 +753,45 @@ impl ActionBroker {
                 None,
             ),
         };
-        self.store.with(|db| {
-            let tx = db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+        let finished = event("finished", proposal, Some(actor), Some(&receipt));
+        let id = proposal.id.clone();
+        self.store
+            .run(move |db| {
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_error)?;
+                tx.execute(
+                    "UPDATE voice_action_proposals SET receipt_json=? WHERE id=?",
+                    params![encode(&receipt)?, id],
+                )
                 .map_err(db_error)?;
-            tx.execute(
-                "UPDATE voice_action_proposals SET receipt_json=? WHERE id=?",
-                params![encode(&receipt)?, proposal.id],
-            )
-            .map_err(db_error)?;
-            audit(
-                &tx,
-                event("finished", proposal, Some(actor), Some(&receipt)),
-            )?;
-            tx.commit().map_err(db_error)
-        })?;
-        Ok(receipt)
+                audit(&tx, finished)?;
+                tx.commit().map_err(db_error)?;
+                Ok(receipt)
+            })
+            .await
+    }
+
+    pub(crate) async fn read<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> CoreResult<T> + Send + 'static,
+    ) -> CoreResult<T> {
+        let actions = self.clone();
+        self.store.offload(move || work(&actions)).await
     }
 
     pub fn list_proposals(&self, session_id: &str) -> CoreResult<Vec<ActionProposal>> {
         self.store.with(|db| {
             let mut statement = db.prepare(
-                "SELECT proposal_json FROM voice_action_proposals WHERE session_id=? AND receipt_json IS NULL ORDER BY rowid DESC",
+                "SELECT proposal_json FROM voice_action_proposals WHERE session_id=? AND receipt_json IS NULL
+                 AND json_extract(proposal_json,'$.expiresAt') > ? ORDER BY rowid DESC LIMIT 100",
             ).map_err(db_error)?;
-            let rows = statement.query_map([session_id], |row| row.get::<_, String>(0)).map_err(db_error)?;
+            let rows = statement.query_map(params![session_id, now_ms()], |row| row.get::<_, String>(0)).map_err(db_error)?;
             let mut proposals = Vec::new();
             let now = now_ms();
             for row in rows {
                 let proposal: ActionProposal = decode(&row.map_err(db_error)?)?;
                 if proposal.expires_at > now { proposals.push(proposal); }
-                if proposals.len() == 100 { break; }
             }
             Ok(proposals)
         })
@@ -799,4 +853,28 @@ fn event(
         "status": receipt.map(|receipt| receipt.status),
         "reason": receipt.and_then(|receipt| receipt.reason),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sqlite_runs_off_the_async_thread_and_does_not_queue_blocking_waiters() {
+        let store = Arc::new(AuditStore::in_memory().unwrap());
+        let main = std::thread::current().id();
+        let worker = store
+            .run(|_| Ok(std::thread::current().id()))
+            .await
+            .unwrap();
+        assert_ne!(main, worker);
+        let held = store.admission.clone().acquire_owned().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::ZERO, store.run::<()>(|_| panic!("no slot")))
+                .await
+                .is_err()
+        );
+        drop(held);
+        store.run(|_| Ok(())).await.unwrap();
+    }
 }

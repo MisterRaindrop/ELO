@@ -178,6 +178,13 @@ pub struct SearchResult {
 
 pub struct LocalSessionIndex {
     db: Connection,
+    last_refresh: Option<Refresh>,
+}
+
+struct Refresh {
+    roots: Vec<TranscriptRoot>,
+    finished: Instant,
+    partial: bool,
 }
 
 const SCHEMA: &str = "
@@ -251,7 +258,10 @@ impl LocalSessionIndex {
     fn from_connection(db: Connection) -> CoreResult<Self> {
         db.busy_timeout(Duration::from_secs(2)).map_err(db_error)?;
         db.execute_batch(SCHEMA).map_err(db_error)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            last_refresh: None,
+        })
     }
 
     pub fn replace_session(&mut self, document: &SessionDocument) -> CoreResult<()> {
@@ -445,7 +455,31 @@ impl LocalSessionIndex {
         })
     }
 
+    // Run under the index mutex so queued keystrokes share a single walk. A
+    // budget-limited pass must still mark every result in this window partial.
+    fn refresh_for_query(&mut self, roots: &[TranscriptRoot]) -> CoreResult<bool> {
+        if let Some(last) = &self.last_refresh
+            && last.roots == roots
+            && last.finished.elapsed() < Duration::from_secs(2)
+        {
+            return Ok(last.partial);
+        }
+        Ok(self.refresh(roots, Duration::from_secs(2))?.partial)
+    }
+
+    /// Explicit search.index calls always force a refresh, even within the query window.
     pub fn refresh(&mut self, roots: &[TranscriptRoot], budget: Duration) -> CoreResult<IndexPass> {
+        self.last_refresh = None;
+        let pass = self.scan(roots, budget)?;
+        self.last_refresh = Some(Refresh {
+            roots: roots.to_vec(),
+            finished: Instant::now(),
+            partial: pass.partial,
+        });
+        Ok(pass)
+    }
+
+    fn scan(&mut self, roots: &[TranscriptRoot], budget: Duration) -> CoreResult<IndexPass> {
         let end = Instant::now() + budget.min(Duration::from_secs(120));
         let mut pass = IndexPass::default();
         let mut visited = 0;
@@ -611,7 +645,7 @@ pub struct IndexPass {
     pub partial: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptRoot {
     pub agent: SearchAgent,
     pub path: PathBuf,
@@ -1234,9 +1268,9 @@ impl SearchService {
                 let mut local = local
                     .lock()
                     .map_err(|_| CoreError::internal("Local index lock failed"))?;
-                let pass = local.refresh(&roots, Duration::from_secs(2))?;
+                let partial = local.refresh_for_query(&roots)?;
                 let mut result = local.search(&host, &query)?;
-                result.truncated |= pass.partial;
+                result.truncated |= partial;
                 Ok(result)
             })
             .await
@@ -1355,5 +1389,48 @@ impl SearchService {
             hits,
             truncated,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_burst_reuses_pass_including_partial_status_until_expiry_or_explicit_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test-session.jsonl");
+        let roots = [TranscriptRoot {
+            agent: SearchAgent::Claude,
+            path: dir.path().into(),
+        }];
+        let mut index = LocalSessionIndex::in_memory().unwrap();
+        let query = SearchQuery {
+            query: "needle".into(),
+            ..Default::default()
+        };
+        let hits =
+            |index: &mut LocalSessionIndex| index.search("local", &query).unwrap().hits.len();
+        std::fs::write(
+            &path,
+            r#"{"type":"user","sessionId":"test-session","message":{"content":"needle"}}"#,
+        )
+        .unwrap();
+        assert!(index.refresh(&roots, Duration::ZERO).unwrap().partial);
+        assert!(index.refresh_for_query(&roots).unwrap());
+        assert_eq!(hits(&mut index), 0);
+        assert_eq!(
+            index
+                .refresh(&roots, Duration::from_secs(2))
+                .unwrap()
+                .indexed,
+            1
+        );
+        std::fs::remove_file(path).unwrap();
+        assert!(!index.refresh_for_query(&roots).unwrap());
+        assert_eq!(hits(&mut index), 1);
+        index.last_refresh.as_mut().unwrap().finished -= Duration::from_secs(3);
+        assert!(!index.refresh_for_query(&roots).unwrap());
+        assert_eq!(hits(&mut index), 0);
     }
 }

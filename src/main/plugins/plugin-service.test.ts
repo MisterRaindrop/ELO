@@ -160,6 +160,55 @@ describe("plugin service", () => {
     expect(exited).toHaveBeenLastCalledWith(key, { crashed: true });
   });
 
+  it("enforces the byte budget while waiting for a cold worker and releases it on completion", async () => {
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => { release = resolve; });
+    const plugins = service({ manifest: onDemand, answer: allowIdleExit, beforeReady: () => ready });
+    await plugins.start();
+    const args = { data: new Uint8Array(9 * 1024 * 1024) };
+    const first = plugins.invokeCommand(key, "collect.now", args);
+    try {
+      await until(() => workers.length === 1);
+      await expect(plugins.invokeCommand(key, "collect.now", args)).rejects.toMatchObject({ code: "rate_limited" });
+      expect(workers[0]!.request).not.toHaveBeenCalled();
+    } finally {
+      release();
+    }
+    await expect(first).resolves.toEqual({ done: true });
+    await expect(plugins.invokeCommand(key, "collect.now", args)).resolves.toEqual({ done: true });
+  });
+
+  it("releases cold-start capacity on cancellation without dispatching the abandoned call", async () => {
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => { release = resolve; });
+    const plugins = service({ manifest: onDemand, answer: allowIdleExit, beforeReady: () => ready });
+    await plugins.start();
+    const controller = new AbortController();
+    const args = { data: new Uint8Array(9 * 1024 * 1024) };
+    const first = plugins.callMcpTool(key, "kb_search", args, { scope: "local-full", label: "host" }, controller.signal);
+    try {
+      await until(() => workers.length === 1);
+      controller.abort();
+      await expect(first).rejects.toMatchObject({ code: "cancelled" });
+    } finally {
+      release();
+    }
+    await expect(plugins.invokeCommand(key, "collect.now", args)).resolves.toEqual({ done: true });
+    expect(workers[0]!.request).toHaveBeenCalledOnce();
+    expect(workers[0]!.request.mock.calls[0]![0]).toBe(WORKER_METHODS.invokeCommand);
+  });
+
+  it("drains acknowledged storage writes before releasing the worker during shutdown", async () => {
+    const plugins = service({ manifest: onDemand, answer: allowIdleExit });
+    await plugins.start();
+    await plugins.invokeCommand(key, "collect.now");
+    const calls = Array.from({ length: 8 }, (_, index) =>
+      plugins.executeHostCall(key, "worker", "storage.set", { key: "cursor", value: index }, new AbortController().signal));
+    await plugins.stop();
+    expect(JSON.parse(readFileSync(join(directory, "plugin-state", key, "storage.json"), "utf8"))).toEqual({ cursor: 7 });
+    expect((await Promise.all(calls)).every((result) => result.ok)).toBe(true);
+  });
+
   it("releases decoded storage on idle exit and reloads persisted values for the next worker", async () => {
     vi.useFakeTimers();
     const plugins = service({ manifest: onDemand, answer: allowIdleExit });
@@ -228,10 +277,13 @@ describe("plugin service", () => {
     vi.useFakeTimers();
     const plugins = service({ manifest: onDemand, answer: allowIdleExit });
     await plugins.start();
+    await plugins.scheduler.tick();
     await plugins.invokeCommand(key, "collect.now");
     workers[0].holdExit = true;
     await vi.advanceTimersByTimeAsync(100);
     const scheduled = plugins.scheduler.runNow(key, "collect");
+    // Wait for the real claim rename before advancing the worker's simulated clock.
+    await plugins.scheduler.tick();
     await vi.advanceTimersByTimeAsync(PLUGIN_WORKER_COMMAND_TIMEOUT_MS + 1);
     expect(plugins.scheduler.state(key, "collect")?.runs.at(-1)?.state).toBe("running");
     expect(workers).toHaveLength(1);

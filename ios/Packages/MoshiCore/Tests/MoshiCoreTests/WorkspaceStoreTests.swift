@@ -24,11 +24,11 @@ import Testing
         #expect(store.attentionTasks.isEmpty)
     }
 
-    @Test func preferencesAndEditsSurviveRelaunch() throws {
+    @Test func preferencesAndEditsSurviveRelaunch() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString).appending(path: "workspace.json")
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         let disk = FileWorkspacePersistence(url: url)
-        let first = WorkspaceStore(persistence: disk)
+        let first = await WorkspaceStore(persistence: disk)
         first.preferences.appearance = .beige
         first.preferences.terminalFont = .menlo
         #expect(first.setTerminalSize("18"))
@@ -39,7 +39,8 @@ import Testing
         #expect(first.isConversationPinned("conversation-1"))
         try first.renameTask("v1", title: "测试持久化")
         first.deleteTask("v2")
-        let second = WorkspaceStore(persistence: disk)
+        await first.flushPersistence()
+        let second = await WorkspaceStore(persistence: disk)
         #expect(second.preferences.appearance == .beige)
         #expect(second.preferences.terminalFont == .menlo)
         #expect(second.preferences.terminalSize == 18)
@@ -99,14 +100,15 @@ import Testing
         #expect(messages.first?.author == .user)
     }
 
-    @Test func corruptedDataIsNotOverwritten() throws {
+    @Test func corruptedDataIsNotOverwritten() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
         let bytes = Data("invalid-json".utf8)
         try bytes.write(to: url)
-        let store = WorkspaceStore(persistence: FileWorkspacePersistence(url: url))
+        let store = await WorkspaceStore(persistence: FileWorkspacePersistence(url: url))
         #expect(store.persistenceError != nil)
         store.preferences.appearance = .black
+        await store.flushPersistence()
         #expect(try Data(contentsOf: url) == bytes)
     }
 
@@ -132,17 +134,18 @@ import Testing
         #expect(decoded.pinnedConversationIDs == nil)
     }
 
-    @Test func damagedLiveCacheKeepsConnectionWithoutPreviewOrOverwrite() throws {
+    @Test func damagedLiveCacheKeepsConnectionWithoutPreviewOrOverwrite() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
         let original = Data("damaged-cache".utf8); try original.write(to: url)
         let store = WorkspaceStore(); let client = testClient("one")
-        #expect(throws: (any Error).self) { try store.connect(to: client, persistence: FileWorkspacePersistence(url: url)) }
+        await #expect(throws: (any Error).self) { try await store.connect(to: client, persistence: FileWorkspacePersistence(url: url)) }
         #expect(store.isRemote && store.macClient === client)
         #expect(store.snapshot.tasks.isEmpty && store.snapshot.hosts.isEmpty)
         #expect(store.preferences.focusedTaskIDs.isEmpty)
         #expect(store.persistenceError != nil)
         store.preferences.appearance = .black
+        await store.flushPersistence()
         #expect(try Data(contentsOf: url) == original)
     }
 

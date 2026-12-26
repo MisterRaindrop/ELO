@@ -13,6 +13,7 @@ import { skillDigest, skillOriginClient, skillOriginPath } from "./skill-receipt
 export interface RemoteDiscoveryOptions {
   runner: RemoteCommandRunner;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 // Only the leaf skill directory can be a link. Walk its resolved tree with directory
@@ -179,7 +180,7 @@ async function runReader(host: HostRecord, options: RemoteDiscoveryOptions, path
   const timeoutMs = options.timeoutMs ?? 12_000;
   const argv = ["sh", "-c", `${remotePathPreamble}\nexec python3 -I -B -S -c "$@"`, "moshi-read-skills", reader];
   if (path) argv.push(path);
-  const result = await withTimeout(options.runner.run(host, argv, { timeoutMs }), timeoutMs);
+  const result = await withTimeout(signal => options.runner.run(host, argv, { timeoutMs, signal }), timeoutMs, options.signal);
   if (result.exitCode !== 0 || result.stdout.length > 16 * 1024 * 1024) throw new Error("Remote skill read failed");
   return result.stdout;
 }

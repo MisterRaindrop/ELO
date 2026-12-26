@@ -403,32 +403,96 @@ enum PromptLinkParser {
 @Observable @MainActor final class PromptLinkInbox {
     static let shared = PromptLinkInbox()
 
+    private struct ThreadRequest {
+        let id = UUID()
+        let generation: UUID
+        let pairing: String
+        let sessionID: String
+        let hostID: String?
+    }
+
     private(set) var pendingDraft: PromptLinkDraft?
     private(set) var lastRejectionMessage: String?
+    private(set) var openError: String?
+    private var request: ThreadRequest?
+    private var importID = UUID()
+    var threadRequestID: UUID? { request?.id }
 
     @discardableResult
     func handle(_ url: URL, extraAllowedHosts: [String] = []) -> Bool {
         guard PromptLinkParser.canClaim(url) else { return false }
+        dismiss()
+        importID = UUID()
         switch PromptLinkParser.parse(url, extraAllowedHosts: extraAllowedHosts) {
         case .success(let draft):
             pendingDraft = draft
-            lastRejectionMessage = nil
         case .failure(let error):
-            pendingDraft = nil
             lastRejectionMessage = error.localizedDescription
         }
         return true
     }
 
     func dismiss() {
+        request = nil
+        openError = nil
         pendingDraft = nil
         lastRejectionMessage = nil
+    }
+
+    func requestThread(in store: WorkspaceStore) {
+        guard request == nil, let id = pendingDraft?.threadId else { return }
+        guard let client = store.macClient else {
+            openError = "请先连接目标 Mac，再重试载入草稿。"
+            return
+        }
+        openError = nil
+        request = ThreadRequest(generation: store.connectionGeneration, pairing: client.pairingCacheKey,
+                                sessionID: id, hostID: store.session(id)?.hostID)
+    }
+
+    func resolveThread(in store: WorkspaceStore, coordinator: NavigationCoordinator, allowed: () -> Bool,
+                       refresh: @MainActor (WorkspaceStore) async -> Void = { await $0.refreshRemote() },
+                       save: @MainActor (String, String, ConversationScope) async throws -> Void = {
+                           try await SessionScratch.importChat(id: $0, text: $1, scope: $2)
+                       }) async {
+        guard let request, let draft = pendingDraft else { return }
+        func checkTarget() throws {
+            guard !Task.isCancelled, self.request?.id == request.id, allowed(),
+                  store.connectionGeneration == request.generation,
+                  store.macClient?.pairingCacheKey == request.pairing else { throw MacError.disconnected }
+        }
+        do {
+            try checkTarget()
+            if store.session(request.sessionID) == nil { await refresh(store) }
+            try checkTarget()
+            // An environment may be a desktop alias. When it names a known
+            // host, require that host as well as the selected session's host.
+            let linkedHostID = store.host(draft.environmentId)?.id
+            guard let base = store.conversationScope(request.sessionID),
+                  request.hostID == nil || request.hostID == base.hostID,
+                  linkedHostID == nil || linkedHostID == base.hostID else {
+                throw MacError.server("找不到对应主机上的会话，请确认 Mac 连接后重试。")
+            }
+            let target = try await store.verifiedAgentScope(for: base, generation: request.generation)
+            try checkTarget()
+            try await save("prompt-\(importID.uuidString)", draft.prefillPromptText, target)
+            try checkTarget()
+            guard store.conversationScope(request.sessionID) == base else { throw MacError.disconnected }
+            coordinator.selectTab(.feed)
+            coordinator.openTerminal(base.sessionID, siblings: store.topology.siblings(for: base.sessionID).map(\.id), openChat: true)
+            dismiss()
+        } catch {
+            guard self.request?.id == request.id else { return }
+            self.request = nil
+            openError = error.localizedDescription
+        }
     }
 }
 
 /// Top overlay banner rendered in `AppRoot` when an incoming `elo://` prompt link
 /// populates a reviewable draft (or is rejected). Strictly prefill-only; never auto-sends.
 struct PendingPromptLinkBanner: View {
+    @Environment(WorkspaceStore.self) private var workspace
     var inbox: PromptLinkInbox = .shared
 
     @Environment(\.moshiPalette) private var palette
@@ -527,6 +591,10 @@ struct PendingPromptLinkBanner: View {
                     .background(palette.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
+            if let error = inbox.openError {
+                Text(error).font(.footnote).foregroundStyle(palette.bad)
+            }
+
             HStack(spacing: 8) {
                 Button {
                     UIPasteboard.general.string = preview
@@ -545,13 +613,15 @@ struct PendingPromptLinkBanner: View {
                     Haptics.tap()
                     openPrefill(for: draft)
                 } label: {
-                    Text(lang.t("Review in Composer", zh: "载入草稿（不自动发送）"))
+                    Text(inbox.openError == nil ? lang.t("Review in Composer", zh: "载入草稿（不自动发送）")
+                         : lang.t("Retry", zh: "重试载入"))
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 34)
                         .foregroundStyle(palette.onAccent)
                         .background(palette.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(inbox.threadRequestID != nil)
                 .accessibilityIdentifier("promptLink.openDraft")
             }
         }
@@ -599,14 +669,9 @@ struct PendingPromptLinkBanner: View {
         switch draft.kind {
         case .new:
             MoshiDeepLinkRouter.shared.enqueue(.newTask(hostID: nil, worktreePath: nil, prompt: prefill))
+            inbox.dismiss()
         case .thread:
-            if let threadId = draft.threadId, !threadId.isEmpty {
-                if !prefill.isEmpty {
-                    DraftPersistenceHelper.shared.save(prefill, for: .sessionChat(sessionID: threadId))
-                }
-                MoshiDeepLinkRouter.shared.enqueue(.session(id: threadId))
-            }
+            inbox.requestThread(in: workspace)
         }
-        inbox.dismiss()
     }
 }

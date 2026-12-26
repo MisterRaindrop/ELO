@@ -1,4 +1,5 @@
 import SwiftUI
+import MoshiCore
 import XCTest
 @testable import Moshi
 
@@ -63,7 +64,7 @@ import XCTest
     func testBannerShowsReviewWarningsThenRejectionAndClearsOnDismiss() throws {
         let inbox = PromptLinkInbox()
         func height() throws -> CGFloat {
-            let banner = PendingPromptLinkBanner(inbox: inbox).frame(width: 360)
+            let banner = PendingPromptLinkBanner(inbox: inbox).environment(WorkspaceStore()).frame(width: 360)
             return try XCTUnwrap(ImageRenderer(content: banner).uiImage).size.height
         }
         XCTAssertTrue(inbox.handle(try XCTUnwrap(URL(string: "elo://new?prompt=ok"))))

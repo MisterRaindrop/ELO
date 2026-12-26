@@ -13,6 +13,7 @@ import "./terminal-split.css";
 interface DropLayerProps {
   tabId: string;
   layout?: TerminalSplitLayout;
+  rects?: Record<string, PaneRect>;
   canDrop(sessionId: string, paneId: string, side: PaneDirection): boolean;
   onDrop(sessionId: string, paneId: string, side: PaneDirection): void;
 }
@@ -50,7 +51,7 @@ export function dropPreviewStyle(rect: PaneRect, side: PaneDirection): CSSProper
 /** The pane and side of the tab under the pointer, when the tab takes the dragged session there. */
 function findDrop(
   layer: HTMLElement | null,
-  { tabId, layout, canDrop }: Pick<DropLayerProps, "tabId" | "layout" | "canDrop">,
+  { tabId, layout, rects, canDrop }: Pick<DropLayerProps, "tabId" | "layout" | "rects" | "canDrop">,
   event: { clientX: number; clientY: number; dataTransfer: DataTransfer | null },
 ): DropTarget | undefined {
   const sessionId = readSessionDrag(event.dataTransfer);
@@ -58,7 +59,7 @@ function findDrop(
   const bounds = layer.getBoundingClientRect();
   if (bounds.width <= 0 || bounds.height <= 0) return undefined;
   const point = { x: (event.clientX - bounds.left) / bounds.width, y: (event.clientY - bounds.top) / bounds.height };
-  const hit = Object.entries(tabPanes(tabId, layout)).find(([, rect]) =>
+  const hit = Object.entries(rects ?? tabPanes(tabId, layout)).find(([, rect]) =>
     point.x >= rect.left && point.x <= rect.left + rect.width && point.y >= rect.top && point.y <= rect.top + rect.height);
   if (!hit) return undefined;
   const [paneId, rect] = hit;
@@ -75,14 +76,14 @@ const sameTarget = (a: DropTarget | undefined, b: DropTarget | undefined): boole
  * session is dragged, so the terminals keep theirs. `canDrop` says whether the tab takes the session
  * on that side of that pane; `onDrop` makes the drop.
  */
-export function TerminalSessionDropLayer({ tabId, layout, canDrop, onDrop }: DropLayerProps): React.JSX.Element {
+export function TerminalSessionDropLayer({ tabId, layout, rects, canDrop, onDrop }: DropLayerProps): React.JSX.Element {
   const layerRef = useRef<HTMLDivElement>(null);
   const [dragging, setDragging] = useState(false);
   const draggingRef = useRef(dragging);
   draggingRef.current = dragging;
   const [target, setTarget] = useState<DropTarget>();
-  const latest = useRef({ tabId, layout, canDrop, onDrop });
-  latest.current = { tabId, layout, canDrop, onDrop };
+  const latest = useRef({ tabId, layout, rects, canDrop, onDrop });
+  latest.current = { tabId, layout, rects, canDrop, onDrop };
 
   useEffect(() => {
     let lastDragAt = 0;

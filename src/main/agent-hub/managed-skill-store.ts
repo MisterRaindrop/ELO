@@ -70,8 +70,9 @@ export class ManagedSkillStore {
     return this.list().find(item => item.slug === slug);
   }
 
-  async loadAssets(): Promise<LocalSkillAsset[]> {
+  async loadAssets(signal?: AbortSignal): Promise<LocalSkillAsset[]> {
     return withFileLock(this.path, async () => {
+      signal?.throwIfAborted();
       const assets: LocalSkillAsset[] = [];
       const records = this.list();
       if (!records.length) return assets;
@@ -79,13 +80,14 @@ export class ManagedSkillStore {
       for (const record of records) {
         const { slug, name, description, digest, upstream, scope, hostIds, previewSnippet } = record;
         try {
-          const files = await readSkillTree(join(this.root, slug), managedSkillLimits);
+          const files = await readSkillTree(join(this.root, slug), managedSkillLimits, undefined, signal);
           if (computeSkillTreeDigest(files) !== digest) throw new Error("Skill digest mismatch");
           assets.push({
             slug, name, nameEn: name, description, descriptionEn: description, files, digest, previewSnippet,
             scope, hostIds, upstream, source: { kind: "managed", upstream }, requiresTools: [], remoteSupported: true,
           });
         } catch (error) {
+          signal?.throwIfAborted();
           // A damaged tree must neither be distributed nor hide unrelated skills.
           console.warn("[agent-hub] unreadable managed skill", slug, String(error));
         }

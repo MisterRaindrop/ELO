@@ -251,6 +251,26 @@ describe("Claude Code structured chat", () => {
     }
   });
 
+  it("does not attribute the first turn's output to a follow-up until its own UUID is echoed", async () => {
+    const { chat, sink, fake } = startClaude();
+    sink.turnAccepted = vi.fn();
+    sink.turnEnded = vi.fn();
+    await chat.send("one", [], 1);
+    await until(() => fake()?.users.length === 1);
+    fake().send(fake().users[0]);
+    await until(() => vi.mocked(sink.turnAccepted!).mock.calls.length > 0);
+    await chat.send("two", [], 2);
+    await until(() => fake().users.length === 2);
+    fake().send({ type: "assistant", uuid: "a", message: { role: "assistant", content: [{ type: "text", text: "still working" }] } });
+    await until(() => rows(sink).some((row) => row.text === "still working"));
+    expect(sink.turnAccepted).toHaveBeenCalledExactlyOnceWith(1);
+    fake().send(fake().users[1]);
+    fake().send({ type: "result", subtype: "success", is_error: false });
+    await until(() => sink.activities.at(-1) === "idle");
+    expect(sink.turnAccepted).toHaveBeenCalledWith(2, 1);
+    expect(sink.turnEnded).toHaveBeenCalledExactlyOnceWith({ kind: "completed" }, 1);
+  });
+
   it("shows a recorded turn: streamed text kept as one row, tool calls paired with their results, a message sent mid-turn", async () => {
     const { chat, sink, fake } = startClaude();
     await until(() => !!fake());

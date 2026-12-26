@@ -10,7 +10,8 @@ import MoshiCore
 @Observable @MainActor final class BotMonitor {
     static let shared = BotMonitor()
     private(set) var snapshot: JSONValue = [:]
-    private var statuses: [String: Status] = [:]
+    private(set) var botRevision: UInt64 = 0
+    private(set) var statuses: [String: Status] = [:]
     private(set) var error: String?
     private(set) var diagnosticError: String?
     private(set) var isSyncing = false
@@ -20,7 +21,9 @@ import MoshiCore
     @ObservationIgnored private var polledClient: MacClient?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var polledConnection: UUID?
+    @ObservationIgnored private var polledInstance: String?
     @ObservationIgnored private var inFlight: Task<Void, Never>?
+    @ObservationIgnored private var lastEvent: UInt64?
     @ObservationIgnored private var snapshotVersion: String?
     /// The conversation on screen; it never notifies about itself while the app is open.
     var openConversationID: String?
@@ -32,8 +35,27 @@ import MoshiCore
     private var background = UIBackgroundTaskIdentifier.invalid
     private var backgroundLoop: Task<Void, Never>?
 
+    func matches(_ store: WorkspaceStore) -> Bool {
+        store.macClient != nil && polledClient === store.macClient && polledConnection == store.connectionGeneration && polledInstance == store.remoteInstanceID
+    }
+
+    // Only a stream that survives scene suspension can replace the background
+    // poll. WorkspaceSceneServices cancels its stream on leaving the foreground.
+    nonisolated static func backgroundNeeded(events backgroundEvents: Bool = false, notifications: Bool,
+                                              liveActivity: Bool, hasRunning: Bool) -> Bool {
+        !backgroundEvents && hasRunning && (notifications || liveActivity)
+    }
+
+    private func needsBackground(_ store: WorkspaceStore) -> Bool {
+        matches(store) && Self.backgroundNeeded(
+            notifications: store.systemPreferences.botNotificationsEnabled != false,
+            liveActivity: store.systemPreferences.liveActivityEnabled == true,
+            hasRunning: !replying.isEmpty || statuses.values.contains { if case .running = $0 { true } else { false } })
+    }
+
     /// Polls until cancelled; called while the scene is active.
     func run(_ store: WorkspaceStore) async {
+        guard !Task.isCancelled else { return }
         endBackground()
         while !Task.isCancelled {
             await poll(store)
@@ -44,35 +66,46 @@ import MoshiCore
     /// Keeps polling for the time iOS grants after the app leaves the screen,
     /// so a reply that lands right after the user switches away still notifies.
     func enterBackground(_ store: WorkspaceStore) {
-        guard store.isRemote, store.capabilities.contains("mobile:bot-snapshot"), backgroundLoop == nil else { return }
+        guard backgroundLoop == nil else { return }
+        guard store.isRemote, store.capabilities.contains("mobile:bot-snapshot"), needsBackground(store) else {
+            inFlight?.cancel()
+            return
+        }
         background = UIApplication.shared.beginBackgroundTask(withName: "bot-monitor") { [weak self] in
             Task { @MainActor in self?.endBackground() }
         }
+        guard background != .invalid else { inFlight?.cancel(); return }
         backgroundLoop = Task { @MainActor in
-            while !Task.isCancelled {
-                await poll(store)
-                try? await Task.sleep(for: .seconds(4))
+            while !Task.isCancelled, needsBackground(store) {
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                if !Task.isCancelled, needsBackground(store) { await poll(store) }
             }
+            if !Task.isCancelled { endBackground() }
         }
     }
 
     private func endBackground() {
+        if backgroundLoop != nil { inFlight?.cancel() }
         backgroundLoop?.cancel(); backgroundLoop = nil
         if background != .invalid { UIApplication.shared.endBackgroundTask(background); background = .invalid }
     }
 
-    func poll(_ store: WorkspaceStore) async {
+    func poll(_ store: WorkspaceStore, forEvent: Bool = false) async {
         let client = store.isRemote && store.capabilities.contains("mobile:bot-snapshot") ? store.macClient : nil
         let connection = store.connectionGeneration
-        if polledClient !== client || polledConnection != connection {
+        let instance = store.remoteInstanceID
+        if polledClient !== client || polledConnection != connection || polledInstance != instance {
             inFlight?.cancel()
             inFlight = nil
             generation = UUID()
             polledClient = client
             polledConnection = connection
+            polledInstance = instance
             snapshotVersion = nil
             snapshot = [:]
             statuses = [:]
+            lastEvent = nil
+            botRevision &+= 1
             error = nil
             diagnosticError = nil
             isSyncing = false
@@ -82,8 +115,13 @@ import MoshiCore
             replying = []
             executionStates = [:]
         }
-        guard let client else { return }
-        if let inFlight { await inFlight.value; return }
+        guard client != nil else { return }
+        while let active = inFlight {
+            await active.value
+            guard !Task.isCancelled, matches(store), active.isCancelled || forEvent else { return }
+        }
+        let event = store.botEventVersion
+        guard !Task.isCancelled, !forEvent || event != lastEvent else { return }
         let request = generation
         let input: JSONValue = snapshotVersion.map { ["sinceVersion": .string($0)] } ?? [:]
         isSyncing = true
@@ -93,19 +131,21 @@ import MoshiCore
             }
             do {
                 let next = try await store.command("mobile:bot-snapshot", input: input)
-                guard store.macClient === client, store.connectionGeneration == connection, generation == request, !Task.isCancelled else { return }
+                guard matches(store), generation == request, !Task.isCancelled else { return }
                 error = nil
                 diagnosticError = nil
                 consecutiveFailures = 0
                 lastSyncedAt = Date()
+                lastEvent = event
                 guard !next["unchanged"].bool else { return }
                 snapshotVersion = next["snapshotVersion"].string
                 notifyChanges(from: next, store: store)
                 statuses = Self.statuses(in: next)
                 snapshot = next
-                await BotActivity.shared.update(next, store: store)
+                botRevision &+= 1
+                WorkspaceProjectionPublisher.shared.botChanged(store)
             } catch {
-                guard store.macClient === client, store.connectionGeneration == connection, generation == request, !Task.isCancelled else { return }
+                guard matches(store), generation == request, !Task.isCancelled else { return }
                 consecutiveFailures += 1
                 diagnosticError = (error as? MacTransportError)?.diagnosticDescription ?? String(reflecting: error)
                 if lastSyncedAt == nil || consecutiveFailures > 1 || !(error is MacTransportError) {
@@ -119,7 +159,7 @@ import MoshiCore
 
     // MARK: Status
 
-    enum Status: Equatable { case needsYou(String), running(String), idle }
+    nonisolated enum Status: Equatable, Sendable { case needsYou(String), running(String), idle }
 
     func status(of conversationID: String) -> Status { statuses[conversationID] ?? .idle }
 
@@ -230,7 +270,8 @@ import MoshiCore
         content.body = String(body.prefix(180))
         content.sound = .default
         content.threadIdentifier = "bot-\(conversationID)"
-        content.userInfo = extra.merging(["botConversationID": conversationID]) { _, new in new }
+        guard let fingerprint = polledClient?.credentials.fingerprint else { return }
+        content.userInfo = extra.merging(["botConversationID": conversationID, "macFingerprint": fingerprint]) { _, new in new }
         if let category { content.categoryIdentifier = category }
         // Waiting on you may break through a Focus; the user still decides in Settings.
         if category == Self.approvalCategory { content.interruptionLevel = .timeSensitive }

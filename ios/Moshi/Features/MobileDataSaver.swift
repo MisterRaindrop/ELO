@@ -41,6 +41,9 @@ import Network
     var isOnCellular: Bool { path?.cellular == true }
     var isExpensive: Bool { path?.expensive == true }
     var isOffline: Bool { path?.online == false }
+    var suppressSessionPrewarming: Bool {
+        isOffline || isOnCellular || isExpensive || path?.constrained == true
+    }
 
     init(defaults: UserDefaults = .standard, monitor: NWPathMonitor? = NWPathMonitor()) {
         self.defaults = defaults

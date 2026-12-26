@@ -5,12 +5,14 @@ public enum SharePayloadExtractor {
     public enum ExtractionError: LocalizedError {
         case appGroupUnavailable
         case tooManyAttachments
+        case oversized
         case noSupportedContent
         case invalidRepresentation(String)
 
         public var errorDescription: String? {
             switch self {
             case .appGroupUnavailable: "无法访问 Moshi 的共享收件箱。"
+            case .oversized: "附件合计不能超过 64 MB。"
             case .tooManyAttachments: "一次最多可分享 10 个附件。"
             case .noSupportedContent: "这次分享没有可导入的内容。"
             case .invalidRepresentation: "无法读取其中一个分享附件。"
@@ -84,6 +86,7 @@ public enum SharePayloadExtractor {
     // encoding and the final atomic disk write off the extension's main actor.
     @concurrent private static func publish(_ payload: MoshiSharedPayload, to inbox: MoshiShareInboxStore) async throws {
         try Task.checkCancellation()
+        _ = try inbox.validatedFiles(for: payload)
         try inbox.enqueue(payload)
     }
 
@@ -176,6 +179,13 @@ public enum SharePayloadExtractor {
 
         let manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let info = try source.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink == false, let size = info.fileSize else {
+            throw ExtractionError.invalidRepresentation(name)
+        }
+        let alreadyCopied = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])
+            .reduce(0) { try $0 + ($1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) }
+        guard size <= MoshiShareInboxStore.attachmentBudget - alreadyCopied else { throw ExtractionError.oversized }
         let destination = directory.appending(component: "\(index + 1)-\(name)", directoryHint: .notDirectory)
         try manager.copyItem(at: source, to: destination)
         return destination

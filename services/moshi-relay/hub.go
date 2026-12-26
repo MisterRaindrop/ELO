@@ -77,6 +77,9 @@ type macState struct {
 }
 
 type pair struct {
+	// Lifecycle changes take hub.mu then route. Readers never need hub.mu
+	// to queue data. first is owned exclusively by route.
+	route   sync.Mutex
 	id      string
 	device  string
 	kind    string
@@ -98,6 +101,7 @@ type hub struct {
 	macs            map[string]*macState
 	gen             uint64
 	global          memoryBudget
+	controlBytes    memoryBudget
 	limiter         ipLimiter
 	stopping        bool
 	handlers        sync.WaitGroup
@@ -111,7 +115,8 @@ type hub struct {
 
 func newHub(cfg *config) *hub {
 	h := &hub{cfg: cfg, macs: map[string]*macState{}, global: memoryBudget{limit: cfg.Limits.GlobalBytes},
-		done: make(chan struct{}), pendingTimeout: 8 * time.Second, pairingGrace: 5 * time.Second,
+		controlBytes: memoryBudget{limit: cfg.Limits.controlBytes()},
+		done:         make(chan struct{}), pendingTimeout: 8 * time.Second, pairingGrace: 5 * time.Second,
 		pingInterval: 15 * time.Second, controlDeadline: 35 * time.Second}
 	if cfg.Uplink.Enabled {
 		h.v2 = newUplink(h, cfg.Uplink)
@@ -467,6 +472,9 @@ func (h *hub) serveControl(w http.ResponseWriter, r *http.Request, id string, ma
 }
 
 func (h *hub) readControl(mac *macState, c *control, limit int64) closeReason {
+	// A replaced generation may still be unwinding its last read. Never
+	// borrow its credit or compete with a congested data connection.
+	budgets := [3]*memoryBudget{&h.controlBytes, {limit: limit}}
 	for {
 		kind, reader, err := c.peer.ws.NextReader()
 		if err != nil {
@@ -475,7 +483,7 @@ func (h *hub) readControl(mac *macState, c *control, limit int64) closeReason {
 		if kind != websocket.TextMessage {
 			return protocol
 		}
-		payload, err := readPacket(reader, limit, [3]*memoryBudget{&h.global, mac.budget})
+		payload, err := readPacket(reader, limit, budgets)
 		if err != nil {
 			return readReason(err)
 		}
@@ -567,6 +575,8 @@ func (h *hub) dropPair(mac *macState, p *pair, reason closeReason) {
 	if p.closing != nil {
 		return
 	}
+	p.route.Lock()
+	defer p.route.Unlock()
 	p.closing = &reason
 	delete(mac.pairs, p.id)
 	delete(mac.byDevice[p.device], p)
@@ -662,6 +672,7 @@ func (h *hub) serveMacData(w http.ResponseWriter, r *http.Request, mac *macState
 		return
 	}
 	server := newPeer(ws, p.kind, limit, dataQueueSize)
+	p.route.Lock()
 	p.mac = server
 	if p.closing != nil {
 		server.close(*p.closing)
@@ -671,6 +682,7 @@ func (h *hub) serveMacData(w http.ResponseWriter, r *http.Request, mac *macState
 			p.first = nil
 		}
 	}
+	p.route.Unlock()
 	h.mu.Unlock()
 	h.runData(mac, p, server, false, limit)
 }
@@ -699,11 +711,13 @@ func (h *hub) readData(mac *macState, p *pair, source *peer, fromClient bool, li
 		if kind != websocket.BinaryMessage {
 			return protocol
 		}
-		h.mu.Lock()
-		alreadyPending := fromClient && p.mac == nil && p.first != nil
-		h.mu.Unlock()
-		if alreadyPending {
-			return protocol
+		if fromClient && !firstClientMessage {
+			p.route.Lock()
+			pending := p.first != nil
+			p.route.Unlock()
+			if pending {
+				return protocol
+			}
 		}
 		messageLimit := limit
 		if firstClientMessage {
@@ -714,9 +728,9 @@ func (h *hub) readData(mac *macState, p *pair, source *peer, fromClient bool, li
 		if err != nil {
 			return readReason(err)
 		}
-		h.mu.Lock()
+		p.route.Lock()
 		if p.closing != nil {
-			h.mu.Unlock()
+			p.route.Unlock()
 			payload.release()
 			return closed
 		}
@@ -727,11 +741,10 @@ func (h *hub) readData(mac *macState, p *pair, source *peer, fromClient bool, li
 		if target == nil {
 			p.first = payload
 		} else if !target.enqueue(outgoing{data: payload}) {
-			h.dropPair(mac, p, overload)
-			h.mu.Unlock()
+			p.route.Unlock()
 			payload.release()
 			return overload
 		}
-		h.mu.Unlock()
+		p.route.Unlock()
 	}
 }

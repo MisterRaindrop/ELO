@@ -3,8 +3,7 @@ import type { DailyChatSummary } from "../../../shared/daily-chat";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorktreeOverview } from "../../../shared/worktrees";
 import type { PaletteCommand } from "../CommandPalette";
-import { agentLabel } from "../chat/ChatView";
-import { sessionDisplayName } from "../session/labels";
+import { agentLabel } from "../chat/agent-label";
 import { normalizeDirectory, sessionDirectory, type TerminalNotes } from "../session/projects";
 import type { AppCopyStrings, ExperienceMode, WorkspaceRoute } from "./workspace-helpers";
 
@@ -13,6 +12,7 @@ export interface BuildPaletteCommandsInput {
   language: Language;
   copy: AppCopyStrings;
   displayHosts: AppSnapshot["hosts"];
+  sessionNamesById: ReadonlyMap<string, string>;
   dailyChats: readonly Pick<DailyChatSummary, "id" | "title">[];
   structuredChats: readonly StructuredChatSummary[];
   botsEnabled: boolean;
@@ -54,12 +54,20 @@ export function buildPaletteCommands(input: BuildPaletteCommandsInput): PaletteC
     });
   };
   const hostNames = new Map(input.displayHosts.map(({ host }) => [host.id, host.displayName]));
+  // A large repo can have one worktree per session. Index its branches just once.
+  const branches = new Map<string, string>();
+  for (const [hostId, overview] of Object.entries(input.worktreeOverviews)) {
+    for (const repo of overview?.repos ?? []) {
+      for (const tree of repo.worktrees) {
+        if (tree.branch) branches.set(`${hostId}\0${repo.path}\0${tree.path}`, tree.branch);
+      }
+    }
+  }
   const location = (hostId: string, cwd?: string): string => {
     const path = normalizeDirectory(cwd);
     const overview = input.worktreeOverviews[hostId];
     const checkout = overview?.directories[path];
-    const repo = checkout && overview.repos.find((entry) => entry.path === checkout.repo);
-    const branch = repo?.worktrees.find((tree) => tree.path === checkout?.worktree)?.branch;
+    const branch = checkout && branches.get(`${hostId}\0${checkout.repo}\0${checkout.worktree}`);
     return [hostNames.get(hostId) ?? hostId, branch, path].filter(Boolean).join(" · ");
   };
 
@@ -100,7 +108,7 @@ export function buildPaletteCommands(input: BuildPaletteCommandsInput): PaletteC
       }))
       : []),
     ...input.displayHosts.flatMap((snapshot) => snapshot.sessions.map((session) => {
-      const rawName = sessionDisplayName(session, snapshot.sessions);
+      const rawName = input.sessionNamesById.get(session.id) ?? session.remoteSessionId;
       const semanticTitle = input.sessionTitlesById?.get(session.id)?.trim();
       const label = semanticTitle || rawName;
       const detail = [

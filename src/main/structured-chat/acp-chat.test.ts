@@ -127,7 +127,8 @@ describe("AcpChat", () => {
     let childPid = 0;
     try {
       // send() must resolve BEFORE the permission prompt is answered (otherwise create() deadlocks!).
-      await chat.send("hello acp", []);
+      sink.turnAccepted = vi.fn();
+      await chat.send("hello acp", [], 17);
       expect(turnEnded).not.toHaveBeenCalled();
 
       await vi.waitFor(() => expect(prompts.current).toBeDefined(), { timeout: 5_000 });
@@ -138,7 +139,8 @@ describe("AcpChat", () => {
       expect(pidAlive(childPid)).toBe(true);
 
       prompts.current!.answer(["allow_once"], undefined);
-      await vi.waitFor(() => expect(turnEnded).toHaveBeenCalledWith({ kind: "completed" }), { timeout: 5_000 });
+      await vi.waitFor(() => expect(turnEnded).toHaveBeenCalledWith({ kind: "completed" }, 17), { timeout: 5_000 });
+      expect(sink.turnAccepted).toHaveBeenCalledExactlyOnceWith(17);
 
       expect(sessions).toEqual(["acp-ses-1"]);
       expect(timeline.events.some((e) => e.kind === "thinking" && e.text.includes("thinking..."))).toBe(true);
@@ -365,7 +367,7 @@ rl.on("line", (line) => {
     }, { ...sink, contextUsage });
 
     try {
-      await chat.send("inspect repo", []);
+      await chat.send("inspect repo", [], 18);
       await vi.waitFor(() => expect(prompts.current).toBeDefined(), { timeout: 5_000 });
       // Tool call normalized with kind "execute" and CommandLine text (not duplicated full command as name).
       expect(timeline.events.find((e) => e.id === "acp-tool:exec-1")).toMatchObject({
@@ -377,7 +379,7 @@ rl.on("line", (line) => {
 
       // Switching permission to "full" mid-flight immediately resolves the waiting prompt and syncs ACP mode.
       await chat.setPermission("full");
-      await vi.waitFor(() => expect(turnEnded).toHaveBeenCalledWith({ kind: "completed" }), { timeout: 5_000 });
+      await vi.waitFor(() => expect(turnEnded).toHaveBeenCalledWith({ kind: "completed" }, 18), { timeout: 5_000 });
       expect(prompts.size).toBe(0);
       expect(timeline.events.some((e) => e.kind === "assistant" && e.text.includes("Perm:allow_always"))).toBe(true);
       // Even when session/prompt finishes with usage lacking size, previously known maxTokens is preserved.
@@ -444,8 +446,8 @@ rl.on("line", (line) => {
     }, sink);
 
     try {
-      await chat.send("你再参考t3code orca的那 他们怎么做的测试那 ~/github/orca", []);
-      await vi.waitFor(() => expect(turnEnded).toHaveBeenCalledWith({ kind: "completed" }), { timeout: 5_000 });
+      await chat.send("你再参考t3code orca的那 他们怎么做的测试那 ~/github/orca", [], 19);
+      await vi.waitFor(() => expect(turnEnded).toHaveBeenCalledWith({ kind: "completed" }, 19), { timeout: 5_000 });
       // Never flashed a confirmation prompt card to the user.
       expect(prompts.size).toBe(0);
       expect(reviewAutoAction).toHaveBeenCalledTimes(1);

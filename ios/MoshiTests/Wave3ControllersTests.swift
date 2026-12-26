@@ -5,6 +5,9 @@ import XCTest
 @testable import MoshiCore
 
 final class Wave3ControllersTests: XCTestCase {
+    private func uploadScope(_ id: String) -> ConversationScope {
+        ConversationScope(pairingKey: "pair", hostID: "host", sessionID: id)
+    }
     @MainActor
     func testForegroundBannerIsSuppressedOnlyForTheViewedSession() {
         let ledger = NotificationDismissalLedger()
@@ -41,13 +44,15 @@ final class Wave3ControllersTests: XCTestCase {
     }
 
     @MainActor
-    func testAttachmentQueuePersistsMetadataAndStoresBytesUnderItsOwnDirectory() throws {
+    func testAttachmentQueuePersistsMetadataAndStoresBytesUnderItsOwnDirectory() async throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let queue = AttachmentUploadQueue(directory: directory)
         let data = Self.png
-        let item = try XCTUnwrap(queue.enqueueImageData(data, fileName: "../../capture.png", sessionID: "one"))
-        let second = try XCTUnwrap(queue.enqueueImageData(data, fileName: "C:\\images\\capture.png", sessionID: "two"))
+        let itemResult = await queue.enqueueImageData(data, fileName: "../../capture.png", scope: uploadScope("one"))
+        let item = try XCTUnwrap(itemResult)
+        let secondResult = await queue.enqueueImageData(data, fileName: "C:\\images\\capture.png", scope: uploadScope("two"))
+        let second = try XCTUnwrap(secondResult)
 
         XCTAssertEqual(item.fileName, "capture.png")
         XCTAssertEqual(second.fileName, item.fileName)
@@ -60,14 +65,18 @@ final class Wave3ControllersTests: XCTestCase {
         let file = URL(fileURLWithPath: item.localFilePath)
         XCTAssertEqual(file.deletingLastPathComponent().path, directory.path)
         XCTAssertEqual(try Data(contentsOf: file), data)
-        XCTAssertNil(queue.enqueueImageData(Data(), fileName: "empty.png", sessionID: "one"))
-        XCTAssertEqual(queue.items(for: "one"), [item])
+        let queued = await queue.enqueueImageData(Data(), fileName: "empty.png", scope: uploadScope("one"))
+        XCTAssertNil(queued)
+        XCTAssertEqual(queue.items(for: uploadScope("one")), [item])
 
         let reopened = AttachmentUploadQueue(directory: directory)
+        await reopened.waitForRestore()
         XCTAssertEqual(reopened.items, [item, second])
-        reopened.remove(id: item.id)
+        await reopened.remove(id: item.id)
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.localFilePath))
-        XCTAssertEqual(AttachmentUploadQueue(directory: directory).items, [second])
+        let verified = AttachmentUploadQueue(directory: directory)
+        await verified.waitForRestore()
+        XCTAssertEqual(verified.items, [second])
     }
 
     @MainActor
@@ -75,29 +84,33 @@ final class Wave3ControllersTests: XCTestCase {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let queue = AttachmentUploadQueue(directory: directory)
-        let item = try XCTUnwrap(queue.enqueueImageData(Self.png, fileName: "retry.png", sessionID: "one"))
+        let itemResult = await queue.enqueueImageData(Self.png, fileName: "retry.png", scope: uploadScope("one"))
+        let item = try XCTUnwrap(itemResult)
 
-        await queue.retry(id: item.id) { upload, data in
+        await queue.retry(id: item.id, in: uploadScope("one"), isCurrent: { true }) { upload, data in
             XCTAssertEqual(upload.id, item.id)
             XCTAssertEqual(upload.status, .uploading)
             XCTAssertEqual(upload.attemptCount, 1)
-            XCTAssertEqual(data, Self.png)
+            XCTAssertEqual(try Data(contentsOf: data), Self.png)
             throw UploadError.rejected
         }
         let reopened = AttachmentUploadQueue(directory: directory)
+        await reopened.waitForRestore()
         let failed = try XCTUnwrap(reopened.items.first)
         XCTAssertEqual(failed.status, .failed)
         XCTAssertEqual(failed.attemptCount, 1)
         XCTAssertEqual(failed.lastError, "Upload rejected")
 
-        await reopened.retry(id: item.id) { upload, data in
+        await reopened.retry(id: item.id, in: uploadScope("one"), isCurrent: { true }) { upload, data in
             XCTAssertEqual(upload.status, .uploading)
             XCTAssertEqual(upload.attemptCount, 2)
             XCTAssertNil(upload.lastError)
-            XCTAssertEqual(data, Self.png)
+            XCTAssertEqual(try Data(contentsOf: data), Self.png)
         }
-        await reopened.retry(id: item.id) { _, _ in XCTFail("An uploaded attachment was sent again") }
-        let uploaded = try XCTUnwrap(AttachmentUploadQueue(directory: directory).items.first)
+        await reopened.retry(id: item.id, in: uploadScope("one"), isCurrent: { true }) { _, _ in XCTFail("An uploaded attachment was sent again") }
+        let verified = AttachmentUploadQueue(directory: directory)
+        await verified.waitForRestore()
+        let uploaded = try XCTUnwrap(verified.items.first)
         XCTAssertEqual(uploaded.status, .uploaded)
         XCTAssertEqual(uploaded.attemptCount, 2)
         XCTAssertNil(uploaded.lastError)
@@ -108,24 +121,29 @@ final class Wave3ControllersTests: XCTestCase {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let queue = AttachmentUploadQueue(directory: directory)
-        let first = try XCTUnwrap(queue.enqueueImageData(Self.png, fileName: "first.png", sessionID: "one"))
-        let second = try XCTUnwrap(queue.enqueueImageData(Self.png, fileName: "second.png", sessionID: "one"))
-        let third = try XCTUnwrap(queue.enqueueImageData(Self.png, fileName: "third.png", sessionID: "two"))
+        let firstResult = await queue.enqueueImageData(Self.png, fileName: "first.png", scope: uploadScope("one"))
+        let first = try XCTUnwrap(firstResult)
+        let secondResult = await queue.enqueueImageData(Self.png, fileName: "second.png", scope: uploadScope("one"))
+        let second = try XCTUnwrap(secondResult)
+        let thirdResult = await queue.enqueueImageData(Self.png, fileName: "third.png", scope: uploadScope("two"))
+        let third = try XCTUnwrap(thirdResult)
 
-        await queue.flush(for: "one") { item, _ in
+        await queue.flush(for: uploadScope("one"), isCurrent: { true }) { item, _ in
             XCTAssertEqual(item.sessionID, "one")
             if item.id == second.id { throw UploadError.rejected }
         }
         XCTAssertEqual(queue.items.map(\.status), [.uploaded, .failed, .queued])
-        await queue.flush { item, _ in XCTAssertEqual(item.id, third.id) }
+        await queue.flush(for: uploadScope("two"), isCurrent: { true }) { item, _ in XCTAssertEqual(item.id, third.id) }
         XCTAssertEqual(queue.items.map(\.status), [.uploaded, .failed, .uploaded])
 
-        queue.clearUploaded(for: "one")
+        await queue.clearUploaded(for: uploadScope("one"))
         XCTAssertEqual(queue.items.map(\.id), [second.id, third.id])
         XCTAssertFalse(FileManager.default.fileExists(atPath: first.localFilePath))
         XCTAssertTrue(FileManager.default.fileExists(atPath: second.localFilePath))
         XCTAssertTrue(FileManager.default.fileExists(atPath: third.localFilePath))
-        XCTAssertEqual(AttachmentUploadQueue(directory: directory).items, queue.items)
+        let verified = AttachmentUploadQueue(directory: directory)
+        await verified.waitForRestore()
+        XCTAssertEqual(verified.items, queue.items)
     }
 
     @MainActor
@@ -133,20 +151,23 @@ final class Wave3ControllersTests: XCTestCase {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let queue = AttachmentUploadQueue(directory: directory)
-        let item = try XCTUnwrap(queue.enqueueImageData(Self.png, fileName: "test.png", sessionID: "one"))
+        let itemResult = await queue.enqueueImageData(Self.png, fileName: "test.png", scope: uploadScope("one"))
+        let item = try XCTUnwrap(itemResult)
         let gate = UploadGate()
         let uploading = Task {
-            await queue.retry(id: item.id) { _, _ in await gate.suspendUpload() }
+            await queue.retry(id: item.id, in: uploadScope("one"), isCurrent: { true }) { _, _ in await gate.suspendUpload() }
         }
         await gate.waitUntilUploadStarts()
         XCTAssertEqual(queue.items.first?.status, .uploading)
-        await queue.retry(id: item.id) { _, _ in XCTFail("An in-flight attachment was sent again") }
+        await queue.retry(id: item.id, in: uploadScope("one"), isCurrent: { true }) { _, _ in XCTFail("An in-flight attachment was sent again") }
 
-        queue.remove(id: item.id)
+        await queue.remove(id: item.id)
         await gate.finishUpload()
         await uploading.value
         XCTAssertTrue(queue.items.isEmpty)
-        XCTAssertTrue(AttachmentUploadQueue(directory: directory).items.isEmpty)
+        let verified = AttachmentUploadQueue(directory: directory)
+        await verified.waitForRestore()
+        XCTAssertTrue(verified.items.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: item.localFilePath))
     }
 
@@ -155,17 +176,19 @@ final class Wave3ControllersTests: XCTestCase {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let queue = AttachmentUploadQueue(directory: directory)
-        var item = try XCTUnwrap(queue.enqueueImageData(Self.png, fileName: "interrupted.png", sessionID: "one"))
+        let itemResult = await queue.enqueueImageData(Self.png, fileName: "interrupted.png", scope: uploadScope("one"))
+        var item = try XCTUnwrap(itemResult)
         item.status = .uploading
         item.attemptCount = 1
         try JSONEncoder().encode([item]).write(to: directory.appendingPathComponent("queue.json"))
 
         let reopened = AttachmentUploadQueue(directory: directory)
+        await reopened.waitForRestore()
         XCTAssertEqual(reopened.items.first?.status, .failed)
         XCTAssertNotNil(reopened.items.first?.lastError)
-        await reopened.retry(id: item.id) { upload, data in
+        await reopened.retry(id: item.id, in: uploadScope("one"), isCurrent: { true }) { upload, data in
             XCTAssertEqual(upload.attemptCount, 2)
-            XCTAssertEqual(data, Self.png)
+            XCTAssertEqual(try Data(contentsOf: data), Self.png)
         }
         XCTAssertEqual(reopened.items.first?.status, .uploaded)
     }

@@ -2,6 +2,7 @@
  * From Orca (https://github.com/stablyai/orca) 0f25432f, src/main/daemon/history/restoration/terminal-checkpoint-serializer.ts.
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { clampToSafeSplitIndex } from '../shared/utf16-split'
 import type { TerminalCheckpointFile } from '../protocol/daemon-checkpoint-file'
 import type { TerminalSnapshot } from '../protocol/terminal-snapshot'
@@ -180,6 +181,53 @@ function stringifyWithinLimit(checkpoint: TerminalCheckpointFile, maxBytes: numb
   return writer.result()
 }
 
+// Plain shell transcripts can be trimmed without constructing a second xterm.
+// Only remove hard, self-contained rows. Soft wraps, styling, alternate buffers,
+// links and incomplete row counts all need the emulator to reproduce their state.
+function trimPlainHistory(
+  snapshot: TerminalSnapshot,
+  metadata: CheckpointMetadata,
+  maxBytes: number
+): string | null {
+  const { snapshotAnsi: ansi, scrollbackLines, cols, rows } = snapshot
+  if (!scrollbackLines || scrollbackLines > 50_000 || snapshot.scrollbackTruncated ||
+      snapshot.scrollbackAnsi || snapshot.oscLinks?.length || snapshot.modes.alternateScreen) return null
+  const offsets = [0]
+  let start = 0
+  for (let row = 0; row < scrollbackLines; row++) {
+    const end = ansi.indexOf('\r\n', start)
+    if (end < 0 || end - start >= cols) return null
+    const line = ansi.slice(start, end)
+    // Non-ASCII characters can take up two cells. Reject possible wraps even
+    // when the serialized ANSI lacks an explicit line break at that boundary.
+    if (/[\x00-\x1f\x7f-\x9f]/u.test(line) ||
+        (line.length * 2 >= cols && /[^\x20-\x7e]/u.test(line))) return null
+    start = end + 2
+    offsets.push(start)
+  }
+  // A caller may pass a bounded snapshot whose scrollbackLines still reports
+  // the full buffer length. Never count visible rows as removable history.
+  let pos = start
+  for (let row = 1; row < rows; row++) {
+    const end = ansi.indexOf('\r\n', pos)
+    if (end < 0) return null
+    pos = end + 2
+  }
+  const checkpoint = checkpointFile(snapshot, metadata)
+  checkpoint.snapshotAnsi = ansi.slice(start)
+  const visible = stringifyWithinLimit(checkpoint, maxBytes)
+  if (visible === null) return null
+  let remaining = maxBytes - Buffer.byteLength(visible)
+  for (let row = scrollbackLines - 1; row >= 0; row--) {
+    const cost = Buffer.byteLength(JSON.stringify(ansi.slice(offsets[row], start))) - 2
+    if (cost > remaining) break
+    remaining -= cost
+    start = offsets[row]
+  }
+  checkpoint.snapshotAnsi = ansi.slice(start)
+  return stringifyWithinLimit(checkpoint, maxBytes)
+}
+
 export async function replayTerminalSnapshot(
   snapshot: TerminalSnapshot,
   opts: { scrollbackRows?: number } = {}
@@ -237,6 +285,11 @@ export async function serializeTerminalCheckpointWithinLimit(
     return direct
   }
 
+  const trimmed = trimPlainHistory(snapshot, metadata, maxBytes)
+  if (trimmed !== null) return trimmed
+
+  // Replay complex ANSI once. Limit costly styled-buffer serializations even
+  // for a 50,000-row snapshot, and service other daemon work between probes.
   const emulator = await replayTerminalSnapshot(snapshot)
   try {
     const visibleOnly = emulator.getSnapshot({ scrollbackRows: 0 })
@@ -247,15 +300,24 @@ export async function serializeTerminalCheckpointWithinLimit(
 
     let low = 1
     let high = visibleOnly.scrollbackLines
-    while (low <= high) {
-      const rows = low + Math.floor((high - low) / 2)
+    const estimatedBytes = Buffer.byteLength(snapshot.snapshotAnsi) + Buffer.byteLength(snapshot.scrollbackAnsi)
+    const visibleBytes = Buffer.byteLength(bestJson)
+    let estimate = Math.floor(high * (maxBytes - visibleBytes) / Math.max(1, estimatedBytes))
+    for (let probe = 0; low <= high && probe < 7; probe++) {
+      await nextTurn()
+      const rows = probe === 6 && low === 1 ? low : Math.max(low, Math.min(high, estimate))
       const candidate = emulator.getSnapshot({ scrollbackRows: rows })
       const candidateJson = stringifyWithinLimit(checkpointFile(candidate, metadata), maxBytes)
       if (candidateJson === null) {
         high = rows - 1
+        estimate = low + Math.floor((high - low) / 2)
       } else {
         bestJson = candidateJson
         low = rows + 1
+        // A styled row can dwarf its visible text. Refine the next guess
+        // from actual encoded bytes, without scanning all older rows again.
+        const historyBytes = Math.max(1, Buffer.byteLength(candidateJson) - visibleBytes)
+        estimate = Math.floor(rows * (maxBytes - visibleBytes) / historyBytes)
       }
     }
     return bestJson

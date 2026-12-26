@@ -1,3 +1,4 @@
+import type { SnapshotBaseline, SnapshotDelta, SnapshotDomainDelta } from "../../shared/snapshot-delta";
 import { waitWithSignal } from "../wait-with-signal";
 import { isDeepStrictEqual } from "node:util";
 import type {
@@ -76,7 +77,36 @@ function sameHost(a: HostSnapshot | undefined, b: HostSnapshot): boolean {
     && a.error === b.error && a.notice === b.notice;
 }
 
+function domainDelta<T>(before: T[], after: T[], id: (item: T) => string,
+  equal: (a: T | undefined, b: T) => boolean = (a, b) => a === b): SnapshotDomainDelta<T> | undefined {
+  if (before === after) return;
+  const reordered = before.length !== after.length || after.some((item, i) => id(item) !== id(before[i]));
+  const byId = reordered ? new Map(before.map(item => [id(item), item])) : undefined;
+  const changed = after.filter((item, i) => !equal(byId ? byId.get(id(item)) : before[i], item));
+  if (reordered) return { changed, ids: after.map(id) };
+  if (changed.length) return { changed };
+}
+
+/** Compare structurally shared snapshots, including when a slow reader skipped revisions. */
+export function snapshotDelta(base: SnapshotBaseline, next: SnapshotBaseline): SnapshotDelta {
+  const before = base.snapshot;
+  const after = next.snapshot;
+  const delta: SnapshotDelta = { baseRevision: base.revision, revision: next.revision };
+  const hosts = domainDelta(before.hosts, after.hosts, item => item.host.id, sameHost);
+  const tasks = domainDelta(before.tasks, after.tasks, item => item.id);
+  const stages = domainDelta(before.stages, after.stages, item => item.id);
+  if (hosts) delta.hosts = hosts;
+  if (tasks) delta.tasks = tasks;
+  if (stages) delta.stages = stages;
+  if (before.language !== after.language) delta.language = after.language;
+  return delta;
+}
+
 export class SnapshotCoordinator {
+  private revision = 0;
+
+  get businessRevision(): number { return this.revision; }
+
   private statusRefreshDisposed = false;
   private readonly statusTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private tasks: TaskRecord[] = immutableCopy([]);
@@ -132,6 +162,7 @@ export class SnapshotCoordinator {
     this.statusRefreshDisposed = true;
     for (const controller of this.syncTokens.values()) controller.abort();
     this.syncTokens.clear();
+    for (const id of this.initialProbes.keys()) this.finishInitialProbe(id);
     for (const timer of this.statusTimers.values()) clearTimeout(timer);
     this.statusTimers.clear();
   }
@@ -199,7 +230,26 @@ export class SnapshotCoordinator {
     this.reconcileTaskLinks();
   }
 
-  async initialize(): Promise<AppSnapshot> {
+  private readonly initialProbes = new Map<string, Promise<void>>();
+  private readonly initialResolvers = new Map<string, () => void>();
+
+  private finishInitialProbe(id: string): void {
+    this.initialProbes.delete(id);
+    this.initialResolvers.get(id)?.();
+    this.initialResolvers.delete(id);
+  }
+
+  private startInitialProbe(id: string): void {
+    void this.syncHost(id).catch((error) => console.warn("Host initialization failed", id, error));
+  }
+
+  /** A probe resolves for either an online or an offline result. A remote
+   * host still probing must not hold up work on other hosts. */
+  get pendingInitialProbes(): ReadonlyMap<string, Promise<void>> {
+    return this.initialProbes;
+  }
+
+  async initialize(waitForHost: (host: HostRecord) => boolean = () => true): Promise<AppSnapshot> {
     const [tasks, hosts, manualSessions, hiddenSessionIds, stages] = await Promise.all([
       this.taskReader.list(),
       this.hostReader.list(),
@@ -229,13 +279,21 @@ export class SnapshotCoordinator {
     // the first snapshot is rendered, even when the host is currently offline
     // and the initial transport probe never succeeds.
     this.reconcileTaskLinks();
+    // Callers retain this promise even if a manual connection replaces the
+    // initial request. Only the current sync token can complete the barrier.
+    for (const id of this.initialProbes.keys()) this.finishInitialProbe(id);
+    const required: Promise<void>[] = [];
+    for (const host of hosts) {
+      if (host.autoConnect === false) continue;
+      const probe = new Promise<void>((resolve) => this.initialResolvers.set(host.id, resolve));
+      this.initialProbes.set(host.id, probe);
+      if (waitForHost(host)) required.push(probe);
+    }
     this.emit();
-
-    await Promise.allSettled(
-      hosts
-        .filter((host) => host.autoConnect !== false)
-        .map((host) => this.syncHost(host.id)),
-    );
+    for (const id of this.initialProbes.keys()) {
+      if (!this.syncTokens.has(id)) this.startInitialProbe(id);
+    }
+    await Promise.all(required);
     return this.getSnapshot();
   }
 
@@ -334,8 +392,13 @@ export class SnapshotCoordinator {
         controller.abort();
       }
     }
+    for (const id of this.consecutiveFailures.keys()) if (!next.has(id)) this.consecutiveFailures.delete(id);
     this.hosts = next;
     this.emit();
+    for (const id of this.initialProbes.keys()) {
+      if (!next.has(id) || next.get(id)?.host.autoConnect === false) this.finishInitialProbe(id);
+      else if (!this.syncTokens.has(id)) this.startInitialProbe(id);
+    }
     return this.getSnapshot();
   }
 
@@ -428,7 +491,10 @@ export class SnapshotCoordinator {
         return this.hosts.get(hostId) ?? next;
       } finally {
         clearTimeout(timer);
-        if (this.syncTokens.get(hostId) === token) this.syncTokens.delete(hostId);
+        if (this.syncTokens.get(hostId) === token) {
+          this.syncTokens.delete(hostId);
+          this.finishInitialProbe(hostId);
+        }
       }
     })();
 
@@ -457,6 +523,7 @@ export class SnapshotCoordinator {
     this.consecutiveFailures.delete(hostId);
     this.hosts.set(hostId, next);
     this.reconcileHostLinks(hostId);
+    this.finishInitialProbe(hostId);
     this.emit();
     return this.hosts.get(hostId) ?? next;
   }
@@ -474,6 +541,7 @@ export class SnapshotCoordinator {
       error: undefined,
     });
     this.reconcileHostLinks(hostId);
+    this.finishInitialProbe(hostId);
     this.emit();
     return this.getSnapshot();
   }
@@ -532,8 +600,16 @@ export class SnapshotCoordinator {
       this.revisions.hosts++;
       changed = true;
     }
+    if (changed) this.revision++;
+    const revision = this.revision;
     for (const listener of this.listeners) listener(snapshot);
-    if (changed) for (const listener of this.businessListeners) listener(snapshot);
+    if (!changed) return;
+    for (const listener of this.businessListeners) {
+      // A listener can synchronously publish a newer business revision. A
+      // nested timestamp-only refresh must not swallow the outer update.
+      if (revision !== this.revision) break;
+      listener(snapshot);
+    }
   }
 }
 

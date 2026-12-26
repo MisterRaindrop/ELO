@@ -52,6 +52,18 @@ describe("registerDiagnosticsIpc", () => {
     else expect(content).toContain("# ELO diagnostics");
   });
 
+  it("restricts the in-memory performance counters to trusted main frames and never opens a file", async () => {
+    const chooseSavePath = vi.fn();
+    const dispose = registerDiagnosticsIpc({ trustedSender: event => event === mainEvent, chooseSavePath });
+    const read = vi.mocked(ipcMain.handle).mock.calls.find(([channel]) => channel === diagnosticsChannels.localPerformance)![1];
+    expect(() => read({ ...mainEvent })).toThrow("Untrusted");
+    expect(() => read({ ...mainEvent, senderFrame: null })).toThrow("Untrusted");
+    expect(read(mainEvent)).toMatchObject({ eventLoop: { samples: 0 }, sql: {}, ipc: {}, recent: [] });
+    expect(chooseSavePath).not.toHaveBeenCalled();
+    dispose();
+    expect(ipcMain.removeHandler).toHaveBeenCalledWith(diagnosticsChannels.localPerformance);
+  });
+
   it("uses Markdown by default and adds the extension when omitted", async () => {
     registerDiagnosticsIpc({ trustedSender: () => true, chooseSavePath: async () => join(directory, "report"),
       diagnosticOptions: { cwd: directory, dataDirectory: directory, env: { PATH: "" } } });

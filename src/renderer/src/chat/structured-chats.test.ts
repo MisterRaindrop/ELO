@@ -26,6 +26,52 @@ function bridge(lists: StructuredChatSummary[][]) {
 }
 
 describe("the window's structured chats", () => {
+  it("reads queued follow-ups after eviction without reopening a feed or trusting a starting placeholder", async () => {
+    const ipc = bridge([[]]);
+    const queuedMessages = [{ id: "q", text: "check tests", imageCount: 0, createdAt: "today" }];
+    const invoke = vi.fn(async () => ({
+      chatId: "a", version: 1, snapshot: { agent: "claude", status: "working", queuedMessages, events: [], hasEarlier: false },
+    }));
+    const feeds = new StructuredChatFeeds({ ...ipc.value, invoke: invoke as StructuredChatBridge["invoke"] });
+    const chat = summary("a");
+    const tab = feeds.feed(chat);
+    expect(await feeds.queuedMessages("a")).toEqual(queuedMessages);
+    expect(ipc.listening()).toBe(false);
+    tab.subscribe(vi.fn());
+    await Promise.resolve();
+    expect(await feeds.queuedMessages("a")).toEqual(queuedMessages);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    feeds.keep([]);
+    const create = vi.spyOn(feeds, "feed");
+    expect(await feeds.queuedMessages("a")).toEqual(queuedMessages);
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenLastCalledWith(ipcChannels.structuredChatSnapshot, { chatId: "a" });
+    expect(create).not.toHaveBeenCalled();
+    expect(ipc.listening()).toBe(false);
+  });
+
+  it.each(["ack", "timeout", "dispose", "close", "reuse"])("releases a pending startup feed on %s without another tab change", async (outcome) => {
+    vi.useFakeTimers();
+    try {
+      const ipc = bridge([[]]);
+      const invoke = async () => ({ chatId: "a", version: 0, snapshot: { status: "starting", events: [] } });
+      const feeds = new StructuredChatFeeds({ ...ipc.value, invoke: invoke as StructuredChatBridge["invoke"] });
+      const settled = vi.fn();
+      feeds.watchStartup(summary("a"), settled, "source");
+      feeds.keep([]);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(ipc.listening()).toBe(true);
+      if (outcome === "close") feeds.cancelStartup("a");
+      if (outcome === "reuse") feeds.cancelHandoff("source");
+      if (outcome === "dispose") feeds.dispose();
+      if (outcome === "timeout") await vi.advanceTimersByTimeAsync(1);
+      ipc.push({ chatId: "a", version: 1, head: { agent: "claude", status: "working", hasEarlier: false } });
+      expect(settled).toHaveBeenCalledTimes(outcome === "ack" ? 1 : 0);
+      expect(ipc.listening()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("shares one bridge listener across the sidebar, open tabs and independent feeds until the last disposal", async () => {
     const chats = Array.from({ length: 20 }, (_, i) => summary(String(i)));
     const ipc = bridge([chats]);

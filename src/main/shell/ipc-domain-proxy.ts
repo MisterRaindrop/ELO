@@ -40,6 +40,7 @@ export interface InstallDualTrackIpcRouterOptions {
   routes?: readonly IpcDomainRoute[];
   /** Optional structured logger for `UNAVAILABLE` fallbacks (defaults to `console`). */
   logger?: DualTrackIpcLogger;
+  measure?: (channel: string, run: () => unknown) => unknown;
 }
 
 export interface DualTrackIpcRouterHandle {
@@ -103,7 +104,12 @@ export function installDualTrackIpcRouter(
 
   const hasOwnHandle = Object.prototype.hasOwnProperty.call(ipcMain, "handle");
   const rawOriginalHandle = ipcMain.handle;
-  const invokeOriginalHandle = rawOriginalHandle.bind(ipcMain);
+  const invokeOriginalHandle: IpcMainLike["handle"] = (channel, listener) => {
+    const { measure } = options;
+    rawOriginalHandle.call(ipcMain, channel, measure
+      ? (event, ...args) => measure(channel, () => listener(event, ...args))
+      : listener);
+  };
 
   // Register live routing telemetry channel directly on the original handle.
   ipcMain.removeHandler?.(DUAL_TRACK_IPC_STATS_CHANNEL);

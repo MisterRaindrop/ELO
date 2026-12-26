@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, type Dispatch, type ErrorInfo, type MutableRefObject, type ReactNode, type SetStateAction } from "react";
+import { useRef, type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction } from "react";
 import type { TerminalAgentSpec } from "../../../shared/agent-catalog";
 import {
   ipcChannels,
@@ -22,8 +22,11 @@ import type { DailyChats } from "../daily-chat/use-daily-chats";
 import type { DisplaySettings } from "../display-settings";
 import { FloatingChatWindow, type FloatingChatContext } from "../floating-chat/FloatingChatWindow";
 import { FloatingWorkspace } from "../floating-workspace/FloatingWorkspace";
-import { HostDialog, type HostFormValue, type SettingsPage } from "../forms";
-import { TerminalSettingsContext } from "../forms/terminal-settings/TerminalSessionsSection";
+import { HostDialog, type HostFormValue } from "../forms/HostDialog";
+import type { SettingsPage } from "../forms/settings-catalog";
+import { useFocusScope } from "../focus-scope";
+import { lazyPage, PageBoundary } from "./PageBoundary";
+import { TerminalSettingsContext } from "../forms/terminal-settings/context";
 import { Presence } from "../Presence";
 import type { NewSessionContext } from "../session";
 import { sessionDisplayName } from "../session/labels";
@@ -37,73 +40,57 @@ import type { useAppUpdater } from "../updater";
 import type { SurfaceOpenIntent } from "../workbench/surfaces/RightSurfacePanel";
 import type { AppCopyStrings } from "./workspace-helpers";
 
-const LazyCoreSettingsPanel = lazy(() =>
+const LazyCoreSettingsPanel = lazyPage(() =>
   import("../bot/CoreSettingsPanel").then((m) => ({ default: m.CoreSettingsPanel })),
 );
-const LazyHandToBotDialog = lazy(() =>
+const LazyHandToBotDialog = lazyPage(() =>
   import("../bot/HandToBotDialog").then((m) => ({ default: m.HandToBotDialog })),
 );
-const LazyWorktreeCleanupDialog = lazy(() =>
+const LazyWorktreeCleanupDialog = lazyPage(() =>
   import("../cleanup/WorktreeCleanupDialog").then((m) => ({ default: m.WorktreeCleanupDialog })),
 );
-const LazySettingsWindow = lazy(() =>
+const LazySettingsWindow = lazyPage(() =>
   import("../forms/SettingsWindow").then((m) => ({ default: m.SettingsWindow })),
 );
-const LazySkinStudio = lazy(() =>
+const LazySkinStudio = lazyPage(() =>
   import("../skins/SkinStudio").then((m) => ({ default: m.SkinStudio })),
 );
-const LazyUpdateDialog = lazy(() =>
+const LazyUpdateDialog = lazyPage(() =>
   import("../updater").then((m) => ({ default: m.UpdateDialog })),
 );
-const LazyUpdateSettingsPanel = lazy(() =>
+const LazyUpdateSettingsPanel = lazyPage(() =>
   import("../updater").then((m) => ({ default: m.UpdateSettingsPanel })),
 );
 
-class SettingsOverlayErrorBoundary extends Component<
-  { language: Language; onClose: () => void; children: ReactNode },
-  { error: Error | null }
-> {
-  state: { error: Error | null } = { error: null };
+interface OverlayProps {
+  language: Language;
+  label: string;
+  onClose(): void;
+  children: ReactNode;
+  fullScreen?: boolean;
+}
 
-  static getDerivedStateFromError(error: Error): { error: Error } {
-    return { error };
-  }
+export function OverlayFeedback({ language, label, onClose, children, fullScreen }: OverlayProps) {
+  const root = useRef<HTMLElement>(null);
+  useFocusScope(root, { kind: "modal", onEscape: onClose });
+  return (
+    <section ref={root} tabIndex={-1} className={fullScreen ? "page-load-settings" : "page-load-dialog"}
+      role="dialog" aria-modal="true" aria-label={language === "en" ? `${label} window` : `${label}窗口`}>
+      <button type="button" className="secondary-btn" onClick={onClose}>
+        {language === "en" ? "Back" : "返回"}
+      </button>
+      {children}
+    </section>
+  );
+}
 
-  componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error("[AppOverlays] SettingsWindow crashed:", error, info.componentStack);
-  }
-
-  render(): ReactNode {
-    if (this.state.error) {
-      const en = this.props.language === "en";
-      return (
-        <section className="settings-screen" role="dialog" aria-modal="true" aria-label={en ? "Settings" : "设置"}>
-          <div style={{ gridColumn: "1 / -1", display: "grid", placeItems: "center", padding: "32px" }}>
-            <div style={{ maxWidth: 420, display: "grid", gap: "12px", textAlign: "center" }}>
-              <h2 style={{ margin: 0 }}>{en ? "Settings could not be displayed" : "设置页面加载异常"}</h2>
-              <p style={{ margin: 0, opacity: 0.72, fontSize: 13 }}>{this.state.error.message}</p>
-              <div style={{ display: "flex", gap: "8px", justifyContent: "center" }}>
-                <button type="button" className="secondary-btn" onClick={() => this.setState({ error: null })}>
-                  {en ? "Retry" : "重试"}
-                </button>
-                <button
-                  type="button"
-                  className="primary-btn"
-                  onClick={() => {
-                    this.setState({ error: null });
-                    this.props.onClose();
-                  }}
-                >
-                  {en ? "Back to app" : "返回应用"}
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-      );
-    }
-    return this.props.children;
-  }
+function OverlayBoundary({ children, ...props }: OverlayProps) {
+  return (
+    <PageBoundary language={props.language} label={props.label}
+      frame={(content) => <OverlayFeedback {...props}>{content}</OverlayFeedback>}>
+      {children}
+    </PageBoundary>
+  );
 }
 
 export interface AppOverlaysProps {
@@ -123,7 +110,7 @@ export interface AppOverlaysProps {
   existingHostRecords: HostRecord[];
   hostDialogGeneration: MutableRefObject<number>;
   saveHost: (value: HostFormValue, edited?: HostRecord) => Promise<void>;
-  getPaletteCommands(): PaletteCommand[];
+  getPaletteCommands(sessionTitlesById: ReadonlyMap<string, string>): PaletteCommand[];
   searchHistoryFromPalette: (query: string) => void;
   closePalette: () => void;
   floatingChatOpen: boolean;
@@ -280,7 +267,7 @@ export function AppOverlays({
   return (
     <>
       {botsEnabled && handToBot ? (
-        <Suspense fallback={null}>
+        <OverlayBoundary language={language} label="Bot" onClose={() => setHandToBot(undefined)}>
           <LazyHandToBotDialog
             key={handToBot.key}
             request={handToBot}
@@ -291,7 +278,7 @@ export function AppOverlays({
               openBotConversation(result.conversationId);
             }}
           />
-        </Suspense>
+        </OverlayBoundary>
       ) : null}
 
       <HostDialog
@@ -353,9 +340,9 @@ export function AppOverlays({
           },
           onCloseView: async (row) => { if (row.sessionId) await closePane(row.sessionId, false); },
         }}>
-          <SettingsOverlayErrorBoundary language={language} onClose={() => setSettingsOpen(false)}>
-            <Suspense fallback={null}>
-              <LazySettingsWindow
+          <OverlayBoundary fullScreen language={language} label={language === "en" ? "Settings" : "设置"}
+            onClose={() => setSettingsOpen(false)}>
+            <LazySettingsWindow
               language={language}
               value={displaySettings}
               onChange={changeDisplaySettings}
@@ -371,16 +358,13 @@ export function AppOverlays({
               openRequest={settingsOpenRequest}
               onPageChange={rememberSettingsPage}
               renderCorePage={(page) => (
-                <Suspense fallback={null}>
                   <LazyCoreSettingsPanel
                     page={page}
                     language={language}
                     onOpenProviders={() => rememberSettingsPage("providerAccounts")}
                   />
-                </Suspense>
               )}
               renderUpdatesPage={() => (
-                <Suspense fallback={null}>
                   <LazyUpdateSettingsPanel
                     language={language}
                     state={updater.state}
@@ -398,7 +382,6 @@ export function AppOverlays({
                     onClearPrivateToken={() => updater.clearPrivateToken()}
                     onOpenReleases={updater.openReleases}
                   />
-                </Suspense>
               )}
               plugins={{
                 list: plugins,
@@ -427,13 +410,12 @@ export function AppOverlays({
                 onRemoved: handleWorktreesRemoved,
               }}
             />
-            </Suspense>
-          </SettingsOverlayErrorBoundary>
+          </OverlayBoundary>
         </TerminalSettingsContext.Provider>
       </Presence>
       <Presence open={Boolean(updater.dialogOpen && updater.state)} ms={140}>
         {updater.state ? (
-          <Suspense fallback={null}>
+          <OverlayBoundary language={language} label={language === "en" ? "Update" : "更新"} onClose={() => void updater.dismissDialog()}>
             <LazyUpdateDialog
               open
               language={language}
@@ -449,7 +431,7 @@ export function AppOverlays({
               onInstall={(force) => void updater.installAndRestart(force)}
               onOpenReleases={updater.openReleases}
             />
-          </Suspense>
+          </OverlayBoundary>
         ) : null}
       </Presence>
       <AgentCliUpdateFailedDialog
@@ -459,7 +441,7 @@ export function AppOverlays({
         onClose={cliUpdates.closeFailure}
       />
       {skinStudioOpen && (
-        <Suspense fallback={null}>
+        <OverlayBoundary language={language} label={language === "en" ? "Skin Studio" : "外观工作室"} onClose={() => { restoreSkinFocus.current = true; setSkinStudioOpen(false); setSettingsOpen(true); }}>
           <LazySkinStudio
             controller={skinController}
             language={language}
@@ -468,7 +450,7 @@ export function AppOverlays({
             onTerminalFollowSkinChange={(enabled) => changeDisplaySettings({ ...displaySettings, terminalFollowSkin: enabled })}
             onClose={(applied) => { restoreSkinFocus.current = true; setSkinStudioOpen(false); setSettingsOpen(!applied); }}
           />
-        </Suspense>
+        </OverlayBoundary>
       )}
       {sessionDeleteRequest ? (
         <SessionDeleteDialog
@@ -508,7 +490,7 @@ export function AppOverlays({
         />
       ) : null}
       {worktreeCleanup ? (
-        <Suspense fallback={null}>
+        <OverlayBoundary language={language} label={language === "en" ? "Worktree cleanup" : "清理工作树"} onClose={() => { worktreeCleanup.onClosed?.(); setWorktreeCleanup(undefined); }}>
           <LazyWorktreeCleanupDialog
             language={language}
             {...(worktreeCleanup.scope ? { scope: worktreeCleanup.scope } : {})}
@@ -517,7 +499,7 @@ export function AppOverlays({
             onOpenDirectory={(hostId, directory) => { setSettingsOpen(false); openNewSession({ hostId, directory }); }}
             onRemoved={handleWorktreesRemoved}
           />
-        </Suspense>
+        </OverlayBoundary>
       ) : null}
       <FloatingChatWindow
         open={floatingChatOpen}

@@ -207,8 +207,9 @@ export function createDesktopControlHandlers(deps: DesktopControlAdapterDeps): D
           throw new DesktopControlHttpError(400, `Session ${sessionId} does not support terminal input.`);
         }
         const target = sessionTarget(session);
-        const panes = await backend.panes(host);
-        const resolved = backend.resolveTarget(panes, target, backend.id);
+        const resolved = backend.inputPane
+          ? await backend.inputPane(host, target)
+          : backend.resolveTarget(await backend.panes(host), target, backend.id);
         const paneId = resolved?.paneId ?? target;
 
         if (submit === false) {

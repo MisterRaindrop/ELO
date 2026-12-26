@@ -92,6 +92,19 @@ it("passes daemon-owned restore identity and resume progress to supervisor panes
 });
 
 describe("DaemonBackend sessions", () => {
+  it("uses the owner for local terminal IDs and skips all process probes for guarded input", async () => {
+    const target = terminal({ options: { "@moshi_state": "idle", "@moshi_seq": "17" } });
+    const connectedTerminal = vi.fn().mockResolvedValue(target);
+    Object.assign(daemon, { connectedTerminal });
+    expect(await backend.inputPane(local, target.id)).toMatchObject({ paneId: target.id, state: "idle", seq: 17 });
+    expect(connectedTerminal).toHaveBeenCalledWith(target.id);
+    expect(daemon.listTerminals).not.toHaveBeenCalled();
+    daemon.terminals = [target, ...Array.from({ length: 99 }, (_, i) => terminal({ id: "other" + i, name: "other" }))];
+    expect((await backend.inputPane(local, "work")).paneId).toBe(target.id);
+    expect(daemon.listTerminals).toHaveBeenCalledWith({ target: "work" });
+    expect(daemon.calls).toEqual([]);
+  });
+
   it("lists daemon terminals like tmux sessions, marked as moshi, with where the shell said it is", async () => {
     daemon.terminals = [terminal(), terminal({ id: "d1", name: "quiet", oscCwd: null })];
     expect(await backend.listSessions(local)).toEqual([{

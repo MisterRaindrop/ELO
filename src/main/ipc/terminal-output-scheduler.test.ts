@@ -47,6 +47,18 @@ describe("terminal output scheduler", () => {
     vi.unstubAllEnvs();
   });
 
+  it("ignores input after close instead of recreating an interactive connection", () => {
+    const scheduler = make();
+    scheduler.close("a");
+    scheduler.noteInput("a");
+    scheduler.addSubscriber("a", 1);
+    scheduler.enqueue({ connectionId: "a", data: "next" });
+    vi.advanceTimersByTime(0);
+    expect(sent).toHaveLength(0);
+    vi.advanceTimersByTime(2);
+    expect(sent).toHaveLength(1);
+  });
+
   it("coalesces 1 ms bursts across ACKs without delaying the leading keystroke", () => {
     for (const window of [2, 6]) {
       const scheduler = make(undefined, window);

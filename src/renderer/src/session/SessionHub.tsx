@@ -1,6 +1,6 @@
 import { moveKey, sidebarItems } from "./sidebar-order";
 import { hasReportedTurnState, hasUnknownTurnState, unknownTurnCopy, withoutGuessedTurnState } from "../../../shared/session-turn-state";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { createContext, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import type { AppMode } from "../app/workspace-helpers";
 import type { AutopilotSidebarRun } from "../autopilot/AutopilotWorkspace";
@@ -24,6 +24,7 @@ import { hostConnectionKey, isKeptSession, isLocalHost, listedSessionLabel, list
 import { isStructuredChatAgentId } from "../../../shared/agent-catalog";
 import { subagentAggregateState } from "../../../shared/subagent-roster";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
+import { useFocusScope } from "../focus-scope";
 import { InlineTextEdit } from "../InlineTextEdit";
 import { Presence } from "../Presence";
 import {
@@ -78,7 +79,8 @@ import {
 import { NeedsYouHoverCard } from "./NeedsYouBell";
 import { ActivityPanel } from "../activity/ActivityPanel";
 import { type ActivityTerminalObservations, type DailyChatNeedRow } from "../activity/activity-threads";
-import { useActivityThreads } from "../activity/use-activity";
+import { type ActivityThreads, useActivityThreads } from "../activity/use-activity";
+import { useRuntimeHosts, useRuntimeSnapshot } from "../app/session-runtime";
 import { useAccessRequests } from "../activity/use-access-requests";
 import { useWorktreeOverviewPolling, useWorktreeOverviews, type WorktreeInvoke, type WorktreeOverviews } from "./useWorktreeOverviews";
 import {
@@ -595,6 +597,24 @@ function browserCanGoForward(): boolean {
   return historyNavigation()?.canGoForward ?? false;
 }
 
+// Keep inbox updates inside the three consumers. The folder tree and the app shell
+// are stable children even when multiple terminals start or finish together.
+const Activity = createContext<ActivityThreads | null>(null);
+
+function SidebarActivity({ sources, runtimes, onAttentionCount, children }: {
+  sources: Parameters<typeof useActivityThreads>[0] & { hosts: HostSnapshot[] };
+  runtimes?: SessionHubProps["activityRuntimes"];
+  onAttentionCount?: SessionHubProps["onAttentionCount"];
+  children: ReactNode;
+}) {
+  const live = useRuntimeSnapshot();
+  const activity = useActivityThreads(live.connected ? {
+    ...sources, unreadCompleted: live.unread,
+  } : sources, live.connected ? live.states : runtimes);
+  useEffect(() => onAttentionCount?.(activity.attention), [activity.attention, onAttentionCount]);
+  return <Activity.Provider value={activity}>{children}</Activity.Provider>;
+}
+
 export function SessionHub({
   hosts: sourceHosts,
   localUser,
@@ -677,10 +697,24 @@ export function SessionHub({
   onSleepWorktrees,
   onRemoveProject,
 }: SessionHubProps): React.JSX.Element {
-  const hosts = useMemo(() => sourceHosts.map((host) => ({
+  const [menu, setMenu] = useState<ContextMenu>();
+  const [workSubMode, setWorkSubMode] = useState<"projects" | "bots">(botActive || autopilotActive ? "bots" : "projects");
+  const [autopilotExpanded, setAutopilotExpanded] = useState(false);
+  const botTitleActive = botActive && !autopilotActive;
+  const [activityOpen, setActivityOpen] = useState(false);
+  const showActivity = activeMode === "work" && activityOpen && sidebarVisible;
+  const showProjects = activeMode === "work" && workSubMode === "projects" && !activityOpen;
+
+  // Only these views use live activity to change folder membership, ordering or menu actions.
+  const settings = projects.sidebarViewSettings;
+  const live = useRuntimeHosts(sourceHosts, sidebarVisible && showProjects &&
+    Boolean(menu || (settings?.sortBy ?? "recent") === "recent" || settings?.hideInactiveDays));
+  const baseHosts = useMemo(() => sourceHosts.map((host) => ({
     ...host, sessions: host.sessions.map(withoutGuessedTurnState),
   })), [sourceHosts]);
+  const hosts = live.connected ? live.hosts : baseHosts;
   const unreadCompletedSessionIds = useMemo(() => {
+    if (live.connected) return live.unread;
     if (!sourceUnreadCompleted.size) return sourceUnreadCompleted;
     const unread = new Set(sourceUnreadCompleted);
     for (const host of hosts) {
@@ -689,16 +723,10 @@ export function SessionHub({
       }
     }
     return unread;
-  }, [sourceUnreadCompleted, hosts]);
+  }, [sourceUnreadCompleted, hosts, live.connected, live.unread]);
   const t = copy[language];
   const historyBack = useSyncExternalStore(observeHistory, browserCanGoBack, () => false);
   const historyForward = useSyncExternalStore(observeHistory, browserCanGoForward, () => false);
-  const [workSubMode, setWorkSubMode] = useState<"projects" | "bots">(botActive || autopilotActive ? "bots" : "projects");
-  const [autopilotExpanded, setAutopilotExpanded] = useState(false);
-  const botTitleActive = botActive && !autopilotActive;
-  const [activityOpen, setActivityOpen] = useState(false);
-  const showActivity = activeMode === "work" && activityOpen && sidebarVisible;
-  const showProjects = activeMode === "work" && workSubMode === "projects" && !activityOpen;
 
   useLayoutEffect(() => {
     if (activeMode === "chat") setActivityOpen(false);
@@ -804,20 +832,11 @@ export function SessionHub({
   // The bell opens the activity view for terminals, structured chats, and Bot requests.
   const botNeedRows = botNeeds?.rows ?? noNeeds;
   const access = useAccessRequests();
-  const activity = useActivityThreads({
-    hosts, chats: chatList, botRows: botNeedRows, accessRequests: access.requests, unreadCompleted: unreadCompletedSessionIds, notes: terminalNotes,
-    found: foundDirectories, localUser, language, dailyChatNeeds,
-  }, activityRuntimes);
-  const activityThreads = activity.threads;
-  const needsCount = activity.attention;
   const bellRef = useRef<HTMLButtonElement>(null);
   const closeActivity = useCallback((): void => {
     setActivityOpen(false);
     window.setTimeout(() => bellRef.current?.focus({ preventScroll: true }), 0);
   }, []);
-  useEffect(() => {
-    onAttentionCount?.(needsCount);
-  }, [needsCount, onAttentionCount]);
 
   // What the main area shows, and the session a task on the board points at.
   const viewTarget = focusedPaneId ?? selectedSessionId;
@@ -935,7 +954,6 @@ export function SessionHub({
     if (!open) setClosedKeys((current) => current.has(key) ? new Set([...current].filter((candidate) => candidate !== key)) : current);
   };
 
-  const [menu, setMenu] = useState<ContextMenu>();
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const addMenuId = useId();
   const addBtnRef = useRef<HTMLButtonElement>(null);
@@ -961,22 +979,13 @@ export function SessionHub({
     const outside = (event: Event): void => {
       if (event.target instanceof Node && !button.contains(event.target) && !panel.contains(event.target)) setAddMenuOpen(false);
     };
-    const escape = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape" || event.isComposing) return;
-      event.preventDefault();
-      event.stopPropagation();
-      setAddMenuOpen(false);
-      button.focus({ preventScroll: true });
-    };
     position();
-    panel.querySelector("button")?.focus({ preventScroll: true });
     const listeners = new window.AbortController();
     const capture = { capture: true, signal: listeners.signal };
     window.addEventListener("resize", position, capture);
     window.addEventListener("scroll", position, capture);
     window.addEventListener("pointerdown", outside, capture);
     window.addEventListener("focusin", outside, capture);
-    window.addEventListener("keydown", escape, capture);
     window.addEventListener("blur", () => setAddMenuOpen(false), { signal: listeners.signal });
     return () => listeners.abort();
   }, [addMenuOpen]);
@@ -987,20 +996,11 @@ export function SessionHub({
       if (target?.closest?.(".sidebar-menu")) return;
       setMenu(undefined);
     };
-    const closeOnEscape = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape") return;
-      if (document.querySelector(".sidebar-menu--submenu")) return;
-      // The context menu takes this Esc; the board under it stays.
-      event.preventDefault();
-      setMenu(undefined);
-    };
     const closeOnBlur = (): void => setMenu(undefined);
     window.addEventListener("pointerdown", close, true);
-    window.addEventListener("keydown", closeOnEscape, true);
     window.addEventListener("blur", closeOnBlur);
     return () => {
       window.removeEventListener("pointerdown", close, true);
-      window.removeEventListener("keydown", closeOnEscape, true);
       window.removeEventListener("blur", closeOnBlur);
     };
   }, [menu, sidebarVisible]);
@@ -1884,12 +1884,30 @@ export function SessionHub({
     );
   })();
 
+  useFocusScope(addMenuRef, {
+    kind: "menu", enabled: sessionsVisible && addMenuOpen, initialFocus: "first",
+    returnFocus: addBtnRef, onEscape: () => setAddMenuOpen(false),
+  });
+  useFocusScope(contextMenuRef, {
+    kind: "menu", enabled: Boolean(sessionsVisible && menu && menuContent),
+    initialFocus: "first", focusKey: menu && `${menu.kind}:${menu.id}`,
+    onEscape: () => setMenu(undefined),
+  });
+
   const filteredHosts = filteredHostIds?.map((id) => hostById.get(id)?.host.displayName ?? id) ?? [];
   const projectsTitle = filteredHosts.length
     ? `${t.workspaces} · ${filteredHosts[0]}${filteredHosts.length > 1 ? ` +${filteredHosts.length - 1}` : ""}`
     : t.workspaces;
 
   return (
+    <SidebarActivity
+      sources={{
+        hosts: baseHosts, chats: chatList, botRows: botNeedRows, accessRequests: access.requests,
+        unreadCompleted: unreadCompletedSessionIds, notes: terminalNotes, found: foundDirectories, localUser, language, dailyChatNeeds,
+      }}
+      runtimes={activityRuntimes}
+      onAttentionCount={onAttentionCount}
+    >
     <section className="session-hub" aria-label={t.sidebar}>
       <header className="session-hub__header">
         <div className="session-hub__titlebar">
@@ -1951,20 +1969,21 @@ export function SessionHub({
               onClick={() => onChangeAppMode?.("work")}
             >
               <WorkModeIcon size={14} />
-              {activeMode === "chat" && (workAttentionBadge ?? needsCount > 0)
-                ? <span className="mode-switch-pill__badge" aria-hidden="true" /> : null}
+              {activeMode === "chat" && <Activity.Consumer>{(activity) =>
+                (workAttentionBadge ?? Boolean(activity?.attention))
+                  ? <span className="mode-switch-pill__badge" aria-hidden="true" /> : null}</Activity.Consumer>}
             </button>
           </div>
         </div>
       </header>
 
       {showActivity ? (
-        <ActivityPanel
+        <Activity.Consumer>{(activity) => activity && <ActivityPanel
           language={language}
-          threads={activityThreads}
+          threads={activity.threads}
           prefs={activity.state.prefs}
           hosts={hosts}
-          attention={needsCount}
+          attention={activity.attention}
           selectedKey={chats?.activeId ? `chat:${chats.activeId}` : botActive || !viewTarget ? undefined : `session:${viewTarget}`}
           onClose={closeActivity}
           onAcknowledgeSession={onAcknowledgeSession}
@@ -1984,7 +2003,7 @@ export function SessionHub({
           onOpenAccessSettings={() => onOpenSettings("connectors")}
           onOpenAiSummarySettings={() => onOpenSettings("models")}
           onAccessChanged={access.refresh}
-        />
+        />}</Activity.Consumer>
       ) : (
         <div className={`session-hub__list${showProjects ? " session-hub__list--projects" : ""}`} key={activeMode === "chat" ? "chat" : workSubMode} ref={scrollRef}>
           {activeMode === "chat" ? (
@@ -2139,37 +2158,42 @@ export function SessionHub({
                       })}
                     />
                   ) : null}
-                  <span className="sidebar-popover-anchor">
-                    <button
-                      ref={bellRef}
-                      data-no-tooltip={needsCount > 0 ? "true" : undefined}
-                      type="button"
-                      className="sidebar-icon-button"
-                      aria-label={needsCount ? `${t.openActivity}（${needsCount}）` : t.openActivity}
-                      aria-pressed={activityOpen}
-                      title={needsCount ? undefined : t.attentionHint}
-                      onClick={() => {
-                        setMenu(undefined);
-                        setActivityOpen(true);
-                      }}
-                    >
-                      <InboxIcon size={15} />
-                      {needsCount > 0 ? (
-                        <span className="sidebar-bell-count" aria-hidden="true">{needsCount > 99 ? "99+" : needsCount}</span>
-                      ) : null}
-                    </button>
-                    {sidebarVisible ? <NeedsYouHoverCard language={language} entries={activityThreads
-                      .filter((thread) => !thread.settled && (thread.status === "waiting" || thread.unread || thread.bell))
-                      .map((thread) => ({
-                        key: thread.key,
-                        kind: thread.row?.kind ?? "session" as const,
-                        approval: thread.approval,
-                        status: thread.status,
-                        boardCompletion: thread.row?.boardCompletion,
-                        title: thread.title,
-                        detail: thread.row?.detail ?? thread.detail,
-                      }))} /> : null}
-                  </span>
+                  <Activity.Consumer>{(activity) => {
+                    const { attention: needsCount, threads: activityThreads } = activity!;
+                    return (
+                      <span className="sidebar-popover-anchor">
+                        <button
+                          ref={bellRef}
+                          data-no-tooltip={needsCount > 0 ? "true" : undefined}
+                          type="button"
+                          className="sidebar-icon-button"
+                          aria-label={needsCount ? `${t.openActivity}（${needsCount}）` : t.openActivity}
+                          aria-pressed={activityOpen}
+                          title={needsCount ? undefined : t.attentionHint}
+                          onClick={() => {
+                            setMenu(undefined);
+                            setActivityOpen(true);
+                          }}
+                        >
+                          <InboxIcon size={15} />
+                          {needsCount > 0 ? (
+                            <span className="sidebar-bell-count" aria-hidden="true">{needsCount > 99 ? "99+" : needsCount}</span>
+                          ) : null}
+                        </button>
+                        {sidebarVisible ? <NeedsYouHoverCard language={language} entries={activityThreads
+                          .filter((thread) => !thread.settled && (thread.status === "waiting" || thread.unread || thread.bell))
+                          .map((thread) => ({
+                            key: thread.key,
+                            kind: thread.row?.kind ?? "session" as const,
+                            approval: thread.approval,
+                            status: thread.status,
+                            boardCompletion: thread.row?.boardCompletion,
+                            title: thread.title,
+                            detail: thread.row?.detail ?? thread.detail,
+                          }))} /> : null}
+                      </span>
+                    );
+                  }}</Activity.Consumer>
                   <button
                     ref={addBtnRef}
                     type="button"
@@ -2237,6 +2261,7 @@ export function SessionHub({
           <div
             ref={contextMenuRef}
             data-session-hub-menu=""
+            tabIndex={-1}
             className="sidebar-menu sidebar-menu--context"
             role="menu"
             aria-label={menu.kind === "session" ? t.sessionMenu : menu.kind === "chat" ? t.chatMenu : menu.kind === "directory" ? t.directoryMenu : menu.kind === "worktree" ? t.worktreeMenu : t.folderMenu}
@@ -2323,5 +2348,6 @@ export function SessionHub({
       ) : null}
       {footer}
     </section>
+    </SidebarActivity>
   );
 }

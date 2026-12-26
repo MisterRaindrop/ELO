@@ -102,7 +102,8 @@ struct SettingsConnectionsView: View {
         .listSectionSpacing(14)
         .navigationTitle(lang.t("Connections & Devices", zh: "连接与设备"))
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: store.connectionGeneration) {
+        .task(id: store.isRestoringCache ? nil : store.connectionGeneration) {
+            guard !store.isRestoringCache else { return }
             await discovery.reloadCatalog()
             await discovery.refreshMacSpaceStatus(store: store, force: true)
             await checkInactiveMac()

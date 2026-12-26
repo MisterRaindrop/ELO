@@ -2011,3 +2011,442 @@ fn ephemeral_reconciles_a_lost_reply_and_escalates_owner_kill() {
     assert!(exit["code"].is_null());
     assert_eq!(exit["signal"], libc::SIGHUP);
 }
+
+#[test]
+fn blocked_consumer_receives_every_legacy_paste_chunk_and_both_markers() {
+    const CHUNK: usize = 16 * 1024;
+    let root = sandbox();
+    let daemon = Daemon::start(root.path(), "input-credit", false);
+    let mut ctl = daemon.control("paste");
+    for mib in [2, 4, 8, 16] {
+        let id = format!("paste-{mib}");
+        let command = format!(
+            "stty raw -echo; printf READY; while [ ! -f {id}.go ]; do sleep 0.01; done; exec cat > {id}.bytes"
+        );
+        ctl.ok(
+            "create",
+            json!({"id":id,"cols":80,"rows":12,"command":command,"cwd":daemon.home}),
+        );
+        wait_for(TIMEOUT, || {
+            ctl.ok("screenText", json!({"id":id}))["text"]
+                .as_str()?
+                .contains("READY")
+                .then_some(())
+        });
+        let mut expected = String::from("\x1b[200~");
+        ctl.send(json!({"type":"write","id":"notify_open","payload":{"id":id,"data":expected}}));
+        let count = mib * 1024 * 1024 / CHUNK;
+        for index in 0..count {
+            let data = format!("{index:08}").repeat(CHUNK / 8);
+            if index == count - 1 {
+                // The slave has consumed nothing. A control request behind the
+                // notifications proves that the daemon accepted every byte.
+                let ack = ctl.ok("write", json!({"id":id,"data":""}));
+                assert_eq!(ack["acceptedThrough"], expected.len());
+                assert!(ack["writtenThrough"].as_u64().unwrap() < expected.len() as u64);
+                assert_eq!(ack["flushed"], false);
+                fs::write(daemon.home.join(format!("{id}.go")), []).unwrap();
+            }
+            ctl.send(json!({"type":"write","id":format!("notify_{index}"),"payload":{"id":id,"data":data}}));
+            expected.push_str(&data);
+        }
+        let end = "\x1b[201~";
+        expected.push_str(end);
+        // Only this RPC waits for the physical PTY drain. Its server-side
+        // deadline is 25s, longer than the normal 6s RPC read timeout.
+        ctl.socket
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let ack = ctl.ok("write", json!({"id":id,"data":end,"waitForWrite":true}));
+        ctl.socket
+            .get_ref()
+            .set_read_timeout(Some(TIMEOUT))
+            .unwrap();
+        assert_eq!(ack["accepted"], true);
+        assert_eq!(ack["flushed"], true);
+        assert_eq!(ack["acceptedThrough"], expected.len());
+        assert_eq!(ack["writtenThrough"], expected.len());
+        assert_eq!(ack["availableBytes"], 16 * 1024 * 1024);
+        let path = daemon.home.join(format!("{id}.bytes"));
+        wait_for(TIMEOUT, || {
+            (fs::metadata(&path).ok()?.len() == expected.len() as u64).then_some(())
+        });
+        assert!(
+            fs::read(&path).unwrap() == expected.as_bytes(),
+            "payload changed at {mib} MiB"
+        );
+        ctl.ok("kill", json!({"id":id}));
+    }
+    ctl.ok("shutdown", json!({"killTerminals":true}));
+}
+
+#[test]
+fn stalled_physical_write_does_not_block_other_terminals_on_the_control_connection() {
+    let root = sandbox();
+    let daemon = Daemon::start(root.path(), "input-wait", false);
+    let mut ctl = daemon.control("paste");
+    ctl.ok(
+        "create",
+        json!({"id":"blocked","cols":80,"rows":12,
+        "command":"stty raw -echo; printf READY; exec sleep 30"}),
+    );
+    ctl.ok(
+        "create",
+        json!({"id":"live","cols":80,"rows":12,"command":"exec cat"}),
+    );
+    wait_for(TIMEOUT, || {
+        ctl.ok("screenText", json!({"id":"blocked"}))["text"]
+            .as_str()?
+            .contains("READY")
+            .then_some(())
+    });
+    ctl.send(json!({"type":"write","id":"pending","payload":{"id":"blocked","data":"x".repeat(512 * 1024),"waitForWrite":true}}));
+    for index in 1..32 {
+        ctl.send(json!({"type":"write","id":format!("pending-{index}"),
+            "payload":{"id":"blocked","data":"x","waitForWrite":true}}));
+    }
+    let overflow = ctl.request(
+        "write",
+        json!({"id":"blocked","data":"unsafe","waitForWrite":true}),
+    );
+    assert_eq!(overflow["code"], "EBUSY");
+    let watermark = ctl.ok("write", json!({"id":"blocked","data":""}));
+    assert_eq!(watermark["acceptedThrough"], 512 * 1024 + 31);
+    assert_eq!(ctl.ok("ping", Value::Null)["terminals"], 2);
+    let live = ctl.ok(
+        "write",
+        json!({"id":"live","data":"responsive\n","waitForWrite":true}),
+    );
+    assert_eq!(live["flushed"], true);
+    wait_for(TIMEOUT, || {
+        ctl.ok("screenText", json!({"id":"live"}))["text"]
+            .as_str()?
+            .contains("responsive")
+            .then_some(())
+    });
+    ctl.send(json!({"type":"kill","id":"stop","payload":{"id":"blocked"}}));
+    let replies = (0..33).map(|_| ctl.read()).collect::<Vec<_>>();
+    let receipts = replies
+        .iter()
+        .filter(|r| r["id"] != "stop")
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 32);
+    for (i, reply) in receipts.iter().enumerate().skip(1) {
+        assert_eq!(reply["id"], format!("pending-{i}"));
+    }
+    let receipt = &receipts[0]["payload"];
+    assert_eq!(receipt["accepted"], true);
+    assert_eq!(receipt["flushed"], false);
+    assert_eq!(receipt["writtenThrough"], 0);
+    ctl.ok("shutdown", json!({"killTerminals":true}));
+}
+
+#[test]
+fn ready_and_cached_viewport_do_not_wait_for_history_replay() {
+    let root = sandbox();
+    let mut first = Daemon::start(root.path(), "seed", false);
+    let mut seed = first.control("seed");
+    let id = "preview";
+    seed.ok(
+        "create",
+        json!({
+            "id":id,"cols":80,"rows":3,
+            "command":"printf 'OLD_HEAD\\n2\\n3\\n4\\nLATEST_TAIL'; exec /bin/sleep 30"
+        }),
+    );
+    wait_for(TIMEOUT, || {
+        seed.ok("snapshot", json!({"id":id}))["snapshotAnsi"]
+            .as_str()?
+            .contains("LATEST_TAIL")
+            .then_some(())
+    });
+    seed.ok("shutdown", Value::Null);
+    assert!(first.child.exited().success());
+    let history = first.runtime.join("history");
+    let dir = history.join(id);
+    assert!(dir.join("viewport.json").is_file());
+    // Occupy both restore workers in a blocking open. Real metadata and a
+    // disk-backed preview for the third session must already be queryable.
+    let mut gates = Vec::new();
+    for index in 0..2 {
+        let gate = history.join(format!("gate-{index}"));
+        fs::DirBuilder::new().mode(0o700).create(&gate).unwrap();
+        let mut meta: Value =
+            serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        meta["startedAt"] = json!(format!("000{index}"));
+        meta["terminalIdentity"] = Value::Null;
+        meta["command"] = json!("exec /bin/sleep 30");
+        let path = gate.join("meta.json");
+        fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let fifo = gate.join("checkpoint.json");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path is a live, nul-terminated string in our private directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        gates.push(fifo);
+    }
+    let conversation = "c5e6276a-6d40-421d-aca4-601d5d25b89b";
+    let record = first.home.join(".moshi/state/moshi-preview.resume.json");
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    fs::write(&record, json!({"version":2,"agent":"codex","pid":123,"running":true,
+        "session":{"id":conversation},"launch":{"agent":"codex","args":[],"env":{"PRIVATE":"secret"}}}).to_string()).unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = root.path().to_owned();
+    std::thread::spawn(move || {
+        let _ = tx.send(Daemon::start(&path, "cold", true));
+    });
+    let mut daemon = rx
+        .recv_timeout(TIMEOUT)
+        .expect("READY blocked behind replay");
+    let mut control = daemon.control("inspect");
+    assert_eq!(control.ok("ping", Value::Null)["restoring"], 3);
+    let list = control.ok("list", Value::Null);
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    let info = control.ok("info", json!({"id":id}));
+    assert_eq!(info["restoring"], true);
+    assert_eq!(info["daemon"]["generation"], 1);
+    let preview = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == id)
+        .unwrap();
+    assert_eq!(preview["daemon"], info["daemon"]);
+    assert_eq!(
+        preview["daemon"]["resume"],
+        json!({
+            "state":"pending", "sessionId":conversation, "agent":"codex"
+        })
+    );
+    assert!(!preview.to_string().contains("secret"));
+    assert!(preview["daemon"].get("agentSession").is_none());
+
+    // Recovery is still gated. Both the unacknowledged paste and a process
+    // query must leave this control connection responsive to other requests.
+    let mut paste = daemon.control("paste");
+    paste.send(json!({"id":"notify_start","type":"write","payload":{"id":id,"data":"prefix"}}));
+    paste.send(json!({"id":"notify_suffix","type":"write","payload":{"id":id,"data":"suffix\r"}}));
+    let start = Instant::now();
+    assert_eq!(
+        paste.request("processInfo", json!({"id":id}))["code"],
+        "EBUSY"
+    );
+    assert_eq!(paste.ok("ping", Value::Null)["restoring"], 3);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    // The original 5s wait expires. A rejected notification has no reply:
+    // the daemon must close the connection and discard the entire suffix.
+    let mut byte = [0];
+    assert_eq!(paste.socket.read(&mut byte).unwrap(), 0);
+    let view = control.ok("snapshot", json!({"id":id,"scrollbackRows":0}));
+    assert_eq!(view["restoring"], true);
+    let ansi = view["snapshotAnsi"].as_str().unwrap();
+    assert!(ansi.contains("LATEST_TAIL") && !ansi.contains("OLD_HEAD"));
+    assert_eq!(
+        control.request("create", json!({"id":id,"cols":80,"rows":3}))["code"],
+        "EEXIST"
+    );
+    control
+        .send(json!({"id":"notify_resize","type":"resize","payload":{"id":id,"cols":81,"rows":3}}));
+    control.send(json!({"id":"restore-attach","type":"attach","payload":{"id":id}}));
+    assert_eq!(control.ok("ping", Value::Null)["restoring"], 3);
+    for fifo in gates {
+        let gate = wait_for(TIMEOUT, || {
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+                .ok()
+        });
+        fs::remove_file(&fifo).unwrap();
+        drop(gate);
+    }
+    let reply = control.read();
+    assert_eq!(reply["id"], "restore-attach");
+    let attached = &reply["payload"];
+    assert_eq!(attached["info"]["cols"], 81);
+    assert_eq!(attached["info"]["daemon"]["generation"], 1);
+    assert_eq!(
+        control.ok("write", json!({"id":id,"data":""}))["acceptedThrough"],
+        0
+    );
+    assert!(attached["info"]["pid"].as_u64().unwrap() > 1);
+    assert!(
+        attached["snapshot"]["snapshotAnsi"]
+            .as_str()
+            .unwrap()
+            .contains("OLD_HEAD")
+    );
+    control.ok("shutdown", json!({"killTerminals":true}));
+    assert!(daemon.child.exited().success());
+}
+
+#[test]
+fn output_larger_than_the_old_pending_limit_stays_incremental_before_timer() {
+    use moshi_daemon::history::{
+        self,
+        log::{Record, decode_log},
+    };
+    let root = sandbox();
+    let mut daemon = Daemon::start_with(root.path(), "bytes", false, |cmd| {
+        cmd.args(["--history-flush-ms", "60000"]);
+    });
+    let mut ctl = daemon.control("producer");
+    // Wait for the initial checkpoint before starting the burst. Three MiB
+    // fits the OCKL format but exceeds the old pending-journal cutoff.
+    ctl.ok("create", json!({
+        "id":"output","cols":80,"rows":8,
+        "command":"read start; /bin/dd if=/dev/zero bs=65536 count=48 2>/dev/null; printf 'OUTPUT_FINISHED'; exec /bin/sleep 30"
+    }));
+    let dir = daemon.runtime.join("history/output");
+    let generation = history::read_checkpoint(&dir).unwrap().unwrap().generation;
+    ctl.ok("write", json!({"id":"output","data":"go\r"}));
+    wait_for(Duration::from_secs(15), || {
+        let len = fs::metadata(dir.join("output.log")).ok()?.len();
+        (len > 2 * 1024 * 1024).then_some(())
+    });
+    wait_for(TIMEOUT, || {
+        ctl.ok("snapshot", json!({"id":"output","scrollbackRows":0}))["snapshotAnsi"]
+            .as_str()?
+            .contains("OUTPUT_FINISHED")
+            .then_some(())
+    });
+    ctl.ok("shutdown", Value::Null);
+    assert!(daemon.child.exited().success());
+    assert_eq!(
+        history::read_checkpoint(&dir).unwrap().unwrap().generation,
+        generation
+    );
+    let log = decode_log(&fs::read(dir.join("output.log")).unwrap()).unwrap();
+    assert!(!log.truncated_tail);
+    assert!(log.batches.len() > 1);
+    let output = log
+        .batches
+        .iter()
+        .flat_map(|batch| &batch.records)
+        .filter_map(|record| match record {
+            Record::Output(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert_eq!(output.bytes().filter(|&b| b == 0).count(), 3 * 1024 * 1024);
+    assert_eq!(output.matches("OUTPUT_FINISHED").count(), 1);
+}
+
+#[test]
+fn kill_shutdown_waits_for_restore_cleanup_even_past_the_drain_deadline() {
+    let root = sandbox();
+    let mut first = Daemon::start(root.path(), "before", false);
+    let mut seed = first.control("seed");
+    let ids = ["old-a", "old-b", "old-c"];
+    for id in ids {
+        seed.ok(
+            "create",
+            json!({"id":id,"cols":80,"rows":3,"command":"exec sleep 30"}),
+        );
+    }
+    seed.ok("shutdown", Value::Null);
+    assert!(first.child.exited().success());
+    let history = first.runtime.join("history");
+    let state = first.home.join(".moshi/state");
+    fs::create_dir_all(&state).unwrap();
+    for id in ids {
+        let path = history.join(id).join("checkpoint.json");
+        fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: path is a live C string in our private temp directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        fs::write(state.join(format!("moshi-{id}.resume.json")), b"{}").unwrap();
+    }
+    let mut cold = Daemon::start(root.path(), "cancel", true);
+    let mut ctl = cold.control("cancel");
+    assert_eq!(ctl.ok("ping", Value::Null)["restoring"], 3);
+    // Two workers are blocked in open(), and the third claim is queued.
+    std::thread::sleep(Duration::from_millis(100));
+    ctl.ok("shutdown", json!({"killTerminals":true}));
+    std::thread::sleep(Duration::from_millis(5250));
+    assert!(cold.child.0.try_wait().unwrap().is_none());
+    for id in ids {
+        // Opening the writing end unblocks a worker. The queued claim
+        // cancels before replay and therefore never needs a writer.
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(history.join(id).join("checkpoint.json"));
+    }
+    assert!(cold.child.exited().success());
+    for id in ids {
+        assert!(!history.join(id).exists());
+        assert!(!state.join(format!("moshi-{id}.resume.json")).exists());
+    }
+    let mut next = Daemon::start(root.path(), "after", true);
+    let mut ctl = next.control("reuse");
+    assert_eq!(ctl.ok("list", Value::Null), json!([]));
+    for id in ids {
+        ctl.ok(
+            "create",
+            json!({"id":id,"cols":80,"rows":3,"command":"exec sleep 30"}),
+        );
+    }
+    ctl.ok("shutdown", json!({"killTerminals":true}));
+    assert!(next.child.exited().success());
+}
+
+#[test]
+fn final_viewport_and_closed_precede_reuse_and_old_paste_cannot_cross_generations() {
+    let root = sandbox();
+    let mut daemon = Daemon::start(root.path(), "reuse", false);
+    let mut owner = daemon.control("owner");
+    let (mut stream, _) = daemon.connect("stream", "owner");
+    let mut paste = daemon.control("paste");
+    let (mut legacy, _) = daemon.connect("stream", "paste");
+    let create = json!({"id":"reuse","cols":80,"rows":6,
+        "command":"printf 'ready'; read answer; printf 'final-output'; exit 17"});
+    let old = owner.ok("create", create.clone());
+    stream.event("created", "reuse");
+    wait_for(TIMEOUT, || {
+        owner.ok("screenText", json!({"id":"reuse"}))["text"]
+            .as_str()?
+            .contains("ready")
+            .then_some(())
+    });
+    let view = owner.ok(
+        "attach",
+        json!({"id":"reuse","attachmentId":"v","finalViewport":true,"screenText":true}),
+    );
+    assert!(view["screenText"].as_str().unwrap().contains("ready"));
+    assert!(
+        view["snapshot"]["snapshotAnsi"]
+            .as_str()
+            .unwrap()
+            .contains("ready")
+    );
+    paste.ok("attach", json!({"id":"reuse"}));
+    paste.send(
+        json!({"type":"write","id":"notify_prefix","payload":{"id":"reuse","data":"input\r"}}),
+    );
+    let exit = stream.event("exit", "reuse");
+    assert_eq!(exit["exitCode"], 17);
+    assert!(
+        exit["finalViewport"]["snapshotAnsi"]
+            .as_str()
+            .unwrap()
+            .contains("final-output")
+    );
+    stream.event("closed", "reuse");
+    let new = owner.ok("create", create);
+    assert_ne!(new["daemon"]["lineageId"], old["daemon"]["lineageId"]);
+    assert_eq!(stream.event("created", "reuse")["info"]["pid"], new["pid"]);
+    assert!(legacy.event("exit", "reuse").get("finalViewport").is_none());
+    paste.send(
+        json!({"type":"write","id":"notify_tail","payload":{"id":"reuse","data":"unsafe\r"}}),
+    );
+    assert_eq!(paste.socket.read(&mut [0]).unwrap(), 0);
+    assert_eq!(
+        owner.ok("write", json!({"id":"reuse","data":""}))["acceptedThrough"],
+        0
+    );
+    owner.ok("shutdown", json!({"killTerminals":true}));
+    assert!(daemon.child.exited().success());
+}

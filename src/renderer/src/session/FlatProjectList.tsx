@@ -1,10 +1,18 @@
-import { Fragment, useRef, useState, type DragEvent } from "react";
+import { Fragment, type DragEvent, type MouseEvent, useContext, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Language, SessionRecord } from "../../../shared/contracts";
+import { withTerminalActivity } from "../../../shared/session-turn-state";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
-import { endSessionDrag, startSessionDrag } from "../terminal/session-drag";
+import { SessionRuntimeContext, useSessionActivity } from "../app/session-runtime";
 import { ChevronIcon, FolderIcon, GripDotsIcon, MoreIcon } from "../shell/icons";
+import { endSessionDrag, startSessionDrag } from "../terminal/session-drag";
+import {
+  endSidebarWorktreeDrag, startSidebarProjectDrag, startSidebarWorktreeDrag,
+} from "../workspace-board/sidebar-drag-bridge";
 import type { SidebarFolderView } from "./folders";
-import { type FlatFolder, type FlatSection, type FlatProjectGroup, type FlatProjectItem, isFlatItemSelected } from "./flat-project-groups";
+import {
+  type FlatFolder, type FlatSection, type FlatItemStatus, type FlatProjectGroup, type FlatProjectItem,
+  isFlatItemSelected, isLive, sessionRowStatus,
+} from "./flat-project-groups";
 import "./flat-project-list.css";
 
 /** Default number of recent conversations visible per project before folding older idle rows (aligned with Antigravity Desktop). */
@@ -46,7 +54,189 @@ const statusLabels = {
   "zh-CN": { working: "工作中", waiting: "等待处理", unread: "未读" },
 };
 
+function StatusDot({ status, language }: { status: FlatItemStatus; language: Language }) {
+  return status === "idle" ? null : (
+    <span role="img" className={`elo-status-dot elo-status-dot--${status}`} aria-label={statusLabels[language][status]} />
+  );
+}
+
+function SessionRow({ session, fallback, children }: {
+  session: SessionRecord;
+  fallback: FlatItemStatus;
+  children(session: SessionRecord, status: FlatItemStatus): React.JSX.Element;
+}) {
+  const live = useSessionActivity(session.id);
+  if (!live.state && !live.unread) return children(session, fallback);
+  const current = withTerminalActivity(session, live.state);
+  return children(current, sessionRowStatus(current, live.unread));
+}
+
+// A live session can leave the overflow even when its project stays active.
+// Only that project's mounted rows need to observe the change.
+function createOverflow() {
+  const visible = new Set<FlatProjectItem>();
+  const listeners = new Set<() => void>();
+  let revision = 0;
+  return {
+    visible,
+    get: () => revision,
+    subscribe(notify: () => void) {
+      listeners.add(notify);
+      return () => { listeners.delete(notify); };
+    },
+    update(item: FlatProjectItem, show: boolean) {
+      if (visible.has(item) === show) return;
+      if (show) visible.add(item);
+      else visible.delete(item);
+      revision++;
+      listeners.forEach((notify) => notify());
+    },
+  };
+}
+type Overflow = ReturnType<typeof createOverflow>;
+
+function OverflowRows({ items, overflow, expanded, onToggle, zh, renderRow }: {
+  items: FlatProjectItem[];
+  overflow: Overflow;
+  expanded: boolean;
+  onToggle(): void;
+  zh: boolean;
+  renderRow(item: FlatProjectItem): React.JSX.Element;
+}) {
+  useSyncExternalStore(overflow.subscribe, overflow.get, overflow.get);
+  const hidden = items.length - overflow.visible.size;
+  const rows = expanded ? items : items.filter((item) => overflow.visible.has(item));
+  return <>
+    {rows.map((item) => renderRow(item))}
+    {hidden > 0 && (
+      <button type="button" className="flat-project-group__more" aria-expanded={expanded} onClick={onToggle}>
+        {expanded
+          ? zh ? "⌄ 收起" : "⌄ Show less"
+          : zh ? `▸ 展开其余 ${hidden} 个会话` : `▸ Show ${hidden} more`}
+      </button>
+    )}
+  </>;
+}
+
+// A working → idle change normally affects one row. Repartition only if a project
+// actually crosses the silent/active boundary (including currently folded rows).
+function useProjectActivity({ groups, folders, selectedSessionId, activeChatId, foldIdleGroups,
+  maxVisibleItemsPerGroup: limit = DEFAULT_MAX_VISIBLE_ITEMS_PER_GROUP }: FlatProjectListProps) {
+  const store = useContext(SessionRuntimeContext);
+  const index = useMemo(() => {
+    type Project = { group: FlatProjectGroup; count: number; fold: boolean };
+    const bySession = new Map<string, { project: Project; item: FlatProjectItem; counted: boolean; overflow?: Overflow }>();
+    const active = new Set<FlatProjectGroup>();
+    const overflows = new Map<FlatProjectGroup, Overflow>();
+    let version = store?.version;
+    const activity = (item: FlatProjectItem) => {
+      if (!store || !item.session) return item;
+      const live = store.get(item.id);
+      if (!live.state && !live.unread) return item;
+      const session = withTerminalActivity(item.session, live.state);
+      return { ...item, session, status: sessionRowStatus(session, live.unread) };
+    };
+    const selection = { selectedSessionId, activeChatId };
+    const indexGroup = (group: FlatProjectGroup, fold: boolean) => {
+      const overflow = limit > 0 && group.items.length > limit ? createOverflow() : undefined;
+      if (overflow) overflows.set(group, overflow);
+      if (fold && !store && group.active) active.add(group);
+      if (!overflow && (!fold || !store)) return;
+      const project = { group, count: 0, fold };
+      for (const [i, item] of group.items.entries()) {
+        // Selection and non-terminal status are fixed until the next props change.
+        const selected = isFlatItemSelected(item, selection);
+        const current = selected ? item : activity(item);
+        const show = selected || current.status !== "idle";
+        if (i < limit || show) overflow?.visible.add(item);
+        const counted = show || isLive(current);
+        if (counted) project.count++;
+        const tail = i >= limit ? overflow : undefined;
+        if (store && item.session && !selected && (fold || tail)) {
+          bySession.set(item.id, { project, item, counted, overflow: tail });
+        }
+      }
+      if (fold && store && project.count) active.add(group);
+    };
+    for (const group of groups) indexGroup(group, foldIdleGroups !== false);
+    for (const folder of folders ?? []) for (const group of folder.groups) indexGroup(group, false);
+    let revision = 0;
+    const update = (id: string): boolean => {
+      const entry = bySession.get(id);
+      if (!entry) return false;
+      const current = activity(entry.item);
+      entry.overflow?.update(entry.item, current.status !== "idle");
+      if (!entry.project.fold) return false;
+      const counted = current.status !== "idle" || isLive(current);
+      if (entry.counted === counted) return false;
+      entry.counted = counted;
+      const { project } = entry;
+      project.count += counted ? 1 : -1;
+      if (counted && project.count === 1) active.add(project.group);
+      else if (project.count === 0) active.delete(project.group);
+      else return false;
+      revision++;
+      return true;
+    };
+    return {
+      active, overflows,
+      get: () => revision,
+      subscribe(notify: () => void) {
+        if (!store || !bySession.size) return () => {};
+        // A concurrent render can yield between constructing the index and subscribing.
+        if (version !== store.version) {
+          for (const id of bySession.keys()) update(id);
+          version = store.version;
+        }
+        return store.subscribe((id) => {
+          version = store.version;
+          if (update(id)) notify();
+        });
+      },
+    };
+  }, [store, groups, folders, selectedSessionId, activeChatId, foldIdleGroups, limit]);
+  useSyncExternalStore(index.subscribe, index.get, index.get);
+  return index;
+}
+
+// Chromium focuses a button on secondary mousedown, before contextmenu runs. Keep
+// the original input as the menu's return target, including Control-click on macOS.
+function preserveContextFocus(event: MouseEvent): void {
+  if (event.button === 2 || (event.ctrlKey && event.button === 0)) event.preventDefault();
+}
+
+// Only the branch handle drags a checkout on an occupied row. Its drag must not
+// bubble into the terminal session's separate split-pane drag.
+function workspaceDrag(kind: "worktree" | "project", key: string) {
+  return {
+    draggable: true,
+    onDragStart(event: DragEvent) {
+      event.stopPropagation();
+      if (kind === "project") startSidebarProjectDrag(key, event.dataTransfer);
+      else startSidebarWorktreeDrag({ keys: [key] }, event.dataTransfer);
+    },
+    onDragEnd(event: DragEvent) {
+      event.stopPropagation();
+      endSidebarWorktreeDrag();
+    },
+  };
+}
+
+function rowDrag(item: FlatProjectItem) {
+  if (item.kind === "worktree") return workspaceDrag("worktree", item.id);
+  if (item.kind !== "session" || !item.session) return { draggable: false };
+  return {
+    draggable: true,
+    onDragStart(event: DragEvent) {
+      endSidebarWorktreeDrag();
+      startSessionDrag(event.dataTransfer, item.id);
+    },
+    onDragEnd: endSessionDrag,
+  };
+}
+
 export function FlatProjectList(props: FlatProjectListProps) {
+  const { active, overflows } = useProjectActivity(props);
   const { groups, language, isGroupCollapsed, onToggleGroup, onNewSession } = props;
   const [collapsedKeys, setCollapsedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [expandedItemGroups, setExpandedItemGroups] = useState<ReadonlySet<string>>(() => new Set());
@@ -90,16 +280,25 @@ export function FlatProjectList(props: FlatProjectListProps) {
 
   const menus = { directory: props.onDirectoryMenu, session: props.onSessionMenu, chat: props.onChatMenu, worktree: props.onWorktreeMenu };
   function renderRow(item: FlatProjectItem, showLocation = false) {
+    if (!item.session) return renderButton(item, showLocation, item.status);
+    return <SessionRow key={`session:${item.id}`} session={item.session} fallback={item.status}>
+      {(session, status) => renderButton(item, showLocation, status, session)}
+    </SessionRow>;
+  }
+
+  function renderButton(item: FlatProjectItem, showLocation: boolean, status: FlatItemStatus, session?: SessionRecord) {
     const checkout = item.checkout ?? item.worktree?.entry;
     const hideBranch = props.hideMainCheckout && checkout?.main;
-    const state = item.session && item.status === "idle" ? props.sessionState?.(item.session) : undefined;
+    const state = session && status === "idle" ? props.sessionState?.(session) : undefined;
     const main = checkout?.main && !hideBranch ? (zh ? "主 checkout" : "Main checkout") : undefined;
     const dirty = checkout?.status?.dirty ? (zh ? "有未提交的改动" : "Uncommitted changes") : undefined;
     const location = showLocation ? [hostNames.get(item.hostId), item.directoryPath].filter(Boolean).join(" · ") : undefined;
     const locationLabel = showLocation ? [item.directoryPath.split("/").at(-1), hostNames.get(item.hostId)].filter(Boolean).join(" · ") : undefined;
     const selected = isFlatItemSelected(item, props);
     const openMenu = menus[item.kind];
-    const draggableSession = item.kind === "session" && item.session ? item.session : undefined;
+    const checkoutKey = item.worktree?.key ?? (item.branch ? item.directoryKey : undefined);
+    const branch = item.branch || (checkoutKey && (zh ? "工作树" : "Worktree"));
+    const dragHint = zh ? "拖动工作树到工作区看板" : "Drag worktree to the workspace board";
     return (
       <button
         type="button"
@@ -111,14 +310,9 @@ export function FlatProjectList(props: FlatProjectListProps) {
         aria-current={selected || undefined}
         aria-description={state}
         title={item.tooltip ?? [item.title, location, main, dirty, state].filter(Boolean).join("\n")}
-        draggable={Boolean(draggableSession)}
-        onDragStart={draggableSession ? (event) => {
-          startSessionDrag(event.dataTransfer, draggableSession.id);
-        } : undefined}
-        onDragEnd={draggableSession ? () => {
-          endSessionDrag();
-        } : undefined}
+        {...rowDrag(item)}
         onClick={() => select(item)}
+        onMouseDown={openMenu && preserveContextFocus}
         onContextMenu={(event) => {
           if (!openMenu) return;
           event.preventDefault();
@@ -134,15 +328,15 @@ export function FlatProjectList(props: FlatProjectListProps) {
         <span className="flat-project-row__meta">
           {dirty && <span className="flat-project-row__dirty" role="img" aria-label={dirty} title={dirty} />}
           {main && <span className="flat-project-row__main" title={main} aria-label={main}>{zh ? "主" : "Main"}</span>}
-          {!hideBranch && item.branch && <span className="flat-project-row__branch" title={item.branch}>⎇ {item.branch}</span>}
-          {state && <span className="flat-project-row__state" aria-hidden="true">{state}</span>}
-          {item.status !== "idle" && (
+          {!hideBranch && branch && checkoutKey && (
             <span
-              role="img"
-              className={`elo-status-dot elo-status-dot--${item.status}`}
-              aria-label={statusLabels[language][item.status]}
-            />
+              className="flat-project-row__branch"
+              title={`${branch} · ${dragHint}`}
+              {...workspaceDrag("worktree", checkoutKey)}
+            >⎇ {branch}</span>
           )}
+          {state && <span className="flat-project-row__state" aria-hidden="true">{state}</span>}
+          <StatusDot status={status} language={language} />
         </span>
       </button>
     );
@@ -153,33 +347,12 @@ export function FlatProjectList(props: FlatProjectListProps) {
     const split = Math.max(group.repo.lastIndexOf("/"), group.repo.lastIndexOf("\\"));
     const host = group.isLocal ? "· local" : `☁ ${group.hostName}`;
     const addLabel = zh ? "在这里新建会话" : "New session here";
-    const limit = props.maxVisibleItemsPerGroup ?? DEFAULT_MAX_VISIBLE_ITEMS_PER_GROUP;
-    const overflowExpanded = expandedItemGroups.has(group.key);
-    let visibleItems = group.items;
-    let hiddenCount = 0;
-    let canCollapseOverflow = false;
-    if (Number.isFinite(limit) && limit > 0 && group.items.length > limit) {
-      const compact: FlatProjectItem[] = [];
-      for (let i = 0; i < group.items.length; i += 1) {
-        const item = group.items[i];
-        if (i < limit || isFlatItemSelected(item, props) || item.status !== "idle") {
-          compact.push(item);
-        }
-      }
-      const overflowCount = group.items.length - compact.length;
-      if (overflowCount > 0) {
-        if (overflowExpanded) {
-          canCollapseOverflow = true;
-        } else {
-          visibleItems = compact;
-          hiddenCount = overflowCount;
-        }
-      }
-    }
+    const overflow = overflows.get(group);
     return (
       <div key={group.key} className="flat-project-group">
         <div
           className="flat-project-group__header"
+          onMouseDown={props.onDirectoryMenu && preserveContextFocus}
           onContextMenu={(event) => {
             if (!props.onDirectoryMenu) return;
             event.preventDefault();
@@ -191,6 +364,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
             className="flat-project-group__toggle"
             aria-expanded={!collapsed}
             title={group.directoryPath}
+            {...(group.directoryPath ? workspaceDrag("project", group.directoryKey) : {})}
             onClick={() => toggleGroup(group.key)}
           >
             <span className="flat-project-group__repo" data-tooltip={group.directoryPath}>
@@ -212,19 +386,10 @@ export function FlatProjectList(props: FlatProjectListProps) {
         </div>
         {!collapsed && (
           <div className="flat-project-group__items">
-            {visibleItems.map((item) => renderRow(item))}
-            {(hiddenCount > 0 || canCollapseOverflow) && (
-              <button
-                type="button"
-                className="flat-project-group__more"
-                aria-expanded={canCollapseOverflow}
-                onClick={() => toggleGroupOverflow(group.key)}
-              >
-                {canCollapseOverflow
-                  ? zh ? "⌄ 收起" : "⌄ Show less"
-                  : zh ? `▸ 展开其余 ${hiddenCount} 个会话` : `▸ Show ${hiddenCount} more`}
-              </button>
-            )}
+            {overflow ? <OverflowRows
+              items={group.items} overflow={overflow} expanded={expandedItemGroups.has(group.key)}
+              onToggle={() => toggleGroupOverflow(group.key)} zh={zh} renderRow={renderRow}
+            /> : group.items.map((item) => renderRow(item))}
           </div>
         )}
       </div>
@@ -248,6 +413,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
     return (
       <div
         className="flat-folder__header"
+        onMouseDown={props.onFolderMenu && preserveContextFocus}
         data-drop={machine && drop?.id === machine.id ? drop.edge : undefined}
         onContextMenu={(event) => {
           if (!props.onFolderMenu) return;
@@ -303,13 +469,14 @@ export function FlatProjectList(props: FlatProjectListProps) {
     );
   }
 
-  const hasActive = groups.some((group) => group.active);
+  // When everything is quiet, keep existing rows within reach and fold only empty directories.
+  const hasActive = active.size > 0;
   const byHost = new Map<string, FlatProjectGroup[]>();
   const projectCounts = new Map<string, number>();
   let idleCount = 0;
   for (const group of groups) {
     projectCounts.set(group.hostId, (projectCounts.get(group.hostId) ?? 0) + 1);
-    const idle = props.foldIdleGroups !== false && !group.active && (hasActive || !group.items.length);
+    const idle = props.foldIdleGroups !== false && !active.has(group) && (hasActive || !group.items.length);
     if (idle) {
       idleCount++;
       if (!showIdle) continue;

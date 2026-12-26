@@ -87,6 +87,14 @@ impl AgentsModule {
         Self::default()
     }
 
+    /// The embedding pool must disable redirects for provider credentials.
+    pub fn with_ai_client(factory: impl Fn() -> reqwest::Client + Send + Sync + 'static) -> Self {
+        Self {
+            daily_chat: DailyChat::with_client(factory),
+            ..Self::default()
+        }
+    }
+
     pub fn with_acp_bridge(bridge: Arc<dyn AcpToolBridge>) -> Self {
         Self {
             acp_bridge: Some(bridge),

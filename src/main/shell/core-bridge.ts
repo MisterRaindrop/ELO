@@ -102,6 +102,7 @@ export interface AttachableWebContentsLike {
   postMessage(channel: string, message: unknown, transfer?: unknown[]): void;
   send?(channel: string, ...args: unknown[]): void;
   once?(event: "destroyed", listener: () => void): void;
+  removeListener?(event: "destroyed", listener: () => void): void;
 }
 
 export type AttachableWindowTarget = AttachableWebContentsLike | { webContents: AttachableWebContentsLike };
@@ -287,6 +288,7 @@ function unwrapWebContents(target: AttachableWindowTarget): AttachableWebContent
 interface AttachedWindowEntry {
   webContents: AttachableWebContentsLike;
   port: MainMessagePortLike | null;
+  closePort: () => void;
   detach: () => void;
 }
 
@@ -596,44 +598,44 @@ export class CoreBridge {
     // Replace any existing attachment for the same webContents cleanly.
     this.attachedWindows.get(webContents)?.detach();
 
-    const pair = this.options.createMessageChannel
-      ? this.options.createMessageChannel()
-      : defaultCreateElectronMessageChannel();
-    const port = pair?.port1 ?? null;
     const receive = this.options.onPortMessage;
-
-    let detached = false;
     const onPortMessage = (event: unknown): void => {
-      if (detached || webContents.isDestroyed()) return;
-      const data =
-        event && typeof event === "object" && "data" in event ? (event as { data: unknown }).data : event;
+      if (!entry.port || webContents.isDestroyed()) return;
+      const data = event && typeof event === "object" && "data" in event ? event.data : event;
       receive?.(webContents, data);
     };
-
-    const detach = (): void => {
-      if (detached) return;
-      detached = true;
-      this.attachedWindows.delete(webContents);
-      if (port) {
-        port.removeListener?.("message", onPortMessage);
-        try {
-          port.close?.();
-        } catch {
-          // Ignore already-closed port.
-        }
-      }
+    const closePort = (): void => {
+      const port = entry.port;
+      if (!port) return;
+      entry.port = null;
+      port.removeListener?.("close", closePort);
+      port.removeListener?.("message", onPortMessage);
+      try { port.close?.(); } catch { /* already closed */ }
     };
-
-    if (port && pair) {
-      const acceptsRendererMessages = Boolean(receive && port.on);
-      if (acceptsRendererMessages) port.on?.("message", onPortMessage);
-      port.start?.();
-      webContents.postMessage(CORE_BRIDGE_TRANSPORT_PORT_CHANNEL, { acceptsRendererMessages }, [pair.port2]);
-    }
-
-    const entry: AttachedWindowEntry = { webContents, port, detach };
+    const detach = (): void => {
+      if (this.attachedWindows.get(webContents) !== entry) return;
+      this.attachedWindows.delete(webContents);
+      webContents.removeListener?.("destroyed", detach);
+      closePort();
+    };
+    const entry: AttachedWindowEntry = { webContents, port: null, closePort, detach };
     this.attachedWindows.set(webContents, entry);
     webContents.once?.("destroyed", detach);
+    try {
+      const pair = this.options.createMessageChannel
+        ? this.options.createMessageChannel()
+        : defaultCreateElectronMessageChannel();
+      if (pair) {
+        const port = entry.port = pair.port1;
+        const acceptsRendererMessages = Boolean(receive && port.on);
+        if (acceptsRendererMessages) port.on?.("message", onPortMessage);
+        port.on?.("close", closePort);
+        port.start?.();
+        webContents.postMessage(CORE_BRIDGE_TRANSPORT_PORT_CHANNEL, { acceptsRendererMessages }, [pair.port2]);
+      }
+    } catch {
+      closePort();
+    }
 
     // Only deliver initial lifecycle state when elo-core is active or configured to run.
     // When all domains remain on legacy Node (dormant), pushing "disconnected" would trigger
@@ -761,22 +763,21 @@ export class CoreBridge {
     }
   }
 
-  private sendToEntry(entry: AttachedWindowEntry, channel: string, payload: unknown): void {
-    if (entry.port) {
-      try {
-        entry.port.postMessage({ channel, payload });
-        return;
-      } catch {
-        // Port closed or broken — fall back to webContents.send if available.
-        try {
-          entry.port.close?.();
-        } catch {
-          // ignore
-        }
-        entry.port = null;
-      }
+  /** Only the subscribed document may receive a terminal frame. Never broadcast it. */
+  trySendPort(webContents: AttachableWebContentsLike, channel: string, payload: unknown): boolean {
+    const entry = this.attachedWindows.get(webContents);
+    if (!entry?.port || webContents.isDestroyed()) return false;
+    try {
+      entry.port.postMessage({ channel, payload });
+      return true;
+    } catch {
+      entry.closePort();
+      return false;
     }
-    if (!entry.webContents.isDestroyed()) {
+  }
+
+  private sendToEntry(entry: AttachedWindowEntry, channel: string, payload: unknown): void {
+    if (!this.trySendPort(entry.webContents, channel, payload) && !entry.webContents.isDestroyed()) {
       entry.webContents.send?.(channel, payload);
     }
   }

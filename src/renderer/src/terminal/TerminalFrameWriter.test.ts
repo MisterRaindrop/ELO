@@ -89,7 +89,7 @@ describe("TerminalFrameWriter", () => {
 
   it("replays a sliced snapshot on its source grid and finishes it before live output or a later epoch", () => {
     const t = fixture();
-    const replay = { before: vi.fn(), after: vi.fn() };
+    const replay = { before: vi.fn(), progress: vi.fn(), after: vi.fn() };
     const snapshot = "s".repeat(50_000);
     t.send("old");
     t.writer.enqueue({ connectionId: "a", data: snapshot, ack: { chars: 123, epoch: 2 } }, replay);
@@ -99,11 +99,30 @@ describe("TerminalFrameWriter", () => {
     t.tick();
     expect(replay.before).toHaveBeenCalledOnce();
     expect(replay.after).not.toHaveBeenCalled();
+    expect(replay.progress).not.toHaveBeenCalled();
     while (t.parsed.length) { t.parsed.shift()!(); t.tick(); }
     expect(t.writes.join("")).toBe("old" + snapshot + "live");
     expect(t.writes.at(-1)).toBe("live");
     expect(replay.after.mock.calls).toEqual([[true]]);
+    expect(replay.progress).toHaveBeenCalledTimes(t.writes.length - 3); // old, final slice, live
     expect(t.ack.mock.calls).toEqual([["a", 3, 1], ["a", 123, 2], ["a", 4, 3]]);
+  });
+
+  it.each(["flush", "dispose"] as const)("returns only the remaining reset credit on %s after a partial ACK", (action) => {
+    const t = fixture();
+    const replay = { before: vi.fn(), after: vi.fn() };
+    t.writer.enqueue({ connectionId: "a", data: "s".repeat(160_000), reset: true, ack: { chars: 10_000, epoch: 4 } }, replay);
+    t.advance(2_500);
+    t.tick(6);
+    expect(t.ack).not.toHaveBeenCalled();
+    t.parsed.shift()!();
+    expect(t.ack.mock.calls).toEqual([["a", 128, 4]]);
+    t.advance(2_500);
+    t.tick(6);
+    t.writer[action]();
+    for (const done of t.parsed.splice(0)) done();
+    expect(t.ack.mock.calls).toEqual([["a", 128, 4], ["a", 128, 4], ["a", 9_744, 4]]);
+    expect(replay.after).toHaveBeenCalledExactlyOnceWith(action === "flush");
   });
 
   it("drains in order when rAF is suspended and resumes scheduling after the last background parse", () => {
@@ -136,5 +155,101 @@ describe("TerminalFrameWriter", () => {
     expect(t.writes).toHaveLength(1);
     expect(t.frames.size).toBe(0);
     expect(t.ack.mock.calls).toEqual([["a", 40_000, 1], ["a", 4, 3]]);
+  });
+});
+
+describe("window terminal frame budget", () => {
+  it("shares one RAF and one parser budget across eight busy panes and samples focus at dispatch", () => {
+    const t = fixture();
+    const order: number[] = [];
+    const sizes: number[] = [];
+    let focused = 0;
+    const writers = Array.from({ length: 8 }, (_, index) => new TerminalFrameWriter((text, done) => {
+      order.push(index);
+      sizes.push(text.length);
+      done(); // Even a synchronous xterm must not take two slices per frame.
+    }, t.ack, () => index === focused ? "focused" : index === 7 ? "background" : "visible"));
+    for (const [index, writer] of writers.entries()) {
+      writer.enqueue({ connectionId: String(index), data: "a".repeat(250_000) });
+    }
+    expect(t.frames.size).toBe(1);
+    focused = 6;
+    t.tick();
+    expect(order).toEqual([6, 0]);
+    expect(sizes).toEqual([16_384, 16_384]);
+    for (let i = 0; i < 8; i++) {
+      expect(t.frames.size).toBe(1);
+      const before = sizes.length;
+      t.tick();
+      expect(sizes.slice(before).reduce((sum, size) => sum + size, 0)).toBeLessThanOrEqual(32_768);
+    }
+    expect(new Set(order).size).toBe(8);
+    for (const writer of writers) writer.dispose();
+    expect(t.frames.size).toBe(0);
+  });
+
+  it("charges slow synchronous work and late-frame slices once across panes", () => {
+    const t = fixture();
+    const sizes: number[] = [];
+    const writers = Array.from({ length: 8 }, () => new TerminalFrameWriter((text, done) => {
+      sizes.push(text.length);
+      t.advance(3);
+      done();
+    }, t.ack));
+    for (const writer of writers) writer.enqueue({ connectionId: "c", data: "x".repeat(8_000) });
+    t.tick();
+    expect(sizes).toEqual([8_000]);
+    t.tick(6);
+    expect(sizes).toEqual([8_000, 2_048]);
+    for (const writer of writers) writer.dispose();
+  });
+
+  it("limits the idle echo bypass to one focused pane, ahead of snapshots and hidden work", () => {
+    const t = fixture();
+    const order: string[] = [];
+    const writer = (pane: "focused" | "visible" | "background") =>
+      new TerminalFrameWriter((text, done) => { order.push(text); done(); }, t.ack, () => pane);
+    writer("background").enqueue({ connectionId: "a", data: "hidden" });
+    writer("focused").enqueue({ connectionId: "b", data: "replay" }, { before() {}, after() {} });
+    writer("visible").enqueue({ connectionId: "c", data: "visible" });
+    writer("focused").enqueue({ connectionId: "d", data: "echo" });
+    writer("focused").enqueue({ connectionId: "e", data: "echo2" });
+    expect(order).toEqual(["echo"]);
+    t.tick();
+    expect(order).toEqual(["echo", "echo2", "visible", "replay", "hidden"]);
+    expect(t.frames.size).toBe(0);
+  });
+});
+
+describe("write failures", () => {
+  it("releases credit for a rejected write without reporting parse success", () => {
+    const t = fixture();
+    const result = vi.fn();
+    const writer = new TerminalFrameWriter(() => { throw new Error("watermark"); }, t.ack);
+    writer.enqueue({ connectionId: "a", data: "hello", ack: { chars: 5, epoch: 3 } }, undefined, result);
+    expect(t.ack.mock.calls).toEqual([["a", 5, 3]]);
+    expect(result.mock.calls).toEqual([[false]]);
+    writer.dispose();
+    expect(t.ack).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a failed slice failed through the final parse, including a partial coalesced packet", () => {
+    const t = fixture();
+    const results = [vi.fn(), vi.fn(), vi.fn()];
+    const after = vi.fn();
+    let writes = 0;
+    const writer = new TerminalFrameWriter((_, done) => {
+      if ([1, 3].includes(++writes)) throw new Error("parser full");
+      done();
+    }, t.ack);
+    const data = "a".repeat(20_000);
+    writer.enqueue({ connectionId: "a", data: "x".repeat(600), ack: { chars: 600, epoch: 1 } }, undefined, results[0]);
+    writer.enqueue({ connectionId: "a", data, ack: { chars: data.length, epoch: 1 } }, undefined, results[1]);
+    writer.enqueue({ connectionId: "a", data: data.repeat(2), reset: true, ack: { chars: 42, epoch: 2 } },
+      { before() {}, after }, results[2]);
+    for (let i = 0; i < 6; i++) t.tick();
+    expect(t.ack.mock.calls).toEqual([["a", 600, 1], ["a", 20_000, 1], ["a", 42, 2]]);
+    for (const result of results) expect(result.mock.calls).toEqual([[false]]);
+    expect(after.mock.calls).toEqual([[false]]);
   });
 });

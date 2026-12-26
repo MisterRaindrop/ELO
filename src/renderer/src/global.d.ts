@@ -31,6 +31,8 @@ interface MoshiBridge {
   onGeminiLivePort?(listener: (payload: { sessionId: string; port: MessagePort }) => void): () => void;
   onVoiceCompanionChanged?(listener: (state: import("../../shared/voice-companion").VoiceCompanionState) => void): () => void;
   onVoiceCompanionOpenSettings?(listener: () => void): () => void;
+  autopilotRunStates?(): Promise<Pick<import("../../shared/autopilot-contracts").AutopilotRun, "state" | "unread">[]>;
+  botConversationNames?(): Promise<{ id: string; name: string }[]>;
   onAutopilotChanged(listener: (event: AutopilotChangedEvent) => void): () => void;
   onAutopilotFocus?(listener: (runId: string) => void): () => void;
   onAutopilotBrowserCommand?(listener: (command: AutopilotBrowserCommand) => void): () => void;
@@ -69,6 +71,7 @@ interface MoshiBridge {
   invoke<T = unknown>(channel: string, payload?: unknown): Promise<T>;
   send(channel: string, payload?: unknown): void;
   onSnapshotChanged(listener: (snapshot: unknown) => void): () => void;
+  getStreamTransportStats?(): import("../../preload/message-channel-bridge").CoreTransportStats;
   onTerminalData(listener: (chunk: TerminalChunk) => void): () => void;
   onTerminalExit(listener: TerminalExitListener): () => void;
   onTerminalShellEvent(listener: (event: import("../../shared/contracts").TerminalShellEvent) => void): () => void;

@@ -28,7 +28,9 @@ import MoshiCore
         guard let id = sessionID, let mac = fingerprint else { return }
         // A Bot task's card opens its chat, only for the Mac it came from.
         if c.host == "bot" {
-            if (try? MacCredentials.load())?.fingerprint == mac { BotMonitor.shared.requestedConversationID = id }
+            Task {
+                if (try? await MacCredentials.shared.load())?.fingerprint == mac { BotMonitor.shared.requestedConversationID = id }
+            }
             return
         }
         SessionActivity.expectedHostID = nil
@@ -119,23 +121,23 @@ import MoshiCore
 
     static func respond(_ info: [String: String], action: String, text: String) async {
         if let conversationID = info["botConversationID"] {
-            if let mac = info["macFingerprint"], !mac.isEmpty {
-                guard let credentials = try? MacCredentials.load(), credentials.fingerprint == mac else { return }
-            }
+            let mac = info["macFingerprint"]
             // A button pressed on the notification is answered in place; only a tap opens the chat.
             switch action {
             case "approve", "deny":
                 guard let executionID = info["executionID"], let approvalID = info["approvalID"] else { return }
-                await OutsideActions.answer(executionID: executionID, approvalID: approvalID, approve: action == "approve")
+                await OutsideActions.answer(executionID: executionID, approvalID: approvalID,
+                                            approve: action == "approve", macFingerprint: mac)
             case "reply":
-                await OutsideActions.reply(conversationID: conversationID, text: text)
+                await OutsideActions.reply(conversationID: conversationID, text: text, macFingerprint: mac)
             default:
+                guard await OutsideActions.notificationStore(for: mac) != nil else { return }
                 BotMonitor.shared.requestedConversationID = conversationID
             }
             return
         }
         guard let id = info["sessionID"], let hostID = info["hostID"], let mac = info["macFingerprint"],
-              let credentials = try? MacCredentials.load(), credentials.fingerprint == mac else { return }
+              let credentials = try? await MacCredentials.shared.load(), credentials.fingerprint == mac else { return }
         // The registration only targets this Mac; routing still validates the
         // selected host/session against its current snapshot before opening.
         SessionNavigation.shared.requestedUplinkNodeID = nil
@@ -195,13 +197,82 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
     var now: () -> ContinuousClock.Instant = { .now }
 }
 
+/// Revocation is per paired device. Persist only the opaque pairing keys so a
+/// restart can resume removal when the corresponding client reconnects.
+@MainActor final class SessionNotificationRevocations {
+    private static let defaultsKey = "Moshi.pendingNotificationRemovals"
+    private let defaults: UserDefaults
+    private let remove: @MainActor (MacClient) async throws -> Void
+    private let delays: [Duration]
+    private(set) var pending: Set<String>
+    private var clients: [String: MacClient] = [:]
+    private var active: Set<String> = []
+    private var repeatAfterActive: Set<String> = []
+    private var delayed: [String: Task<Void, Never>] = [:]
+
+    init(defaults: UserDefaults = .standard, delays: [Duration] = [.seconds(2), .seconds(8), .seconds(30)],
+         remove: @escaping @MainActor (MacClient) async throws -> Void = {
+             let response = try await $0.mobileFeature(.notificationRemove)
+             guard response["removed"].bool || response["ok"].bool else { throw MacError.invalidResponse }
+         }) {
+        self.defaults = defaults
+        self.delays = delays
+        self.remove = remove
+        pending = Set(defaults.stringArray(forKey: Self.defaultsKey) ?? [])
+    }
+
+    func enqueue(_ client: MacClient) {
+        guard !client.isUplink else { return }
+        let key = client.pairingCacheKey
+        clients[key] = client
+        if pending.insert(key).inserted { defaults.set(pending.sorted(), forKey: Self.defaultsKey) }
+        // A register response arriving during a removal requires another
+        // removal even if the older one subsequently succeeds.
+        if active.contains(key) { repeatAfterActive.insert(key) }
+    }
+
+    func retry(using client: MacClient?) async {
+        if let client, !client.isUplink, pending.contains(client.pairingCacheKey) {
+            clients[client.pairingCacheKey] = client
+        }
+        for key in Array(clients.keys) { await attempt(key, index: 0) }
+    }
+
+    private func attempt(_ key: String, index: Int) async {
+        guard let client = clients[key], active.insert(key).inserted else { return }
+        delayed.removeValue(forKey: key)?.cancel()
+        let removed: Bool
+        do {
+            try await remove(client)
+            removed = true
+        } catch { removed = false }
+        active.remove(key)
+        if repeatAfterActive.remove(key) != nil {
+            await attempt(key, index: 0)
+        } else if removed {
+            clients[key] = nil
+            pending.remove(key)
+            defaults.set(pending.sorted(), forKey: Self.defaultsKey)
+        } else if delays.indices.contains(index) {
+            let delay = delays[index]
+            delayed[key] = Task { [weak self] in
+                do { try await Task.sleep(for: delay) } catch { return }
+                self?.delayed[key] = nil
+                await self?.attempt(key, index: index + 1)
+            }
+        }
+    }
+}
+
 @Observable @MainActor final class SessionActivity {
     static let shared = SessionActivity()
     static var expectedHostID: String?
     private let system: SessionActivitySystem
+    let revocations: SessionNotificationRevocations
 
-    init(system: SessionActivitySystem = .init()) {
+    init(system: SessionActivitySystem = .init(), revocations: SessionNotificationRevocations = .init()) {
         self.system = system
+        self.revocations = revocations
     }
 
     var status: String?
@@ -211,11 +282,12 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
     private var currentSession: String?
     private var requestedAPNsToken = false
     private var registrationClient: MacClient?
+    @ObservationIgnored private var registrationGeneration = UUID()
     private var busy = false
     private var needsUpdate = false
     private var enabled = false
     @ObservationIgnored private var waitingApprovalSessionIDs: Set<String> = []
-    @ObservationIgnored private var lastSpotlightRequest: (fingerprint: Int, at: ContinuousClock.Instant)?
+    @ObservationIgnored private var pushSupport: (generation: UUID, configured: Bool, expires: ContinuousClock.Instant)?
     @ObservationIgnored private var completion = SessionActivityCompletion()
     @ObservationIgnored private var completionTask: Task<Void, Never>?
     /// The Agent's closing words per finished turn, read once from its record.
@@ -223,21 +295,22 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
     /// While the Agent works: when it started and what it last said.
     private var workingSince: [String: Date] = [:]
     private var liveWords: [String: (text: String, at: Date)] = [:]
-    func disable() async {
+    func disable(client: MacClient? = nil) async {
         enabled = false
+        pushSupport = nil
         resetCompletion()
         resetRegistrations()
         currentSession = nil; requestedAPNsToken = false
-        if let client = registrationClient {
-            do {
-                _ = try await client.mobileFeature(.notificationRemove)
-                registrationClient = nil
-            } catch { /* Retry revocation on the next foreground refresh. */ }
-        }
+        let registeredClient = registrationClient
+        registrationClient = nil
+        if let registeredClient { revocations.enqueue(registeredClient) }
+        if let client { revocations.enqueue(client) }
         for activity in system.cards() { await activity.endImmediately() }
+        if registeredClient != nil || client != nil { await revocations.retry(using: client) }
     }
 
     private func resetRegistrations() {
+        registrationGeneration = UUID()
         for task in tokenTasks.values { task.cancel() }
         tokenTasks.removeAll()
         registered.removeAll()
@@ -260,16 +333,15 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
                 Task { await update(store) }
             }
         }
-        let snapshot = store.snapshot
-        let topology = store.topology
-        let sessions = snapshot.sessions
+        let generation = store.connectionGeneration
+        let sessions = store.sessions
         let waiting = Set(sessions.lazy.filter { AgentActivity($0.state) == .waiting }.map(\.id))
         if !waiting.isSubset(of: waitingApprovalSessionIDs) {
             MoshiHaptics.play(.approvalArrived)
         }
         waitingApprovalSessionIDs = waiting
-        indexForSpotlight(sessions, topology: topology)
         await NotificationDismissalLedger.shared.reconcileWithSystem(sessions: sessions)
+        guard generation == store.connectionGeneration else { return }
         guard enabled, let client = store.macClient else {
             await disable()
             return
@@ -331,7 +403,10 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
             }
             detail = liveWords[id].flatMap { $0.text.isEmpty ? nil : $0.text }
         }
-        let task = store.snapshot.tasks.first { $0.sessionID == id }
+        guard generation == store.connectionGeneration, enabled, currentSession == id,
+              let topology = await store.topology(for: store.topologyRevision),
+              generation == store.connectionGeneration else { return }
+        let task = store.workTasks.first { $0.sessionID == id }
         let hostName = store.host(session.hostID)?.name
         let dirName = (session.directory as NSString).lastPathComponent
         let worktreeBranch = topology.sessionsByID[id]?.worktree?.branch
@@ -357,9 +432,15 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
                 configured = false
                 status = "已连接 Linux 直连节点（实时状态更新由中继推送唤醒提供）"
             } else {
-                let support = try await client.mobileFeature(.notificationStatus)
-                guard !needsUpdate, enabled, store.macClient?.credentials.fingerprint == client.credentials.fingerprint else { return }
-                configured = support["configured"].bool
+                if let cache = pushSupport, cache.generation == generation, cache.expires > system.now() {
+                    configured = cache.configured
+                } else {
+                    let support = try await client.mobileFeature(.notificationStatus)
+                    guard enabled, generation == store.connectionGeneration else { return }
+                    configured = support["configured"].bool
+                    pushSupport = (generation, configured, system.now().advanced(by: .seconds(60)))
+                }
+                guard !needsUpdate, enabled, generation == store.connectionGeneration else { return }
                 status = configured ? "锁屏由 Mac 更新" : "前台更新已开启；Mac 尚未配置 APNs，后台状态会标记过期"
             }
             let cards = system.cards()
@@ -408,26 +489,6 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
             if configured, let token = system.alertToken() { try await register(token, kind: "alert", session: session, client: client) }
         } catch { status = error.localizedDescription }
     }
-    private func indexForSpotlight(_ sessions: [TerminalSession], topology: WorkspaceTopology) {
-        let workspaces = topology.worktreesByID.values.sorted { $0.id < $1.id }
-        let sessions = sessions.sorted { $0.id < $1.id }
-        var hasher = Hasher()
-        for session in sessions {
-            hasher.combine(session.id)
-            hasher.combine(session.hostID)
-            hasher.combine(session.name)
-            hasher.combine(session.directory)
-            hasher.combine(session.agentType)
-        }
-        hasher.combine(workspaces)
-        let fingerprint = hasher.finalize()
-        let now = ContinuousClock.now
-        // Let the indexer retry failed system writes even when the snapshot stays the same.
-        if let lastSpotlightRequest, lastSpotlightRequest.fingerprint == fingerprint,
-           lastSpotlightRequest.at.duration(to: now) < .seconds(60) { return }
-        lastSpotlightRequest = (fingerprint, now)
-        MoshiSpotlightIndexer.index(sessions: sessions, workspaces: workspaces)
-    }
     /// The permission the Agent waits for, as the home page's attention card words it,
     /// and the request itself when the Mac can answer it by pressing a verified key.
     private static func pendingAsk(_ store: WorkspaceStore, _ session: TerminalSession) async -> (text: String?, approval: ActivityApproval?) {
@@ -452,6 +513,8 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
         let key = "\(client.credentials.deviceID):\(session.id):\(kind):\(token)"
         guard !registered.contains(key) else { return }
         guard enabled, currentSession == session.id, currentMac == client.credentials.fingerprint else { return }
+        guard !revocations.pending.contains(client.pairingCacheKey) else { return }
+        let generation = registrationGeneration
         registrationClient = client
         #if DEBUG
         let sandbox = true
@@ -460,9 +523,11 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
         #endif
         _ = try await client.mobileFeature(.notificationRegister, input: ["bundle": .string(Bundle.main.bundleIdentifier ?? ""),
             "sandbox": .bool(sandbox), "hostID": .string(session.hostID), "sessionID": .string(session.id), "kind": .string(kind), "token": .string(token)])
-        guard enabled, !Task.isCancelled, currentSession == session.id, currentMac == client.credentials.fingerprint else {
-            _ = try? await client.mobileFeature(.notificationRemove)
+        guard generation == registrationGeneration, enabled, !Task.isCancelled,
+              currentSession == session.id, currentMac == client.credentials.fingerprint else {
+            revocations.enqueue(client)
             registered = []
+            await revocations.retry(using: client)
             return
         }
         registered.insert(key)
@@ -478,6 +543,7 @@ struct SessionNotificationSettings: View {
             Section {
                 // The label stays a single line of text: UI tests find this switch by that exact label.
                 Toggle(isOn: Binding(get: { store.preferences.liveActivityEnabled == true }, set: { enabled in
+                    let client = store.macClient
                     store.preferences.liveActivityEnabled = enabled
                     Task {
                         if enabled {
@@ -486,8 +552,7 @@ struct SessionNotificationSettings: View {
                                 UIApplication.shared.registerForRemoteNotifications()
                             } catch { self.error = error.localizedDescription }
                         } else {
-                            await SessionActivity.shared.disable()
-                            if let client = store.macClient { _ = try? await client.mobileFeature(.notificationRemove) }
+                            await SessionActivity.shared.disable(client: client)
                         }
                         await SessionActivity.shared.update(store)
                     }

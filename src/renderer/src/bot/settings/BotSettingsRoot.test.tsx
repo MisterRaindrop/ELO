@@ -31,7 +31,7 @@ it("exports one stable navigation entry per Bot with Orca-grouped sections and i
   expect(new Set(entries.map((entry) => entry.id)).size).toBe(2);
   expect(entries[0].avatar).toBeTruthy();
   const view = render(entries[0].render());
-  expect(screen.getByRole("heading", { name: "发布" })).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { name: "发布" })).toBeInTheDocument();
   for (const name of ["Agent", "Schedule", "Constraints & memory", "Access", "Notifications"]) {
     expect(screen.getByRole("region", { name })).toBeInTheDocument();
   }

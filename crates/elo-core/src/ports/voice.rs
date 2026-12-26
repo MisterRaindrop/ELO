@@ -18,6 +18,8 @@ use elo_voice_control::action_broker::{
 use elo_voice_control::discussion_runner::{
     Cancellation, DiscussionDispatcher, DiscussionJob, DiscussionReply,
 };
+use elo_voice_control::service::{parse_spoken_reply, spoken_reply_instructions};
+use elo_voice_control::speech::SpeechStream;
 use serde_json::{Value, json};
 
 use super::agent::CodexTurn;
@@ -51,6 +53,86 @@ impl DiscussionDispatcher for CoreDiscussionDispatcher {
         'a: 'f,
         Self: 'f,
     {
+        self.respond(job, cancellation, None)
+    }
+
+    fn dispatch_stream<'a, 'f>(
+        &'a self,
+        job: DiscussionJob,
+        cancellation: Cancellation,
+        stream: SpeechStream,
+    ) -> BoxFuture<'f, CoreResult<DiscussionReply>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        self.respond(job, cancellation, Some(stream))
+    }
+}
+
+// Codex item updates are cumulative. Only emit a monotone prefix of the first
+// explicitly spoken section, excluding incomplete tags and technical details.
+#[derive(Default)]
+struct SpokenProgress {
+    sent: String,
+    closed: bool,
+}
+
+impl SpokenProgress {
+    fn update(&mut self, text: &str, mut push: impl FnMut(&str)) {
+        if self.closed {
+            return;
+        }
+        let Some((_, body)) = text.split_once("<spoken_reply>") else {
+            return;
+        };
+        const CLOSE: &str = "</spoken_reply>";
+        let (spoken, closed) = if let Some((spoken, _)) = body.split_once(CLOSE) {
+            (spoken, true)
+        } else {
+            // Hold back only a *possible* partial closing tag. Comparisons such
+            // as "latency < 30 ms" are speech and must survive the next update.
+            let end = body
+                .rfind('<')
+                .filter(|&at| CLOSE.starts_with(&body[at..]))
+                .unwrap_or(body.len());
+            (&body[..end], false)
+        };
+        if let Some(delta) = spoken.strip_prefix(&self.sent) {
+            if !delta.is_empty() {
+                push(delta);
+                self.sent.push_str(delta);
+            }
+            self.closed = closed;
+        }
+    }
+
+    fn finish(&self, answer: &str, stream: Option<&SpeechStream>) -> CoreResult<DiscussionReply> {
+        let reply = parse_spoken_reply(answer);
+        if reply.text.is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::ProtocolError,
+                "Voice discussion returned an empty answer",
+            ));
+        }
+        if let Some(stream) = stream {
+            match &reply.speech {
+                Some(text) if self.sent.is_empty() => stream.push(text),
+                None => stream.discard_pending(),
+                _ => {}
+            }
+        }
+        Ok(reply)
+    }
+}
+
+impl CoreDiscussionDispatcher {
+    fn respond(
+        &self,
+        job: DiscussionJob,
+        cancellation: Cancellation,
+        stream: Option<SpeechStream>,
+    ) -> BoxFuture<'_, CoreResult<DiscussionReply>> {
         Box::pin(async move {
             let previous = self
                 .sessions
@@ -59,24 +141,33 @@ impl DiscussionDispatcher for CoreDiscussionDispatcher {
                 .get(&job.discussion_id)
                 .cloned();
             let prompt = format!(
-                "Respond for a voice discussion in language {}. Keep the answer suitable for speech.\n\n{}",
-                job.language, job.text,
+                "{} Keep the first spoken sentence short.\n\n{}",
+                spoken_reply_instructions(&job.language)?,
+                job.text
             );
+            let mut spoken = SpokenProgress::default();
+            let mut observe = |text: &str| {
+                if let Some(stream) = &stream
+                    && !spoken.closed
+                {
+                    spoken.update(text, |delta| stream.push(delta));
+                    if spoken.closed {
+                        stream.flush();
+                    }
+                }
+            };
             let reply = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(CoreError::new(ErrorCode::Cancelled, "Voice discussion cancelled")),
-                reply = self.runner.codex(CodexTurn {
+                reply = self.runner.codex_stream(CodexTurn {
                     host_id: LOCAL_HOST_ID, cwd: self.cwd.to_str(), model: None, effort: None,
                     previous_session: previous.as_deref(), prompt, read_only: true, env: BTreeMap::new(),
-                }) => reply?,
+                }, Some(&mut observe)) => reply?,
             };
             if let Some(id) = reply.session_id {
                 self.sessions.lock().unwrap().insert(job.discussion_id, id);
             }
-            Ok(DiscussionReply {
-                text: reply.text,
-                speech: None,
-            })
+            spoken.finish(&reply.text, stream.as_ref())
         })
     }
 }
@@ -414,4 +505,31 @@ impl ActionPort for CoreActionPort {
             }
         })
     }
+}
+
+#[test]
+fn growing_spoken_reply_suppresses_duplicates_tags_and_screen_text() {
+    let mut spoken = SpokenProgress::default();
+    let mut pieces = Vec::new();
+    for text in [
+        "<spoken_re",
+        "<spoken_reply>第一句。",
+        "<spoken_reply>第一句。时间 < 30ms。</sp",
+        "<spoken_reply>第一句。时间 < 30ms。</spoken_reply>正文",
+    ] {
+        spoken.update(text, |delta| pieces.push(delta.to_owned()));
+    }
+    assert_eq!(pieces, ["第一句。", "时间 < 30ms。"]);
+}
+
+#[test]
+fn unfinished_spoken_section_keeps_visible_body_or_fails_when_empty() {
+    let answer = "<spoken_reply>结论。后续细节";
+    let mut progress = SpokenProgress::default();
+    progress.update(answer, |_| {});
+    let reply = progress.finish(answer, None).unwrap();
+    assert_eq!(reply.text, "结论。后续细节");
+    assert!(reply.speech.is_none());
+    let error = progress.finish("<spoken_reply>   ", None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ProtocolError);
 }

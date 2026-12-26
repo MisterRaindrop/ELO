@@ -67,6 +67,8 @@ export class BotScheduler {
   private timer?: ReturnType<typeof setInterval>;
   private running?: Promise<void>;
   private recovered = false;
+  private readonly deferred = new Map<string, Map<string, BotScheduleRunRecord>>();
+  private readonly ready = new Set<BotScheduleRunRecord>();
 
   constructor(
     private readonly store: BotScheduleStore,
@@ -76,6 +78,7 @@ export class BotScheduler {
     private readonly executions?: Pick<ExecutionStore, "get">,
     private readonly upkeep?: { start(): void; stop(): Promise<void>; tick(): Promise<void> },
     private readonly runtime?: {
+      probing?: (hostId: string) => boolean;
       switches?: Pick<BotRuntimeSwitches, "isEnabled">;
       waitEngine?: Pick<WaitEngine, "hasArmedWaitsForScheduleRun">;
       inspectWorkspace?: (cwd: string) => Promise<GitWorkspaceState>;
@@ -92,23 +95,48 @@ export class BotScheduler {
   start(): void {
     if (this.timer) return;
     this.upkeep?.start();
-    // A check that fails (say a schedule deleted while its run was starting) is logged, not left
-    // as an unhandled rejection; the next check runs as usual.
-    const check = (): void => { void this.tick().catch((error: unknown) => console.error("自动推进计划检查失败", error)); };
-    this.timer = setInterval(check, 30_000);
-    check();
+    this.timer = setInterval(() => this.check(), 30_000);
+    this.check();
+  }
+
+  private check(): void {
+    void this.tick().catch((error: unknown) => console.error("自动推进计划检查失败", error));
+  }
+
+  /** Re-read pending receipts and current targets when an initial probe settles. */
+  hostReady(hostId: string): void {
+    const blocked = this.deferred.get(hostId);
+    if (!this.timer || !blocked) return;
+    this.deferred.delete(hostId);
+    for (const run of blocked.values()) this.ready.add(run);
+    if (!this.running) this.check();
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    this.deferred.clear();
+    this.ready.clear();
     void this.upkeep?.stop();
   }
 
   tick(): Promise<void> {
     if (this.running) return this.running;
-    this.running = this.runDue().finally(() => { this.running = undefined; });
+    this.running = (this.ready.size ? this.resumeReady() : this.runDue()).finally(() => {
+      this.running = undefined;
+      if (this.ready.size && this.timer) this.check();
+    });
     return this.running;
+  }
+
+  // Do not rescan all schedules or advance unrelated catch-up intervals per host.
+  private async resumeReady(): Promise<void> {
+    for (const prior of this.ready) {
+      this.ready.delete(prior);
+      const run = this.store.run(prior.scheduleId, prior.runKey);
+      if (run?.id !== prior.id || run.state !== prior.state || run.attempt !== prior.attempt) continue;
+      if (this.canDispatch(run.scheduleId, run.id)) await this.dispatch(run);
+    }
   }
 
   async runNow(id: string): Promise<void> {
@@ -145,11 +173,6 @@ export class BotScheduler {
       if (!this.store.claim(due.schedule.id, due.runKey, at, due.scheduledAt)) continue;
       const run = this.store.run(due.schedule.id, due.runKey);
       if (!run) continue;
-      if (this.store.shouldSkip(due, at)) {
-        this.settle(() => this.store.completeRun(run.id, "skipped", "错过执行时间且计划策略为跳过", at));
-        this.emit(due.schedule.conversationId);
-        continue;
-      }
       await this.dispatch(run);
     }
     // Upkeep owns its single-flight guard and durable weekly claims. Its brain calls must not
@@ -227,16 +250,36 @@ export class BotScheduler {
 
   private async dispatch(pending: BotScheduleRunRecord): Promise<void> {
     if (this.supervisor.pausedAll) return;
-    const run = this.store.tryStartRun(pending.id, this.now());
+    const schedule = this.store.get(pending.scheduleId);
+    // A pending occurrence can outlive its grace period while a host is probing.
+    // Check the original scheduled time on every entry, including startup replay.
+    const at = this.now();
+    if (schedule && pending.trigger === "schedule" && pending.attempt === 0
+      && this.store.shouldSkip({ schedule, runKey: pending.runKey, scheduledAt: pending.scheduledAt }, at)) {
+      this.settle(() => this.store.completeRun(pending.id, "skipped", "错过执行时间且计划策略为跳过", at));
+      this.emit(schedule.conversationId);
+      return;
+    }
+    const conversation = schedule && this.bots.getConversation(schedule.conversationId);
+    // A tmux session only appears after its host's first scan. Keep the durable
+    // receipt pending without consuming an attempt or counting a breaker failure.
+    const probing = this.runtime?.probing;
+    const blocked = probing && conversation?.linkedTargets.find((target) =>
+      target.transport !== "native" && probing(target.hostId));
+    if (blocked) {
+      let runs = this.deferred.get(blocked.hostId);
+      if (!runs) this.deferred.set(blocked.hostId, runs = new Map());
+      runs.set(pending.id, pending);
+      return;
+    }
+    const run = this.store.tryStartRun(pending.id, at);
     if (!run) {
       this.emitSchedule(pending.scheduleId);
       return;
     }
-    const schedule = this.store.get(run.scheduleId);
     if (!schedule) return;
     this.emit(schedule.conversationId);
     try {
-      const conversation = this.bots.getConversation(schedule.conversationId);
       if (!conversation) throw new Error("关联的 Bot 对话已不存在");
       const resetPolicy = schedule.resetPolicy ?? "conversation";
       if (!conversation.linkedTargets.length && resetPolicy !== "conversation"

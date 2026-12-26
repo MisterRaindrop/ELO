@@ -1,0 +1,96 @@
+.page-load {
+  flex: 1;
+  min-width: 0;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 20px 22px;
+  color: var(--elo-text, inherit);
+  -webkit-app-region: no-drag;
+}
+
+.page-load__lines {
+  display: grid;
+  gap: 14px;
+  max-width: 680px;
+  animation: page-load-in 180ms ease-out 90ms backwards;
+}
+
+.page-load__lines span {
+  height: 12px;
+  background-color: color-mix(in srgb, currentColor 8%, transparent);
+  border-radius: 6px;
+}
+
+.page-load__lines span:first-child {
+  width: 31%;
+  height: 17px;
+  margin-bottom: 10px;
+}
+
+.page-load__lines span:nth-child(3) { width: 82%; }
+.page-load__lines span:last-child { width: 55%; }
+
+.page-load--error {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  align-content: start;
+  font-size: 13px;
+}
+
+.page-load--error small {
+  max-width: 60ch;
+  overflow-wrap: anywhere;
+  opacity: 0.8;
+}
+
+@keyframes page-load-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-load__lines { animation: none; }
+}
+
+[data-reduce-effects="true"] .page-load__lines { animation: none; }
+
+.page-load-settings {
+  position: fixed;
+  inset: 0 0 var(--status-bar-height, 0px) 0;
+  z-index: 80;
+  display: grid;
+  grid-template-columns: var(--settings-nav-width, 272px) minmax(0, 1fr);
+  justify-items: start;
+  align-items: start;
+  padding: 48px 18px;
+  color: var(--mac-text);
+  background: var(--mac-window);
+  outline: none;
+}
+
+.page-load-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-content: center;
+  justify-items: start;
+  grid-template-columns: min(420px, 95vw);
+  background: rgb(0 0 0 / 16%);
+  color: var(--mac-text);
+  outline: none;
+}
+
+.page-load-dialog > button {
+  z-index: 1;
+  margin: 14px 20px -48px;
+}
+
+.page-load-dialog .page-load {
+  min-height: 200px;
+  padding-top: 68px;
+  border-radius: 14px;
+  background: var(--mac-window);
+  box-shadow: 0 12px 42px rgb(0 0 0 / 18%);
+}

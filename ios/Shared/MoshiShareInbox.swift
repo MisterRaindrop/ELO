@@ -97,6 +97,99 @@ public struct MoshiShareInboxStore: Sendable {
         return result
     }
 
+    public static let attachmentBudget = 64 * 1024 * 1024
+
+    /// A record is not authority to read or unlink arbitrary sandbox paths.
+    /// The extension creates a UUID directory per share, older builds used flat files.
+    public func validatedFiles(for item: MoshiSharedPayload) throws -> [URL] {
+        guard item.filePaths.count <= 10 else { throw CocoaError(.fileReadTooLarge) }
+        var remaining = Self.attachmentBudget
+        return try item.filePaths.map { path in
+            let file = try safeAttachment(path, ownerID: item.id)
+            guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  (0...remaining).contains(size) else { throw CocoaError(.fileReadCorruptFile) }
+            remaining -= size
+            return file
+        }
+    }
+
+    private func safeAttachment(_ path: String, ownerID: String) throws -> URL {
+        let base = attachmentsURL.standardizedFileURL
+        let file = URL(fileURLWithPath: path).standardizedFileURL
+        let parent = file.deletingLastPathComponent()
+        let flat = parent.path == base.path
+        guard flat || (UUID(uuidString: ownerID) != nil && parent.lastPathComponent == ownerID &&
+                       parent.deletingLastPathComponent().path == base.path),
+              try base.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
+              try parent.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
+        else { throw CocoaError(.fileReadNoPermission) }
+        let info = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isSymbolicLink == false, info.isRegularFile == true else { throw CocoaError(.fileReadCorruptFile) }
+        return file
+    }
+
+    /// Only acknowledge a completed import when all attachments are still valid.
+    public func finishImport(_ item: MoshiSharedPayload) throws {
+        try removeMatchingRecord(item, files: validatedFiles(for: item))
+    }
+
+    /// Explicit discard does not need to read the contents or fit the import
+    /// budget. A missing or unsafe attachment cannot block other records.
+    /// Return the number of records which changed or could not be removed.
+    public func discard(_ items: [MoshiSharedPayload]) -> Int {
+        var failures = 0
+        for item in items {
+            let files = item.filePaths.compactMap { try? safeAttachment($0, ownerID: item.id) }
+            do { try removeMatchingRecord(item, files: files) }
+            catch { failures += 1 }
+        }
+        return failures
+    }
+
+    private func removeMatchingRecord(_ item: MoshiSharedPayload, files: [URL]) throws {
+        guard pending().contains(item) else { throw CocoaError(.fileReadNoSuchFile) }
+        try consume(id: item.id)
+        guard !files.isEmpty else { return }
+        let others = pending()
+        if usesGroupContainer {
+            guard (try? recordURLs().count) == others.count else { return }
+        } else {
+            guard defaults.dictionaryRepresentation().keys.filter({ $0.hasPrefix(Self.defaultsPrefix) }).count == others.count else { return }
+        }
+        let referenced = Set(others.flatMap(\.filePaths).map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        for file in files where !referenced.contains(file.path) {
+            try? FileManager.default.removeItem(at: file)
+        }
+        if let parent = files.first?.deletingLastPathComponent(),
+           parent.lastPathComponent == item.id, UUID(uuidString: item.id) != nil,
+           (try? FileManager.default.contentsOfDirectory(atPath: parent.path))?.isEmpty == true {
+            try? FileManager.default.removeItem(at: parent)
+        }
+    }
+
+    /// Only collect abandoned extension-owned directories. Leave fresh staging,
+    /// unfamiliar layouts and any unreadable inbox alone.
+    public func collectOrphans(now: Date = .now) throws {
+        let manager = FileManager.default
+        guard usesGroupContainer, manager.fileExists(atPath: attachmentsURL.path),
+              try attachmentsURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else { return }
+        let items = pending()
+        guard try recordURLs().count == items.count else { return }
+        let active = Set(items.map(\.id) + items.flatMap(\.filePaths).map {
+            URL(fileURLWithPath: $0).standardizedFileURL.deletingLastPathComponent().lastPathComponent
+        })
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        for directory in try manager.contentsOfDirectory(at: attachmentsURL, includingPropertiesForKeys: Array(keys)) {
+            let id = directory.lastPathComponent
+            guard UUID(uuidString: id) != nil, !active.contains(id),
+                  let info = try? directory.resourceValues(forKeys: keys),
+                  info.isDirectory == true, info.isSymbolicLink == false,
+                  let modified = info.contentModificationDate, now.timeIntervalSince(modified) >= 86_400,
+                  !manager.fileExists(atPath: recordURL(id: id).path) else { continue }
+            try manager.removeItem(at: directory)
+        }
+    }
+
     /// Acknowledge a payload after importing it. Staged attachments are still
     /// available to the caller after the inbox record has been removed.
     public func consume(id: String) throws {

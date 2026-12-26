@@ -1046,6 +1046,27 @@ describe("persistent follow-ups and pre-busy routing", () => {
 });
 
 describe("BotSupervisor", () => {
+  it("uses just one liveness query per pass for every execution, including orphans", async () => {
+    const t = setup();
+    try {
+      const live = vi.spyOn(t.bots, "listLiveConversationIds");
+      const cancel = vi.spyOn(t.supervisor, "cancel");
+      const passes = vi.spyOn(t.supervisor as unknown as { pass(): Promise<void> }, "pass");
+      const inputs = [t.conversationId, t.conversationId, "missing"];
+      for (const conversationId of inputs) {
+        const execution = t.store.create({ botId: "personal-assistant", conversationId, hostId: host.id, target: "t", goal: "g" });
+        t.store.transition(execution.id, "running");
+        t.store.transition(execution.id, "waiting_user", { waitingFor: "paused" });
+      }
+      await t.cycle();
+      // Cancelling an orphan can immediately request a follow-up pass.
+      expect(live).toHaveBeenCalledTimes(passes.mock.calls.length);
+      expect(live).toHaveBeenCalledWith(inputs);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(t.store.get(cancel.mock.calls[0][0])).toMatchObject({ conversationId: "missing", state: "cancelled" });
+    } finally { t.core.close(); }
+  });
+
   describe("managed native accounts", () => {
     const managedAccount = { env: { env: { PROFILE_HOME: "/managed/profile" }, unset: ["INHERITED_API_KEY"] }, accountLabel: "Work account" };
 
@@ -3290,6 +3311,24 @@ describe("BotSupervisor", () => {
         pane.state = { ...pane.state, panePid: 6000, currentCommand: "zsh", seq: 0, state: undefined, event: undefined,
           daemon: { lineageId, generation: 1, resume } };
       }
+      it.each(["same command", "new command"])("projects a reused hook sequence exactly once after restore (%s)", async (detail) => {
+        const t = await supervised();
+        t.pane.emit("working", "PreToolUse", "same command");
+        const seq = t.pane.state.seq;
+        await t.cycle();
+        restored(t.pane, { state: "resumed", agent: "claude", sessionId });
+        t.pane.state = { ...t.pane.state, currentCommand: "claude", state: "working",
+          seq, event: "PreToolUse", detail,
+          daemon: { ...t.pane.state.daemon!, agentSession: { agent: "claude", sessionId } } };
+        await t.cycle(); // Rebind to the restored process.
+        await t.cycle();
+        await t.cycle();
+        const events = t.store.runtimeEvents(t.execution.id).filter((event) => event.title === "PreToolUse");
+        expect(events.map((event) => event.data)).toMatchObject([{ lineageId, generation: 0, seq }, { lineageId, generation: 1, seq }]);
+        expect(t.store.get(t.execution.id)?.activities?.slice(-2)).toMatchObject([
+          { seq, detail: "same command" }, { seq, detail },
+        ]);
+      });
       for (const agent of ["claude", "codex"] as const) {
         it(`holds ${agent} at the restored shell and rebinds only after its same conversation reports`, async () => {
           const t = await supervised(agent);

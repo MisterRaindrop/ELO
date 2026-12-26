@@ -111,7 +111,7 @@ struct AgentWorkingRow: View {
             Text("正在处理").font(.caption).foregroundStyle(palette.secondary)
             if let interrupt {
                 Button(action: interrupt) {
-                    Label("停止", systemImage: "stop.fill").font(.caption.weight(.semibold)).padding(.horizontal, 10).frame(height: 26)
+                    Label("停止", systemImage: "stop.fill").font(.caption.weight(.semibold)).padding(.horizontal, 10).frame(minHeight: 44)
                         .foregroundStyle(.white).background(Color(hex: 0xd93a2f), in: Capsule())
                 }.buttonStyle(.plain)
                     .accessibilityHint("向原终端发送 Esc，中断当前这一轮").accessibilityIdentifier("sessionChat.interrupt")
@@ -133,7 +133,7 @@ struct AgentWaitingBanner: View {
             }
             Spacer(minLength: 4)
             Button(lang.t("Open Terminal", zh: "去终端处理"), action: returnToTerminal).font(.footnote.weight(.semibold))
-                .padding(.horizontal, 12).frame(height: 32).foregroundStyle(palette.onAccent).background(palette.accent, in: Capsule())
+                .padding(.horizontal, 12).frame(minHeight: 44).foregroundStyle(palette.onAccent).background(palette.accent, in: Capsule())
                 .buttonStyle(.plain).accessibilityIdentifier("sessionChat.waiting.terminal")
         }
         .padding(12).background(palette.needBackground, in: .rect(cornerRadius: 18))
@@ -172,7 +172,7 @@ struct AgentApprovalCard: View {
                      : tool == "AskUserQuestion"
                      ? lang.t("Agent is asking you", zh: "Agent 在问你")
                      : lang.t("Wants to use \(tool)", zh: "想使用 \(tool)"))
-                    .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(text)
+                    .font(.footnote.weight(.semibold)).foregroundStyle(text)
                 Spacer(minLength: 4)
                 if summary.kind == .edit && summary.added + summary.removed > 0 {
                     Text("+\(summary.added) −\(summary.removed)").font(.caption.monospaced().weight(.semibold)).foregroundStyle(secondary)
@@ -189,7 +189,7 @@ struct AgentApprovalCard: View {
             }
             if !summary.detail.isEmpty {
                 Text(summary.kind == .command ? "$ " + summary.detail : summary.detail)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.caption.monospaced())
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
@@ -213,11 +213,11 @@ struct AgentApprovalCard: View {
                     Spacer(minLength: 0)
                     Button { Haptics.warning(); decide(false) } label: {
                         Text(lang.t("Deny", zh: "拒绝"))
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.caption.weight(.semibold))
                             .tracking(-0.1)
                             .foregroundStyle(text)
                             .padding(.horizontal, 13)
-                            .frame(height: 28)
+                            .frame(minHeight: 44)
                             .background(overTerminal ? palette.floatingButton : palette.fill, in: Capsule())
                             .contentShape(Capsule())
                     }.buttonStyle(.plain).accessibilityIdentifier("approval.deny")
@@ -229,12 +229,12 @@ struct AgentApprovalCard: View {
                                     .tint(overTerminal ? palette.terminalBackground : palette.invertedFg)
                             } else {
                                 Text(lang.t("Approve", zh: "批准"))
-                                    .font(.system(size: 12, weight: .semibold))
+                                    .font(.caption.weight(.semibold))
                                     .tracking(-0.1)
                             }
                         }
                         .padding(.horizontal, 13)
-                        .frame(height: 28)
+                        .frame(minHeight: 44)
                         .foregroundStyle(overTerminal ? palette.terminalBackground : palette.invertedFg)
                         .background(overTerminal ? palette.floatingText : palette.invertedBg, in: Capsule())
                         .contentShape(Capsule())
@@ -246,8 +246,8 @@ struct AgentApprovalCard: View {
                     Spacer(minLength: 4)
                     if !overTerminal {
                         Button(lang.t("Open Terminal", zh: "去终端处理"), action: returnToTerminal)
-                            .font(.system(size: 12, weight: .semibold))
-                            .padding(.horizontal, 13).frame(height: 28)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 13).frame(minHeight: 44)
                             .foregroundStyle(palette.invertedFg).background(palette.invertedBg, in: Capsule())
                             .buttonStyle(.plain).accessibilityIdentifier("sessionChat.waiting.terminal")
                     }

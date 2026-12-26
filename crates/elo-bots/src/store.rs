@@ -201,7 +201,13 @@ impl<T: Send> ConnectionAccess for SharedDatabase<T> {
     }
 }
 
+struct PauseState {
+    version: (u64, i64),
+    state: (bool, i64),
+}
+
 pub struct SqliteBotStore {
+    pause: Mutex<Option<PauseState>>,
     connection: Box<dyn ConnectionAccess>,
     message_ceilings: Mutex<directory::MessageCeilings>,
     schedule_clock: Arc<dyn ScheduleClock>,
@@ -239,6 +245,7 @@ impl SqliteBotStore {
                 database,
                 connection,
             }),
+            pause: Mutex::default(),
             message_ceilings: Mutex::default(),
             schedule_clock: Arc::new(SystemScheduleClock::default()),
         };
@@ -413,7 +420,25 @@ fn query_many<T>(
 
 impl BotStoreApi for SqliteBotStore {
     fn pause_state(&self) -> CoreResult<(bool, i64)> {
-        self.read(pause_state)
+        self.with_connection(|db| {
+            let version = (
+                db.total_changes(),
+                db.query_row("PRAGMA data_version", [], |row| row.get(0))
+                    .map_err(db_error)?,
+            );
+            let mut cached = self
+                .pause
+                .lock()
+                .map_err(|_| CoreError::internal("Pause state lock poisoned"))?;
+            if let Some(current) = cached.as_ref()
+                && current.version == version
+            {
+                return Ok(current.state);
+            }
+            let state = pause_state(db)?;
+            *cached = Some(PauseState { version, state });
+            Ok(state)
+        })
     }
 
     fn default_max_rounds(&self) -> CoreResult<u32> {

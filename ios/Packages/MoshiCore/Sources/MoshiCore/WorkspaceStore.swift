@@ -1,131 +1,54 @@
 import Foundation
 import Observation
 
-@MainActor public protocol WorkspacePersistence {
-    func load() throws -> WorkspaceDocument?
-    func save(_ document: WorkspaceDocument) throws
+/// Small read-only slices for views. The Codable document remains the single
+/// source of truth for persistence, bindings and the Mac protocol.
+public struct AppearancePreferences: Equatable, Sendable {
+    public let resolvedTheme: ColorTheme
+    public let terminalAlwaysDark: Bool?
+    public let terminalFont: TerminalFont
+    public let terminalSize: Int
+    public let appLanguage: AppLanguage?
+    public var resolvedAppLanguage: AppLanguage { appLanguage ?? .system }
+
+    fileprivate init(_ value: Preferences) {
+        resolvedTheme = value.resolvedTheme
+        terminalAlwaysDark = value.terminalAlwaysDark
+        terminalFont = value.terminalFont
+        terminalSize = value.terminalSize
+        appLanguage = value.appLanguage
+    }
 }
 
-@MainActor public protocol RecoverableWorkspacePersistence: WorkspacePersistence {
-    func rebuild(_ document: WorkspaceDocument) throws
-    func recoveryBackups() throws -> [URL]
+public struct NavigationPreferences: Equatable, Sendable {
+    public let focusedTaskIDs: [String]
+    public let selectedStageID: String
+    public let selectedHostID: String?
+    public let selectedServerIDs: [String]?
+    public let mode: WorkspaceMode
+    public let lastTerminalSessionID: String?
+    public let lastTerminalMacFingerprint: String?
+    public let pinnedConversationIDs: [String]?
+
+    fileprivate init(_ value: Preferences) {
+        focusedTaskIDs = value.focusedTaskIDs
+        selectedStageID = value.selectedStageID
+        selectedHostID = value.selectedHostID
+        selectedServerIDs = value.selectedServerIDs
+        mode = value.mode
+        lastTerminalSessionID = value.lastTerminalSessionID
+        lastTerminalMacFingerprint = value.lastTerminalMacFingerprint
+        pinnedConversationIDs = value.pinnedConversationIDs
+    }
 }
 
-@MainActor public final class FileWorkspacePersistence: RecoverableWorkspacePersistence {
-    public let url: URL
-    public let asyncWrites: Bool
-    private let writeQueue: DispatchQueue
-    private var pendingDocument: WorkspaceDocument?
-    private var pendingGeneration: UInt64 = 0
-    private var scheduledWorkItem: DispatchWorkItem?
-    private var lastAsyncWriteError: Error?
+public struct SystemPreferences: Equatable, Sendable {
+    public let liveActivityEnabled: Bool?
+    public let botNotificationsEnabled: Bool?
 
-    public init(url: URL, asyncWrites: Bool = false) {
-        self.url = url
-        self.asyncWrites = asyncWrites
-        self.writeQueue = DispatchQueue(label: "com.moshi.workspace-persistence", qos: .utility)
-    }
-
-    public func load() throws -> WorkspaceDocument? {
-        flush()
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let document = try JSONDecoder().decode(WorkspaceDocument.self, from: Data(contentsOf: url))
-        guard document.version == 1 else { throw WorkspaceError.incompatibleDocument }
-        return document
-    }
-
-    public func save(_ document: WorkspaceDocument) throws {
-        guard asyncWrites else {
-            try saveImmediate(document)
-            return
-        }
-        pendingGeneration &+= 1
-        let generation = pendingGeneration
-        pendingDocument = document
-        scheduledWorkItem?.cancel()
-        let targetURL = url
-        let work = DispatchWorkItem { [weak self] in
-            do {
-                try Self.writeAtomically(document, to: targetURL)
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.pendingGeneration == generation else { return }
-                    self.pendingDocument = nil
-                    self.scheduledWorkItem = nil
-                    self.lastAsyncWriteError = nil
-                }
-            } catch {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.pendingGeneration == generation else { return }
-                    self.lastAsyncWriteError = error
-                }
-            }
-        }
-        scheduledWorkItem = work
-        writeQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
-    }
-
-    /// Writes immediately and synchronously on the caller's thread (draining any queued async write first).
-    public func saveImmediate(_ document: WorkspaceDocument) throws {
-        pendingGeneration &+= 1
-        scheduledWorkItem?.cancel()
-        scheduledWorkItem = nil
-        pendingDocument = nil
-        writeQueue.sync {}
-        try Self.writeAtomically(document, to: url)
-        lastAsyncWriteError = nil
-    }
-
-    /// Synchronously drains any debounced background write so disk reflects the latest in-memory state.
-    public func flush() {
-        scheduledWorkItem?.cancel()
-        scheduledWorkItem = nil
-        if let pending = pendingDocument {
-            pendingGeneration &+= 1
-            pendingDocument = nil
-            let targetURL = url
-            writeQueue.sync {
-                do { try Self.writeAtomically(pending, to: targetURL) }
-                catch { /* best-effort flush */ }
-            }
-        } else {
-            writeQueue.sync {}
-        }
-    }
-
-    private nonisolated static func writeAtomically(_ document: WorkspaceDocument, to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(document).write(to: url, options: .atomic)
-    }
-
-    private var backupDirectory: URL {
-        url.deletingLastPathComponent().appending(path: "CacheBackups/\(url.lastPathComponent)", directoryHint: .isDirectory)
-    }
-    public func recoveryBackups() throws -> [URL] {
-        guard FileManager.default.fileExists(atPath: backupDirectory.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: backupDirectory, includingPropertiesForKeys: [.creationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
-            .filter { url in
-                let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                return url.pathExtension == "json" && info.isRegularFile == true && info.isSymbolicLink != true
-            }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
-    }
-    public func rebuild(_ document: WorkspaceDocument) throws {
-        flush()
-        // Encode first; an invalid replacement must never touch the old bytes.
-        let replacement = try JSONEncoder().encode(document)
-        let manager = FileManager.default
-        try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if manager.fileExists(atPath: url.path) {
-            let info = try manager.attributesOfItem(atPath: url.path)
-            guard info[.type] as? FileAttributeType == .typeRegular else { throw CocoaError(.fileReadUnsupportedScheme) }
-            try manager.createDirectory(at: backupDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let name = "\(Int(Date.now.timeIntervalSince1970 * 1000))-\(UUID().uuidString).json"
-            let backup = backupDirectory.appending(path: name)
-            try manager.copyItem(at: url, to: backup)
-            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
-            // Keep the backup even if replacing the live file subsequently fails.
-        }
-        try replacement.write(to: url, options: .atomic)
+    fileprivate init(_ value: Preferences) {
+        liveActivityEnabled = value.liveActivityEnabled
+        botNotificationsEnabled = value.botNotificationsEnabled
     }
 }
 
@@ -135,6 +58,7 @@ import Observation
     @ObservationIgnored private var storedSnapshot: WorkspaceSnapshot
     @ObservationIgnored private var storedPreferences: Preferences
     @ObservationIgnored private var cachedTopology: WorkspaceTopology?
+    @ObservationIgnored private var pendingTopology: Task<WorkspaceTopology, Never>?
     @ObservationIgnored private var hostIndices: [String: Int]
     @ObservationIgnored private var sessionIndices: [String: Int]
     @ObservationIgnored private var taskIndices: [String: Int]
@@ -143,6 +67,31 @@ import Observation
     private static func indices<T: Identifiable>(_ rows: [T]) -> [String: Int] where T.ID == String {
         Dictionary(rows.enumerated().lazy.map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
     }
+
+    // Observation tracks each revision independently. Read the backing arrays
+    // directly to preserve CoW storage and avoid observing the aggregate.
+    public private(set) var hostsRevision: UInt64 = 0
+    public private(set) var sessionsRevision: UInt64 = 0
+    public private(set) var tasksRevision: UInt64 = 0
+    public private(set) var topologyRevision: UInt64 = 0
+    public private(set) var localBotRevision: UInt64 = 0
+    private var stagesRevision: UInt64 = 0
+    private var botsRevision: UInt64 = 0
+    private var messagesRevision: UInt64 = 0
+    private var queuesRevision: UInt64 = 0
+    public var hosts: [Host] { _ = hostsRevision; return storedSnapshot.hosts }
+    public var sessions: [TerminalSession] { _ = sessionsRevision; return storedSnapshot.sessions }
+    public var workTasks: [WorkTask] { _ = tasksRevision; return storedSnapshot.tasks }
+    public var stages: [BoardStage] { _ = stagesRevision; return storedSnapshot.stages }
+    public var bots: [Bot] { _ = botsRevision; return storedSnapshot.bots }
+    public var messages: [ChatMessage] { _ = messagesRevision; return storedSnapshot.messages }
+    public var agentMessageQueues: [String: AgentMessageQueue]? {
+        _ = queuesRevision
+        return storedPreferences.agentMessageQueues
+    }
+    public private(set) var appearancePreferences = AppearancePreferences(Preferences())
+    public private(set) var navigationPreferences = NavigationPreferences(Preferences())
+    public private(set) var systemPreferences = SystemPreferences(Preferences())
 
     public private(set) var snapshot: WorkspaceSnapshot {
         get {
@@ -159,14 +108,22 @@ import Observation
         let tasksChanged = storedSnapshot.tasks != value.tasks
         let topologyChanged = hostsChanged || sessionsChanged || tasksChanged
         let stagesChanged = storedSnapshot.stages != value.stages
-        guard topologyChanged || stagesChanged ||
-                storedSnapshot.bots != value.bots || storedSnapshot.messages != value.messages else { return false }
+        let botsChanged = storedSnapshot.bots != value.bots
+        let messagesChanged = storedSnapshot.messages != value.messages
+        guard topologyChanged || stagesChanged || botsChanged || messagesChanged else { return false }
         withMutation(keyPath: \.snapshot) {
             if hostsChanged { hostIndices = Self.indices(value.hosts) }
             if sessionsChanged { sessionIndices = Self.indices(value.sessions) }
             if tasksChanged { taskIndices = Self.indices(value.tasks) }
             if hostsChanged || tasksChanged || stagesChanged { selectionNeedsValidation = true }
             storedSnapshot = value
+            if hostsChanged { hostsRevision &+= 1 }
+            if sessionsChanged { sessionsRevision &+= 1 }
+            if tasksChanged { tasksRevision &+= 1 }
+            if stagesChanged { stagesRevision &+= 1 }
+            if botsChanged { botsRevision &+= 1 }
+            if messagesChanged { messagesRevision &+= 1 }
+            if botsChanged || messagesChanged { localBotRevision &+= 1 }
             if topologyChanged { invalidateTopology() }
         }
         return true
@@ -182,6 +139,16 @@ import Observation
             guard old != newValue else { return }
             withMutation(keyPath: \.preferences) {
                 storedPreferences = newValue
+                let appearance = AppearancePreferences(newValue)
+                let navigation = NavigationPreferences(newValue)
+                let system = SystemPreferences(newValue)
+                if appearancePreferences != appearance { appearancePreferences = appearance }
+                if navigationPreferences != navigation { navigationPreferences = navigation }
+                if systemPreferences != system { systemPreferences = system }
+                if old.agentMessageQueues != newValue.agentMessageQueues {
+                    queueState.committed = newValue.agentMessageQueues
+                    queuesRevision &+= 1
+                }
                 if old.focusedTaskIDs != newValue.focusedTaskIDs || old.selectedStageID != newValue.selectedStageID ||
                     old.selectedHostID != newValue.selectedHostID { selectionNeedsValidation = true }
                 if old.hostOrder != newValue.hostOrder || old.folderOrderByHost != newValue.folderOrderByHost ||
@@ -193,22 +160,47 @@ import Observation
                 let preferred = PreferredConnectionRoute(preferenceString: newValue.preferredConnectionPath)
                 Task { await client.setPreferredRoute(preferred) }
             }
-            persist()
+            if old.pendingTaskCreation != newValue.pendingTaskCreation { persist(.journal) }
+            schedulePreferences()
         }
     }
 
     private func invalidateTopology() {
-        guard cachedTopology != nil else { return }
-        withMutation(keyPath: \.topology) { cachedTopology = nil }
+        cachedTopology = nil
+        pendingTopology?.cancel()
+        pendingTopology = nil
+        topologyRevision &+= 1
     }
 
     public var topology: WorkspaceTopology {
-        access(keyPath: \.topology)
+        _ = topologyRevision
         if let cachedTopology { return cachedTopology }
         let value = WorkspaceTopology(snapshot: storedSnapshot, preferences: storedPreferences)
         cachedTopology = value
         return value
     }
+
+    /// Home and drawer may request the same cold topology concurrently. Build
+    /// once off the main actor and only publish it if the inputs still match.
+    public func topology(for revision: UInt64) async -> WorkspaceTopology? {
+        guard revision == topologyRevision, !Task.isCancelled else { return nil }
+        if let cachedTopology { return cachedTopology }
+        let build: Task<WorkspaceTopology, Never>
+        if let pendingTopology {
+            build = pendingTopology
+        } else {
+            build = Task.detached(priority: .userInitiated) { [storedSnapshot, storedPreferences] in
+                WorkspaceTopology(snapshot: storedSnapshot, preferences: storedPreferences)
+            }
+            pendingTopology = build
+        }
+        let value = await build.value
+        guard revision == topologyRevision else { return nil }
+        pendingTopology = nil
+        if cachedTopology == nil { cachedTopology = value }
+        return Task.isCancelled ? nil : cachedTopology
+    }
+
     public private(set) var persistenceError: String?
     public private(set) var cacheNeedsRepair = false
     public private(set) var cacheBackups: [URL] = []
@@ -218,8 +210,28 @@ import Observation
     @ObservationIgnored var mobileAccountSwitchTask: Task<MobileAccountSwitchResult, any Error>?
     public var isRepairingCache: Bool { cacheRepairID != nil }
     public var canRepairCache: Bool { isRemote && cacheNeedsRepair && remotePersistence is any RecoverableWorkspacePersistence }
-    @ObservationIgnored private let persistence: (any WorkspacePersistence)?
+    @ObservationIgnored private var persistence: (any WorkspacePersistence)?
     @ObservationIgnored private var canSave = true
+    @ObservationIgnored private var pendingSnapshot: Task<Void, Never>?
+    @ObservationIgnored private var pendingPreferences: Task<Void, Never>?
+    // Writes already scheduled for a detached Mac must still see the last
+    // committed queues of that pairing, even if a different one is now active.
+    private final class QueueState {
+        var committed: [String: AgentMessageQueue]?
+    }
+    @ObservationIgnored private var queueState = QueueState()
+
+    public struct AgentDelivery: Equatable, Sendable {
+        fileprivate let token = UUID()
+        fileprivate let key: String
+        fileprivate let id: String
+        fileprivate var dispatched = false
+    }
+    private var deliveries: [String: AgentDelivery] = [:]
+    @ObservationIgnored private var writeTail: Task<Void, Error>?
+    @ObservationIgnored private var failedWrites: WorkspaceChanges = []
+    @ObservationIgnored private var creatingTask = false
+    public private(set) var isRestoringCache = false
     public private(set) var isRemote = false
     public private(set) var connectionStatus = "本地预览"
     public private(set) var connectionError: String?
@@ -261,7 +273,7 @@ import Observation
     @ObservationIgnored private var responseOrder = WorkspaceResponseOrder()
     @ObservationIgnored private var snapshotETag: String?
 
-    public func connect(to client: MacClient, persistence supplied: (any WorkspacePersistence)? = nil) throws {
+    public func connect(to client: MacClient, persistence supplied: (any WorkspacePersistence)? = nil) async throws {
         // Pairing the same Mac again can change its grants. A fingerprint alone
         // cannot establish which grant produced an offline workspace.
         let directory = URL.applicationSupportDirectory.appending(path: "Moshi", directoryHint: .isDirectory)
@@ -269,40 +281,61 @@ import Observation
             url: directory.appending(path: "live-\(client.credentials.pairingCacheKey).json"),
             asyncWrites: true
         )
+        drainPendingWrites()
+        detachAgentQueues()
         canSave = false
+        isRestoringCache = true
+        failedWrites = []
+        creatingTask = false
         resetMobileAccountSwitch()
         resetEventStream(route: client.initialRouteStatus)
         connectionGeneration = UUID(); cacheRepairID = nil; cacheNeedsRepair = false; cacheBackups = []
         refreshID = nil; responseOrder = WorkspaceResponseOrder(); remoteInstanceID = nil
         snapshotETag = nil
-        isRemote = true; macClient = client; remotePersistence = persistence
-        cacheBackups = (try? (persistence as? any RecoverableWorkspacePersistence)?.recoveryBackups()) ?? []
-        snapshot = WorkspaceSnapshot(hosts: [], stages: [], tasks: [], sessions: [], bots: [], messages: [])
+        isRemote = true; macClient = nil; remotePersistence = persistence
+        persistenceError = nil
+        snapshot = .empty
         preferences = appPreferences(from: preferences)
         capabilities = []
         connectionDiagnosis = nil; lastConnectionFailure = nil; lastConnectionWasUplink = false; lastConnectionTargetName = nil; lastConnectionRestorationFailed = false; connectionLog = ConnectionLog()
         macName = client.credentials.name; connectionStatus = "正在连接"; connectionError = nil; lastSyncedAt = nil
         hasCompletedInitialSync = false
-        defer {
-            let preferred = PreferredConnectionRoute(preferenceString: preferences.preferredConnectionPath)
-            Task { await client.setPreferredRoute(preferred) }
-        }
+        // No network response can race cache restoration. A second connect or
+        // detach invalidates this read even if the same MacClient is reused.
+        let generation = connectionGeneration
+        _ = await writeTail?.result
+        guard generation == connectionGeneration else { throw MacError.disconnected }
+        let recoverable = persistence as? any RecoverableWorkspacePersistence
+        let backups = (try? await recoverable?.recoveryBackups()) ?? []
+        var document: WorkspaceDocument?
+        var fallbackPreferences: Preferences?
+        var failure: Error?
         do {
-            if let document = try persistence.load() {
-                snapshot = document.snapshot
-                preferences = document.preferences
-            } else if supplied == nil, client.credentials.fingerprint.range(of: "^[0-9a-fA-F]{64}$", options: .regularExpression) != nil {
+            document = try await persistence.load(defaultSnapshot: .empty)
+            if document == nil, supplied == nil,
+               client.credentials.fingerprint.range(of: "^[0-9a-fA-F]{64}$", options: .regularExpression) != nil {
                 let legacy = FileWorkspacePersistence(url: directory.appending(path: "live-\(client.credentials.fingerprint).json"))
-                if let document = try? legacy.load() { preferences = appPreferences(from: document.preferences) }
+                if let old = try? await legacy.load() { fallbackPreferences = appPreferences(from: old.preferences) }
             }
-            canSave = true; persistenceError = nil
         } catch {
-            // Stay attached to this Mac and recover its live snapshot. Never fall
-            // back to preview or overwrite a damaged local cache during recovery.
-            cacheNeedsRepair = true
-            persistenceError = "无法读取手机缓存，原文件已保留。在线数据会重新同步；草稿与手机设置暂时无法保存，请修复手机缓存。\n\(error.localizedDescription)"
-            throw error
+            failure = error
+            fallbackPreferences = await recoverable?.recoverablePreferences()
         }
+        guard generation == connectionGeneration else { throw MacError.disconnected }
+        cacheBackups = backups
+        if let document { snapshot = document.snapshot }
+        if let restored = document?.preferences ?? fallbackPreferences { preferences = restored }
+        macClient = client
+        isRestoringCache = false
+        let preferred = PreferredConnectionRoute(preferenceString: preferences.preferredConnectionPath)
+        Task { await client.setPreferredRoute(preferred) }
+        if let failure {
+            // Remain attached and sync live data, but preserve the original bytes.
+            cacheNeedsRepair = true
+            persistenceError = "无法读取手机缓存，原文件已保留。在线数据会重新同步；草稿与手机设置暂时无法保存，请修复手机缓存。\n\(failure.localizedDescription)"
+            throw failure
+        }
+        canSave = true
     }
     private func resetMobileAccountSwitch() {
         mobileAccountSwitchTask?.cancel()
@@ -321,17 +354,24 @@ import Observation
         connectionLog.record("失败：无法读取 Mac 配对信息")
         connectionError = "无法读取 Mac 配对信息，请在连接设置中重试。\n\(error.localizedDescription)"
     }
-    public func disconnect() throws {
-        try disconnect(removingCredentials: MacCredentials.remove)
+    public func disconnect() async throws {
+        try await disconnect(removingCredentials: { try await MacCredentials.shared.remove() })
     }
-    func disconnect(removingCredentials: () throws -> Void) throws {
-        if macClient?.isUplink != true { try removingCredentials() }
+    func disconnect(removingCredentials: () async throws -> Void) async throws {
+        let generation = connectionGeneration
+        if macClient?.isUplink != true { try await removingCredentials() }
+        guard generation == connectionGeneration else { throw MacError.disconnected }
         detach()
     }
 
     /// Leave the current workspace without removing the saved Mac pairing.
     public func detach() {
+        drainPendingWrites()
+        detachAgentQueues()
         canSave = false
+        isRestoringCache = false
+        failedWrites = []
+        creatingTask = false
         resetEventStream(route: TransportRouteStatus(kind: .direct))
         macClient = nil; isRemote = false; remotePersistence = nil; capabilities = []; lastSyncedAt = nil
         hasCompletedInitialSync = false
@@ -385,7 +425,10 @@ import Observation
         await runEventStream(reconnectSleep: { try await Task.sleep(for: $0) })
     }
 
-    func runEventStream(reconnectSleep: @escaping @Sendable (Duration) async throws -> Void) async {
+    func runEventStream(
+        reconnectSleep: @escaping @Sendable (Duration) async throws -> Void,
+        workspaceBatchSleep: @escaping @MainActor @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async {
         guard !Task.isCancelled, isRemote, let client = macClient else { return }
         let previous = eventStreamTask
         previous?.cancel()
@@ -402,7 +445,7 @@ import Observation
             await previous?.value
             guard !Task.isCancelled, eventStreamID == id else { return }
             async let _: Void = watchRoutes(from: client, id: id)
-            async let _: Void = refreshOnWorkspaceEvents(workspaceUpdates, id: id)
+            async let _: Void = refreshOnWorkspaceEvents(workspaceUpdates, id: id, sleep: workspaceBatchSleep)
             var subscription: Task<Void, Never>?
             for await available in updates {
                 subscription?.cancel()
@@ -442,13 +485,15 @@ import Observation
         }
     }
 
-    private func refreshOnWorkspaceEvents(_ updates: AsyncStream<Void>, id: UUID) async {
+    private func refreshOnWorkspaceEvents(
+        _ updates: AsyncStream<Void>, id: UUID, sleep: @MainActor @Sendable (Duration) async throws -> Void
+    ) async {
         for await _ in updates {
             guard !Task.isCancelled, eventStreamID == id else { return }
             // A bounded window batches a hello and its burst of invalidations.
             // An explicit poll can satisfy them while this task is suspended.
             guard snapshotRefreshRequested else { continue }
-            do { try await Task.sleep(for: .milliseconds(30)) } catch { return }
+            do { try await sleep(.milliseconds(30)) } catch { return }
             guard eventStreamID == id, snapshotRefreshRequested else { continue }
             snapshotRefreshRequested = false
             await refreshRemote(explicit: false)
@@ -521,6 +566,8 @@ import Observation
             await fetchSnapshot(client: client, generation: generation, updateSyncTime: updateSyncTime) {
                 try await client.snapshotIfModified(etag: snapshotETag)
             }
+            // A late response must not consume a new connection's invalidation.
+            guard connectionGeneration == generation, refreshID == operation else { return }
             // Keep the flag set during the request so a burst cannot enqueue
             // another refresh while this one is already observing the latest ETag.
             let pending = snapshotRefreshRequested
@@ -610,31 +657,44 @@ import Observation
         guard useResponse || lastSyncedAt != nil else { throw MacError.invalidResponse }
         let workspace = useResponse ? response.workspace : snapshot
         let next = validatedPreferences(preferences, for: workspace)
-        do { try disk.rebuild(WorkspaceDocument(snapshot: workspace, preferences: next)) }
-        catch {
-            cacheBackups = (try? disk.recoveryBackups()) ?? cacheBackups
+        let replacement = WorkspaceDocument(snapshot: workspace, preferences: next)
+        let rebuild = Task {
+            try Task.checkCancellation()
+            guard generation == connectionGeneration else { throw MacError.disconnected }
+            try await disk.rebuild(replacement)
+        }
+        writeTail = rebuild
+        let result = await withTaskCancellationHandler {
+            await rebuild.result
+        } onCancel: {
+            rebuild.cancel()
+        }
+        let backups = try? await disk.recoveryBackups()
+        guard generation == connectionGeneration else { throw MacError.disconnected }
+        cacheBackups = backups ?? cacheBackups
+        if case .failure(let error) = result {
             persistenceError = "修复未完成，原缓存或备份已保留。\n\(error.localizedDescription)"
             throw error
         }
-        responseOrder = nextOrder
-        snapshot = workspace; preferences = next // Saving is still disabled here.
-        if useResponse { applyMetadata(response) }
-        cacheBackups = (try? disk.recoveryBackups()) ?? []
+        // A command or preference edit may have completed during the backup.
+        let accepted = responseOrder.accept(response.sync, for: request)
+        if accepted { snapshot = workspace; applyMetadata(response) }
+        preferences = validatedPreferences(preferences, for: snapshot)
         cacheNeedsRepair = false; canSave = true; persistenceError = nil
+        if snapshot != workspace || preferences != next { persist(.all) }
         markConnectionRecovered()
-        if useResponse, let client = macClient {
+        if accepted, let client = macClient {
             await updateDirectRoute(for: client, endpoints: response.directEndpoints, generation: generation)
         }
     }
-    public func retrySavingRemoteCache() throws {
+    public func retrySavingRemoteCache() async throws {
         guard isRemote, canSave, !cacheNeedsRepair, let remotePersistence else { throw MacError.server("请先修复手机缓存。") }
-        do {
-            try remotePersistence.save(WorkspaceDocument(snapshot: snapshot, preferences: preferences))
-            persistenceError = nil
-        } catch {
-            persistenceError = "无法保存修改：\(error.localizedDescription)"
-            throw error
-        }
+        guard !creatingTask else { throw MacError.server("请等待任务创建完成。") }
+        let generation = connectionGeneration
+        pendingPreferences?.cancel()
+        pendingPreferences = nil
+        try await enqueue(.all, on: remotePersistence).value
+        guard generation == connectionGeneration else { throw MacError.disconnected }
     }
     @discardableResult public func command(_ name: String, input: JSONValue = [:], requestID: String = UUID().uuidString) async throws -> JSONValue {
         guard let client = macClient else { throw MacError.disconnected }
@@ -670,7 +730,13 @@ import Observation
         if let pending = preferences.pendingTaskCreation, pending != draft { throw MacError.server("请先确认上一次任务创建结果。") }
         // A failed local write prevents sending: otherwise a killed app could
         // lose the operation ID after the Mac has already committed the task.
-        try savePendingTaskCreation(draft)
+        guard !creatingTask else { throw MacError.server("请等待任务创建完成。") }
+        creatingTask = true
+        let generation = connectionGeneration
+        defer { if generation == connectionGeneration { creatingTask = false } }
+        try await savePendingTaskCreation(draft)
+        guard generation == connectionGeneration, macClient === client else { throw MacError.disconnected }
+        try Task.checkCancellation()
         let response = try await performRemoteCommand(using: { try await client.command("mobile:task-create", input: draft.input) })
         // A newer snapshot may already contain a later edit or deletion. The
         // creation receipt is confirmed against its own response, without
@@ -678,38 +744,39 @@ import Observation
         guard let id = response.result["taskId"].string, response.workspace.tasks.contains(where: { $0.id == id }) else {
             throw MacError.server("暂时无法确认任务结果，请重试确认。")
         }
-        try savePendingTaskCreation(nil)
+        guard generation == connectionGeneration, macClient === client else { throw MacError.disconnected }
+        try await savePendingTaskCreation(nil)
         return id
     }
-    public func discardPendingTaskCreation() throws { try savePendingTaskCreation(nil) }
-    private func savePendingTaskCreation(_ draft: TaskCreationDraft?) throws {
+    public func discardPendingTaskCreation() async throws {
+        guard !creatingTask else { throw MacError.server("请等待任务创建完成。") }
+        let generation = connectionGeneration
+        creatingTask = true
+        defer { if generation == connectionGeneration { creatingTask = false } }
+        try await savePendingTaskCreation(nil)
+    }
+    private func savePendingTaskCreation(_ draft: TaskCreationDraft?) async throws {
         guard isRemote, canSave, let remotePersistence else { throw MacError.server("无法保存创建记录，请先恢复本地缓存。") }
-        var next = preferences; next.pendingTaskCreation = draft
-        let doc = WorkspaceDocument(snapshot: snapshot, preferences: next)
-        if let file = remotePersistence as? FileWorkspacePersistence {
-            try file.saveImmediate(doc)
-        } else {
-            try remotePersistence.save(doc)
+        let generation = connectionGeneration
+        var next = preferences
+        next.pendingTaskCreation = draft
+        try await enqueue(.journal, on: remotePersistence, preferences: next).value
+        guard generation == connectionGeneration else { throw MacError.disconnected }
+        // Preserve unrelated edits made while writing the operation ID.
+        if storedPreferences.pendingTaskCreation != draft {
+            withMutation(keyPath: \.preferences) { storedPreferences.pendingTaskCreation = draft }
         }
-        canSave = false; preferences = next; canSave = true
-        persistenceError = nil
     }
 
-    public func flushPersistence() {
-        (remotePersistence as? FileWorkspacePersistence)?.flush()
-        (persistence as? FileWorkspacePersistence)?.flush()
-    }
     private func applyRemote(_ value: WorkspaceSnapshot, updateSyncTime: Bool = true) {
         let snapshotChanged = replaceSnapshot(value)
         let firstSync = !hasCompletedInitialSync
         let hadFailure = connectionDiagnosis != nil || connectionError != nil || connectionStatus != "已连接"
         if snapshotChanged { snapshotETag = nil }
         let next = selectionNeedsValidation ? validatedPreferences(preferences, for: snapshot) : nil
-        if let next, preferences != next {
-            preferences = next // The preference setter persists the new snapshot too.
-        } else if snapshotChanged || firstSync || persistenceError != nil {
-            persist()
-        }
+        if let next, preferences != next { preferences = next }
+        if snapshotChanged || firstSync { persist() }
+        else if !failedWrites.isEmpty { persist(failedWrites) }
         selectionNeedsValidation = false
         markConnectionRecovered(updateSyncTime: updateSyncTime || snapshotChanged || firstSync || hadFailure)
     }
@@ -764,44 +831,65 @@ import Observation
         return next
     }
 
-    public init(persistence: (any WorkspacePersistence)? = nil) {
-        self.persistence = persistence
-        var document = WorkspaceDocument(snapshot: PreviewData.workspace())
-        do { if let loaded = try persistence?.load() { document = loaded } }
-        catch { canSave = false; persistenceError = "无法读取本地数据，原文件已保留。\n\(error.localizedDescription)" }
+    public init(initialSnapshot: WorkspaceSnapshot = PreviewData.workspace()) {
+        storedSnapshot = initialSnapshot
+        storedPreferences = Preferences()
+        hostIndices = Self.indices(initialSnapshot.hosts)
+        sessionIndices = Self.indices(initialSnapshot.sessions)
+        taskIndices = Self.indices(initialSnapshot.tasks)
+        storedPreferences = validatedPreferences(storedPreferences, for: initialSnapshot)
+        navigationPreferences = NavigationPreferences(storedPreferences)
+    }
+
+    public convenience init(persistence: any WorkspacePersistence) async {
+        self.init(initialSnapshot: .empty)
+        await restorePreview(from: persistence)
+    }
+
+    public func restorePreview(from disk: any WorkspacePersistence) async {
+        guard !isRemote, !isRestoringCache, persistence == nil else { return }
+        isRestoringCache = true
+        canSave = false
+        let generation = connectionGeneration
+        let preview = PreviewData.workspace()
+        var document = WorkspaceDocument(snapshot: preview)
+        var failure: Error?
+        do { if let loaded = try await disk.load(defaultSnapshot: preview) { document = loaded } }
+        catch { failure = error }
+        guard generation == connectionGeneration else { return }
+        persistence = disk
         document.preferences.terminalSize = min(24, max(10, document.preferences.terminalSize))
-        storedSnapshot = document.snapshot
-        storedPreferences = document.preferences
-        hostIndices = Self.indices(document.snapshot.hosts)
-        sessionIndices = Self.indices(document.snapshot.sessions)
-        taskIndices = Self.indices(document.snapshot.tasks)
-        storedPreferences = validatedPreferences(document.preferences, for: document.snapshot)
+        snapshot = document.snapshot
+        preferences = validatedPreferences(document.preferences, for: document.snapshot)
+        isRestoringCache = false
+        if let failure { persistenceError = "无法读取本地数据，原文件已保留。\n\(failure.localizedDescription)" }
+        else { canSave = true }
     }
 
     public var focusedTasks: [WorkTask] {
-        let tasks = snapshot.tasks
-        return preferences.focusedTaskIDs.compactMap { id in taskIndices[id].map { tasks[$0] } }
+        let tasks = workTasks
+        return navigationPreferences.focusedTaskIDs.compactMap { id in taskIndices[id].map { tasks[$0] } }
     }
 
     public func host(_ id: String?) -> Host? {
-        let rows = snapshot.hosts
+        let rows = hosts
         return id.flatMap { hostIndices[$0] }.map { rows[$0] }
     }
 
     public func session(_ id: String?) -> TerminalSession? {
-        let rows = snapshot.sessions
+        let rows = sessions
         return id.flatMap { sessionIndices[$0] }.map { rows[$0] }
     }
     public func hostForTask(_ task: WorkTask) -> Host? { host(session(task.sessionID)?.hostID) }
     public func tasks(in stageID: String? = nil) -> [WorkTask] {
-        let hostID = preferences.selectedHostID
-        let rows = snapshot
-        if stageID == nil, hostID == nil { return rows.tasks }
-        return rows.tasks.filter { task in
+        let hostID = navigationPreferences.selectedHostID
+        if stageID == nil, hostID == nil { return workTasks }
+        let sessions = hostID == nil ? [] : self.sessions
+        return workTasks.filter { task in
             guard stageID == nil || task.stageID == stageID else { return false }
             guard let hostID else { return true }
             guard let id = task.sessionID, let index = sessionIndices[id] else { return false }
-            return rows.sessions[index].hostID == hostID
+            return sessions[index].hostID == hostID
         }
     }
     /// Tasks across every stage that are blocked on the user: the Mac flagged
@@ -816,7 +904,7 @@ import Observation
         let index = (current + offset % snapshot.stages.count + snapshot.stages.count) % snapshot.stages.count
         preferences.selectedStageID = snapshot.stages[index].id
     }
-    public func isFocused(_ taskID: String) -> Bool { preferences.focusedTaskIDs.contains(taskID) }
+    public func isFocused(_ taskID: String) -> Bool { navigationPreferences.focusedTaskIDs.contains(taskID) }
     public func toggleFocus(_ taskID: String) {
         guard taskIndices[taskID] != nil else { return }
         if isFocused(taskID) { preferences.focusedTaskIDs.removeAll { $0 == taskID } }
@@ -849,7 +937,7 @@ import Observation
         }
         let changed = replaceSnapshot(next)
         if preferences.selectedHostID == id { preferences.selectedHostID = nil }
-        else if changed { persist() }
+        if changed { persist() }
     }
     public func requireSession(for task: WorkTask) throws -> TerminalSession {
         guard let session = session(task.sessionID) else { throw WorkspaceError.missingSession }
@@ -888,7 +976,7 @@ import Observation
         let exists = taskIndices[id] != nil
         if exists { snapshot.tasks.removeAll { $0.id == id } }
         if isFocused(id) { preferences.focusedTaskIDs.removeAll { $0 == id } }
-        else if exists { persist() }
+        if exists { persist() }
     }
     @discardableResult public func createBot(name: String, symbol: String, responsibility: String, runHostID: String?, hostIDs: [String]) throws -> Bot {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -907,7 +995,7 @@ import Observation
         persist()
     }
     public func isConversationPinned(_ id: String) -> Bool {
-        preferences.pinnedConversationIDs?.contains(id) == true
+        navigationPreferences.pinnedConversationIDs?.contains(id) == true
     }
     public func toggleConversationPinned(_ id: String) {
         var ids = preferences.pinnedConversationIDs ?? []
@@ -915,9 +1003,175 @@ import Observation
         else { ids.insert(id, at: 0) }
         preferences.pinnedConversationIDs = ids.isEmpty ? nil : ids
     }
-    private func persist() {
-        guard canSave else { return }
-        do { try (isRemote ? remotePersistence : persistence)?.save(WorkspaceDocument(snapshot: snapshot, preferences: preferences)); persistenceError = nil }
-        catch { persistenceError = "无法保存修改：\(error.localizedDescription)" }
+    private var activeDisk: (any WorkspacePersistence)? { isRemote ? remotePersistence : persistence }
+
+    private func schedulePreferences() {
+        guard canSave, activeDisk != nil else { return }
+        pendingPreferences?.cancel()
+        pendingPreferences = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            self?.drainPreferences()
+        }
+    }
+
+    private func drainPreferences() {
+        guard let pendingPreferences else { return }
+        pendingPreferences.cancel()
+        self.pendingPreferences = nil
+        persist(.preferences)
+    }
+
+    private func drainSnapshot() {
+        guard let pendingSnapshot else { return }
+        pendingSnapshot.cancel()
+        self.pendingSnapshot = nil
+        if canSave, let disk = activeDisk { enqueue(.snapshot, on: disk) }
+    }
+
+    private func drainPendingWrites() {
+        drainSnapshot()
+        drainPreferences()
+    }
+
+    /// A lifecycle boundary must not leave the latest edit waiting for a timer.
+    public func flushPersistence() async {
+        drainPendingWrites()
+        _ = await writeTail?.result
+    }
+
+    private func persist(_ changes: WorkspaceChanges = .snapshot) {
+        guard canSave, let disk = activeDisk else { return }
+        var parts = changes
+        if creatingTask { parts.remove(.journal) }
+        // Coalesce only replaceable snapshots, before the FIFO captures the
+        // document. Journal and queue commits must still wait for durable I/O.
+        if parts == .snapshot, let file = disk as? FileWorkspacePersistence, file.asyncWrites {
+            guard pendingSnapshot == nil else { return }
+            pendingSnapshot = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                self?.drainSnapshot()
+            }
+        } else if !parts.isEmpty {
+            enqueue(parts, on: disk)
+        }
+    }
+
+    // A standalone Chat page and the warm pool may have different models for
+    // the same pane. Only one of them may reserve or dispatch its queue head.
+    public func deliveringMessage(in scope: ConversationScope) -> String? {
+        deliveries[scope.session.storageKey]?.id
+    }
+
+    public func claimAgentDelivery(in scope: ConversationScope, message: QueuedAgentMessage) -> AgentDelivery? {
+        let key = scope.session.storageKey
+        guard deliveries[key] == nil, scope.session == conversationScope(scope.sessionID),
+              message.matches(scope), message.failure == nil, message.movingToDraft != true else { return nil }
+        let lease = AgentDelivery(key: key, id: message.id)
+        deliveries[key] = lease
+        return lease
+    }
+
+    public func markDispatched(_ lease: AgentDelivery) -> Bool {
+        guard deliveries[lease.key] == lease else { return false }
+        deliveries[lease.key]?.dispatched = true
+        return true
+    }
+
+    public func endAgentDelivery(_ lease: AgentDelivery) {
+        if deliveries[lease.key]?.token == lease.token { deliveries[lease.key] = nil }
+    }
+
+    private func detachAgentQueues() {
+        let unsent = deliveries.values.filter { !$0.dispatched }
+        if !unsent.isEmpty, canSave, let disk = activeDisk {
+            // Ordered behind the reservation on the original disk, even when
+            // detach races the save. Sent requests must remain uncertain.
+            enqueue(.preferences, on: disk, queueEdit: { preferences in
+                for lease in unsent {
+                    guard let head = preferences.agentMessageQueues?[lease.key]?.messages.first,
+                          head.id == lease.id, head.failure == AgentMessageQueue.unconfirmedDelivery else { continue }
+                    preferences.agentMessageQueues?[lease.key]?.retry(lease.id)
+                }
+            })
+        }
+        deliveries = [:]
+        queueState = QueueState()
+    }
+
+    /// Apply on the same FIFO as all preference snapshots. Uncommitted edits
+    /// are invisible even to a concurrent observer attempting auto-delivery.
+    public func commitAgentQueue(
+        in scope: ConversationScope, delivery: AgentDelivery? = nil,
+        _ edit: @escaping @MainActor (inout AgentMessageQueue) throws -> Void
+    ) async throws {
+        guard let client = macClient, conversationScope(scope.sessionID) == scope.session else {
+            throw MacError.disconnected
+        }
+        guard canSave, let disk = activeDisk else { throw MacError.server("无法保存队列，请先恢复手机缓存。") }
+        let fingerprint = client.credentials.fingerprint
+        let key = scope.session.storageKey
+        let active = deliveries[key]
+        if let delivery, active?.token != delivery.token { throw CancellationError() }
+        try await enqueue(.preferences, on: disk, queueEdit: { preferences in
+            var queues = preferences.agentMessageQueues ?? [:]
+            var queue = queues[key] ?? AgentMessageQueue(macFingerprint: fingerprint)
+            guard queue.macFingerprint == fingerprint else { throw MacError.disconnected }
+            if queues[key] == nil, let legacy = queues[scope.sessionID], legacy.macFingerprint == fingerprint {
+                queues.removeValue(forKey: scope.sessionID)
+                queue = legacy
+                queue.lastSentSequence = nil
+            }
+            let head = queue.messages.first
+            try edit(&queue)
+            if let active, delivery == nil, active.id == head?.id, queue.messages.first != head {
+                throw CancellationError()
+            }
+            queues[key] = queue.messages.isEmpty && queue.lastSentSequence == nil ? nil : queue
+            preferences.agentMessageQueues = queues.isEmpty ? nil : queues
+        }).value
+        // Success belongs to the captured pairing. Reporting failure after
+        // detach would leave the caller holding an already enqueued draft.
+    }
+
+    /// Establish FIFO order *before* leaving MainActor. Actor mailboxes alone
+    /// cannot order independently scheduled tasks, even for the same disk.
+    @discardableResult private func enqueue(
+        _ parts: WorkspaceChanges, on disk: any WorkspacePersistence, preferences: Preferences? = nil,
+        queueEdit: (@MainActor (inout Preferences) throws -> Void)? = nil
+    ) -> Task<Void, Error> {
+        if parts.contains(.snapshot) {
+            // A full save (including an explicit retry) supersedes the timer.
+            pendingSnapshot?.cancel()
+            pendingSnapshot = nil
+        }
+        let captured = WorkspaceDocument(snapshot: snapshot, preferences: preferences ?? self.preferences)
+        let task = Task { [weak self, previous = writeTail, generation = connectionGeneration, queueState] in
+            _ = await previous?.result
+            // Rebase snapshots captured while an earlier transaction was waiting on disk.
+            var document = captured
+            document.preferences.agentMessageQueues = queueState.committed
+            try queueEdit?(&document.preferences)
+            do {
+                try await disk.save(document, changes: parts)
+                if queueEdit != nil { queueState.committed = document.preferences.agentMessageQueues }
+                guard let self, self.connectionGeneration == generation else { return }
+                if queueEdit != nil, self.storedPreferences.agentMessageQueues != queueState.committed {
+                    self.withMutation(keyPath: \.preferences) {
+                        self.storedPreferences.agentMessageQueues = queueState.committed
+                        self.queuesRevision &+= 1
+                    }
+                }
+                self.failedWrites.subtract(parts)
+                if self.failedWrites.isEmpty { self.persistenceError = nil }
+            } catch {
+                if let self, self.connectionGeneration == generation {
+                    self.failedWrites.formUnion(parts)
+                    self.persistenceError = "无法保存修改：\(error.localizedDescription)"
+                }
+                throw error
+            }
+        }
+        writeTail = task
+        return task
     }
 }

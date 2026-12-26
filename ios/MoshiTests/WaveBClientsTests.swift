@@ -291,7 +291,7 @@ private final class WaveBCommandFixture: Sendable {
             FixtureConnection(reply: fixture.reply)
         }
         let persistence = FileWorkspacePersistence(url: directory.appending(path: "workspace.json"))
-        try store.connect(to: MacClient(credentials: credentials, requestTimeout: 1, transport: transport), persistence: persistence)
+        try await store.connect(to: MacClient(credentials: credentials, requestTimeout: 1, transport: transport), persistence: persistence)
         await store.refreshRemote(using: {
             MacSnapshotResponse(workspace: workspace, name: "Fixture", version: "test", protocol: 1, capabilities: capabilities)
         })

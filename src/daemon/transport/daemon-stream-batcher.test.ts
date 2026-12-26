@@ -1,6 +1,7 @@
 import type { Socket } from 'node:net'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DaemonEvent } from '../protocol/daemon-protocol'
+import * as ndjson from '../shared/ndjson-framer'
 import { DaemonStreamBatcher, type StreamBatcherOptions } from './daemon-stream-batcher'
 
 function stream(writableLength = 0) {
@@ -8,6 +9,7 @@ function stream(writableLength = 0) {
   const completions: (() => void)[] = []
   const socket = {
     destroyed: false,
+    destroy() { this.destroyed = true },
     writableLength,
     write(line: string, done?: () => void) {
       frames.push(line)
@@ -32,7 +34,137 @@ const exited = (sessionId: string): DaemonEvent => ({ type: 'event', event: 'exi
 
 describe('DaemonStreamBatcher', () => {
   beforeEach(() => vi.useFakeTimers())
-  afterEach(() => vi.useRealTimers())
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('shares matching NDJSON slices and controls without mixing per-client cuts or session ids', () => {
+    const a = stream(), b = stream()
+    const batcher = new DaemonStreamBatcher(id => id === 'a' ? a.wire : b.wire, { isOnlyReader: () => false })
+    const encode = vi.spyOn(ndjson, 'encodeNdjson')
+    const body = 'x'.repeat(64 * 1024 - 1) + '猫🐈\n'
+    const control = exited('one')
+    for (const id of ['a', 'b']) {
+      batcher.enqueue(id, 'one', body)
+      batcher.enqueueControl(id, 'one', control)
+      batcher.enqueue(id, 'two', 'same')
+      batcher.enqueue(id, 'three', 'same')
+    }
+    batcher.enqueue('b', 'three', ' extra')
+    batcher.flush('a')
+    batcher.flush('b')
+    expect(a.events().slice(0, 4)).toEqual(b.events().slice(0, 4))
+    expect(a.events().slice(2)).toEqual([control, dataEvent('two', 'same'), dataEvent('three', 'same')])
+    expect(b.events().at(-1)).toEqual(dataEvent('three', 'same extra'))
+    expect(encode).toHaveBeenCalledTimes(6)
+    vi.advanceTimersByTime(1)
+    batcher.enqueue('a', 'two', 'same')
+    batcher.flush('a')
+    expect(encode).toHaveBeenCalledTimes(7)
+    batcher.clear()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('stops on write(false), gaps only the over-budget observer and keeps the other consumer lossless', () => {
+    const slow = stream(), fast = stream()
+    const pause = vi.fn()
+    const batcher = new DaemonStreamBatcher(id => id === 'slow' ? slow.wire : fast.wire, {
+      isOnlyReader: () => false, onProducerBackpressureChanged: pause
+    })
+    const write = slow.socket.write.bind(slow.socket)
+    slow.socket.write = (line, done) => { write(line, done); return false }
+    batcher.enqueue('slow', 'one', 'sent')
+    batcher.enqueue('slow', 'two', 'independent')
+    batcher.flush('slow')
+    const data = '中文🐈'.repeat(16 * 1024)
+    for (let index = 0; index < 64; index++) {
+      batcher.enqueue('slow', 'one', data)
+      batcher.enqueue('fast', 'one', data)
+      batcher.flush('fast')
+      fast.ack()
+    }
+    expect(batcher.queuedCharsForClient('slow')).toBe('independent'.length)
+    batcher.enqueueControl('slow', 'one', exited('one'))
+    batcher.enqueueControl('fast', 'one', exited('one'))
+    vi.advanceTimersByTime(5)
+    expect(slow.events()).toEqual([dataEvent('one', 'sent')])
+    expect(fast.events()).toEqual([...Array(64).fill(dataEvent('one', data)), exited('one')])
+    expect(pause).not.toHaveBeenCalled()
+    slow.socket.write = write
+    batcher.flush('slow')
+    expect(slow.events()).toEqual([dataEvent('one', 'sent'), dataEvent('two', 'independent'), gap('one'), exited('one')])
+    slow.ack()
+    fast.ack()
+    expect(batcher['gaps'].size).toBe(0)
+    expect(batcher['backpressure'].bytesForClient('slow')).toBe(0)
+  })
+
+  it('unpauses when another reader attaches, ignoring the old watchdog and limiting only the slow copy', () => {
+    let sole = true
+    const slow = stream(128 * 1024), fast = stream()
+    const pause = vi.fn<NonNullable<StreamBatcherOptions['onProducerBackpressureChanged']>>()
+    const batcher = new DaemonStreamBatcher(id => id === 'slow' ? slow.wire : fast.wire, {
+      isOnlyReader: () => sole, onProducerBackpressureChanged: pause
+    })
+    batcher.enqueue('slow', 'one', 'x'.repeat(2 * 1024 * 1024))
+    const stale = pause.mock.calls[0][2]!
+    sole = false
+    batcher.readersChanged()
+    expect(pause).toHaveBeenLastCalledWith('one', false)
+    stale()
+    expect(batcher.queuedCharsForClient('slow')).toBe(2 * 1024 * 1024)
+    batcher.enqueue('slow', 'one', 'live')
+    batcher.enqueue('fast', 'one', 'live')
+    vi.advanceTimersByTime(2)
+    expect(slow.events()).toEqual([gap('one')])
+    expect(fast.events()).toEqual([dataEvent('one', 'live')])
+    batcher.clear()
+    expect(batcher['gaps'].size).toBe(0)
+  })
+
+  it.each(['detach', 'disconnect', 'reattach'])('does not mute a replacement subscription after %s', action => {
+    const slow = stream(128 * 1024)
+    const batcher = new DaemonStreamBatcher(() => slow.wire, { isOnlyReader: () => false })
+    batcher.enqueue('slow', 'one', 'x'.repeat(1024 * 1024))
+    batcher.flush('slow')
+    expect(slow.events()).toEqual([gap('one')])
+    if (action === 'detach') batcher.clearSession('slow', 'one')
+    else if (action === 'disconnect') batcher.clear('slow')
+    else batcher.enqueueControl('slow', 'one', { type: 'event', event: 'attached', sessionId: 'one', attachmentId: 'cut' })
+    expect(batcher['gaps'].size).toBe(0)
+    slow.socket.writableLength = 0
+    batcher.enqueue('slow', 'one', 'after cut')
+    batcher.flush('slow')
+    expect(slow.events().at(-1)).toEqual(dataEvent('one', 'after cut'))
+    slow.socket.writableLength = 128 * 1024
+    batcher.enqueue('slow', 'one', 'x'.repeat(1024 * 1024))
+    slow.ack() // Delayed write callbacks from the first gap and the replacement view.
+    batcher.enqueue('slow', 'one', 'still gapped')
+    expect(batcher.queuedCharsForClient('slow')).toBe(0)
+    batcher.flush('slow')
+    expect(slow.events().filter(e => e.event === 'dataGap')).toHaveLength(2)
+    batcher.clear('slow')
+    expect(batcher['gaps'].size).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('disconnects only the overflowing client when a stalled stream accumulates undroppable controls', () => {
+    const slow = stream(), fast = stream()
+    slow.socket.write = () => false
+    const batcher = new DaemonStreamBatcher(id => id === 'slow' ? slow.wire : fast.wire, { isOnlyReader: () => false })
+    batcher.enqueue('slow', 'one', 'blocked')
+    batcher.flush('slow')
+    const control: DaemonEvent = { type: 'event', event: 'options', sessionId: 'one', options: { text: 'x'.repeat(64 * 1024) } }
+    for (let i = 0; i < 70; i++) batcher.enqueueControl('slow', 'one', control)
+    batcher.enqueue('fast', 'one', 'ok')
+    batcher.flush('fast')
+    expect(slow.socket.destroyed).toBe(true)
+    expect(batcher['backpressure'].bytesForClient('slow')).toBe(0)
+    expect(fast.socket.destroyed).toBe(false)
+    expect(fast.events()).toEqual([dataEvent('one', 'ok')])
+    batcher.clear()
+  })
 
   it('coalesces adjacent output into NDJSON after 2 ms without moving data across controls or sessions', () => {
     const client = stream()

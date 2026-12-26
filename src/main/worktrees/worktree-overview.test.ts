@@ -1,7 +1,7 @@
 // The overview script runs for real against throwaway repositories: the same argv and stdin the
 // ssh runner would send, executed here with HOME pointing at a temporary directory.
 import { execFile, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -103,6 +103,37 @@ describe("WorktreeOverviewService", () => {
     expect(runner.calls[0].argv.slice(0, 2)).toEqual(["sh", "-c"]);
     expect(runner.calls[0].argv.slice(3)).toEqual(["moshi-worktrees"]);
     expect(runner.calls[0].stdin).toBe(`D ${join(repo, "src")}\nD ${moshi}\nD /nowhere\nD ${scratch}\nD ${link}\nS ${external}\n`);
+  });
+
+  it("prioritizes a late active tree within the host budget and uses one status query per tree", async () => {
+    const bin = join(scratch, "fake-bin");
+    mkdirSync(bin);
+    const paths = Array.from({ length: 46 }, (_, i) => join(scratch, "tree " + i));
+    for (const path of paths) mkdirSync(path);
+    const active = paths.at(-1)!;
+    const log = join(bin, "log");
+    writeFileSync(join(bin, "trees"), paths.map(path => "worktree " + path + "\nHEAD abcdef1\n\n").join(""));
+    writeFileSync(join(bin, "git"), `#!/bin/sh
+case "$1:$3" in
+  rev-parse:*) pwd; echo "$HOME" ;;
+  -C:worktree) cat "$BIN/trees" ;;
+  -C:status) echo "$2" >> "$BIN/log"; echo '# branch.head branch' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+    const runner = new LocalRunner({ ...env, BIN: bin, PATH: bin + ":" + process.env.PATH });
+    const state = snapshot();
+    state.hosts[0].sessions = [{ cwd: active, runtimeState: "working" }] as typeof state.hosts[0]["sessions"];
+    const service = new WorktreeOverviewService({ runner, host: async () => host, snapshot: () => state });
+    const answer = await service.overview({ hostId: host.id, directories: paths });
+    const reads = readFileSync(log, "utf8").trim().split("\n");
+    expect(reads).toHaveLength(40);
+    expect(reads.slice(0, 2)).toContain(active);
+    expect(answer.repos[0].worktrees).toHaveLength(46);
+    expect(answer.repos[0].worktrees.at(-1)?.status).toEqual({ dirty: false });
+    expect(answer.repos[0].worktrees[44].activityAt).toBeUndefined();
+    service.forget(host.id);
+    expect(service["hosts"].size).toBe(0);
   });
 
   it("reuses an answer for the same question for a while, and asks again when forced or forgotten", async () => {

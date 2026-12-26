@@ -25,6 +25,7 @@ use elo_voice_control::{
         SpeakerControl, SpeakerProfileStore, VoiceService, parse_spoken_reply,
         spoken_reply_instructions,
     },
+    speech::SpeechStream,
     supervisor::SidecarSupervisor,
 };
 use serde_json::{Value, json};
@@ -673,14 +674,57 @@ async fn core_module_dispatches_voice_routes_with_a_trusted_principal() {
         .unwrap()["active"],
         true
     );
-    assert!(
-        rpc(
-            &module,
-            "voice.discussion.endCall",
-            json!({"callId": active["callId"]})
-        )
+    let call = json!({"callId": active["callId"]});
+    assert_eq!(
+        rpc(&mobile, "voice.discussion.endCall", call.clone())
+            .await
+            .result
+            .unwrap()["ended"],
+        false
+    );
+    // A second authorized principal can cancel the discussion even though
+    // the first one owns its call ID. This must release the shared slot.
+    let params = json!({"discussionId": id});
+    assert_eq!(
+        rpc(&mobile, "voice.discussion.cancel", params.clone())
+            .await
+            .result
+            .unwrap()["cancelled"],
+        true
+    );
+    assert!(!service.is_call_active(id.as_str().unwrap()));
+    let replacement = rpc(&module, "voice.discussion.startCall", params.clone())
         .await
-        .ok
+        .result
+        .unwrap();
+    assert_eq!(
+        rpc(&module, "voice.discussion.endCall", call)
+            .await
+            .result
+            .unwrap()["ended"],
+        false
+    );
+    assert_eq!(
+        rpc(&module, "voice.discussion.endCall", replacement)
+            .await
+            .result
+            .unwrap()["ended"],
+        true
+    );
+    // Either ordering of concurrent RPCs is legal. A cancellation that
+    // observed the registration must never leave a still-active lease.
+    let (start, cancel) = tokio::join!(
+        rpc(&module, "voice.discussion.startCall", params.clone()),
+        rpc(&module, "voice.discussion.cancel", params),
+    );
+    let cancelled = cancel.result.unwrap()["cancelled"].as_bool().unwrap();
+    assert_eq!(service.is_call_active(id.as_str().unwrap()), !cancelled);
+    assert_eq!(
+        rpc(&module, "voice.discussion.endCall", start.result.unwrap())
+            .await
+            .result
+            .unwrap()["ended"],
+        !cancelled
     );
     let run = rpc(
         &module,
@@ -688,7 +732,22 @@ async fn core_module_dispatches_voice_routes_with_a_trusted_principal() {
         json!({"discussionId": id, "text": "<spoken_reply>Bonjour</spoken_reply>Un résultat."}),
     )
     .await;
-    assert_eq!(run.result.unwrap()["outcome"]["reply"]["speech"], "Bonjour");
+    let result = run.result.unwrap();
+    assert_eq!(result["outcome"]["reply"]["speech"], "Bonjour");
+    let page = rpc(
+        &module,
+        "voice.discussion.runStatus",
+        json!({"discussionId": id, "runId": result["runId"], "speechFrom": 0, "waitMs": 100}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(
+        page["speech"]["segments"],
+        json!([{"sequence": 0, "speech":"Bonjour"}])
+    );
+    assert_eq!(page["speech"]["finished"], true);
+    assert_eq!(page["outcome"], result["outcome"]);
     let p = rpc(
         &module,
         "voice.action.propose",
@@ -740,6 +799,18 @@ async fn core_module_dispatches_voice_routes_with_a_trusted_principal() {
             .code,
         ErrorCode::Unavailable
     );
+}
+
+#[test]
+fn unclosed_spoken_reply_is_visible_without_synthesizing_a_truncated_summary() {
+    for (input, expected) in [
+        ("<spoken_reply>结论。后续细节", "结论。后续细节"),
+        ("正文\n<spoken_reply>补充", "正文\n补充"),
+    ] {
+        let reply = parse_spoken_reply(input);
+        assert_eq!(reply.text, expected);
+        assert!(reply.speech.is_none());
+    }
 }
 
 #[test]
@@ -834,4 +905,69 @@ fn imports_flat_legacy_voice_settings_and_persists_updates() {
     )
     .unwrap();
     assert!(service.settings().unwrap().can_use_gemini_live());
+}
+
+#[tokio::test]
+async fn a_subscriber_can_speak_before_the_answer_finishes() {
+    struct Streaming(Notify);
+
+    #[async_trait]
+    impl DiscussionDispatcher for Streaming {
+        async fn dispatch(&self, _: DiscussionJob, _: Cancellation) -> CoreResult<DiscussionReply> {
+            unreachable!()
+        }
+        async fn dispatch_stream(
+            &self,
+            _: DiscussionJob,
+            _: Cancellation,
+            stream: SpeechStream,
+        ) -> CoreResult<DiscussionReply> {
+            stream.push("先告诉你第一个结果，这次测试已经通过。");
+            self.0.notified().await;
+            stream.push("后续说明");
+            Ok(DiscussionReply {
+                text: "完整回答".into(),
+                speech: None,
+            })
+        }
+    }
+    let dispatcher = Arc::new(Streaming(Notify::new()));
+    let runner = DiscussionQueueRunner::new(Arc::new(RunRegistry::default()), dispatcher.clone());
+    let run = runner.enqueue(job("stream", "discussion")).unwrap();
+    let first = run.speech_from(0, Duration::from_secs(2)).await;
+    assert_eq!(
+        first.segments[0].speech,
+        "先告诉你第一个结果，这次测试已经通过。"
+    );
+    assert!(matches!(run.status(), RunStatus::Running));
+    assert!(!first.gap && !first.finished);
+    dispatcher.0.notify_one();
+    let last = run
+        .speech_from(first.next_sequence, Duration::from_secs(2))
+        .await;
+    assert_eq!(last.segments[0].speech, "后续说明");
+    assert!(last.finished);
+    assert!(matches!(run.wait().await, RunStatus::Completed { .. }));
+    runner.shutdown().await;
+}
+
+#[test]
+fn live_call_keeps_admission_when_background_work_is_saturated() {
+    let registry = Arc::new(RunRegistry::default());
+    let _runs: Vec<_> = (0..15)
+        .map(|i| {
+            registry
+                .try_register(&format!("d{i}"), &format!("r{i}"), RunKind::Queue)
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        registry
+            .try_register("extra", "extra", RunKind::Queue)
+            .is_err()
+    );
+    let _live = registry
+        .try_register("call", "call", RunKind::Live)
+        .unwrap();
+    assert_eq!(registry.active_count(), 16);
 }

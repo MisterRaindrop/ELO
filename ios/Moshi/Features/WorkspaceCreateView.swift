@@ -538,8 +538,8 @@ struct WorkspaceCreateView: View {
         }
         let siblings = makeTopology().siblings(for: session.id).map(\.id)
         let hasPrompt = !clean(prompt).isEmpty
-        if hasPrompt {
-            DraftPersistenceHelper.shared.save(prompt, for: .sessionChat(sessionID: session.id))
+        if hasPrompt, let scope = store.conversationScope(session.id) {
+            DraftPersistenceHelper.shared.save(prompt, for: .scoped(.chat, scope))
         }
         // Update the bound stack before pushing, so Back skips the completed form.
         if coordinator.feedPath.last == .createWorkspace(kind: initialKind, session: sessionPrefill) {

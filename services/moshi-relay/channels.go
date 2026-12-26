@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -315,16 +316,17 @@ func (u *uplink) publish(kind string, host hostInfo) {
 // Called with the membership gate held after the roster commit. This
 // notification is independent of the hosts_snapshot sequence.
 func (u *uplink) publishRoster(version, epoch uint64) {
-	message := map[string]any{"type": "roster_updated", "version": version, "root_epoch": epoch}
+	payload, _ := json.Marshal(map[string]any{"type": "roster_updated", "version": version, "root_epoch": epoch})
+	message := outgoing{messageType: websocket.TextMessage, payload: payload}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	for _, host := range u.hosts {
-		if host.peer != nil && !controlMessage(host.peer, message) {
+		if host.peer != nil && !host.peer.enqueue(message) {
 			host.peer.close(overload)
 		}
 	}
 	for _, sub := range u.events {
-		if !controlMessage(sub.peer, message) {
+		if !sub.peer.enqueue(message) {
 			sub.peer.close(overload)
 		}
 	}

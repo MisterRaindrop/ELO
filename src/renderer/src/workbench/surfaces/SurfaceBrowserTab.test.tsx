@@ -75,10 +75,12 @@ describe("SurfaceBrowserTab", () => {
     expect(slot.style.width).toBe("390px");
     expect(slot.dataset.surfaceWebProfileId).toBe("default");
 
-    // Capture screenshot opens Annotator modal
+    // jsdom lacks a 2D renderer. Opening the modal must still work without one.
+    const context = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     fireEvent.click(screen.getByRole("button", { name: "Screenshot" }));
     expect(await screen.findByRole("dialog", { name: "Annotate Screenshot" })).toBeVisible();
     expect(invoke).toHaveBeenCalledWith(ch.webCaptureScreenshot, { id: "browser-1" });
+    expect(context).toHaveBeenCalledWith("2d");
   });
 
   it("opens collapsible diagnostics drawer, displays console/network errors, clears, and sends to Agent", async () => {

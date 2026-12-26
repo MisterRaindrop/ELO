@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import {
   activityChannels,
   type SessionTitleEntry,
@@ -9,7 +9,9 @@ const VALID_SOURCES = new Set(["custom", "native", "llm", "rule"]);
 
 let activeBridge: object | undefined;
 let loadedBridge: object | undefined;
-let currentEntries: SessionTitlesSnapshot = {};
+const emptyTitles = { entries: {} as SessionTitlesSnapshot, titlesById: new Map<string, string>() };
+let current = emptyTitles;
+let stopListening: (() => void) | undefined;
 const listeners = new Set<() => void>();
 
 function currentBridge(): Window["moshi"] | undefined {
@@ -21,7 +23,7 @@ function syncBridge(): Window["moshi"] | undefined {
   if (bridge !== activeBridge) {
     activeBridge = bridge;
     loadedBridge = undefined;
-    currentEntries = {};
+    current = emptyTitles;
   }
   return bridge;
 }
@@ -49,7 +51,9 @@ function sanitizeSnapshot(value: unknown): SessionTitlesSnapshot | undefined {
 }
 
 function publish(next: SessionTitlesSnapshot): void {
-  currentEntries = next;
+  const titlesById = new Map<string, string>();
+  for (const [id, entry] of Object.entries(next)) titlesById.set(id, entry.title);
+  current = { entries: next, titlesById };
   for (const listener of listeners) listener();
 }
 
@@ -59,54 +63,54 @@ export interface SessionTitlesState {
   setCustomTitle(sessionId: string, title?: string): Promise<void>;
 }
 
-/**
- * Subscribes to resolved/custom semantic sidebar session titles from the main process.
- * Falls back cleanly to an empty map when running in environments without the Electron bridge.
- */
-export function useSessionTitles(): SessionTitlesState {
-  syncBridge();
-  const [, setVersion] = useState(0);
-
-  useEffect(() => {
-    const bridge = syncBridge();
-    const onChange = (): void => setVersion((value) => value + 1);
-    listeners.add(onChange);
-
-    let cancelled = false;
-    const unsubscribe = bridge?.onSessionTitlesChanged?.((incoming) => {
-      if (cancelled || currentBridge() !== bridge) return;
+// The sidebar and open palette share one IPC listener and one title index.
+function subscribe(listener: () => void): () => void {
+  const bridge = syncBridge();
+  if (!listeners.size) {
+    stopListening = bridge?.onSessionTitlesChanged?.((incoming) => {
+      if (currentBridge() !== bridge) return;
       const sanitized = sanitizeSnapshot(incoming);
       if (sanitized) publish(sanitized);
     });
+  }
+  listeners.add(listener);
 
-    if (bridge?.invoke && loadedBridge !== bridge) {
-      loadedBridge = bridge;
-      void Promise.resolve(bridge.invoke<SessionTitlesSnapshot>(activityChannels.sessionTitlesGet))
-        .then((snapshot) => {
-          if (cancelled || currentBridge() !== bridge) return;
-          const sanitized = sanitizeSnapshot(snapshot);
-          if (sanitized) publish(sanitized);
-        })
-        .catch(() => {
-          if (loadedBridge === bridge) loadedBridge = undefined;
-        });
+  if (bridge?.invoke && loadedBridge !== bridge) {
+    loadedBridge = bridge;
+    // The initial request belongs to this bridge, even across StrictMode remounts.
+    // A live update or rename that arrived meanwhile supersedes the initial result.
+    const previous = current;
+    void Promise.resolve(bridge.invoke<SessionTitlesSnapshot>(activityChannels.sessionTitlesGet))
+      .then((snapshot) => {
+        if (currentBridge() !== bridge || loadedBridge !== bridge || previous !== current) return;
+        const sanitized = sanitizeSnapshot(snapshot);
+        if (sanitized) publish(sanitized);
+      })
+      .catch(() => {
+        if (loadedBridge === bridge) loadedBridge = undefined;
+      });
+  }
+
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size) {
+      stopListening?.();
+      stopListening = undefined;
     }
+  };
+}
 
-    return () => {
-      cancelled = true;
-      listeners.delete(onChange);
-      unsubscribe?.();
-    };
-  }, []);
+const noSubscription = () => () => {};
+const getSnapshot = () => current;
+const getEmpty = () => emptyTitles;
 
-  const entries = currentEntries;
-  const titlesById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const [id, entry] of Object.entries(entries)) {
-      if (entry.title.trim()) map.set(id, entry.title.trim());
-    }
-    return map;
-  }, [entries]);
+export function useSessionTitles(enabled = true): SessionTitlesState {
+  syncBridge();
+  const { entries, titlesById } = useSyncExternalStore(
+    enabled ? subscribe : noSubscription,
+    enabled ? getSnapshot : getEmpty,
+    getEmpty,
+  );
 
   const setCustomTitle = useCallback(async (sessionId: string, title?: string): Promise<void> => {
     const bridge = syncBridge();
@@ -126,6 +130,8 @@ export function useSessionTitles(): SessionTitlesState {
 export function resetSessionTitlesForTests(): void {
   activeBridge = undefined;
   loadedBridge = undefined;
-  currentEntries = {};
+  current = emptyTitles;
+  stopListening?.();
+  stopListening = undefined;
   listeners.clear();
 }

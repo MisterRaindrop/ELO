@@ -3,7 +3,6 @@ import {
   activeAutopilotStates,
   defaultAutopilotSettings,
   terminalAutopilotStates,
-  type AutopilotBrowserCommand,
   type AutopilotLoop,
   type AutopilotProject,
   type AutopilotRun,
@@ -27,6 +26,9 @@ import { AutopilotTaskDialog, type TaskDialogMode } from "./AutopilotTaskDialog"
 import { DiffReviewPane } from "./DiffReviewPane";
 import { EmbeddedBrowserPane, type BrowserCommandOutcome } from "./EmbeddedBrowserPane";
 import { ProjectSettingsModal, type ProjectSettingsTab } from "./ProjectSettingsModal";
+import { shownOnScreen } from "../activity/terminal-exposure";
+import { BACKGROUND_STATES, INBOX_STATES, summarizeRuns } from "./summary";
+import { useBrowserCommands } from "./use-browser-commands";
 import "./autopilot.css";
 
 export interface AutopilotSidebarRun {
@@ -41,6 +43,7 @@ export interface AutopilotSidebarRun {
 
 export interface AutopilotWorkspaceProps {
   active?: boolean;
+  covered?: boolean;
   sidebarToggle?: ReactNode;
   hosts: HostSnapshot[];
   tasks: TaskRecord[];
@@ -55,6 +58,8 @@ export interface AutopilotWorkspaceProps {
     running: number;
     waitingAction: number;
   }) => void;
+  onSummaryReady?: (ready: boolean) => void;
+  browserCommands?: ReturnType<typeof useBrowserCommands>;
   onOpenTerminalPath?: (input: { hostId?: string; cwd: string; command?: string }) => void;
   client?: AutopilotClient;
 }
@@ -69,22 +74,6 @@ type RunDiffState = {
 type ShipAction = ShipRunInput["action"];
 
 const SIDEBAR_HISTORY_LIMIT = 8;
-
-const INBOX_STATES: readonly AutopilotRunState[] = [
-  "inbox_ready",
-  "waiting_decision",
-  "waiting_approval",
-];
-
-const BACKGROUND_STATES: readonly AutopilotRunState[] = [
-  "queued",
-  "preparing",
-  "running",
-  "verifying",
-  "cross_reviewing",
-  "rate_limited",
-  "paused",
-];
 
 const SHIP_BLOCKED_RUNNING_STATES: readonly AutopilotRunState[] = [
   "queued",
@@ -203,6 +192,7 @@ function formatTime(iso?: string, language?: Language): string {
 
 export function AutopilotWorkspace({
   active = true,
+  covered = false,
   sidebarToggle,
   hosts,
   tasks,
@@ -213,6 +203,8 @@ export function AutopilotWorkspace({
   onCreateTaskHandled,
   onRunsChange,
   onSummaryChange,
+  onSummaryReady,
+  browserCommands,
   onOpenTerminalPath,
   client: providedClient,
 }: AutopilotWorkspaceProps) {
@@ -229,6 +221,7 @@ export function AutopilotWorkspace({
   }, [providedClient]);
 
   const [snapshot, setSnapshot] = useState<AutopilotSnapshot>(EMPTY_SNAPSHOT);
+  const [snapshotSettled, setSnapshotSettled] = useState(false);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [runDetail, setDetail] = useState<AutopilotRunDetail | null>(null);
   const [runDiff, setRunDiff] = useState<RunDiffState>();
@@ -253,8 +246,8 @@ export function AutopilotWorkspace({
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [followUpText, setFollowUpText] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [pendingBrowserCommand, setPendingBrowserCommand] =
-    useState<AutopilotBrowserCommand | null>(null);
+  const localCommands = useBrowserCommands(browserCommands ? undefined : client);
+  const { command: pendingBrowserCommand, reply } = browserCommands ?? localCommands;
 
   // Ship confirmation popover state
   const [shipPopover, setShipPopover] = useState<{
@@ -269,6 +262,11 @@ export function AutopilotWorkspace({
   const selectedRunIdRef = useRef<string | null>(selectedRunId);
   selectedRunIdRef.current = selectedRunId;
   const diffRequestIdRef = useRef(0);
+  const detailRequest = useRef(0);
+  const snapshotRequest = useRef(0);
+  const overview = useRef<HTMLDivElement>(null);
+  const markingRead = useRef(new Set<string>());
+  const acknowledged = useRef(new Set<string>());
 
   const detail = runDetail?.run.id === selectedRunId ? runDetail : null;
   const selectedDiff = runDiff?.runId === selectedRunId ? runDiff : undefined;
@@ -287,13 +285,15 @@ export function AutopilotWorkspace({
 
   const loadRunDetail = useCallback(
     async (runId: string): Promise<void> => {
+      if (selectedRunIdRef.current !== runId) return;
+      const request = ++detailRequest.current;
       try {
         const nextDetail = await client.runDetail(runId);
-        if (selectedRunIdRef.current === runId) {
+        if (selectedRunIdRef.current === runId && request === detailRequest.current) {
           setDetail(nextDetail);
         }
       } catch (err) {
-        if (selectedRunIdRef.current === runId) {
+        if (selectedRunIdRef.current === runId && request === detailRequest.current) {
           setStatusBanner({
             kind: "error",
             text: err instanceof Error ? err.message : String(err),
@@ -355,10 +355,24 @@ export function AutopilotWorkspace({
   );
 
   const refreshSnapshot = useCallback(async (): Promise<void> => {
+    const request = ++snapshotRequest.current;
     try {
       const next = await client.snapshot();
-      if (!next || !Array.isArray(next.runs)) return;
-      setSnapshot(next);
+      if (request !== snapshotRequest.current || !next || !Array.isArray(next.runs)) return;
+      // A snapshot requested before runMarkRead settled may still contain the old
+      // unread flag. Keep receipts only until the server catches up or the revision changes.
+      if (acknowledged.current.size) {
+        const stale = new Set<string>();
+        const runs = next.runs.map((run) => {
+          if (!run.unread) return run;
+          const key = `${run.id}:${run.updatedAt}`;
+          if (!acknowledged.current.has(key)) return run;
+          stale.add(key);
+          return { ...run, unread: false };
+        });
+        acknowledged.current = stale;
+        setSnapshot({ ...next, runs });
+      } else setSnapshot(next);
       setSelectedRunId((prev) => {
         if (prev && next.runs.some((r) => r.id === prev)) return prev;
         const firstInbox = next.runs.find((r) => INBOX_STATES.includes(r.state));
@@ -366,10 +380,13 @@ export function AutopilotWorkspace({
         return firstInbox?.id ?? firstActive?.id ?? next.runs[0]?.id ?? null;
       });
     } catch (err) {
+      if (request !== snapshotRequest.current) return;
       setStatusBanner({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      if (request === snapshotRequest.current) setSnapshotSettled(true);
     }
   }, [client]);
 
@@ -379,40 +396,22 @@ export function AutopilotWorkspace({
 
   const activeAutopilotRef = useRef(active);
   activeAutopilotRef.current = active;
-  const detailDirtyWhileHiddenRef = useRef(false);
-
-  useEffect(() => {
-    if (!active || !detailDirtyWhileHiddenRef.current) return;
-    detailDirtyWhileHiddenRef.current = false;
-    const current = selectedRunIdRef.current;
-    if (current) void loadRunDetail(current);
-  }, [active, loadRunDetail]);
 
   useEffect(() => {
     const unsubChanged = client.onAutopilotChanged((event) => {
       void refreshSnapshot();
       const current = selectedRunIdRef.current;
-      if (current && (!event.runIds || event.runIds.includes(current))) {
-        if (!activeAutopilotRef.current) {
-          detailDirtyWhileHiddenRef.current = true;
-        } else {
-          void loadRunDetail(current);
-        }
+      if (activeAutopilotRef.current && current && (!event.runIds || event.runIds.includes(current))) {
+        void loadRunDetail(current);
       }
     });
     const unsubFocus = client.onAutopilotFocus((runId) => {
       setSelectedRunId(runId);
       setWorkbenchTab("overview");
     });
-    const unsubBrowser = client.onAutopilotBrowserCommand((command) => {
-      setSelectedRunId(command.runId);
-      setWorkbenchTab("browser");
-      setPendingBrowserCommand(command);
-    });
     return () => {
       unsubChanged();
       unsubFocus();
-      unsubBrowser();
     };
   }, [client, loadRunDetail, refreshSnapshot]);
 
@@ -434,25 +433,23 @@ export function AutopilotWorkspace({
   }, [createTaskRequest, onCreateTaskHandled]);
 
   // Report summary badges to parent navigation rail.
+  const summaryReady = snapshot !== EMPTY_SNAPSHOT;
   useEffect(() => {
-    if (!onSummaryChange) return;
-    const unreadInbox = snapshot.runs.filter(
-      (r) => INBOX_STATES.includes(r.state) && r.unread,
-    ).length;
-    const running = snapshot.runs.filter(
-      (r) =>
-        r.state === "queued" ||
-        r.state === "preparing" ||
-        r.state === "running" ||
-        r.state === "verifying" ||
-        r.state === "cross_reviewing" ||
-        r.state === "rate_limited",
-    ).length;
-    const waitingAction = snapshot.runs.filter(
-      (r) => r.state === "waiting_decision" || r.state === "waiting_approval",
-    ).length;
-    onSummaryChange({ unreadInbox, running, waitingAction });
-  }, [onSummaryChange, snapshot.runs]);
+    if (!summaryReady || !onSummaryReady) return;
+    onSummaryReady(true);
+    return () => onSummaryReady(false);
+  }, [onSummaryReady, summaryReady]);
+  useEffect(() => {
+    if (summaryReady) onSummaryChange?.(summarizeRuns(snapshot.runs));
+  }, [onSummaryChange, snapshot.runs, summaryReady]);
+
+  // Select only the queue head. A cold snapshot can take longer than the lazy
+  // import, and the next request may belong to a different run.
+  useEffect(() => {
+    if (!pendingBrowserCommand) return;
+    setSelectedRunId(pendingBrowserCommand.runId);
+    setWorkbenchTab("browser");
+  }, [pendingBrowserCommand, snapshotSettled]);
 
   const selectedRun = useMemo(() => {
     if (!selectedRunId) return null;
@@ -465,6 +462,25 @@ export function AutopilotWorkspace({
 
   const selectedProject = selectedRun ? projectById.get(selectedRun.projectId) : undefined;
 
+  // A new or older run may be absent from the bounded snapshot. Resolve just
+  // that run even when the workspace is hidden, without marking it as read.
+  const missingBrowserRun = pendingBrowserCommand && !selectedRun
+    && pendingBrowserCommand.runId === selectedRunId && snapshotSettled
+    ? pendingBrowserCommand : undefined;
+  useEffect(() => {
+    if (!missingBrowserRun) return;
+    let cancelled = false;
+    const { runId, requestId } = missingBrowserRun;
+    void client.runDetail(runId).then((next) => {
+      if (cancelled) return;
+      if (next?.run?.id === runId) setDetail(next);
+      else reply({ requestId, error: "Autopilot run unavailable" });
+    }).catch((error: unknown) => {
+      if (!cancelled) reply({ requestId, error: error instanceof Error ? error.message : String(error) });
+    });
+    return () => { cancelled = true; };
+  }, [client, missingBrowserRun, reply]);
+
   useEffect(() => {
     diffRequestIdRef.current += 1;
     setRunDiff(undefined);
@@ -474,29 +490,71 @@ export function AutopilotWorkspace({
       return;
     }
     setShipPopover(null);
-    void loadRunDetail(selectedRunId);
-    const run = snapshot.runs.find((r) => r.id === selectedRunId);
-    if (run?.unread) {
-      void client
-        .runMarkRead(selectedRunId)
-        .then(() => {
-          setSnapshot((prev) => ({
-            ...prev,
-            runs: prev.runs.map((r) => (r.id === selectedRunId ? { ...r, unread: false } : r)),
-          }));
-        })
-        .catch(() => undefined);
-    }
   }, [selectedRunId]);
 
   useEffect(() => {
-    if (!selectedRunId) return;
+    if (!active || !selectedRunId) return;
+    void loadRunDetail(selectedRunId);
+    return () => { detailRequest.current++; };
+  }, [active, selectedRunId, loadRunDetail]);
+
+  // Selection is not a read receipt. Wait for the matching revision to be rendered in
+  // the overview, with no dialog covering it. An old completion cannot clear newer work.
+  const inboxRun = snapshot.runs.find((run) => run.id === selectedRunId);
+  const unreadRevision = inboxRun?.unread ? inboxRun.updatedAt : undefined;
+  useEffect(() => {
+    const node = overview.current;
+    if (!active || covered || !node || !selectedRunId || !unreadRevision || detail?.run.updatedAt !== unreadRevision
+      || workbenchTab !== "overview" || settingsOpen || taskDialogOpen || shipPopover || createTaskRequest
+      || (focusRunId && focusRunId !== selectedRunId)) return;
+    const key = `${selectedRunId}:${unreadRevision}`;
+    let disposed = false;
+    let intersecting = typeof IntersectionObserver === "undefined";
+    let windowFocused = document.hasFocus();
+    const acknowledge = () => {
+      if (disposed || !intersecting || !windowFocused || document.visibilityState !== "visible"
+        || !activeAutopilotRef.current || selectedRunIdRef.current !== selectedRunId
+        || markingRead.current.has(key) || acknowledged.current.has(key) || !shownOnScreen(node)
+        || [...document.querySelectorAll("[aria-modal='true'], .dialog-backdrop")].some(shownOnScreen)) return;
+      markingRead.current.add(key);
+      void client.runMarkRead(selectedRunId).then(() => {
+        acknowledged.current.add(key);
+        setSnapshot((prev) => ({
+          ...prev,
+          runs: prev.runs.map((run) => run.id === selectedRunId && run.updatedAt === unreadRevision
+            ? { ...run, unread: false } : run),
+        }));
+      }).catch(() => undefined).finally(() => markingRead.current.delete(key));
+    };
+    const focus = () => { windowFocused = true; acknowledge(); };
+    const blur = () => { windowFocused = false; };
+    const observer = typeof IntersectionObserver === "undefined" ? undefined : new IntersectionObserver(([entry]) => {
+      intersecting = Boolean(entry?.isIntersecting && entry.intersectionRatio > 0);
+      acknowledge();
+    });
+    observer?.observe(node);
+    window.addEventListener("focus", focus);
+    window.addEventListener("blur", blur);
+    document.addEventListener("visibilitychange", acknowledge);
+    acknowledge();
+    return () => {
+      disposed = true;
+      observer?.disconnect();
+      window.removeEventListener("focus", focus);
+      window.removeEventListener("blur", blur);
+      document.removeEventListener("visibilitychange", acknowledge);
+    };
+  }, [active, client, covered, createTaskRequest, detail?.run.updatedAt, focusRunId, selectedRunId, settingsOpen,
+    shipPopover, taskDialogOpen, unreadRevision, workbenchTab]);
+
+  useEffect(() => {
+    if (!active || !selectedRunId) return;
     if (workbenchTab === "diff") {
       void loadRunDiff(selectedRunId);
     } else if (workbenchTab === "terminal" && selectedRun) {
       void loadTerminalInfo(selectedRun, selectedProject);
     }
-  }, [workbenchTab, selectedRunId, selectedRun, selectedProject, loadRunDiff, loadTerminalInfo]);
+  }, [active, workbenchTab, selectedRunId, selectedRun, selectedProject, loadRunDiff, loadTerminalInfo]);
 
   const runGroups = useMemo(
     () => ({
@@ -722,19 +780,14 @@ export function AutopilotWorkspace({
 
   const handleBrowserCommandResult = useCallback(
     (outcome: BrowserCommandOutcome): void => {
-      setPendingBrowserCommand((prev) =>
-        prev?.requestId === outcome.requestId ? null : prev,
-      );
-      void client
-        .browserCommandReply({
-          requestId: outcome.requestId,
-          ...(outcome.ok
-            ? { result: outcome.result }
-            : { error: outcome.error ?? (en ? "Browser command failed" : "浏览器命令执行失败") }),
-        })
-        .catch(() => undefined);
+      reply({
+        requestId: outcome.requestId,
+        ...(outcome.ok
+          ? { result: outcome.result }
+          : { error: outcome.error ?? (en ? "Browser command failed" : "浏览器命令执行失败") }),
+      });
     },
-    [client, en],
+    [reply, en],
   );
 
   const isShipBlockedWhileRunning = Boolean(
@@ -1436,7 +1489,7 @@ export function AutopilotWorkspace({
 
             <div className="ap-workbench-body">
               {workbenchTab === "overview" && (
-                <div className="ap-overview">
+                <div className="ap-overview" ref={overview}>
                   {/* Open Decision Gates */}
                   {openDecisions.map((decision) => (
                     <section

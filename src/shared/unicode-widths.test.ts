@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
 
 import { Terminal } from "@xterm/xterm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { modernUnicodeWidths } from "./unicode-widths";
+
+// xterm probes for a canvas at import time. jsdom has no drawing context,
+// and these tests use the real terminal buffer without opening a display.
+const canvasProbe = vi.hoisted(() => vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null));
+canvasProbe.mockRestore();
 
 async function cursorAfter(terminal: Terminal, text: string): Promise<number> {
   await new Promise<void>((resolve) => terminal.write(`\x1b[H\x1b[2K${text}`, resolve));

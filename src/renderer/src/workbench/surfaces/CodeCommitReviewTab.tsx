@@ -2,7 +2,8 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { ipcChannels, type Language, type RemoteGitCommitContent, type RemoteGitCommitFile, type RemoteGitDiff } from "../../../../shared/contracts";
 import { surfaceWorkbenchChannels as ch } from "../../../../shared/surface-workbench";
 import { CommitFilesTree, FileDiffStats } from "../CommitFilesTree";
-import { parseReviewDiff, splitReviewDiff } from "./commit-review-diff";
+import { parseReviewDiff, splitReviewDiff, type ReviewDiffLine, type SplitDiffLine } from "./commit-review-diff";
+import { PageFailure, PageSkeleton } from "../../app/PageBoundary";
 import "./CodeCommitReviewTab.css";
 
 export interface CommitReviewRequest {
@@ -25,6 +26,10 @@ interface DiffEntry { loading?: boolean; diff?: RemoteGitDiff; error?: string }
 const MAX_CONCURRENT = 3;
 const INITIAL_FILES = 8;
 const MAX_RENDER_LINES = 6000;
+const BLOCK_ROWS = 64;
+const OVERSCAN = 400;
+type BlockListener = (visible: boolean, height: number) => void;
+type ObserveBlock = (block: HTMLElement, listener: BlockListener) => () => void;
 
 export const CodeCommitReviewTab = memo(function CodeCommitReviewTab(props: CodeCommitReviewTabProps) {
   return <CommitReview key={JSON.stringify([props.hostId, props.repositoryPath, props.revision, props.baseRevision])} {...props} />;
@@ -47,6 +52,16 @@ function CommitReview({ hostId, repositoryPath, revision, baseRevision, subject,
   const [activated, setActivated] = useState(isActive);
   const streamRef = useRef<HTMLDivElement>(null);
   const cards = useRef(new Map<string, HTMLElement>());
+  const blocks = useRef(new Map<Element, BlockListener>());
+  const viewport = useRef<IntersectionObserver | null>(null);
+  const observeBlock = useCallback<ObserveBlock>((block, listener) => {
+    blocks.current.set(block, listener);
+    viewport.current?.observe(block);
+    return () => {
+      viewport.current?.unobserve?.(block);
+      blocks.current.delete(block);
+    };
+  }, []);
   const scrollPosition = useRef({ top: 0, left: 0 });
   const alive = useRef(true);
   const queue = useRef<RemoteGitCommitFile[]>([]);
@@ -106,17 +121,24 @@ function CommitReview({ hostId, repositoryPath, revision, baseRevision, subject,
   useEffect(() => { if (activated) filtered.slice(0, INITIAL_FILES).forEach(file => enqueue(file)); }, [filtered, enqueue, activated]);
   useEffect(() => {
     if (!isActive || typeof IntersectionObserver === "undefined") return;
+    const fileIndex = new Map(filtered.map((file, index) => [cards.current.get(file.path), index]));
     const observer = new IntersectionObserver(items => {
-      const indexOf = new Map(filtered.map((file, index) => [file.path, index]));
-      const hits = items
-        .filter(item => item.isIntersecting)
-        .map(item => filtered.find(file => cards.current.get(file.path) === item.target))
-        .filter((file): file is RemoteGitCommitFile => !!file)
-        .sort((a, b) => (indexOf.get(b.path) ?? 0) - (indexOf.get(a.path) ?? 0));
-      for (const file of hits) enqueue(file, true);
-    }, { root: streamRef.current, rootMargin: "400px" });
+      const hits: number[] = [];
+      for (const item of items) {
+        const listener = blocks.current.get(item.target);
+        if (listener) {
+          listener(item.isIntersecting, item.boundingClientRect.height);
+          continue;
+        }
+        const index = fileIndex.get(item.target as HTMLElement);
+        if (item.isIntersecting && index !== undefined) hits.push(index);
+      }
+      for (const index of hits.sort((a, b) => b - a)) enqueue(filtered[index], true);
+    }, { root: streamRef.current, rootMargin: `${OVERSCAN}px` });
+    viewport.current = observer;
     cards.current.forEach(card => observer.observe(card));
-    return () => observer.disconnect();
+    blocks.current.forEach((_, block) => observer.observe(block));
+    return () => { viewport.current = null; observer.disconnect(); };
   }, [files, filtered, enqueue, isActive]);
   useLayoutEffect(() => {
     if (isActive && streamRef.current) {
@@ -125,8 +147,35 @@ function CommitReview({ hostId, repositoryPath, revision, baseRevision, subject,
     }
   }, [isActive]);
 
+  const syncFallbackViewport = useCallback(() => {
+    if (!isActive || typeof IntersectionObserver !== "undefined" || !streamRef.current) return;
+    const viewport = streamRef.current.getBoundingClientRect();
+    if (viewport.height <= 0) return;
+    for (const [block, listener] of blocks.current) {
+      const rect = block.getBoundingClientRect();
+      listener(rect.bottom > viewport.top - OVERSCAN && rect.top < viewport.bottom + OVERSCAN, rect.height);
+    }
+    const hits = filtered.filter(file => {
+      const rect = cards.current.get(file.path)?.getBoundingClientRect();
+      return !!rect && rect.bottom > viewport.top && rect.top < viewport.bottom + OVERSCAN;
+    });
+    for (let index = hits.length - 1; index >= 0; index--) enqueue(hits[index], true);
+  }, [isActive, filtered, enqueue]);
+  // A tall viewport may never scroll. Also re-evaluate newly mounted blocks
+  // after a mode change, a file load or a resize at the same scroll offset.
+  useLayoutEffect(syncFallbackViewport, [syncFallbackViewport, entries, mode, collapsed, sidebar]);
+  useEffect(() => {
+    if (!isActive || typeof IntersectionObserver !== "undefined" || !streamRef.current) return;
+    const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncFallbackViewport);
+    resize?.observe(streamRef.current);
+    window.addEventListener("resize", syncFallbackViewport);
+    return () => { resize?.disconnect(); window.removeEventListener("resize", syncFallbackViewport); };
+  }, [isActive, syncFallbackViewport]);
+
   const toggle = (path: string) => setCollapsed(previous => toggled(previous, path));
-  const openFile = (file: RemoteGitCommitFile) => onOpenCommitFile(file.path, revision, baseRevision, file.originalPath);
+  const openFile = useCallback((file: RemoteGitCommitFile) => {
+    onOpenCommitFile(file.path, revision, baseRevision, file.originalPath);
+  }, [onOpenCommitFile, revision, baseRevision]);
   const totals = (files ?? []).reduce((sum, file) => ({ additions: sum.additions + (file.additions ?? 0), deletions: sum.deletions + (file.deletions ?? 0) }), { additions: 0, deletions: 0 });
   const badge = baseRevision ? `${baseRevision.slice(0, 8)}..${revision.slice(0, 8)}` : revision.slice(0, 8);
   const copy = async () => {
@@ -158,8 +207,8 @@ function CommitReview({ hostId, repositoryPath, revision, baseRevision, subject,
         <input type="search" aria-label={zh ? "筛选文件" : "Filter files"} placeholder={zh ? "筛选文件路径…" : "Filter file paths…"} value={filter} onChange={event => setFilter(event.target.value)} />
       </div>
     </header>
-    {manifestError && <div role="alert">{manifestError} <button className="code-commit-review__retry-btn" type="button" onClick={() => setManifestAttempt(value => value + 1)}>{zh ? "重试" : "Retry"}</button></div>}
-    {files === undefined && !manifestError && <p>{zh ? "正在读取文件清单…" : "Loading changed files…"}</p>}
+    {manifestError && <PageFailure language={language} label="Diff" error={manifestError} retry={() => setManifestAttempt(value => value + 1)} />}
+    {files === undefined && !manifestError && <PageSkeleton language={language} label="Diff" />}
     <div className="code-commit-review__body">
       {sidebar && <aside className="code-commit-review__sidebar" aria-label={zh ? "文件树" : "File tree"}>
         <CommitFilesTree files={filtered} language={language} collapsedDirs={collapsedDirs} onToggleDir={path => setCollapsedDirs(previous => toggled(previous, path))}
@@ -174,14 +223,7 @@ function CommitReview({ hostId, repositoryPath, revision, baseRevision, subject,
       <div className="code-commit-review__stream" ref={streamRef} onScroll={event => {
         if (!isActive) return;
         scrollPosition.current = { top: event.currentTarget.scrollTop, left: event.currentTarget.scrollLeft };
-        if (typeof IntersectionObserver === "undefined") {
-          const viewport = event.currentTarget.getBoundingClientRect();
-          const hits = filtered.filter(file => {
-            const rect = cards.current.get(file.path)?.getBoundingClientRect();
-            return !!rect && rect.bottom > viewport.top && rect.top < viewport.bottom + 400;
-          });
-          for (let index = hits.length - 1; index >= 0; index--) enqueue(hits[index], true);
-        }
+        syncFallbackViewport();
       }}>
         {files !== undefined && !filtered.length && <p>{zh ? "没有匹配的文件变更" : "No matching file changes"}</p>}
         {filtered.map(file => {
@@ -205,7 +247,7 @@ function CommitReview({ hostId, repositoryPath, revision, baseRevision, subject,
             {!closed && <div className="code-commit-review__file-body">
               {file.isBinary ? <p>{zh ? "二进制文件，无法显示文本差异。" : "Binary file; no text diff available."}</p>
                 : entry?.error ? <div role="alert">{entry.error} <button className="code-commit-review__retry-btn" type="button" onClick={() => { requested.current.delete(file.path); enqueue(file, true); }}>{zh ? "重试" : "Retry"}</button></div>
-                : entry?.diff ? <ReviewDiff file={file} diff={entry.diff} mode={mode} language={language} onOpen={() => openFile(file)} />
+                : entry?.diff ? <ReviewDiff file={file} diff={entry.diff} mode={mode} language={language} onOpen={openFile} observeBlock={observeBlock} />
                 : <p>{entry?.loading ? (zh ? "正在加载差异…" : "Loading diff…") : (zh ? "滚动至此处加载差异" : "Scroll here to load diff")}</p>}
             </div>}
           </section>;
@@ -214,27 +256,55 @@ function CommitReview({ hostId, repositoryPath, revision, baseRevision, subject,
     </div>
   </div>;
 }
-function ReviewDiff({ file, diff, mode, language, onOpen }: { file: RemoteGitCommitFile; diff: RemoteGitDiff; mode: "unified" | "split"; language: Language; onOpen(): void }) {
+const ReviewDiff = memo(function ReviewDiff({ file, diff, mode, language, onOpen, observeBlock }: {
+  file: RemoteGitCommitFile; diff: RemoteGitDiff; mode: "unified" | "split"; language: Language;
+  onOpen(file: RemoteGitCommitFile): void; observeBlock: ObserveBlock;
+}) {
   const zh = language === "zh-CN";
-  const parsed = useMemo(() => parseReviewDiff(diff.content), [diff.content]);
+  const parsed = useMemo(() => parseReviewDiff(diff.content, MAX_RENDER_LINES + 1), [diff.content]);
   const visible = useMemo(() => parsed.slice(0, MAX_RENDER_LINES), [parsed]);
   const split = useMemo(() => mode === "split" ? splitReviewDiff(visible) : [], [mode, visible]);
+  const count = mode === "split" ? split.length : visible.length;
   const binary = file.isBinary ?? parsed.some(line => line.kind === "meta" && /^(?:Binary files .+ differ|GIT binary patch)$/u.test(line.text));
   const noText = !parsed.some(line => line.kind === "hunk");
   return <>
-    {(diff.truncated || parsed.length > MAX_RENDER_LINES) && <p className="code-commit-review__notice">{zh ? "差异过大，当前仅显示部分内容。" : "Large diff; only part of the content is shown."} <button type="button" onClick={onOpen}>{zh ? "单独打开" : "Open Diff"}</button></p>}
+    {(diff.truncated || parsed.length > MAX_RENDER_LINES) && <p className="code-commit-review__notice">{zh ? "差异过大，当前仅显示部分内容。" : "Large diff; only part of the content is shown."} <button type="button" onClick={() => onOpen(file)}>{zh ? "单独打开" : "Open Diff"}</button></p>}
     {binary ? <p>{zh ? "二进制文件，无法显示文本差异。" : "Binary file; no text diff available."}</p>
       : noText ? <p>{/^[AD]/u.test(file.status) ? (zh ? "空文件" : "Empty file") : (zh ? "内容未变更（重命名或仅权限更改）" : "No text changes (renamed or mode change only)")}</p>
-      : <table className={`code-commit-review__diff is-${mode}`} aria-label={zh ? "文件差异" : "File diff"}>
+      : Array.from({ length: Math.ceil(count / BLOCK_ROWS) }, (_, index) =>
+        <DiffBlock key={`${mode}-${index}`} start={index * BLOCK_ROWS} count={count}
+          visible={visible} split={split} mode={mode} language={language} observeBlock={observeBlock} />)}
+  </>;
+});
+
+function DiffBlock({ start, count, visible, split, mode, language, observeBlock }: {
+  start: number; count: number; visible: ReviewDiffLine[]; split: SplitDiffLine[];
+  mode: "unified" | "split"; language: Language; observeBlock: ObserveBlock;
+}) {
+  const end = Math.min(start + BLOCK_ROWS, count);
+  const ref = useRef<HTMLDivElement>(null);
+  // Retain observed height, including wrapped split lines and no-newline markers,
+  // so that recycling a block above the viewport does not shift the scroll position.
+  const [placeholder, setPlaceholder] = useState<number | null>(
+    count <= BLOCK_ROWS || (start === 0 && typeof IntersectionObserver === "undefined")
+      ? null : (end - start) * 11 * 1.6,
+  );
+  useLayoutEffect(() => observeBlock(ref.current!, (show, height) => {
+    if (show) setPlaceholder(null);
+    else if (height > 0) setPlaceholder(height);
+  }), [observeBlock]);
+  if (placeholder !== null) return <div ref={ref} data-diff-block={start} style={{ height: placeholder }} aria-hidden="true" />;
+  return <div ref={ref} data-diff-block={start}>
+    <table className={`code-commit-review__diff is-${mode}`} aria-label={language === "zh-CN" ? "文件差异" : "File diff"}>
         {mode === "split" && <colgroup><col className="line-number" /><col /><col className="line-number" /><col /></colgroup>}
         <tbody>
-        {mode === "unified" ? visible.map((line, index) => <tr key={index} className={`is-${line.kind}`}>
+        {mode === "unified" ? visible.slice(start, end).map((line, index) => <tr key={index} className={`is-${line.kind}`}>
           <td className="line-number">{line.oldLine}</td><td className="line-number">{line.newLine}</td>
           <td className="line-prefix">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}</td><td><pre>{line.text}</pre>{line.noNewline && <NoNewline language={language} />}</td>
-        </tr>) : split.map((line, index) => line.meta ? <tr key={index} className={`is-${line.meta.kind}`}><td colSpan={4}><pre>{line.meta.text}</pre></td></tr>
+        </tr>) : split.slice(start, end).map((line, index) => line.meta ? <tr key={index} className={`is-${line.meta.kind}`}><td colSpan={4}><pre>{line.meta.text}</pre></td></tr>
           : <tr key={index}><td className={`line-number is-${line.left?.kind ?? "empty"}`}>{line.left?.oldLine}</td><td className={`is-${line.left?.kind ?? "empty"}`}><pre>{line.left?.text}</pre>{line.left?.noNewline && <NoNewline language={language} />}</td><td className={`line-number is-${line.right?.kind ?? "empty"}`}>{line.right?.newLine}</td><td className={`is-${line.right?.kind ?? "empty"}`}><pre>{line.right?.text}</pre>{line.right?.noNewline && <NoNewline language={language} />}</td></tr>)}
-      </tbody></table>}
-  </>;
+      </tbody></table>
+  </div>;
 }
 function NoNewline({ language }: { language: Language }) {
   return <small className="code-commit-review__no-newline">{language === "zh-CN" ? "行尾无换行符" : "No newline at end of file"}</small>;

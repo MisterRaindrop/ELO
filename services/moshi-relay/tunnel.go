@@ -71,7 +71,7 @@ func dialTimeout(r *http.Request) (time.Duration, error) {
 	return timeout, nil
 }
 
-// dial, claim, drop and all enqueue operations run with hub.mu held.
+// dial, claim and drop run with hub.mu held.
 func (u *uplink) dial(r *http.Request, id, client string) (*tunnel, error) {
 	timeout, err := dialTimeout(r)
 	if err != nil {
@@ -212,7 +212,7 @@ func (u *uplink) attach(p *tunnel, ws *websocket.Conn, err error, client bool) {
 }
 
 func (u *uplink) forward(p *tunnel, src, dst *peer) {
-	// Leave a share of the global budget for v1 control and data, but
+	// Leave a share of the global budget for v1 data, but
 	// keep one full pair usable even on small installations.
 	total := p.budgets[0].limit
 	headroom := min(total/8, total-p.budgets[2].limit)
@@ -237,19 +237,19 @@ func (u *uplink) forward(p *tunnel, src, dst *peer) {
 		// Blocking budget waits are always outside hub.mu. From the
 		// enqueue until writer completion the queue owns the full charge.
 		body, err := readPacketWithHeadroom(reader, maxMessage, p.budgets, headroom)
-		u.mu.Lock()
 		if err != nil {
+			u.mu.Lock()
 			u.drop(p, readReason(err))
 			u.mu.Unlock()
 			return
 		}
-		if !dst.enqueue(outgoing{data: body}) {
+		if !dst.enqueueData(body) {
 			body.release()
+			u.mu.Lock()
 			u.drop(p, overload)
 			u.mu.Unlock()
 			return
 		}
-		u.mu.Unlock()
 	}
 }
 

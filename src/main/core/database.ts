@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { MeasuredDatabase } from "../health/measured-database";
 import { connectorsMigration, providerWebhooksMigration } from "../connectors/connector-schema";
 import { chatConnectorsMigration, chatThreadSendersMigration } from "../connectors/chat-schema";
 import { cleanInsertedSoulRoles } from "../bots/bot-soul-cleanup";
@@ -1155,6 +1156,14 @@ export class CoreDatabase {
   readonly db: DatabaseSync;
   readonly lastBackupPath?: string;
   private transactionDepth = 0;
+  private readonly commitCallbacks: Array<() => void> = [];
+
+  /** A released savepoint can still roll back. Defer notifications and
+   * in-memory acknowledgments until the outer write is durable. */
+  afterCommit(callback: () => void): void {
+    if (this.transactionDepth) this.commitCallbacks.push(callback);
+    else callback();
+  }
 
   constructor(path: string) {
     const fresh = path === ":memory:" || (!existsSync(path) && !PROFILE_STORES.some((file) => existsSync(join(dirname(path), file))));
@@ -1163,7 +1172,7 @@ export class CoreDatabase {
       // Create the file owner-only first; SQLite gives -wal/-shm the same mode.
       closeSync(openSync(path, "a", 0o600));
     }
-    this.db = new DatabaseSync(path);
+    this.db = new MeasuredDatabase(path, "core");
     try {
       this.db.exec("PRAGMA foreign_keys = ON");
       // Wait instead of failing at once if another connection holds the write lock.
@@ -1186,20 +1195,30 @@ export class CoreDatabase {
   /** Runs `work` atomically. Nested calls use a savepoint, so a caught inner failure is rolled back on its own. */
   transaction<T>(work: () => T): T {
     const depth = this.transactionDepth;
+    const callbackStart = this.commitCallbacks.length;
     const savepoint = `moshi_sp_${depth}`;
     this.db.exec(depth === 0 ? "BEGIN IMMEDIATE" : `SAVEPOINT ${savepoint}`);
     this.transactionDepth += 1;
+    let result: T;
     try {
-      const result = work();
+      result = work();
       this.db.exec(depth === 0 ? "COMMIT" : `RELEASE ${savepoint}`);
-      return result;
     } catch (error) {
-      if (depth === 0) this.db.exec("ROLLBACK");
-      else this.db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
+      this.commitCallbacks.length = callbackStart;
+      if (this.db.isTransaction !== false) {
+        if (depth === 0) this.db.exec("ROLLBACK");
+        else this.db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
+      }
       throw error;
     } finally {
       this.transactionDepth -= 1;
     }
+    if (depth === 0 && this.commitCallbacks.length) {
+      for (const callback of this.commitCallbacks.splice(0)) {
+        try { callback(); } catch (error) { console.error("Core post-commit callback failed", error); }
+      }
+    }
+    return result;
   }
 
   close(): void {

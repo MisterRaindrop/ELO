@@ -21,19 +21,20 @@ import MoshiCore
         ])
         cache.storeChat(transcript, for: first)
         cache.storeTerminal("first terminal", for: first)
-        XCTAssertNil(cache.read(other).terminalText)
+        XCTAssertNil(cache.peekMemory(other)?.terminalText)
         cache.storeTerminal("other terminal", for: other)
         await cache.waitForWrites()
 
         let relaunched = SessionInstantCache(directory: directory)
         let start = ContinuousClock.now
-        let result = relaunched.read(first)
+        let result = await relaunched.loadAsync(first)
         print("Issue 28 cold cache disk + decode: \(start.duration(to: .now))")
         XCTAssertEqual(result.chat?.identity, "live-log")
         XCTAssertEqual(result.chat?.entries.map(\.id), (10..<50).map(String.init))
         XCTAssertEqual(result.terminalText, "first terminal")
-        XCTAssertEqual(relaunched.read(other).terminalText, "other terminal")
-        XCTAssertNil(relaunched.read(other).chat)
+        let otherValue = await relaunched.loadAsync(other)
+        XCTAssertEqual(otherValue.terminalText, "other terminal")
+        XCTAssertNil(otherValue.chat)
     }
 
     func testDiskCapacityAndCorruptRecordRecovery() async throws {
@@ -46,17 +47,21 @@ import MoshiCore
             await cache.waitForWrites()
         }
         let relaunched = SessionInstantCache(directory: directory, capacity: 2)
-        XCTAssertNil(relaunched.read(keys[0]).terminalText)
-        let latest = try XCTUnwrap(relaunched.read(keys[2]).terminalText)
+        let evicted = await relaunched.loadAsync(keys[0])
+        XCTAssertNil(evicted.terminalText)
+        let value = await relaunched.loadAsync(keys[2])
+        let latest = try XCTUnwrap(value.terminalText)
         XCTAssertLessThanOrEqual(latest.utf8.count, 24 * 1024)
         XCTAssertTrue(latest.hasSuffix("末尾"))
         XCTAssertFalse(latest.contains("�"))
 
         try Data("truncated".utf8).write(to: directory.appending(path: keys[1].fileName))
         let recovered = SessionInstantCache(directory: directory)
-        XCTAssertNil(recovered.read(keys[1]).terminalText)
+        let corrupt = await recovered.loadAsync(keys[1])
+        XCTAssertNil(corrupt.terminalText)
         recovered.storeTerminal("regenerated", for: keys[1])
         await recovered.waitForWrites()
-        XCTAssertEqual(SessionInstantCache(directory: directory).read(keys[1]).terminalText, "regenerated")
+        let regenerated = await SessionInstantCache(directory: directory).loadAsync(keys[1])
+        XCTAssertEqual(regenerated.terminalText, "regenerated")
     }
 }

@@ -951,6 +951,63 @@ export class AutopilotStore {
     return rows.map(toRun);
   }
 
+  /** FIFO by creation time, with rowid as a stable tie-breaker. Filter blocked
+   * work before LIMIT so even a full page of lock retries cannot starve a run. */
+  listQueuedRunIds(limit: number, blocked: readonly string[] = [], probing: readonly string[] = []): string[] {
+    const args: SQLInputValue[] = [];
+    const filters: string[] = [];
+    if (blocked.length) {
+      filters.push("id NOT IN (SELECT value FROM json_each(?))");
+      args.push(JSON.stringify(blocked));
+    }
+    if (probing.length) {
+      filters.push(`project_id NOT IN (SELECT id FROM autopilot_projects
+        WHERE location_host_id IN (SELECT value FROM json_each(?)))`);
+      args.push(JSON.stringify(probing));
+    }
+    const where = filters.length ? " AND " + filters.join(" AND ") : "";
+    const rows = this.core.db.prepare(`SELECT id FROM autopilot_runs WHERE state = 'queued'${where}
+      ORDER BY created_at, rowid LIMIT ?`).all(...args, Math.max(0, Math.floor(limit)));
+    return rows.map((row) => row.id as string);
+  }
+
+  listRecoverableRuns(): Pick<AutopilotRun, "id" | "projectId" | "state" | "rateLimitResetsAt">[] {
+    // Keep the final rollback policy in the engine. Exclude completed rollbacks
+    // here to avoid loading the result payloads of every historical failure.
+    const rows = this.core.db.prepare(`
+      SELECT id, project_id, state, rate_limit_resets_at FROM autopilot_runs
+      WHERE state IN ('preparing','running','verifying','cross_reviewing','rate_limited')
+         OR (state IN ('cancelled','failed') AND read_only = 0 AND ship_url IS NULL
+             AND worktree_json IS NOT NULL AND CASE WHEN json_valid(worktree_json) THEN
+               json_extract(worktree_json, '$.ownerRef') IS NOT NULL
+               AND NOT coalesce(json_extract(worktree_json, '$.cleaned'), 0)
+               AND NOT coalesce(json_extract(worktree_json, '$.preserveOnFailure'), 0)
+               AND NOT coalesce(json_extract(worktree_json, '$.rollbackAttempted'), 0) END)
+      ORDER BY created_at, rowid
+    `).all() as unknown as RunRow[];
+    return rows.map((row) => ({
+      id: row.id, projectId: row.project_id, state: row.state, rateLimitResetsAt: row.rate_limit_resets_at ?? undefined,
+    }));
+  }
+
+  listDirectLockCandidates(): AutopilotRun[] {
+    const states = [...activeAutopilotStates, "inbox_ready"];
+    const rows = this.core.db.prepare(`
+      SELECT * FROM autopilot_runs WHERE state IN (${states.map(() => "?").join(", ")})
+        AND read_only = 0 AND CASE WHEN json_valid(worktree_json) THEN
+          json_extract(worktree_json, '$.mode') = 'direct_lock'
+          AND NOT coalesce(json_extract(worktree_json, '$.cleaned'), 0) END
+      ORDER BY (state = 'queued'), created_at DESC, rowid DESC
+    `).all(...states) as unknown as RunRow[];
+    return rows.map(toRun);
+  }
+
+  lastLoopRunFinishedAt(loopId: string): string | undefined {
+    const row = this.core.db.prepare(`SELECT finished_at FROM autopilot_runs
+      WHERE loop_id = ? AND finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 1`).get(loopId);
+    return row?.finished_at as string | undefined;
+  }
+
   getRun(id: string): AutopilotRun | undefined {
     const row = this.core.db
       .prepare("SELECT * FROM autopilot_runs WHERE id = ?")
@@ -1365,6 +1422,11 @@ export class AutopilotStore {
     return updated;
   }
 
+  getDecision(id: string): DecisionGateRecord | undefined {
+    const row = this.core.db.prepare("SELECT * FROM autopilot_decisions WHERE id = ?").get(id) as unknown as DecisionRow | undefined;
+    return row && toDecision(row);
+  }
+
   listOpenDecisions(): DecisionGateRecord[] {
     const rows = this.core.db
       .prepare("SELECT * FROM autopilot_decisions WHERE status = 'open' ORDER BY created_at ASC, rowid ASC")
@@ -1435,6 +1497,11 @@ export class AutopilotStore {
     const updated = toApproval(row);
     this.emit({ runIds: [updated.runId], reason: "approval:decided" });
     return updated;
+  }
+
+  getApproval(id: string): AutopilotApprovalRecord | undefined {
+    const row = this.core.db.prepare("SELECT * FROM autopilot_approvals WHERE id = ?").get(id) as unknown as ApprovalRow | undefined;
+    return row && toApproval(row);
   }
 
   listOpenApprovals(): AutopilotApprovalRecord[] {
@@ -1511,6 +1578,11 @@ export class AutopilotStore {
     const updated = Number(result.changes);
     if (updated > 0) this.emit({ runIds: [runId], reason: "comments:sent" });
     return updated;
+  }
+
+  getComment(id: string): InlineReviewComment | undefined {
+    const row = this.core.db.prepare("SELECT * FROM autopilot_comments WHERE id = ?").get(id) as unknown as CommentRow | undefined;
+    return row && toComment(row);
   }
 
   listComments(runId: string): InlineReviewComment[] {

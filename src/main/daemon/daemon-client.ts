@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 import { connect } from "node:net";
 import type { Duplex } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import { createNdjsonParser, encodeNdjson } from "../../daemon/shared/ndjson-framer";
+import { createNdjsonParser, encodeNdjson, NDJSON_MAX_LINE_BYTES } from "../../daemon/shared/ndjson-framer";
 import { encodeStreamFrame, StreamFrameDecoder, StreamKind, type StreamFrame } from "./stream-v2";
 import { isLocalRustDaemonTokenPath } from "../../daemon/daemon-paths";
 import { connectVerifiedWindowsPipe, type WindowsRustDaemonHost } from "./windows-daemon-host";
@@ -35,6 +35,7 @@ const CONNECT_TIMEOUT_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const HEALTH_PROBE_MS = 3_000;
 const RECENT_ACTIVITY_MS = 5_000;
+const MAX_QUEUED_CONTROL_MESSAGES = 1024;
 
 export type TimeoutPolicy = "request-only" | "verify-transport" | "disconnect";
 export type DaemonRequestOptions = {
@@ -63,9 +64,13 @@ type Pending = {
   cleanup(): void;
 };
 
+type DaemonEventListener = (event: DaemonEvent) => void;
+
 export type DaemonClientOptions = {
   socketPath: string;
   tokenPath: string;
+  /** A short-lived writer needs only authenticated RPCs, never a second event subscription. */
+  controlOnly?: boolean;
   protocolVersion?: number;
   connectTimeoutMs?: number;
   transport?: SshRouteOwner;
@@ -181,7 +186,11 @@ export class DaemonClient {
   private identity: DaemonIdentity | null = null;
   private connecting: Promise<DaemonIdentity> | null = null;
   private readonly pending = new Map<string, Pending>();
-  private readonly eventListeners = new Set<(event: DaemonEvent) => void>();
+  private readonly queuedControl = new Map<string, { line: string; bytes: number }>();
+  private queuedControlBytes = 0;
+  private drainTimer?: ReturnType<typeof setTimeout>;
+  private readonly eventListeners = new Set<DaemonEventListener>();
+  private readonly sessionListeners = new Map<string, Set<DaemonEventListener>>();
   private readonly streamFrameListeners = new Set<(frame: StreamFrame) => void>();
   private capabilities = new Set<string>();
   private readonly disconnectListeners = new Set<(error?: DaemonConnectionError) => void>();
@@ -282,47 +291,50 @@ export class DaemonClient {
       control.on("close", onClose);
       control.on("error", onClose);
       const controlHello = await hello(control, { ...base, role: "control", capabilities: controlCaps }, timeoutMs);
-      stream = await this.openTransport(timeoutMs);
-      if (generation !== this.generation || control.destroyed) {
-        throw new DaemonConnectionError("Daemon control connection closed before stream hello", true);
+      const controlIdentity = controlHello.reply.daemon;
+      let streamHello: Awaited<ReturnType<typeof hello>> | undefined;
+      if (!this.options.controlOnly) {
+        stream = await this.openTransport(timeoutMs);
+        if (generation !== this.generation || control.destroyed) {
+          throw new DaemonConnectionError("Daemon control connection closed before stream hello", true);
+        }
+        stream.on("close", onClose);
+        stream.on("error", onClose);
+        streamHello = await hello(stream, { ...base, role: "stream", capabilities: streamCaps }, timeoutMs);
+        const streamIdentity = streamHello.reply.daemon;
+        if (controlIdentity.pid !== streamIdentity.pid || controlIdentity.launchNonce !== streamIdentity.launchNonce) {
+          throw new DaemonConnectionError("Daemon identity changed during connection", true);
+        }
       }
-      stream.on("close", onClose);
-      stream.on("error", onClose);
-      const streamHello = await hello(stream, { ...base, role: "stream", capabilities: streamCaps }, timeoutMs);
-      if (generation !== this.generation || control.destroyed || stream.destroyed) {
+      if (generation !== this.generation || control.destroyed || stream?.destroyed) {
         throw new DaemonConnectionError("Daemon connection closed during hello", true);
       }
-      const controlIdentity = controlHello.reply.daemon;
-      const streamIdentity = streamHello.reply.daemon;
-      if (
-        controlIdentity.pid !== streamIdentity.pid ||
-        controlIdentity.launchNonce !== streamIdentity.launchNonce
-      ) {
-        throw new DaemonConnectionError("Daemon identity changed during connection", true);
-      }
-      this.capabilities = new Set(streamCaps.filter((capability) =>
-        streamHello.reply.capabilities?.includes(capability) &&
-        (capability !== screen || controlHello.reply.capabilities?.includes(capability)),
-      ));
       this.releaseTransport = release;
       this.controlSocket = control;
       this.streamSocket = stream;
       this.identity = controlIdentity;
       this.lastControlActivityAt = this.lastStreamActivityAt = performance.now();
       const controlReader = ndjsonReader((line) => { if (current()) this.settle(line); });
-      const binary = new StreamFrameDecoder((frame) => { if (current()) this.emitStreamFrame(frame); });
-      const streamReader = this.binaryStream
-        ? (chunk: Buffer) => {
-            try { binary.feed(chunk); } catch (error) { onClose(error as Error); }
-          }
-        : ndjsonReader((line) => { if (current()) this.emit(line as DaemonEvent); });
       control.on("data", controlReader);
-      stream.on("data", streamReader);
       controlReader(controlHello.remainder);
-      streamReader(streamHello.remainder);
+      if (stream && streamHello) {
+        const negotiated = streamHello.reply.capabilities;
+        this.capabilities = new Set(streamCaps.filter((capability) =>
+          negotiated?.includes(capability) &&
+          (capability !== screen || controlHello.reply.capabilities?.includes(capability)),
+        ));
+        const binary = new StreamFrameDecoder((frame) => { if (current()) this.emitStreamFrame(frame); });
+        const streamReader = this.binaryStream
+          ? (chunk: Buffer) => {
+              try { binary.feed(chunk); } catch (error) { onClose(error as Error); }
+            }
+          : ndjsonReader((line) => { if (current()) this.emit(line as DaemonEvent); });
+        stream.on("data", streamReader);
+        streamReader(streamHello.remainder);
+      }
       if (!current()) throw failure ?? new DaemonConnectionError("Daemon stream closed during hello", true);
       control.resume();
-      stream.resume();
+      stream?.resume();
       return controlIdentity;
     } catch (error) {
       release();
@@ -371,11 +383,17 @@ export class DaemonClient {
       const cleanup = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", cancel);
+        // An aborted or timed-out write must never execute later after a drain.
+        this.takeQueuedControl(id);
       };
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, cleanup });
       signal?.addEventListener("abort", cancel, { once: true });
       try {
-        socket.write(encodeNdjson({ id, type, ...(payload !== undefined ? { payload } : {}) }));
+        if (!this.sendControl(socket, id, encodeNdjson({ id, type, ...(payload !== undefined ? { payload } : {}) }))) {
+          cleanup();
+          this.pending.delete(id);
+          reject(new DaemonRequestError("Daemon control queue is full", "ENOBUFS"));
+        }
       } catch (error) {
         cleanup();
         this.pending.delete(id);
@@ -428,21 +446,76 @@ export class DaemonClient {
     this.transportStalled();
   }
 
-  /** Fire-and-forget (writes, resizes): no reply, false when not connected. */
+  // write(false) has already accepted this frame. Hold *subsequent* frames in
+  // wire order until drain, including resizes, notifications and unrelated RPCs.
+  private sendControl(socket: Duplex, id: string, line: string): boolean {
+    if (this.drainTimer) {
+      const bytes = Buffer.byteLength(line);
+      if (this.queuedControlBytes + bytes > NDJSON_MAX_LINE_BYTES + 1 ||
+          this.queuedControl.size >= MAX_QUEUED_CONTROL_MESSAGES) return false;
+      this.queuedControl.set(id, { line, bytes });
+      this.queuedControlBytes += bytes;
+    } else if (socket.write(line) === false && this.controlSocket === socket) {
+      this.drainTimer = setTimeout(() => this.transportStalled(), REQUEST_TIMEOUT_MS);
+      this.drainTimer.unref?.();
+      socket.once("drain", this.onControlDrain);
+    }
+    return true;
+  }
+
+  private takeQueuedControl(id: string): void {
+    const frame = this.queuedControl.get(id);
+    if (!frame) return;
+    this.queuedControl.delete(id);
+    this.queuedControlBytes -= frame.bytes;
+  }
+
+  private readonly onControlDrain = (): void => {
+    clearTimeout(this.drainTimer);
+    this.drainTimer = undefined;
+    const socket = this.controlSocket;
+    if (!socket) return;
+    try {
+      for (const [id, frame] of this.queuedControl) {
+        this.takeQueuedControl(id);
+        this.sendControl(socket, id, frame.line);
+        if (this.drainTimer || this.controlSocket !== socket) break;
+      }
+    } catch {
+      this.handleDisconnect(this.generation, new DaemonConnectionError("Daemon write failed", true));
+    }
+  };
+
+  /** Fire-and-forget (writes, resizes): false if the frame could not be queued. */
   notify<K extends "write" | "resize">(type: K, payload: DaemonClientRequestMap[K]["request"]): boolean {
     const socket = this.controlSocket;
     if (!socket || !this.identity) return false;
     try {
-      socket.write(encodeNdjson({ id: `${NOTIFY_PREFIX}${++this.counter}`, type, payload }));
-      return true;
+      const id = `${NOTIFY_PREFIX}${++this.counter}`;
+      return this.sendControl(socket, id, encodeNdjson({ id, type, payload }));
     } catch {
       return false;
     }
   }
 
-  onEvent(listener: (event: DaemonEvent) => void): () => void {
+  onEvent(listener: DaemonEventListener): () => void {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
+  }
+
+  /** Like the daemon's attach, a session subscription ends when this connection drops. */
+  onSessionEvent(sessionId: string, listener: DaemonEventListener): () => void {
+    let listeners = this.sessionListeners.get(sessionId);
+    if (!listeners) {
+      listeners = new Set();
+      this.sessionListeners.set(sessionId, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      if (listeners.delete(listener) && !listeners.size && this.sessionListeners.get(sessionId) === listeners) {
+        this.sessionListeners.delete(sessionId);
+      }
+    };
   }
 
   onStreamFrame(listener: (frame: StreamFrame) => void): () => void {
@@ -491,6 +564,8 @@ export class DaemonClient {
     if (!event || typeof event !== "object" || event.type !== "event") return;
     this.lastStreamActivityAt = performance.now();
     for (const listener of this.eventListeners) callDaemonListener(listener, event);
+    const listeners = this.sessionListeners.get(event.sessionId);
+    if (listeners) for (const listener of listeners) callDaemonListener(listener, event);
   }
 
   private emitStreamFrame(frame: StreamFrame): void {
@@ -530,6 +605,12 @@ export class DaemonClient {
     this.releaseTransport = undefined;
     this.identity = null;
     this.capabilities.clear();
+    this.sessionListeners.clear();
+    clearTimeout(this.drainTimer);
+    this.drainTimer = undefined;
+    this.controlSocket?.off("drain", this.onControlDrain);
+    this.queuedControl.clear();
+    this.queuedControlBytes = 0;
     this.controlSocket?.destroy();
     this.streamSocket?.destroy();
     this.controlSocket = null;

@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { reducedMotion } from "./motion";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 /** Whether closing should animate: not when the user asked for less motion, nor where there is no media query (tests). */
 function animatesExit(): boolean {
   if (typeof window.matchMedia !== "function") return false;
-  return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return !reducedMotion();
 }
 
 /**
@@ -23,7 +24,7 @@ export function Presence({ open, ms = 100, keepLive = false, children }: { open:
   if (open && !wasOpen.current && shown) setGeneration((value) => value + 1);
   wasOpen.current = open;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open || !shown) return;
     if (!animatesExit()) {
       setShown(false);

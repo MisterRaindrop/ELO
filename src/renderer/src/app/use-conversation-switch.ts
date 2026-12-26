@@ -23,7 +23,7 @@ interface SwitchOptions {
     hadLaunchError: boolean,
   ): void | Promise<void>;
   /** Optional extra context (e.g. queued follow-ups) to carry into a chat -> terminal handoff. */
-  extraInstructionForChat?(chatId: string): string | undefined;
+  extraInstructionForChat?(chatId: string): string | undefined | Promise<string | undefined>;
   /** A late result must not take focus back from a newer navigation or pane toggle. */
   viewKey?: string;
 }
@@ -108,7 +108,8 @@ export function useConversationSwitch({
         launchError = result.launchError ?? (result.launch !== "sent"
           ? (zh ? `请在终端里运行：${command}` : `Run this in the terminal: ${command}`) : undefined);
       } else {
-        const extraInstruction = extraInstructionForChat?.(chat.id);
+        const queued = extraInstructionForChat?.(chat.id);
+        const extraInstruction = queued instanceof Promise ? await queued : queued;
         const result = await invoke<HandoffResponse>(handoffChannels.handoff, {
           source,
           targetMode: "terminal",

@@ -1,4 +1,5 @@
 import Foundation
+import MoshiCore
 import Observation
 
 struct PromptStashEntry: Codable, Equatable, Identifiable, Sendable {
@@ -18,6 +19,7 @@ struct PromptStashEntry: Codable, Equatable, Identifiable, Sendable {
     static let shared = PromptStashStore()
 
     static let maxDraftCharacters = 8_000
+    private static let capacity = 10
 
     private static let storagePrefix = "moshi.chat.prompt-stash.v1."
     private let defaults: UserDefaults
@@ -35,6 +37,55 @@ struct PromptStashEntry: Codable, Equatable, Identifiable, Sendable {
         self[sessionKey]
     }
 
+    struct Recovery: Identifiable, Equatable {
+        let id: String
+        let destination: ConversationScope
+        let entries: [PromptStashEntry]
+    }
+
+    /// The original key had no host. Never infer one or expose entries from
+    /// another pairing. A v1 scoped stash must also match the original host.
+    func recoveries(for scope: ConversationScope) -> [Recovery] {
+        guard scope.isAgent else { return [] }
+        let legacy = "\(scope.pairingKey):\(scope.sessionID)"
+        return defaults.dictionaryRepresentation().keys.compactMap { key -> Recovery? in
+            guard key.hasPrefix(Self.storagePrefix) else { return nil }
+            let source = String(key.dropFirst(Self.storagePrefix.count))
+            guard source != scope.storageKey, source == legacy || scope.matchesLegacyStorageKey(source) else { return nil }
+            let entries = self[source]
+            return entries.isEmpty ? nil : Recovery(id: source, destination: scope, entries: entries)
+        }.sorted { $0.id < $1.id }
+    }
+
+    /// Only move entries that fit. A crash between writes leaves both copies
+    /// and a subsequent recovery deduplicates them by their original IDs.
+    func recover(_ source: Recovery, into scope: ConversationScope) throws {
+        guard scope == source.destination, recoveries(for: scope).contains(source) else {
+            throw MacError.server("暂存内容或目标会话已变化，请重新核对。")
+        }
+        let target = scope.storageKey
+        var merged = self[target]
+        if merged.isEmpty, defaults.object(forKey: Self.storagePrefix + target) != nil {
+            throw MacError.server("当前暂存内容无法读取，已保留原暂存。")
+        }
+        var remaining: [PromptStashEntry] = []
+        for entry in source.entries {
+            if let existing = merged.first(where: { $0.id == entry.id }) {
+                guard existing == entry else { throw MacError.server("暂存条目冲突，已保留原暂存。") }
+            } else if merged.count < Self.capacity {
+                merged.append(entry)
+            } else {
+                remaining.append(entry)
+            }
+        }
+        guard remaining.count < source.entries.count else {
+            throw MacError.server("当前暂存已满，请先腾出位置再恢复。")
+        }
+        self[target] = merged
+        guard self[target] == merged else { throw MacError.server("暂存写入失败，已保留原暂存。") }
+        self[source.id] = remaining
+    }
+
     @discardableResult func stash(_ text: String, for sessionKey: String) -> PromptStashEntry? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let bounded = trimmedPrefix(trimmed, limit: Self.maxDraftCharacters)
@@ -42,7 +93,7 @@ struct PromptStashEntry: Codable, Equatable, Identifiable, Sendable {
 
         var entries = self[sessionKey]
         let entry = stashEntry(bounded, in: &entries)
-        self[sessionKey] = Array(entries.prefix(10))
+        self[sessionKey] = Array(entries.prefix(Self.capacity))
         return entry
     }
 

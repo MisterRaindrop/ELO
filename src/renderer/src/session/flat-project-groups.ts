@@ -78,7 +78,14 @@ export function isFlatItemSelected(
     || (item.kind === "chat" && item.id === selection.activeChatId);
 }
 
-function isLive(item: FlatProjectItem): boolean {
+export function sessionRowStatus(session: SessionRecord, unread: boolean): FlatItemStatus {
+  const subagent = subagentAggregateState(session);
+  if (session.runtimeState === "waiting" || subagent === "waiting") return "waiting";
+  if (session.runtimeState === "working" || subagent === "working") return "working";
+  return unread ? "unread" : "idle";
+}
+
+export function isLive(item: FlatProjectItem): boolean {
   if (item.worktree?.sleeping) return false;
   if (item.chat) return item.chat.status !== "stopped" && item.chat.status !== "unavailable";
   const state = item.session?.runtimeState;
@@ -109,15 +116,7 @@ function directoryItems(
       const key = `session:${session.id}`;
       if (input.paneParents?.[session.id] || seen.has(key)) continue;
       seen.add(key);
-      const { runtimeState } = session;
-      const subagentState = subagentAggregateState(session);
-      const status: FlatItemStatus = runtimeState === "waiting" || subagentState === "waiting"
-        ? "waiting"
-        : runtimeState === "working" || subagentState === "working"
-          ? "working"
-          : input.unreadCompletedSessionIds?.has(session.id)
-            ? "unread"
-            : "idle";
+      const status = sessionRowStatus(session, Boolean(input.unreadCompletedSessionIds?.has(session.id)));
       const rawName = input.sessionNamesById.get(session.id) ?? session.remoteSessionId;
       const semanticTitle = input.sessionTitlesById?.get(session.id)?.trim();
       const title = semanticTitle || rawName;

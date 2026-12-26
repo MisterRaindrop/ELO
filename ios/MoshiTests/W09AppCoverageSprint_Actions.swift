@@ -173,6 +173,9 @@ import XCTest
         OutsideActions.install(store)
         await ActivityDecisions.decide(activityID: "missing", approve: false)
         await OutsideActions.reply(conversationID: "c", text: " \n")
+        let stale = ["botConversationID": "c", "executionID": "e", "approvalID": "a", "macFingerprint": "another-mac"]
+        await MoshiNotificationDelegate.respond(stale, action: "approve", text: "")
+        await MoshiNotificationDelegate.respond(stale, action: "reply", text: "stale")
         XCTAssertTrue(bridge.commands.isEmpty)
         await OutsideActions.answer(executionID: "e", approvalID: "a", approve: false)
         await OutsideActions.reply(conversationID: "c", text: " Hello ")

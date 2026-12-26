@@ -185,10 +185,12 @@ interface BotWorkspaceProps {
   onActivate?(): void;
   /** What the sidebar shows about the Bot group, and Core's state for the footer. */
   onSummaryChange?(summary: BotSidebarSummary): void;
+  onSummaryReady?(ready: boolean): void;
   /** The conversation (or task thread) shown changed; the app records it for back / forward. */
   onConversationChange?(conversationId: string | undefined): void;
   /** ⌘K or ⌥⌘R asked for the 运行中心; `request` changes every time, `toggle` closes it when open. */
   runtimeCenterRequest?: { request: number; toggle?: boolean };
+  onRuntimeCenterHandled?(): void;
   /** The app's language, for the items panel (the rest of the Bot views are Chinese). */
   language?: Language;
   /** Opens a terminal session (a Bot's worker); false when the sidebar does not have it. */
@@ -209,8 +211,10 @@ export function BotWorkspace({
   active = true,
   onActivate,
   onSummaryChange,
+  onSummaryReady,
   onConversationChange,
   runtimeCenterRequest,
+  onRuntimeCenterHandled,
   language,
   onOpenSession,
   onOpenDiff,
@@ -372,10 +376,18 @@ export function BotWorkspace({
   const runtimeEventCacheRef = useRef(new Map<string, AgentRuntimeEvent[]>());
   const runtimeReadIdRef = useRef<string | undefined>(undefined);
   const runtimeNavigationRef = useRef(0);
+  const [appliedRuntimeRequest, setAppliedRuntimeRequest] = useState<number>();
   useEffect(() => {
     if (!runtimeCenterRequest) return;
-    setRuntimeCenterOpen((open) => (runtimeCenterRequest.toggle ? !open : true));
-  }, [runtimeCenterRequest]);
+    // Acknowledge only after the dialog has rendered. Until then its error
+    // boundary must stay visible even when the Bot workspace itself is hidden.
+    if (runtimeCenterRequest.request === appliedRuntimeRequest) {
+      onRuntimeCenterHandled?.();
+      return;
+    }
+    setAppliedRuntimeRequest(runtimeCenterRequest.request);
+    setRuntimeCenterOpen(!runtimeCenterRequest.toggle || !runtimeCenterOpen);
+  }, [appliedRuntimeRequest, onRuntimeCenterHandled, runtimeCenterOpen, runtimeCenterRequest]);
   // Executions with a command in flight; other executions stay usable.
   const [busyExecutions, setBusyExecutions] = useState<ReadonlySet<string>>(() => new Set());
   const [leadOpen, setLeadOpen] = useState(false);
@@ -480,9 +492,9 @@ export function BotWorkspace({
   // conversation itself is only a moment's stand-in, not a place to go back to.
   const threadPending = Boolean(threadSelection[parentConversationId]) && !activeThread && threads.length === 0;
   useLayoutEffect(() => {
-    if (threadPending) return;
+    if (threadPending || (!loaded && !loadError)) return;
     onConversationChange?.(activeConversationId || undefined);
-  }, [activeConversationId, onConversationChange, threadPending]);
+  }, [activeConversationId, loadError, loaded, onConversationChange, threadPending]);
   parentIdRef.current = parentConversationId;
   threadIdRef.current = activeThread?.id;
   const selectThread = useCallback((parentId: string, threadId: string | undefined): void => {
@@ -749,13 +761,15 @@ export function BotWorkspace({
 
   const activeWorkspaceRef = useRef(active);
   activeWorkspaceRef.current = active;
-  const runtimeCenterOpenRef = useRef(runtimeCenterOpen);
-  runtimeCenterOpenRef.current = runtimeCenterOpen;
+  // Autopilot also shows the Bot list via portals, even with the chat hidden.
+  const refreshWhileHidden = runtimeCenterOpen || Boolean(sidebar?.list);
+  const refreshWhileHiddenRef = useRef(refreshWhileHidden);
+  refreshWhileHiddenRef.current = refreshWhileHidden;
   const dirtyWorkspaceWhileHiddenRef = useRef(false);
   const dirtyMessagesWhileHiddenRef = useRef(false);
 
   useEffect(() => {
-    if (!active && !runtimeCenterOpen) return;
+    if (!active && !refreshWhileHidden) return;
     if (dirtyWorkspaceWhileHiddenRef.current) {
       dirtyWorkspaceWhileHiddenRef.current = false;
       void refreshWorkspace().catch(() => undefined);
@@ -766,7 +780,7 @@ export function BotWorkspace({
     const threadId = threadIdRef.current;
     if (threadId) void refreshThreadMessages(threadId).catch(() => undefined);
     if (activeIdRef.current) void refreshQueuedMessages(activeIdRef.current);
-  }, [active, runtimeCenterOpen, refreshMessages, refreshQueuedMessages, refreshThreadMessages, refreshWorkspace]);
+  }, [active, refreshWhileHidden, refreshMessages, refreshQueuedMessages, refreshThreadMessages, refreshWorkspace]);
 
   useEffect(() => {
     const affectedBots = new Set<string>();
@@ -795,7 +809,7 @@ export function BotWorkspace({
         // Workspace-wide notifications can include settings/availability changes.
         void refreshModelOptions();
       }
-      if (!activeWorkspaceRef.current && !runtimeCenterOpenRef.current) {
+      if (!activeWorkspaceRef.current && !refreshWhileHiddenRef.current) {
         dirtyWorkspaceWhileHiddenRef.current = true;
         dirtyMessagesWhileHiddenRef.current = true;
         return;
@@ -2151,9 +2165,16 @@ export function BotWorkspace({
   }, [revealConversation, revealedListId, sidebar?.list]);
   const summaryName = parentConversation?.name;
   const summaryCount = state.conversations.length;
+  const summaryReady = loaded && (active || refreshWhileHidden);
+  useEffect(() => {
+    if (!summaryReady || !onSummaryReady) return;
+    onSummaryReady(true);
+    return () => onSummaryReady(false);
+  }, [onSummaryReady, summaryReady]);
   // Only names and ids, so the summary changes when the list does, not with every message.
   const summaryList = useMemo(() => state.conversations.map((conversation) => `${conversation.id}\u0000${conversation.name}`).join("\u0001"), [state.conversations]);
   useEffect(() => {
+    if (onSummaryReady && !summaryReady) return;
     const conversations = conversationsRef.current.map(({ id, name }) => ({ id, name }));
     onSummaryChange?.({
       count: summaryCount,
@@ -2162,7 +2183,7 @@ export function BotWorkspace({
       ok: !loadError,
       status: loadError ? (en ? `Failed to load Bot data: ${loadError}` : `Bot 数据读取失败：${loadError}`) : loaded ? (en ? "Saved to local ELO Core" : "已保存到本机 ELO Core") : (en ? "Loading…" : "正在读取…"),
     });
-  }, [en, loadError, loaded, onSummaryChange, summaryCount, summaryList, summaryName]);
+  }, [en, loadError, loaded, onSummaryChange, onSummaryReady, summaryReady, summaryCount, summaryList, summaryName]);
 
   const runtimeLabel = useCallback((execution: ExecutionRecord): string | undefined => {
     const conversation = state.conversations.find((candidate) => candidate.id === execution.conversationId);

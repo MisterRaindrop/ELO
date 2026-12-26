@@ -78,8 +78,8 @@ export interface SnapshotResponse {
 
 export interface CommandResponse<T = unknown> {
   result: T;
-  workspace: WorkspaceSnapshot;
-  sync: SyncStamp;
+  workspace?: WorkspaceSnapshot;
+  sync?: SyncStamp;
 }
 
 export interface ServerInfo {

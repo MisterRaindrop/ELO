@@ -9,7 +9,11 @@ import os
 import re
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any
 
 import aiohttp
@@ -50,6 +54,75 @@ WHISPER_MODEL = configured_whisper_model()
 DEFAULT_VOICE = "vivian"
 VALID_VOICES = {DEFAULT_VOICE, "serena", "ryan", "aiden"}
 DEFAULT_RECOGNITION_TERMS = "Codex, Ollama, Claude, LiveKit, MLX, Qwen, PostgreSQL, Git, CI"
+PARTIAL_SAMPLES = 6 * 16_000
+PCM_STREAM = "application/vnd.moshi.pcm16"
+MAX_PCM_BYTES = 4 * 1024 * 1024
+
+
+@dataclass
+class _TurnTiming:
+    reply_id: str
+    vad_end: float | None = None
+    stt_final: float | None = None
+    first_sentence: float | None = None
+
+    def sentence_ready(self) -> None:
+        if self.first_sentence is None:
+            self.first_sentence = time.monotonic()
+            LOGGER.info("voice latency: turn=%s first_sentence", self.reply_id)
+
+    def first_audio(self) -> None:
+        now = time.monotonic()
+
+        def ms(start: float | None, end: float | None) -> str:
+            return f"{(end - start) * 1000:.1f}" if start is not None and end is not None else "n/a"
+
+        LOGGER.info(
+            "voice latency: turn=%s vad_end_to_stt_final_ms=%s stt_final_to_first_sentence_ms=%s "
+            "first_sentence_to_tts_first_audio_ms=%s ttfa_ms=%s",
+            self.reply_id, ms(self.vad_end, self.stt_final), ms(self.stt_final, self.first_sentence),
+            ms(self.first_sentence, now), ms(self.vad_end, now),
+        )
+
+
+class _SpokenSection(str):
+    """LiveKit forwards str chunks intact with tts_text_transforms disabled."""
+    timing: _TurnTiming
+    voice: str
+
+    def __new__(cls, text: str, timing: _TurnTiming, voice: str) -> _SpokenSection:
+        section = super().__new__(cls, text)
+        section.timing = timing
+        section.voice = voice
+        return section
+
+
+class _PendingSpeech:
+    def __init__(self) -> None:
+        self.segments: deque[dict[str, Any]] = deque()
+        self.changed = asyncio.Event()
+        self.sequence = 0
+        self.final = False
+        self.length = 0
+
+    def accept(self, value: dict[str, Any]) -> bool:
+        legacy = "sequence" not in value and "final" not in value
+        sequence = 0 if legacy else value.get("sequence")
+        final = True if legacy else value.get("final")
+        if (self.final or type(sequence) is not int or sequence != self.sequence
+                or type(final) is not bool or self.sequence >= 128):
+            return False
+        speech = value.get("speech")
+        if (not isinstance(speech, str) or self.length + len(speech) > 3000
+                or (not speech.strip() and (legacy or not final or self.sequence == 0))):
+            raise ValueError("口头答复无效。")
+        self.length += len(speech)
+        self.sequence += 1
+        self.final = final
+        if speech.strip():
+            self.segments.append(value)
+        self.changed.set()
+        return True
 
 
 class NodeOnlyLLM(llm.LLM):
@@ -100,12 +173,16 @@ class MLXWhisperSTT(stt.STT):
             capabilities=stt.STTCapabilities(streaming=True, interim_results=True)
         )
         self._model = model
+        self.last_final: tuple[str, _TurnTiming] | None = None
         self.language_code = language
         self._vad = vad
-        self._lock = asyncio.Lock()
+        self._finals: deque[tuple[np.ndarray, str | None, asyncio.Future[str]]] = deque()
+        self._pending_partial: tuple[np.ndarray, str | None, asyncio.Future[str]] | None = None
+        self._decoder: asyncio.Task[None] | None = None
         self._speaker_filter = speaker_filter
         self._correct_transcript = correct_transcript
         self._corrections: dict[str, asyncio.Task[str]] = {}
+        self._correction_waiters: dict[asyncio.Task[str], int] = {}
         self._recognition_terms = (
             f"{recognition_terms}, {DEFAULT_RECOGNITION_TERMS}" if recognition_terms
             else DEFAULT_RECOGNITION_TERMS
@@ -154,21 +231,56 @@ class MLXWhisperSTT(stt.STT):
         return pcm
 
     async def _transcribe(
-        self, buffer: utils.AudioBuffer, *, provisional: bool = False, language: str | None = None,
+        self, buffer: utils.AudioBuffer | np.ndarray, *, provisional: bool = False, language: str | None = None,
     ) -> str:
-        pcm = self._pcm(buffer)
-        async with self._lock:
-            result = await asyncio.to_thread(
-                mlx_whisper.transcribe,
-                pcm,
-                path_or_hf_repo=resolve_whisper_model(self._model),
-                language=language or self.language_code,
-                verbose=None,
-                temperature=0.0 if provisional else (0.0, 0.2, 0.4),
-                condition_on_previous_text=False,
-                initial_prompt=self._recognition_terms,
-            )
-        return str(result.get("text", "")).strip()
+        pcm = buffer if isinstance(buffer, np.ndarray) else self._pcm(buffer)
+        result = asyncio.get_running_loop().create_future()
+        self.discard_pending_partial()
+        job = (pcm, language, result)
+        if provisional:
+            self._pending_partial = job
+        else:
+            self._finals.append(job)
+        if self._decoder is None or self._decoder.done():
+            self._decoder = asyncio.create_task(self._decode())
+        return await result
+
+    def discard_pending_partial(self) -> None:
+        if self._pending_partial is not None:
+            result = self._pending_partial[2]
+            if not result.done():
+                result.set_result("")
+            self._pending_partial = None
+
+    async def _decode(self) -> None:
+        # This task owns the MLX call independently of its waiter. Cancelling
+        # an interim subtitle must never start a second concurrent MLX thread.
+        while self._finals or self._pending_partial is not None:
+            provisional = not self._finals
+            if self._finals:
+                pcm, language, result = self._finals.popleft()
+            else:
+                assert self._pending_partial is not None
+                pcm, language, result = self._pending_partial
+                self._pending_partial = None
+            if result.done():
+                continue
+            try:
+                value = await asyncio.to_thread(
+                    mlx_whisper.transcribe,
+                    pcm,
+                    path_or_hf_repo=resolve_whisper_model(self._model),
+                    language=language or self.language_code,
+                    verbose=None,
+                    temperature=0.0 if provisional else (0.0, 0.2, 0.4),
+                    condition_on_previous_text=False,
+                    initial_prompt=self._recognition_terms,
+                )
+                if not result.done():
+                    result.set_result(str(value.get("text", "")).strip())
+            except Exception as exc:
+                if not result.done():
+                    result.set_exception(exc)
 
     def reset_corrections(self) -> None:
         for task in self._corrections.values():
@@ -188,8 +300,20 @@ class MLXWhisperSTT(stt.STT):
                 self._corrections[text] = task
                 for old in list(self._corrections)[:-8]:
                     self._corrections.pop(old).cancel()
-            corrected = (await asyncio.wait_for(asyncio.shield(task), max_wait)).strip()
-            return corrected if corrected else text
+            self._correction_waiters[task] = self._correction_waiters.get(task, 0) + 1
+            try:
+                done, _ = await asyncio.wait({task}, timeout=max_wait)
+                if not done:
+                    raise asyncio.TimeoutError
+                return task.result().strip() or text
+            finally:
+                self._correction_waiters[task] -= 1
+                if not self._correction_waiters[task]:
+                    del self._correction_waiters[task]
+                    if not task.done():
+                        task.cancel()
+                    if (task.cancelled() or not task.done()) and self._corrections.get(text) is task:
+                        del self._corrections[text]
         except asyncio.TimeoutError:
             LOGGER.info("voice latency: correction deadline %.2fs; keeping recognition", max_wait)
             return text
@@ -207,6 +331,37 @@ class MLXWhisperSTT(stt.STT):
         return MLXWhisperStream(self, vad=self._vad, conn_options=conn_options)
 
 
+class _RollingTranscript:
+    """Align only overlapping windows. The full final decode supersedes all interim text."""
+
+    def __init__(self) -> None:
+        self.stable = ""
+        self.previous = ""
+        self.offset = 0
+        self.start = 0
+
+    def update(self, text: str, start: int) -> str:
+        if start > self.start and self.previous:
+            # Match inside the overlap, tolerating a clipped first word and
+            # a revised tail. Never commit a guessed suffix without agreement.
+            tail = self.previous[self.offset:]
+            match = SequenceMatcher(None, tail, text, autojunk=False).find_longest_match()
+            if match.size >= 2:
+                # An inserted prefix cannot move the window back into audio
+                # that was already clipped from our previous decode.
+                self.offset += max(0, match.a - match.b)
+            else:
+                self.offset = len(self.stable)
+        self.start = start
+        candidate = self.previous[:self.offset] + text
+        # Even previously repeated words can be revised while in the window.
+        # Only the part before the aligned window is no longer observable.
+        agreed = os.path.commonprefix([self.previous[self.offset:], text])
+        self.stable = self.previous[:self.offset] + agreed
+        self.previous = candidate
+        return candidate
+
+
 class MLXWhisperStream(stt.RecognizeStream):
     """Decode rolling speech for provisional text, then replace it with a final turn."""
 
@@ -219,13 +374,16 @@ class MLXWhisperStream(stt.RecognizeStream):
 
     async def _run(self) -> None:
         vad_stream = self._vad.stream()
-        frames: list[rtc.AudioFrame] = []
+        window: deque[np.ndarray] = deque()
+        transcript = _RollingTranscript()
+        window_size = 0
         samples = 0
         speaking = False
         generation = 0
         last_partial_at = 0.0
         last_interim = ""
-        partial_task: asyncio.Task[None] | None = None
+        partial_tasks: set[asyncio.Task[None]] = set()
+        verifying = False
         correction_task: asyncio.Task[None] | None = None
         correction_tasks: set[asyncio.Task[None]] = set()
 
@@ -236,27 +394,26 @@ class MLXWhisperStream(stt.RecognizeStream):
                 alternatives=[stt.SpeechData(language=self._recognizer.language_code or "", text=text)],
             ))
 
-        def schedule_correction(text: str, turn: int) -> None:
-            nonlocal correction_task
-            if self._recognizer._correct_transcript is None:
+        def append_audio(frames: list[rtc.AudioFrame]) -> None:
+            nonlocal samples, window_size
+            if not frames:
                 return
-            correction_task = asyncio.create_task(correct_partial(text, turn))
-            correction_tasks.add(correction_task)
-            correction_task.add_done_callback(correction_tasks.discard)
+            pcm = self._recognizer._pcm(frames)
+            window.append(pcm)
+            window_size += pcm.size
+            samples += pcm.size
+            while window_size > PARTIAL_SAMPLES:
+                excess = window_size - PARTIAL_SAMPLES
+                if window[0].size <= excess:
+                    window_size -= window.popleft().size
+                else:
+                    window[0] = window[0][excess:]
+                    window_size -= excess
 
         async def correct_partial(text: str, turn: int) -> None:
-            nonlocal correction_task
-            try:
-                corrected = await self._recognizer.correct(text)
-                # A correction may finish after Whisper has produced newer text.
-                # Never let that older snapshot replace the latest subtitle.
-                if speaking and turn == generation and text == last_interim and corrected != text:
-                    emit_interim(corrected)
-            finally:
-                if correction_task is asyncio.current_task():
-                    correction_task = None
-                    if speaking and turn == generation and last_interim != text:
-                        schedule_correction(last_interim, turn)
+            corrected = await self._recognizer.correct(text)
+            if speaking and turn == generation and text == last_interim and corrected != text:
+                emit_interim(corrected)
 
         async def forward_input() -> None:
             async for item in self._input_ch:
@@ -266,29 +423,43 @@ class MLXWhisperStream(stt.RecognizeStream):
                     vad_stream.push_frame(item)
             vad_stream.end_input()
 
-        async def partial(buffer: rtc.AudioFrame, turn: int) -> None:
-            nonlocal last_interim
+        async def partial(pcm: np.ndarray, start: int, turn: int) -> None:
+            nonlocal last_interim, correction_task, verifying
             try:
-                # Verify each available prefix before exposing provisional text.
-                # Enrollment still consumes only complete utterances.
+                if not speaking or turn != generation:
+                    return
+                # Every window reaching Whisper must independently pass the
+                # speaker gate. Enrollment and final verification use the full utterance.
                 gate = self._recognizer._speaker_filter
                 if gate is not None:
                     if gate.enrolling:
                         return
-                    if gate.enabled and not await gate.accept(self._recognizer._pcm(buffer)):
-                        return
-                text = await self._recognizer._transcribe(buffer, provisional=True)
-                if speaking and turn == generation and text and text != last_interim:
+                    if gate.enabled:
+                        verifying = True
+                        try:
+                            if not await gate.accept(pcm) or not speaking or turn != generation:
+                                return
+                        finally:
+                            verifying = False
+                text = await self._recognizer._transcribe(pcm, provisional=True)
+                if not speaking or turn != generation or not text:
+                    return
+                text = transcript.update(text, start)
+                if text != last_interim:
                     last_interim = text
                     emit_interim(text)
-                    if correction_task is None:
-                        schedule_correction(text, turn)
+                    if correction_task is not None:
+                        correction_task.cancel()
+                    if self._recognizer._correct_transcript is not None:
+                        correction_task = asyncio.create_task(correct_partial(text, turn))
+                        correction_tasks.add(correction_task)
+                        correction_task.add_done_callback(correction_tasks.discard)
             except Exception:
                 LOGGER.warning("provisional Whisper transcription failed", exc_info=True)
 
         async def recognize() -> None:
-            nonlocal speaking, generation, frames, partial_task, correction_task
-            nonlocal last_partial_at, last_interim, samples
+            nonlocal speaking, generation, transcript, correction_task
+            nonlocal last_partial_at, last_interim, samples, window_size
             async for event in vad_stream:
                 if event.type == VADEventType.START_OF_SPEECH:
                     if correction_task is not None:
@@ -297,51 +468,66 @@ class MLXWhisperStream(stt.RecognizeStream):
                     speaking = True
                     generation += 1
                     self._recognizer.reset_corrections()
-                    frames = list(event.frames)
-                    samples = sum(frame.samples_per_channel for frame in frames)
+                    window.clear()
+                    window_size = samples = 0
+                    transcript = _RollingTranscript()
+                    append_audio(event.frames)
                     last_partial_at = time.monotonic()
                     last_interim = ""
                     self._event_ch.send_nowait(stt.SpeechEvent(stt.SpeechEventType.START_OF_SPEECH))
                 elif event.type == VADEventType.INFERENCE_DONE and speaking:
-                    frames.extend(event.frames)
-                    samples += sum(frame.samples_per_channel for frame in event.frames)
+                    append_audio(event.frames)
                     elapsed = time.monotonic() - last_partial_at
                     duration = samples / 16_000
-                    if duration >= 1.0 and elapsed >= 0.65 and (partial_task is None or partial_task.done()):
+                    if duration >= 1.0 and elapsed >= 0.65 and not verifying:
                         last_partial_at = time.monotonic()
                         partial_task = asyncio.create_task(
-                            partial(rtc.combine_audio_frames(frames), generation)
+                            partial(np.concatenate(window), samples - window_size, generation)
                         )
+                        partial_tasks.add(partial_task)
+                        partial_task.add_done_callback(partial_tasks.discard)
                 elif event.type == VADEventType.END_OF_SPEECH:
                     started = time.monotonic()
+                    timing = _TurnTiming(str(uuid.uuid4()), started)
+                    LOGGER.info("voice latency: turn=%s vad_end", timing.reply_id)
+                    self._recognizer.last_final = None
                     speaking = False
                     self._event_ch.send_nowait(stt.SpeechEvent(
                         type=stt.SpeechEventType.END_OF_SPEECH,
                         speech_end_time=time.time() - event.silence_duration,
                     ))
-                    if partial_task is not None:
-                        await partial_task
-                        partial_task = None
+                    self._recognizer.discard_pending_partial()
+                    window.clear()
+                    pcm = self._recognizer._pcm(event.frames)
                     gate = self._recognizer._speaker_filter
-                    if gate is not None and not await gate.accept(
-                        self._recognizer._pcm(event.frames), speech_seconds=event.speech_duration
-                    ):
-                        frames = []
-                        samples = 0
-                        continue
-                    text = await self._recognizer._transcribe(event.frames)
-                    recognized_at = time.monotonic()
-                    text = await self._recognizer.correct(text, max_wait=0.3)
-                    LOGGER.info("voice latency: final recognition %.3fs, correction %.3fs",
-                                recognized_at - started, time.monotonic() - recognized_at)
+                    # speaking=False suppresses old subtitles. Keep the waiter
+                    # alive through final decoding so correct() can share its RPC.
+                    try:
+                        if gate is not None and not await gate.accept(
+                            pcm, speech_seconds=event.speech_duration
+                        ):
+                            continue
+                        text = await self._recognizer._transcribe(pcm)
+                        recognized_at = time.monotonic()
+                        if correction_task is not None and text != last_interim:
+                            correction_task.cancel()
+                            correction_task = None
+                        text = await self._recognizer.correct(text, max_wait=0.3)
+                    finally:
+                        if correction_task is not None:
+                            correction_task.cancel()
+                            correction_task = None
+                    timing.stt_final = time.monotonic()
+                    LOGGER.info("voice latency: turn=%s final recognition %.3fs, correction %.3fs",
+                                timing.reply_id, recognized_at - started, timing.stt_final - recognized_at)
                     if text:
+                        self._recognizer.last_final = (text, timing)
+                        LOGGER.info("voice latency: turn=%s stt_final", timing.reply_id)
                         self._event_ch.send_nowait(stt.SpeechEvent(
                             type=stt.SpeechEventType.FINAL_TRANSCRIPT,
-                            request_id=str(uuid.uuid4()),
+                            request_id=timing.reply_id,
                             alternatives=[stt.SpeechData(language=self._recognizer.language_code or "", text=text)],
                         ))
-                    frames = []
-                    samples = 0
 
         tasks = [asyncio.create_task(forward_input()), asyncio.create_task(recognize())]
         try:
@@ -350,12 +536,9 @@ class MLXWhisperStream(stt.RecognizeStream):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            if partial_task is not None:
-                partial_task.cancel()
-                await asyncio.gather(partial_task, return_exceptions=True)
-            for task in correction_tasks:
+            for task in partial_tasks | correction_tasks:
                 task.cancel()
-            await asyncio.gather(*correction_tasks, return_exceptions=True)
+            await asyncio.gather(*partial_tasks, *correction_tasks, return_exceptions=True)
             self._recognizer.reset_corrections()
             await vad_stream.aclose()
 
@@ -381,29 +564,50 @@ def _chat_messages(chat_ctx: llm.ChatContext) -> list[dict[str, str]]:
 
 def _speech_chunks(text: str, limit: int = 220) -> list[str]:
     """Keep the full answer on screen while sending Qwen speech-sized pieces."""
-    spoken = re.sub(r"```[\s\S]*?```", "代码示例请看屏幕。", text)
+    if limit < 1:
+        raise ValueError("Speech chunk limit must be positive")
+    spoken = re.sub(r"```[\s\S]*?(?:```|$)", "代码示例请看屏幕。", text)
+    spoken = re.sub(r"~~[^~]+~~|[\U0001F000-\U0001FBFF\u2600-\u27BF\uFE0F\u200D]", "", spoken)
     spoken = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", spoken)
     spoken = re.sub(r"(?m)^\s{0,3}(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s+)", "", spoken)
     spoken = re.sub(r"[*_`]+", "", spoken)
     spoken = re.sub(r"\s+", " ", spoken).strip()
     chunks: list[str] = []
-    while len(spoken) > limit:
-        cut = max(spoken.rfind(mark, 0, limit + 1) + 1 for mark in "。！？；，、.!?;, ")
-        if cut < limit // 2:
-            cut = limit
-        chunks.append(spoken[:cut].strip())
-        spoken = spoken[cut:].strip()
-    if spoken:
-        chunks.append(spoken)
+    start = 0
+    while start + limit < len(spoken):
+        end = start + limit
+        cut = max(spoken.rfind(mark, start, end) + 1 for mark in "。！？；，、.!?;, ")
+        if cut <= start or cut - start < limit // 2:
+            cut = end
+        chunks.append(spoken[start:cut].rstrip())
+        start = cut
+        while start < len(spoken) and spoken[start].isspace():
+            start += 1
+    if start < len(spoken):
+        chunks.append(spoken[start:])
     return chunks
 
 
 async def _speech_phrases(text: AsyncIterable[str]) -> AsyncIterator[str]:
-    # llm_node yields a complete conversational section. Start synthesizing it
-    # immediately, while the backend continues writing the screen answer.
+    # New senders deliver complete, self-contained phrases. Prioritize a short
+    # opening sentence even when a legacy sender returns an entire paragraph.
+    first = True
     async for section in text:
         for phrase in _speech_chunks(section):
-            yield phrase
+            parts = [phrase]
+            if first:
+                first = False
+                for match in re.finditer(r'(?:[。！？!?；;]+|\.(?=\s|$))[”’」』）"]*', phrase):
+                    if match.end() > 40:
+                        break
+                    if match.end() >= 15 and phrase[match.end():].strip():
+                        parts = [phrase[:match.end()], phrase[match.end():].lstrip()]
+                        break
+            for part in parts:
+                if isinstance(section, _SpokenSection):
+                    yield _SpokenSection(part, section.timing, section.voice)
+                else:
+                    yield part
 
 
 def normalize_voice(value: object) -> str:
@@ -413,6 +617,11 @@ def normalize_voice(value: object) -> str:
 
 
 class MoshiVoiceAgent(Agent):
+    _prepared_voice: tuple[str, str] | None = None
+    _prepare_lock: asyncio.Lock | None = None
+    _prewarm_task: asyncio.Task[None] | None = None
+    _active_speech_id: str | None = None
+
     def __init__(self, ctx: JobContext, selected_voice: str, recognition_terms: str = "", auto_correction: bool = True,
                  recognition_model: str = WHISPER_MODEL, language: str | None = None) -> None:
         speaker_filter = SpeakerFilter()
@@ -447,26 +656,31 @@ class MoshiVoiceAgent(Agent):
         self.speaker_filter = speaker_filter
         self._voice = normalize_voice(selected_voice)
         self._http: aiohttp.ClientSession | None = None
-        self._pending_speech: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_speech: dict[str, _PendingSpeech] = {}
 
     async def receive_speech(self, data: rtc.RpcInvocationData) -> str:
         participants = list(self._ctx.room.remote_participants.values())
         if not participants or data.caller_identity != participants[0].identity:
             raise RuntimeError("只有当前通话可以发送口头答复。")
         value = json.loads(data.payload)
-        future = self._pending_speech.get(value.get("replyId"))
-        if future is None or future.done():
+        if not isinstance(value, dict) or not isinstance(value.get("replyId"), str):
             return json.dumps({"accepted": False})
-        speech = value.get("speech")
-        if not isinstance(speech, str) or not speech.strip() or len(speech) > 3000:
-            raise ValueError("口头答复无效。")
-        future.set_result(value)
-        return json.dumps({"accepted": True})
+        pending = self._pending_speech.get(value["replyId"])
+        return json.dumps({"accepted": pending is not None and pending.accept(value)})
 
     def _select_voice(self, value: dict[str, Any]) -> None:
         requested = value.get("voice")
         if isinstance(requested, str):
             self._voice = normalize_voice(requested)
+
+    async def on_enter(self) -> None:
+        async def prewarm() -> None:
+            try:
+                await self._prepare_voice(self._voice)
+            except Exception:
+                LOGGER.warning("Qwen prewarm failed; will retry at playback", exc_info=True)
+
+        self._prewarm_task = asyncio.create_task(prewarm())
 
     async def _correct_transcript(self, text: str) -> str:
         participants = list(self._ctx.room.remote_participants.values())
@@ -483,6 +697,9 @@ class MoshiVoiceAgent(Agent):
         return corrected if isinstance(corrected, str) and corrected.strip() else text
 
     async def on_exit(self) -> None:
+        if self._prewarm_task is not None:
+            self._prewarm_task.cancel()
+            await asyncio.gather(self._prewarm_task, return_exceptions=True)
         if self._http and not self._http.closed:
             await self._http.close()
 
@@ -497,114 +714,159 @@ class MoshiVoiceAgent(Agent):
         if not participants:
             raise RuntimeError("Moshi Hub 客户端尚未进入 LiveKit 房间。")
         started = time.monotonic()
-        reply_id = str(uuid.uuid4())
-        early: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._pending_speech[reply_id] = early
+        messages = _chat_messages(chat_ctx)
+        timing = _TurnTiming(str(uuid.uuid4()))
+        # LiveKit may combine final transcripts into one user turn. Only claim
+        # the last VAD endpoint when it belongs to this request.
+        recognizer = getattr(self, "stt", None)
+        if isinstance(recognizer, MLXWhisperSTT) and recognizer.last_final:
+            transcript, last_timing = recognizer.last_final
+            if messages and messages[-1]["role"] == "user" and messages[-1]["text"].endswith(transcript):
+                timing = last_timing
+                recognizer.last_final = None
+        reply_id = timing.reply_id
+        pending = _PendingSpeech()
+        self._pending_speech[reply_id] = pending
         request = asyncio.create_task(self._ctx.room.local_participant.perform_rpc(
             destination_identity=participants[0].identity,
             method="moshi.generate_reply",
             payload=json.dumps(
-                {"replyId": reply_id, "messages": _chat_messages(chat_ctx)}, ensure_ascii=False
+                {"replyId": reply_id, "messages": messages, "speechSegments": True}, ensure_ascii=False
             ),
             response_timeout=90.0,
         ))
+        request.add_done_callback(lambda _: pending.changed.set())
+        spoken = ""
         try:
-            await asyncio.wait([early, request], return_when=asyncio.FIRST_COMPLETED)
-            spoken = early.done() and not early.cancelled()
-            if spoken:
-                value = early.result()
-                self._select_voice(value)
-                LOGGER.info("voice latency: spoken reply ready %.3fs", time.monotonic() - started)
-                yield value["speech"].strip()
+            while True:
+                while pending.segments:
+                    value = pending.segments.popleft()
+                    self._select_voice(value)
+                    spoken += value["speech"]
+                    timing.sentence_ready()
+                    yield _SpokenSection(value["speech"].strip(), timing, self._voice)
+                if request.done() or pending.final:
+                    break
+                pending.changed.clear()
+                await pending.changed.wait()
             value = json.loads(await request)
             text = str(value.get("text", "")).strip()
             if not text:
                 raise RuntimeError("Moshi Hub 回答后端没有返回文本。")
-            LOGGER.info("voice latency: complete backend reply %.3fs", time.monotonic() - started)
+            LOGGER.info("voice latency: turn=%s complete backend reply %.3fs", reply_id, time.monotonic() - started)
+            speech = value.get("speech")
             if not spoken:
+                remaining = speech.strip() if isinstance(speech, str) and speech.strip() else text
+            elif not pending.final and isinstance(speech, str) and speech.startswith(spoken):
+                # Recover a dropped final segment without replaying the prefix.
+                remaining = speech[len(spoken):].strip()
+            else:
+                remaining = ""
+            if remaining:
                 self._select_voice(value)
-                speech = value.get("speech")
-                yield speech.strip() if isinstance(speech, str) and speech.strip() else text
+                timing.sentence_ready()
+                yield _SpokenSection(remaining, timing, self._voice)
         finally:
             self._pending_speech.pop(reply_id, None)
-            early.cancel()
             request.cancel()
             await asyncio.gather(request, return_exceptions=True)
+
+    async def _qwen_events(self, response: aiohttp.ClientResponse) -> AsyncIterator[dict[str, Any]]:
+        if getattr(response, "content_type", None) == PCM_STREAM:
+            while line := await response.content.readline():
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise RuntimeError("Qwen 音频帧头无效。")
+                if event.get("type") == "audio":
+                    size = event.get("pcmBytes")
+                    if (type(size) is not int or not 0 < size <= MAX_PCM_BYTES or size % 2
+                            or event.get("audioFormat") != "pcm16" or event.get("samples") != size // 2):
+                        raise RuntimeError("Qwen PCM16 音频帧长度无效。")
+                    event["pcm"] = await response.content.readexactly(size)
+                elif "pcmBytes" in event:
+                    raise RuntimeError("Qwen 音频帧类型无效。")
+                yield event
+            return
+
+        # Legacy servers ignore Accept and stream Base64 SSE instead.
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        pending = ""
+        async for chunk in response.content.iter_chunked(64 * 1024):
+            pending += decoder.decode(chunk)
+            while "\n\n" in pending:
+                block, pending = pending.split("\n\n", 1)
+                event = self._sse_event(block)
+                if event:
+                    yield event
 
     async def tts_node(
         self, text: AsyncIterable[str], model_settings: ModelSettings
     ) -> AsyncIterator[rtc.AudioFrame]:
         del model_settings
         await self._ctx.room.local_participant.set_attributes({"moshi.tts.status": "generating", "moshi.tts.error": ""})
-        completed = False
-        prepared_voice = None
-        requested_voice = None
+        request_id = None
+        generation = None
+        first_audio = True
         try:
-            session = self._session()
             async for phrase in _speech_phrases(text):
-                if requested_voice != self._voice:
-                    requested_voice = self._voice
-                    prepared_voice = await self._prepare_voice(requested_voice)
-                completed = False
-                phrase_started = time.monotonic()
+                voice = phrase.voice if isinstance(phrase, _SpokenSection) else self._voice
+                request_id = uuid.uuid4().hex
+                generation = None
                 audio_frames = 0
                 byte_stream: AudioByteStream | None = None
-                async with session.post(
-                    f"{QWEN_URL}/api/run",
-                    json={"target": prepared_voice, "text": phrase, "mode": "direct"},
-                ) as response:
-                    if response.status >= 400:
-                        raise RuntimeError(
-                            f"Qwen 本地语音服务返回 {response.status}：{(await response.text())[:300]}"
-                        )
-                    decoder = codecs.getincrementaldecoder("utf-8")()
-                    pending = ""
-                    async for chunk in response.content.iter_chunked(64 * 1024):
-                        pending += decoder.decode(chunk)
-                        while "\n\n" in pending:
-                            block, pending = pending.split("\n\n", 1)
-                            event = self._sse_event(block)
-                            if not event:
-                                continue
-                            if event.get("type") == "error":
-                                raise RuntimeError(str(event.get("message", "Qwen 语音生成失败。")))
-                            if event.get("type") == "cancelled":
-                                return
-                            if event.get("type") == "done":
-                                completed = True
-                            if event.get("type") != "audio":
-                                continue
+                async with self._run_phrase(voice, phrase, request_id) as response:
+                    async for event in self._qwen_events(response):
+                        if event.get("requestId", request_id) != request_id:
+                            continue
+                        if generation is None:
+                            generation = event.get("workerGeneration")
+                        elif event.get("workerGeneration", generation) != generation:
+                            continue
+                        kind = event.get("type")
+                        if kind == "error":
+                            raise RuntimeError(str(event.get("message", "Qwen 语音生成失败。")))
+                        if kind == "cancelled":
+                            request_id = None
+                            return
+                        if kind == "done":
+                            request_id = None
+                            frames = byte_stream.flush() if byte_stream is not None else []
+                        elif kind == "audio":
                             sample_rate = int(event["sample_rate"])
+                            if not 8000 <= sample_rate <= 192000:
+                                raise RuntimeError("Qwen 音频采样率无效。")
                             if byte_stream is None:
                                 byte_stream = AudioByteStream(
                                     sample_rate=sample_rate,
                                     num_channels=1,
                                     samples_per_channel=sample_rate // 50,
                                 )
-                            floats = np.frombuffer(
-                                base64.b64decode(str(event["pcm"])), dtype="<f4"
-                            )
-                            pcm16 = (
-                                np.clip(np.nan_to_num(floats), -1.0, 1.0) * 32767.0
-                            ).astype("<i2")
-                            for frame in byte_stream.push(pcm16.tobytes()):
-                                audio_frames += 1
-                                if audio_frames == 1:
-                                    LOGGER.info("voice latency: first Qwen audio %.3fs", time.monotonic() - phrase_started)
-                                    await self._ctx.room.local_participant.set_attributes({"moshi.tts.status": "playing"})
-                                yield frame
-                    if byte_stream is not None:
-                        for frame in byte_stream.flush():
+                            pcm = event["pcm"]
+                            if not isinstance(pcm, bytes):
+                                pcm = base64.b64decode(pcm, validate=True)
+                            if event.get("audioFormat") != "pcm16":
+                                floats = np.frombuffer(pcm, dtype="<f4")
+                                pcm = (np.clip(np.nan_to_num(floats), -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                            frames = byte_stream.push(pcm)
+                        else:
+                            continue
+                        for frame in frames:
                             audio_frames += 1
-                            if audio_frames == 1:
+                            if first_audio:
+                                first_audio = False
                                 await self._ctx.room.local_participant.set_attributes({"moshi.tts.status": "playing"})
+                                if isinstance(phrase, _SpokenSection):
+                                    phrase.timing.first_audio()
                             yield frame
+                        if kind == "done":
+                            break
+                    if request_id is not None:
+                        raise RuntimeError("Qwen 语音流在播放完成前中断。")
                     if not audio_frames:
                         raise RuntimeError("Qwen 已返回文字，但本轮没有生成任何语音帧。")
-                    if not completed:
-                        raise RuntimeError("Qwen 语音流在播放完成前中断。")
             await self._ctx.room.local_participant.set_attributes({"moshi.tts.status": "ready"})
         except Exception as error:
+            self._prepared_voice = None
             LOGGER.exception("local voice playback failed")
             try:
                 await self._ctx.room.local_participant.set_attributes({"moshi.tts.status": "error", "moshi.tts.error": str(error)[:200]})
@@ -612,8 +874,32 @@ class MoshiVoiceAgent(Agent):
                 pass
             raise
         finally:
-            if not completed:
-                await self._cancel_qwen()
+            # Older Qwen deployments ignore the cancellation body. Avoid
+            # sending their global cancel after a subsequent request began.
+            if request_id is not None and (generation is not None or self._active_speech_id == request_id):
+                await self._cancel_qwen(request_id, generation)
+
+    @asynccontextmanager
+    async def _run_phrase(
+        self, voice: str, phrase: str, request_id: str,
+    ) -> AsyncIterator[aiohttp.ClientResponse]:
+        for attempt in range(2):
+            target = await self._prepare_voice(voice)
+            self._active_speech_id = request_id
+            async with self._session().post(
+                f"{QWEN_URL}/api/run", headers={"Accept": PCM_STREAM},
+                json={"target": target, "text": phrase, "mode": "direct", "requestId": request_id,
+                      "record": False, "audioFormat": "pcm16"},
+            ) as response:
+                if response.status < 400:
+                    yield response
+                    return
+                message = (await response.text())[:300]
+                # Older servers reject a cold worker before opening the SSE stream.
+                if attempt == 0 and response.status == 400 and "预热" in message:
+                    self._prepared_voice = None
+                    continue
+                raise RuntimeError(f"Qwen 本地语音服务返回 {response.status}：{message}")
 
     def _session(self) -> aiohttp.ClientSession:
         if self._http is None or self._http.closed:
@@ -624,6 +910,15 @@ class MoshiVoiceAgent(Agent):
         return self._http
 
     async def _prepare_voice(self, requested: str) -> str:
+        if self._prepare_lock is None:
+            self._prepare_lock = asyncio.Lock()
+        async with self._prepare_lock:
+            if self._prepared_voice is None or self._prepared_voice[0] != requested:
+                self._prepared_voice = None
+                self._prepared_voice = (requested, await self._load_voice(requested))
+            return self._prepared_voice[1]
+
+    async def _load_voice(self, requested: str) -> str:
         async with self._session().get(f"{QWEN_URL}/api/voices") as response:
             response.raise_for_status()
             catalog = await response.json()
@@ -653,11 +948,21 @@ class MoshiVoiceAgent(Agent):
                 raise RuntimeError(
                     f"Qwen 本地语音预热失败 {response.status}：{(await response.text())[:300]}"
                 )
-            return normalize_voice((await response.json()).get("target", target))
+            prepared = await response.json()
+            if (not isinstance(prepared, dict) or not isinstance(prepared.get("target"), str)
+                    or prepared["target"] != target
+                    or prepared.get("ready", True) is not True or prepared.get("state", "ready") != "ready"
+                    or prepared.get("type", "prepared") != "prepared"):
+                raise RuntimeError("Qwen 模型预热未完成。")
+            return prepared["target"]
 
-    async def _cancel_qwen(self) -> None:
+    async def _cancel_qwen(self, request_id: str, generation: int | None) -> None:
         try:
-            async with self._session().post(f"{QWEN_URL}/api/cancel") as response:
+            async with self._session().post(
+                f"{QWEN_URL}/api/cancel",
+                json={"requestId": request_id, "workerGeneration": generation},
+                timeout=aiohttp.ClientTimeout(total=3),
+            ) as response:
                 await response.read()
         except Exception:
             LOGGER.debug("Qwen cancel failed", exc_info=True)
@@ -750,7 +1055,9 @@ async def entrypoint(ctx: JobContext) -> None:
 
     ctx.room.local_participant.register_rpc_method("moshi.speaker_control", speaker_control)
     ctx.room.local_participant.register_rpc_method("moshi.reply_speech", agent.receive_speech)
-    session = AgentSession(user_away_timeout=None)
+    # The SDK's default streaming Markdown filter buffers trailing punctuation.
+    # _speech_chunks handles cleanup locally and preserves phrase boundaries.
+    session = AgentSession(user_away_timeout=None, tts_text_transforms=None)
     await session.start(
         agent=agent,
         room=ctx.room,

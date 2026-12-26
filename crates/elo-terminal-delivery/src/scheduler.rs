@@ -237,6 +237,34 @@ impl Connection {
         self.outstanding < before
     }
 
+    /// If a live viewer has room, stop charging the shared connection for
+    /// exhausted viewers. Their existing epochs must still drain before reset.
+    fn isolate_lagging<T>(&mut self, id: &str, now: u64, events: &mut Vec<OutputEvent<T>>) -> bool {
+        let limit = self.credit_limit(now);
+        if self.pending_chars == 0 || self.outstanding + 2 <= limit {
+            return false;
+        }
+        let required = self.pending[self.head..]
+            .chars()
+            .next()
+            .unwrap()
+            .len_utf16();
+        if self.outstanding + required <= limit
+            || !self
+                .viewers
+                .values()
+                .any(|v| v.gap_at.is_none() && v.outstanding + required <= limit)
+        {
+            return false;
+        }
+        for (&viewer, credit) in &mut self.viewers {
+            if credit.outstanding + required > limit {
+                mark_gap(id, viewer, credit, now, events);
+            }
+        }
+        true
+    }
+
     fn clear_pending(&mut self) {
         self.pending.clear();
         self.head = 0;
@@ -328,6 +356,10 @@ impl OutputScheduler {
             gapped_viewers: connection.viewers.len() - live,
             producer_paused: connection.producer_paused,
         }
+    }
+
+    pub(crate) fn fresh_epoch(&mut self) -> u64 {
+        allocate_epoch(&mut self.next_epoch)
     }
 
     pub fn total_in_flight(&self) -> usize {
@@ -449,7 +481,9 @@ impl OutputScheduler {
             connection.fast_dispatch_pending = true;
             self.timer = Some((now, false));
         } else {
-            if can_send && self.timer.is_some_and(|(_, silence_check)| silence_check) {
+            if (can_send || connection.viewers.len() > 1)
+                && self.timer.is_some_and(|(_, silence_check)| silence_check)
+            {
                 self.timer = None;
             }
             self.schedule(now.saturating_add(ROUND_DELAY_MS), false);
@@ -538,7 +572,8 @@ impl OutputScheduler {
         if credit.outstanding == 0 && credit.gap_at.is_some() {
             events.push(drained(id, viewer));
         }
-        if connection.update_credit(&mut self.in_flight) && self.timer.is_some() {
+        let released = connection.update_credit(&mut self.in_flight);
+        if (released && self.timer.is_some()) || connection.pending_chars > 0 {
             self.timer = Some((now, false));
         }
         events
@@ -553,12 +588,19 @@ impl OutputScheduler {
         now: u64,
     ) -> Option<Ack> {
         let connection = self.connections.get_mut(id)?;
+        // Only reserve room for a concurrent live viewer. A single viewer
+        // continues to account for its entire redraw against the global cap.
+        let headroom = if connection.has_viewers() {
+            OUTPUT_CHUNK_CHARS
+        } else {
+            0
+        };
         let credit = connection.viewers.get_mut(&viewer)?;
         if credit.gap_at.is_none() || credit.outstanding != 0 {
             return None;
         }
         let epoch = allocate_epoch(&mut self.next_epoch);
-        let chars = snapshot_chars.min(CONNECTION_IN_FLIGHT_CHARS);
+        let chars = snapshot_chars.min(CONNECTION_IN_FLIGHT_CHARS - headroom);
         *credit = Credit {
             outstanding: chars,
             epoch,
@@ -640,6 +682,9 @@ impl OutputScheduler {
             let connection = self.connections.get_mut(id).expect("waiting connection");
             let fast = std::mem::take(&mut connection.fast_dispatch_pending);
             for piece in 0..CHUNKS_PER_ROUND {
+                if connection.isolate_lagging(id, now, &mut events) {
+                    connection.update_credit(&mut self.in_flight);
+                }
                 let available = connection
                     .available(self.in_flight, now)
                     .min(OUTPUT_CHUNK_CHARS);
@@ -817,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_min_ack_and_releases_credit_when_the_slow_view_leaves() {
+    fn healthy_ack_keeps_delivery_moving_while_slow_view_drains() {
         let mut scheduler = OutputScheduler::new(true);
         let fast = scheduler.add_subscriber("a", 1, 0);
         scheduler.add_subscriber("a", 2, 0);
@@ -837,9 +882,29 @@ mod tests {
             },
             100,
         );
-        assert!(run_until(&mut scheduler, 200).is_empty());
+        let events = run_until(&mut scheduler, 200);
+        assert_eq!(delivered(&events, 1), "tail");
+        assert!(delivered(&events, 2).is_empty());
+        assert_eq!(scheduler.stats("a").gapped_viewers, 1);
+        assert_eq!(scheduler.total_in_flight(), 4);
         scheduler.remove_subscriber("a", 2, 200);
-        assert_eq!(delivered(&run_until(&mut scheduler, 200), 1), "tail");
+        assert_eq!(scheduler.total_in_flight(), 4);
+    }
+
+    #[test]
+    fn one_remaining_utf16_unit_cannot_block_a_surrogate_pair() {
+        let mut scheduler = OutputScheduler::new(true);
+        let epoch = scheduler.add_subscriber("a", 1, 0);
+        scheduler.add_subscriber("a", 2, 0);
+        let chars = CONNECTION_IN_FLIGHT_CHARS - 1;
+        scheduler.enqueue("a", &"a".repeat(chars), 0, 0);
+        run_until(&mut scheduler, 100);
+        scheduler.ack("a", 1, Ack { chars, epoch }, 100);
+        scheduler.enqueue("a", "😀", chars as u64, 100);
+        let events = run_until(&mut scheduler, 102);
+        assert_eq!(delivered(&events, 1), "😀");
+        assert!(delivered(&events, 2).is_empty());
+        assert_eq!(scheduler.stats("a").gapped_viewers, 1);
     }
 
     #[test]
@@ -898,7 +963,7 @@ mod tests {
     }
 
     #[test]
-    fn silence_marks_gap_then_times_out_old_epoch_and_releases_the_survivor() {
+    fn lag_gap_times_out_old_epoch_without_stalling_the_survivor() {
         let mut scheduler = OutputScheduler::new(true);
         let live = scheduler.add_subscriber("a", 1, 0);
         let stale = scheduler.add_subscriber("a", 2, 0);
@@ -915,8 +980,7 @@ mod tests {
             100,
         );
         scheduler.enqueue("a", "tail", data.len() as u64, 100);
-        assert!(run_until(&mut scheduler, ACK_SILENCE_MS + 1).is_empty());
-        let events = run_until(&mut scheduler, ACK_SILENCE_MS + 2);
+        let events = run_until(&mut scheduler, 102);
         assert!(
             events
                 .iter()
@@ -931,10 +995,10 @@ mod tests {
                 chars: 4,
                 epoch: live,
             },
-            ACK_SILENCE_MS + 2,
+            102,
         );
-        assert!(scheduler.recover("a", 2, 100, ACK_SILENCE_MS + 2).is_none());
-        let drained_at = 2 * ACK_SILENCE_MS + 2;
+        assert!(scheduler.recover("a", 2, 100, 102).is_none());
+        let drained_at = ACK_SILENCE_MS + 102;
         assert!(run_until(&mut scheduler, drained_at - 1).is_empty());
         assert!(matches!(
             run_until(&mut scheduler, drained_at).as_slice(),
@@ -944,7 +1008,7 @@ mod tests {
             .recover("a", 2, 2 * CONNECTION_IN_FLIGHT_CHARS, drained_at)
             .unwrap();
         assert!(ack.epoch > stale);
-        assert_eq!(ack.chars, CONNECTION_IN_FLIGHT_CHARS);
+        assert_eq!(ack.chars, CONNECTION_IN_FLIGHT_CHARS - OUTPUT_CHUNK_CHARS);
         scheduler.ack(
             "a",
             2,
@@ -956,7 +1020,12 @@ mod tests {
         );
         assert_eq!(
             scheduler.stats("a").in_flight_chars,
-            CONNECTION_IN_FLIGHT_CHARS
+            CONNECTION_IN_FLIGHT_CHARS - OUTPUT_CHUNK_CHARS
+        );
+        scheduler.enqueue("a", "next", (data.len() + 4) as u64, drained_at);
+        assert_eq!(
+            delivered(&run_until(&mut scheduler, drained_at + 2), 2),
+            "next"
         );
     }
 

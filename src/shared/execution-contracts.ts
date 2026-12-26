@@ -97,6 +97,8 @@ export interface ExecutionWorkItem {
 /** A live Agent hook event shown while an ordinary chat turn is running. */
 export interface AgentActivity {
   seq: number;
+  /** Runtime event identity including the hook producer, whose sequence may restart. */
+  hookEventId?: string;
   event: string;
   detail?: string;
   at: string;

@@ -58,8 +58,8 @@ func newAPNSSender(cfg apnsSettings) (*apnsSender, error) {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	client := &http.Client{
-		Transport:     &http.Transport{Protocols: protocols, IdleConnTimeout: 90 * time.Second},
-		Timeout:       5 * time.Second,
+		Transport:     &http.Transport{Protocols: protocols, IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 8},
+		Timeout:       4 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return &apnsSender{cfg: cfg, key: key, client: client, slots: make(chan struct{}, 8)}, nil
@@ -245,6 +245,11 @@ func (u *uplink) pushTargets(ctx context.Context, token string, req wakeRequest)
 }
 
 func (u *uplink) pushWake(w http.ResponseWriter, r *http.Request, token string) {
+	// The host allows 6s including a cold 1s capability probe. Reserve 1s
+	// for the POST handshake and response; include auth and slot waits.
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	r = r.WithContext(ctx)
 	raw := readRequest(w, r, 4096)
 	if raw == nil {
 		return
@@ -283,14 +288,10 @@ func (u *uplink) deliverWake(ctx context.Context, host, event string, targets []
 		"elo_uplink": map[string]string{"space_id": u.store.space, "host_id": host, "event": event},
 	})
 	collapse := "elo-uplink-" + host + "-" + event
-	// Limit the whole fan-out as well as individual requests. No membership
-	// lock or SQLite cursor is held while waiting on Apple.
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 dispatch:
-	for _, p := range targets {
+	for i, p := range targets {
 		select {
 		case u.apns.slots <- struct{}{}:
 			if ctx.Err() != nil {
@@ -301,9 +302,19 @@ dispatch:
 			break dispatch
 		}
 		attempted++
+		// Split the remaining batch deadline across waves of up to one
+		// request per slot. Slow targets in the first wave must leave
+		// time for later devices, including those on the other endpoint.
+		waves := 1 + (len(targets)-1)/cap(u.apns.slots) - i/cap(u.apns.slots)
 		wg.Go(func() {
 			defer func() { <-u.apns.slots }()
-			sent, invalid := u.apns.send(ctx, p, collapse, payload)
+			requestCtx := ctx
+			if deadline, ok := ctx.Deadline(); ok && waves > 1 {
+				var cancel context.CancelFunc
+				requestCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(waves))
+				defer cancel()
+			}
+			sent, invalid := u.apns.send(requestCtx, p, collapse, payload)
 			if invalid {
 				// A response to an older registration must not delete its replacement.
 				res, err := u.store.db.ExecContext(ctx, `DELETE FROM client_push_tokens
@@ -354,6 +365,7 @@ func (a *apnsSender) send(ctx context.Context, p pushTarget, collapse string, pa
 		return false, false
 	}
 	defer res.Body.Close()
+	defer io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 	switch res.StatusCode {
 	case http.StatusOK:
 		return true, false

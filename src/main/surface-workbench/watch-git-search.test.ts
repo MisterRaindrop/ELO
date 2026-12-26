@@ -359,6 +359,62 @@ describe("search and replace", () => {
     expect(fs.readFileSync(path, "utf8")).toBe("Cow catapult cat\r\n$1\r\n$1");
   });
 
+  it("preserves native replacement tokens, optional captures, zero-width matches and mixed line endings", async () => {
+    const path = join(root, "tokens");
+    const input = "λcat-cat\r\nCat!\n猫";
+    const service = new CodeSearchService(runner);
+    for (const query of ["(?<c>c)(at)(!)?", "(?=cat)", "(c)at"]) {
+      fs.writeFileSync(path, input);
+      const replacement = "$$ $& $` $' $1 $02 $3 $12 $0 $99 $<c> $<missing>";
+      const expected = input.split(/(\r\n|\n)/u).map((part, index) =>
+        index % 2 ? part : part.replace(new RegExp(query, "giu"), replacement)).join("");
+      const result = await service.replaceInFiles(host, {
+        hostId, rootPath: root, query, regex: true, replacement, targetFiles: [{ path }],
+      });
+      expect(result).toMatchObject({ replacements: 3, errors: [] });
+      expect(fs.readFileSync(path, "utf8")).toBe(expected);
+    }
+  });
+
+  it("contains backtracking off the main thread, aborts the batch and never writes timed-out output", async () => {
+    const input = "a".repeat(100_000) + "!";
+    const run = vi.fn().mockResolvedValue(ok("DATA\n" + Buffer.from(input).toString("base64")));
+    const service = new CodeSearchService({ run });
+    const path = join(root, "slow");
+    let ticks = 0;
+    const tick = setInterval(() => ticks++, 20);
+    try {
+      const result = await service.replaceInFiles(host, {
+        hostId, rootPath: root, query: "^(a+)+$", regex: true, replacement: "X",
+        targetFiles: [{ path }, { path: join(root, "second") }],
+      });
+      expect(result).toMatchObject({ filesChanged: 0, errors: [{ path, error: expect.stringMatching(/timed out/u) }] });
+      expect(ticks).toBeGreaterThan(1);
+      expect(run).toHaveBeenCalledOnce();
+    } finally {
+      clearInterval(tick);
+    }
+  });
+
+  it("validates a malformed user expression off-thread before reading the target files", async () => {
+    const run = vi.fn();
+    await expect(new CodeSearchService({ run }).replaceInFiles(host, {
+      hostId, rootPath: root, query: "(", regex: true, replacement: "X", targetFiles: [{ path: join(root, "file") }],
+    })).rejects.toThrow("Invalid regular expression");
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("rejects expanding replacement output before any write", async () => {
+    const path = join(root, "expand");
+    const run = vi.fn().mockResolvedValue(ok("DATA\n" + Buffer.from("a".repeat(10_000)).toString("base64")));
+    const service = new CodeSearchService({ run });
+    const result = await service.replaceInFiles(host, {
+      hostId, rootPath: root, query: "a", regex: true, replacement: "$'", targetFiles: [{ path }],
+    });
+    expect(result).toMatchObject({ filesChanged: 0, errors: [{ path, error: expect.stringMatching(/output limit/u) }] });
+    expect(run).toHaveBeenCalledOnce();
+  });
+
   it("skips oversized and binary data, rejects traversal and symlinks, and protects intervening edits", async () => {
     const path = join(root, "a");
     const outside = join(scratch.home, "other");

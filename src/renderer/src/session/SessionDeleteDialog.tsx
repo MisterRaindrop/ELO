@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useFocusScope } from "../focus-scope";
+import { useRef, useState } from "react";
 import type { Language, SessionRecord } from "../../../shared/contracts";
 import "./worktrees.css";
 
@@ -26,13 +27,8 @@ export function SessionDeleteDialog({ language, name, warning, onCancel, onDelet
 }): React.JSX.Element {
   const [dontAsk, setDontAsk] = useState(false);
   const cancel = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    const previous = document.activeElement;
-    cancel.current?.focus();
-    return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
-    };
-  }, []);
+  const dialog = useRef<HTMLElement>(null);
+  useFocusScope(dialog, { kind: "modal", initialFocus: cancel, onEscape: onCancel });
   const zh = language === "zh-CN";
   return (
     <div className="wtd-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
@@ -42,20 +38,8 @@ export function SessionDeleteDialog({ language, name, warning, onCancel, onDelet
         aria-modal="true"
         aria-labelledby="session-delete-title"
         aria-describedby="session-delete-warning"
-        onKeyDown={(event) => {
-          event.stopPropagation();
-          if (event.key === "Escape" && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            onCancel();
-          }
-          if (event.key === "Tab") {
-            const controls = [...event.currentTarget.querySelectorAll<HTMLElement>("input, button")];
-            const index = controls.indexOf(document.activeElement as HTMLElement);
-            const next = controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length];
-            event.preventDefault();
-            next?.focus();
-          }
-        }}
+        ref={dialog}
+        onKeyDown={(event) => { if (event.ctrlKey || event.metaKey) event.stopPropagation(); }}
       >
         <h2 id="session-delete-title">{zh ? `删除会话「${name}」？` : `Delete session “${name}”?`}</h2>
         <p id="session-delete-warning" className="wtd-section">{warning}</p>

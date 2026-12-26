@@ -3,7 +3,7 @@ import { isBuiltinAgent, terminalAgentLabel } from "../../../shared/agent-catalo
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Root } from "mdast";
-import { incrementalMarkdown, markdownChildren, type MarkdownStream } from "./incremental-markdown";
+import { incrementalMarkdown, markdownChildren, markdownParseDelay, type MarkdownStream } from "./incremental-markdown";
 import type { HostSnapshot, Language, SessionRecord } from "../../../shared/contracts";
 import { activeLanguage, localeTag } from "../locale";
 import type { LiveTmux } from "./live-tmux";
@@ -951,8 +951,21 @@ export function prepareMarkdown(texts: readonly string[], done: () => void): () 
  */
 export const RichText = memo(function RichText({ text, streaming = false }: { text: string; streaming?: boolean }): React.JSX.Element {
   const previous = useRef<MarkdownStream | null>(null);
-  const stream = streaming ? incrementalMarkdown(text, previous.current, parseMarkdownNow) : null;
-  useLayoutEffect(() => { previous.current = stream; }, [stream]);
+  const [flush, setFlush] = useState(0);
+  const applied = useRef(0);
+  const delay = streaming && flush === applied.current ? markdownParseDelay(text, previous.current) : 0;
+  const stream = !streaming ? null : delay ? previous.current : incrementalMarkdown(text, previous.current, parseMarkdownNow);
+  useLayoutEffect(() => {
+    previous.current = stream;
+    applied.current = flush;
+  }, [stream, flush]);
+  // Key the timer to the last parsed tail. Tokens arriving during the interval must
+  // not restart the timer indefinitely. Completion always takes the full parse below.
+  useEffect(() => {
+    if (!delay) return;
+    const timer = setTimeout(() => setFlush((value) => value + 1), delay);
+    return () => clearTimeout(timer);
+  }, [delay]);
   return <div className="bot-markdown">{stream?.children ?? markdownElement(text)}</div>;
 });
 

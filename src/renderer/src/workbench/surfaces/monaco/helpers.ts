@@ -123,10 +123,11 @@ export function isFileTab(tab: OpenTab | null | undefined): tab is OpenFileTab {
   return Boolean(tab && tab.kind === "file");
 }
 
+const directoryNames = new Intl.Collator(undefined, { sensitivity: "base" });
+
 export function sortDirectoryEntries(entries: RemoteDirectoryEntry[]): RemoteDirectoryEntry[] {
   return entries
     .filter((entry) => !NOISE_NAMES.has(entry.name))
-    .slice()
     .sort((a, b) => {
       const aDir = a.kind === "directory" ? 0 : 1;
       const bDir = b.kind === "directory" ? 0 : 1;
@@ -134,7 +135,7 @@ export function sortDirectoryEntries(entries: RemoteDirectoryEntry[]): RemoteDir
       const aHidden = a.name.startsWith(".") ? 1 : 0;
       const bHidden = b.name.startsWith(".") ? 1 : 0;
       if (aHidden !== bHidden) return aHidden - bHidden;
-      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      return directoryNames.compare(a.name, b.name);
     });
 }
 

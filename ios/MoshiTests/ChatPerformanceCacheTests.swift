@@ -75,7 +75,9 @@ import XCTest
         for index in 0..<2048 { _ = cache.linkified(for: "Message \(index)") }
         _ = cache.linkified(for: "Message 0")
 
-        _ = cache.linkified(for: String(repeating: "x", count: 8_001))
+        let plain = String(repeating: "x", count: 8_001)
+        XCTAssertEqual(cache.linkified(for: plain), AttributedString(plain))
+        XCTAssertNil(renderCounts.withLock { $0[plain] })
         _ = cache.linkified(for: "Message 0")
         _ = cache.linkified(for: "Message 1")
         XCTAssertEqual(renderCounts.withLock { $0["Message 0"] }, 1)
@@ -86,16 +88,24 @@ import XCTest
         XCTAssertEqual(renderCounts.withLock { $0["Message 0"] }, 2)
     }
 
-    func testLinkificationUsesPlainTextAbove8000UTF8Bytes() {
+    func testLongMarkdownRetainsStylesAndExplicitLinksButLimitsBarePathScanTo8000UTF8Bytes() {
         let cache = ChatMarkdownCache()
-        let markdown = "**Read** https://example.com/report"
+        // Foundation can autolink HTTPS even without our custom token scan.
+        // A bare relative path exercises the scan's actual UTF-8 byte limit.
+        let markdown = "**Read** src/Agent.swift"
         let atLimit = markdown + String(repeating: " ", count: 8_000 - markdown.utf8.count)
         let overLimit = atLimit + "x"
         let multibyte = markdown + " " + String(repeating: "界", count: 2_700)
 
-        XCTAssertEqual(cache.linkified(for: atLimit).runs.compactMap(\.link), [URL(string: "https://example.com/report")!])
-        XCTAssertEqual(cache.linkified(for: overLimit), AttributedString(overLimit))
-        XCTAssertEqual(cache.linkified(for: multibyte), AttributedString(multibyte))
+        XCTAssertEqual(cache.linkified(for: atLimit).runs.compactMap(\.link), [ChatLink.fileURL("src/Agent.swift")!])
+        for source in [overLimit, multibyte] {
+            let rendered = cache.linkified(for: source)
+            XCTAssertTrue(rendered.runs.compactMap(\.link).isEmpty)
+            XCTAssertTrue(rendered.runs.first?.inlinePresentationIntent?.contains(.stronglyEmphasized) == true)
+            XCTAssertEqual(String(rendered.characters), source.replacingOccurrences(of: "**Read**", with: "Read"))
+            let explicit = cache.linkified(for: source + " [Manual](https://example.com/docs)")
+            XCTAssertEqual(explicit.runs.compactMap(\.link), [URL(string: "https://example.com/docs")!])
+        }
     }
 
     func testUserMessagePreviewKeepsTextAtBothThresholds() {
@@ -680,5 +690,120 @@ import XCTest
 
     private func page(identity: String = "agent", cursor: String, state: String = "idle", events: [JSONValue]) -> JSONValue {
         ["available": true, "identity": .string(identity), "cursor": .string(cursor), "state": .string(state), "events": .array(events)]
+    }
+}
+
+extension ChatPerformanceCacheTests {
+    func testByteCostEvictsOldestIndependentlyOfEntryLimitAndSkipsOversizedArtifacts() {
+        let cache = ChatLRUCache<Int, String>(capacity: 5, byteLimit: 10) { _, value in value.utf8.count }
+        cache.store("abcd", for: 1)
+        cache.store("efgh", for: 2)
+        XCTAssertEqual(cache.cachedValue(for: 1), "abcd")
+        cache.store("中文", for: 3)
+        XCTAssertNil(cache.cachedValue(for: 2))
+        XCTAssertEqual(cache.totalBytes, 10)
+        cache.store("oversized payload", for: 4)
+        XCTAssertNil(cache.cachedValue(for: 4))
+        XCTAssertEqual(cache.totalBytes, 10)
+        cache.store("a", for: 1)
+        XCTAssertEqual(cache.totalBytes, 7)
+        cache.removeAll()
+        XCTAssertEqual(cache.totalBytes, 0)
+    }
+
+    func testMemoryWarningEvictsMarkdownLayoutsHeightsAndImageCachesSynchronously() async throws {
+        let cache = ChatMarkdownCache.shared
+        let engine = ChatTextLayoutEngine.shared
+        let text = "Long chat \(UUID().uuidString)"
+        let height = ChatTextLayoutEngine.HeightKey(blockID: text, contentSignature: 1, widthBucket: 600,
+                                                   dark: false, expanded: false)
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg=="
+        let photo = try XCTUnwrap(cache.decodedImage(base64: png, cacheKey: text))
+        let key = BotImageCache.Key(connection: UUID(), id: text)
+        BotImageCache.shared.store(try XCTUnwrap(Data(base64Encoded: png)), for: key)
+        let bot = await BotImageCache.shared.image(for: key, pixels: 16) { nil }
+        XCTAssertNotNil(bot)
+        _ = engine.proseLayout(for: text, width: 300, dark: false, category: .large)
+        engine.storeMeasuredHeight(70, forKey: height)
+        XCTAssertNotNil(cache.cachedDocument(for: text, dark: false))
+        WarmSessionPool().handleMemoryWarning()
+        XCTAssertNil(cache.cachedDocument(for: text, dark: false))
+        XCTAssertNil(engine.cachedProseLayout(for: text, width: 300, dark: false, category: .large))
+        XCTAssertNil(engine.measuredHeight(forKey: height))
+        XCTAssertFalse(cache.decodedImage(base64: png, cacheKey: text) === photo)
+        let evicted = await BotImageCache.shared.image(for: key, pixels: 16) { nil }
+        XCTAssertNil(evicted)
+    }
+
+    func testLargeTableWarmsOnlyPreviewAndLaysOutVisibleTilesIncludingLastCell() async throws {
+        let calls = Mutex<[String]>([])
+        let cache = ChatMarkdownCache { value in
+            calls.withLock { $0.append(value) }
+            return AttributedString(value)
+        }
+        let headers = (0..<30).map { "h\($0)" }.joined(separator: "|")
+        let separator = Array(repeating: "---", count: 30).joined(separator: "|")
+        let rows = (0..<500).map { row in
+            (0..<30).map { "r\(row)c\($0)" }.joined(separator: "|")
+        }
+        let source = ([headers, separator] + rows + ["", "x|y", "---|---", "more|cells"]).joined(separator: "\n")
+        let document = await cache.prepareDocument(for: source, dark: false)
+        guard case let .table(allHeaders, allRows)? = document?.segments.first else { return XCTFail("Missing table") }
+        XCTAssertEqual(allHeaders.count, 30)
+        XCTAssertEqual(allRows.last?.last, "r499c29")
+        let warmed = calls.withLock { $0 }
+        XCTAssertEqual(warmed.count, ChatRenderBudget.tableCells)
+        XCTAssertTrue(warmed.contains("r11c7"))
+        XCTAssertFalse(warmed.contains("r12c0"))
+        XCTAssertFalse(warmed.contains("h8"))
+        let layout = ChatTableLayout()
+        layout.rows = 501
+        layout.columns = 30
+        let size = layout.collectionViewContentSize
+        let lastRect = CGRect(x: size.width - 390, y: size.height - 500, width: 390, height: 500)
+        let visible = try XCTUnwrap(layout.layoutAttributesForElements(in: lastRect))
+        XCTAssertLessThan(visible.count, 30)
+        XCTAssertEqual(visible.last?.indexPath, IndexPath(item: 29, section: 500))
+
+        // Multiple cards in a prefetch window share a second, aggregate limit.
+        let batch = (0..<8).map { index in
+            let prefix = "card" + String(index)
+            let lines = ([headers, separator] + rows.prefix(12)).enumerated().map { line, value in
+                line == 1 ? value : prefix + value.replacingOccurrences(of: "|", with: "|" + prefix)
+            }
+            return lines.joined(separator: "\n")
+        }
+        calls.withLock { $0.removeAll() }
+        await cache.prewarmWindow(sources: batch, dark: false, priority: .utility, mode: .markdownOnly).value
+        XCTAssertEqual(calls.withLock { $0.count }, ChatRenderBudget.tableCellsPerWindow)
+    }
+}
+
+extension ChatPerformanceCacheTests {
+    func testIndependentMediaBudgetsKeepRemainingVideosAfterAPDF() {
+        let links = ChatMarkdownCache().mediaLinks(for: """
+        https://example.com/first.pdf https://example.com/second.pdf https://example.com/third.pdf
+        https://example.com/one.mp4 https://example.com/two.mov https://example.com/three.m4v
+        """)
+        XCTAssertEqual(ChatRenderBudget.inlineMedia(links).map(\.title), ["first.pdf", "one.mp4", "two.mov"])
+    }
+
+    func testMemoryWarningWhilePrefetchingCannotRepopulateLayoutCache() async throws {
+        let started = expectation(description: "layout started")
+        let resume = DispatchSemaphore(value: 0)
+        let cache = ChatMarkdownCache { source in
+            started.fulfill()
+            _ = resume.wait(timeout: .now() + 3)
+            return AttributedString(source)
+        }
+        let engine = ChatTextLayoutEngine(markdown: cache)
+        let job = try XCTUnwrap(engine.prefetch(items: [("id", "in flight")], width: 220, dark: false, category: .large))
+        await fulfillment(of: [started], timeout: 2)
+        engine.clear()
+        cache.clear()
+        resume.signal()
+        await job.value
+        XCTAssertNil(engine.cachedProseLayout(for: "in flight", width: 220, dark: false, category: .large))
+        XCTAssertNil(cache.cachedDocument(for: "in flight", dark: false))
     }
 }

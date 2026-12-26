@@ -94,8 +94,8 @@ private final class GuestLinksURLProtocolStub: URLProtocol, @unchecked Sendable 
     private var stubSession: URLSession!
     private let baseURL = URL(string: "https://elo-mac.example.ts.net:8443")!
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [GuestLinksURLProtocolStub.self]
         stubSession = URLSession(configuration: config)
@@ -103,11 +103,11 @@ private final class GuestLinksURLProtocolStub: URLProtocol, @unchecked Sendable 
         PromptLinkInbox.shared.dismiss()
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         stubSession.invalidateAndCancel()
         GuestLinksURLProtocolStub.reset()
         PromptLinkInbox.shared.dismiss()
-        super.tearDown()
+        try await super.tearDown()
     }
 
     func testGuestLinksCreateListApproveDismissRevokeAndNeverExpectsRawTokenOnList() async throws {

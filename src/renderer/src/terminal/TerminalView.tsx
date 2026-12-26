@@ -15,13 +15,17 @@ import "@xterm/xterm/css/xterm.css";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ipcChannels, type Language, type TerminalChunk, type TerminalExitListener, type TerminalHistoryPageRequest, type TerminalHistoryPageResponse } from "../../../shared/contracts";
 import type { ColorScheme, TerminalGpuMode, TerminalLigaturesMode } from "../display-settings";
+import { canFocusTerminal } from "../focus-scope";
 import { agentHistoryPage, agentHistoryText, type AgentHistoryPage } from "./agent-history";
 import { ImeInputGuard } from "./ImeInputGuard";
 import { attachImeCompositionLayout } from "./ime-composition-layout";
 import { attachImeTrace } from "./ime-trace";
 import { ScreenHistory } from "./ScreenHistory";
+import { AlternateScreenCapture } from "./AlternateScreenCapture";
+import { captureScrollIntent, restoreScrollIntent, type ScrollIntent } from "./scroll-intent";
 import { ReleasedTerminalSelection } from "./released-terminal-selection";
 import { TerminalFrameWriter } from "./TerminalFrameWriter";
+import { hasTerminalGap, TerminalRecovery, type TerminalDeliveryStatus } from "./terminal-recovery";
 import { TerminalResizeController } from "./TerminalResizeController";
 import { attachSynchronizedOutput, type SynchronizedOutputGate } from "./synchronized-output";
 import { attachXtermFontMetrics, notifyXtermFontMetricsChanged } from "./xterm-font-metrics";
@@ -71,8 +75,12 @@ export interface TerminalViewProps {
   onOpenWebLink?: (url: string) => void;
   onSplitRight?: () => void;
   onSplitDown?: () => void;
-  /** This view replaces one taken down while hidden: draw the connection's screen from the main process. */
-  restoreFromMirror?: boolean;
+  /** On mount, draw an existing connection. A lost live view must be parked before requesting its mirror. */
+  restoreFromMirror?: boolean | "park-first";
+  /** Foreground according to the owner of the subscription, including overlays hiding the tab. */
+  recoveryActive?: boolean;
+  /** Floating views use a stable daemon reattach callback instead of workspace mirror IPC. */
+  onReattach?: () => Promise<void>;
   subscriptionGeneration?: number;
   reconnectPaused?: boolean;
   subscribeData: (listener: (chunk: TerminalChunk) => void, connectionId: string | null) => Unsubscribe;
@@ -301,6 +309,7 @@ export function TerminalView({
   pasteImageHostId,
   onBeforePasteImage,
   restoreFromMirror,
+  onReattach,
   subscriptionGeneration,
   fileLinkHostId,
   fileLinkCwd,
@@ -326,6 +335,7 @@ export function TerminalView({
   scrollback: scrollbackOverride,
   terminalSettings,
   active = true,
+  recoveryActive = active,
   takeFocus = true,
   colorScheme = "dark",
   terminalTheme = "follow-window",
@@ -446,13 +456,17 @@ export function TerminalView({
   const historySourceEnabledRef = useRef(!!historySource);
   const terminalRef = useRef<Terminal | null>(null);
   const writerRef = useRef<TerminalFrameWriter | null>(null);
+  const recoveryRef = useRef<TerminalRecovery | null>(null);
+  const [deliveryStatus, setDeliveryStatus] = useState<TerminalDeliveryStatus>("live");
   const synchronizedOutputRef = useRef<SynchronizedOutputGate | null>(null);
   const resizeRef = useRef<TerminalResizeController | null>(null);
-  const fitRef = useRef<{ addon: FitAddon; closeOnUnmount: boolean } | null>(null);
+  const fitRef = useRef<{ closeOnUnmount: boolean } | null>(null);
   const snapshotTerminalRef = useRef<Terminal | null>(null);
   const activationGeneration = useRef(0);
   const restoreActivationRef = useRef<(() => void) | null>(null);
   const leftAtRef = useRef<IMarker | undefined>(undefined);
+  const hiddenIntentRef = useRef<ScrollIntent | undefined>(undefined);
+  const scrollGeneration = useRef(0);
   const connectionIdRef = useRef(connectionId);
   const currentSnapshot = layeredSnapshot?.connectionId === connectionId ? layeredSnapshot : null;
   const previousConnectionIdRef = useRef<string | null>(null);
@@ -660,7 +674,7 @@ export function TerminalView({
     historyDragRef.current = null;
     setHistoryOpen(false);
     requestAnimationFrame(() => {
-      if (!historyOpenRef.current && activeRef.current && takeFocusRef.current) terminalRef.current?.focus();
+      if (!historyOpenRef.current && activeRef.current && takeFocusRef.current && canFocusTerminal()) terminalRef.current?.focus();
     });
   };
   const copyHistory = async (): Promise<void> => {
@@ -730,6 +744,7 @@ export function TerminalView({
     window.moshi.send(ipcChannels.terminalAck, { connectionId, chars, epoch });
   };
   const focusView = (): void => {
+    if (!canFocusTerminal()) return;
     if (!historyOpenRef.current) terminalRef.current?.focus();
     else {
       const panel = historyPanelRef.current;
@@ -738,6 +753,17 @@ export function TerminalView({
       }
     }
   };
+  // The menu owns keyboard input until its portal unmounts. Restore after its
+  // layout cleanup, and never steal focus back from a split or another modal.
+  const menuFocus = useRef<"terminal" | "find" | null>(null);
+  useLayoutEffect(() => {
+    if (contextMenu || !menuFocus.current) return;
+    const target = menuFocus.current;
+    menuFocus.current = null;
+    if (!activeRef.current || !canFocusTerminal()) return;
+    if (target === "terminal") focusView();
+    else containerRef.current?.parentElement?.querySelector<HTMLInputElement>(".terminal-search input")?.focus();
+  }, [contextMenu]);
   const focusShownView = (): void => {
     if (!activeRef.current || !takeFocusRef.current) return;
     const focused = document.activeElement;
@@ -773,7 +799,7 @@ export function TerminalView({
     if (!activeRef.current || !takeFocusRef.current) return;
     const node = pre.firstChild;
     if (!node || node.nodeType !== Node.TEXT_NODE) return;
-    pre.focus();
+    if (canFocusTerminal()) pre.focus();
     // The pages shown during this connection follow tmux's history and repeat the screen the drag
     // started on, so look in tmux's part first: a match there is the line the user pressed on.
     const pagesAt = historyText.indexOf(`\n\n${screenPagesHeading(language)}\n\n`);
@@ -1141,7 +1167,8 @@ export function TerminalView({
       };
     }
     let handleParsedOutput = (): void => undefined;
-    const synchronizedOutput = attachSynchronizedOutput(terminal, () => handleParsedOutput());
+    const screenCapture = new AlternateScreenCapture(terminal);
+    const synchronizedOutput = attachSynchronizedOutput(terminal, () => handleParsedOutput(), () => screenCapture.invalidate());
     synchronizedOutputRef.current = synchronizedOutput ?? null;
     const fullScreenSelectionLayer = document.createElement("div");
     fullScreenSelectionLayer.className = "terminal-view__selection-layer";
@@ -1149,26 +1176,20 @@ export function TerminalView({
     let fullScreenSelection: FullScreenSelection | undefined;
     const releasedSelection = new ReleasedTerminalSelection(terminal);
     const selectionChange = terminal.onSelectionChange?.(() => releasedSelection.syncNativeSelection());
-    const captureVisibleScreen = (): number | undefined => {
-      if (!historySourceEnabledRef.current || terminal.buffer.active.type !== "alternate") return;
-      const buffer = terminal.buffer.active;
-      const rows: string[] = [];
-      for (let row = 0; row < terminal.rows; row += 1) {
-        const line = buffer.getLine(buffer.viewportY + row);
-        rows.push(line?.translateToString(true, 0, terminal.cols) ?? "");
-      }
+    const captureVisibleScreen = (force = true): number | undefined => {
+      if (synchronizedOutput?.active || !historySourceEnabledRef.current || terminal.buffer.active.type !== "alternate") return;
       const history = screenHistoryRef.current;
       const cursorRow = fullScreenSelection && fullScreenSelection.cursor.line - history.currentPageStart;
       const anchorRow = fullScreenSelection && cursorRow !== undefined && cursorRow >= 0 && cursorRow < history.currentPageLength
         ? fullScreenSelection.anchor.line - history.currentPageStart : undefined;
-      return history.record(rows, undefined, anchorRow);
+      return screenCapture.capture(history, anchorRow, force || Boolean(fullScreenSelection));
     };
     let refreshFullScreenSelection = (_shift: number): void => undefined;
     handleParsedOutput = (): void => {
       if (synchronizedOutput?.active) return;
       if (fullScreenSelection && terminal.buffer.active.type !== "alternate") cancelFullScreenSelectionRef.current();
       releasedSelection.restore();
-      const shift = captureVisibleScreen();
+      const shift = captureVisibleScreen(false);
       if (shift !== undefined) refreshFullScreenSelection(shift);
     };
     const parsedOutput = terminal.onWriteParsed(handleParsedOutput);
@@ -1189,20 +1210,24 @@ export function TerminalView({
     terminalRef.current = terminal;
     const writer = new TerminalFrameWriter((text, parsed, replay) => {
       const buffer = terminal.buffer.active;
-      const followingLatest = replay || buffer.viewportY >= buffer.baseY - 1;
+      const generation = scrollGeneration.current;
+      const followingLatest = buffer.viewportY === buffer.baseY;
       terminal.write(text, () => {
         if (terminalRef.current === terminal) {
           if (pageWheelProbeRef.current && pageWheelRouteRef.current?.observe(terminal.buffer.active.type)) {
             askPageWheelRef.current();
           }
           const current = terminal.buffer.active;
-          if (followingLatest && current.viewportY !== current.baseY) terminal.scrollToBottom();
-          setShowLatest(!followingLatest);
+          // A replay restores its viewport once, after the last slice and the final grid.
+          if (!replay) {
+            if (followingLatest && generation === scrollGeneration.current && current.viewportY !== current.baseY) terminal.scrollToBottom();
+            setShowLatest(current.viewportY < current.baseY);
+          }
         }
         // Finishing a snapshot may restore a scroll marker above the current viewport.
         parsed();
       });
-    }, acknowledge);
+    }, acknowledge, () => !activeRef.current ? "background" : takeFocusRef.current ? "focused" : "visible");
     writerRef.current = writer;
     const untrace = import.meta.env.DEV
       ? traceTerminal(terminal, () => ({ connectionId: connectionIdRef.current, pagesOnWheel: pagesOnWheel() }))
@@ -1221,24 +1246,52 @@ export function TerminalView({
       return lines.join("\n").slice(-16_000);
     });
 
+    let fontRevision = 0;
     const resize = new TerminalResizeController({
       container,
       terminal,
       fit: () => fit.fit(),
       resetViewport: () => resetTerminalViewport(terminal),
+      metricsKey: () => {
+        const cell = terminalCellSize(terminal, { width: 0, height: 0 });
+        const { fontFamily, fontSize, fontWeight, fontWeightBold, lineHeight, scrollback } = terminal.options;
+        const { terminalPaddingX, terminalPaddingY } = preferencesRef.current;
+        return [fontRevision, fontFamily, fontSize, fontWeight, fontWeightBold, lineHeight, scrollback === 0,
+          cell.width, cell.height, terminalPaddingX, terminalPaddingY, gpuRendererState(terminal) !== "none",
+          window.devicePixelRatio].join("\0");
+      },
       connectionId: () => connectionIdRef.current,
       onResize: (...args) => callbacksRef.current.onResize(...args),
       onReady: (...args) => callbacksRef.current.onReady?.(...args),
     });
     resizeRef.current = resize;
-    fitRef.current = { addon: fit, closeOnUnmount };
-    const detachFontMetrics = attachXtermFontMetrics(terminal, () => resize.sync());
+    fitRef.current = { closeOnUnmount };
+    const detachFontMetrics = attachXtermFontMetrics(terminal, () => {
+      fontRevision += 1;
+      resize.sync();
+    });
 
     // onData also carries automatic replies to the PTY, e.g. a cursor position report.
     // Only actual keyboard input, IME commits and pastes dismiss the user's selection.
     const dismissTypedSelection = (): void => cancelFullScreenSelectionRef.current();
-    const keyInput = terminal.onKey(dismissTypedSelection);
-    container.addEventListener("input", dismissTypedSelection, true);
+    const noteUserInput = (): void => {
+      dismissTypedSelection();
+      if (!preferencesRef.current.terminalScrollOnInput) return;
+      // A partial replay can already be at the bottom. xterm then emits no scroll
+      // event, but the user's input still supersedes the pre-reset reading anchor.
+      scrollGeneration.current++;
+      hiddenIntentRef.current = undefined;
+      leftAtRef.current?.dispose();
+      leftAtRef.current = undefined;
+      if (terminal.buffer.active.viewportY < terminal.buffer.active.baseY) terminal.scrollToBottom();
+    };
+    const keyInput = terminal.onKey(noteUserInput);
+    const textInput = (event: Event): void => {
+      const { data, isComposing } = event as InputEvent;
+      if (data && !isComposing) noteUserInput();
+    };
+    container.addEventListener("input", textInput, true);
+    container.addEventListener("compositionend", textInput, true);
     const input = terminal.onData((data) => {
       if (preservingHoverSelection) return;
       if (preferencesRef.current.terminalMouseHideWhileTyping) setHidePointer(true);
@@ -1472,6 +1525,8 @@ export function TerminalView({
       if (direction === lastPageWheelDirection && now - lastPageWheelAt < Math.max(12, 120 / speed)) return;
       lastPageWheelAt = now;
       lastPageWheelDirection = direction;
+      captureVisibleScreen();
+      screenCapture.invalidate();
       screenHistoryRef.current.expectMovement(direction < 0 ? "up" : "down");
       callbacksRef.current.onInput(activeConnectionId, direction < 0 ? "\x1b[5~" : "\x1b[6~");
     };
@@ -1483,7 +1538,10 @@ export function TerminalView({
     let scrollPending = false;
     let lastViewportY = terminal.buffer.active.viewportY;
     let lastWheelAt = -Infinity;
-    const noteWheel = (): void => { lastWheelAt = performance.now(); };
+    const noteWheel = (event: WheelEvent): void => {
+      lastWheelAt = performance.now();
+      if (event.deltaY && !event.ctrlKey && !event.metaKey && terminal.buffer.active.type === "normal") scrollGeneration.current++;
+    };
     container.addEventListener("wheel", noteWheel, { capture: true, passive: true });
     const handleScrollFrame = (): void => {
       scrollPending = false;
@@ -1502,6 +1560,9 @@ export function TerminalView({
       }
     };
     const scroll = terminal.onScroll(() => {
+      const buffer = terminal.buffer.active;
+      if (buffer.type === "alternate") screenCapture.invalidate();
+      else if (buffer.viewportY < buffer.baseY) scrollGeneration.current++;
       if (scrollPending) return;
       scrollPending = true;
       scrollFrame = requestAnimationFrame(handleScrollFrame);
@@ -1584,7 +1645,6 @@ export function TerminalView({
           case "find":
             dismissTypedSelection();
             setSearchOpen(true);
-            container.parentElement?.querySelector<HTMLInputElement>(".terminal-search input")?.focus();
             break;
           case "clear": dismissTypedSelection(); terminal.clear(); break;
           case "splitRight": callbacksRef.current.onSplitRight?.(); break;
@@ -1630,6 +1690,7 @@ export function TerminalView({
         if (activeConnectionId) {
           event.preventDefault();
           event.stopPropagation();
+          noteUserInput();
           callbacksRef.current.onInput(activeConnectionId, "\\");
           return;
         }
@@ -1701,6 +1762,7 @@ export function TerminalView({
           // A local path may hold spaces (a temporary directory under a user name with one).
           pasteText(shellEscapePath(path));
         } else if (fallbackControlV) {
+          noteUserInput();
           callbacksRef.current.onInput(activeConnectionId, "\x16");
         } else if (expectImage) {
           setPasteError(language === "zh-CN" ? "剪贴板中没有可用的图片" : "No image found on the clipboard");
@@ -1719,7 +1781,7 @@ export function TerminalView({
         setPasteError(language === "zh-CN" ? "粘贴内容超过 16 MB，没有发送" : "The paste is over 16 MB and was not sent");
         return;
       }
-      dismissTypedSelection();
+      noteUserInput();
       const bracketed = terminal.modes.bracketedPasteMode && terminal.options.ignoreBracketedPasteMode !== true;
       terminal.input(terminalPasteData(text, bracketed), true);
     };
@@ -2109,14 +2171,16 @@ export function TerminalView({
     container.addEventListener("mousemove", preserveSelectionOnMouseMove, true);
     container.addEventListener("mousemove", finishHoverMove);
     container.addEventListener("mouseleave", handleContainerMouseLeave);
-    const linkResizeReset = terminal.onResize?.(() => resetLinkGesture());
+    const linkResizeReset = terminal.onResize?.(() => {
+      screenCapture.invalidate();
+      resetLinkGesture();
+    });
     window.addEventListener("blur", resetLinkGesture);
     window.addEventListener("resize", resetLinkGesture);
     const resizeObserver = new ResizeObserver(([entry]) => {
       if (entry) resize.observe(entry.contentRect.width, entry.contentRect.height);
     });
     resizeObserver.observe(container);
-    const animationFrame = requestAnimationFrame(() => resize.sync());
 
     let resolutionQuery: MediaQueryList | undefined;
     let watchedPixelRatio = window.devicePixelRatio;
@@ -2160,7 +2224,6 @@ export function TerminalView({
     restoreActivationRef.current?.();
 
     return () => {
-      cancelAnimationFrame(animationFrame);
       detachFontMetrics();
       writerRef.current = null;
       resize.dispose();
@@ -2216,7 +2279,8 @@ export function TerminalView({
       if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
       input.dispose();
       keyInput.dispose();
-      container.removeEventListener("input", dismissTypedSelection, true);
+      container.removeEventListener("input", textInput, true);
+      container.removeEventListener("compositionend", textInput, true);
       osc52.dispose();
       binaryInput.dispose();
       cancelFullScreenSelection();
@@ -2225,6 +2289,7 @@ export function TerminalView({
       cancelFullScreenSelectionRef.current = () => undefined;
       fullScreenSelectionLayer.remove();
       parsedOutput.dispose();
+      screenCapture.dispose();
       synchronizedOutput?.dispose();
       if (synchronizedOutputRef.current === synchronizedOutput) synchronizedOutputRef.current = null;
       imeCompositionLayout.dispose();
@@ -2253,6 +2318,7 @@ export function TerminalView({
       snapshotTerminalRef.current = null;
       leftAtRef.current?.dispose();
       leftAtRef.current = undefined;
+      hiddenIntentRef.current = undefined;
       if (scrollbarHideTimerRef.current !== undefined) {
         window.clearTimeout(scrollbarHideTimerRef.current);
         scrollbarHideTimerRef.current = undefined;
@@ -2315,7 +2381,7 @@ export function TerminalView({
       resizeRef.current?.sync(true);
     });
     return () => cancelAnimationFrame(animationFrame);
-  }, [resolvedFontFamily, resolvedTheme, terminalFontSize, skinAppearance, colorScheme, scrollback, preferences.terminalFontWeight, preferences.terminalFontWeightBold, preferences.terminalLineHeight, preferences.terminalCursorStyle, preferences.terminalCursorBlink, preferences.terminalScrollOnInput, preferences.terminalScrollSensitivity, preferences.terminalFastScrollSensitivity, preferences.terminalMacOptionAsAlt, autoOptionIsMeta, preferences.terminalPadding, preferences.terminalPaddingX, preferences.terminalPaddingY, preferences.terminalMinimumContrastRatio, preferences.terminalWordSeparator]);
+  }, [closeOnUnmount, resolvedFontFamily, resolvedTheme, terminalFontSize, skinAppearance, colorScheme, scrollback, preferences.terminalFontWeight, preferences.terminalFontWeightBold, preferences.terminalLineHeight, preferences.terminalCursorStyle, preferences.terminalCursorBlink, preferences.terminalScrollOnInput, preferences.terminalScrollSensitivity, preferences.terminalFastScrollSensitivity, preferences.terminalMacOptionAsAlt, autoOptionIsMeta, preferences.terminalPadding, preferences.terminalPaddingX, preferences.terminalPaddingY, preferences.terminalMinimumContrastRatio, preferences.terminalWordSeparator]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
@@ -2368,6 +2434,26 @@ export function TerminalView({
     return attachInlineImages(terminal);
   }, [terminalInlineImages, closeOnUnmount, scrollback]);
 
+  // Keep the same recovery attempt (and retry budget) across floating connection changes.
+  const recoverySource = connectionId && (onReattach ?? connectionId);
+  useEffect(() => {
+    setDeliveryStatus("live");
+    if (!recoverySource) return;
+    const recovery = new TerminalRecovery(recoverySource, subscriptionGeneration, (next) => {
+      // Do not flash a warning on a normal remount. Once degraded, keep the
+      // warning visible through a manual retry until xterm applies the reset.
+      setDeliveryStatus((current) => next === "restoring" && current === "live" ? current : next);
+    });
+    recovery.setActive(recoveryActive);
+    recoveryRef.current = recovery;
+    return () => {
+      recovery.dispose();
+      recoveryRef.current = null;
+    };
+  }, [recoverySource, subscriptionGeneration]);
+
+  useEffect(() => { recoveryRef.current?.setActive(recoveryActive); }, [recoveryActive]);
+
   useEffect(() => subscribeData((chunk) => {
     const terminal = terminalRef.current;
     const writer = writerRef.current;
@@ -2381,37 +2467,47 @@ export function TerminalView({
       const recent = recentOutputRef.current;
       recentOutputRef.current = (recent.length >= 8_192 ? recent.slice(-4_096) : recent) + chunk.data;
     }
+    const onResult = recoveryRef.current?.receive(chunk);
     const packet = hidden && chunk.ack ? { ...chunk, ack: undefined } : chunk;
     if (!chunk.reset) {
-      writer.enqueue(packet);
+      writer.enqueue(packet, undefined, onResult);
       return;
     }
 
     const generation = ++resetGenerationRef.current;
     setLayeredSnapshot(null);
-    setShowLatest(false);
     let finishSnapshot: (() => void) | undefined;
     let releaseReplay: (() => void) | undefined;
+    let intent: ScrollIntent | undefined;
+    let replayScrollGeneration: number;
     let finished = false;
     writer.enqueue({ ...packet, data: "\x18\x1bc" + chunk.data }, {
+      progress() { recoveryRef.current?.parsedSlice(chunk); },
       before() {
-        // Gate intermediate paints so a multi-slice snapshot jumps directly to its final bottom frame
-        // instead of visually streaming from the top of scrollback downward.
-        if (terminalRef.current === terminal) releaseReplay = synchronizedOutputRef.current?.holdReplay();
+        if (terminalRef.current !== terminal) return;
+        // A warm snapshot may start long after activation consumed its marker. Read the
+        // current viewport here so intervening user navigation wins, even on a late reset.
+        intent = hiddenIntentRef.current ?? captureScrollIntent(terminal);
+        replayScrollGeneration = scrollGeneration.current;
+        snapshotTerminalRef.current = terminal;
+        releaseReplay = synchronizedOutputRef.current?.holdReplay();
         const size = chunk.snapshotSize;
         const resize = resizeRef.current;
         if (!size || !resize) return;
         // xterm may still own a write from before the page was hidden.
         terminal.write("", () => {
           if (finished || terminalRef.current !== terminal) return;
+          if (replayScrollGeneration !== scrollGeneration.current) {
+            intent = captureScrollIntent(terminal);
+            replayScrollGeneration = scrollGeneration.current;
+          }
           finishSnapshot = resize.beginSnapshot(size.columns, size.rows);
-          snapshotTerminalRef.current = terminal;
         });
       },
       after(parsed) {
         finished = true;
         try {
-          if (parsed && terminalRef.current === terminal && connectionIdRef.current === chunk.connectionId) {
+          if (parsed && !hasTerminalGap(chunk) && terminalRef.current === terminal && connectionIdRef.current === chunk.connectionId) {
             if (chunk.snapshotCommandMarks) restoreMarksRef.current?.(chunk.snapshotCommandMarks);
             if (resetGenerationRef.current === generation && chunk.restoreLayer === "viewport" && chunk.snapshotId && chunk.hasOlderHistory !== false) {
               const normal = terminal.buffer.normal;
@@ -2427,27 +2523,35 @@ export function TerminalView({
               });
             }
           }
-          if (finishSnapshot) {
-            finishSnapshot();
-            if (snapshotTerminalRef.current === terminal) snapshotTerminalRef.current = null;
-          }
-          if (parsed && terminalRef.current === terminal) {
+          finishSnapshot?.();
+          if (snapshotTerminalRef.current === terminal) snapshotTerminalRef.current = null;
+          if (parsed && intent && terminalRef.current === terminal && connectionIdRef.current === chunk.connectionId) {
+            if (replayScrollGeneration === scrollGeneration.current) restoreScrollIntent(terminal, intent);
             const current = terminal.buffer.active;
-            if (current.viewportY !== current.baseY) terminal.scrollToBottom();
+            setShowLatest(current.viewportY < current.baseY);
+            // RIS replaces the buffer. A hidden view still needs a marker on the new grid.
+            leftAtRef.current?.dispose();
+            const pending = !activeRef.current || !!restoreActivationRef.current;
+            leftAtRef.current = pending && current.viewportY < current.baseY
+              ? terminal.registerMarker(current.viewportY - current.baseY - current.cursorY) : undefined;
+            hiddenIntentRef.current = pending ? captureScrollIntent(terminal) : undefined;
           }
-          if (finishSnapshot && writerRef.current === writer) restoreActivationRef.current?.();
+          if (intent && writerRef.current === writer) restoreActivationRef.current?.();
         } finally {
           releaseReplay?.();
           releaseReplay = undefined;
         }
       },
-    });
+    }, onResult);
   }, connectionId), [connectionId, subscribeData]);
 
   useEffect(() => {
     if (!subscribeExit) return;
     return subscribeExit((exitedConnectionId, reason) => {
       if (exitedConnectionId !== connectionIdRef.current) return;
+      recoveryRef.current?.dispose();
+      recoveryRef.current = null;
+      setDeliveryStatus("live");
       resetGenerationRef.current += 1;
       historyCutRef.current?.dispose();
       historyCutRef.current = undefined;
@@ -2518,9 +2622,7 @@ export function TerminalView({
   // A remounted view fits the pane and subscribes to output before requesting the snapshot.
   useEffect(() => {
     if (!restoreFromMirror || !connectionId) return;
-    void window.moshi.invoke(ipcChannels.terminalRestore, {
-      connectionId, redraw: true, ...(subscriptionGeneration === undefined ? {} : { generation: subscriptionGeneration }),
-    }).catch(() => undefined);
+    recoveryRef.current?.restore(restoreFromMirror === "park-first");
   }, []);
 
   // Keep the creation effect's dependencies in this effect and in the fitRef checks below.
@@ -2530,9 +2632,10 @@ export function TerminalView({
     if (!active) {
       // Remember a place up in the scrollback, as Terminal.app does when you switch tabs. A marker,
       // not a line number: output in the background drops old lines off a full scrollback.
-      if (leftAtRef.current) return; // A pending activation may have been interrupted before restoring it.
+      if (hiddenIntentRef.current || snapshotTerminalRef.current) return;
       const terminal = terminalRef.current;
       const buffer = terminal?.buffer.active;
+      if (terminal) hiddenIntentRef.current = captureScrollIntent(terminal);
       leftAtRef.current = terminal && buffer && buffer.viewportY < buffer.baseY
         ? terminal.registerMarker(buffer.viewportY - buffer.baseY - buffer.cursorY) : undefined;
       return;
@@ -2555,19 +2658,20 @@ export function TerminalView({
       // xterm measures missing cell metrics on a same-size resize if it was opened while hidden.
       terminal.resize(terminal.cols, terminal.rows);
       // Fit the local grid now, and let the resize controller report the settled grid to the PTY.
-      fit.addon.fit();
-      resize.reportAfterFit(width, height);
+      resize.activate(width, height);
       repaint(terminal);
       // A hidden viewport loses its scroll offset, and xterm only puts it back when the view moves.
       terminal.scrollToBottom();
       const marker = leftAtRef.current;
+      const intent = hiddenIntentRef.current;
       leftAtRef.current = undefined;
+      hiddenIntentRef.current = undefined;
       // A marker whose line fell off the top is disposed: go to the oldest line left.
       const line = marker ? (marker.isDisposed ? 0 : marker.line) : undefined;
       marker?.dispose();
-      const away = line !== undefined && line < terminal.buffer.active.baseY;
-      if (away) terminal.scrollToLine(line);
-      setShowLatest(away);
+      if (line !== undefined && line < terminal.buffer.active.baseY) terminal.scrollToLine(line);
+      else if (!marker && intent?.mode === "reading") restoreScrollIntent(terminal, intent);
+      setShowLatest(terminal.buffer.active.viewportY < terminal.buffer.active.baseY);
       focusShownView();
     };
     const restoreWhenVisible = (): void => {
@@ -2675,22 +2779,33 @@ export function TerminalView({
         </div>
       ) : null}
       <div ref={containerRef} className="terminal-view" aria-label="Terminal" inert={historyOpen} />
+      {deliveryStatus !== "live" ? (
+        <div className="terminal-view__recovery" role="alert">
+          <span>{language === "zh-CN" ? "终端画面可能不完整" : "Terminal output may be incomplete"}</span>
+          <button type="button" disabled={deliveryStatus === "restoring"} onClick={() => recoveryRef.current?.restore(true)}>
+            {deliveryStatus === "restoring"
+              ? (language === "zh-CN" ? "正在同步…" : "Resyncing…")
+              : (language === "zh-CN" ? "重新同步" : "Resync")}
+          </button>
+        </div>
+      ) : null}
       {contextMenu ? <TerminalContextMenu x={contextMenu.x} y={contextMenu.y} language={language}
         selectionText={contextMenu.selectionText} hoveredLink={contextMenu.hoveredLink}
         canSplitRight={!!onSplitRight} canSplitDown={!!onSplitDown}
         onDismiss={(restoreFocus) => {
+          menuFocus.current = restoreFocus ? "terminal" : null;
           setContextMenu(null);
-          if (restoreFocus) terminalRef.current?.focus();
         }}
         onAction={(action) => {
+          menuFocus.current = action === "find" ? "find"
+            : action === "splitRight" || action === "splitDown" ? null : "terminal";
           setContextMenu(null);
-          if (action !== "find" && action !== "splitRight" && action !== "splitDown") terminalRef.current?.focus();
           contextMenu.onAction(action);
         }} /> : null}
       {searchOpen && searchAddonRef.current ? (
         <TerminalSearch search={searchAddonRef.current} language={language} onClose={() => {
           setSearchOpen(false);
-          terminalRef.current?.focus();
+          focusView();
         }} />
       ) : null}
       {pasteError ? <div className="terminal-view__paste-error" role="alert" onClick={() => setPasteError("")}>{pasteError}</div> : null}
@@ -2836,8 +2951,9 @@ export function TerminalView({
           aria-label={language === "zh-CN" ? "滚动到最新输出" : "Scroll to latest output"}
           title={language === "zh-CN" ? "最新输出" : "Latest output"}
           onClick={() => {
+            scrollGeneration.current++;
             terminalRef.current?.scrollToBottom();
-            terminalRef.current?.focus();
+            focusView();
             setShowLatest(false);
           }}
         >

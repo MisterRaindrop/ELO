@@ -93,10 +93,11 @@ import MoshiCore
                 else { done.resume(throwing: (info?[PHImageErrorKey] as? Error) ?? MacError.server("无法读取这张图片")) }
             }
         }
-        return try writeImage(data, type: type)
+        return try await writeImage(data, type: type)
     }
 
-    static func writeImage(_ data: Data, type: UTType) throws -> URL {
+    @concurrent static func writeImage(_ data: Data, type: UTType) async throws -> URL {
+        guard data.count <= AttachmentFiles.fileLimit else { throw MacError.server("请选择 64 MB 以内的图片") }
         var bytes = data, ext = "png"
         if type.conforms(to: .png) { ext = "png" }
         else if type.conforms(to: .jpeg) { ext = "jpg" }
@@ -214,7 +215,7 @@ struct RecentPhotoSheet: View {
             Task {
                 do {
                     guard let data = try await item.loadTransferable(type: Data.self) else { throw MacError.server("无法读取这张图片") }
-                    let file = try RecentPhotos.writeImage(data, type: item.supportedContentTypes.first ?? .jpeg)
+                    let file = try await RecentPhotos.writeImage(data, type: item.supportedContentTypes.first ?? .jpeg)
                     dismiss(); pickFile(file)
                 } catch { self.error = error.localizedDescription }
             }

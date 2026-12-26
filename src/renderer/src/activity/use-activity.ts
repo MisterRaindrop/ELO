@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { connectActivityInbox, observeActivityTerminals, reconcileActivity, useActivityState, type ActivityState } from "./activity-store";
 import { activityAttentionCount, buildActivityThreads, type ActivitySources, type ActivityTerminalObservations, type ActivityThread } from "./activity-threads";
 
-import { withTerminalActivity } from "../../../shared/session-turn-state";
+import { createSessionThreadSelector } from "./session-threads";
 
 export interface ActivityThreads {
   threads: ActivityThread[];
@@ -32,23 +32,27 @@ export function useActivityThreads(
   useEffect(() => {
     observeActivityTerminals({ notes, runtimes, unreadCompleted: [...unreadCompleted], completions: state.completions });
   }, [notes, runtimes, unreadCompleted, state.completions]);
-  const threads = useMemo(() => {
+  const selectSessions = useMemo(() => createSessionThreadSelector({
+    hosts, found, localUser, language, now,
+  }), [hosts, found, localUser, language, now]);
+  const hostLabels = useMemo(() => hosts.map(host => ({ ...host, sessions: [] })), [hosts]);
+  const otherThreads = useMemo(() => buildActivityThreads({
+    hosts: hostLabels, localUser, botRows, chats, dailyChatNeeds, accessRequests, language, marks: state.marks, now, unreadCompleted: new Set(),
+  }), [hostLabels, localUser, botRows, chats, dailyChatNeeds, accessRequests, language, state.marks, now]);
+  const sessionThreads = useMemo(() => {
     const authority = state.authoritative;
     const combinedNotes = { ...authority?.notes, ...notes };
     for (const [id, note] of Object.entries(authority?.notes ?? {})) {
       if ((note.bellAt ?? 0) > (notes?.[id]?.bellAt ?? 0)) combinedNotes[id] = note;
     }
-    const combinedHosts = authority ? hosts.map((host) => ({
-      ...host,
-      sessions: host.sessions.map((session) => withTerminalActivity(session, authority.runtimes[session.id])),
-    })) : hosts;
-    return buildActivityThreads({
-      hosts: combinedHosts, botRows, chats, dailyChatNeeds, accessRequests,
-      unreadCompleted: new Set([...unreadCompleted, ...authority?.unreadCompleted ?? []]),
-      notes: combinedNotes, found, localUser, language, marks: state.marks,
-      completions: { ...state.completions, ...authority?.completions }, now,
+    return selectSessions({
+      runtimes, reported: authority?.runtimes,
+      unreadCompleted: authority ? new Set([...unreadCompleted, ...authority.unreadCompleted]) : unreadCompleted,
+      notes: combinedNotes, marks: state.marks,
+      completions: authority ? { ...state.completions, ...authority.completions } : state.completions,
     });
-  }, [hosts, botRows, chats, dailyChatNeeds, accessRequests, unreadCompleted, notes, found, localUser, language, state, now]);
+  }, [selectSessions, unreadCompleted, notes, state, runtimes]);
+  const threads = useMemo(() => otherThreads.concat(sessionThreads).sort((a, b) => b.at - a.at), [otherThreads, sessionThreads]);
   useEffect(() => reconcileActivity(threads), [threads]);
   const attention = useMemo(() => activityAttentionCount(threads), [threads]);
   return { threads, attention, state };

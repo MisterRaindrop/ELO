@@ -20,8 +20,8 @@ struct TUIColors {
         addBackground = Color(hex: dark ? 0x1d3a27 : 0xdafbe1); add = Color(hex: dark ? 0xb9f0c8 : 0x116329)
         deleteBackground = Color(hex: dark ? 0x4a1f23 : 0xffebe9); delete = Color(hex: dark ? 0xffc4c1 : 0x82071e)
     }
-    static let font = Font.system(size: 13, design: .monospaced)
-    static let small = Font.system(size: 11.5, design: .monospaced)
+    static let font = Font.footnote.monospaced()
+    static let small = Font.caption.monospaced()
 }
 
 extension WorkspaceStore {
@@ -42,7 +42,7 @@ struct ClaudeTUIBanner: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(agent).fontWeight(.bold).foregroundStyle(c.text)
                 if !model.isEmpty { Text(model).foregroundStyle(c.secondary) }
-                if !directory.isEmpty { Text(directory).foregroundStyle(c.secondary).lineLimit(1).truncationMode(.head) }
+                if !directory.isEmpty { Text(directory).foregroundStyle(c.secondary).lineLimit(3).truncationMode(.head) }
             }.font(TUIColors.small)
         }.padding(.bottom, 4).accessibilityElement(children: .combine).accessibilityIdentifier("tui.banner")
     }
@@ -63,7 +63,7 @@ struct ClaudeTUIBlock: View {
         switch block {
         case .entry(let entry):
             if entry.kind == "user" {
-                let parsed = onOpenAttachment.map { _ in SessionAttachmentParser.parse(entry.text) }
+                let parsed = onOpenAttachment.map { _ in ChatMarkdownCache.shared.userMessage(for: entry.text) }
                 let text = parsed?.cleanText ?? entry.text
                 let preview = userMessagePreview(for: text)
                 let shown = preview.shouldCollapse && !userExpanded ? preview.preview : text

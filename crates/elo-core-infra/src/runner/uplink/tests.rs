@@ -81,7 +81,7 @@ async fn direct_args_and_control_path_are_identical_for_absent_resolver_missing_
         Some(Arc::new(FixedRoute(None))),
     ] {
         runner.route_resolver = resolver;
-        let result = runner.run_ssh(&host, None, request()).await.unwrap();
+        let result = runner.run_ssh(&host, None, request(), None).await.unwrap();
         assert_eq!(result.stdout, expected.as_bytes());
     }
 }
@@ -105,7 +105,7 @@ async fn lease_prefix_and_environment_precede_all_existing_options() {
     );
     assert!(setup.get_args().any(|arg| arg == "-fN"));
     assert_eq!(setup.get_args().last().unwrap(), "alice@dev.example");
-    let output = runner.run_ssh(&host, None, request()).await.unwrap();
+    let output = runner.run_ssh(&host, None, request(), None).await.unwrap();
     let args = String::from_utf8(output.stdout).unwrap();
     assert!(args.starts_with(&format!(
         "{} -T -o BatchMode=yes -o ConnectTimeout=10 ",

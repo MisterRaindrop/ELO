@@ -162,6 +162,15 @@ impl CoreDatabase {
         Ok(Self { db, migration })
     }
 
+    /// Opaque change detector for the lifetime of this connection. SQLite's
+    /// data_version excludes our own writes, total_changes excludes other writers.
+    pub fn content_version(&self) -> CoreDbResult<(u64, i64)> {
+        let version = self
+            .db
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok((self.db.total_changes(), version))
+    }
+
     pub fn connection(&self) -> &Connection {
         &self.db
     }

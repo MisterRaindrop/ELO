@@ -106,8 +106,8 @@ export function GitSidebar({
 }: GitSidebarProps): React.JSX.Element {
   const t = labels[language];
   const actionsInvoke = invoke ?? (typeof window !== "undefined" && window.moshi ? bridgeInvoke : undefined);
-  const displayedDirectory = state?.status?.directory
-    ?? state?.requestedDirectory
+  const displayedDirectory = state?.requestedDirectory
+    ?? state?.status?.directory
     ?? initialDirectory
     ?? explorerPath
     ?? "";

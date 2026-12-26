@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipcChannels, type TerminalChunk, type TerminalExitListener } from "../../../shared/contracts";
+import { notifyTerminalRestoreFailure } from "./terminal-recovery";
 
 const terminalMock = vi.hoisted(() => ({
   fit: vi.fn(),
@@ -48,6 +49,7 @@ const terminalMock = vi.hoisted(() => ({
           provideLinks(line: number, callback: (links: unknown[] | undefined) => void): void;
         };
         selection: string;
+        write(data: string, callback?: () => void): void;
         writes: string[];
         screenLines: string[];
         element: HTMLElement | undefined;
@@ -360,7 +362,7 @@ function recordResizeObservers() {
 describe("TerminalView activation", () => {
   const props = { connectionId: "connection-1", subscribeData: () => () => undefined, onInput: () => undefined };
 
-  it.each([0, 120])("fits, restores scroll (line %s) and focuses in the activation layout effect", (line) => {
+  it.each([0, 120])("reuses the same grid, restores scroll (line %s) and focuses in the activation layout effect", (line) => {
     const onResize = vi.fn();
     const afterLayout = vi.fn();
     function LayoutProbe({ active }: { active: boolean }) {
@@ -375,6 +377,7 @@ describe("TerminalView activation", () => {
     mockTerminalBounds(screen.getByLabelText("Terminal"), 900, 600);
     const terminal = terminalMock.instance!;
     view.rerender(tab(true));
+    expect(terminalMock.fit).toHaveBeenCalledOnce();
     terminal.buffer.active.baseY = 500;
     terminal.buffer.active.viewportY = line || 500;
     view.rerender(tab(false));
@@ -387,7 +390,7 @@ describe("TerminalView activation", () => {
     const requestFrame = vi.fn(() => 1);
     vi.stubGlobal("requestAnimationFrame", requestFrame);
     afterLayout.mockImplementation(() => {
-      expect(terminalMock.fit).toHaveBeenCalledTimes(1);
+      expect(terminalMock.fit).not.toHaveBeenCalled();
       expect(terminal.scrollToBottom).toHaveBeenCalledTimes(1);
       expect(terminal.buffer.active.viewportY).toBe(line || 540);
       expect(terminal.textarea).toHaveFocus();
@@ -423,7 +426,7 @@ describe("TerminalView activation", () => {
     expect(terminal.scrollToBottom).not.toHaveBeenCalled();
     expect(terminal.focus).not.toHaveBeenCalled();
 
-    bounds.width = 900;
+    bounds.width = 880;
     bounds.height = 600;
     act(() => activation.emit(bounds.width, bounds.height));
     expect(activation.disconnect).toHaveBeenCalledTimes(1);
@@ -685,6 +688,24 @@ describe("TerminalView activation", () => {
     expect(terminal.cols).toBe(90);
     expect(terminal.rows).toBe(24);
     expect(onResize).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("keeps a user scroll made while xterm is parsing (reset %s)", (reset) => {
+    const subscribeData = (listener: (chunk: TerminalChunk) => void) => {
+      terminalMock.dataListener = listener;
+      return () => undefined;
+    };
+    render(<TerminalView {...props} subscribeData={subscribeData} onResize={vi.fn()} />);
+    const terminal = terminalMock.instance!;
+    Object.assign(terminal.buffer.active, { baseY: 100, viewportY: 100 });
+    terminalMock.deferWrites = true;
+    act(() => terminalMock.dataListener?.({ connectionId: "connection-1", reset, data: "output" }));
+    expect(terminalMock.pendingWrites).toHaveLength(1);
+    terminal.buffer.active.viewportY = 99;
+    act(() => terminalMock.scrollListener?.());
+    act(() => terminalMock.pendingWrites.shift()?.());
+    expect(terminal.buffer.active.viewportY).toBe(99);
+    expect(screen.getByRole("button", { name: "滚动到最新输出" })).toBeInTheDocument();
   });
 });
 
@@ -1080,7 +1101,7 @@ describe("TerminalView latest-output control", () => {
     ]);
   });
 
-  it("counts output as drawn on arrival while the window is hidden, so a background build is not held back", () => {
+  it("returns credit on arrival while the window is hidden, so a background build is not held back", () => {
     const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     const { send, acks } = renderFlooded();
     send(500);
@@ -1088,6 +1109,161 @@ describe("TerminalView latest-output control", () => {
     act(() => { for (const draw of terminalMock.pendingWrites.splice(0)) draw(); });
     expect(acks()).toHaveLength(1);
     hidden.mockRestore();
+  });
+
+  it("releases ACK for rejected xterm writes and coalesces a generation-scoped redraw", async () => {
+    const connectionId = "failed";
+    const subscription = { connectionId, generation: 4 };
+    vi.mocked(window.moshi.invoke).mockResolvedValue(true);
+    render(<TerminalView connectionId={connectionId} subscriptionGeneration={4}
+      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
+      onInput={vi.fn()} onResize={vi.fn()} />);
+    const write = vi.spyOn(terminalMock.instance!, "write").mockImplementation(() => { throw new Error("watermark"); });
+    await act(async () => {
+      for (const outputSeq of [5, 10, 15]) {
+        terminalMock.dataListener?.({ connectionId, data: "hello", outputSeq, ack: { chars: 5, epoch: 3 } });
+      }
+    });
+    expect(vi.mocked(window.moshi.send).mock.calls.filter(([ch]) => ch === ipcChannels.terminalAck)).toEqual(
+      Array(3).fill([ipcChannels.terminalAck, { connectionId, chars: 5, epoch: 3 }]),
+    );
+    expect(vi.mocked(window.moshi.invoke).mock.calls).toEqual([
+      [ipcChannels.terminalPark, subscription],
+      [ipcChannels.terminalRestore, { ...subscription, redraw: true }],
+    ]);
+    write.mockRestore();
+    act(() => terminalMock.dataListener?.({ connectionId, data: "recovered", reset: true, outputSeq: 15 }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps a 1.52M-character reset live through more than ten seconds of late 60 Hz frames", async () => {
+    vi.useFakeTimers();
+    const invoke = vi.mocked(window.moshi.invoke).mockResolvedValue(true);
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    render(<TerminalView connectionId="large" restoreFromMirror
+      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
+      onInput={vi.fn()} onResize={vi.fn()} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const data = "s".repeat(1_520_115);
+    act(() => {
+      terminalMock.dataListener?.({ connectionId: "large", reset: true, data, outputSeq: data.length, ack: { chars: 512 * 1024, epoch: 4 } });
+      for (let frame = 0; frames.length && frame < 1_000; frame++) {
+        vi.advanceTimersByTime(17);
+        for (const draw of frames.splice(0)) draw(performance.now() - 6);
+      }
+    });
+    expect(terminalMock.instance!.writes.length).toBeGreaterThan(700);
+    expect(terminalMock.instance!.writes.join("")).toEqual("\x18\x1bc" + data);
+    const receipts = vi.mocked(window.moshi.send).mock.calls
+      .filter(([channel]) => channel === ipcChannels.terminalAck)
+      .map(([, payload]) => payload as { chars: number; epoch: number });
+    expect(receipts.length).toBeGreaterThan(1);
+    expect(receipts.every(({ chars, epoch }) => chars > 0 && epoch === 4)).toBe(true);
+    expect(receipts.reduce((total, ack) => total + ack.chars, 0)).toBe(512 * 1024);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("parks a lost live view after subscribing and cancels its pending restore while obscured", async () => {
+    vi.useFakeTimers();
+    let resolve!: (result: boolean) => void;
+    const pending = new Promise<boolean>((done) => { resolve = done; });
+    const events: string[] = [];
+    const invoke = vi.mocked(window.moshi.invoke).mockImplementation(async (channel) => {
+      events.push(channel);
+      return channel === ipcChannels.terminalRestore ? pending : undefined;
+    });
+    const pane = (foreground: boolean) => <TerminalView connectionId="live" active recoveryActive={foreground}
+      restoreFromMirror="park-first" subscriptionGeneration={3}
+      subscribeData={(listener) => { events.push("subscribe"); terminalMock.dataListener = listener; return () => undefined; }}
+      onInput={vi.fn()} onResize={vi.fn()} />;
+    const view = render(pane(true));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(events).toEqual(["subscribe", ipcChannels.terminalPark, ipcChannels.terminalRestore]);
+    view.rerender(pane(false));
+    resolve(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    invoke.mockResolvedValue(true);
+    view.rerender(pane(true));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(invoke.mock.calls.slice(2)).toEqual([
+      [ipcChannels.terminalPark, { connectionId: "live", generation: 3 }],
+      [ipcChannels.terminalRestore, { connectionId: "live", generation: 3, redraw: true }],
+    ]);
+    act(() => terminalMock.dataListener?.({ connectionId: "live", reset: true, data: "output during failure" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(terminalMock.instance!.writes.at(-1)).toContain("output during failure");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(4);
+  });
+
+  it("bounds floating reattachments across changing connection IDs and retries through the same runtime", async () => {
+    vi.useFakeTimers();
+    const reattach = vi.fn(async () => {});
+    const pane = (id: string) => <TerminalView connectionId={id} onReattach={reattach}
+      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
+      onInput={vi.fn()} onResize={vi.fn()} />;
+    const view = render(pane("initial"));
+    const write = vi.spyOn(terminalMock.instance!, "write").mockImplementation(() => { throw new Error("watermark"); });
+    const receive = async (connectionId: string, delay: number) => {
+      view.rerender(pane(connectionId));
+      await act(async () => {
+        terminalMock.dataListener?.({ connectionId, reset: true, data: "daemon screen" });
+        await vi.advanceTimersByTimeAsync(delay + 16);
+      });
+    };
+    await receive("initial", 0);
+    await receive("new-1", 200);
+    await receive("new-2", 400);
+    await receive("new-3", 0);
+    expect(reattach).toHaveBeenCalledTimes(3);
+    write.mockRestore();
+    fireEvent.click(screen.getByRole("button", { name: "重新同步" }));
+    expect(reattach).toHaveBeenCalledTimes(4);
+    await receive("new-4", 0);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(window.moshi.invoke).not.toHaveBeenCalled();
+  });
+
+  it("offers a manual retry after three failed remount attempts and clears it only after parsing", async () => {
+    vi.useFakeTimers();
+    const connectionId = "remount";
+    const invoke = vi.mocked(window.moshi.invoke).mockImplementation(async (channel) =>
+      channel === ipcChannels.terminalRestore ? false : undefined);
+    invoke.mockRejectedValueOnce(new Error("disconnected"));
+    render(<TerminalView connectionId={connectionId} restoreFromMirror subscriptionGeneration={4}
+      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
+      onInput={vi.fn()} onResize={vi.fn()} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(invoke.mock.calls.filter(([ch]) => ch === ipcChannels.terminalRestore)).toHaveLength(3);
+    expect(screen.getByRole("alert")).toHaveTextContent("终端画面可能不完整");
+    invoke.mockResolvedValue(true);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重新同步" })); });
+    expect(invoke).toHaveBeenLastCalledWith(ipcChannels.terminalRestore, { connectionId, generation: 4, redraw: true });
+    terminalMock.deferWrites = true;
+    act(() => terminalMock.dataListener?.({ connectionId, reset: true, outputSeq: 31, data: "full" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(16); });
+    expect(terminalMock.pendingWrites).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "正在同步…" })).toBeDisabled();
+    act(() => terminalMock.pendingWrites.shift()?.());
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("targets hot restore warnings to the current attachment and removes them on disconnect", () => {
+    let exit!: TerminalExitListener;
+    render(<TerminalView connectionId="current" language="en"
+      subscribeData={() => () => undefined}
+      subscribeExit={(listener) => { exit = listener; return () => undefined; }}
+      onInput={vi.fn()} onResize={vi.fn()} />);
+    act(() => notifyTerminalRestoreFailure("old"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    act(() => notifyTerminalRestoreFailure("current"));
+    expect(screen.getByRole("button", { name: "Resync" })).toBeEnabled();
+    act(() => exit("current", "daemon-disconnected"));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("stops automatic reconnect for an invalid key and a missing tmux session", () => {
@@ -1426,6 +1602,7 @@ describe("TerminalView latest-output control", () => {
       terminalMock.instance!.rows = 28;
     });
 
+    Object.defineProperty(container, "clientWidth", { configurable: true, value: 800 });
     act(() => {
       window.dispatchEvent(new Event("resize"));
       vi.advanceTimersByTime(20);
@@ -1441,7 +1618,7 @@ describe("TerminalView latest-output control", () => {
       window.dispatchEvent(new Event("focus"));
       vi.advanceTimersByTime(120);
     });
-    expect(terminalMock.fit).toHaveBeenCalledTimes(2);
+    expect(terminalMock.fit).toHaveBeenCalledTimes(1);
     expect(onResize).toHaveBeenCalledTimes(1);
     vi.useRealTimers();
   });
@@ -2987,6 +3164,41 @@ describe("TerminalView latest-output control", () => {
     });
     const writes = terminalMock.instance!.writes;
     expect(writes.slice(writes.indexOf("old"))).toEqual(["old", "\x18\x1bcSNAPSHOT", "live"]);
+  });
+
+  it.each([
+    ["key", true, 66],
+    ["commit", true, 66],
+    ["input", true, 66],
+    ["paste", true, 66],
+    ["protocol", true, 20],
+    ["composing", true, 20],
+    ["key", false, 20],
+  ] as const)("respects %s during a sliced reset with scroll-on-input %s", (event, enabled, expected) => {
+    render(<TerminalView connectionId="live" terminalSettings={{ terminalScrollOnInput: enabled }}
+      subscribeData={(listener) => { terminalMock.dataListener = listener; return () => undefined; }}
+      onInput={vi.fn()} onResize={vi.fn()} />);
+    const terminal = terminalMock.instance!;
+    const buffer = terminal.buffer.active;
+    terminalMock.deferWrites = true;
+    Object.assign(buffer, { baseY: 66, viewportY: 20 });
+    act(() => terminalMock.dataListener?.({ connectionId: "live", data: "s".repeat(24_000), reset: true }));
+    buffer.viewportY = buffer.baseY; // The first slice resets the buffer.
+    act(() => terminalMock.pendingWrites.shift()?.());
+    expect(terminalMock.pendingWrites).toHaveLength(1);
+    act(() => {
+      const textarea = terminal.textarea!;
+      switch (event) {
+        case "key": terminalMock.keyListener?.(); break;
+        case "commit": fireEvent.compositionEnd(textarea, { data: "终" }); break;
+        case "input": fireEvent.input(textarea, { data: "x" }); break;
+        case "composing": fireEvent.input(textarea, { data: "zh", isComposing: true }); break;
+        case "paste": fireEvent.paste(textarea, { clipboardData: { types: ["text/plain"], getData: () => "test" } }); break;
+        case "protocol": terminalMock.inputListener?.("\x1b[1;1R"); break;
+      }
+      terminalMock.pendingWrites.shift()?.();
+    });
+    expect(buffer.viewportY).toBe(expected);
   });
 
   it("does not ask for a snapshot when it is a view's first time up", () => {

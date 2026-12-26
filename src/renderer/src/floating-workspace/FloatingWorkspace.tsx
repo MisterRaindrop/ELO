@@ -8,14 +8,12 @@ import { floatingShortcut, type FloatingShortcut } from "../../../shared/floatin
 import { floatingWorkspaceChannels as ch } from "../../../shared/settings/floating-workspace-channels";
 import type { ColorScheme, DisplaySettings } from "../display-settings";
 import { sessionsToPark } from "../terminal/terminal-parking";
-import { floatingSettingsChanged, flushFloatingNotes, invokeFloating } from "./client";
+import { floatingNoteDraft, floatingSettingsChanged, flushFloatingNote, invokeFloating } from "./client";
 import { floatingCopy } from "./copy";
 import { anchorBounds, clampBounds, defaultBounds, maximizeBounds, resizeBounds, resolveBounds, panelViewport, panelMetrics, defaultTrigger, clampTrigger, keepTriggerClear, keepPanelClear, type Bounds, type Viewport } from "./geometry";
 import { persistViewState, readViewState, viewport, type FloatingViewState } from "./view-state";
-import { FloatingWorkspaceSettingsPage } from "./FloatingWorkspaceSettingsPage";
-import { FloatingTerminalView } from "./FloatingTerminalView";
+import { lazyPage, PageBoundary } from "../app/PageBoundary";
 import { FloatingBrowserView } from "./FloatingBrowserView";
-import { FloatingNoteView } from "./FloatingNoteView";
 import { useBrowserSurfaces } from "./use-browser-surfaces";
 import { useFloatingDefaultAgent } from "./use-floating-default-agent";
 import { useFloatingKeepClear } from "./use-floating-keep-clear";
@@ -41,6 +39,13 @@ function layoutRects(node: FloatingNode, rect: Rect = { left: 0, top: 0, width: 
 function rectStyle(rect: Rect): CSSProperties { return { left: `${rect.left}%`, top: `${rect.top}%`, width: `${rect.width}%`, height: `${rect.height}%` }; }
 const macPlatform = (): boolean => !navigator.platform || /Mac|iPhone|iPad/u.test(navigator.platform);
 
+const FloatingTerminalView = lazyPage(() => import("./FloatingTerminalView")
+  .then((m) => ({ default: m.FloatingTerminalView })));
+const FloatingNoteView = lazyPage(() => import("./FloatingNoteView")
+  .then((m) => ({ default: m.FloatingNoteView })));
+const FloatingWorkspaceSettingsPage = lazyPage(() => import("./FloatingWorkspaceSettingsPage")
+  .then((m) => ({ default: m.FloatingWorkspaceSettingsPage })));
+
 function workspaceLayout(view: FloatingViewState, settings: FloatingSettings | undefined, preview: Bounds | undefined, size: Viewport, protectedRects: Bounds[]) {
   const status = document.querySelector<HTMLElement>("[data-floating-workspace-status-slot]");
   const statusAvailable = status && !status.closest("[hidden],[inert],[aria-hidden=true]");
@@ -56,7 +61,7 @@ function workspaceLayout(view: FloatingViewState, settings: FloatingSettings | u
   // the status bar instead; explicitly dragged positions remain user-owned.
   const statusSlot = statusAvailable && (view.maximized || prefersStatus || (!view.trigger && triggerPoint.x < size.width / 2))
     ? status : null;
-  const docked = view.maximized || Boolean(statusSlot);
+  const docked = (open && view.maximized) || Boolean(statusSlot);
   // An unobstructed default follows the window in CSS, without publishing viewport
   // dimensions to React. Keep explicit coordinates for user and keep-clear placement.
   const triggerStyle: CSSProperties = !view.trigger && triggerPoint.x === defaultPoint.x && triggerPoint.y === defaultPoint.y
@@ -71,6 +76,7 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
   const [, setLayoutVersion] = useState(0); const [preview, setPreview] = useState<Bounds>(); const [error, setError] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false); const [notes, setNotes] = useState<FloatingNote[] | null>(null);
   const [renaming, setRenaming] = useState<string>(); const [name, setName] = useState(""); const [menu, setMenu] = useState<FloatingMenuState>();
+  const [closingNotes, setClosingNotes] = useState<ReadonlySet<string>>(new Set());
   const [closeRequest, setCloseRequest] = useState<string[]>();
   const [parkedTerminals, setParkedTerminals] = useState<Set<string>>(() => new Set());
   const hiddenTerminalSince = useRef<Map<string, number>>(new Map());
@@ -144,7 +150,38 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
   const title = (tab: FloatingTab): string => ["terminal", "browser", "markdown"].includes(tab.title) ? t[tab.title as FloatingTabKind] : tab.title;
   const close = useCallback((ids: string[], confirmed = false): void => {
     if (!confirmed && snapshotRef.current?.workspace.tabs.some((tab) => ids.includes(tab.id) && tab.kind === "terminal")) { setCloseRequest(ids); return; }
-    void act(async (current) => { await flushFloatingNotes(); let result = current; for (const id of ids) result = await invokeFloating<FloatingSnapshot>(ch.close, { id }); return result; }).catch(() => undefined);
+    const tabs = snapshotRef.current?.workspace.tabs ?? [];
+    for (const id of ids) {
+      let saveAgain = false;
+      const closeTab = () => act(async (current) => {
+        if (!alive.current || !current.workspace.tabs.some((tab) => tab.id === id)) return null;
+        // An input may have arrived while waiting behind another workspace
+        // mutation. Check immediately before dispatching the close IPC.
+        if (floatingNoteDraft(id)) { saveAgain = true; return null; }
+        return invokeFloating<FloatingSnapshot>(ch.close, { id });
+      });
+      if (tabs.find((tab) => tab.id === id)?.kind !== "markdown") {
+        void closeTab().catch(() => undefined);
+        continue;
+      }
+      // Never hold the workspace mutation queue while a note waits for disk.
+      // Freeze only that editor until close is acknowledged or fails.
+      setClosingNotes((previous) => new Set(previous).add(id));
+      const saveAndClose = async (): Promise<void> => {
+        do {
+          saveAgain = false;
+          await flushFloatingNote(id);
+          await closeTab();
+        } while (saveAgain);
+      };
+      void saveAndClose().catch(() => undefined).finally(() => {
+        if (alive.current) setClosingNotes((previous) => {
+          const next = new Set(previous);
+          next.delete(id);
+          return next;
+        });
+      });
+    }
   }, [act]);
   const split = useCallback((direction: "vertical" | "horizontal"): void => {
     void act(async (current) => {
@@ -223,7 +260,7 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
       void save((s) => ({ ...s, tabs: s.tabs.map((t) => t.id === event.id ? { ...t, url: event.url } : t) })).catch(() => undefined);
     }
   }), [save, claim]);
-  useBrowserSurfaces(root, open, workspace, settingsOpen || notes !== null || Boolean(closeRequest) || Boolean(renaming) || Boolean(menu));
+  useBrowserSurfaces(root, open, workspace, overlayOpen || Boolean(menu), bounds, Boolean(preview));
 
   // Park hidden floating terminal xterm views so closed/background tabs release GPU/WebGL memory while PTYs stay alive.
   useEffect(() => {
@@ -297,7 +334,7 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
     gesture(event, (dx, dy) => { staged = edge ? resizeBounds(start, edge, dx, dy, available) : clampBounds({ ...start, left: start.left + dx, top: start.top + dy }, available); setPreview(staged); }, () => { setView((v) => ({ ...v, bounds: anchorBounds(staged, viewport()), boundsSource: "user" })); setPreview(undefined); });
   };
   if (!snapshot?.settings.enabled) return null;
-  const slot = statusSlot ?? (view.maximized ? null : boardSlot);
+  const slot = statusSlot ?? (open && view.maximized ? null : boardSlot);
   const inBoard = Boolean(slot && slot === boardSlot);
   const triggerClass = inBoard ? "floating-workspace-toggle--board"
     : docked ? "status-bar__item floating-workspace-toggle--status" : "floating-workspace-toggle";
@@ -321,7 +358,7 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
     { label: t.minimize, icon: "minus", keys: [mod, "W"], run: () => show(false) },
   ];
   return <>
-    {slot ? createPortal(trigger, slot) : !view.maximized ? trigger : null}
+    {slot ? createPortal(trigger, slot) : !docked ? trigger : null}
     <div ref={root} id="moshi-floating-workspace" role="region" onPointerDownCapture={claim} onFocusCapture={claim} aria-label={t.title} aria-hidden={!open} inert={!open} tabIndex={-1} data-floating-workspace-panel data-maximized={view.maximized} className={`floating-workspace${open ? " is-open" : ""}`} style={{ left: bounds.left, top: bounds.top, width: bounds.width, height: bounds.height, visibility: open ? "visible" : "hidden", pointerEvents: open ? undefined : "none" }}>
       <div className="floating-workspace__surface">
       <div className="floating-workspace__titlebar" onPointerDown={(e) => { if (!(e.target as Element).closest("button,input,textarea,select,[role=tab],[data-floating-no-drag]")) boundsGesture(e); }} onDoubleClick={(e) => { if (!(e.target as Element).closest("button,input,[role=tab],[data-floating-no-drag]")) setView((v) => ({ ...v, maximized: !v.maximized })); }}>
@@ -332,7 +369,7 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
         <button type="button" className="floating-workspace__new-tab" aria-label={t.newTab} aria-haspopup="menu" aria-expanded={menu?.id === "new"} title={t.newTab} onClick={(e) => openMenu("new", e, true)}><FloatingIcon name="plus" /></button>
         <span className="floating-workspace__grab" aria-hidden="true" />
         <div className="floating-workspace__controls">
-          {view.maximized && !slot ? trigger : null}
+          {open && view.maximized && !slot ? trigger : null}
           {defaultAgent && <button type="button" aria-label={t[defaultAgent]} title={t[defaultAgent]} onClick={() => { void create("terminal", defaultAgent).catch(() => undefined); }}><AgentGlyph agent={defaultAgent} /></button>}
           <button type="button" aria-label={t.settings} title={t.settings} onClick={() => setSettingsOpen(true)}><FloatingIcon name="settings" /></button>
           <button type="button" aria-label={view.maximized ? t.restore : t.maximize} aria-pressed={view.maximized} title={`${view.maximized ? t.restore : t.maximize} · ${mod}+${shift}+Enter`} onClick={() => setView((v) => ({ ...v, maximized: !v.maximized }))}><FloatingIcon name={view.maximized ? "restore" : "maximize"} /></button>
@@ -346,7 +383,19 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
           const entry = rects.find(({ node }) => node.type === "pane" && node.tabs.includes(tab.id)); if (!entry || entry.node.type !== "pane") return null;
           const pane = entry.node; const visible = pane.activeTabId === tab.id;
           return <div key={tab.id} className={`floating-workspace__pane${workspace.focusedPaneId === pane.id ? " is-focused" : ""}`} style={{ ...rectStyle(entry.rect), display: visible ? undefined : "none" }} aria-hidden={!visible} inert={!visible} data-floating-pane={pane.id} onPointerDownCapture={() => focusPane(pane.id)} onFocusCapture={() => focusPane(pane.id)} onDragOver={(e) => { if (dragged.current) e.preventDefault(); }} onDrop={(e) => { e.preventDefault(); if (dragged.current) { const id = dragged.current; void save((s) => moveFloatingTab(s, id, pane.id, pane.tabs.length)).catch(() => undefined); dragged.current = null; } }}>
-            {tab.kind === "terminal" ? (!settled ? <div className="floating-terminal__loading" role="status">{t.loading}</div> : parkedTerminals.has(tab.id) && !(open && visible) ? <div className="floating-terminal__loading" data-floating-terminal-parked="true" /> : <FloatingTerminalView id={tab.id} active={open && visible} focused={workspace.focusedPaneId === pane.id} language={language} settings={terminalSettings} colorScheme={colorScheme} onOpenFile={onOpenFile} onOpenWebLink={onOpenWebLink} />) : tab.kind === "browser" ? <FloatingBrowserView id={tab.id} url={tab.url ?? "about:blank"} t={t} active={open && visible && workspace.focusedPaneId === pane.id} /> : <FloatingNoteView id={tab.id} t={t} directory={snapshot.notesDirectory} active={open && visible && workspace.focusedPaneId === pane.id} />}
+            <PageBoundary language={language} label={title(tab)} visible={open && visible}>
+              {tab.kind === "terminal" ? (
+                !settled ? <div className="floating-terminal__loading" role="status">{t.loading}</div>
+                  : parkedTerminals.has(tab.id) && !(open && visible) ? <div className="floating-terminal__loading" data-floating-terminal-parked="true" />
+                  : <FloatingTerminalView id={tab.id} active={open && visible} focused={workspace.focusedPaneId === pane.id}
+                      language={language} settings={terminalSettings} colorScheme={colorScheme} onOpenFile={onOpenFile} onOpenWebLink={onOpenWebLink} />
+              ) : tab.kind === "browser" ? (
+                <FloatingBrowserView id={tab.id} url={tab.url ?? "about:blank"} t={t} active={open && visible && workspace.focusedPaneId === pane.id} />
+              ) : (
+                <FloatingNoteView id={tab.id} closing={closingNotes.has(tab.id)} t={t} directory={snapshot.notesDirectory}
+                  active={open && visible && workspace.focusedPaneId === pane.id} />
+              )}
+            </PageBoundary>
           </div>;
         })}
         {rects.filter((entry) => entry.node.type === "pane" && !entry.node.tabs.length && workspace?.tabs.length).map(({ node, rect }) => <div key={node.id} className="floating-workspace__pane floating-workspace__empty-pane" style={rectStyle(rect)} onClick={() => focusPane(node.id)} onDragOver={(e) => { if (dragged.current) e.preventDefault(); }} onDrop={(e) => { e.preventDefault(); if (dragged.current) { const id = dragged.current; void save((s) => moveFloatingTab(s, id, node.id, 0)).catch(() => undefined); dragged.current = null; } }}>{t.empty}</div>)}
@@ -388,7 +437,7 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
       })()}
     </FloatingMenu>}
     {overlayOpen && <FloatingDialog dismiss={dismissDialog} title={settingsOpen ? t.settings : notes !== null ? t.notes : renaming ? t.rename : t.close}>
-      {settingsOpen ? <FloatingWorkspaceSettingsPage language={language} /> : notes !== null ? <><h3>{t.notes}</h3>{notes.length ? notes.map((note) => <button key={note.id} type="button" onClick={() => { void act(() => invokeFloating<FloatingSnapshot>(ch.openNote, { id: note.id })).then(() => setNotes(null)).catch(() => undefined); }}>{["markdown"].includes(note.title) ? t.markdown : note.title}</button>) : <p>{t.noNotes}</p>}<button type="button" onClick={() => { void act(() => invokeFloating<FloatingSnapshot | null>(ch.openDocument)).then(() => setNotes(null)).catch(() => undefined); }}>{t.importNote}</button></> : renaming ? <form onSubmit={(e) => { e.preventDefault(); const id = renaming; void save((s) => ({ ...s, tabs: s.tabs.map((tab) => tab.id === id ? { ...tab, title: name.trim() || tab.kind } : tab) })).then(() => setRenaming(undefined)).catch(() => undefined); }}><label>{t.tabName}<input aria-label={t.tabName} autoFocus value={name} maxLength={200} onChange={(e) => setName(e.target.value)} /></label><button type="submit">{t.save}</button></form> : <><p>{t.confirmClose}</p><button type="button" onClick={() => { close(closeRequest!, true); setCloseRequest(undefined); }}>{t.confirm}</button></>}
+      {settingsOpen ? <PageBoundary language={language} label={t.settings}><FloatingWorkspaceSettingsPage language={language} /></PageBoundary> : notes !== null ? <><h3>{t.notes}</h3>{notes.length ? notes.map((note) => <button key={note.id} type="button" onClick={() => { void act(() => invokeFloating<FloatingSnapshot>(ch.openNote, { id: note.id })).then(() => setNotes(null)).catch(() => undefined); }}>{["markdown"].includes(note.title) ? t.markdown : note.title}</button>) : <p>{t.noNotes}</p>}<button type="button" onClick={() => { void act(() => invokeFloating<FloatingSnapshot | null>(ch.openDocument)).then(() => setNotes(null)).catch(() => undefined); }}>{t.importNote}</button></> : renaming ? <form onSubmit={(e) => { e.preventDefault(); const id = renaming; void save((s) => ({ ...s, tabs: s.tabs.map((tab) => tab.id === id ? { ...tab, title: name.trim() || tab.kind } : tab) })).then(() => setRenaming(undefined)).catch(() => undefined); }}><label>{t.tabName}<input aria-label={t.tabName} autoFocus value={name} maxLength={200} onChange={(e) => setName(e.target.value)} /></label><button type="submit">{t.save}</button></form> : <><p>{t.confirmClose}</p><button type="button" onClick={() => { close(closeRequest!, true); setCloseRequest(undefined); }}>{t.confirm}</button></>}
       <button type="button" onClick={dismissDialog}>{settingsOpen ? t.done : t.cancel}</button>
     </FloatingDialog>}
   </>;

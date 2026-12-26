@@ -106,7 +106,7 @@ struct W07GitTrackerCoreTests {
             scriptedHTTPResponse(body: encoder.encode(initial)), pending, scriptedHTTPResponse(body: encoder.encode(receipt)),
         ]))
         let store = WorkspaceStore()
-        try store.connect(to: scriptedMacClient(using: connection), persistence: MemoryPersistence())
+        try await store.connect(to: scriptedMacClient(using: connection), persistence: MemoryPersistence())
         await store.refreshRemote()
         let item = TrackerItem(id: "1", provider: .jira, kind: .issue, identifier: "A-1", title: "T", branch: "",
                                comments: [.init(body: "first"), .init(author: "B", body: "second")])
@@ -135,7 +135,7 @@ struct W07GitTrackerCoreTests {
     }
 
     @MainActor private final class MemoryPersistence: WorkspacePersistence {
-        func load() throws -> WorkspaceDocument? { nil }
-        func save(_ document: WorkspaceDocument) throws {}
+        func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { nil }
+        func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {}
     }
 }

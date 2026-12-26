@@ -50,9 +50,14 @@ describe("paired iPhone Bot bridge", () => {
       expect(first.snapshotVersion).toMatch(/^[0-9a-f]{24}$/u);
       expect(await t.bridge.snapshot()).toEqual(first);
       expect(await t.bridge.snapshot({ sinceVersion: "" })).toEqual(first);
+      const hydrate = vi.spyOn(t.bots, "snapshot");
       expect(await t.bridge.snapshot({ sinceVersion: first.snapshotVersion })).toEqual({
         unchanged: true, snapshotVersion: first.snapshotVersion,
       });
+      expect(hydrate).not.toHaveBeenCalled();
+      t.bridge.notifyNeedsYouChanged();
+      await t.bridge.snapshot({ sinceVersion: first.snapshotVersion });
+      expect(hydrate).toHaveBeenCalledTimes(1);
       const { bot } = t.bots.createBot({ name: "助手", avatar: "A", avatarKind: "monogram", responsibility: "看图", environment: "Mac" });
       const changed = await t.bridge.snapshot({ sinceVersion: first.snapshotVersion });
       expect(changed).toMatchObject({ bots: [{ id: bot.id }], snapshotVersion: expect.any(String) });

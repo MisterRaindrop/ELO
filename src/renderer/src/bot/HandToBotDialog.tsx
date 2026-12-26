@@ -8,6 +8,7 @@ import { botChannels, type BotWorkspaceSnapshot } from "../../../shared/bot-cont
 import { HAND_TO_BOT_GOAL_MAX, botViewChannels, type HandToBotResult } from "../../../shared/bot-views";
 import type { Language } from "../../../shared/contracts";
 import type { TakeoverTarget } from "../../../shared/execution-contracts";
+import { useFocusScope } from "../focus-scope";
 import { AvatarContent, avatarStyle } from "./avatars";
 import { panelCopy } from "./panel/panel-copy";
 import "./bot-workspace.css";
@@ -61,13 +62,9 @@ export function HandToBotDialog({ request, language, invoke = bridgeInvoke, onCl
     return () => { cancelled = true; };
   }, [invoke]);
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === "Escape" && !busyRef.current) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const dialog = useRef<HTMLElement>(null);
+  const dismiss = (): void => { if (!busyRef.current) onClose(); };
+  useFocusScope(dialog, { kind: "modal", focusKey: busy ? "submitting" : "editing", onEscape: dismiss });
 
   const bots = workspace?.bots ?? [];
   // A Bot whose chat already links every one of these sessions has them now.
@@ -106,9 +103,16 @@ export function HandToBotDialog({ request, language, invoke = bridgeInvoke, onCl
 
   return (
     <div className="bot-modal-backdrop bot-modal-backdrop--standalone" role="presentation" onMouseDown={(event) => {
-      if (event.target === event.currentTarget && !busyRef.current) onClose();
+      if (event.target === event.currentTarget) dismiss();
     }}>
-      <section className="bot-picker-dialog bot-hand" role="dialog" aria-modal="true" aria-label={t.handTitle(request.label)}>
+      <section
+        className="bot-picker-dialog bot-hand"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t.handTitle(request.label)}
+        tabIndex={-1}
+        ref={dialog}
+      >
         <header>
           <div><small>{count === 0 ? t.handNoSessions : t.handSessions(count)}</small><h2>{t.handTitle(request.label)}</h2></div>
         </header>
@@ -136,7 +140,7 @@ export function HandToBotDialog({ request, language, invoke = bridgeInvoke, onCl
           </label>
           {error ? <p className="bot-action-error" role="alert">{error}</p> : null}
           <footer className="bot-takeover__footer">
-            <button type="button" onClick={onClose} disabled={busy}>{t.handCancel}</button>
+            <button type="button" onClick={dismiss} disabled={busy}>{t.handCancel}</button>
             <button type="submit" className="primary" disabled={busy || !botId || count === 0}>{busy ? t.handBusy : t.handSubmit}</button>
           </footer>
         </form>

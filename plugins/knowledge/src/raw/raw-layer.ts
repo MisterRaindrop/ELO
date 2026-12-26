@@ -15,7 +15,7 @@ import { parseClaudeLine, claudeLineIsDropped } from "./parse-claude";
 import { codexLineIsDropped, parseCodexLine } from "./parse-codex";
 import { encodeParseContext, newParseContext, restoreParseContext, type ParseContext, type ParsedRecord, type SessionMetaUpdate, type WrittenFile } from "./parse-types";
 import { appendRecords, compact, iterRecords, removeFile } from "./rawfiles";
-import { RawStore, SUMMARY_FAILURE_LIMIT, type CursorRow, type DocumentRow, type SessionRow } from "./store";
+import { RawStore, SUMMARY_FAILURE_LIMIT, type CursorRow, type DocumentRow, type SessionFilter, type SessionRow } from "./store";
 import { parseSummary, summarizeRecords, summaryRequest, type ModelSummary } from "./summarize";
 
 export interface RawLayerOptions {
@@ -551,13 +551,16 @@ class RawLayerImpl implements RawLayerApi {
       }
       bySession.set(sessionId, { row, records: [], rows: [], main: false });
     }
+    const seen = new Set<string>();
     for (const pending of batch.records) {
       const target = bySession.get(pending.sessionId)!;
       const record = finishRecord(pending, redact);
       const text = searchText(record);
       const hash = createHash("sha1").update(`${record.role}\u0000${text}`).digest("hex").slice(0, 16);
       if (pending.line <= recheckUpTo && this.store.hasRecord(pending.sessionId, record.source.path, pending.line, pending.part, hash)) continue;
-      if (target.rows.some((row) => row.line === pending.line && row.part === pending.part && row.hash === hash && row.record.source.path === record.source.path)) continue;
+      const key = JSON.stringify([pending.sessionId, record.source.path, pending.line, pending.part, hash]);
+      if (seen.has(key)) continue;
+      seen.add(key);
       target.records.push(record);
       target.rows.push({ hash, text, record, line: pending.line, part: pending.part });
       if (pending.isMain) target.main = true;
@@ -907,8 +910,12 @@ class RawLayerImpl implements RawLayerApi {
 
   // ---------------------------------------------------------------- reading
 
-  async listSessions(filter: { from?: number; to?: number; hostId?: string; project?: string; limit?: number }): Promise<SessionSummary[]> {
-    return this.store.listSessionRows(filter ?? {}).map((row) => this.toSummary(row, filter?.hostId));
+  async listSessionPreviews(filter: SessionFilter): Promise<SessionSummary[]> {
+    return this.store.listSessionPreviews(filter ?? {});
+  }
+
+  async listSessions(filter: SessionFilter): Promise<SessionSummary[]> {
+    return this.store.toSummaries(this.store.listSessionRows(filter ?? {}), (path) => join(this.dataDir, path), filter?.hostId);
   }
 
   async getSession(id: string, hostId?: string): Promise<SessionSummary | undefined> {
@@ -931,7 +938,7 @@ class RawLayerImpl implements RawLayerApi {
   }
 
   async listSessionsNeedingDraft(limit?: number): Promise<SessionSummary[]> {
-    return this.store.listSessionsNeedingDraft(limit).map((row) => this.toSummary(row));
+    return this.store.toSummaries(this.store.listSessionsNeedingDraft(limit), (path) => join(this.dataDir, path));
   }
 
   async markDraftHandled(sessionId: string): Promise<void> {

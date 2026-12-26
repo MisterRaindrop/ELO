@@ -1,42 +1,53 @@
 """Split streaming text into speakable sentences."""
 
-import re
-
 ENDING = "。！？!?；;"
 WEAK = "，,：:…"
 
 
 class SentenceBuffer:
     def __init__(self):
-        self.pending = ""
+        self._chars = []
+        self._effective = 0
+        self._fallback = None
         self.emitted_count = 0
 
+    @property
+    def pending(self):
+        return "".join(self._chars)
+
     def feed(self, delta, final=False):
-        self.pending += delta
         ready = []
-        while self.pending:
-            cut = None
-            for index, char in enumerate(self.pending):
-                size = len(re.sub(r"[\s，,。！？!?；;：:…]", "", self.pending[:index + 1]))
-                if char in ENDING and size >= 4:
-                    cut = index + 1
-                    break
-                if char in WEAK and size >= 80:
-                    cut = index + 1
-                    break
-            if cut is None and len(self.pending) > 100:
-                cut = max(self.pending.rfind("，", 60, 100), self.pending.rfind("。", 60, 100)) + 1
-                if cut < 61:
-                    cut = 100
-            if cut is None:
-                break
-            part = self.pending[:cut]
-            self.pending = self.pending[cut:]
+
+        def emit():
+            # A fallback cut leaves < 40 characters, so no later eligible
+            # fallback boundary can be present in the remaining suffix.
+            cut, used = self._fallback or (len(self._chars), self._effective)
+            part = "".join(self._chars[:cut])
+            del self._chars[:cut]
+            self._effective -= used
+            self._fallback = None
             if part.strip():
                 ready.append(part)
                 self.emitted_count += 1
-        if final and self.pending.strip():
-            ready.append(self.pending)
-            self.pending = ""
-            self.emitted_count += 1
+
+        for char in delta:
+            # A full stop followed by whitespace terminates English speech.
+            # Delay by one character so decimal literals survive split deltas.
+            if (char.isspace() and self._chars and self._chars[-1] == "."
+                    and self._effective >= 4):
+                self._fallback = None
+                emit()
+            if len(self._chars) == 100:
+                emit()
+            self._chars.append(char)
+            if char not in ENDING + WEAK and not char.isspace():
+                self._effective += 1
+            if (char in ENDING and self._effective >= 4) or (char in WEAK and self._effective >= 80):
+                self._fallback = None
+                emit()
+            elif char in "，。" and len(self._chars) > 60:
+                self._fallback = (len(self._chars), self._effective)
+        if final and self._chars:
+            self._fallback = None
+            emit()
         return ready

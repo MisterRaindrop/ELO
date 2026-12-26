@@ -1,4 +1,8 @@
-use super::{Server, State, screen::ShellObserver};
+use super::{
+    Server, State,
+    runtime::{Delta, Runtime, Terminal},
+    screen::ShellObserver,
+};
 use crate::agent::resume;
 use crate::emulation::{AlacrittyEmulator, MIN_COLUMNS};
 use crate::endpoint::{
@@ -26,11 +30,63 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Command as PtyCommand;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
+
+pub(super) struct Pending {
+    pub id: String,
+    pub created_at: u64,
+    meta: Meta,
+    pub identity: Lineage,
+    resume: Option<Value>,
+    claim: RestoreClaim,
+    published: std::sync::OnceLock<std::sync::Weak<Terminal>>,
+    pub viewport: Option<history::Viewport>,
+}
+
+impl Pending {
+    pub fn info(&self) -> Value {
+        let view = self.viewport.as_ref().map(|v| &v.snapshot);
+        // v1 pane adapters keep daemon but discard the top-level restoring flag.
+        // Keep the supervisor waiting for the original conversation. A pending
+        // status is never evidence that a new agent has actually resumed.
+        let mut daemon = json!(self.identity);
+        if let Some(resume) = &self.resume {
+            daemon["resume"] = resume.clone();
+        }
+        json!({
+            "id": self.id, "name": self.meta.name, "daemon": daemon,
+            "createdAtMs": self.created_at, "lastActivityAtMs": self.created_at,
+            "coldRestored": true, "restoring": true, "pid": 0, "attachedClients": 0,
+            "cols": view.map_or(self.meta.cols, |v| v.cols),
+            "rows": view.map_or(self.meta.rows, |v| v.rows),
+            "oscCwd": view.and_then(|v| v.cwd.as_ref()).unwrap_or(&self.meta.cwd),
+            "title": view.and_then(|v| v.last_title.as_ref()),
+            "alternateScreen": view.is_some_and(|v| v.modes.alternate_screen),
+            "mouseTracking": view.is_some_and(|v| v.modes.mouse_tracking),
+            "options": {}
+        })
+    }
+
+    // Called by the sole owner of replay, after dropping any unpublished PTY.
+    // Keep the registry reservation until all of this I/O has finished.
+    fn end(&self, home: &Path) -> io::Result<()> {
+        if !self.claim.holds() {
+            return Err(io::Error::other(
+                "terminal restore claim lost during shutdown",
+            ));
+        }
+        let mut ended = self.meta.clone();
+        ended.ended_at = Some(timestamp());
+        ended.write(&self.claim.dir)?;
+        atomic(&self.claim.dir.join("tombstone"), b"ended\n")?;
+        resume::cleanup(home, &self.id);
+        fs::remove_dir_all(&self.claim.dir)
+    }
+}
 
 struct PreparedInstall {
     session: Session,
@@ -84,7 +140,7 @@ impl Server {
         if !named_id(&id, true) {
             return Err(Error::new(format!("Invalid terminal id {}", json!(id))));
         }
-        if state.sessions.contains_key(&id) {
+        if state.sessions.contains_key(&id) || state.restoring.contains_key(&id) {
             return Err(Error::coded(
                 format!("Terminal {id} already exists"),
                 "EEXIST",
@@ -175,22 +231,20 @@ impl Server {
     ) -> io::Result<Value> {
         let PreparedInstall { session, reader } = prepared;
         let id = session.id.clone();
-        let lineage = session.identity.clone();
         let server = Arc::clone(self);
+        let terminal = Arc::new(Terminal::new(session));
+        let reader_terminal = terminal.clone();
         let reader_id = id.clone();
-        let reader_lineage = lineage.clone();
-        // Insert under the same state lock as PTY startup. The reader cannot
-        // deliver bytes or an exit to an unpublished Session.
+        // This handle is still private. Fence the first read behind publication.
+        let mut session = terminal.lock();
         std::thread::Builder::new()
             .name(format!("pty-read-{}", session.pty.pid))
-            .spawn(move || {
-                server.run_pty(reader_id, reader_lineage, reader);
-            })?;
+            .spawn(move || server.run_pty(reader_id, reader_terminal, reader))?;
         let info = state.info(&session);
-        state.sessions.insert(id.clone(), session);
+        state.sessions.insert(id.clone(), terminal.clone());
         let mut frame = event(&id, "created");
         frame["info"] = info.clone();
-        state.broadcast(&id, &frame, false);
+        session.broadcast(self, &frame);
         Ok(info)
     }
 
@@ -318,7 +372,40 @@ impl Server {
         process
     }
 
+    // Claims and small read-only previews are visible to list/census before READY.
+    // PTY spawn, agent recovery, ANSI replay and history writes run independently.
+    pub fn restore_startup(self: &Arc<Self>) -> io::Result<()> {
+        let pending = self.discover();
+        let count = pending.len().min(2);
+        self.state.lock().unwrap().restore_order.extend(pending);
+        for i in 0..count {
+            let server = self.clone();
+            let worker = std::thread::Builder::new()
+                .name("daemon-restore".into())
+                .spawn(move || {
+                    loop {
+                        let pending = server.state.lock().unwrap().restore_order.pop_front();
+                        let Some(pending) = pending else { break };
+                        server.finish_restore(&pending);
+                    }
+                });
+            if i == 0 {
+                worker?;
+            }
+        }
+        Ok(())
+    }
+
+    // The explicit RPC returns only sessions it actually recovered.
     pub fn restore(self: &Arc<Self>) -> Vec<String> {
+        self.discover()
+            .into_iter()
+            .filter(|p| self.finish_restore(p))
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    fn discover(&self) -> Vec<Arc<Pending>> {
         if !self.config.restore {
             return Vec::new();
         }
@@ -338,8 +425,14 @@ impl Server {
                 }
                 let dir = entry.path();
                 let id = owner::entry_id(&dir)?;
-                if !named_id(&id, true) || self.state.lock().unwrap().sessions.contains_key(&id) {
-                    return None;
+                {
+                    let state = self.state.lock().unwrap();
+                    if !named_id(&id, true)
+                        || state.sessions.contains_key(&id)
+                        || state.restoring.contains_key(&id)
+                    {
+                        return None;
+                    }
                 }
                 let meta = Meta::read(&dir).ok()?;
                 // Death proof precedes the tombstone check and every claim attempt.
@@ -362,7 +455,7 @@ impl Server {
             let Ok(Some(claim)) = RestoreClaim::acquire(&dir, &self.claimant, runtime) else {
                 continue;
             };
-            let Ok(mut meta) = Meta::read(&dir) else {
+            let Ok(meta) = Meta::read(&dir) else {
                 continue;
             };
             if meta.ended_at.is_some()
@@ -372,21 +465,6 @@ impl Server {
             {
                 continue;
             }
-            let emulator = match history::restore(&dir) {
-                Ok(replay) => replay.emulator,
-                Err(_) => {
-                    let Ok(mut empty) = AlacrittyEmulator::new(meta.cols, meta.rows) else {
-                        continue;
-                    };
-                    empty.set_cwd(meta.cwd.clone());
-                    empty
-                }
-            };
-            let snapshot = emulator.wire_snapshot(0);
-            let cwd = process::valid_cwd(
-                snapshot.cwd.as_deref().or(Some(&meta.cwd)),
-                &self.config.home,
-            );
             let lineage_id = meta
                 .terminal_identity
                 .as_ref()
@@ -399,66 +477,169 @@ impl Server {
                 lineage_id,
                 generation: claim.generation,
             };
-            meta.owner_pid = self.claimant.pid;
-            meta.owner_nonce.clone_from(&self.claimant.nonce);
-            meta.owner_started_at_ms = Some(self.claimant.started_at_ms);
-            meta.terminal_identity = Some(identity.clone());
-            meta.cols = snapshot.cols;
-            meta.rows = snapshot.rows;
-            meta.cwd = cwd.to_string_lossy().into_owned();
-            let record = resume::Record::read(&self.config.home, &id);
-            let dead_agent_claim = record
-                .as_ref()
-                .and_then(|record| record.dead_foreign_claim(&self.claimant, runtime));
-            let env = record
-                .as_ref()
-                .map(resume::Record::environment)
-                .unwrap_or_default();
-            let command = self.shell(&id, &cwd, meta.command.as_deref(), &env);
-            let launch = Launch {
+            let pending = Arc::new(Pending {
                 id: id.clone(),
+                created_at: crate::protocol::now_ms(),
                 meta,
-                dir,
                 identity,
-                claim: Some(claim),
-                emulator,
-                command,
-                record,
-            };
-            // PTY startup, claim validation, and resume-record I/O happen before
-            // touching the global state mutex. The generation is checked again
-            // immediately before publication.
-            let mut prepared = match self.prepare_install(launch, dead_agent_claim.as_ref()) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    eprintln!("prepare restore terminal {id}: {error}");
-                    continue;
-                }
-            };
-            if prepared
-                .session
-                .claim
-                .as_ref()
-                .is_some_and(|claim| !claim.holds())
-            {
-                prepared.session.kill();
-                continue;
-            }
+                claim,
+                resume: resume::Record::read(&self.config.home, &id)
+                    .and_then(|record| record.pending_status()),
+                published: Default::default(),
+                viewport: history::Viewport::read(&dir),
+            });
             let mut state = self.state.lock().unwrap();
-            if !state.accepting() || state.sessions.contains_key(&id) {
-                prepared.session.kill();
-                continue;
-            }
-            match self.publish_install(&mut state, prepared) {
-                Ok(_) => {
-                    drop(state);
-                    self.flush_history(&id);
-                    restored.push(id);
-                }
-                Err(error) => eprintln!("restore terminal {id}: {error}"),
+            if state.accepting() && !state.sessions.contains_key(&id) {
+                state.restoring.insert(id, pending.clone());
+                restored.push(pending);
             }
         }
         restored
+    }
+
+    fn finish_restore(self: &Arc<Self>, pending: &Pending) -> bool {
+        let result = self.replay(pending);
+        if result.is_err() {
+            let mut state = self.state.lock().unwrap();
+            if matches!(state.stopping, Some((true, _))) {
+                drop(state);
+                let cleanup = pending.end(&self.config.home);
+                state = self.state.lock().unwrap();
+                if let Err(error) = cleanup {
+                    eprintln!("clean up restoring terminal {}: {error}", pending.id);
+                    state.shutdown_failed = true;
+                }
+            }
+            state.restoring.remove(&pending.id);
+            self.main_thread.unpark();
+        }
+        self.recovered.notify_all();
+        match result {
+            Ok(terminal) => {
+                self.schedule_history(&terminal, &mut terminal.lock());
+                true
+            }
+            Err(error) => {
+                eprintln!("restore terminal {}: {error}", pending.id);
+                false
+            }
+        }
+    }
+
+    fn replay(self: &Arc<Self>, pending: &Pending) -> io::Result<Arc<Terminal>> {
+        let id = pending.id.as_str();
+        let mut meta = pending.meta.clone();
+        let claim = pending.claim.clone();
+        let identity = pending.identity.clone();
+        let dir = claim.dir.clone();
+        if !self.state.lock().unwrap().accepting() || !claim.holds() {
+            return Err(io::Error::other("terminal recovery cancelled"));
+        }
+        let emulator = match history::restore(&dir) {
+            Ok(replay) => replay.emulator,
+            Err(_) => {
+                let mut empty = AlacrittyEmulator::new(meta.cols, meta.rows)?;
+                empty.set_cwd(meta.cwd.clone());
+                empty
+            }
+        };
+        let snapshot = emulator.wire_snapshot(0);
+        let cwd = process::valid_cwd(
+            snapshot.cwd.as_deref().or(Some(&meta.cwd)),
+            &self.config.home,
+        );
+        if !self.state.lock().unwrap().accepting() || !claim.holds() {
+            return Err(io::Error::other("terminal recovery cancelled"));
+        }
+        meta.owner_pid = self.claimant.pid;
+        meta.owner_nonce.clone_from(&self.claimant.nonce);
+        meta.owner_started_at_ms = Some(self.claimant.started_at_ms);
+        meta.terminal_identity = Some(identity.clone());
+        meta.cols = snapshot.cols;
+        meta.rows = snapshot.rows;
+        meta.cwd = cwd.to_string_lossy().into_owned();
+        let record = resume::Record::read(&self.config.home, id);
+        let dead_agent_claim = record.as_ref().and_then(|record| {
+            record.dead_foreign_claim(&self.claimant, &self.config.paths.runtime)
+        });
+        let env = record
+            .as_ref()
+            .map(resume::Record::environment)
+            .unwrap_or_default();
+        let command = self.shell(id, &cwd, meta.command.as_deref(), &env);
+        let launch = Launch {
+            id: id.to_owned(),
+            meta,
+            dir,
+            identity,
+            claim: Some(claim),
+            emulator,
+            command,
+            record,
+        };
+        // PTY startup, claim validation, and resume-record I/O happen before
+        // touching the global state mutex. The generation is checked again
+        // immediately before publication.
+        let mut prepared = self.prepare_install(launch, dead_agent_claim.as_ref())?;
+        prepared.session.created_at = pending.created_at;
+        if !prepared.session.owns_history() {
+            prepared.session.kill();
+            return Err(io::Error::other("terminal restore claim lost"));
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.accepting() || state.sessions.contains_key(id) {
+            prepared.session.kill();
+            return Err(io::Error::other("terminal recovery cancelled"));
+        }
+        self.publish_install(&mut state, prepared)?;
+        let _ = pending.published.set(Arc::downgrade(&state.sessions[id]));
+        state.restoring.remove(id);
+        Ok(state.sessions[id].clone())
+    }
+
+    // Only requests needing live state wait. Put their terminal ahead of idle
+    // history and never hold the registry mutex across replay.
+    pub(super) fn await_restore<'a>(
+        &self,
+        mut state: std::sync::MutexGuard<'a, State>,
+        id: &str,
+    ) -> Result<std::sync::MutexGuard<'a, State>> {
+        let Some(expected) = state.restoring.get(id).cloned() else {
+            return Ok(state);
+        };
+        if let Some(index) = state
+            .restore_order
+            .iter()
+            .position(|pending| pending.id == id)
+        {
+            let pending = state.restore_order.remove(index).unwrap();
+            state.restore_order.push_front(pending);
+        }
+        let (state, _) = self
+            .recovered
+            .wait_timeout_while(state, Duration::from_secs(5), |state| {
+                state.restoring.contains_key(id) && state.stopping.is_none()
+            })
+            .unwrap();
+        if state.restoring.contains_key(id) || state.stopping.is_some() {
+            return Err(Error::coded("Terminal is still restoring", "EBUSY"));
+        }
+        // A command that waited for recovery must never target a replacement
+        // PTY if the recovered one exited and the id was reused before wakeup.
+        if !expected
+            .published
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|terminal| {
+                state
+                    .sessions
+                    .get(id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &terminal))
+            })
+        {
+            return Err(Error::missing(id));
+        }
+        Ok(state)
     }
 
     fn census(&self) -> Option<HashSet<String>> {
@@ -509,178 +690,175 @@ impl Server {
         Some(ids)
     }
 
-    fn run_pty(&self, id: String, lineage: Lineage, reader: Reader) {
+    fn run_pty(self: &Arc<Self>, id: String, terminal: Arc<Terminal>, reader: Reader) {
         let mut shell = alacritty_terminal::vte::Parser::<1024>::new();
         let (code, signal) = reader.run(|mut data| {
-            let mut state = self.state.lock().unwrap();
-            // The state lock keeps subscriptions stable across all OSC boundaries
-            // in this read. An empty collection doesn't allocate a backing buffer.
-            let streams: Vec<_> = state
-                .clients
-                .values()
-                .filter_map(|client| {
-                    if client.attached.get(&id) != Some(&true) {
-                        return None;
-                    }
-                    client.stream.as_ref().map(|(_, stream)| Arc::clone(stream))
-                })
-                .collect();
-            let suppress_transient = !streams.iter().any(|stream| stream.authority);
+            let mut session = terminal.lock();
             while !data.is_empty() {
                 let mut observer = ShellObserver {
-                    suppress_transient,
+                    suppress_transient: !session.wants_shell(),
                     ..Default::default()
                 };
                 let count = shell.advance_until_terminated(&mut observer, data);
                 let (part, rest) = data.split_at(count);
                 data = rest;
-                self.terminal_output(&mut state, &id, &lineage, part, observer, &streams);
+                self.terminal_output(&mut session, part, observer);
+                if session.agent_check_pending {
+                    drop(session);
+                    let _record = terminal.resume_io.lock().unwrap();
+                    self.check_agents_locked(&terminal, false);
+                    session = terminal.lock();
+                }
             }
-            drop(state);
-            // Let the PTY apply backpressure independently of control RPCs.
+            if session.history_due() {
+                self.schedule_history(&terminal, &mut session);
+                // If storage cannot keep up, stop reading *this* PTY at the high
+                // watermark instead of discarding its journal or growing without bound.
+                while session.history_full()
+                    && session.history_queued
+                    && session.killing.is_none()
+                    && !self.quiet_shutdown.load(Ordering::Acquire)
+                {
+                    session = terminal
+                        .history_progress
+                        .wait_timeout(session, Duration::from_millis(50))
+                        .unwrap()
+                        .0;
+                }
+            }
+            let mut subscribers = Arc::clone(&session.subscribers);
+            drop(session);
+            // Only throttle when every live subscriber is saturated. A newly
+            // attached viewer must be able to break the wait on a slow stream.
             loop {
-                let mut active = 0;
-                let mut saturated = 0;
                 let mut waiter = None;
-                for stream in &streams {
-                    match stream.capacity(&id) {
-                        Capacity::Saturated => {
-                            active += 1;
-                            saturated += 1;
-                            waiter.get_or_insert_with(|| Arc::clone(stream));
-                        }
-                        Capacity::Ready => active += 1,
+                for sub in subscribers.iter().filter(|s| s.enabled) {
+                    match sub.stream.capacity(&id) {
+                        Capacity::Saturated => waiter = Some(&sub.stream),
+                        Capacity::Ready => return,
                         Capacity::Gapped | Capacity::Closed => {}
                     }
                 }
-                // A slow subscriber is removed from the live set by dataGap. Only
-                // throttle the PTY while every remaining subscriber is saturated.
-                if active == 0 || active != saturated {
+                let Some(stream) = waiter else { break };
+                let _ = stream.wait_for_capacity(&id);
+                let session = terminal.lock();
+                if session.killing.is_some() || self.quiet_shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                {
-                    let state = self.state.lock().unwrap();
-                    if state.stopping.is_some()
-                        || state.sessions.get(&id).is_none_or(|s| s.killing.is_some())
-                    {
-                        break;
-                    }
-                }
-                if let Some(stream) = waiter {
-                    let _ = stream.wait_for_capacity(&id);
-                } else {
-                    break;
-                }
+                subscribers = Arc::clone(&session.subscribers);
             }
         });
-        let writer = {
-            let state = self.state.lock().unwrap();
-            let Some(session) = state.sessions.get(&id).filter(|s| s.identity == lineage) else {
-                return;
-            };
-            Arc::clone(&session.journal)
-        };
-        // Fence directory removal against a concurrent rotation. Keep the
-        // session visible until the final shutdown batch is durable.
+
+        // Keep the handle published until disk cleanup is complete, preventing
+        // a reused id from inheriting a late journal or resume-record write.
+        let writer = Arc::clone(&terminal.lock().journal);
         let mut journal = writer.lock().unwrap();
-        let mut state = self.state.lock().unwrap();
-        let keep = state.stopping.is_some_and(|(kill, _)| !kill);
+        let _record = terminal.resume_io.lock().unwrap();
+        if self.quiet_shutdown.load(Ordering::Acquire) {
+            self.check_agents_locked(&terminal, false);
+        }
+        let mut session = terminal.lock();
+        session.closed = true;
+        session.invalidate_cuts();
+        let keep = self.quiet_shutdown.load(Ordering::Acquire);
         if keep {
-            drop(state);
-            if let Err(error) = self.write_history(&id, &writer, &mut journal) {
+            drop(session);
+            if let Err(error) = self.write_history(&terminal, &mut journal) {
                 eprintln!("final flush terminal {id}: {error}");
             }
-            state = self.state.lock().unwrap();
+            session = terminal.lock();
         } else {
             let mut exit = event(&id, "exit");
             exit["exitCode"] = json!(code);
             exit["signal"] = json!(signal);
-            state.broadcast(&id, &exit, true);
-            state.broadcast(&id, &event(&id, "closed"), false);
-        }
-        state.screens.remove(&id);
-        state.screen_history.retain(|page| page.session != id);
-        state.attached_counts.remove(&id);
-        let mut session = state.sessions.remove(&id).unwrap();
-        for client in state.clients.values_mut() {
-            client.attached.remove(&id);
+            let seq = session.next_seq();
+            // The live attachment is about to disappear. Opted-in peers may
+            // need to recover past their last in-memory delta even after Exit.
+            let final_exit = session
+                .subscribers
+                .iter()
+                .any(|s| s.final_viewport)
+                .then(|| {
+                    let capture = session.emulator.snapshot_capture(0);
+                    let limit = crate::protocol::stream_v2::Kind::ControlJson.max_payload() - 1024;
+                    let mut frame = exit.clone();
+                    if let Ok((viewport, _, _)) = super::router::snapshot(&capture, 0, limit) {
+                        frame["finalViewport"] = viewport;
+                    }
+                    frame
+                });
+            for sub in session.subscribers.iter() {
+                let frame = if sub.final_viewport {
+                    final_exit.as_ref().unwrap()
+                } else {
+                    &exit
+                };
+                sub.stream.control(&id, seq, frame);
+            }
         }
         if (!keep || session.meta.ended_at.is_some())
             && end_history(&mut session, Some(code)).is_ok()
         {
+            let dir = session.dir.clone();
+            drop(session);
             resume::cleanup(&self.config.home, &id);
-            if let Err(error) = fs::remove_dir_all(&session.dir) {
+            if let Err(error) = fs::remove_dir_all(dir) {
                 eprintln!("remove ended terminal {id}: {error}");
+            }
+            session = terminal.lock();
+        }
+        let mut state = self.state.lock().unwrap();
+        if state
+            .sessions
+            .get(&id)
+            .is_some_and(|current| Arc::ptr_eq(current, &terminal))
+        {
+            state.attached_counts.remove(&id);
+            state.sessions.remove(&id);
+            for client in state.clients.values_mut() {
+                client.attached.remove(&id);
+            }
+            // Queue Closed after removal, still serialized with the next
+            // create. No disk or socket I/O under the registry lock.
+            if !keep {
+                session.broadcast(self, &event(&id, "closed"));
             }
         }
     }
 
-    fn terminal_output(
-        &self,
-        state: &mut State,
-        id: &str,
-        lineage: &Lineage,
-        data: &[u8],
-        observer: ShellObserver,
-        streams: &[Arc<crate::transport::Stream>],
-    ) {
-        let stopping = state.stopping;
-        let Some(session) = state
-            .sessions
-            .get_mut(id)
-            .filter(|s| s.identity == *lineage)
-        else {
-            return;
-        };
+    fn terminal_output(&self, session: &mut Runtime, data: &[u8], observer: ShellObserver) {
         let history_before = session.emulator.history_start();
-        let (data, events, status_changed, roster_changed) =
-            session.output(data, !streams.is_empty());
+        let deliver = session.wants_output();
+        let (data, _, status_changed, roster_changed) = session.output(data, deliver);
         let history_start = session.emulator.history_start();
-        if history_before != history_start
-            && let Some(screen) = state.screens.get_mut(id)
-        {
-            screen.trim_history(history_start);
+        if history_before != history_start {
+            session.screen.trim_history(history_start);
         }
-        let roster_changed = roster_changed
-            | (stopping.is_none()
-                && session.check_agent(
-                    &self.config.home,
-                    events
-                        .shell_marks
-                        .iter()
-                        .any(|mark| matches!(mark, 'A' | 'D')),
-                ));
-        if stopping.is_some_and(|(kill, _)| !kill) {
+        if self.quiet_shutdown.load(Ordering::Acquire) {
             return;
         }
         if status_changed {
-            let mut frame = event(id, "programStatus");
+            let mut frame = event(&session.id, "programStatus");
             if let Some(status) = session.program.snapshot.clone() {
                 frame["programStatus"] = status;
             }
-            state.broadcast(id, &frame, false);
+            session.broadcast(self, &frame);
         }
         if roster_changed {
-            state.broadcast_roster(id);
+            session.broadcast_roster(self);
         }
-        if !streams.is_empty() && !data.is_empty() {
-            let seq = state.next_seq(id);
+        if deliver && !data.is_empty() {
             let data: Arc<str> = Arc::from(data);
             let units = data.encode_utf16().count();
-            for stream in streams {
-                stream.data_shared(id, seq, &data, units);
-            }
+            session.deliver(Delta::Data(data, units));
         }
         if let Some(shell) = observer
             .action
-            .and_then(|action| state.shell_action(id, action, !observer.suppress_transient))
+            .and_then(|action| session.shell_action(action, !observer.suppress_transient))
         {
-            let mut frame = event(id, "shell");
+            let mut frame = event(&session.id, "shell");
             frame["shell"] = shell;
-            let seq = state.next_seq(id);
-            for stream in streams.iter().filter(|stream| stream.authority) {
-                stream.control(id, seq, &frame);
-            }
+            session.deliver(Delta::Shell(Arc::new(frame)));
         }
     }
 }

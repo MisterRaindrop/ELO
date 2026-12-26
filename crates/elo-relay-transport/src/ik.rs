@@ -190,19 +190,53 @@ impl Session {
     }
 
     pub fn seal(&mut self, frame: &Frame) -> Result<Vec<u8>> {
-        let plain = frame.encode()?;
+        let mut plain = Vec::new();
+        frame.encode_into(&mut plain)?;
+        self.seal_plain(&plain)
+    }
+
+    fn seal_plain(&mut self, plain: &[u8]) -> Result<Vec<u8>> {
         let mut wire = vec![0; plain.len() + 16];
-        self.transport.write_message(&plain, &mut wire)?;
+        self.transport.write_message(plain, &mut wire)?;
         Ok(wire)
     }
 
+    /// The first byte is headroom. The local reader fills the rest directly.
+    pub fn seal_data(&mut self, buffer: &mut [u8]) -> Result<Vec<u8>> {
+        if !(1..=1 + MAX_PAYLOAD).contains(&buffer.len()) {
+            return Err(Error::Invalid);
+        }
+        buffer[0] = 3;
+        self.seal_plain(buffer)
+    }
+
     pub fn open(&mut self, wire: &[u8]) -> Result<Frame> {
+        let mut plain = Vec::new();
+        self.open_into(wire, &mut plain)?;
+        Frame::decode(&plain)
+    }
+
+    fn open_into(&mut self, wire: &[u8], plain: &mut Vec<u8>) -> Result<()> {
         if !(17..=MAX_WIRE).contains(&wire.len()) {
             return Err(Error::Invalid);
         }
-        let mut plain = vec![0; wire.len() - 16];
-        self.transport.read_message(wire, &mut plain)?;
-        Frame::decode(&plain)
+        plain.resize(wire.len() - 16, 0);
+        self.transport.read_message(wire, plain)?;
+        Ok(())
+    }
+
+    pub fn open_tunnel<'a>(
+        &mut self,
+        wire: &[u8],
+        plain: &'a mut Vec<u8>,
+    ) -> Result<TunnelFrame<'a>> {
+        self.open_into(wire, plain)?;
+        match plain.as_slice() {
+            [3, bytes @ ..] => Ok(TunnelFrame::Data(bytes)),
+            [4] => Ok(TunnelFrame::Fin),
+            [5] => Ok(TunnelFrame::Keepalive),
+            _ => Err(Error::Invalid),
+        }
     }
 
     pub fn verify_ready(&mut self, wire: &[u8]) -> Result<()> {
@@ -211,6 +245,13 @@ impl Session {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TunnelFrame<'a> {
+    Data(&'a [u8]),
+    Fin,
+    Keepalive,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -224,16 +265,30 @@ pub enum Frame {
 
 impl Frame {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        Ok(match self {
-            Self::Ready(hash) => [&[1][..], hash].concat(),
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let (tag, payload): (u8, &[u8]) = match self {
+            Self::Ready(hash) => (1, hash),
             Self::ReadyAck { ok, err } if *ok <= 1 && err.len() < MAX_PAYLOAD => {
-                [&[2, *ok][..], err.as_bytes()].concat()
+                (2, err.as_bytes())
             }
-            Self::Data(bytes) if bytes.len() <= MAX_PAYLOAD => [&[3][..], bytes].concat(),
-            Self::Fin => vec![4],
-            Self::Keepalive => vec![5],
+            Self::Data(bytes) if bytes.len() <= MAX_PAYLOAD => (3, bytes),
+            Self::Fin => (4, &[]),
+            Self::Keepalive => (5, &[]),
             _ => return Err(Error::Invalid),
-        })
+        };
+        out.clear();
+        out.reserve(payload.len() + 2);
+        out.push(tag);
+        if let Self::ReadyAck { ok, .. } = self {
+            out.push(*ok);
+        }
+        out.extend_from_slice(payload);
+        Ok(())
     }
 
     pub fn decode(plain: &[u8]) -> Result<Self> {

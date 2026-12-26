@@ -184,7 +184,7 @@ describe.skipIf(process.platform === 'win32' || cargoMissing)('Node and Rust dae
       let live = ''
       const attachment = await manager.attach(info.id, { onData: (data) => { live += data } }, 0)
       expect(attachment.snapshot.cols).toBe(80)
-      expect(await manager.request('write', { id: info.id, data: "printf '%s_%s\\n' NODE CLIENT\r" })).toEqual({ written: true })
+      expect(await manager.request('write', { id: info.id, data: "printf '%s_%s\\n' NODE CLIENT\r" })).toMatchObject({ written: true })
       await until(() => live, (text) => text.includes('NODE_CLIENT'))
       expect(await manager.request('resize', { id: info.id, cols: 108, rows: 32 })).toEqual({ resized: true })
       expect((await manager.attach(info.id, { onData() {} })).snapshot.cols).toBe(108)

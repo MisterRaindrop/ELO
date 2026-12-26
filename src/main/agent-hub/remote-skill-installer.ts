@@ -90,6 +90,7 @@ export interface RemoteSkillInstallerOptions {
   profile: string;
   writeEnabled?: boolean;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface RemoteSkillActionResult {
@@ -593,6 +594,7 @@ async function runScript(
   host: HostRecord, options: RemoteSkillInstallerOptions, script: string, args: readonly string[], stdin?: string,
 ): Promise<string> {
   const result = await options.runner.run(host, ["sh", "-c", script, "moshi-remote-skills", ...args], {
+    signal: options.signal,
     timeoutMs: options.timeoutMs ?? 30_000, stdin,
   });
   if (result.exitCode !== 0) throw new Error("Remote skill command failed");

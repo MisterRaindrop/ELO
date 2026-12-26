@@ -28,7 +28,7 @@ export interface ComputeVirtualWindowInput {
 
 /**
  * Pure O(N) prefix-sum + O(log N) binary-search variable-height window calculator.
- * Automatically disables virtualization for small lists or 0-height headless test containers.
+ * Only small lists can bypass virtualization. Layout may be unavailable during a tab switch.
  */
 export function computeVirtualWindow({
   keys,
@@ -42,7 +42,7 @@ export function computeVirtualWindow({
   targetKey,
 }: ComputeVirtualWindowInput): VirtualWindow {
   const total = keys.length;
-  if (total <= threshold || viewportHeight <= 0) {
+  if (total <= threshold) {
     return {
       virtualized: false,
       startIndex: 0,
@@ -51,6 +51,7 @@ export function computeVirtualWindow({
       bottomSpacerPx: 0,
     };
   }
+  if (viewportHeight <= 0) viewportHeight = DEFAULT_ESTIMATED_ROW_HEIGHT;
 
   const offsets = new Float64Array(total + 1);
   for (let i = 0; i < total; i += 1) {
@@ -100,15 +101,14 @@ function initialViewportHeight(): number {
   if (typeof window !== "undefined" && window.innerHeight > 0) {
     return Math.max(320, Math.round(window.innerHeight * 0.7));
   }
-  return 0;
+  return 320;
 }
 
 export function useVirtualRows(
   keys: readonly string[],
   scrollerRef: RefObject<HTMLElement | null>,
   columnRef: RefObject<HTMLElement | null>,
-  pinTail: boolean,
-  targetKey?: string,
+  { visible, pinTail, targetKey }: { visible: boolean; pinTail: boolean; targetKey?: string },
 ): {
   window: VirtualWindow;
   onScrollMetrics: (scrollTop: number, viewportHeight: number) => void;
@@ -129,7 +129,8 @@ export function useVirtualRows(
   }, [keys]);
 
   const onScrollMetrics = useCallback((scrollTop: number, viewportHeight: number) => {
-    if (viewportHeight > 0) lastMeasuredViewportHeight = viewportHeight;
+    if (!visible || viewportHeight <= 0) return;
+    lastMeasuredViewportHeight = viewportHeight;
     setMetrics((prev) => {
       if (
         Math.abs(prev.scrollTop - scrollTop) < 24
@@ -139,26 +140,22 @@ export function useVirtualRows(
       }
       return { scrollTop, viewportHeight };
     });
-  }, []);
+  }, [visible]);
 
-  // Measure rendered rows & viewport height after paint.
+  // A hidden tab reports zero geometry. Keep its last measured window, including scrollTop.
   useLayoutEffect(() => {
+    if (!visible) return;
     const scroller = scrollerRef.current;
     const column = columnRef.current;
     if (!scroller || !column) return;
 
     const vh = scroller.clientHeight;
-    if (vh > 0) {
-      lastMeasuredViewportHeight = vh;
-      if (Math.abs(vh - metrics.viewportHeight) >= 8) {
-        setMetrics({ scrollTop: scroller.scrollTop, viewportHeight: vh });
-      }
-    } else if (metrics.viewportHeight !== 0) {
-      // Headless / 0-height containers (e.g. jsdom tests) fall back to unvirtualized rendering.
-      setMetrics((prev) => (prev.viewportHeight === 0 ? prev : { ...prev, viewportHeight: 0 }));
-      return;
+    if (vh <= 0) return;
+    lastMeasuredViewportHeight = vh;
+    if (Math.abs(vh - metrics.viewportHeight) >= 8) {
+      setMetrics({ scrollTop: scroller.scrollTop, viewportHeight: vh });
     }
-    if (keys.length <= VIRTUALIZE_ROW_THRESHOLD || vh <= 0) return;
+    if (keys.length <= VIRTUALIZE_ROW_THRESHOLD) return;
 
     let changed = false;
     const nodes = column.querySelectorAll<HTMLElement>("[data-row]");

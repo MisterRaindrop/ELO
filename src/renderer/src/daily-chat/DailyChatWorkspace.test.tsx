@@ -727,7 +727,7 @@ describe("DailyChatWorkspace", () => {
     expect(header).not.toHaveTextContent(/gpt-6\.2-sol|系统默认|只读|转入项目工作区/u);
     expect(styles).toMatch(/\.daily-chat \.daily-chat__header\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center;/u);
     expect(styles).toMatch(/\.daily-chat \.daily-chat__more\s*\{\s*margin-inline-start:\s*auto;/u);
-    expect(styles).toMatch(/\.hub-layout--sidebar-hidden \.daily-chat \.daily-chat__header\s*\{\s*padding-left:\s*84px;/u);
+    expect(styles).toMatch(/\.hub-layout--sidebar-hidden \.daily-chat \.daily-chat__header\s*\{\s*padding-left:\s*var\(--traffic-light-inset, 84px\);/u);
 
     fireEvent.click(title);
     const field = within(header).getByRole("textbox", { name: "重命名" });

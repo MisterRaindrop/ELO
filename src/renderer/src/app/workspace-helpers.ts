@@ -7,7 +7,7 @@ import {
 } from "../../../shared/contracts";
 import type { VoiceSource } from "../../../shared/voice";
 import type { NewSessionContext } from "../session";
-import { setToolSidebar } from "../workbench";
+import { setToolSidebar } from "../workbench/workbench-state";
 
 export type WorkspaceMode = "board" | "terminal";
 export type PrimaryWorkflow = "sessions" | "bot" | "daily-chat";

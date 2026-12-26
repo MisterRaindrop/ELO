@@ -23,6 +23,7 @@ export interface LocalSkillAsset extends Pick<LocalSkillAssetStatus,
 }
 
 export interface SkillCatalogOptions {
+  signal?: AbortSignal;
   managedSkills?: readonly LocalSkillAsset[];
   plugins?: Pick<PluginService, "enabledKeys" | "enabledRoot">;
   /** The approved repository's skills directory. For the bundled worker this is <dataDir>/knowledge/skills. */
@@ -112,14 +113,16 @@ export async function resolveBundledSkillDirectory(root: string, declaredPath: s
 
 /** Reads only regular files and directories. A link inside an installed tree counts as a local edit. */
 export async function readSkillTree(
-  directory: string, limits?: typeof managedSkillLimits, excluded?: string[],
+  directory: string, limits?: typeof managedSkillLimits, excluded?: string[], signal?: AbortSignal,
 ): Promise<SkillTree> {
+  signal?.throwIfAborted();
   if (!(await lstat(directory)).isDirectory()) throw new Error(`Expected a regular skill directory at ${directory}`);
   if (limits && !(await lstatIfPresent(join(directory, "SKILL.md")))?.isFile()) throw new Error("Skill must contain SKILL.md");
   const files: Record<string, Uint8Array> = Object.create(null);
   let count = 0, total = 0, entries = 0;
   async function visit(folder: string, prefix = ""): Promise<void> {
     for (const name of await readdir(folder)) {
+      signal?.throwIfAborted();
       const relativePath = `${prefix}${name}`;
       if (limits && ++entries > limits.files * 10) throw new Error("Too many skill tree entries");
       if (!isSkillTreePath(relativePath)) throw new Error(`Invalid skill tree path ${relativePath}`);
@@ -134,7 +137,7 @@ export async function readSkillTree(
         await visit(path, `${relativePath}/`);
       } else if (info.isFile()) {
         if (!limits) {
-          files[relativePath] = await readFile(path);
+          files[relativePath] = await readFile(path, { signal });
           continue;
         }
         if (++count > limits.files || total + info.size > limits.bytes) throw new Error("Skill exceeds size limit");
@@ -147,6 +150,7 @@ export async function readSkillTree(
           // A growing file must not bypass the byte budget after stat().
           const data = Buffer.alloc(info.size);
           for (let offset = 0; offset < data.length;) {
+            signal?.throwIfAborted();
             const { bytesRead } = await file.read(data, offset, data.length - offset);
             if (!bytesRead) throw new Error("Skill file changed during read");
             offset += bytesRead;
@@ -166,13 +170,15 @@ export async function readSkillTree(
 }
 
 export async function buildSkillCatalog(options: SkillCatalogOptions = {}): Promise<LocalSkillAsset[]> {
+  const { signal } = options;
+  signal?.throwIfAborted();
   const assets = new Map<string, LocalSkillAsset>();
   const builtinSlugs = new Set<string>();
   for (const key of [...(options.plugins?.enabledKeys() ?? [])].sort()) {
     const root = options.plugins?.enabledRoot(key);
     if (!root) continue;
     try {
-      const parsed = parsePluginManifest(JSON.parse(await readFile(join(root, PLUGIN_MANIFEST_FILE), "utf8")));
+      const parsed = parsePluginManifest(JSON.parse(await readFile(join(root, PLUGIN_MANIFEST_FILE), { encoding: "utf8", signal })));
       if (!parsed.ok) throw new Error(parsed.error);
       const { mcpTools, skills } = parsed.manifest.contributes;
       const writeTools = new Set(mcpTools.filter((tool) => !tool.readOnly).map((tool) => tool.name));
@@ -181,7 +187,7 @@ export async function buildSkillCatalog(options: SkillCatalogOptions = {}): Prom
         try {
           if (!isSkillSlug(skill.slug)) throw new Error("Invalid skill slug");
           if (assets.has(skill.slug)) throw new Error("Duplicate bundled skill slug");
-          const files = await readSkillTree(await resolveBundledSkillDirectory(root, skill.path));
+          const files = await readSkillTree(await resolveBundledSkillDirectory(root, skill.path), undefined, undefined, signal);
           const { slug, name, nameEn, description, descriptionEn, requiresTools, remoteSupported } = skill;
           assets.set(slug, {
             slug, name, nameEn: nameEn ?? name, description, descriptionEn: descriptionEn ?? description,
@@ -189,16 +195,18 @@ export async function buildSkillCatalog(options: SkillCatalogOptions = {}): Prom
             source: { kind: "builtin", pluginKey: key }, files, digest: computeSkillTreeDigest(files),
           });
         } catch (error) {
+          signal?.throwIfAborted();
           options.onWarning?.(`${key}/${skill.slug}: ${String(error)}`);
         }
       }
     } catch (error) {
+      signal?.throwIfAborted();
       options.onWarning?.(`${key}: ${String(error)}`);
     }
   }
 
   if (options.knowledgeSkillsDir) {
-    const entries = await readApprovedSkills(options.knowledgeSkillsDir, options.onWarning);
+    const entries = await readApprovedSkills(options.knowledgeSkillsDir, options.onWarning, signal);
     for (const entry of entries) {
       const { id, name, description, body } = entry;
       let base = basename(id).normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
@@ -237,7 +245,7 @@ interface ApprovedSkill {
   proposedBy?: string;
 }
 
-async function readApprovedSkills(directory: string, warn?: SkillCatalogOptions["onWarning"]): Promise<ApprovedSkill[]> {
+async function readApprovedSkills(directory: string, warn?: SkillCatalogOptions["onWarning"], signal?: AbortSignal): Promise<ApprovedSkill[]> {
   const entries = new Map<string, ApprovedSkill>();
   const admit = (name: string, nested: boolean, content: string) => {
     const skill = parseApprovedSkill(name, nested, content);
@@ -248,19 +256,20 @@ async function readApprovedSkills(directory: string, warn?: SkillCatalogOptions[
     if (await lstatIfPresent(join(repo, ".git"))) {
       // The worker commits the file and its review receipt together. Read the pinned tree so
       // staged and untracked files never become available during a failed or in-flight approval.
-      const head = await runGit(repo, ["rev-parse", "--verify", "--quiet", "HEAD"]).catch((error: unknown) => {
+      const head = await runGit(repo, ["rev-parse", "--verify", "--quiet", "HEAD"], { signal }).catch((error: unknown) => {
         if (!(error instanceof GitError) || error.stderr) throw error;
       });
+      signal?.throwIfAborted();
       if (!head) return [];
       const folder = basename(directory);
-      const tree = await runGit(repo, ["ls-tree", "-rlz", head.stdout.trim(), "--", `${folder}/`]);
+      const tree = await runGit(repo, ["ls-tree", "-rlz", head.stdout.trim(), "--", `${folder}/`], { signal });
       for (const line of tree.stdout.split("\0")) {
         const file = /^100\d{3} blob ([a-f0-9]+) +(\d+)\t(.+)$/su.exec(line);
         if (!file || Number(file[2]) > 2 * 1024 * 1024 || !file[3].startsWith(`${folder}/`)) continue;
         const path = file[3].slice(folder.length + 1);
         const nested = /^[^/]+\/SKILL\.md$/u.test(path);
         if (!nested && !/^[^/]+\.md$/u.test(path)) continue;
-        const { stdout } = await runGit(repo, ["cat-file", "blob", file[1]]);
+        const { stdout } = await runGit(repo, ["cat-file", "blob", file[1]], { signal });
         admit(nested ? path.slice(0, -"/SKILL.md".length) : path, nested, stdout);
       }
       return [...entries.values()];
@@ -277,12 +286,14 @@ async function readApprovedSkills(directory: string, warn?: SkillCatalogOptions[
         } else if (!info.isFile() || !name.endsWith(".md")) {
           continue;
         }
-        admit(name, info.isDirectory(), await readFile(file, "utf8"));
+        admit(name, info.isDirectory(), await readFile(file, { encoding: "utf8", signal }));
       } catch (error) {
+        signal?.throwIfAborted();
         warn?.(`${directory}/${name}: ${String(error)}`);
       }
     }
   } catch (error) {
+    signal?.throwIfAborted();
     warn?.(`${directory}: ${String(error)}`);
   }
   return [...entries.values()];

@@ -476,6 +476,42 @@ describe("Codex structured chat", () => {
     expect(fake().received.filter((frame) => frame.method === "turn/start" || frame.method === "turn/steer").map((frame) => frame.method)).toEqual(["turn/start", "turn/steer"]);
   });
 
+  it("matches a steer to its owner and ignores duplicate turn ids while a different turn runs", async () => {
+    const { chat, sink, fake } = startCodex();
+    sink.turnAccepted = vi.fn();
+    sink.turnEnded = vi.fn();
+    await chat.send("A", [], 1);
+    await chat.send("steer", [], 2);
+    expect(sink.turnAccepted).toHaveBeenCalledWith(2, 1);
+    const first = { id: fake().turnId, status: "completed" };
+    fake().notify("turn/completed", { turn: first });
+    await until(() => sink.activities.at(-1) === "idle");
+    fake().turnId = "next";
+    await chat.send("B", [], 3);
+    fake().notify("turn/completed", { turn: first });
+    fake().notify("turn/completed", { turn: { id: "unrelated", status: "completed" } });
+    expect(await chat.send("more", [], 4)).toBe("steer");
+    expect(sink.turnAccepted).toHaveBeenCalledWith(4, 3);
+    expect(sink.turnEnded).toHaveBeenCalledExactlyOnceWith({ kind: "completed" }, 1);
+    expect(sink.activities.at(-1)).toBe("working");
+  });
+
+  it("holds completion until the turn/start response identifies its owner", async () => {
+    const { chat, sink } = startCodex({}, (server) => {
+      const respond = server.onFrame;
+      server.onFrame = (frame) => {
+        if (frame.method === "turn/start") {
+          server.notify("turn/completed", { turn: { id: server.turnId, status: "completed" } });
+        }
+        respond?.(frame);
+      };
+    });
+    sink.turnEnded = vi.fn();
+    await chat.send("fast", [], 7);
+    expect(sink.turnEnded).toHaveBeenCalledExactlyOnceWith({ kind: "completed" }, 7);
+    expect(sink.activities.at(-1)).toBe("idle");
+  });
+
   it("shows a recorded failure once, from the error and the failed turn", async () => {
     const { chat, sink, fake } = startCodex();
     await until(() => !!fake());

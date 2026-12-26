@@ -54,16 +54,20 @@ describe("App workspace containment styles", () => {
   });
 
   it("clears the traffic lights in the sidebar titlebar and every main titlebar", () => {
-    expect(rule(".session-hub__titlebar", panel)).toContain("padding-left: 72px");
-    expect(rule(".hub-layout--sidebar-hidden .workspace__titlebar", shell)).toContain("padding-left: 84px");
-    expect(rule(".hub-layout--sidebar-hidden .bot-chat__header:has(.bot-workspace__sidebar-toggle),\n.hub-layout--sidebar-hidden .bot-workspace__empty-header", bot)).toContain("padding-left: 84px");
-    expect(rule(".hub-layout--sidebar-hidden .ap-rail__header:has(.ap-rail__sidebar-toggle)", autopilot)).toContain("padding-left: 84px");
-    expect(rule(".hub-layout--sidebar-hidden .wb-header:has(.wb-header__sidebar-toggle)", board)).toContain("padding-left: 84px");
+    expect(rule(".hub-layout")).toContain("--traffic-light-inset: 84px");
+    expect(rule(".session-hub__titlebar", panel)).toContain("padding-left: calc(var(--traffic-light-inset, 84px) - 12px)");
+    expect(rule(".hub-layout--sidebar-hidden .workspace__titlebar", shell)).toContain("padding-left: var(--traffic-light-inset, 84px)");
+    expect(rule(".hub-layout--sidebar-hidden .bot-chat__header:has(.bot-workspace__sidebar-toggle),\n.hub-layout--sidebar-hidden .bot-workspace__empty-header", bot)).toContain("padding-left: var(--traffic-light-inset, 84px)");
+    expect(rule(".hub-layout--sidebar-hidden .ap-rail__header:has(.ap-rail__sidebar-toggle)", autopilot)).toContain("padding-left: var(--traffic-light-inset, 84px)");
+    expect(rule(".hub-layout--sidebar-hidden .wb-header:has(.wb-header__sidebar-toggle)", board)).toContain("padding-left: var(--traffic-light-inset, 84px)");
   });
 
   it("never animates the column widths: dragging the divider follows the pointer, and the sidebar slides by transform", () => {
     expect(rule(".hub-layout")).not.toContain("transition");
     expect(styles).not.toMatch(/transition[^;]*grid-template-columns/);
+    for (const sheet of [shell, bot, autopilot, board]) {
+      expect(sheet).not.toMatch(/transition:[^;]*padding-left/);
+    }
     expect(rule(".hub-layout--sidebar-hidden .hub-sidebar-shell")).toContain("transform: translateX(calc(-1 * var(--sidebar-width");
   });
 });

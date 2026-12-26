@@ -8,10 +8,11 @@
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
 import { fork, spawn, type ChildProcess } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import type { Readable } from "node:stream";
-import { wrapCommand } from "../sandbox";
+import { wrapCommandAsync } from "../sandbox";
+import { MAX_WORKER_BYTES, MAX_WORKER_CALLS, PluginWorkerOutbox } from "./plugin-worker-outbox";
 import { redactSecrets } from "../../shared/secret-policy";
 import {
   estimatePluginPayloadBytes,
@@ -79,6 +80,8 @@ export interface StartPluginWorkerOptions {
   readyTimeoutMs?: number;
   hostCallTimeoutMs?: number;
   maxResponseBytes?: number;
+  /** Combined request payload budget in each direction, per worker. */
+  maxInFlightBytes?: number;
   startupSignal?: AbortSignal;
   /** Tests: fork another executable or supply the source environment to sanitize. */
   forkOptions?: { execPath?: string; env?: Record<string, string> };
@@ -104,8 +107,8 @@ export function workerStopReason(intent: PluginWorkerStopIntent): string {
 }
 
 const OUTPUT_LINE_LIMIT = 8192;
-const MAX_HOST_CALLS = 64;
 const HOST_CALL_TIMEOUT_MS = 5 * 60_000;
+const PROBE_TRANSPORT_TIMEOUT_MS = 5_000;
 const TIMED_OUT_WORKER_GRACE_MS = 250;
 
 /** A worker's stdout and stderr go to the plugin log, a line at a time, each line bounded. */
@@ -134,15 +137,21 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
   const { pluginId, startupSignal } = options;
   const log: StartPluginWorkerOptions["log"] = (level, message) => options.log(level, redactSecrets(message));
   const maxResponseBytes = options.maxResponseBytes ?? MAX_PLUGIN_RESPONSE_BYTES;
+  const byteBudget = Math.min(options.maxInFlightBytes ?? MAX_WORKER_BYTES, MAX_WORKER_BYTES);
   startupSignal?.throwIfAborted();
   const tag = `[plugin:${pluginId}]`;
   const readyTimeoutMs = options.readyTimeoutMs ?? PLUGIN_WORKER_READY_TIMEOUT_MS;
   const forkStarted = performance.now();
-  const child = spawnPluginWorker(options);
+  // Attach process listeners synchronously after spawn (an ENOENT error is
+  // delivered on nextTick, which may run before an await continuation).
+  const spawnWorker = await preparePluginWorker(options);
+  const child = spawnWorker();
   pipeOutput(child.stdout, "info", log);
   pipeOutput(child.stderr, "error", log);
 
-  const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
+  let pendingBytes = 0;
+  let hostCallBytes = 0;
+  const pending = new Map<number, { bytes: number; resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
   const hostCalls = new Map<number, { controller: AbortController; timer: ReturnType<typeof setTimeout> }>();
   const exitCallbacks: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = [];
   let nextId = 0;
@@ -150,7 +159,7 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
   let exitInfo: [number | null, NodeJS.Signals | null] = [null, null];
   let disposed = false;
   let hostCallsClosed = false;
-  let timeoutKillTimer: ReturnType<typeof setTimeout> | undefined;
+  let probe: { id: number; timer: ReturnType<typeof setTimeout> } | undefined;
   let spawnedAt = forkStarted;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let killAt = Infinity;
@@ -160,16 +169,24 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
   });
   child.once("spawn", () => { spawnedAt = performance.now(); });
 
-  const send = (message: PluginEnvelope): void => {
-    if (child.connected) {
-      try { child.send(message); } catch { /* the channel closed meanwhile */ }
+  const takePending = (id: number) => {
+    const entry = pending.get(id);
+    if (entry) {
+      pending.delete(id);
+      pendingBytes -= entry.bytes;
+      clearTimeout(entry.timer);
     }
+    return entry;
   };
   const rejectAll = (reason: string): void => {
-    for (const [id, entry] of pending) {
-      clearTimeout(entry.timer);
-      pending.delete(id);
-      entry.reject(requestError("unavailable", reason));
+    for (const id of pending.keys()) {
+      outbox.removeRequest(id);
+      takePending(id)!.reject(requestError("unavailable", reason));
+    }
+    if (probe) {
+      clearTimeout(probe.timer);
+      outbox.removeRequest(probe.id);
+      probe = undefined;
     }
   };
   const cancelHostCalls = (): void => {
@@ -178,6 +195,49 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
       controller.abort();
     }
     hostCalls.clear();
+    hostCallBytes = 0;
+  };
+  const failChannel = (reason = "worker IPC channel failed"): void => {
+    if (exited || hostCallsClosed && !child.connected) return;
+    hostCallsClosed = true;
+    outbox.close();
+    rejectAll(`${tag} ${reason}`);
+    cancelHostCalls();
+    child.kill("SIGKILL");
+  };
+  const outbox = new PluginWorkerOutbox(child, failChannel);
+  const send = (message: PluginEnvelope): void => {
+    if (outbox.send(message)) return;
+    if (message.kind === "res" && !message.error) {
+      const tooLarge = estimatePluginPayloadBytes(message, MAX_WORKER_BYTES) > MAX_WORKER_BYTES;
+      if (outbox.send(pluginOutcomeResponse(message.id, tooLarge
+        ? { ok: false, code: "too_large", error: "plugin host response exceeds IPC budget" }
+        : { ok: false, code: "rate_limited", error: "plugin IPC channel busy" }))) return;
+    }
+    // Even the reserved control queue is saturated. Never drop a response silently.
+    failChannel();
+  };
+  const checkResponsive = (): void => {
+    if (probe || exited || disposed || hostCallsClosed) return;
+    // Both runtimes suppress cancelled responses. An idle reply (even "busy") proves
+    // that the event loop is alive. Avoid terminating unrelated work on RPC timeout.
+    const id = nextId++;
+    // Backpressure can delay even reserved control traffic. Give the transport
+    // its own deadline and only time the worker once Node has flushed the probe.
+    probe = { id, timer: setTimeout(() => {
+      const reason = "worker IPC probe write timed out";
+      log("warn", reason);
+      failChannel(reason);
+    }, PROBE_TRANSPORT_TIMEOUT_MS) };
+    const queued = outbox.send(pluginRequest(id, WORKER_METHODS.canIdleExit, {}), undefined, () => {
+      if (probe?.id !== id) return; // A response or teardown can race the send callback.
+      clearTimeout(probe.timer);
+      probe.timer = setTimeout(() => {
+        log("warn", "worker unresponsive after request cancellation");
+        child.kill("SIGKILL");
+      }, TIMED_OUT_WORKER_GRACE_MS);
+    });
+    if (!queued) failChannel();
   };
   const dispose = (intent: PluginWorkerStopIntent = "appQuit"): Promise<void> => {
     if (exited) return terminated;
@@ -204,13 +264,15 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
     exited = true;
     exitInfo = [code, signal];
     clearTimeout(killTimer);
-    clearTimeout(timeoutKillTimer);
+    outbox.close();
     rejectAll(`${tag} worker exited before responding`);
     cancelHostCalls();
     for (const callback of exitCallbacks.splice(0)) callback(code, signal);
   });
   child.on("disconnect", () => {
     // The channel may close while the process lives on; kill it so supervision sees an exit.
+    hostCallsClosed = true;
+    outbox.close();
     rejectAll(`${tag} worker disconnected before responding`);
     cancelHostCalls();
     if (!exited && !disposed) child.kill("SIGKILL");
@@ -236,8 +298,7 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
     startupSignal?.addEventListener("abort", abortStartup, { once: true });
     child.on("error", (error) => {
       fail(new Error(`${tag} worker process error: ${error.message}`));
-      child.kill("SIGKILL");
-      rejectAll(`${tag} worker process error: ${error.message}`);
+      failChannel();
     });
     child.on("exit", (code) => fail(new Error(`${tag} worker exited before ready (code ${code})`)));
     child.on("message", (raw) => {
@@ -245,10 +306,13 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
       if (!message) { log("warn", "ignoring malformed worker message"); return; }
       switch (message.kind) {
         case "res": {
-          const entry = pending.get(message.id);
+          if (message.id === probe?.id) {
+            clearTimeout(probe.timer);
+            probe = undefined;
+            return;
+          }
+          const entry = takePending(message.id);
           if (!entry) return;
-          clearTimeout(entry.timer);
-          pending.delete(message.id);
           if (message.error) {
             entry.reject(requestError(normalizePluginErrorCode(message.error.code), redactSecrets(message.error.message || "plugin request failed")));
           } else if (estimatePluginPayloadBytes(message.result, maxResponseBytes) > maxResponseBytes) {
@@ -262,12 +326,21 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
         case "req": {
           const { id } = message;
           if (hostCalls.has(id)) return;
-          if (hostCallsClosed || timeoutKillTimer) {
+          if (hostCallsClosed) {
             send(pluginOutcomeResponse(id, { ok: false, code: "unavailable", error: "plugin worker is shutting down" }));
             return;
           }
-          if (hostCalls.size >= MAX_HOST_CALLS) {
+          if (hostCalls.size >= MAX_WORKER_CALLS) {
             send(pluginOutcomeResponse(id, { ok: false, code: "rate_limited", error: "too many in-flight plugin host calls" }));
+            return;
+          }
+          const bytes = estimatePluginPayloadBytes(message, byteBudget);
+          if (bytes > byteBudget) {
+            send(pluginOutcomeResponse(id, { ok: false, code: "too_large", error: "plugin host call exceeds byte limit" }));
+            return;
+          }
+          if (hostCallBytes + bytes > byteBudget) {
+            send(pluginOutcomeResponse(id, { ok: false, code: "rate_limited", error: "plugin host calls exceeded byte budget" }));
             return;
           }
           const controller = new AbortController();
@@ -275,6 +348,7 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
             controller.abort();
             send(pluginOutcomeResponse(id, { ok: false, code: "timeout", error: "plugin host call timed out" }));
           }, options.hostCallTimeoutMs ?? HOST_CALL_TIMEOUT_MS);
+          hostCallBytes += bytes;
           hostCalls.set(id, { controller, timer });
           void (async () => {
             let outcome: PluginHostCallOutcome;
@@ -284,7 +358,7 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
               outcome = { ok: false, code: "action_failed", error: "plugin host call failed" };
             } finally {
               clearTimeout(timer);
-              hostCalls.delete(id);
+              if (hostCalls.delete(id)) hostCallBytes -= bytes;
             }
             if (!controller.signal.aborted) send(pluginOutcomeResponse(id, outcome));
           })();
@@ -318,7 +392,7 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
         if (parsed.success) log(parsed.data.level, parsed.data.message);
       } else if (message.event === WORKER_EVENTS.panelPost) {
         const parsed = pluginWorkerPanelPostSchema.safeParse(message.payload);
-        if (parsed.success && !disposed && !timeoutKillTimer) {
+        if (parsed.success && !disposed && !hostCallsClosed) {
           if (estimatePluginPayloadBytes(parsed.data.payload, maxResponseBytes) > maxResponseBytes) {
             log("warn", `dropped oversized panel push (> ${maxResponseBytes} bytes)`);
           } else {
@@ -349,33 +423,37 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
   return {
     get pid() { return child.pid; },
     request(method, params, timeoutMs, label, signal) {
-      if (exited || disposed || timeoutKillTimer) return Promise.reject(requestError("unavailable", `${tag} worker is not running`));
+      if (exited || disposed || hostCallsClosed || probe) return Promise.reject(requestError("unavailable", `${tag} worker is not running`));
       if (signal?.aborted) return Promise.reject(requestError("cancelled", `${tag} ${label} was cancelled`));
+      const busy = () => requestError("rate_limited", `${tag} too many in-flight plugin requests`);
+      if (pending.size >= MAX_WORKER_CALLS) return Promise.reject(busy());
       const id = nextId++;
+      const message = pluginRequest(id, method, params);
+      const bytes = estimatePluginPayloadBytes(message, byteBudget);
+      if (bytes > byteBudget) return Promise.reject(requestError("too_large", `${tag} request exceeds byte limit`));
+      if (pendingBytes + bytes > byteBudget) return Promise.reject(busy());
       return new Promise<unknown>((resolve, reject) => {
-        const stop = (error: PluginWorkerRequestError): void => {
-          clearTimeout(timer);
-          signal?.removeEventListener("abort", onAbort);
-          if (pending.delete(id)) {
-            send(pluginCancel(id));
-            reject(error);
-          }
+        const stop = (error: PluginWorkerRequestError): boolean => {
+          const entry = takePending(id);
+          if (!entry) return false;
+          entry.reject(error);
+          if (outbox.removeRequest(id)) return false;
+          send(pluginCancel(id));
+          return true;
         };
-        const onAbort = (): void => stop(requestError("cancelled", `${tag} ${label} was cancelled`));
+        const onAbort = (): void => { stop(requestError("cancelled", `${tag} ${label} was cancelled`)); };
         const timer = setTimeout(() => {
-          stop(requestError("timeout", `${tag} ${label} timed out after ${timeoutMs}ms`));
-          // A busy worker may miss an idle probe. Only its affirmative reply permits an idle exit.
-          if (method === WORKER_METHODS.canIdleExit) return;
-          // Give cooperative handlers time to see cancellation, then reclaim a wedged worker.
-          timeoutKillTimer ??= setTimeout(() => child.kill("SIGKILL"), TIMED_OUT_WORKER_GRACE_MS);
+          const sent = stop(requestError("timeout", `${tag} ${label} timed out after ${timeoutMs}ms`));
+          if (sent && method !== WORKER_METHODS.canIdleExit) checkResponsive();
         }, timeoutMs);
         signal?.addEventListener("abort", onAbort, { once: true });
+        pendingBytes += bytes;
         pending.set(id, {
           resolve: (value) => { signal?.removeEventListener("abort", onAbort); resolve(value); },
           reject: (error) => { signal?.removeEventListener("abort", onAbort); reject(error); },
-          timer,
+          timer, bytes,
         });
-        send(pluginRequest(id, method, params));
+        if (!outbox.send(message, bytes)) takePending(id)?.reject(busy());
       });
     },
     dispose,
@@ -389,24 +467,29 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
   };
 }
 
-function spawnPluginWorker(options: StartPluginWorkerOptions): ChildProcess {
+async function preparePluginWorker(options: StartPluginWorkerOptions): Promise<() => ChildProcess> {
   const env = buildPluginWorkerEnv(options.forkOptions?.env, options);
   const execPath = options.forkOptions?.execPath ?? process.execPath;
-  if (!options.sandbox) return fork(options.entryPath, [], {
-    env, execPath, cwd: options.cwd,
-    // Parent inspector and loader flags must not reach plugin code.
-    execArgv: [],
-    serialization: "advanced",
-    stdio: ["ignore", "pipe", "pipe", "ipc"],
-  });
+  if (!options.sandbox) return () => {
+    options.startupSignal?.throwIfAborted();
+    return fork(options.entryPath, [], {
+      env, execPath, cwd: options.cwd,
+      // Parent inspector and loader flags must not reach plugin code.
+      execArgv: [],
+      serialization: "advanced",
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+  };
 
-  const executable = realpathSync.native(execPath);
+  const executable = await realpath(execPath);
+  options.startupSignal?.throwIfAborted();
   const executableDir = dirname(executable);
   const contents = dirname(executableDir);
   // Electron needs its bundled libraries as well as the executable.
   const runtime = basename(executableDir) === "MacOS" && basename(contents) === "Contents" ? contents
     : process.platform === "linux" && process.versions.electron && !options.forkOptions?.execPath ? executableDir : executable;
-  const command = wrapCommand(executable, [options.entryPath], {
+  // wrapCommandAsync shares the backend's cached probe, never its per-launch grants or FDs.
+  const command = await wrapCommandAsync(executable, [options.entryPath], {
     workspaceRoot: options.dataDir,
     mode: "workspace-write",
     required: true,
@@ -416,16 +499,19 @@ function spawnPluginWorker(options: StartPluginWorkerOptions): ChildProcess {
   const cleanup = (): void => {
     try { command.cleanup?.(); } catch { options.log("warn", "无法清理插件沙箱资源"); }
   };
-  try {
-    const child = spawn(command.command, command.args, {
-      env: command.env, cwd: command.cwd, serialization: "advanced",
-      // Sandbox setup may reserve fd 3. Node passes the actual IPC fd in its environment.
-      stdio: ["ignore", "pipe", "pipe", ...(command.extraStdio ?? []), "ipc"],
-    });
-    child.once("close", cleanup);
-    return child;
-  } catch (error) {
-    cleanup();
-    throw error;
-  }
+  return () => {
+    try {
+      options.startupSignal?.throwIfAborted();
+      const child = spawn(command.command, command.args, {
+        env: command.env, cwd: command.cwd, serialization: "advanced",
+        // Sandbox setup may reserve fd 3. Node passes the actual IPC fd in its environment.
+        stdio: ["ignore", "pipe", "pipe", ...(command.extraStdio ?? []), "ipc"],
+      });
+      child.once("close", cleanup);
+      return child;
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+  };
 }

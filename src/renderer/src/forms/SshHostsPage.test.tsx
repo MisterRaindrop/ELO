@@ -47,7 +47,7 @@ const healthyHooks: HostHookStatus = {
   codex: { available: true, installedEvents: [], complete: false, untrustedEvents: [] },
 };
 
-function setup(overrides: Partial<SshHostsData> = {}, hosts: HostSnapshot[] = [snapshot(mac, { sessions: [session("moshi")] }), snapshot(lab, { sessions: [session("tmux"), session("ccmux")] }), snapshot(off, { runtimeState: "disconnected" })], language: Language = "zh-CN") {
+async function setup(overrides: Partial<SshHostsData> = {}, hosts: HostSnapshot[] = [snapshot(mac, { sessions: [session("moshi")] }), snapshot(lab, { sessions: [session("tmux"), session("ccmux")] }), snapshot(off, { runtimeState: "disconnected" })], language: Language = "zh-CN") {
   const invoke = vi.fn(async (channel: string, payload?: unknown) => {
     if (channel === sshConfigChannels.read) return config;
     if (channel === hookChannels.status) return { ...healthyHooks, hostId: payload };
@@ -64,6 +64,7 @@ function setup(overrides: Partial<SshHostsData> = {}, hosts: HostSnapshot[] = [s
     ...overrides,
   };
   const view = render(<SettingsWindow language={language} value={defaultDisplaySettings} onChange={vi.fn()} onLanguageChange={vi.fn()} onClose={vi.fn()} initialPage="hosts" hosts={data} invoke={invoke as never} />);
+  await screen.findByRole("heading", { level: 1 });
   return { invoke, data, view };
 }
 
@@ -71,7 +72,7 @@ const row = (name: string) => screen.getByRole("group", { name });
 
 describe("设置 › SSH 主机", () => {
   it("lists each saved host with its status, target, keeper, transport, sessions and hook warnings", async () => {
-    const { invoke } = setup();
+    const { invoke } = await setup();
     expect(screen.getByRole("heading", { level: 1, name: "SSH 主机" })).toBeInTheDocument();
     expect(row("host-a")).toHaveTextContent("dev@host-a.lab.example:22 · id_ed25519");
     expect(within(row("host-a")).getByText("新会话：tmux")).toBeInTheDocument();
@@ -91,7 +92,7 @@ describe("设置 › SSH 主机", () => {
     ["zh-CN", "新会话：后台进程", "新会话：tmux", "这台主机的新会话用这种方式保留，可在主机设置里修改。"],
     ["en", "New sessions: Background process", "New sessions: tmux", "How new sessions on this host are kept. Change it in the host's settings."],
   ] as const)("labels the new-session setting and explains it in %s, keeping legacy hosts on tmux", async (language, daemon, tmux, hint) => {
-    setup({}, undefined, language);
+    await setup({}, undefined, language);
     const chip = within(row("本机")).getByText(daemon);
     expect(chip).toHaveClass("settings-chip--blue");
     expect(chip).toHaveAttribute("title", hint);
@@ -107,7 +108,7 @@ describe("设置 › SSH 主机", () => {
   ] as const)("counts each session's actual keeper in %s, including ccmux under tmux", async (language, counts, empty) => {
     const sessions = [session("moshi", "daemon-1"), session("moshi", "daemon-2"), session("tmux"), session("ccmux"), session("shell")];
     // The same records must give the same counts on either host setting, even offline.
-    setup({}, [snapshot(mac, { sessions }), snapshot(lab, { sessions, runtimeState: "offline" }), snapshot(off)], language);
+    await setup({}, [snapshot(mac, { sessions }), snapshot(lab, { sessions, runtimeState: "offline" }), snapshot(off)], language);
     expect(within(row("本机")).getByText(counts)).toBeInTheDocument();
     expect(within(row("host-a")).getByText(counts)).toBeInTheDocument();
     expect(within(row("test2")).getByText(empty)).toBeInTheDocument();
@@ -115,14 +116,14 @@ describe("设置 › SSH 主机", () => {
   });
 
   it("shows 13 tmux sessions and a plain shell on a daemon-configured host, omitting the empty daemon group", async () => {
-    setup({}, [snapshot(mac, { sessions: [...Array.from({ length: 13 }, (_, i) => session("tmux", `tmux-${i}`)), session("shell")] })]);
+    await setup({}, [snapshot(mac, { sessions: [...Array.from({ length: 13 }, (_, i) => session("tmux", `tmux-${i}`)), session("shell")] })]);
     expect(within(row("本机")).getByText("tmux 13 · shell 1")).toBeInTheDocument();
     expect(within(row("本机")).queryByText("14 个会话")).toBeNull();
     await waitFor(() => expect(screen.queryByText("正在读取…")).toBeNull());
   });
 
   it("offers the ~/.ssh/config entries not added yet and says what it did not read", async () => {
-    setup();
+    await setup();
     const group = await screen.findByRole("region", { name: "来自 ~/.ssh/config" });
     expect(within(group).queryByRole("group", { name: "lab" })).toBeNull();
     expect(within(group).getByRole("group", { name: "bench-01" })).toHaveTextContent("dev@bench-01.lab.example:22 · bench_key");
@@ -135,7 +136,7 @@ describe("设置 › SSH 主机", () => {
   });
 
   it("adds an entry through the editor, prefilled with private-key auth and the IdentityFile path, and saves with host:save", async () => {
-    const { data } = setup();
+    const { data } = await setup();
     fireEvent.click(await screen.findByRole("button", { name: "添加 bench-01" }));
     expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/远程主机/SSH 主机/添加主机");
     expect(screen.getByLabelText("名称")).toHaveValue("bench-01");
@@ -155,7 +156,7 @@ describe("设置 › SSH 主机", () => {
   });
 
   it("keeps the editor open with the reason when the connection test fails", async () => {
-    setup({ onSave: vi.fn(async () => { throw new Error("Host connection timed out after 15 seconds"); }) });
+    await setup({ onSave: vi.fn(async () => { throw new Error("Host connection timed out after 15 seconds"); }) });
     fireEvent.click(await screen.findByRole("button", { name: "添加主机" }));
     fireEvent.change(screen.getByLabelText("名称"), { target: { value: "new" } });
     fireEvent.change(screen.getByLabelText("地址"), { target: { value: "10.0.0.9" } });
@@ -166,7 +167,7 @@ describe("设置 › SSH 主机", () => {
   });
 
   it("edits a host with every field, its live auto-connect switch and its hooks, and goes back on Escape", async () => {
-    const { data, invoke } = setup();
+    const { data, invoke } = await setup();
     fireEvent.click(within(row("host-a")).getByRole("button", { name: "host-a" }));
     expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/远程主机/SSH 主机/host-a");
     expect(screen.getByLabelText("地址")).toHaveValue("host-a.lab.example");
@@ -189,7 +190,7 @@ describe("设置 › SSH 主机", () => {
   });
 
   it("keeps what is typed in a host's editor when a background sync brings a new snapshot", async () => {
-    const { view, data } = setup();
+    const { view, data } = await setup();
     fireEvent.click(within(row("host-a")).getByRole("button", { name: "host-a" }));
     fireEvent.change(screen.getByLabelText("名称"), { target: { value: "正在改的名字" } });
     const synced = data.hosts.map((entry) => ({ ...entry, host: { ...entry.host, autoConnect: entry.host.id === "lab" ? false : entry.host.autoConnect }, lastSyncedAt: "2026-11-20T09:00:00.000Z" }));
@@ -203,7 +204,7 @@ describe("设置 › SSH 主机", () => {
   });
 
   it("tests, connects, installs hooks on and deletes a host from its ⋯ menu", async () => {
-    const { data, invoke } = setup({ onConnect: vi.fn(async (record: HostRecord) => { if (record.id === "lab") throw new Error("Error invoking remote method 'host:connect': Error: Permission denied (publickey)"); }) });
+    const { data, invoke } = await setup({ onConnect: vi.fn(async (record: HostRecord) => { if (record.id === "lab") throw new Error("Error invoking remote method 'host:connect': Error: Permission denied (publickey)"); }) });
     const open = (name: string) => fireEvent.click(within(row(name)).getByRole("button", { name: `${name} 的操作` }));
 
     open("本机");
@@ -237,7 +238,7 @@ describe("设置 › SSH 主机", () => {
     vi.stubGlobal("moshi", bridge);
     try {
       const old = (hostId: unknown): HostHookStatus => ({ ...healthyHooks, hostId: hostId as string, scriptVersion: 10, scriptCurrent: false, installed: false });
-      const { invoke } = setup();
+      const { invoke } = await setup();
       invoke.mockImplementation(async (channel: string, payload?: unknown) => {
         if (channel === sshConfigChannels.read) return config;
         if (channel === hookChannels.status) return old(payload);
@@ -266,7 +267,7 @@ describe("设置 › SSH 主机", () => {
 
   it("closes a row menu on Escape without leaving the settings", async () => {
     const onClose = vi.fn();
-    const { view, data } = setup();
+    const { view, data } = await setup();
     view.rerender(<SettingsWindow language="zh-CN" value={defaultDisplaySettings} onChange={vi.fn()} onLanguageChange={vi.fn()} onClose={onClose} initialPage="hosts" hosts={data} invoke={vi.fn(async () => config) as never} />);
     fireEvent.click(within(row("host-a")).getByRole("button", { name: "host-a 的操作" }));
     fireEvent.keyDown(screen.getByRole("menuitem", { name: "编辑" }), { key: "Escape" });
@@ -279,7 +280,7 @@ describe("设置 › SSH 主机", () => {
       if (value.address === "gpu-box") throw new Error("Host connection timed out after 15 seconds");
     });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-    setup({ onSave: onSave as never });
+    await setup({ onSave: onSave as never });
     fireEvent.click(await screen.findByRole("button", { name: "全部添加" }));
     // odd+name is left out: saving it under its HostName would drop its other ssh options.
     expect(confirm).toHaveBeenCalledWith("添加 2 台主机？每台保存时会先连一次，连不上的不会加。");
@@ -291,7 +292,7 @@ describe("设置 › SSH 主机", () => {
   });
 
   it("filters both lists", async () => {
-    setup();
+    await setup();
     await screen.findByRole("group", { name: "bench-01" });
     fireEvent.change(screen.getByRole("searchbox", { name: "筛选主机" }), { target: { value: "bench" } });
     expect(screen.queryByRole("group", { name: "host-a" })).toBeNull();
@@ -300,7 +301,7 @@ describe("设置 › SSH 主机", () => {
   });
 
   it("says so when there is no ~/.ssh/config, and re-reads it on 同步", async () => {
-    const { invoke } = setup();
+    const { invoke } = await setup();
     await screen.findByRole("group", { name: "bench-01" });
     invoke.mockImplementation(async (channel: string) => channel === sshConfigChannels.read ? { path: "~/.ssh/config", found: false, entries: [], notes: [] } : undefined);
     fireEvent.click(screen.getByRole("button", { name: "同步 ~/.ssh/config" }));

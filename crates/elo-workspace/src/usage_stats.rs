@@ -2,13 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{Date, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
-use walkdir::WalkDir;
 
 use crate::read_bounded_line;
 
@@ -613,7 +612,7 @@ fn deduplicate(events: Vec<UsageEvent>) -> Vec<UsageEvent> {
     unique
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageTotals {
     pub tokens: Tokens,
@@ -623,6 +622,15 @@ pub struct UsageTotals {
 }
 
 impl UsageTotals {
+    fn merge(&mut self, part: &Self) {
+        self.tokens = self.tokens.add(part.tokens);
+        self.requests += part.requests;
+        self.priced_requests += part.priced_requests;
+        if let Some(cost) = part.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or_default() + cost);
+        }
+    }
+
     fn add(&mut self, event: &UsageEvent, cost: Option<f64>) {
         self.tokens = self.tokens.add(event.tokens);
         self.requests += 1;
@@ -673,6 +681,31 @@ pub fn aggregate_usage(
     events: impl IntoIterator<Item = UsageEvent>,
     query: &UsageQuery,
 ) -> CoreResult<UsageReport> {
+    report_daily(group_usage(events).iter(), query)
+}
+
+type DailyTotals = BTreeMap<(Date, Provider, String), UsageTotals>;
+
+fn group_usage(events: impl IntoIterator<Item = UsageEvent>) -> DailyTotals {
+    let mut daily = DailyTotals::new();
+    // Deduplicate across all transcripts for each provider before bucketing by day.
+    for event in deduplicate(events.into_iter().collect()) {
+        let model = pricing::model_name(event.provider, &event.model);
+        let cost = event
+            .recorded_cost_usd
+            .or_else(|| pricing::estimate(&event, &model));
+        daily
+            .entry((event.day, event.provider, model))
+            .or_default()
+            .add(&event, cost);
+    }
+    daily
+}
+
+fn report_daily<'a>(
+    daily: impl Iterator<Item = (&'a (Date, Provider, String), &'a UsageTotals)>,
+    query: &UsageQuery,
+) -> CoreResult<UsageReport> {
     let dates = |value: Option<&str>| {
         value
             .map(|text| {
@@ -690,46 +723,38 @@ pub fn aggregate_usage(
         return Err(CoreError::invalid_argument("Usage date range is reversed"));
     }
     let mut report = UsageReport::default();
-    let mut daily = BTreeMap::<_, UsageTotals>::new();
     let mut models = BTreeMap::<_, UsageTotals>::new();
-    for event in deduplicate(events.into_iter().collect()) {
-        if from.is_some_and(|from| event.day < from)
-            || through.is_some_and(|through| event.day > through)
+    for ((day, provider, model), totals) in daily {
+        if from.is_some_and(|from| *day < from)
+            || through.is_some_and(|through| *day > through)
             || query
                 .providers
                 .as_ref()
-                .is_some_and(|providers| !providers.contains(&event.provider))
+                .is_some_and(|providers| !providers.contains(provider))
         {
             continue;
         }
-        let model = pricing::model_name(event.provider, &event.model);
-        let cost = event
-            .recorded_cost_usd
-            .or_else(|| pricing::estimate(&event, &model));
-        daily
-            .entry((event.day, event.provider, model.clone()))
-            .or_default()
-            .add(&event, cost);
         models
-            .entry((event.provider, model))
+            .entry((*provider, model.clone()))
             .or_default()
-            .add(&event, cost);
+            .merge(totals);
         report
             .by_provider
-            .entry(event.provider)
+            .entry(*provider)
             .or_default()
-            .add(&event, cost);
-        report.totals.add(&event, cost);
-    }
-    report.daily = daily
-        .into_iter()
-        .map(|((day, provider, model), totals)| DailyUsage {
+            .merge(totals);
+        report.totals.merge(totals);
+        report.daily.push(DailyUsage {
             day: day.to_string(),
-            provider,
-            model,
-            totals,
-        })
-        .collect();
+            provider: *provider,
+            model: model.clone(),
+            totals: totals.clone(),
+        });
+    }
+    // Provider indexes are kept separately, but report order is chronological.
+    report
+        .daily
+        .sort_by(|a, b| (&a.day, a.provider, &a.model).cmp(&(&b.day, b.provider, &b.model)));
     report.by_model = models
         .into_iter()
         .map(|((provider, model), totals)| ModelUsage {
@@ -831,79 +856,203 @@ struct CachedFile {
     parsed: ParsedUsage,
 }
 
+// Even a coarse or restored directory timestamp must not hide new files forever.
+const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+struct ProviderIndex {
+    checked: Instant,
+    scanned: Option<Instant>,
+    directories: Vec<(PathBuf, Option<FileStamp>)>,
+    totals: DailyTotals,
+    skipped: usize,
+    unreadable: usize,
+}
+
+fn directories_unchanged(directories: &[(PathBuf, Option<FileStamp>)]) -> bool {
+    directories
+        .iter()
+        .all(|(path, stamp)| match std::fs::metadata(path) {
+            Ok(meta) => FileStamp::read(meta).is_ok_and(|current| stamp.as_ref() == Some(&current)),
+            Err(err) => stamp.is_none() && err.kind() == io::ErrorKind::NotFound,
+        })
+}
+
+#[derive(Default)]
+struct TranscriptPaths {
+    directories: Vec<(PathBuf, Option<FileStamp>)>,
+    files: BTreeSet<(Provider, PathBuf)>,
+    unreadable: usize,
+}
+
+impl TranscriptPaths {
+    fn collect(&mut self, root: &UsageRoot) {
+        let mut pending = vec![root.path.clone()];
+        while let Some(path) = pending.pop() {
+            // Stamp before opening the directory. A sorted walker may have
+            // already collected all children by the time it yields the parent.
+            let metadata = if path == root.path {
+                std::fs::metadata(&path)
+            } else {
+                std::fs::symlink_metadata(&path)
+            };
+            let metadata = match metadata {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    self.directories.push((path, None));
+                    continue;
+                }
+                Err(_) => {
+                    self.unreadable += 1;
+                    continue;
+                }
+            };
+            let is_dir = metadata.is_dir();
+            if !is_dir {
+                if path != root.path {
+                    continue;
+                }
+                if metadata.is_file() && usage_file(root.provider, &path) {
+                    self.files.insert((root.provider, path.clone()));
+                }
+            }
+            match FileStamp::read(metadata) {
+                Ok(stamp) => self.directories.push((path.clone(), Some(stamp))),
+                Err(_) => self.unreadable += 1,
+            }
+            if !is_dir {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(path) else {
+                self.unreadable += 1;
+                continue;
+            };
+            for entry in entries {
+                match entry.and_then(|e| e.file_type().map(|kind| (kind, e.path()))) {
+                    Ok((kind, path)) if kind.is_dir() => pending.push(path),
+                    Ok((kind, path)) if kind.is_file() && usage_file(root.provider, &path) => {
+                        self.files.insert((root.provider, path));
+                    }
+                    Ok(_) => (),
+                    Err(_) => self.unreadable += 1,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct UsageStats {
     roots: Vec<UsageRoot>,
     cache: BTreeMap<(Provider, PathBuf), CachedFile>,
+    indexes: BTreeMap<Provider, ProviderIndex>,
 }
 
 impl UsageStats {
     pub fn new(roots: Vec<UsageRoot>) -> Self {
         Self {
             roots,
-            cache: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
+    /// Direct callers require read-after-write consistency, including same-size rewrites.
     pub fn report(&mut self, query: &UsageQuery) -> CoreResult<UsageReport> {
-        let mut keys = BTreeSet::new();
-        let mut unreadable = 0;
-        let mut skipped = 0;
-        let mut events = Vec::new();
-        let roots = self.roots.clone();
-        for root in roots {
-            if query
-                .providers
-                .as_ref()
-                .is_some_and(|providers| !providers.contains(&root.provider))
-            {
-                continue;
-            }
-            let scanner = WalkDir::new(&root.path)
-                .follow_links(false)
-                .sort_by_file_name();
-            for entry in scanner {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) => {
-                        if error
-                            .io_error()
-                            .is_none_or(|err| err.kind() != io::ErrorKind::NotFound)
-                        {
-                            unreadable += 1;
-                        }
-                        continue;
-                    }
-                };
-                if !entry.file_type().is_file() || !usage_file(root.provider, entry.path()) {
-                    continue;
-                }
-                let key = (root.provider, entry.into_path());
-                if !keys.insert(key.clone()) {
-                    continue;
-                }
-                match self.file(&key) {
-                    Ok(parsed) => {
-                        skipped += parsed.skipped_lines;
-                        events.extend(parsed.events.iter().cloned());
-                    }
-                    Err(_) => unreadable += 1,
-                }
-            }
-        }
-        if unreadable == 0 {
-            self.cache.retain(|(provider, path), _| {
+        self.report_with_age(query, Duration::ZERO)
+    }
+
+    /// Burst queries from the panel/mobile UI can change filters without touching disk.
+    pub(crate) fn report_cached(&mut self, query: &UsageQuery) -> CoreResult<UsageReport> {
+        self.report_with_age(query, Duration::from_secs(2))
+    }
+
+    fn report_with_age(&mut self, query: &UsageQuery, age: Duration) -> CoreResult<UsageReport> {
+        let providers: BTreeSet<_> = self
+            .roots
+            .iter()
+            .map(|root| root.provider)
+            .filter(|p| {
                 query
                     .providers
                     .as_ref()
-                    .is_some_and(|providers| !providers.contains(provider))
-                    || keys.contains(&(*provider, path.clone()))
-            });
+                    .is_none_or(|wanted| wanted.contains(p))
+            })
+            .collect();
+        for &provider in &providers {
+            if let Some(index) = self.indexes.get_mut(&provider)
+                && index.unreadable == 0
+                && index
+                    .scanned
+                    .is_some_and(|t| t.elapsed() < FULL_SCAN_INTERVAL)
+            {
+                if index.checked.elapsed() < age {
+                    continue;
+                }
+                // Directory stamps catch creates, moves, and deletes. File stamps
+                // catch appends and in-place rewrites without reopening every file.
+                let unchanged = directories_unchanged(&index.directories)
+                    && self.cache.iter().all(|((p, path), file)| {
+                        *p != provider
+                            || std::fs::symlink_metadata(path)
+                                .and_then(FileStamp::read)
+                                .is_ok_and(|stamp| stamp == file.stamp)
+                    });
+                if unchanged {
+                    index.checked = Instant::now();
+                    continue;
+                }
+            }
+            let mut index = self.scan(provider);
+            // Retry once for a racing create, but never spin on a busy tree.
+            // An unstable second pass serves this call only.
+            if index.scanned.is_none() {
+                index = self.scan(provider);
+            }
+            self.indexes.insert(provider, index);
         }
-        let mut report = aggregate_usage(events, query)?;
-        report.skipped_lines = skipped;
-        report.unreadable_files = unreadable;
+        let indexes = providers.iter().map(|p| &self.indexes[p]);
+        let mut report =
+            report_daily(indexes.clone().flat_map(|index| index.totals.iter()), query)?;
+        for index in indexes {
+            report.skipped_lines += index.skipped;
+            report.unreadable_files += index.unreadable;
+        }
         Ok(report)
+    }
+
+    fn scan(&mut self, provider: Provider) -> ProviderIndex {
+        let mut paths = TranscriptPaths::default();
+        for root in self.roots.iter().filter(|root| root.provider == provider) {
+            paths.collect(root);
+        }
+        self.summarize(provider, paths)
+    }
+
+    fn summarize(&mut self, provider: Provider, paths: TranscriptPaths) -> ProviderIndex {
+        let mut unreadable = paths.unreadable;
+        let mut skipped = 0;
+        let mut events = Vec::new();
+        for key in &paths.files {
+            match self.file(key) {
+                Ok(parsed) => {
+                    skipped += parsed.skipped_lines;
+                    events.extend(parsed.events.iter().cloned());
+                }
+                Err(_) => unreadable += 1,
+            }
+        }
+        let scanned = directories_unchanged(&paths.directories).then(Instant::now);
+        if unreadable == 0 && scanned.is_some() {
+            self.cache
+                .retain(|key, _| key.0 != provider || paths.files.contains(key));
+        }
+        ProviderIndex {
+            checked: Instant::now(),
+            scanned,
+            directories: paths.directories,
+            totals: group_usage(events),
+            skipped,
+            unreadable,
+        }
     }
 
     fn file(&mut self, key: &(Provider, PathBuf)) -> io::Result<&ParsedUsage> {
@@ -960,4 +1109,76 @@ fn usage_file(provider: Provider, path: &Path) -> bool {
 
 pub(crate) fn report_task_error() -> CoreError {
     CoreError::new(ErrorCode::Internal, "Usage stats task failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn racing_create_invalidates_scan_and_full_rescan_bounds_coarse_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let root = UsageRoot {
+            provider: Provider::Claude,
+            path: dir.path().into(),
+        };
+        let mut stats = UsageStats::new(vec![root.clone()]);
+        let mut paths = TranscriptPaths::default();
+        paths.collect(&root);
+        // Insert after enumeration and before publishing the index.
+        let record = r#"{"type":"assistant","timestamp":"2026-10-01T00:00:00Z","message":{"model":"test","usage":{"input_tokens":12}}}"#;
+        std::fs::write(nested.join("late.jsonl"), record).unwrap();
+        let stale = stats.summarize(root.provider, paths);
+        assert!(stale.scanned.is_none());
+        stats.indexes.insert(root.provider, stale);
+        let query = UsageQuery::default();
+        assert_eq!(stats.report_cached(&query).unwrap().totals.tokens.input, 12);
+
+        // Simulate a second directory change with an indistinguishable stamp.
+        std::fs::write(nested.join("another.jsonl"), record.replace("12", "7")).unwrap();
+        let cached = stats.indexes.get_mut(&root.provider).unwrap();
+        for (path, stamp) in &mut cached.directories {
+            *stamp = Some(FileStamp::read(std::fs::metadata(path).unwrap()).unwrap());
+        }
+        cached.scanned = Some(Instant::now() - FULL_SCAN_INTERVAL);
+        assert_eq!(stats.report_cached(&query).unwrap().totals.tokens.input, 19);
+    }
+
+    #[test]
+    fn reports_reuse_provider_totals_across_filters_and_revalidate_nested_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("nested");
+        let root = UsageRoot {
+            provider: Provider::Claude,
+            path: dir.path().into(),
+        };
+        let mut stats = UsageStats::new(vec![root]);
+        let all = UsageQuery::default();
+        let day = UsageQuery {
+            from_day: Some("2026-10-01".into()),
+            providers: Some(vec![Provider::Claude]),
+            ..Default::default()
+        };
+        let record = |day, tokens| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"{day}T00:00:00Z","message":{{"model":"test","usage":{{"input_tokens":{tokens}}}}}}}"#
+            )
+        };
+        std::fs::create_dir(&subdir).unwrap();
+        let path = subdir.join("usage.jsonl");
+        std::fs::write(
+            &path,
+            format!("{}\n{}", record("2026-09-30", 10), record("2026-10-01", 12)),
+        )
+        .unwrap();
+        assert_eq!(stats.report_cached(&all).unwrap().totals.tokens.input, 22);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(stats.report_cached(&day).unwrap().totals.tokens.input, 12);
+        stats.indexes.get_mut(&Provider::Claude).unwrap().checked -= Duration::from_secs(3);
+        assert_eq!(stats.report_cached(&all).unwrap().totals.requests, 0);
+        std::fs::write(&path, record("2026-10-02", 18)).unwrap();
+        assert_eq!(stats.report(&day).unwrap().totals.tokens.input, 18);
+    }
 }

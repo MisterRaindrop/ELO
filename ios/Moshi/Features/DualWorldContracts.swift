@@ -200,12 +200,18 @@ enum MinimalComposerContext: Equatable, Sendable {
 enum MinimalWorkHomeStatus: String, Equatable, Hashable, Sendable {
     case waiting
     case running
+    case failed
+    case unavailable
+    case done
     case idle
 
     var label: String {
         switch self {
         case .waiting: "待确认"
         case .running: "运行中"
+        case .failed: "失败"
+        case .unavailable: "不可用"
+        case .done: "已完成"
         case .idle: "空闲"
         }
     }
@@ -219,6 +225,7 @@ enum MinimalWorkHomeTarget: Equatable, Hashable, Sendable {
 struct MinimalWorkHomeItem: Identifiable, Equatable, Sendable {
     let id: String
     let target: MinimalWorkHomeTarget
+    let hostID: String?
     let isBot: Bool
     let title: String
     let projectLabel: String

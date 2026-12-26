@@ -121,6 +121,11 @@ export type DaemonManagerOptions = {
 
 export type ManagedTerminal = TerminalInfo & { daemonVersion: string };
 
+export type TerminalInputWriter = {
+  write(payload: DaemonClientRequestMap["write"]["request"]): Promise<DaemonClientRequestMap["write"]["response"]>;
+  close(): void;
+};
+
 type Connected = {
   paths: DaemonEndpoint;
   client: DaemonClient;
@@ -415,7 +420,14 @@ export class DaemonManager {
   async attach(id: string, handlers: ViewHandlers, scrollbackRows?: number): Promise<AttachResult> {
     const observer = screenAttachmentObserver.getStore();
     const connected = await this.ownerOf(id);
-    if (!observer) return this.attachTo(connected, id, handlers, { scrollbackRows });
+    // The authoritative daemon keeps earlier rows at this cut for screenHistoryPage.
+    // A legacy daemon must still seed the whole local mirror or those rows would be lost.
+    const options = {
+      scrollbackRows,
+      layered: scrollbackRows === undefined && connected.client.authoritativeScreen &&
+        process.env.MOSHI_DISABLE_LAYERED_RESTORE !== "1",
+    };
+    if (!observer) return this.attachTo(connected, id, handlers, options);
 
     // Keep the old subscription through recovery so an exit racing the new attach can still
     // reach the PTY. If the new cut succeeds, it gets its own ordered stream exit.
@@ -466,7 +478,7 @@ export class DaemonManager {
       const result = await this.attachTo(connected, id, {
         onData: handlers.onData, onExit, onDisconnect, onGap: recover,
         onShell: (event) => { for (const listener of listeners) callDaemonListener(listener, event); },
-      }, { scrollbackRows });
+      }, options);
       const screenAttachment: ScreenAttachment = { snapshot: result.snapshot, screen: result.screen };
       if (result.screen && result.barrier && connected.client.authoritativeScreen) {
         screenAttachment.authority = this.authorityScreen(connected, id, (listener) => {
@@ -550,6 +562,9 @@ export class DaemonManager {
   ): AuthorityScreen {
     const { client } = connected;
     const epoch = client.connectionEpoch;
+    // Only turn an expired continuation into a partial result when this
+    // authority actually returned the preceding page on this connection.
+    const continuations = new Map<string, { snapshotId: string; startLine: number }>();
     const current = () => client.connected && client.connectionEpoch === epoch;
     const readWhileCurrent = async <T>(read: () => Promise<T>): Promise<T | undefined> => {
       if (!current()) return;
@@ -571,9 +586,32 @@ export class DaemonManager {
         (await client.request("screenText", { id, historyLines })).text),
       getModes: () => readWhileCurrent(() => client.request("screenModes", { id })),
       onShellEvent,
-      readHistoryPage: async (request) =>
-        await readWhileCurrent(() => client.request("screenHistoryPage", { id, ...request })) ??
-        staleHistoryPage(request.snapshotId),
+      readHistoryPage: async (request) => {
+        const { snapshotId, cursor } = request;
+        const page = await readWhileCurrent(() => client.request("screenHistoryPage", { id, ...request }));
+        if (!page) return staleHistoryPage(snapshotId);
+        if (page.staleSnapshot) {
+          const previous = cursor && continuations.get(cursor);
+          if (!previous || previous.snapshotId !== snapshotId) return page;
+          // The live buffer may have advanced since the last full page.
+          return { snapshotId, startLine: previous.startLine, lines: [], nextCursor: null, done: true, truncated: true };
+        }
+        if (page.nextCursor) {
+          // Older daemons return a short page with a dangling cursor when
+          // the oldest rows were evicted. A byte-limited page can also be
+          // short, so probe one row before declaring the prefix lost.
+          if (page.lines.length < Math.min(request.lines, 5_000)) {
+            const older = await readWhileCurrent(() => client.request("screenHistoryPage", {
+              id, snapshotId, cursor: page.nextCursor!, lines: 1,
+            }));
+            if (!older) return staleHistoryPage(snapshotId);
+            if (older.staleSnapshot) return { ...page, nextCursor: null, done: true, truncated: true };
+          }
+          continuations.set(page.nextCursor, { snapshotId, startLine: page.startLine });
+          if (continuations.size > 32) continuations.delete(continuations.keys().next().value!);
+        }
+        return page;
+      },
     };
   }
 
@@ -582,8 +620,7 @@ export class DaemonManager {
     const current = this.subscriptions.get(key);
     if (current && current.connected === connected) return current;
     const subscription: Subscription = { key, id, connected, views: new Map(), off: () => undefined };
-    const offEvents = connected.client.onEvent((event) => {
-      if (event.sessionId !== id) return;
+    const offEvents = connected.client.onSessionEvent(id, (event) => {
       if (event.event === "attached") {
         const view = subscription.views.get(event.attachmentId);
         if (view && !view.marker) {
@@ -937,6 +974,46 @@ export class DaemonManager {
     const connected = await this.ownerOf(payload.id);
     const request = connected.client.request as (t: K, p: unknown, options?: DaemonRequestOptions) => Promise<DaemonClientRequestMap[K]["response"]>;
     return request.call(connected.client, type, payload, type === "processInfo" ? { timeoutPolicy: "request-only" } : undefined);
+  }
+
+  /**
+   * Rust waits for physical writes in FIFO order per control socket. Give each
+   * active paste its own authenticated socket until this terminal's input queue
+   * drains. Never redirect a partial command to a replacement daemon.
+   */
+  async openInputWriter(id: string): Promise<TerminalInputWriter | undefined> {
+    const owner = this.owners.get(id);
+    if (!owner?.client.connected) throw new DaemonConnectionError("Terminal disconnected before input");
+    if (owner.id.engine !== "rust") return;
+    const writer = new DaemonClient({ ...owner.paths, controlOnly: true });
+    const unsubscribe = owner.client.onDisconnected(() => writer.disconnect());
+    const close = () => {
+      unsubscribe();
+      writer.disconnect();
+    };
+    try {
+      // The ping fences earlier key/resize notifications on the main socket.
+      const [identity] = await Promise.all([
+        writer.connect(),
+        owner.client.request("ping", undefined, { timeoutPolicy: "request-only" }),
+      ]);
+      if (identity.pid !== owner.id.pid || identity.launchNonce !== owner.id.nonce ||
+          identity.protocolVersion !== owner.id.protocol || identity.daemonVersion !== owner.id.buildId) {
+        throw new DaemonConnectionError("Daemon identity changed before input");
+      }
+      return {
+        write: (payload) => {
+          if (payload.id !== id || !owner.client.connected || this.owners.get(id) !== owner) {
+            throw new DaemonConnectionError("Terminal owner changed during input");
+          }
+          return writer.request("write", payload, { timeoutPolicy: "request-only" });
+        },
+        close,
+      };
+    } catch (error) {
+      close();
+      throw error;
+    }
   }
 
   /**

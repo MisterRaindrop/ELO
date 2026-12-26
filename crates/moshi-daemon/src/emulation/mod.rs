@@ -6,7 +6,7 @@ mod width;
 
 pub use alacritty::AlacrittyEmulator;
 pub use escapes::Utf8Stream;
-pub(crate) use snapshot::{SnapshotCapture, history_export};
+pub(crate) use snapshot::{HistoryRows, SnapshotCapture};
 
 pub(crate) const MAX_OSC7_URI_BYTES: usize = 4096;
 use serde::{Deserialize, Serialize};

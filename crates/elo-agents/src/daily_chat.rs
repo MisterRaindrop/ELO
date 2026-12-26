@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,8 +9,7 @@ use serde_json::json;
 
 use crate::harness::{Harness, TurnRun};
 use crate::model::{
-    MessageRole, Prompt, Thread, ThreadBackend, Turn, TurnItem, TurnStatus, cancelled, new_id,
-    protocol,
+    MessageRole, Prompt, Thread, ThreadBackend, Turn, TurnItem, cancelled, new_id, protocol,
 };
 use crate::providers::{HttpProvider, ProviderConfig, ProviderEvent, ProviderMessage};
 
@@ -42,6 +42,7 @@ impl Language {
 pub struct DailyChat {
     harness: Harness,
     chats: Arc<Mutex<BTreeMap<String, Chat>>>,
+    client: Option<Arc<dyn Fn() -> reqwest::Client + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -56,6 +57,16 @@ impl DailyChat {
         Self {
             harness,
             chats: Arc::default(),
+            client: None,
+        }
+    }
+
+    pub(crate) fn with_client(
+        factory: impl Fn() -> reqwest::Client + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            client: Some(Arc::new(factory)),
+            ..Self::default()
         }
     }
 
@@ -82,7 +93,10 @@ impl DailyChat {
         generate_title: bool,
         title: Option<String>,
     ) -> CoreResult<Thread> {
-        let provider = HttpProvider::new(config)?;
+        let provider = match &self.client {
+            Some(factory) => HttpProvider::with_client(factory(), config)?,
+            None => HttpProvider::new(config)?,
+        };
         self.create_with_provider(agent_id, provider, language, generate_title, title)
     }
 
@@ -158,15 +172,12 @@ impl DailyChat {
     }
 
     async fn execute(self, chat: Chat, run: TurnRun, prompt: Prompt) -> CoreResult<()> {
-        let history = self.harness.turns(&run.thread_id)?;
+        let history = self.harness.completed(&run.thread_id)?;
         let mut messages = vec![ProviderMessage::text(
             MessageRole::System,
             chat.language.reply_instruction(),
         )];
-        for turn in history
-            .iter()
-            .filter(|turn| turn.status == TurnStatus::Completed)
-        {
+        for turn in &history {
             let (user, assistant) = exchange(turn);
             if let Some(user) = user
                 && !assistant.trim().is_empty()
@@ -179,8 +190,8 @@ impl DailyChat {
         }
         messages.push(ProviderMessage {
             role: MessageRole::User,
-            text: prompt.text.clone(),
-            images: prompt.images.clone(),
+            text: Cow::Borrowed(&prompt.text),
+            images: Cow::Borrowed(&prompt.images),
         });
         let mut reply_text = String::new();
         let mut reasoning_bytes = 0;
@@ -221,7 +232,7 @@ impl DailyChat {
             () = run.cancelled() => return Err(cancelled()),
             result = stream => result?,
         }
-        if self.harness.thread(&run.thread_id)?.title.is_none() {
+        if self.harness.needs_title(&run.thread_id)? {
             let mut title = fallback_title(
                 chat.language,
                 &prompt.text,
@@ -256,9 +267,9 @@ impl DailyChat {
     }
 }
 
-fn exchange(turn: &Turn) -> (Option<ProviderMessage>, String) {
+fn exchange(turn: &Turn) -> (Option<ProviderMessage<'_>>, Cow<'_, str>) {
     let mut user = None;
-    let mut assistant = String::new();
+    let mut assistant = Cow::Borrowed("");
     for item in &turn.items {
         match item {
             TurnItem::Message {
@@ -269,8 +280,8 @@ fn exchange(turn: &Turn) -> (Option<ProviderMessage>, String) {
             } if user.is_none() => {
                 user = Some(ProviderMessage {
                     role: MessageRole::User,
-                    text: text.clone(),
-                    images: images.clone(),
+                    text: Cow::Borrowed(text),
+                    images: Cow::Borrowed(images),
                 })
             }
             TurnItem::Message {
@@ -278,10 +289,12 @@ fn exchange(turn: &Turn) -> (Option<ProviderMessage>, String) {
                 text,
                 ..
             } => {
-                if !assistant.is_empty() {
-                    assistant.push('\n');
+                if assistant.is_empty() {
+                    assistant = Cow::Borrowed(text);
+                } else {
+                    assistant.to_mut().push('\n');
+                    assistant.to_mut().push_str(text);
                 }
-                assistant.push_str(text);
             }
             _ => {}
         }
@@ -294,7 +307,7 @@ pub fn title_messages(
     user: &str,
     assistant: &str,
     image_count: usize,
-) -> [ProviderMessage; 2] {
+) -> [ProviderMessage<'static>; 2] {
     let instruction = match language {
         Language::English => {
             "Write a short title for the exchange. Use the user's language, then the assistant's language if there is no user text. Use English if unclear. Return only the title, without Markdown or quotes."

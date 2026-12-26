@@ -85,11 +85,11 @@ func TestV2QueueChargedUntilConsumed(t *testing.T) {
 			h.mu.Lock()
 			ok := queue.enqueue(outgoing{data: p})
 			h.mu.Unlock()
-			if !ok || p.charged != 4096 || cap(p.chunks[0]) != 4096 || budget.used != int64(i+1)*4096 {
+			if !ok || p.charged != 256 || cap(*p.chunks[0]) != 256 || budget.used != int64(i+1)*256 {
 				t.Fatalf("frame %d, %d bytes", i, budget.used)
 			}
 		}
-		if budget.reserve(1) {
+		if budget.reserve(limit - int64(frames)*256 + 1) {
 			t.Fatal("capacity returned early")
 		}
 		for range frames {
@@ -410,11 +410,53 @@ func TestV2GlobalBudgetLeavesV1Headroom(t *testing.T) {
 	}
 	control, err := readPacket(bytes.NewReader([]byte("allowlist_set")), maxMessage, layers)
 	check(t, err)
-	if budget.used != budget.limit {
+	if budget.used != 7*4096+256 {
 		t.Fatal("v1 packet not charged")
 	}
 	control.release()
 	if budget.used != 7*4096 {
 		t.Fatal("miscounted global budget")
+	}
+}
+
+func TestSmallPacketsBackpressureLeavesBarrierSlot(t *testing.T) {
+	size := dataSlots(256 << 10)
+	dst := &peer{ws: peerSocket{wait: time.Second}, queue: make(chan outgoing, size),
+		dataSlots: make(chan struct{}, size-1), stop: make(chan struct{})}
+	budget := &memoryBudget{limit: 256 << 10}
+	makePacket := func() *packet {
+		body, err := readPacket(bytes.NewReader(make([]byte, 128)), maxMessage, [3]*memoryBudget{budget})
+		check(t, err)
+		return body
+	}
+	for range size - 1 {
+		if !dst.enqueueData(makePacket()) {
+			t.Fatal("data rejected early")
+		}
+	}
+	small := makePacket()
+	done := make(chan bool, 1)
+	go func() { done <- dst.enqueueData(small) }()
+	select {
+	case <-done:
+		t.Fatal("reader did not wait for a queue slot")
+	case <-time.After(20 * time.Millisecond):
+	}
+	item := <-dst.queue
+	dst.dequeued(item)
+	item.data.release()
+	if !<-done {
+		t.Fatal("reader failed to resume")
+	}
+	if !dst.enqueue(outgoing{drained: make(chan struct{})}) {
+		t.Fatal("barrier rejected")
+	}
+	for range size - 1 {
+		item = <-dst.queue
+		dst.dequeued(item)
+		item.data.release()
+	}
+	if (<-dst.queue).drained == nil || budget.used != 0 {
+		t.Fatal("lost barrier or credit")
 	}
 }

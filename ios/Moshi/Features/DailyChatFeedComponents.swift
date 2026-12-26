@@ -59,7 +59,7 @@ private struct DailyChatUserBubble: View {
             VStack(alignment: .trailing, spacing: 2) {
                 VStack(alignment: .leading, spacing: 8) {
                     if !event.text.isEmpty {
-                        let canExpand = event.text.prefix(421).count > 420 || event.text.split(separator: "\n", maxSplits: 8).count > 8
+                        let canExpand = event.collapsesInDailyFeed
                         if canExpand && !expanded {
                             Text(verbatim: event.text)
                                 .lineLimit(6)
@@ -134,22 +134,27 @@ private struct DailyChatAssistantRow: View {
             }
             let label = modelLabel
             if !event.text.isEmpty || !label.isEmpty {
-                HStack(spacing: 4) {
-                    if !event.text.isEmpty {
-                        DailyChatCopyButton(text: event.text)
-                    }
-                    if !label.isEmpty {
-                        Text(label)
-                            .font(.caption2)
-                            .foregroundStyle(palette.secondary)
-                            .lineLimit(1)
-                    }
-                }
+                DailyChatAssistantFooter(text: event.text, model: label)
             }
         }
         .foregroundStyle(palette.ink)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, 8)
+    }
+}
+
+struct DailyChatAssistantFooter: View {
+    let text: String
+    let model: String
+    @Environment(\.moshiPalette) private var palette
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if !text.isEmpty { DailyChatCopyButton(text: text) }
+            if !model.isEmpty {
+                Text(model).font(.caption2).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
@@ -169,7 +174,7 @@ private struct DailyChatCopyButton: View {
             Image(systemName: copied ? "checkmark" : "doc.on.doc")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(copied ? palette.ok : palette.secondary)
-                .frame(width: 34, height: 32)
+                .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -295,8 +300,8 @@ private struct DailyChatWorkLogLabel: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: failed ? "exclamationmark.triangle" : systemImage)
-                .font(.system(size: 14))
-                .frame(width: 16)
+                .font(.subheadline)
+                .frame(minWidth: 16)
                 .accessibilityHidden(true)
             Group {
                 if pulsing {
@@ -311,12 +316,12 @@ private struct DailyChatWorkLogLabel: View {
                 }
             }
             .font(.footnote.weight(.medium))
-            .lineLimit(1)
+            .lineLimit(3)
             .truncationMode(.middle)
 
             if let expanded {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .rotationEffect(.degrees(expanded ? 90 : 0))
                     .accessibilityHidden(true)
             }
@@ -548,9 +553,9 @@ struct DailyChatEmptyConversationView: View {
             Button(action: onPickModel) {
                 HStack(spacing: 6) {
                     Text(modelLabel.isEmpty ? "选择模型" : modelLabel)
-                        .lineLimit(1)
+                        .lineLimit(2)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .accessibilityHidden(true)
                 }
                 .font(.footnote.weight(.medium))

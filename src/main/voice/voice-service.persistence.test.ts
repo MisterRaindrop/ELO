@@ -68,6 +68,54 @@ describe("committed discussion history", () => {
     ]);
   });
 
+  it("drafts only the edited discussion and keeps unrelated live records and receipt history intact", async () => {
+    const edited = await service.createOnce(undefined, "a".repeat(64));
+    const other = await service.createOnce(undefined, "b".repeat(64));
+    await service.appendMessage(other.id, message);
+    const { context, messages, queue } = other;
+    const add = { id: edited.id, text: "queued", backend: "codex", operationKey: "c".repeat(64) };
+    const clone = vi.spyOn(globalThis, "structuredClone");
+    try {
+      await service.addMobileQueue(add);
+      expect(clone).toHaveBeenCalledTimes(1);
+      expect(clone.mock.calls[0]![0]).toBe(edited);
+      expect(edited.queue?.[0]?.text).toBe("queued");
+      expect(other.context).toBe(context);
+      expect(other.messages).toBe(messages);
+      expect(other.queue).toBe(queue);
+    } finally { clone.mockRestore(); }
+    expect((await disk()).creationReceipts).toHaveLength(3);
+    const reopened = open();
+    expect((await reopened.createOnce(undefined, "b".repeat(64))).messages).toEqual([message]);
+    const writes = vi.mocked(rename).mock.calls.length;
+    await reopened.addMobileQueue(add);
+    expect(vi.mocked(rename).mock.calls.length).toBe(writes);
+  });
+
+  it("isolates in-place queue edits and their receipts across a failed rename and retry", async () => {
+    const active = await service.create();
+    const id = active.id;
+    await service.addMobileQueue({ id, text: "before", backend: "codex", operationKey: "c".repeat(64) });
+    const item = (await service.mobileQueue({ id })).items[0]!;
+    const edit = { id, itemId: item.id, revision: item.revision, action: "edit", text: "after", operationKey: "d".repeat(64) };
+    const old = await disk();
+    const held = await holdRename(true);
+    const failed = expect(service.updateMobileQueue(edit)).rejects.toThrow("Temporary rename failure");
+    await held.started;
+    expect(active.queue?.[0]?.text).toBe("before");
+    expect(await disk()).toEqual(old);
+    held.release();
+    await failed;
+    expect((await service.mobileQueue({ id })).items[0]).toEqual(item);
+    expect(await disk()).toEqual(old);
+    await service.updateMobileQueue(edit);
+    expect(active.queue?.[0]?.text).toBe("after");
+    const saved = await disk();
+    expect(saved.creationReceipts).toHaveLength(2);
+    await open().updateMobileQueue(edit);
+    expect(await disk()).toEqual(saved);
+  });
+
   it("keeps the old messages, draft and queue when a real disk write fails, then accepts the same message ID", async () => {
     const discussion = await service.create();
     const queue = [{ id: "queue-1", text: "next", createdAt: 1, status: "queued", settings: { backend: "codex", voice: "vivian", playback: "steady" } }];

@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use time::Date;
 
-use crate::{Error, Result};
+use crate::{Error, Result, module::run_blocking};
 
 use super::{KnowledgeModel, ModelPurpose, ModelRequest};
 
@@ -42,6 +42,7 @@ pub struct ModelBudgetSnapshot {
 
 /// Wrap a CLI fallback with the same atomic per-account, per-purpose daily budget
 /// as the Electron host. An API backend or a host that meters its own CLI needs no wrapper.
+#[derive(Clone)]
 pub struct BudgetedCliModel {
     model: Arc<dyn KnowledgeModel>,
     database: PathBuf,
@@ -140,21 +141,27 @@ impl BudgetedCliModel {
 #[async_trait]
 impl KnowledgeModel for BudgetedCliModel {
     async fn complete(&self, request: ModelRequest) -> Result<String> {
-        self.reserve(request.purpose)?;
+        let budget = self.clone();
+        run_blocking(move || budget.reserve(request.purpose)).await?;
         self.model.complete(request).await
     }
 
     async fn status(&self) -> Result<Value> {
         let mut status = self.model.status().await?;
-        let mut budgets = json!({});
-        for purpose in [
-            ModelPurpose::Summary,
-            ModelPurpose::Experience,
-            ModelPurpose::Skill,
-            ModelPurpose::Report,
-        ] {
-            budgets[purpose.as_str()] = json!(self.snapshot(purpose)?);
-        }
+        let budget = self.clone();
+        let budgets = run_blocking(move || {
+            let mut budgets = json!({});
+            for purpose in [
+                ModelPurpose::Summary,
+                ModelPurpose::Experience,
+                ModelPurpose::Skill,
+                ModelPurpose::Report,
+            ] {
+                budgets[purpose.as_str()] = json!(budget.snapshot(purpose)?);
+            }
+            Ok(budgets)
+        })
+        .await?;
         if status.is_object() {
             let mut fallback = status
                 .get("cliFallback")

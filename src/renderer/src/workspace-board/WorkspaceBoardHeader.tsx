@@ -1,3 +1,4 @@
+import { useFocusScope } from "../focus-scope";
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
 // Header toolbar for the Workspace Board: title, multi-select count, live search field, filter
 // popover (sleeping/main/detached/sort/project filter), and status column customization menu.
@@ -201,6 +202,14 @@ export function WorkspaceBoardHeader({
   const [appearanceStatusId, setAppearanceStatusId] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  useFocusScope(popoverRef, {
+    kind: "popover", enabled: Boolean(openMenu), initialFocus: "first", focusKey: openMenu ?? undefined,
+    onEscape: () => {
+      if (appearanceStatusId) setAppearanceStatusId(null);
+      else setOpenMenu(null);
+    },
+  });
 
   useEffect(() => {
     if (!openMenu) return;
@@ -213,22 +222,13 @@ export function WorkspaceBoardHeader({
         setAppearanceStatusId(null);
       }
     };
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape" && !event.isComposing) {
-        event.stopPropagation();
-        if (appearanceStatusId) setAppearanceStatusId(null);
-        else setOpenMenu(null);
-      }
-    };
     window.addEventListener("pointerdown", handlePointerDown, true);
     window.addEventListener("mousedown", handlePointerDown, true);
-    document.addEventListener("keydown", handleKeyDown, true);
     return () => {
       window.removeEventListener("pointerdown", handlePointerDown, true);
       window.removeEventListener("mousedown", handlePointerDown, true);
-      document.removeEventListener("keydown", handleKeyDown, true);
     };
-  }, [appearanceStatusId, openMenu]);
+  }, [openMenu]);
 
   const activeFilterCount = (filters?.hideSleeping ? 1 : 0)
     + (filters?.hideMainCheckout ? 1 : 0)
@@ -347,7 +347,7 @@ export function WorkspaceBoardHeader({
             ) : null}
           </button>
           {openMenu === "filter" ? (
-            <div className="wb-popover wb-popover--filter" role="dialog" aria-label={t.filter}>
+            <div ref={popoverRef} className="wb-popover wb-popover--filter" role="dialog" aria-label={t.filter}>
               <div className="wb-popover__section">
                 <div className="wb-popover__label">{t.sortLabel}</div>
                 <div className="wb-sort-pills" role="radiogroup" aria-label={t.sortLabel}>
@@ -457,7 +457,7 @@ export function WorkspaceBoardHeader({
             <GearIcon size={15} />
           </button>
           {openMenu === "settings" ? (
-            <div className="wb-popover wb-popover--settings" role="dialog" aria-label={t.boardSettings}>
+            <div ref={popoverRef} className="wb-popover wb-popover--settings" role="dialog" aria-label={t.boardSettings}>
               <div className="wb-popover__section wb-display-switches">
                 <div className="wb-popover__label">{t.display}</div>
                 <label className="wb-switch-row">

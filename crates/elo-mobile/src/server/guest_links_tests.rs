@@ -562,7 +562,8 @@ async fn guest_link_expires_at_exactly_24_hours() {
 #[tokio::test]
 async fn write_receipts_evict_oldest_completed_instead_of_failing_at_cap() {
     let server = TestServer::start().await;
-    let device = server.state.0.auth.active_devices().unwrap().into_iter().next().unwrap();
+    let devices = server.state.0.auth.active_devices().unwrap();
+    let device = devices.iter().next().unwrap().clone();
     for i in 0..(MAX_RECEIPTS + 5) {
         let req_id = format!("req-{i}");
         let mut fp = [0u8; 32];

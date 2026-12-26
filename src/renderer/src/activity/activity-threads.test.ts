@@ -1,3 +1,5 @@
+import { createSessionThreadSelector } from "./session-threads";
+import { withTerminalActivity } from "../../../shared/session-turn-state";
 import { describe, expect, it } from "vitest";
 import type { HostSnapshot, SessionRecord } from "../../../shared/contracts";
 import type { NeedsYouRow } from "../../../shared/needs-you";
@@ -532,4 +534,31 @@ describe("waitingKind classification", () => {
     expect(byKey.get("bot:b-item")?.waitingKind).toBe("generic");
     expect(byKey.get("access:acc-1")?.waitingKind).toBe("approval");
   });
+});
+
+it("incrementally projects session events with the same duplicate titles and tie order as the complete inbox", () => {
+  const catalog = sources({ hosts: [host("h1", "Mac", [
+    session("a", { displayName: "same" }), session("b", { displayName: "same", agentType: "codex" }),
+    hooked("c", "working", 1, "Start"),
+  ])] });
+  const select = createSessionThreadSelector(catalog);
+  const verify = (inputs: Parameters<typeof select>[0]) => {
+    const actual = select(inputs);
+    const full = buildActivityThreads({
+      ...catalog, ...inputs, hosts: catalog.hosts.map(h => ({
+        ...h, sessions: h.sessions.map(s => withTerminalActivity(withTerminalActivity(s, inputs.runtimes[s.id]), inputs.reported?.[s.id])),
+      })),
+    });
+    expect(actual).toEqual(full);
+    return actual.find(t => t.key === "session:c");
+  };
+  const idle = { marks: noActivityMarks, unreadCompleted: new Set<string>(), runtimes: {} };
+  const stable = verify(idle);
+  expect(stable).toBeDefined();
+  expect(verify({ ...idle, runtimes: { a: "working" } })).toBe(stable);
+  const done = { ...idle, runtimes: { a: "completed" as const }, completions: { a: 123 }, unreadCompleted: new Set(["a"]) };
+  expect(verify(done)).toBe(stable);
+  expect(verify({ ...done, marks: marks({ reads: { "session:a": "t:123" } }) })).toBe(stable);
+  expect(verify({ ...done, reported: { a: "working" }, notes: { b: { bellAt: 900, bell: true } } })).toBe(stable);
+  expect(verify(idle)).toBe(stable);
 });

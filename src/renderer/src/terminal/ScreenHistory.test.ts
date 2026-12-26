@@ -23,6 +23,49 @@ describe("ScreenHistory", () => {
     expect(history.text).toBe("fixed header line here\nfixed body line here\ncomplete");
   });
 
+  it("preserves the last unique row when a long passive scroll overlaps only separators", () => {
+    const history = new ScreenHistory();
+    const separator = "----------------";
+    const previous = [
+      ...Array<string>(3).fill(separator),
+      ...Array.from({ length: 10 }, (_, i) => `old-content-${i}`),
+      ...Array<string>(11).fill(separator),
+    ];
+    const next = Array.from({ length: 13 }, (_, i) => `new-content-${i}`);
+    history.recordTrimmed(previous);
+    history.recordTrimmed([...previous.slice(13), ...next]);
+    expect(history.currentPageStart).toBe(13);
+    expect(history.text.split("\n")).toEqual([...previous, ...next]);
+    expect(history.hasGaps).toBe(false);
+  });
+
+  it("archives tied displacements with a gap instead of overwriting either page", () => {
+    const history = new ScreenHistory();
+    const a = "repeated line A", b = "repeated line B";
+    history.record([a, b, a, b, a]);
+    history.record([b, a, b, a, b]);
+    expect(history.hasGaps).toBe(true);
+    expect(history.text.split("\n").slice(0, 5)).toEqual([a, b, a, b, a]);
+    expect(history.text.split("\n").slice(-5)).toEqual([b, a, b, a, b]);
+  });
+
+  it("keeps repeated separators stable on a hot redraw and follows an explicit page turn", () => {
+    const history = new ScreenHistory();
+    const rows = Array<string>(60).fill("----------------");
+    rows[59] = "progress 0";
+    history.recordTrimmed(rows);
+    for (let frame = 1; frame <= 60; frame++) {
+      rows[59] = `progress ${frame}`;
+      history.recordTrimmed(rows);
+    }
+    expect(history.lineCount).toBe(60);
+    expect(history.text.split("\n").at(-1)).toBe("progress 60");
+    history.expectMovement("down");
+    history.record([...rows.slice(9), ...Array.from({ length: 9 }, (_, i) => `next page ${i}`)]);
+    expect(history.currentPageStart).toBe(9);
+    expect(history.selectedText(59, 0, 60, 11)).toBe("progress 60\nnext page 0");
+  });
+
   it("marks discontinuities instead of fabricating missing content", () => {
     const history = new ScreenHistory();
     history.record(["first old line here", "second old line here"]);

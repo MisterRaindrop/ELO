@@ -110,37 +110,48 @@ import MoshiCore
         await store.macClient?.setPreferredRoute(preferred)
     }
 
-    private func switchWorkspace(to client: MacClient, in store: WorkspaceStore) throws {
+    private func switchWorkspace(to client: MacClient, in store: WorkspaceStore) async throws {
         // Routes can be edited for inactive nodes. Carry the entire live map
         // across a switch so an old cache cannot undo a reset to Auto.
         let paths = store.preferences.preferredConnectionPathsByNodeID
-        try store.connect(to: client)
+        try await store.connect(to: client)
         store.preferences.preferredConnectionPathsByNodeID = paths
     }
 
     /// Called once when the app enters foreground to restore the catalog, query live relay presence,
     /// and apply `NodeSelectionPolicy.selectForStartup(onlineIDs:)` so an offline Mac never blocks access.
     func restoreOnStartup(store: WorkspaceStore) async {
+        let generation = store.connectionGeneration
         await reloadCatalog()
-        guard let currentCatalog = catalog else { return }
+        guard !Task.isCancelled, generation == store.connectionGeneration, let currentCatalog = catalog else { return }
         let shouldRestore = !startupRestored
-        startupRestored = true
+        // A warm resume must never reselect (or persist) a different active node.
+        if !shouldRestore {
+            if let account = currentCatalog.account, !discovery.connected,
+               let hosts = try? await NodeCatalogStore.shared.fetchLiveHosts(),
+               !Task.isCancelled, store.connectionGeneration == generation, account == catalog?.account, !discovery.connected {
+                discovery.apply(.hostsSnapshot(hosts, snapshotSeq: 0))
+            }
+            return
+        }
 
         if currentCatalog.account != nil {
             let macReachable = store.isRemote && !store.isUplink && store.connectionError == nil && store.lastSyncedAt != nil
             if let (selected, hosts) = try? await NodeCatalogStore.shared.discoverAndSelectForStartup(macOnline: macReachable) {
+                guard !Task.isCancelled, generation == store.connectionGeneration, catalog?.account == selected.account else { return }
                 catalog = selected
-                discovery.apply(.hostsSnapshot(hosts, snapshotSeq: 0))
-                if shouldRestore, let target = selected.activeNode {
+                if !discovery.connected { discovery.apply(.hostsSnapshot(hosts, snapshotSeq: 0)) }
+                if let target = selected.activeNode {
                     await applyStartupTarget(target, from: selected, store: store)
                 }
-            } else if shouldRestore, let active = currentCatalog.activeNode {
+            } else if !Task.isCancelled, generation == store.connectionGeneration, let active = currentCatalog.activeNode {
                 await applyStartupTarget(active, from: currentCatalog, store: store)
             }
             triggerSilentRosterRefresh()
-        } else if shouldRestore, let active = currentCatalog.activeNode {
+        } else if let active = currentCatalog.activeNode {
             await applyStartupTarget(active, from: currentCatalog, store: store)
         }
+        if !Task.isCancelled { startupRestored = true }
     }
 
     private func applyStartupTarget(_ target: PairedNode, from catalog: NodeCatalog, store: WorkspaceStore) async {
@@ -148,7 +159,7 @@ import MoshiCore
             if case .mac = target.endpoint, store.isRemote { return }
             guard let client = try? catalog.makeClient(for: target.id) else { return }
             // On first launch restore the selected workspace's own saved routes.
-            try? store.connect(to: client)
+            try? await store.connect(to: client)
         }
         await applyPreferredRoute(for: target.id, in: store)
     }
@@ -160,6 +171,7 @@ import MoshiCore
             discovery = SpaceDiscoverySnapshot()
             return
         }
+        defer { if catalog?.account == account { discovery.connected = false } }
         var backoff = 1
         while !Task.isCancelled {
             guard let currentAccount = catalog?.account, currentAccount == account else { return }
@@ -252,7 +264,7 @@ import MoshiCore
             if let hosts = try? await NodeCatalogStore.shared.fetchLiveHosts() {
                 discovery.apply(.hostsSnapshot(hosts, snapshotSeq: 0))
             }
-            reconcileActiveUplinkClient(updated: updated, store: store)
+            await reconcileActiveUplinkClient(updated: updated, store: store)
         } catch {
             lastSwitchError = error.localizedDescription
         }
@@ -271,16 +283,16 @@ import MoshiCore
     private func refreshRosterQuietly(store: WorkspaceStore) async {
         if let updated = try? await NodeCatalogStore.shared.refreshRoster() {
             catalog = updated
-            reconcileActiveUplinkClient(updated: updated, store: store)
+            await reconcileActiveUplinkClient(updated: updated, store: store)
         }
     }
 
-    private func reconcileActiveUplinkClient(updated: NodeCatalog, store: WorkspaceStore) {
+    private func reconcileActiveUplinkClient(updated: NodeCatalog, store: WorkspaceStore) async {
         guard !isUnpairing, store.macClient?.isUplink == true else { return }
         if let active = updated.activeNode, let nextClient = try? updated.makeClient(for: active.id) {
             if store.macClient?.credentials.fingerprint != nextClient.credentials.fingerprint ||
                 store.macClient?.credentials.deviceID != nextClient.credentials.deviceID {
-                try? switchWorkspace(to: nextClient, in: store)
+                try? await switchWorkspace(to: nextClient, in: store)
                 Task {
                     guard store.macClient === nextClient else { return }
                     await applyPreferredRoute(for: active.id, in: store)
@@ -316,7 +328,7 @@ import MoshiCore
             }
             let activated = try await NodeCatalogStore.shared.activate(node.id)
             catalog = activated
-            try switchWorkspace(to: candidate, in: store)
+            try await switchWorkspace(to: candidate, in: store)
             await applyPreferredRoute(for: node.id, in: store)
             await store.refreshRemote()
             autoSwitchedNotice = notice
@@ -353,8 +365,8 @@ import MoshiCore
         switch node.endpoint {
         case .mac:
             // disconnect() deliberately skips legacy credentials on an uplink client.
-            if store.isUplink { try MacCredentials.remove() }
-            try store.disconnect()
+            if store.isUplink { try await MacCredentials.shared.remove() }
+            try await store.disconnect()
             macSpaceStatus = nil
             await reloadCatalog()
             next = NodeSelectionPolicy.select(
@@ -392,7 +404,7 @@ import MoshiCore
                 selected = try await NodeCatalogStore.shared.activate(next.id)
                 catalog = selected
             }
-            try switchWorkspace(to: selected.makeClient(for: next.id), in: store)
+            try await switchWorkspace(to: selected.makeClient(for: next.id), in: store)
         }
         await applyPreferredRoute(for: next.id, in: store)
         await store.refreshRemote()

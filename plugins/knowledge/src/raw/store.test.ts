@@ -4,7 +4,7 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RawStore } from "./store";
 
 let root: string;
@@ -149,6 +149,78 @@ it("counts recoverable and evicted summary backlog and protects recent pending s
     expect(store.evictionCandidates(2).map((row) => row.id)).toEqual(["old", "done", "exhausted", "recent"]);
     store.resetSummaryFailures(2);
     expect(store.sessionsNeedingSummary({ limit: 1 })[0]).toMatchObject({ id: "exhausted", summary_failures: 0 });
+  } finally {
+    store.close();
+  }
+});
+
+it("uses one indexed list query for 200 previews and three queries for full host-scoped summaries", () => {
+  const store = new RawStore(file);
+  try {
+    store.db.exec(`
+      WITH RECURSIVE input(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM input WHERE x < 200)
+      INSERT INTO sessions (id, host_id, agent, agent_session_id, raw_path, cwd, record_count, last_activity)
+      SELECT printf('s%d', x), 'local', 'claude', printf('a%d', x), 'raw.gz', '/project', x != 200, x FROM input;
+      INSERT INTO summaries(session_id, title, did, outcome, problems, key_commands, created_at)
+      VALUES ('s200', 'summary', '["done"]', 'success', '[]', '["make"]', 200);
+      INSERT INTO documents (id, session_id, source_host_id, name, rel_path, size, created_at, updated_at) VALUES
+        ('b', 's200', 'local', 'B', 'b.md', 20, 1, 1),
+        ('a', 's200', NULL, 'A', 'a.md', 20, 1, 1),
+        ('other', 's200', 'remote', 'other', 'other.md', 20, 1, 1);
+    `);
+    const calls = vi.spyOn(store, "prepare");
+    const previews = store.listSessionPreviews({ limit: 200 });
+    expect(calls).toHaveBeenCalledTimes(1);
+    expect(previews).toHaveLength(200);
+    expect(previews[0]).toMatchObject({ id: "s200", title: "summary", outcome: "success", documents: [] });
+    expect(previews[0].did).toBeUndefined();
+    expect(previews[1]).toMatchObject({ id: "s199", title: "a199" });
+    const plan = (sql: string, ...args: (string | number)[]) =>
+      store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map((row) => row.detail).join(" ");
+    const globalPlan = plan(calls.mock.calls[0][0], 200);
+    expect(globalPlan).toContain("sessions_activity");
+    expect(globalPlan).not.toContain("TEMP B-TREE");
+    calls.mockClear();
+    const filter = { limit: 200, hostId: "local" };
+    const full = store.toSummaries(store.listSessionRows(filter), (path) => "/docs/" + path, filter.hostId);
+    expect(calls).toHaveBeenCalledTimes(3);
+    expect(plan(calls.mock.calls[0][0], "local", 200)).toContain("sessions_host_activity");
+    expect(full.map((summary) => summary.id)).toEqual(previews.map((summary) => summary.id));
+    expect(full[0]).toMatchObject({ did: ["done"], keyCommands: ["make"], documents: [{ path: "/docs/a.md" }, { path: "/docs/b.md" }] });
+    expect(store.listSessionPreviews({ hostId: "remote" })).toEqual([]);
+    expect(store.listSessionPreviews({ project: "/project", from: 199, to: 199 })).toEqual([previews[1]]);
+  } finally {
+    store.close();
+  }
+});
+
+it("maps old FTS documents by rowid and replaces only the requested summary", () => {
+  const first = new RawStore(file);
+  first.db.exec(`
+    ALTER TABLE summaries DROP COLUMN fts_rowid;
+    INSERT INTO sessions (id, host_id, agent, agent_session_id, raw_path) VALUES
+      ('s1', 'local', 'claude', 's1', 'a.gz'), ('s2', 'local', 'claude', 's2', 'b.gz');
+    INSERT INTO summaries (session_id, title, did, outcome, problems, key_commands, created_at)
+    VALUES ('s1', 'old', '[]', 'success', '[]', '[]', 1), ('s2', 'other', '[]', 'success', '[]', '[]', 1);
+    INSERT INTO summaries_fts(rowid, session_id, text) VALUES (42, 's1', 'obsolete'), (43, 's2', 'untouched');
+  `);
+  first.close();
+  const store = new RawStore(file);
+  try {
+    expect(store.db.prepare("SELECT fts_rowid FROM summaries WHERE session_id = 's1'").get()?.fts_rowid).toBe(42);
+    const calls = vi.spyOn(store, "prepare");
+    const summary = { ...store.getSummary("s1")!, title: "new" };
+    store.transaction(() => store.saveSummary(summary, "replacement"));
+    expect(calls.mock.calls.map(([sql]) => sql)).not.toContain("DELETE FROM summaries_fts WHERE session_id = ?");
+    expect(store.searchSummaries("obsolete", {})).toEqual([]);
+    expect(store.searchSummaries("replacement", {})).toMatchObject([{ session_id: "s1" }]);
+    expect(store.searchSummaries("untouched", {})).toMatchObject([{ session_id: "s2" }]);
+    // Older writers can reassign FTS rowids during a downgrade.
+    store.db.exec("UPDATE summaries SET fts_rowid = 43 WHERE session_id = 's1'");
+    store.transaction(() => store.saveSummary(summary, "latest"));
+    expect(store.searchSummaries("replacement", {})).toEqual([]);
+    expect(store.searchSummaries("untouched", {})).toHaveLength(1);
+    expect(store.searchSummaries("latest", {})).toHaveLength(1);
   } finally {
     store.close();
   }

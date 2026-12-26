@@ -352,3 +352,80 @@ import XCTest
         XCTAssertTrue(app.staticTexts["terminalHeading"].isHittable)
     }
 }
+
+extension MoshiUITests {
+    func testWorkDrawerInteractivePanAndWorldSwitch() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        // Launch isolated preview directly. The compact shell has no legacy tab bar.
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--reset-preview", "--isolated-drafts", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let workMenu = app.buttons["workHome.menu"]
+        let chatMenu = app.buttons["chatHome.menu"]
+        let work = app.buttons["drawer.world.work"]
+        let chat = app.buttons["drawer.world.chat"]
+        XCTAssertTrue(workMenu.waitForExistence(timeout: 10))
+
+        func point(_ x: CGFloat) -> XCUICoordinate {
+            // Use the clear area below the preview rows for the non-edge control drag.
+            app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.74))
+        }
+        func drag(from: CGFloat, to: CGFloat) {
+            point(from).press(forDuration: 0.06, thenDragTo: point(to), withVelocity: .slow, thenHoldForDuration: 0.12)
+        }
+        func tapCenter(_ button: XCUIElement) {
+            let frame = button.frame
+            XCTAssertTrue(app.frame.contains(frame))
+            app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        }
+        // The panel remains mounted to preserve its scroll position. Verify
+        // hit testing on both sides of each transition, not tree membership.
+        XCTAssertFalse(chat.exists && chat.isHittable)
+        drag(from: 0.28, to: 0.84)
+        XCTAssertTrue(workMenu.exists)
+        XCTAssertFalse(chat.exists && chat.isHittable)
+        drag(from: 0.035, to: 0.76)
+        waitUntil(timeout: 5) { chat.exists && chat.isHittable }
+        XCTAssertTrue(app.buttons["drawer.work.home"].isHittable)
+        chat.tap()
+        XCTAssertTrue(app.buttons["drawer.chat.newChat"].waitForExistence(timeout: 5))
+        drag(from: 0.68, to: 0.04)
+        waitUntil(timeout: 5) { chatMenu.exists && (!chat.exists || !chat.isHittable) }
+        tapCenter(chatMenu)
+        waitUntil(timeout: 5) { work.exists && work.isHittable }
+        work.tap()
+        XCTAssertTrue(app.buttons["drawer.work.home"].waitForExistence(timeout: 5))
+        point(0.975).tap()
+        waitUntil(timeout: 5) { workMenu.exists && (!work.exists || !work.isHittable) }
+        let session = app.buttons["workHome.row.session:build-package"]
+        XCTAssertTrue(session.waitForExistence(timeout: 5))
+        tapCenter(session)
+        XCTAssertTrue(app.staticTexts["terminalHeading"].waitForExistence(timeout: 5))
+    }
+}
+
+extension MoshiUITests {
+    func testVoiceShortcutOpensRecorderAndPromptStaysInDraft() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--reset-preview", "--isolated-drafts", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        #if DEBUG
+        let scheme = "moshi-dev"
+        #else
+        let scheme = "moshi"
+        #endif
+        app.open(try XCTUnwrap(URL(string: "\(scheme)://voice")))
+        let hold = app.descendants(matching: .any)["voice.hold"]
+        XCTAssertTrue(hold.waitForExistence(timeout: 10))
+        app.buttons["关闭语音输入"].tap()
+        XCTAssertTrue(hold.waitForNonExistence(timeout: 5))
+        app.open(try XCTUnwrap(URL(string: "\(scheme)://chat?prompt=Review%20this")))
+        let field = app.descendants(matching: .any)["composer.input"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        let filled = expectation(for: NSPredicate(format: "value == %@", "Review this"), evaluatedWith: field)
+        wait(for: [filled], timeout: 5)
+        XCTAssertFalse(hold.exists)
+    }
+}

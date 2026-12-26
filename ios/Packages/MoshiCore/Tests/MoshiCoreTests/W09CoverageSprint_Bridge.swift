@@ -196,7 +196,7 @@ import Testing
         let response = try scriptedHTTPResponse(body: JSONEncoder().encode(snapshot))
         let connection = TestPinnedConnection(.scripted([response] + replies))
         let store = WorkspaceStore()
-        try store.connect(to: scriptedMacClient(using: connection), persistence: MemoryStore())
+        try await store.connect(to: scriptedMacClient(using: connection), persistence: MemoryStore())
         await store.refreshRemote()
         try #require(store.lastSyncedAt != nil)
         return (store, connection)
@@ -210,7 +210,7 @@ import Testing
     }
 
     private final class MemoryStore: WorkspacePersistence {
-        func load() throws -> WorkspaceDocument? { nil }
-        func save(_ document: WorkspaceDocument) throws {}
+        func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { nil }
+        func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {}
     }
 }

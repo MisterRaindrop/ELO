@@ -57,6 +57,12 @@ class InMemoryAutopilotStore implements AutopilotStorePort {
   getProject(projectId: string): AutopilotProject | undefined {
     return this.projects.get(projectId);
   }
+  listQueuedRunIds(limit: number, blocked: readonly string[]): string[] {
+    return this.listRuns().filter((r) => r.state === "queued" && !blocked.includes(r.id))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(0, limit).map((r) => r.id);
+  }
+  listDirectLockCandidates() { return this.listRuns(); }
+  listRecoverableRuns() { return this.listRuns(); }
   listRuns(): AutopilotRun[] {
     return [...this.runs.values()];
   }

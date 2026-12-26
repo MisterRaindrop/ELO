@@ -42,6 +42,16 @@ export async function readPaneStates(runner: RemoteCommandRunner, host: HostReco
   return parsePaneStates(result.stdout);
 }
 
+/** Preserve agent selection across windows of a named session, but never enumerate other sessions. */
+export async function readInputPane(runner: RemoteCommandRunner, host: HostRecord, target: string): Promise<PaneHookState | undefined> {
+  const direct = isTmuxPaneId(target);
+  const command = direct ? 'display-message -p -t "$1"' : 'list-panes -s -t "$1" -F';
+  const selector = direct ? target : "=" + target.replace(/:\d+(?:\.\d+)?$/u, "");
+  const script = `${remotePathPreamble}; printf '%s\\n' '${BEGIN}'; tmux ${command} '${FORMAT}' 2>/dev/null || true; printf '%s\\n' '${END}'`;
+  const result = await runner.run(host, ["sh", "-c", script, "moshi-input-pane", selector], { retryableRead: true });
+  return paneForTarget(parsePaneStates(result.stdout), target);
+}
+
 export function parsePaneStates(stdout: string): PaneHookState[] {
   const v2 = stdout.includes(BEGIN);
   const [beginMarker, endMarker] = v2 ? [BEGIN, END] : [BEGIN_V1, END_V1];

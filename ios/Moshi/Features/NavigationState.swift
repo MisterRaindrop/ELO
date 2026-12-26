@@ -40,10 +40,67 @@ enum PrimaryRoute: Hashable {
 }
 
 @Observable @MainActor final class NavigationCoordinator {
+    let compact: Bool
+    init(compact: Bool = UIDevice.current.userInterfaceIdiom != .pad) {
+        self.compact = compact
+    }
+
     var world: AppWorld = .work
+    var shareImportGeneration = 0
+
+    enum ComposerIntent: Equatable {
+        case beginVoice
+        case text(String)
+
+        func appending(to draft: String) -> String {
+            guard case let .text(text) = self, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return draft }
+            return draft.isEmpty ? text : draft + "\n" + text
+        }
+    }
+
+    private struct ComposerRequest {
+        let scope: ConversationScope
+        let intent: ComposerIntent
+        let generation: UUID
+    }
+    private var composerRequest: ComposerRequest?
+    private(set) var composerRequestID = UUID()
+
+    func openComposer(_ chatID: String?, intent: ComposerIntent?, store: WorkspaceStore) {
+        if compact { openDailyChat(chatID) }
+        else {
+            dismissOverlays()
+            if selectedTab != .chat || chatPath.last != .dailyChat(chatID: chatID) {
+                push(.dailyChat(chatID: chatID))
+            }
+        }
+        composerRequest = intent.map {
+            ComposerRequest(scope: store.dailyScope(chatID), intent: $0, generation: store.connectionGeneration)
+        }
+        composerRequestID = UUID()
+    }
+
+    func takeComposerIntent(for scope: ConversationScope, store: WorkspaceStore) -> ComposerIntent? {
+        guard let request = composerRequest else { return nil }
+        guard request.generation == store.connectionGeneration else { composerRequest = nil; return nil }
+        guard request.scope == scope, selectedTab == .chat else { return nil }
+        composerRequest = nil
+        return request.intent
+    }
+
+    /// A create receipt belongs to one particular blank iPad page. A user may
+    /// already have popped it and opened a different blank page in the meantime.
+    func createdDailyChat(_ id: String, replacing pathID: UUID) {
+        guard !compact, chatPathID == pathID, chatPath.last == .dailyChat(chatID: nil) else { return }
+        chatPath[chatPath.count - 1] = .dailyChat(chatID: id)
+        activeDailyChatID = id
+    }
+
     var workRootPage: WorkRootPage = .home
     /// A nil ID shows the blank Chat home.
-    var activeDailyChatID: String? = nil
+    var activeDailyChatID: String? {
+        didSet { if oldValue != activeDailyChatID { composerRequest = nil } }
+    }
 
     var showFullSearch = false
     var showFullSettings = false
@@ -53,9 +110,19 @@ enum PrimaryRoute: Hashable {
     var newWorkPrefill: SessionCreationPrefill? = nil
     var showNewBot = false
 
-    var selectedTab: AppTab = .feed
+    var selectedTab: AppTab = .feed {
+        didSet { if selectedTab != .chat { composerRequest = nil } }
+    }
     var feedPath: [PrimaryRoute] = []
-    var chatPath: [PrimaryRoute] = []
+    private(set) var chatPathID = UUID()
+    var chatPath: [PrimaryRoute] = [] {
+        didSet {
+            if oldValue != chatPath {
+                chatPathID = UUID()
+                composerRequest = nil
+            }
+        }
+    }
     var botPath: [PrimaryRoute] = []
     var systemPath: [SystemRoute] = []
     var drawerOpen = false
@@ -100,7 +167,28 @@ enum PrimaryRoute: Hashable {
         }
     }
 
+    /// Clear only destinations belonging to the previous workspace. The
+    /// app-level notification and Uplink requests are resolved separately.
+    func workspaceChanged(to generation: UUID) {
+        feedPath = []
+        botPath = []
+        if composerRequest?.generation != generation {
+            composerRequest = nil
+            activeDailyChatID = nil
+            chatPath = []
+        }
+        soloHostID = nil
+        homeQuery = ""
+        newWorkPrefill = nil
+        showNewWork = false
+        showNewBot = false
+        showFullSearch = false
+        showQuotaSheet = false
+        drawerOpen = false
+    }
+
     func switchWorld(_ next: AppWorld, keepDrawer: Bool = true) {
+        composerRequest = nil
         // Reselecting a world pops only its own navigation stack.
         if world == next {
             switch next {
@@ -142,6 +230,8 @@ enum PrimaryRoute: Hashable {
             feedPath = []
             selectedTab = .feed
         case .bots:
+            homeShowsBoard = false
+            selectedTab = .bot
             botPath = []
         }
     }
@@ -193,17 +283,21 @@ enum PrimaryRoute: Hashable {
     }
 
     func openDailyChat(_ id: String?) {
+        composerRequest = nil
         world = .chat
         activeDailyChatID = id
         chatPath = []
         selectedTab = .chat
         drawerOpen = false
-        closeFullSearch()
+        dismissOverlays()
     }
 
     func openBotConversation(_ conversationID: String) {
         world = .work
         workRootPage = .bots
+        homeShowsBoard = false
+        selectedTab = .bot
+        dismissOverlays()
         botPath = [.chat(conversationID: conversationID)]
         showNewBot = false
         closeFullSearch()
@@ -213,29 +307,46 @@ enum PrimaryRoute: Hashable {
     func selectTab(_ tab: AppTab) {
         drawerOpen = false
         selectedTab = tab
+        guard compact else { return }
+        switch tab {
+        case .feed: showWorkStack()
+        case .chat: openDailyChat(nil)
+        case .bot: openBotsList()
+        case .system: openFullSettings(initialRoute: systemPath.last)
+        }
+    }
+
+    private func showWorkStack() {
+        world = .work
+        selectedTab = .feed
+        if workRootPage == .bots {
+            workRootPage = .home
+            homeShowsBoard = false
+        }
+        drawerOpen = false
+        dismissOverlays()
     }
 
     func push(_ route: PrimaryRoute) {
         drawerOpen = false
-        if case .dailyChat(let id) = route {
-            world = .chat
-            activeDailyChatID = id
-            selectedTab = .chat
-            chatPath.append(route)
-            return
-        }
-        switch selectedTab {
-        case .bot:
-            if case .chat = route {
-                botPath.append(route)
-            } else {
-                selectedTab = .feed
-                feedPath.append(route)
+        switch route {
+        case .dailyChat(let id):
+            if compact { openDailyChat(id) }
+            else {
+                world = .chat
+                activeDailyChatID = id
+                selectedTab = .chat
+                chatPath.append(route)
             }
-        case .system, .chat:
-            selectedTab = .feed
-            feedPath.append(route)
-        case .feed:
+        case .chat:
+            world = .work
+            workRootPage = .bots
+            homeShowsBoard = false
+            selectedTab = .bot
+            dismissOverlays()
+            botPath.append(route)
+        default:
+            showWorkStack()
             feedPath.append(route)
         }
     }
@@ -283,13 +394,13 @@ enum PrimaryRoute: Hashable {
     func moveHosts(visibleHostIDs: [String], from source: IndexSet, to destination: Int, store: WorkspaceStore) {
         var reordered = visibleHostIDs
         reordered.move(fromOffsets: source, toOffset: destination)
-        let existing = store.preferences.hostOrder ?? store.snapshot.hosts.map(\.id)
+        let existing = store.preferences.hostOrder ?? store.hosts.map(\.id)
         let merged = mergedOrder(reordered, existing: existing)
         if merged != existing { store.preferences.hostOrder = merged }
     }
 
     func moveHost(_ hostID: String, relativeTo targetID: String, placeAfter: Bool, visibleHostIDs: [String], store: WorkspaceStore) {
-        let existing = store.preferences.hostOrder ?? store.snapshot.hosts.map(\.id)
+        let existing = store.preferences.hostOrder ?? store.hosts.map(\.id)
         if let order = movedOrder(visibleHostIDs, existing: existing, id: hostID, target: targetID, after: placeAfter), order != existing {
             store.preferences.hostOrder = order
         }
@@ -339,6 +450,7 @@ enum PrimaryRoute: Hashable {
 
     func searchDestination(for hit: GlobalSearchHit, topology: WorkspaceTopology) -> PrimaryRoute? {
         if let id = hit.sessionId, let item = topology.sessionsByID[id] {
+            guard hit.hostId == nil || hit.hostId == item.session.hostID else { return nil }
             if hit.messageId == nil, !item.isOpenable { return .sessionDetail(sessionID: id) }
             let siblings = topology.siblings(for: id).map(\.id)
             return .terminal(sessionID: id, siblingIDs: siblings.isEmpty ? [id] : siblings, messageID: hit.messageId)
@@ -360,6 +472,19 @@ enum PrimaryRoute: Hashable {
         push(.sessionDetail(sessionID: sessionID))
     }
 
+    /// A cached row can still be visible during a refresh. Resolve again by
+    /// connection and host before opening, even when the session ID was reused.
+    func openProjectedSession(_ id: String, hostID: String, connection: UUID, store: WorkspaceStore) {
+        guard connection == store.connectionGeneration, store.session(id)?.hostID == hostID else { return }
+        let topology = store.topology
+        guard let resolved = topology.sessionsByID[id] else { return }
+        if resolved.column == .failed || resolved.column == .unavailable {
+            openSessionDetail(id)
+        } else {
+            openSession(resolved, topology: topology)
+        }
+    }
+
     func openSession(_ resolved: ResolvedSession, topology: WorkspaceTopology) {
         world = .work
         push(route(for: resolved, topology: topology))
@@ -376,25 +501,24 @@ enum PrimaryRoute: Hashable {
 
     /// Leaves whatever is open and shows one server's sessions.
     func showServer(_ hostID: String) {
-        drawerOpen = false
-        selectedTab = .feed
+        showWorkStack()
         feedPath = [.server(hostID: hostID)]
     }
 
     func effectiveHostIDs(store: WorkspaceStore) -> Set<String>? {
-        guard soloHostID != nil || store.preferences.selectedServerIDs != nil else { return nil }
-        let validIDs = Set(store.snapshot.hosts.lazy.map(\.id))
+        guard soloHostID != nil || store.navigationPreferences.selectedServerIDs != nil else { return nil }
+        let validIDs = Set(store.hosts.lazy.map(\.id))
         if let soloHostID, validIDs.contains(soloHostID) {
             return [soloHostID]
         }
-        guard let saved = store.preferences.selectedServerIDs else { return nil }
+        guard let saved = store.navigationPreferences.selectedServerIDs else { return nil }
         let filtered = Set(saved).intersection(validIDs)
         guard !filtered.isEmpty, filtered.count < validIDs.count else { return nil }
         return filtered
     }
 
     func selectedHostIDsForSheet(store: WorkspaceStore) -> Set<String> {
-        selectedHosts(in: Set(store.snapshot.hosts.lazy.map(\.id)), saved: store.preferences.selectedServerIDs)
+        selectedHosts(in: Set(store.hosts.lazy.map(\.id)), saved: store.navigationPreferences.selectedServerIDs)
     }
 
     func selectedHosts(in all: Set<String>, saved: [String]?) -> Set<String> {
@@ -404,9 +528,9 @@ enum PrimaryRoute: Hashable {
     }
 
     func toggleHostSelection(_ hostID: String, store: WorkspaceStore) {
-        let all = Set(store.snapshot.hosts.lazy.map(\.id))
+        let all = Set(store.hosts.lazy.map(\.id))
         guard all.contains(hostID) else { return }
-        var next = selectedHosts(in: all, saved: store.preferences.selectedServerIDs)
+        var next = selectedHosts(in: all, saved: store.navigationPreferences.selectedServerIDs)
         if next.contains(hostID) {
             guard next.count > 1 else { return }
             next.remove(hostID)
@@ -419,7 +543,7 @@ enum PrimaryRoute: Hashable {
 
     func selectAllHosts(store: WorkspaceStore) {
         soloHostID = nil
-        if store.preferences.selectedServerIDs != nil { store.preferences.selectedServerIDs = nil }
+        if store.navigationPreferences.selectedServerIDs != nil { store.preferences.selectedServerIDs = nil }
     }
 
     func setSoloHost(_ hostID: String) {

@@ -1,6 +1,47 @@
 import MoshiCore
 import SwiftUI
 
+struct PromptStashRecovery: View {
+    let scope: ConversationScope
+    let currentScope: () -> ConversationScope?
+    private let store = PromptStashStore.shared
+    @State private var sources: [PromptStashStore.Recovery] = []
+    @State private var confirmation: PromptStashStore.Recovery?
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(sources.filter { $0.destination == scope }) { source in
+                Button {
+                    confirmation = source
+                } label: {
+                    Label("核对旧暂存（\(source.entries.count)）· \(source.entries.first?.preview ?? "")",
+                          systemImage: "tray.and.arrow.down")
+                        .font(.caption).lineLimit(1)
+                }
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+        }
+        .task(id: scope) {
+            error = nil
+            sources = store.recoveries(for: scope)
+        }
+        .alert(item: $confirmation) { source in
+            let target = source.destination
+            return Alert(title: Text("将旧暂存合并到此 Agent？"),
+                         message: Text("主机 \(target.hostID) · 会话 \(target.sessionID)\nAgent \(target.agentSessionID ?? target.transcriptIdentity ?? "")\n现有暂存会保留。超过 10 条的部分可稍后继续恢复。"),
+                         primaryButton: .default(Text("确认合并")) {
+                             guard currentScope() == target else { return }
+                             do {
+                                 try store.recover(source, into: target)
+                                 error = nil
+                             } catch { self.error = error.localizedDescription }
+                             sources = store.recoveries(for: target)
+                         }, secondaryButton: .cancel())
+        }
+    }
+}
+
 // MARK: - Prompt Stash Bar
 
 /// Compact monochrome horizontal strip above the chat composer displaying stashed draft prompts

@@ -7,7 +7,7 @@ public struct MoshiWidgetSessionItem: Codable, Equatable, Identifiable, Sendable
     public enum Status: String, Codable, Sendable {
         case waiting, running, idle, done, failed, offline
 
-        fileprivate var priority: Int {
+        var priority: Int {
             switch self {
             case .waiting: 0
             case .running: 1
@@ -144,29 +144,38 @@ public struct MoshiWidgetSnapshot: Codable, Equatable, Sendable {
 
     // Only six rows are ever encoded. Keep equal items in input order, including
     // ties at the cutoff, without copying and sorting the whole workspace.
-    private static func leadingSessions(_ sessions: [MoshiWidgetSessionItem]) -> [MoshiWidgetSessionItem] {
-        let limit = 6
-        var result: [MoshiWidgetSessionItem] = []
-        result.reserveCapacity(min(limit, sessions.count))
-        for item in sessions {
-            if result.count == limit {
-                guard precedes(item, result[limit - 1]) else { continue }
+    struct Rank {
+        let id: String
+        let status: MoshiWidgetSessionItem.Status
+        let updatedAt: Date?
+
+        func precedes(_ other: Self) -> Bool {
+            if status.priority != other.status.priority { return status.priority < other.status.priority }
+            switch (updatedAt, other.updatedAt) {
+            case let (left?, right?) where left != right: return left > right
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return id < other.id
+            }
+        }
+    }
+
+    static func leading<T>(_ sessions: [T], rank: (T) -> Rank) -> [(T, Rank)] {
+        var result: [(T, Rank)] = []
+        for session in sessions {
+            let candidate = rank(session)
+            if result.count == 6 {
+                guard candidate.precedes(result[5].1) else { continue }
                 result.removeLast()
             }
-            let index = result.firstIndex { precedes(item, $0) } ?? result.endIndex
-            result.insert(item, at: index)
+            let index = result.firstIndex { candidate.precedes($0.1) } ?? result.endIndex
+            result.insert((session, candidate), at: index)
         }
         return result
     }
 
-    private static func precedes(_ left: MoshiWidgetSessionItem, _ right: MoshiWidgetSessionItem) -> Bool {
-        if left.status.priority != right.status.priority { return left.status.priority < right.status.priority }
-        switch (left.updatedAt, right.updatedAt) {
-        case let (leftDate?, rightDate?) where leftDate != rightDate: return leftDate > rightDate
-        case (_?, nil): return true
-        case (nil, _?): return false
-        default: return left.id < right.id
-        }
+    private static func leadingSessions(_ sessions: [MoshiWidgetSessionItem]) -> [MoshiWidgetSessionItem] {
+        leading(sessions) { Rank(id: $0.id, status: $0.status, updatedAt: $0.updatedAt) }.map { $0.0 }
     }
 
     private enum CodingKeys: String, CodingKey {

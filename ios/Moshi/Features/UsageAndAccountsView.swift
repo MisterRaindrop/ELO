@@ -30,31 +30,27 @@ import MoshiCore
         alerts = next
         let activeIDs = Set(next.map(\.id))
         dismissedIDs = dismissedIDs.intersection(activeIDs)
-        syncSessionsOnly(store: store)
+        WorkspaceProjectionPublisher.shared.schedule(store, quotaChanged: true)
     }
 
-    func syncSessionsOnly(store: WorkspaceStore) {
+    func usage(for store: WorkspaceStore) -> [MoshiWidgetQuotaItem.Provider: WidgetSnapshotSync.QuotaUsage] {
         updateClient(store.macClient)
-        let topology = store.topology
-        WidgetSnapshotSync.sync(store: store, topology: topology, usage: latestUsage)
+        return latestUsage
     }
 
     func refreshIfNeeded(store: WorkspaceStore) async {
         updateClient(store.macClient)
         guard store.capabilities.contains("mobile:usage") || store.capabilities.contains("mobile:quota"),
               let client = store.macClient, store.connectionError == nil else {
-            syncSessionsOnly(store: store)
             return
         }
         if let lastFetchAt, Date().timeIntervalSince(lastFetchAt) < 120 {
-            syncSessionsOnly(store: store)
             return
         }
         let lastPublishedAt = lastFetchAt
         let next = try? await store.mobileUsage(refresh: false)
         guard store.macClient === client, lastFetchAt == lastPublishedAt, !Task.isCancelled else { return }
         guard let next else {
-            syncSessionsOnly(store: store)
             return
         }
         publish(next, store: store)

@@ -122,6 +122,45 @@ describe("UpdateDialog", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
+  it("moves focus away from forced restart, protects installation and restores the initiating control", () => {
+    const props = {
+      open: true, language: "en" as const, state: downloadedState(), confirmInfo: null, installError: null,
+      onDismiss: vi.fn(), onCheck: vi.fn(), onDownload: vi.fn(), onPause: vi.fn(), onResume: vi.fn(),
+      onCancel: vi.fn(), onInstall: vi.fn(), onOpenReleases: vi.fn(),
+    };
+    const trigger = <button type="button">Check updates</button>;
+    const { rerender } = render(<>{trigger}<UpdateDialog {...props} open={false} /></>);
+    const opener = screen.getByRole("button", { name: "Check updates" });
+    opener.focus();
+    rerender(<>{trigger}<UpdateDialog {...props} /></>);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveFocus();
+    const restart = screen.getByRole("button", { name: "Restart & update" });
+    restart.focus();
+    fireEvent.keyDown(restart, { key: "Tab" });
+    expect(screen.getByRole("button", { name: "Close" })).toHaveFocus();
+    restart.focus();
+    const confirmInfo = { activeExecutions: 1, activeReasons: ["Task running"] };
+    rerender(<>{trigger}<UpdateDialog {...props} confirmInfo={confirmInfo} /></>);
+    const later = screen.getByRole("button", { name: "Not now" });
+    expect(later).toHaveFocus();
+    fireEvent.keyDown(later, { key: "Escape", isComposing: true });
+    expect(props.onDismiss).not.toHaveBeenCalled();
+    fireEvent.keyDown(later, { key: "Escape" });
+    expect(props.onDismiss).toHaveBeenCalledOnce();
+    expect(props.onInstall).not.toHaveBeenCalled();
+
+    rerender(<>{trigger}<UpdateDialog {...props} state={downloadedState({ phase: "installing" })} /></>);
+    expect(dialog).toHaveFocus();
+    expect(fireEvent.keyDown(dialog, { key: "Escape" })).toBe(false);
+    fireEvent.keyDown(dialog, { key: "Tab" });
+    expect(dialog).toHaveFocus();
+    fireEvent.mouseDown(dialog.parentElement!);
+    expect(props.onDismiss).toHaveBeenCalledOnce();
+    rerender(<>{trigger}<UpdateDialog {...props} open={false} /></>);
+    expect(opener).toHaveFocus();
+  });
+
   it("shows active-work confirmation before forcing restart", () => {
     const onInstall = vi.fn();
     render(

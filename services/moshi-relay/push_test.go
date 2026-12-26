@@ -508,3 +508,41 @@ func TestV2PushBoundedDelivery(t *testing.T) {
 		t.Fatal("exceeded delivery limit or leaked a slot")
 	}
 }
+
+func TestV2PushSlowSandboxLeavesTimeForProduction(t *testing.T) {
+	f, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "127.0.0.1:8444" {
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	u := f.h.v2
+	var targets []pushTarget
+	for i := range cap(u.apns.slots) {
+		targets = append(targets, pushTarget{pushRegistration: pushRegistration{
+			digest(fmt.Sprintf("slow-%d", i)), testTopic, "sandbox",
+		}})
+	}
+	targets = append(targets, pushTarget{pushRegistration: pushRegistration{
+		digest("fast"), testTopic, "production",
+	}})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	attempted, delivered, pruned := u.deliverWake(ctx, f.id, "agent_error", targets)
+	if attempted != len(targets) || delivered != 1 || pruned != 0 || len(u.apns.slots) != 0 {
+		t.Fatalf("attempted=%d delivered=%d pruned=%d held=%d", attempted, delivered, pruned, len(u.apns.slots))
+	}
+}
+
+func TestPushHostAuthenticationUsesHistoryIndex(t *testing.T) {
+	f := newV2Fixture(t, nil)
+	var node, parent, unused int
+	var plan string
+	check(t, f.h.v2.store.db.QueryRow(`EXPLAIN QUERY PLAN SELECT min(host_id) FROM hosts WHERE space_id=?
+        AND secret_hash=? HAVING count(*)=1 AND count(*) FILTER (WHERE status='active' AND revoked_at IS NULL)=1`,
+		f.h.v2.store.space, hashToken("secret")).Scan(&node, &parent, &unused, &plan))
+	if !strings.Contains(plan, "hosts_by_space_secret") || !strings.Contains(plan, "secret_hash=?") {
+		t.Fatal(plan)
+	}
+}

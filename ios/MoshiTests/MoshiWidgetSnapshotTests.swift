@@ -4,6 +4,19 @@ import XCTest
 @testable import MoshiCore
 
 final class MoshiWidgetSnapshotTests: XCTestCase {
+    @MainActor func testPublicationRevisionIgnoresAppearanceAndTracksSystemChangesAndDisconnect() {
+        let store = WorkspaceStore()
+        let initial = WorkspaceProjectionPublisher.Revision(store)
+        store.preferences.terminalSize += 1
+        XCTAssertEqual(WorkspaceProjectionPublisher.Revision(store), initial)
+        store.preferences.liveActivityEnabled = !initial.live
+        let live = WorkspaceProjectionPublisher.Revision(store)
+        XCTAssertNotEqual(live, initial)
+        XCTAssertEqual(live.topology, initial.topology)
+        store.detach()
+        XCTAssertNotEqual(WorkspaceProjectionPublisher.Revision(store).generation, live.generation)
+    }
+
     func testPrioritizesWaitingThenRunningThenMostRecentAndCapsAtSix() {
         let items = [
             session("idle", .idle, 100), session("done", .done, 70), session("offline", .offline),
@@ -177,7 +190,7 @@ final class MoshiWidgetSnapshotTests: XCTestCase {
         let store = WorkspaceStore()
         let credentials = PairedMac(baseURL: try XCTUnwrap(URL(string: "https://example.invalid")),
                                     fingerprint: "paired-mac", token: "test", name: "Paired Mac", deviceID: "device")
-        try store.connect(to: MacClient(credentials: credentials),
+        try await store.connect(to: MacClient(credentials: credentials),
                           persistence: FileWorkspacePersistence(url: directory.appending(path: "workspace.json")))
         let host = Host(id: "host", name: "Build host", address: "example.invalid", username: "test", port: 22, online: true)
         let states = ["waiting_permission", "working", "ready", "completed", "failed", "offline", "unknown"]
@@ -230,7 +243,7 @@ final class MoshiWidgetSnapshotTests: XCTestCase {
         let store = WorkspaceStore()
         let credentials = PairedMac(baseURL: try XCTUnwrap(URL(string: "https://example.invalid")),
                                     fingerprint: "paired-mac", token: "test", name: "Paired Mac", deviceID: "device")
-        try store.connect(to: MacClient(credentials: credentials),
+        try await store.connect(to: MacClient(credentials: credentials),
                           persistence: FileWorkspacePersistence(url: directory.appending(path: "workspace.json")))
         let workspace = WorkspaceSnapshot(hosts: [], stages: [], tasks: [], sessions: [], bots: [], messages: [])
         await store.refreshRemote(using: {

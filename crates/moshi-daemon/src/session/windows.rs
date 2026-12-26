@@ -1,3 +1,4 @@
+use super::input::Input;
 use crate::endpoint::windows::{handle, wide};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -7,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
@@ -34,7 +35,6 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const CHUNK_SIZE: usize = 16 * 1024;
-const MAX_INPUT: usize = 16 * 1024 * 1024;
 const OUTPUT_QUEUE_CHUNKS: usize = 128;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(25);
@@ -110,8 +110,7 @@ struct State {
     console: Mutex<Option<HPCON>>,
     resize: Mutex<Option<COORD>>,
     changed: std::os::windows::io::OwnedHandle,
-    input: Mutex<Option<SyncSender<Vec<u8>>>>,
-    input_bytes: AtomicUsize,
+    input: Arc<Input>,
     output_chunks: AtomicUsize,
     stopping: AtomicBool,
     closing: Mutex<Option<(Instant, Option<u32>)>>,
@@ -130,7 +129,7 @@ impl State {
     fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
         self.wake();
-        self.input.lock().unwrap().take();
+        self.input.close();
     }
 }
 
@@ -152,7 +151,6 @@ impl Pty {
         let size = dimensions(cols, rows)?;
         let (input_read, mut input_write) = pipe()?;
         let (mut output_read, output_write) = pipe()?;
-        let (input, pending) = mpsc::sync_channel::<Vec<u8>>(128);
         let (output_tx, output) = mpsc::channel();
         let (eof_tx, eof) = mpsc::sync_channel(1);
         let (startup, started) = mpsc::sync_channel::<Option<Arc<ChildState>>>(1);
@@ -161,8 +159,7 @@ impl Pty {
             resize: Mutex::new(None),
             // SAFETY: unnamed, initially non-signaled, non-inheritable event.
             changed: handle(unsafe { CreateEventW(null(), 0, 0, null()) })?,
-            input: Mutex::new(Some(input)),
-            input_bytes: AtomicUsize::new(0),
+            input: Arc::default(),
             output_chunks: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
             closing: Mutex::new(None),
@@ -198,21 +195,16 @@ impl Pty {
         std::thread::Builder::new()
             .name("conpty-input".into())
             .spawn(move || {
-                while let Ok(bytes) = pending.recv() {
+                write_state.input.run(|bytes| {
                     if write_state.stopping.load(Ordering::Acquire) {
-                        break;
+                        return false;
                     }
-                    let written = input_write.write_all(&bytes);
-                    write_state
-                        .input_bytes
-                        .fetch_sub(bytes.len(), Ordering::Relaxed);
-                    if written.is_err() {
-                        if write_state.ephemeral {
-                            write_state.stop();
-                        }
-                        break;
+                    let written = input_write.write_all(bytes).is_ok();
+                    if !written && write_state.ephemeral {
+                        write_state.stop();
                     }
-                }
+                    written
+                });
             })?;
 
         // Reserve the supervisor before creating an HPCON. Every successful creation then
@@ -224,7 +216,8 @@ impl Pty {
                 if let Ok(child) = started.recv() {
                     supervise(&supervisor, child, eof);
                 }
-            })?;
+            })
+            .inspect_err(|_| state.stop())?;
 
         let mut console = 0;
         // SAFETY: both pipes are synchronous and have their own live I/O threads.
@@ -277,19 +270,12 @@ impl Pty {
         }
     }
 
+    pub(crate) fn input(&self) -> &Arc<Input> {
+        &self.state.input
+    }
+
     pub fn write(&self, bytes: Vec<u8>) -> bool {
-        let input = self.state.input.lock().unwrap();
-        let Some(input) = &*input else { return false };
-        let len = bytes.len();
-        if len > MAX_INPUT.saturating_sub(self.state.input_bytes.load(Ordering::Relaxed)) {
-            return false;
-        }
-        self.state.input_bytes.fetch_add(len, Ordering::Relaxed);
-        if input.try_send(bytes).is_err() {
-            self.state.input_bytes.fetch_sub(len, Ordering::Relaxed);
-            return false;
-        }
-        true
+        self.state.input.try_write(bytes).is_ok()
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {

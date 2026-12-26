@@ -12,6 +12,8 @@ struct IncomingShareSheet: View {
     @State private var payloads: [MoshiSharedPayload] = []
     @State private var statusMessage: String?
 
+    @State private var importing = false
+    @State private var confirmDiscard = false
     private let inbox = MoshiShareInboxStore()
 
     var body: some View {
@@ -19,7 +21,7 @@ struct IncomingShareSheet: View {
             List {
                 if let statusMessage {
                     Section {
-                        Text(statusMessage).font(.footnote).foregroundStyle(palette.ok)
+                        Text(statusMessage).font(.footnote).foregroundStyle(palette.ink)
                             .listRowBackground(palette.card)
                     }
                 }
@@ -49,22 +51,30 @@ struct IncomingShareSheet: View {
                                         .foregroundStyle(palette.secondary)
                                 }
                                 HStack(spacing: 8) {
-                                    Button("复制到剪贴板") {
-                                        UIPasteboard.general.string = formatted(item)
-                                        consume(item.id)
-                                        statusMessage = "已复制到剪贴板"
+                                    if !item.formattedText.isEmpty {
+                                        Button("复制文字") {
+                                            UIPasteboard.general.string = item.formattedText
+                                            statusMessage = "已复制，分享仍保留在收件箱。"
+                                        }
+                                        .buttonStyle(SecondaryCapsuleStyle())
                                     }
-                                    .buttonStyle(SecondaryCapsuleStyle())
-
-                                    Button("发到 Chat") {
-                                        UIPasteboard.general.string = formatted(item)
-                                        consume(item.id)
-                                        coordinator.push(.dailyChat(chatID: nil))
-                                        dismiss()
-                                    }
-                                    .buttonStyle(PrimaryCapsuleStyle())
+                                    Button("导入 Chat 草稿") { beginImport(item) }
+                                        .buttonStyle(PrimaryCapsuleStyle())
+                                        .disabled(store.macClient == nil)
                                 }
-                                .padding(.top, 4)
+                                if store.capabilities.contains("mobile:session-upload-directory") {
+                                    Menu("上传附件并加入工作会话草稿") {
+                                        ForEach(store.snapshot.sessions.filter { $0.kind == .tmux }) { session in
+                                            Button("\(store.host(session.hostID)?.name ?? session.hostID) · \(session.name)") {
+                                                beginImport(item, session: session)
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                                if store.macClient == nil {
+                                    Text("请先连接目标 Mac。分享会保留在本机。").font(.footnote)
+                                }
                             }
                             .padding(.vertical, 4)
                             .listRowBackground(palette.card)
@@ -83,24 +93,135 @@ struct IncomingShareSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } }
                 if !payloads.isEmpty {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("清空", role: .destructive) {
-                            try? inbox.clearAll()
-                            payloads = []
-                        }
+                        Button("清空", role: .destructive) { confirmDiscard = true }
                     }
                 }
             }
-            .onAppear { payloads = inbox.pending() }
+            .disabled(importing)
+            .interactiveDismissDisabled(importing)
+            .overlay { if importing { ProgressView("正在导入…").padding().background(.regularMaterial, in: .rect(cornerRadius: 12)) } }
+            .confirmationDialog("删除收件箱中的分享和附件？", isPresented: $confirmDiscard) {
+                Button("删除全部", role: .destructive) {
+                    let items = payloads
+                    importing = true
+                    Task {
+                        defer { importing = false }
+                        let failures = await Task.detached { [inbox] in inbox.discard(items) }.value
+                        statusMessage = failures == 0 ? nil : "\(failures) 条分享已变化或无法删除，请核对后重试。"
+                        await reload()
+                    }
+                }
+            }
+            .task { await reload() }
         }
     }
 
-    private func formatted(_ item: MoshiSharedPayload) -> String {
-        [item.text, item.url?.absoluteString].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+    private func reload() async {
+        payloads = await Task.detached { [inbox] in inbox.pending() }.value
     }
 
-    private func consume(_ id: String) {
-        try? inbox.consume(id: id)
-        payloads = inbox.pending()
+    private func beginImport(_ item: MoshiSharedPayload, session: TerminalSession? = nil) {
+        guard !importing, store.macClient != nil else { return }
+        let generation = store.connectionGeneration
+        let daily = store.dailyScope(nil)
+        importing = true
+        statusMessage = nil
+        Task {
+            defer { importing = false }
+            do {
+                let target: ConversationScope
+                let content: SharedChatContent
+                if let session {
+                    guard let base = store.conversationScope(session.id), base.hostID == session.hostID,
+                          generation == store.connectionGeneration else { throw MacError.disconnected }
+                    target = try await store.verifiedAgentScope(for: base, generation: generation)
+                    let files = try await Task.detached { [inbox] in try inbox.validatedFiles(for: item) }.value
+                    var parts = [item.formattedText]
+                    for file in files {
+                        let path = try await store.uploadToSessionHost(file, scope: target) {
+                            store.connectionGeneration == generation
+                        }
+                        parts.append(path)
+                    }
+                    guard try await store.verifiedAgentScope(for: base, generation: generation) == target else {
+                        throw MacError.server("目标会话已变化，原分享仍保留在收件箱。")
+                    }
+                    content = SharedChatContent(text: parts.filter { !$0.isEmpty }.joined(separator: "\n"), images: [])
+                } else {
+                    target = daily
+                    content = try await SharedChatContent.read(item, from: inbox)
+                }
+                guard generation == store.connectionGeneration, daily == store.dailyScope(nil) else { throw MacError.disconnected }
+                if session != nil {
+                    try await SessionScratch.importChat(id: item.id, text: content.text, scope: target)
+                } else {
+                    try await DraftPersistenceHelper.shared.importShare(id: item.id, text: content.text, images: content.images, for: .scoped(.daily, daily))
+                }
+                guard generation == store.connectionGeneration,
+                      session == nil || store.conversationScope(target.sessionID) == target.session else { throw MacError.disconnected }
+                try await Task.detached { [inbox] in try inbox.finishImport(item) }.value
+                guard generation == store.connectionGeneration else { await reload(); return }
+                if let session {
+                    guard store.conversationScope(session.id) == target.session else { await reload(); return }
+                    coordinator.openTerminal(session.id, openChat: true)
+                } else {
+                    coordinator.shareImportGeneration &+= 1
+                    if coordinator.compact { coordinator.openDailyChat(nil) }
+                    else { coordinator.chatPath = []; coordinator.push(.dailyChat(chatID: nil)) }
+                }
+                dismiss()
+            } catch {
+                statusMessage = "导入未完成，已保留分享。\(error.localizedDescription)"
+                await reload()
+            }
+        }
+    }
+}
+
+@MainActor extension WorkspaceStore {
+    /// Resolve the live Agent before appending an external draft. A cached
+    /// session row alone cannot identify the Agent currently in that pane.
+    func verifiedAgentScope(for scope: ConversationScope, generation: UUID) async throws -> ConversationScope {
+        guard connectionGeneration == generation, conversationScope(scope.sessionID) == scope else { throw MacError.disconnected }
+        let result = try await command("mobile:session-chat", input: [
+            "hostId": .string(scope.hostID), "sessionId": .string(scope.sessionID), "cursor": ""
+        ])
+        try Task.checkCancellation()
+        guard connectionGeneration == generation, conversationScope(scope.sessionID) == scope else { throw MacError.disconnected }
+        guard result["available"].bool, let identity = result["identity"].string, !identity.isEmpty else {
+            throw MacError.server("无法确认目标 Agent，请打开工作会话后重试。")
+        }
+        return ConversationScope(pairingKey: scope.pairingKey, hostID: scope.hostID, sessionID: scope.sessionID,
+                                 transcriptIdentity: identity, agentSessionID: result["agentSessionID"].string)
+    }
+}
+
+private extension MoshiSharedPayload {
+    var formattedText: String {
+        [text, url?.absoluteString].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+}
+
+struct SharedChatContent: Sendable {
+    let text: String
+    let images: [DailyChatImage]
+
+    @concurrent static func read(_ item: MoshiSharedPayload, from inbox: MoshiShareInboxStore) async throws -> Self {
+        var parts = [item.formattedText]
+        var images = [DailyChatImage]()
+        for file in try inbox.validatedFiles(for: item) {
+            try Task.checkCancellation()
+            let data = try Data(contentsOf: file, options: .mappedIfSafe)
+            let name = file.lastPathComponent
+            if let jpeg = MinimalChatPhotoCompressor.jpegBase64(from: data) {
+                images.append(DailyChatImage(name: name, mimeType: "image/jpeg", data: jpeg))
+            } else if data.count <= 64_000, let text = String(data: data, encoding: .utf8), !text.contains("\0") {
+                parts.append("[\(name)]\n```\n\(text)\n```")
+            } else {
+                throw MacError.server("Chat 支持图片和 64 KB 以内的 UTF-8 文件。请将 \(name) 上传到工作会话。")
+            }
+        }
+        return Self(text: parts.filter { !$0.isEmpty }.joined(separator: "\n\n"), images: images)
     }
 }
 

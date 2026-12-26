@@ -4,6 +4,23 @@ import Testing
 @testable import MoshiCore
 
 struct TerminalStreamCodecTests {
+    @Test func nativeBytesPreserveModeSequencesAndCarryAcrossFrames() throws {
+        var decoder = TerminalStreamDecoder(preserveBytes: true)
+        let prefix = Data("\u{1b}[?2004h".utf8), marker = Data("密".utf8)
+        let frames = terminalStreamFrame(2, flags: 1, cursor: 1, payload: prefix + marker.prefix(1))
+            + terminalStreamFrame(4, cursor: 1)
+            + terminalStreamFrame(1, cursor: 2, payload: marker.dropFirst() + Data("码".utf8))
+            + terminalStreamFrame(1, cursor: 3, payload: Data([0xf0]))
+            + terminalStreamFrame(2, cursor: 4, payload: Data("new".utf8))
+        #expect(try decoder.append(frames) == [
+            .bytes(cursor: 1, data: prefix, reset: true, truncated: true),
+            .heartbeat(cursor: 1),
+            .bytes(cursor: 2, data: Data("密码".utf8), reset: false, truncated: false),
+            .bytes(cursor: 3, data: Data(), reset: false, truncated: false),
+            .bytes(cursor: 4, data: Data("new".utf8), reset: true, truncated: false),
+        ])
+    }
+
     @Test func readsAFrameOneByteAtATime() throws {
         var decoder = TerminalStreamDecoder()
         let cursor: UInt64 = 0x01_23_45_67_89_ab_cd_ef

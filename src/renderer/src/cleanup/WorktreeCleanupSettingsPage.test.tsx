@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { worktreeCleanupChannels } from "../../../shared/worktree-cleanup";
 import { SettingsWindow } from "../forms/SettingsWindow";
 import { defaultDisplaySettings } from "../display-settings";
+import { allowsAppShortcut } from "../focus-scope";
+import { WorktreeCleanupDialog } from "./WorktreeCleanupDialog";
 import { WorktreeCleanupSettingsPage } from "./WorktreeCleanupSettingsPage";
 import { candidate, hostScan } from "./worktree-cleanup-fixtures";
 
@@ -50,6 +52,38 @@ describe("WorktreeCleanupSettingsPage", () => {
       expect(after).toContain(worktreeCleanupChannels.ignored);
       expect(after).toContain(worktreeCleanupChannels.hosts);
     });
+  });
+
+  it("keeps Tab and Escape in the sibling modal and refocuses the remounted settings button", async () => {
+    let close!: () => void;
+    const onOpen = vi.fn(() => new Promise<void>((resolve) => { close = resolve; }));
+    const onClose = vi.fn();
+    const invoke = async <T,>(): Promise<T> => [] as T;
+    render(<SettingsWindow language="zh-CN" value={defaultDisplaySettings} onChange={vi.fn()} onLanguageChange={vi.fn()}
+      onClose={onClose} invoke={invoke} initialPage="worktrees" onOpenWorktreeCleanup={onOpen} />);
+    const opener = await screen.findByRole("button", { name: "打开 Worktree 清理…" });
+    opener.focus();
+    fireEvent.click(opener);
+    expect(opener).not.toBeInTheDocument();
+    const dismiss = vi.fn();
+    const modal = render(<WorktreeCleanupDialog language="zh-CN" invoke={invoke} onClose={dismiss} />);
+    const dialog = await screen.findByRole("dialog", { name: "Worktree 清理" });
+    await within(dialog).findByText("没有找到 worktree。");
+    expect(dialog).toHaveFocus();
+    expect(allowsAppShortcut("togglePalette")).toBe(false);
+    fireEvent.keyDown(dialog, { key: "Tab", shiftKey: true });
+    const last = document.activeElement!;
+    expect(dialog.contains(last)).toBe(true);
+    expect(last).not.toBe(dialog);
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(within(dialog).getByRole("button", { name: "刷新" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(dismiss).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+    modal.unmount();
+    close();
+    expect(await screen.findByRole("button", { name: "打开 Worktree 清理…" })).toHaveFocus();
+    expect(allowsAppShortcut("togglePalette")).toBe(true);
   });
 
   it("toggles global worktree-driven launch mode", async () => {
@@ -138,16 +172,19 @@ describe("WorktreeCleanupSettingsPage", () => {
     const removeRowBtn = await screen.findByRole("button", { name: "删除 clean" });
     fireEvent.click(removeRowBtn);
     expect(screen.getByText("删除 1 个 worktree")).toBeInTheDocument();
+    expect(allowsAppShortcut("togglePalette")).toBe(false);
 
     // Escape on confirm step returns to list and does NOT close Settings.
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByText("删除 1 个 worktree")).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
+    expect(allowsAppShortcut("togglePalette")).toBe(true);
 
     // Start deletion and verify Escape, back button, and external initialPage changes are blocked while deleting.
     fireEvent.click(screen.getByRole("button", { name: "删除 clean" }));
     fireEvent.click(screen.getByRole("button", { name: "删除" }));
     expect(screen.getByText("正在删除 1 个 worktree")).toBeInTheDocument();
+    expect(allowsAppShortcut("togglePalette")).toBe(false);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: /返回应用/ })).toBeDisabled();

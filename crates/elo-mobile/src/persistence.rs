@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, params};
 use serde::Deserialize;
@@ -9,6 +10,15 @@ use crate::auth::{Device, PermissionScope};
 
 pub struct DeviceStore {
     connection: Mutex<Connection>,
+    active: Mutex<Option<ActiveDevices>>,
+}
+
+struct ActiveDevices {
+    version: (u64, i64),
+    loaded: Instant,
+    since_ms: i64,
+    until_ms: i64,
+    devices: Arc<[Device]>,
 }
 
 impl DeviceStore {
@@ -39,6 +49,7 @@ impl DeviceStore {
         )?;
         Ok(Self {
             connection: Mutex::new(connection),
+            active: Mutex::default(),
         })
     }
 
@@ -53,13 +64,30 @@ impl DeviceStore {
         insert(&connection, device, false).map(|_| ())
     }
 
-    pub(crate) fn active(&self, now_ms: i64) -> rusqlite::Result<Vec<Device>> {
+    pub(crate) fn active(&self, now_ms: i64) -> rusqlite::Result<Arc<[Device]>> {
+        // Keep checking for revocation on every use. The counter pair covers
+        // both this connection and external commits, even inside the TTL.
         let connection = self.connection()?;
-        let mut statement = connection.prepare(
+        let version = (
+            connection.total_changes(),
+            connection.query_row("PRAGMA data_version", [], |row| row.get(0))?,
+        );
+        let mut cache = self
+            .active
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if let Some(current) = cache.as_ref()
+            && current.version == version
+            && (current.since_ms..current.until_ms).contains(&now_ms)
+            && current.loaded.elapsed() < Duration::from_secs(1)
+        {
+            return Ok(current.devices.clone());
+        }
+        let mut statement = connection.prepare_cached(
             "SELECT id,name,digest,expires_at,scope,relay_digest,identity_scope
              FROM mobile_devices WHERE revoked=0 AND expires_at>?1",
         )?;
-        statement
+        let devices: Arc<[Device]> = statement
             .query_map([now_ms], |row| {
                 let serialized: String = row.get(4)?;
                 let scope = serde_json::from_str(&serialized).map_err(|error| {
@@ -79,7 +107,20 @@ impl DeviceStore {
                     identity_scope: row.get(6)?,
                 })
             })?
-            .collect()
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into();
+        *cache = Some(ActiveDevices {
+            version,
+            since_ms: now_ms,
+            until_ms: devices
+                .iter()
+                .map(|device| device.expires_at_ms)
+                .min()
+                .unwrap_or(i64::MAX),
+            loaded: Instant::now(),
+            devices: devices.clone(),
+        });
+        Ok(devices)
     }
 
     pub(crate) fn revoke(&self, all: bool, ids: &BTreeSet<String>) -> rusqlite::Result<usize> {

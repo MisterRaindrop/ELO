@@ -20,13 +20,7 @@ function isGapLine(line: string): boolean {
   return line === GAP_LINE_ZH || line === GAP_LINE_EN;
 }
 
-function normalizedPage(rows: readonly string[]): string[] {
-  const page = rows.map((row) => row.replace(/\s+$/u, ""));
-  while (page.length > 0 && page.at(-1) === "") page.pop();
-  return page;
-}
-
-function shiftBetween(previous: readonly string[], current: readonly string[]): number | undefined {
+function shiftBetween(previous: readonly string[], current: readonly string[], exact: boolean): number | undefined {
   // Index non-empty rows in `previous` so we only evaluate candidate shifts with >= 2 row hits
   // instead of O(R^2) brute-force scanning every possible offset on every write parse.
   const rowsByText = new Map<string, number[]>();
@@ -40,25 +34,35 @@ function shiftBetween(previous: readonly string[], current: readonly string[]): 
   if (rowsByText.size === 0) return undefined;
 
   const votes = new Map<number, number>();
+  let repeatedRows = 0;
   for (let newRow = 0; newRow < current.length; newRow += 1) {
     const text = current[newRow];
     if (!text) continue;
     const oldRows = rowsByText.get(text);
     if (!oldRows) continue;
-    for (let i = 0; i < oldRows.length; i += 1) {
-      const shift = oldRows[i] - newRow;
-      votes.set(shift, (votes.get(shift) ?? 0) + 1);
+    // Avoid quadratic voting for separators. Each such row can add at most
+    // one match per shift, including distant shifts with no unique anchors.
+    if (!exact && oldRows.length > 8) {
+      repeatedRows++;
+    } else {
+      for (const oldRow of oldRows) {
+        const shift = oldRow - newRow;
+        votes.set(shift, (votes.get(shift) ?? 0) + 1);
+      }
     }
   }
 
   let best: { shift: number; matches: number; compared: number } | undefined;
-  for (const [shift, hitCount] of votes) {
-    if (hitCount < 2) continue;
+  let ambiguous = false;
+  const consider = (shift: number, possibleHits: number): void => {
+    const target = best?.matches ?? 2;
+    if (possibleHits < target) return;
     let matches = 0;
     let compared = 0;
     let characters = 0;
     const startOld = Math.max(0, shift);
     const endOld = Math.min(previous.length, current.length + shift);
+    if (endOld - startOld < target) return;
     for (let oldRow = startOld; oldRow < endOld; oldRow += 1) {
       const oldText = previous[oldRow];
       const newText = current[oldRow - shift];
@@ -69,14 +73,24 @@ function shiftBetween(previous: readonly string[], current: readonly string[]): 
         characters += oldText.length;
       }
     }
-    if (matches < 2 || characters < 12 || matches / compared < 0.6) continue;
-    if (!best || matches > best.matches ||
-      (matches === best.matches && compared > best.compared) ||
-      (matches === best.matches && compared === best.compared && Math.abs(shift) < Math.abs(best.shift))) {
+    if (matches < 2 || characters < 12 || matches / compared < 0.6) return;
+    if (!best || matches > best.matches || (matches === best.matches && compared > best.compared)) {
       best = { shift, matches, compared };
+      ambiguous = false;
+    } else if (matches === best.matches && compared === best.compared) {
+      ambiguous = true;
+    }
+  };
+  // Try the stationary frame and distinctive lines first. Only scan other
+  // offsets if repeated rows alone can tie or beat the best verified match.
+  if (repeatedRows && !votes.has(0)) votes.set(0, 0);
+  for (const [shift, hits] of votes) consider(shift, hits + repeatedRows);
+  if (repeatedRows >= (best?.matches ?? 2)) {
+    for (let shift = 2 - current.length; shift <= previous.length - 2; shift++) {
+      if (!votes.has(shift)) consider(shift, repeatedRows);
     }
   }
-  return best?.shift;
+  return ambiguous ? undefined : best?.shift;
 }
 
 function existingPageStart(lines: readonly string[], page: readonly string[]): number | undefined {
@@ -123,9 +137,16 @@ export class ScreenHistory {
   /** Returns the displacement of a selection in archive coordinates. On an unrequested
    * redraw an unchanged anchor row can follow the live page without joining across a gap. */
   record(rows: readonly string[], cells?: readonly (readonly string[])[], anchorRow?: number): number {
+    return this.recordTrimmed(rows.map((row) => row.trimEnd()), cells, anchorRow);
+  }
+
+  /** Input rows already have trailing whitespace removed and may be reused by the capture cache. */
+  recordTrimmed(rows: readonly string[], cells?: readonly (readonly string[])[], anchorRow?: number, full = false): number {
     let indexShift = 0;
-    const page = normalizedPage(rows);
-    if (page.length === 0 || page.every((line) => !line)) return 0;
+    let length = rows.length;
+    while (length && !rows[length - 1]) length--;
+    if (!length) return 0;
+    const page = rows.slice(0, length);
     if (page.length === this.previousPage.length && page.every((line, index) => line === this.previousPage[index])) {
       return 0;
     }
@@ -137,7 +158,7 @@ export class ScreenHistory {
       return 0;
     }
 
-    const shift = shiftBetween(this.previousPage, page);
+    const shift = shiftBetween(this.previousPage, page, full || this.pendingMovement !== "update" || anchorRow !== undefined);
     if (shift === undefined) {
       const oldStart = this.currentStart;
       const existing = existingPageStart(this.lines, page);

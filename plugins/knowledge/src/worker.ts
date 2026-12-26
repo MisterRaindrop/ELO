@@ -197,6 +197,8 @@ export function createKnowledgeWorker(
   callMcpTool(tool: string, args: Record<string, unknown>, caller: McpCallerInfo | (Omit<McpCallerInfo, "scope"> & { scope?: "local-full" }), signal?: AbortSignal): Promise<McpToolResult>;
   dispose(): Promise<void>;
 } {
+  const listPreviews = (filter: Parameters<RawLayerApi["listSessions"]>[0]) =>
+    raw.listSessionPreviews?.(filter) ?? raw.listSessions(filter);
   let parts: Promise<Parts> | undefined;
   let lastInference: ModelRun | undefined;
   function recordInference(code?: string): void {
@@ -583,7 +585,7 @@ export function createKnowledgeWorker(
     async feed(input) {
       const { repo } = await init();
       const limit = Math.max(1, Math.min(100, optionalNumber(input, "limit") ?? 40));
-      const sessions = await raw.listSessions({ limit });
+      const sessions = await listPreviews({ limit });
       const names = await hostNames();
       const entries = (await repo.list()).slice(0, limit);
       const items = [
@@ -596,7 +598,7 @@ export function createKnowledgeWorker(
 
     async "sessions.list"(input) {
       const names = await hostNames();
-      const sessions = await raw.listSessions({
+      const sessions = await listPreviews({
         from: optionalNumber(input, "from"),
         to: optionalNumber(input, "to"),
         hostId: hostIdFor(names, optionalString(input, "hostId")),

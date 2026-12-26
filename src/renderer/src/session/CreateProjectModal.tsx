@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useFocusScope } from "../focus-scope";
 import { createPortal } from "react-dom";
 import type { HostRecord, HostSnapshot, Language, RemoteDirectoryListing } from "../../../shared/contracts";
 import { ArrowUpIcon, CloseIcon, CloudIcon, FolderIcon, LaptopIcon, PlusIcon, ServerIcon } from "../shell/icons";
@@ -41,16 +42,9 @@ function ProjectDialog({
   );
   const selectedHost = remoteHosts.find(({ host }) => host.id === selectedHostId) ?? remoteHosts[0];
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onClose]);
+  const dialog = useRef<HTMLDivElement>(null);
+  const initialTabButton = useRef<HTMLButtonElement>(null);
+  useFocusScope(dialog, { kind: "modal", initialFocus: initialTabButton, onEscape: onClose });
 
   const addHost = (
     <button
@@ -67,7 +61,7 @@ function ProjectDialog({
     <div className="create-project-backdrop" onMouseDown={(event) => {
       if (event.target === event.currentTarget) onClose();
     }}>
-      <div className="create-project-modal" role="dialog" aria-modal="true" aria-label={title}>
+      <div ref={dialog} className="create-project-modal" role="dialog" aria-modal="true" aria-label={title}>
         <div className="create-project-modal__head">
           <h2 className="create-project-modal__title">{title}</h2>
           <button type="button" className="create-project-modal__close" aria-label={zh ? "关闭" : "Close"} onClick={onClose}>
@@ -81,7 +75,7 @@ function ProjectDialog({
               type="button"
               role="tab"
               aria-selected={tab === value}
-              autoFocus={tab === value}
+              ref={tab === value ? initialTabButton : undefined}
               className={`create-project-modal__tab${tab === value ? " create-project-modal__tab--active" : ""}`}
               onClick={() => setTab(value)}
             >

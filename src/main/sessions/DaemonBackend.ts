@@ -201,7 +201,7 @@ export class DaemonBackend implements SessionBackend {
   /** The terminal a target names: its id, or the session name. */
   private async terminal(host: HostRecord, target: string): Promise<ManagedTerminal> {
     const client = this.clientFor(host);
-    if (!this.isLocal(host)) {
+    if (this.isTerminalId(target) || !this.isLocal(host)) {
       const connected = await client.connectedTerminal?.(target);
       if (connected) return connected;
     }
@@ -318,6 +318,12 @@ export class DaemonBackend implements SessionBackend {
     });
     this.paneReads.set(host.id, { config, result });
     return result;
+  }
+
+  async inputPane(host: HostRecord, target: string): Promise<PaneHookState> {
+    // The terminal's options already carry the hook state and sequence needed
+    // by guardedSendText. Process metadata is only for display.
+    return paneState(await this.terminal(host, target), undefined);
   }
 
   private async readPanes(host: HostRecord, signal?: AbortSignal): Promise<PaneHookState[]> {

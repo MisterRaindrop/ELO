@@ -57,6 +57,8 @@ export interface SessionBackend extends AgentTerminal {
 
   // --- terminal state, cached per host for snapshot decoration ------------------------------
   panes(host: HostRecord, signal?: AbortSignal): Promise<PaneHookState[]>;
+  /** Fresh hook state for a guarded write, without a host-wide process census. */
+  inputPane?(host: HostRecord, target: string): Promise<PaneHookState | undefined>;
   /** The terminals `panes(host)` read last for this host, if any. */
   cachedPanes(hostId: string): PaneHookState[] | undefined;
   /** Drops the cached terminals of a host (unreachable, or without hook state). */

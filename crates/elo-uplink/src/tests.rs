@@ -491,21 +491,128 @@ async fn replay_msg1_without_ready_expires_after_five_seconds() {
     assert_eq!(start.elapsed(), Duration::from_secs(5));
 }
 
-#[tokio::test(start_paused = true)]
-async fn idle_bridge_sends_encrypted_keepalive() {
+async fn bridge_pair(
+    flags: u8,
+) -> (
+    ik::Session,
+    Socket,
+    DuplexStream,
+    tokio::task::JoinHandle<Result<()>>,
+) {
     let (host, pk) = ik::generate_keypair().unwrap();
     let (mac, _) = ik::generate_keypair().unwrap();
-    let (init, one) = IkInitiator::start(&mac, &pk, "s", "h", 0).unwrap();
-    let (two, server) = IkResponder::respond(&host, "s", "h", &one, 0, |_| true).unwrap();
-    let mut client = init.finish(&two).unwrap();
-    let (mut peer, socket) = raw_pair().await;
-    let (io, _other) = io::duplex(1);
+    let (init, one) = IkInitiator::start(&mac, &pk, "s", "h", flags).unwrap();
+    let (two, server) = IkResponder::respond(&host, "s", "h", &one, flags, |_| true).unwrap();
+    let client = init.finish_strict(&two).unwrap();
+    let (peer, socket) = raw_pair().await;
+    let (io, other) = io::duplex(128);
     let task = tokio::spawn(tunnel::bridge(socket, server, io));
+    (client, peer, other, task)
+}
+
+#[tokio::test(start_paused = true)]
+async fn mobile_bridge_allows_one_way_traffic_with_only_relay_pongs() {
+    let (mut client, mut peer, _other, task) = bridge_pair(ik::FLAG_MUX_CORE).await;
     let start = Instant::now();
     let packet = tunnel::binary(&mut peer).await.unwrap();
     assert_eq!(client.open(&packet).unwrap(), Frame::Keepalive);
     assert_eq!(start.elapsed(), Duration::from_secs(20));
-    task.abort();
+    // binary() services WebSocket pings like a relay, without sending
+    // application data or encrypted keepalive acknowledgements.
+    for _ in 0..4 {
+        let packet = tunnel::binary(&mut peer).await.unwrap();
+        assert_eq!(client.open(&packet).unwrap(), Frame::Keepalive);
+    }
+    assert_eq!(start.elapsed(), Duration::from_secs(100));
+    assert!(!task.is_finished());
+    // Stop servicing pings. The last Pong was at 75 or 100s, depending
+    // on whether the heartbeat or encrypted keepalive was polled first.
+    assert!(
+        task.await
+            .unwrap()
+            .unwrap_err()
+            .is::<tokio::time::error::Elapsed>()
+    );
+    assert!((140..=165).contains(&start.elapsed().as_secs()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ssh_relay_pongs_cannot_replace_peer_frames_or_extend_fin_drain() {
+    for half_closed in [false, true] {
+        let (mut client, mut peer, mut local, task) = bridge_pair(ik::FLAG_MUX_SSH).await;
+        let start = Instant::now();
+        if half_closed {
+            local.shutdown().await.unwrap();
+            assert_eq!(
+                client
+                    .open(&tunnel::binary(&mut peer).await.unwrap())
+                    .unwrap(),
+                Frame::Fin
+            );
+        }
+        for _ in 0..2 {
+            // A relay is still responding even when its SSH peer is gone.
+            while !matches!(peer.next().await.unwrap().unwrap(), Message::Ping(_)) {}
+            peer.flush().await.unwrap();
+            if half_closed {
+                peer.send(Message::binary(client.seal(&Frame::Keepalive).unwrap()))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(
+            task.await
+                .unwrap()
+                .unwrap_err()
+                .is::<tokio::time::error::Elapsed>()
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(65));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ssh_peer_keepalive_refreshes_timeout_and_data_refreshes_drain() {
+    let (mut client, mut peer, mut local, task) = bridge_pair(ik::FLAG_MUX_SSH).await;
+    sleep(Duration::from_secs(45)).await;
+    peer.send(Message::binary(client.seal(&Frame::Keepalive).unwrap()))
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(45)).await;
+    local.shutdown().await.unwrap();
+    while client
+        .open(&tunnel::binary(&mut peer).await.unwrap())
+        .unwrap()
+        != Frame::Fin
+    {}
+    for _ in 0..2 {
+        sleep(Duration::from_secs(45)).await;
+        peer.send(Message::binary(client.seal(&Frame::Data(vec![1])).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(local.read_u8().await.unwrap(), 1);
+    }
+    peer.send(Message::binary(client.seal(&Frame::Fin).unwrap()))
+        .await
+        .unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ssh_remote_fin_bounds_idle_local_drain() {
+    let (mut client, mut peer, mut local, task) = bridge_pair(ik::FLAG_MUX_SSH).await;
+    let start = Instant::now();
+    peer.send(Message::binary(client.seal(&Frame::Fin).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(local.read(&mut [0; 1]).await.unwrap(), 0);
+    assert!(
+        task.await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("drain")
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(65));
 }
 
 #[tokio::test(start_paused = true)]

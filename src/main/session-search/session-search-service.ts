@@ -29,7 +29,7 @@ import {
   type SessionSearchScriptAnswer,
   type SessionSearchScriptRequest,
 } from "./session-search-protocol";
-import { sessionSearchScript } from "./session-search-script";
+import { sessionIndexScript, sessionQueryScript } from "./session-search-script";
 import type { SessionSearchSettings } from "./session-search-settings";
 
 export interface SessionSearchServiceOptions {
@@ -50,8 +50,8 @@ export interface SessionSearchServiceOptions {
 }
 
 export interface SessionSearchTiming {
-  /** The pass before each search: short, so results come at once; the background catches up. */
-  searchPassSeconds: number;
+  /** Throttle background maintenance while a search window is active. */
+  activeRefreshMs: number;
   /** The query's own deadline on the host. */
   querySeconds: number;
   /** One background round. */
@@ -75,12 +75,12 @@ export interface SessionSearchTiming {
 }
 
 const DEFAULT_TIMING: SessionSearchTiming = {
-  searchPassSeconds: 3,
+  activeRefreshMs: 20_000,
   querySeconds: 8,
   indexRoundSeconds: 20,
   graceSeconds: 20,
   // Orca reconciles its local index every 20 seconds; over ssh that would be a command every 20
-  // seconds per host, so here it is every ten minutes, plus the pass before every search.
+  // seconds per host, so here it is every ten minutes, plus throttled maintenance for active sources.
   refreshIntervalMs: 10 * 60_000,
   firstRefreshMs: 60_000,
   catchUpRounds: 30,
@@ -112,6 +112,7 @@ interface SourceState {
   problem?: SessionSearchProblem;
   /** When a background pass last changed the index. */
   changedAt?: number;
+  lastAttempt?: number;
 }
 
 /** What LocalCommandRunner is handed for this Mac: it runs here and reads nothing of the record. */
@@ -139,7 +140,7 @@ export function cleanSessionSearchQuery(query: unknown): string {
 /**
  * Search across Agent conversations. Each computer keeps its own index and answers for itself:
  * this Mac (in Moshi's data directory) and every host (in ~/.moshi/search/ there) run the same
- * script, which brings the index up to date and answers the query. Hosts that are this Mac are not
+ * ranking logic. Only background passes maintain the index. Hosts that are this Mac are not
  * searched again: this Mac's index covers them (as 统计和使用情况 does). One search per computer at
  * a time, and a newer query takes the place of one still waiting; background passes keep enabled
  * indexes current and never hold a search up (the script lets a search read while a pass writes).
@@ -150,7 +151,7 @@ export class SessionSearchService {
   private readonly now: () => number;
   private readonly states = new Map<string, SourceState>();
   /** Per computer: a search running, and the one waiting to run after it. */
-  private readonly lanes = new Map<string, { busy: boolean; waiting?: (go: boolean) => void; running?: Promise<unknown> }>();
+  private readonly lanes = new Map<string, { busy: boolean; waiting?: (go: boolean) => void; running?: Promise<unknown>; controller?: AbortController }>();
   /** Per computer: the background pass running. */
   private readonly passes = new Map<string, Promise<void>>();
   private timer: NodeJS.Timeout | undefined;
@@ -170,6 +171,11 @@ export class SessionSearchService {
 
   stop(): void {
     this.stopped = true;
+    for (const lane of this.lanes.values()) {
+      lane.waiting?.(false);
+      lane.waiting = undefined;
+      lane.controller?.abort();
+    }
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
   }
@@ -233,7 +239,12 @@ export class SessionSearchService {
   }
 
   private view(): SessionSearchSource[] {
-    return this.targets().map((target) => {
+    const targets = this.targets();
+    const keys = new Set(targets.map(target => target.key));
+    for (const key of this.states.keys()) {
+      if (!keys.has(key) && !this.passes.has(key) && !this.lanes.has(key)) this.states.delete(key);
+    }
+    return targets.map((target) => {
       const state = this.states.get(target.key);
       return {
         key: target.key,
@@ -323,22 +334,30 @@ export class SessionSearchService {
     const request: SessionSearchScriptRequest = {
       v: SESSION_SEARCH_PROTOCOL_VERSION,
       op: "search",
-      seconds: this.timing.searchPassSeconds,
       querySeconds: this.timing.querySeconds,
       query: cleanSessionSearchQuery(input.query),
       agents,
       sort: input.sort === "newest" ? "newest" : "relevance",
       limit: SESSION_SEARCH_LIMIT,
     };
-    return this.inLane(source, async (): Promise<SessionSearchResult> => {
+    return this.inLane(source, async (signal): Promise<SessionSearchResult> => {
       // Turned off (or cleared) while this one waited: it does not start the index again.
       if (!this.options.settings.isEnabled(source)) return { source, outcome: "disabled", hits: [] };
       const started = this.now();
       try {
-        const answer = await this.run(target, request);
+        const answer = await this.run(target, request, signal);
+        const state = this.state(source);
+        // Foreground reads skip COUNT(*) and file enumeration. Retain counts
+        // from the last background pass, including one that finished mid-query.
+        if (answer.index?.built && state.status?.built) {
+          const older = state.status.revision !== undefined && answer.index.revision !== undefined
+            ? state.status.revision > answer.index.revision
+            : (state.status.lastPassAt ?? 0) > (answer.index.lastPassAt ?? 0);
+          answer.index = older
+            ? state.status : { ...state.status, ...answer.index };
+        }
         this.record(source, answer);
-        // Still catching up (a first index, or much written since): the background goes on with it.
-        if ((answer.index?.due ?? 0) > 0 && !answer.pass?.locked) void this.catchUp(source);
+        if (!answer.index?.built || (answer.index.due ?? 0) > 0 || this.timer) this.refreshActiveSource(source);
         return {
           source,
           outcome: "searched",
@@ -348,7 +367,9 @@ export class SessionSearchService {
           durationMs: this.now() - started,
         };
       } catch (error) {
+        if (signal.aborted) return { source, outcome: "superseded", hits: [] };
         const problem = this.fail(source, error);
+        if (problem.code === "index") this.refreshActiveSource(source);
         return { source, outcome: "failed", hits: [], problem };
       }
     }, { source, outcome: "superseded", hits: [] });
@@ -423,12 +444,22 @@ export class SessionSearchService {
     return {};
   }
 
+  private refreshActiveSource(key: string): void {
+    // A locked or damaged index must not launch another writer on each keystroke.
+    const last = this.states.get(key)?.lastAttempt ?? -Infinity;
+    if (!this.stopped && this.now() - last >= this.timing.activeRefreshMs) void this.catchUp(key);
+  }
+
   /** Background rounds for one computer until its index has caught up (or the rounds run out). */
   private catchUp(key: string): Promise<void> {
     const running = this.passes.get(key);
     if (running) return running;
-    const counts = (): string => `${this.states.get(key)?.status?.sessions ?? ""}|${this.states.get(key)?.status?.messages ?? ""}`;
-    const before = counts();
+    const content = () => {
+      const status = this.states.get(key)?.status;
+      return status?.revision ?? `${status?.sessions ?? ""}|${status?.messages ?? ""}`;
+    };
+    const before = content();
+    this.state(key).lastAttempt = this.now();
     const pass = (async (): Promise<void> => {
       for (let round = 0; round < this.timing.catchUpRounds && !this.stopped; round++) {
         let target: Target;
@@ -445,42 +476,47 @@ export class SessionSearchService {
         }
       }
     })().finally(() => {
-      // The window asks again when this changes: new conversations or messages came in.
-      if (counts() !== before) this.state(key).changedAt = this.now();
+      if (content() !== before) {
+        const state = this.state(key);
+        state.changedAt = Math.max(this.now(), (state.changedAt ?? 0) + 1);
+      }
       this.passes.delete(key);
     });
     this.passes.set(key, pass);
     return pass;
   }
 
-  private async inLane<T>(key: string, work: () => Promise<T>, superseded: T): Promise<T> {
+  private async inLane<T>(key: string, work: (signal: AbortSignal) => Promise<T>, superseded: T): Promise<T> {
     let lane = this.lanes.get(key);
     if (!lane) {
       lane = { busy: false };
       this.lanes.set(key, lane);
     }
     if (lane.busy) {
+      lane.controller?.abort();
       lane.waiting?.(false);
       const current = lane;
       const go = await new Promise<boolean>((resolve) => { current.waiting = resolve; });
       if (!go) return superseded;
     }
     lane.busy = true;
-    const running = work();
+    lane.controller = new AbortController();
+    const running = work(lane.controller.signal);
     lane.running = running;
     try {
       return await running;
     } finally {
       lane.running = undefined;
+      lane.controller = undefined;
       const waiting = lane.waiting;
       lane.waiting = undefined;
       // The waiting search runs next; the lane stays busy for it.
       if (waiting) waiting(true);
-      else lane.busy = false;
+      else this.lanes.delete(key);
     }
   }
 
-  private async run(target: Target, request: SessionSearchScriptRequest): Promise<SessionSearchScriptAnswer> {
+  private async run(target: Target, request: SessionSearchScriptRequest, signal?: AbortSignal): Promise<SessionSearchScriptAnswer> {
     const runner = target.local ? this.options.local : this.options.remote;
     const body: SessionSearchScriptRequest = target.local ? { ...request, dir: this.options.localIndexDirectory } : request;
     const budget = request.op === "clear" ? request.wait ?? 0 : (request.seconds ?? 0) + ((request.op === "search" || request.op === "context") ? this.timing.querySeconds : 0);
@@ -489,7 +525,8 @@ export class SessionSearchService {
     let stdout: string;
     try {
       // -I: nothing is imported from the host's working directory or user site, PYTHON* is ignored; -B: no bytecode is written.
-      stdout = (await runner.run(target.host, ["python3", "-I", "-B", "-c", sessionSearchScript], { stdin: JSON.stringify(body), timeoutMs })).stdout;
+      const script = request.op === "search" ? sessionQueryScript : sessionIndexScript;
+      stdout = (await runner.run(target.host, ["python3", "-I", "-B", "-c", script], { stdin: JSON.stringify(body), timeoutMs, signal })).stdout;
     } catch (error) {
       if (error instanceof RemoteCommandError && error.exitCode === 127) throw new SearchFailure("no-python");
       if (/timed out/iu.test(errorText(error)) || this.now() - started >= timeoutMs - 250) throw new SearchFailure("timeout");

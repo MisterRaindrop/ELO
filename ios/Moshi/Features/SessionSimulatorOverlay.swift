@@ -525,7 +525,8 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
 
     @discardableResult
     func submit(message: String, agent: AgentSessionModel, store: WorkspaceStore, sessionID: String) async -> Bool {
-        guard canSubmit(message, agent: agent, store: store, sessionID: sessionID) else { return false }
+        guard canSubmit(message, agent: agent, store: store, sessionID: sessionID),
+              let destination = agent.scope(store: store, sessionID: sessionID), destination.isAgent else { return false }
         let scope = sessionScope
         let initialLayout = layout
         isSubmitting = true
@@ -535,7 +536,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         let deadline = ContinuousClock.now + .milliseconds(1500)
         let client = store.macClient
         let snapshot: (SimulatorUIAnnotation, String)?
-        do { snapshot = try await uploadLatestSnapshot(queuedAnnotations, store: store, sessionID: sessionID) }
+        do { snapshot = try await uploadLatestSnapshot(queuedAnnotations, store: store, agent: agent, destination: destination) }
         catch {
             if sessionScope == scope {
                 submissionError = "标注截图上传失败：\(error.localizedDescription)"
@@ -543,7 +544,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
             return false
         }
         await waitForInspections(until: deadline)
-        guard sessionScope == scope, store.macClient === client, store.session(sessionID) != nil else {
+        guard sessionScope == scope, store.macClient === client, agent.scope(store: store, sessionID: sessionID) == destination else {
             if sessionScope == scope {
                 submissionError = "会话连接已更改，请检查草稿后重试。"
             }
@@ -556,17 +557,12 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
                 submissionError = "会话暂时无法排队，请稍后重试。"
                 return false
             }
-            var enqueued = false
-            agent.updateQueue(store: store, sessionID: sessionID) {
-                $0.enqueue(text)
-                enqueued = true
-            }
-            guard enqueued else {
-                submissionError = "会话暂时无法排队，请稍后重试。"
+            guard await agent.enqueue(text, in: destination, store: store) else {
+                submissionError = agent.queueError ?? "会话暂时无法排队，请稍后重试。"
                 return false
             }
         } else {
-            guard await agent.send(text, store: store, sessionID: sessionID) else {
+            guard await agent.send(text, store: store, sessionID: sessionID, transcriptIdentity: destination.transcriptIdentity) else {
                 if sessionScope == scope { submissionError = agent.error }
                 return false
             }
@@ -601,7 +597,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
     }
 
     private func uploadLatestSnapshot(_ annotations: [SimulatorUIAnnotation], store: WorkspaceStore,
-                                      sessionID: String) async throws -> (SimulatorUIAnnotation, String)? {
+                                      agent: AgentSessionModel, destination: ConversationScope) async throws -> (SimulatorUIAnnotation, String)? {
         guard store.isRemote, store.capabilities.contains("mobile:session-upload-directory"),
               let latest = annotations.last else { return nil }
         let client = store.macClient
@@ -636,7 +632,9 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         defer { try? FileManager.default.removeItem(at: file) }
         try Task.checkCancellation()
         guard store.macClient === client else { throw MacError.disconnected }
-        let path = try await store.uploadToSessionHost(file, sessionID: sessionID)
+        let path = try await store.uploadToSessionHost(file, scope: destination) {
+            agent.scope(store: store, sessionID: destination.sessionID) == destination
+        }
         guard store.macClient === client else { throw MacError.disconnected }
         uploadedSnapshot = (latest.id, path)
         return (latest, path)
@@ -719,7 +717,8 @@ struct SessionSimulatorOverlay: View {
     let simulator: SessionSimulatorController
     let agent: AgentSessionModel
     let sessionID: String
-    let draft: Binding<String>
+    let scratch: SessionScratch
+    private var draft: Binding<String> { Bindable(scratch).chatDraft }
     @Binding var attachments: [SessionPendingAttachment]
     let composerHeight: CGFloat
     var chatAvailable: Bool = true
@@ -1124,7 +1123,7 @@ struct SessionSimulatorOverlay: View {
     }
 
     private var expandedComposer: some View {
-        let enabled = chatAvailable && simulator.canSubmit(draft.wrappedValue, hasAttachments: !attachments.isEmpty,
+        let enabled = chatAvailable && scratch.chatReady && scratch.chatSubmission == nil && simulator.canSubmit(draft.wrappedValue, hasAttachments: !attachments.isEmpty,
                                                            agent: agent, store: store, sessionID: sessionID)
         return VStack(alignment: .leading, spacing: 5) {
             if simulator.isMacWindow && simulator.isLive {
@@ -1148,6 +1147,7 @@ struct SessionSimulatorOverlay: View {
                         TextField(simulator.queuedAnnotations.isEmpty ? "输入修改意见…" : "补充说明后一起发送…", text: draft)
                             .font(.subheadline).submitLabel(.send)
                             .onSubmit { submit() }
+                            .disabled(!scratch.chatReady)
                             .accessibilityIdentifier("sessionSimulator.draft")
                         Button(action: submit) {
                             Group {
@@ -1187,10 +1187,17 @@ struct SessionSimulatorOverlay: View {
     }
 
     private func submit() {
+        guard let target = agent.scope(store: store, sessionID: sessionID), target.isAgent,
+              scratch.matches(target), let receipt = scratch.beginChatSend() else { return }
+        let connection = store.connectionGeneration
+        let outgoing = attachments
+        let message = SessionAttachmentParser.compose(draft: scratch.chatDraft, quotedPaths: outgoing.map(\.quotedPath))
         Task {
-            let outgoing = attachments
-            if await simulator.submit(draft: draft, quotedPaths: outgoing.map(\.quotedPath),
-                                      agent: agent, store: store, sessionID: sessionID) {
+            var sent = false
+            defer { scratch.finishChatSend(receipt, sent: sent) }
+            guard connection == store.connectionGeneration, target == agent.scope(store: store, sessionID: sessionID) else { return }
+            sent = await simulator.submit(message: message, agent: agent, store: store, sessionID: sessionID)
+            if sent, connection == store.connectionGeneration, target == agent.scope(store: store, sessionID: sessionID) {
                 let sentIDs = Set(outgoing.map(\.id))
                 attachments.removeAll { sentIDs.contains($0.id) }
                 didSend()

@@ -28,9 +28,10 @@ impl Default for HttpClientOptions {
 }
 
 /// Two separate pools with no shared connection or proxy-auth state.
+#[derive(Clone)]
 pub struct DualHttpClientPool {
     options: HttpClientOptions,
-    clients: RwLock<Clients>,
+    clients: Arc<RwLock<Clients>>,
 }
 
 struct Clients {
@@ -47,7 +48,7 @@ impl DualHttpClientPool {
         let clients = Clients::build(&config, &options)?;
         Ok(Self {
             options,
-            clients: RwLock::new(clients),
+            clients: Arc::new(RwLock::new(clients)),
         })
     }
 
@@ -80,24 +81,34 @@ impl DualHttpClientPool {
 impl Clients {
     fn build(config: &DualProxyConfig, options: &HttpClientOptions) -> CoreResult<Self> {
         Ok(Self {
-            app: build_client(&config.app_proxy, options)?,
-            ai: build_client(&config.ai_proxy, options)?,
+            app: build_client(&config.app_proxy, options, false)?,
+            ai: build_client(&config.ai_proxy, options, true)?,
         })
     }
 }
 
-fn build_client(config: &NetworkProxyConfig, options: &HttpClientOptions) -> CoreResult<Client> {
+fn build_client(
+    config: &NetworkProxyConfig,
+    options: &HttpClientOptions,
+    ai: bool,
+) -> CoreResult<Client> {
     let policy = Arc::new(ProxyPolicy::new(config, options.pac_resolver.as_ref())?);
     let redirect_policy = Arc::clone(&policy);
     let default_redirect = redirect::Policy::default();
     let mut builder = Client::builder()
         .use_rustls_tls()
         .connect_timeout(options.connect_timeout)
+        .pool_max_idle_per_host(if ai { 8 } else { 16 })
+        .tcp_keepalive(Duration::from_secs(30))
         .no_proxy()
         .proxy(Proxy::custom(move |url| {
             policy.endpoint_for(url).map(|proxy| proxy.url().clone())
         }))
         .redirect(redirect::Policy::custom(move |attempt| {
+            // Providers can use non-standard API-key headers. Never forward them.
+            if ai {
+                return attempt.stop();
+            }
             if let Some(previous) = attempt.previous().last() {
                 let next = attempt.url();
                 if previous.origin() != next.origin()
@@ -114,7 +125,10 @@ fn build_client(config: &NetworkProxyConfig, options: &HttpClientOptions) -> Cor
     if let Some(timeout) = options.request_timeout {
         builder = builder.timeout(timeout);
     }
-    if let Some(timeout) = options.read_timeout {
+    if let Some(timeout) = options
+        .read_timeout
+        .or_else(|| ai.then(|| Duration::from_secs(120)))
+    {
         builder = builder.read_timeout(timeout);
     }
     builder.build().map_err(|_| {

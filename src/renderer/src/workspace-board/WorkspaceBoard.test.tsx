@@ -11,6 +11,7 @@ import { projectKey } from "../session/projects";
 import { worktreeKey } from "../session/worktree-groups";
 import { endSidebarWorktreeDrag, startSidebarWorktreeDrag, WORKTREE_DRAG_MIME } from "./sidebar-drag-bridge";
 import { WorkspaceBoard } from "./WorkspaceBoard";
+import { BoardDropGeometry, getCardDropTarget, resolveCardDropIndexFromRects, resolveCardDropIndicatorY } from "./use-board-pointer-drag";
 
 afterEach(() => {
   endSidebarWorktreeDrag();
@@ -405,8 +406,7 @@ describe("WorkspaceBoard", () => {
     fireEvent.contextMenu(cardA, { clientX: 100, clientY: 100 });
     const sleepButton = screen.getByRole("menuitem", { name: "休眠" });
     fireEvent.click(sleepButton);
-    await Promise.resolve();
-    await Promise.resolve();
+    expect(await screen.findByRole("alert")).toHaveTextContent("sleep failed");
     expect(onSleepWorktrees).toHaveBeenCalledTimes(1);
     expect(projects.sleepingWorktrees ?? []).not.toContain(keyA);
 
@@ -1053,9 +1053,64 @@ describe("WorkspaceBoard interaction paths", () => {
     expect(view.projects().worktreeStatuses).toEqual({ [keyA]: "completed", [keyB]: "completed" });
   });
 
+  it("reports rejected and unsuccessful open-in results, retries the original checkout, and handles copy errors", async () => {
+    const open = vi.fn()
+      .mockResolvedValueOnce({ ok: false, error: "App missing" })
+      .mockRejectedValueOnce(new Error("Error invoking remote method 'worktrees:open-in': Error: Launch denied"))
+      .mockResolvedValueOnce({ ok: true });
+    const invoke = vi.fn(async (channel: string, input?: unknown) => {
+      if (channel === worktreeChannels.openIn) return open(input);
+      if (channel === ipcChannels.clipboardWriteText) throw new Error("Clipboard denied");
+      return [];
+    });
+    const view = renderControlledBoard(populatedBoardProjects, { worktreeInvoke: invoke as never });
+    chooseSubmenuAction(view.card(keyA), "Open In", "Terminal");
+    expect(await screen.findByRole("alert")).toHaveTextContent("App missing");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    const issue = await screen.findByRole("alert");
+    expect(issue).toHaveTextContent("Launch denied");
+    expect(issue).not.toHaveTextContent("Error invoking remote method");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
+    expect(screen.queryByRole("alert")).toBeNull();
+    const target = { hostId: "local", path: WT_A, target: "terminal" };
+    expect(open.mock.calls).toEqual([[target], [target], [target]]);
+    chooseSubmenuAction(view.card(keyB), "Copy", "Copy Path");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Clipboard denied");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss message" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("rejects invalid and mixed stale drops without changing membership or accidentally accepting native files", () => {
+    const initial = { directories: [], expanded: [], workspaceBoardKeys: [] };
+    const view = renderControlledBoard(initial);
+    const lane = screen.getByRole("region", { name: "Done" });
+    startSidebarWorktreeDrag({ keys: [keyB] });
+    const files = { types: ["Files"], getData: () => "" };
+    fireEvent.dragOver(lane, { dataTransfer: files });
+    expect(lane).not.toHaveClass("wb-lane--drag-over");
+    expect(screen.getByRole("status")).toHaveTextContent("Drag a project name");
+    fireEvent.drop(lane, { dataTransfer: files });
+    endSidebarWorktreeDrag();
+    for (const payload of ["bad-json", "[]", JSON.stringify([keyA, worktreeKey("other", WT_B)])]) {
+      fireEvent.drop(lane, { dataTransfer: { types: [WORKTREE_DRAG_MIME], getData: () => payload } });
+      expect(screen.getByRole("alert")).toHaveTextContent("Workspace not found");
+      expect(view.projects()).toEqual(initial);
+    }
+  });
+
+  it("reports a failed removal without blindly replaying stale sessions", async () => {
+    const onRemoveProject = vi.fn().mockRejectedValueOnce(new Error("Stop failed"));
+    const view = renderControlledBoard(populatedBoardProjects, { onRemoveProject });
+    chooseCardAction(view.card(keyMain), "Remove Project from ELO");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Stop failed");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(onRemoveProject).toHaveBeenCalledOnce();
+  });
+
   it("manages unread state, mute, status, handoff, and opening or copying a worktree", async () => {
     const invoke = vi.fn().mockImplementation(async (channel: string) => {
       if (channel === worktreeChannels.openInApps) return [{ id: "terminal", label: "Terminal", available: true }];
+      if (channel === worktreeChannels.openIn) return { ok: true };
       return undefined;
     });
     const onAcknowledgeSession = vi.fn(), onHandToBot = vi.fn();
@@ -1177,6 +1232,72 @@ function mockHitTesting(hit: (x: number, y: number) => Element | null) {
 }
 
 describe("WorkspaceBoard drag feedback", () => {
+  it("binary searches both the insertion slot and indicator across sparse card indices", () => {
+    let accesses = 0;
+    const rects = Array.from({ length: 500 }, (_, i) => ({
+      get top() { accesses++; return i * 20; },
+      get bottom() { accesses++; return i * 20 + 16; },
+      get index() { accesses++; return i * 2; },
+    }));
+    expect(resolveCardDropIndexFromRects(rects, 400 * 20 + 8)).toBe(802);
+    expect(resolveCardDropIndicatorY(rects, 802, 0)).toBe(8018);
+    expect(accesses).toBeLessThan(40);
+    expect(resolveCardDropIndexFromRects(rects, 10000)).toBe(999);
+  });
+
+  it("indexes 500 cards once, adjusts scroll and resized heights, and invalidates reordered lanes", async () => {
+    let resize!: ResizeObserverCallback;
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: ResizeObserverCallback) { resize = callback; }
+      observe = vi.fn();
+      disconnect = disconnect;
+    });
+    const geometry = new BoardDropGeometry();
+    onTestFinished(() => { geometry.clear(); vi.unstubAllGlobals(); });
+    const board = document.createElement("div");
+    const lane = document.createElement("section");
+    lane.dataset.workspaceStatusDropTarget = "";
+    lane.dataset.workspaceStatus = "in-progress";
+    const scroll = document.createElement("div");
+    scroll.dataset.workspaceBoardLaneScroll = "";
+    lane.append(scroll);
+    board.append(lane);
+    mockRect(scroll, { top: 100, height: 500, left: 40, width: 200 });
+    mockHitTesting(() => scroll);
+    let reads = 0;
+    for (let i = 0; i < 500; i++) {
+      const card = document.createElement("div");
+      card.dataset.workspaceBoardCardId = String(i);
+      card.dataset.workspaceBoardCardIndex = String(i);
+      card.getClientRects = () => ({ length: 1 } as DOMRectList);
+      card.getBoundingClientRect = () => {
+        reads++;
+        return new DOMRect(40, 100 + i * 50 - scroll.scrollTop, 200, 46);
+      };
+      scroll.append(card);
+    }
+    const target = () => getCardDropTarget(board, 50, 170, geometry);
+    expect(target().dropIndex).toBe(1);
+    for (let i = 1; i < 100; i++) {
+      scroll.scrollTop = 50 * i;
+      expect(target().dropIndex).toBe(i + 1);
+    }
+    expect(reads).toBe(500);
+    resize([{ target: scroll.firstElementChild!, borderBoxSize: [{ blockSize: 96 }] } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+    expect(target().dropIndex).toBe(99);
+    expect(reads).toBe(500);
+    // Final release bypasses stale geometry even before observer delivery.
+    expect(getCardDropTarget(board, 50, 170).dropIndex).toBe(100);
+    expect(reads).toBe(1000);
+    scroll.firstElementChild!.remove();
+    await Promise.resolve();
+    expect(target().dropIndex).toBe(100);
+    expect(reads).toBe(1499);
+    geometry.clear();
+    expect(disconnect).toHaveBeenCalledTimes(2);
+  });
+
   it("shows the insertion point, scrolls at lane edges, and cleans up a cancelled drag and its click", () => {
     vi.useFakeTimers();
     const view = renderControlledBoard({ ...populatedBoardProjects, workspaceBoardSortBy: "manual" });
@@ -1221,7 +1342,9 @@ describe("WorkspaceBoard drag feedback", () => {
     expect(a).toHaveAttribute("data-workspace-board-card-pointer-dragging", "true");
     expect(indicator()).toHaveStyle({ transform: "translate3d(48px, 126px, 0)" });
 
+    laneCards.forEach((card) => vi.mocked(card.getBoundingClientRect).mockClear());
     move(90, 195);
+    for (const card of laneCards) expect(card.getBoundingClientRect).not.toHaveBeenCalled();
     expect(indicator()).toHaveStyle({ transform: "translate3d(48px, 190px, 0)" });
     move(330, 420);
     expect(indicator()).toHaveAttribute("data-workspace-status", "in-progress");

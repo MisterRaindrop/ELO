@@ -11,10 +11,11 @@ import {
   autopilotFocusChannel,
   type AutopilotBrowserCommand,
   type AutopilotChangedEvent,
+  type AutopilotSnapshot,
 } from "../shared/autopilot-contracts";
 import { hookChannels, hookEventChannels, type HostHookStatus } from "../shared/hook-contracts";
 import { executionChannels } from "../shared/execution-contracts";
-import { botChangedChannel, botChannels, botFocusChannel, type BotChangedEvent } from "../shared/bot-contracts";
+import { botChangedChannel, botChannels, botFocusChannel, type BotChangedEvent, type BotWorkspaceSnapshot } from "../shared/bot-contracts";
 import { updaterChangedChannel, updaterChannels, type UpdateState } from "../shared/updater-contracts";
 import {
   agentCliUpdateEventChannels,
@@ -337,6 +338,24 @@ const streamBridge = createMessageChannelBridge({
   },
 });
 
+// The host broadcasts to every window, including while the main App bundle is loading.
+// Only the main workspace owns browser requests. Keep one consumer across React remounts.
+type BrowserCommandListener = (command: AutopilotBrowserCommand) => void;
+let browserConsumer: BrowserCommandListener | undefined;
+const earlyBrowserCommands = new Map<string, { command: AutopilotBrowserCommand; timer: ReturnType<typeof setTimeout> }>();
+function receiveBrowserCommand(_event: Electron.IpcRendererEvent, command: AutopilotBrowserCommand): void {
+  if (browserConsumer) return browserConsumer(command);
+  const { requestId } = command;
+  if (earlyBrowserCommands.has(requestId)) return;
+  const timer = setTimeout(() => {
+    earlyBrowserCommands.delete(requestId);
+    void ipcRenderer.invoke(autopilotChannels.browserCommandReply, {
+      requestId, error: "Workspace did not load in time",
+    }).catch(() => undefined);
+  }, 25_000);
+  earlyBrowserCommands.set(requestId, { command, timer });
+}
+
 interface GeminiPortMessage {
   sessionId: string;
   port: IsolatedPortFacade;
@@ -420,16 +439,30 @@ const bridge = {
     ipcRenderer.on(voiceCompanionChannels.openSettingsRequested, handler);
     return () => ipcRenderer.removeListener(voiceCompanionChannels.openSettingsRequested, handler);
   },
+  // Reuse the existing fixed IPC channels. Only badge inputs and palette labels cross
+  // contextBridge while the full workspaces are cold.
+  autopilotRunStates: async () => {
+    const snapshot: AutopilotSnapshot = await ipcRenderer.invoke(autopilotChannels.snapshot);
+    return snapshot.runs.map(({ state, unread }) => ({ state, unread }));
+  },
+  botConversationNames: async () => {
+    const snapshot: BotWorkspaceSnapshot = await ipcRenderer.invoke(botChannels.snapshot);
+    return snapshot.conversations.map(({ id, name }) => ({ id, name }));
+  },
   onAutopilotChanged: (listener: (event: AutopilotChangedEvent) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: AutopilotChangedEvent): void => listener(payload);
     ipcRenderer.on(autopilotChangedChannel, handler);
     return () => ipcRenderer.removeListener(autopilotChangedChannel, handler);
   },
   onAutopilotFocus: workspaceFocusSubscription(autopilotFocusChannel),
-  onAutopilotBrowserCommand: (listener: (command: AutopilotBrowserCommand) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, command: AutopilotBrowserCommand): void => listener(command);
-    ipcRenderer.on(autopilotBrowserCommandChannel, handler);
-    return () => ipcRenderer.removeListener(autopilotBrowserCommandChannel, handler);
+  onAutopilotBrowserCommand: (listener: BrowserCommandListener): (() => void) => {
+    browserConsumer = listener;
+    for (const [id, { command, timer }] of earlyBrowserCommands) {
+      earlyBrowserCommands.delete(id);
+      clearTimeout(timer);
+      listener(command);
+    }
+    return () => { if (browserConsumer === listener) browserConsumer = undefined; };
   },
   onBotChanged: (listener: (event: BotChangedEvent) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: BotChangedEvent): void => listener(payload);
@@ -519,6 +552,7 @@ const bridge = {
     streamBridge.subscribe(ipcChannels.snapshotChanged, listener),
   onCoreLifecycle: (listener: (event: CoreLifecycleEvent) => void): (() => void) =>
     streamBridge.subscribe(CORE_LIFECYCLE_EVENT_CHANNEL, listener),
+  getStreamTransportStats: () => streamBridge.getStats(),
   onTerminalData: (listener: (chunk: TerminalChunk) => void): (() => void) =>
     streamBridge.subscribe(ipcChannels.terminalData, listener),
   onTerminalExit: (listener: TerminalExitListener): (() => void) =>
@@ -563,6 +597,9 @@ const bridge = {
 };
 
 if (trustedDocument) {
+  if (!location.hash.startsWith("#surface-popout=") && !location.hash.startsWith("#voice-companion")) {
+    ipcRenderer.on(autopilotBrowserCommandChannel, receiveBrowserCommand);
+  }
   streamBridge.start();
   contextBridge.exposeInMainWorld("moshi", Object.freeze(bridge));
 }

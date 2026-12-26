@@ -1,6 +1,68 @@
 import SwiftUI
 import MoshiCore
 
+/// Read an older slice without disturbing the live cursor, delivery queue or approval state.
+/// Only a matching slice is published. The moving window also bounds unsuccessful searches.
+struct HistorySearchOperation: Sendable {
+    struct Window: Sendable {
+        let transcript: AgentTranscript
+        let projection: ChatTranscriptPresentation
+
+        init(_ transcript: AgentTranscript) {
+            self.transcript = transcript
+            projection = ChatTranscriptPresentation(entries: transcript.entries)
+        }
+
+        @concurrent func prepending(_ page: JSONValue) async throws -> Self {
+            var next = transcript
+            try next.apply(page)
+            guard next.beforeOffset != transcript.beforeOffset else { throw MacError.invalidResponse }
+            return Self(next.historyWindow(limit: AgentTranscript.maxPreservedHistoryRecords))
+        }
+
+        @concurrent static func earlierInRecord(_ transcript: AgentTranscript) async -> Self? {
+            transcript.earlierRecordWindow().map(Self.init)
+        }
+    }
+
+    private struct Cursor: Hashable {
+        let identity: String
+        let beforeOffset: Int
+    }
+
+    let targetID: String
+    var maxPages = 48
+
+    @concurrent func find(in live: AgentTranscript,
+                          fetch: @MainActor @Sendable (Int) async throws -> JSONValue) async throws -> Window? {
+        if live.hasEarlierInRecord {
+            let local = live.historyWindow(limit: 2_000, including: targetID)
+            if local.entries.contains(where: { $0.id == targetID }) { return Window(local) }
+        }
+        var window = live.historyWindow(limit: 1_024)
+        var visited = Set<Cursor>()
+        var emptyPages = 0
+        while let offset = window.beforeOffset, offset > 0, visited.count < maxPages,
+              visited.insert(Cursor(identity: window.identity, beforeOffset: offset)).inserted {
+            try Task.checkCancellation()
+            let page = try await fetch(offset)
+            try Task.checkCancellation()
+            guard page["available"].bool, page["mode"].string == "older",
+                  page["identity"].string == window.identity, !page["reset"].bool else { return nil }
+            let count = window.entries.count
+            try window.apply(page)
+            guard let next = window.beforeOffset, next < offset else { return nil }
+            if window.entries.contains(where: { $0.id == targetID }) {
+                return Window(window.historyWindow(limit: 2_000, including: targetID))
+            }
+            emptyPages = window.entries.count <= count ? emptyPages + 1 : 0
+            guard emptyPages < 2 else { return nil }
+            window = window.historyWindow(limit: 1_024)
+        }
+        return nil
+    }
+}
+
 /// The live Agent behind one tmux session: its transcript, the open
 /// permission prompt and the messages queued for its next turn. The chat and
 /// terminal share it so they show the same prompt.
@@ -10,6 +72,7 @@ import MoshiCore
     private var publishedAgent = ""
     private var publishedModel = ""
     private var publishedIdentity = ""
+    private var publishedAgentSessionID: String?
     private var publishedTruncated = false
 
     var transcriptState: String { publishedState }
@@ -21,10 +84,11 @@ import MoshiCore
     var transcript: AgentTranscript {
         get {
             // Preserve the full snapshot while observing only what the chat can display.
-            _ = (publishedState, publishedAgent, publishedModel, publishedIdentity, publishedTruncated, transcriptEntriesRevision)
+            _ = (publishedState, publishedAgent, publishedModel, publishedIdentity, publishedAgentSessionID, publishedTruncated, transcriptEntriesRevision)
             return rawTranscript
         }
         set {
+            if newValue.identity != rawTranscript.identity { closeHistoryWindow() }
             previewCatchUp = nil
             let presentation = newValue.entries == rawTranscript.entries ? nil : ChatTranscriptPresentation(
                 entries: newValue.entries, previous: projection
@@ -33,23 +97,38 @@ import MoshiCore
         }
     }
     private var projection = ChatTranscriptPresentation()
-    var cachedBlocks: [ChatBlock] { projection.blocks }
-    var appendedBlockStart: Int? { projection.appendedAt }
-    var cachedBlockSignatures: [Int] { projection.signatures }
-    var cachedJumpAnchors: [ChatJumpAnchor] { projection.anchors }
-    var cachedAnchorIndexByID: [String: Int] { projection.anchorIndexByID }
-    var cachedBlockIndexByID: [String: Int] { projection.blockIndexByID }
-    var cachedAnchorInsertionIndexByBlockID: [String: Int] { projection.anchorInsertionIndexByBlockID }
+    private var historyWindow: HistorySearchOperation.Window?
+    private var visibleProjection: ChatTranscriptPresentation { historyWindow?.projection ?? projection }
+    private(set) var searchingHistory = false
+    @ObservationIgnored private var searchGeneration = 0
+    var showingHistoryWindow: Bool { historyWindow != nil }
+    private(set) var canLocateMessage = false
+
+    var cachedBlocks: [ChatBlock] { visibleProjection.blocks }
+    var appendedBlockStart: Int? { visibleProjection.appendedAt }
+    var blockOverlap: ChatTranscriptPresentation.Overlap? { visibleProjection.overlap }
+    var changedBlockIndices: Set<Int> { visibleProjection.changedIndices }
+    var toolBlockIndices: [Int] { visibleProjection.toolIndices }
+    var cachedBlockSignatures: [Int] { visibleProjection.signatures }
+    var cachedJumpAnchors: [ChatJumpAnchor] { visibleProjection.anchors }
+    var cachedAnchorIndexByID: [String: Int] { visibleProjection.anchorIndexByID }
+    var cachedBlockIndexByID: [String: Int] { visibleProjection.blockIndexByID }
+    var cachedAnchorInsertionIndexByBlockID: [String: Int] { visibleProjection.anchorInsertionIndexByBlockID }
     private(set) var cachedChoicePrompt: ApprovalChoices.NumberedPrompt?
     private(set) var transcriptEntriesRevision = 0
-    private(set) var beforeOffset: Int?
-    var hasOlder: Bool { (beforeOffset ?? 0) > 0 }
+    private var historyEntriesRevision = 0
+    var visibleEntriesRevision: Int { showingHistoryWindow ? historyEntriesRevision : transcriptEntriesRevision }
+    private var liveEarlierInRecord = false
+    private var hasEarlierInRecord: Bool { historyWindow?.transcript.hasEarlierInRecord ?? liveEarlierInRecord }
+    private var liveBeforeOffset: Int?
+    var beforeOffset: Int? { historyWindow?.transcript.beforeOffset ?? liveBeforeOffset }
+    var hasOlder: Bool { hasEarlierInRecord || (beforeOffset ?? 0) > 0 }
     private(set) var loadingOlder = false
     private(set) var historyError: String?
     @ObservationIgnored var readingHistory = false
     @ObservationIgnored var viewport: ChatTextLayoutEngine.Viewport?
     @ObservationIgnored private var pollGeneration = 0
-    @ObservationIgnored private var target: SessionInstantCache.Key?
+    private var target: ConversationScope?
     var error: String?
     private(set) var transcriptUnavailable = false
     var sending = false
@@ -60,6 +139,8 @@ import MoshiCore
     var refresh = 0
     /// The queued message being sent; it can no longer be taken back.
     var inFlightID: String?
+    var queueError: String?
+    @ObservationIgnored var deliveryFinished: (() -> Void)?
     @ObservationIgnored private var approvalGeneration = 0
     @ObservationIgnored private var pollSleep: Task<Void, Never>?
     @ObservationIgnored private var wakePending = false
@@ -67,22 +148,76 @@ import MoshiCore
     @ObservationIgnored private var previewCatchUp: AgentTranscript?
     @ObservationIgnored var saveTranscriptPreview: (@MainActor (AgentTranscript) -> Void)?
 
-    var showingCachedPreview: Bool { !transcriptIdentity.isEmpty && rawTranscript.cursor.isEmpty }
+    private(set) var showingCachedPreview = false
 
     func hydratePreview(_ cached: SessionInstantCache.Chat) {
         guard rawTranscript.identity.isEmpty, !cached.entries.isEmpty else { return }
-        transcript = AgentTranscript(previewEntries: cached.entries, identity: cached.identity)
+        transcript = AgentTranscript(previewEntries: cached.entries, identity: cached.identity, agentSessionID: cached.agentSessionID)
         previewCatchUp = AgentTranscript()
     }
 
     func toolGroupSummary(for blockID: String) -> ChatToolGroupSummary? {
-        projection.summaries[blockID]?.withSessionWorking(transcriptState == "working")
+        visibleProjection.summaries[blockID]?.withSessionWorking(transcriptState == "working")
+    }
+
+    func closeHistoryWindow() {
+        searchGeneration &+= 1
+        searchingHistory = false
+        guard historyWindow != nil else { return }
+        historyWindow = nil
+        loadingOlder = false
+        historyError = nil
+        transcriptGeneration &+= 1
+    }
+
+    /// Forward polls can trim their own window while this operation is in flight.
+    /// Neither a replacement jump nor a changed conversation may publish a stale result.
+    func locateMessage(_ id: String,
+                       fetch: @MainActor @Sendable (Int) async throws -> JSONValue) async throws -> Bool {
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        searchingHistory = true
+        defer { if searchGeneration == generation { searchingHistory = false } }
+        if visibleProjection.blockIndexByID[id] != nil { return true }
+        if projection.blockIndexByID[id] != nil {
+            closeHistoryWindow()
+            return true
+        }
+        let result = try await HistorySearchOperation(targetID: id).find(in: rawTranscript) { offset in
+            guard generation == self.searchGeneration else { throw CancellationError() }
+            return try await fetch(offset)
+        }
+        try Task.checkCancellation()
+        guard generation == searchGeneration else { throw CancellationError() }
+        guard let result else { return false }
+        publishHistory(result)
+        return true
+    }
+
+    private func publishHistory(_ window: HistorySearchOperation.Window) {
+        historyWindow = window
+        historyError = nil
+        loadingOlder = false
+        historyEntriesRevision &+= 1
+        transcriptGeneration &+= 1
+    }
+
+    /// Run on the same polling lane as a network-backed history request.
+    func loadEarlierInRecord(isCurrent: () -> Bool = { true }) async -> Bool {
+        guard loadingOlder, hasEarlierInRecord else { return false }
+        let generation = transcriptGeneration
+        let source = historyWindow?.transcript ?? rawTranscript
+        if let window = await HistorySearchOperation.Window.earlierInRecord(source),
+           !Task.isCancelled, generation == transcriptGeneration, isCurrent() {
+            publishHistory(window)
+        }
+        return true
     }
 
     /// Enqueue on the polling lane. A second drag while the read is in flight
     /// cannot request the same boundary twice or race the forward cursor.
     func requestOlder() {
-        guard hasOlder, !loadingOlder, !transcriptUnavailable else { return }
+        guard hasOlder, !loadingOlder, !searchingHistory, !transcriptUnavailable else { return }
         readingHistory = true
         historyError = nil
         loadingOlder = true
@@ -94,7 +229,7 @@ import MoshiCore
         var input: [String: JSONValue] = [
             "hostId": .string(hostID), "sessionId": .string(sessionID), "cursor": .string(cursor)
         ]
-        if loadingOlder, let beforeOffset, beforeOffset > 0 {
+        if loadingOlder, !hasEarlierInRecord, let beforeOffset, beforeOffset > 0 {
             input["beforeOffset"] = .number(Double(beforeOffset))
             input["identity"] = .string(rawTranscript.identity)
         } else if cursor.isEmpty {
@@ -105,12 +240,28 @@ import MoshiCore
 
     func applyTranscriptPage(_ page: JSONValue, isCurrent: () -> Bool = { true }) async throws {
         let generation = transcriptGeneration
-        let (next, presentation, deferPublication) = try await ChatTranscriptPresentation.applying(
+        if page["mode"].string == "older", let historyWindow {
+            let window = try await historyWindow.prepending(page)
+            try Task.checkCancellation()
+            guard generation == transcriptGeneration, isCurrent() else { throw CancellationError() }
+            publishHistory(window)
+            return
+        }
+        let publication = try await ChatTranscriptPresentation.applying(
             page, to: previewCatchUp ?? rawTranscript, visible: rawTranscript,
-            projection: projection, preservingHistory: readingHistory, viewport: viewport
+            projection: projection, preservingHistory: readingHistory && historyWindow == nil,
+            viewport: historyWindow == nil ? viewport : nil
         )
         try Task.checkCancellation()
         guard generation == transcriptGeneration, isCurrent() else { throw CancellationError() }
+        if case let .forward(change, delta) = publication {
+            try rawTranscript.applyForward(change)
+            if let delta { projection.apply(delta) }
+            publishState(rawTranscript, changed: delta != nil)
+            if delta != nil { saveTranscriptPreview?(rawTranscript) }
+            return
+        }
+        guard case let .replace(next, presentation, deferPublication) = publication else { return }
         if deferPublication {
             previewCatchUp = next
             transcriptGeneration += 1
@@ -120,7 +271,8 @@ import MoshiCore
         let replacingPreview = previewCatchUp != nil
         previewCatchUp = nil
         if page["mode"].string == "older", loadingOlder { loadingOlder = false }
-        if identityChanged || page["mode"].string == "tail" {
+        if identityChanged || page["mode"].string == "tail" || page["reset"].bool {
+            closeHistoryWindow()
             readingHistory = false
             loadingOlder = false
             historyError = nil
@@ -136,31 +288,39 @@ import MoshiCore
     private func publishTranscript(_ next: AgentTranscript, presentation: ChatTranscriptPresentation?) {
         guard presentation != nil || rawTranscript != next else { return }
         rawTranscript = next
+        if let presentation { projection = presentation }
+        publishState(next, changed: presentation != nil)
+    }
+
+    private func publishState(_ next: AgentTranscript, changed: Bool) {
         transcriptGeneration += 1
+        let preview = !next.identity.isEmpty && next.cursor.isEmpty
+        if showingCachedPreview != preview { showingCachedPreview = preview }
         if publishedState != next.state { publishedState = next.state }
         if publishedAgent != next.agent { publishedAgent = next.agent }
         if publishedModel != next.currentModel { publishedModel = next.currentModel }
         if publishedIdentity != next.identity { publishedIdentity = next.identity }
+        if publishedAgentSessionID != next.agentSessionID { publishedAgentSessionID = next.agentSessionID }
         if publishedTruncated != next.truncated { publishedTruncated = next.truncated }
-        if beforeOffset != next.beforeOffset { beforeOffset = next.beforeOffset }
-        if let presentation {
-            projection = presentation
-            transcriptEntriesRevision += 1
-        }
+        if liveBeforeOffset != next.beforeOffset { liveBeforeOffset = next.beforeOffset }
+        if liveEarlierInRecord != next.hasEarlierInRecord { liveEarlierInRecord = next.hasEarlierInRecord }
+        let ready = !next.cursor.isEmpty && (next.beforeOffset != nil || !next.hasMore)
+        if canLocateMessage != ready { canLocateMessage = ready }
+        if changed { transcriptEntriesRevision += 1 }
         let visibleChoicePrompt = next.cursor.isEmpty ? nil : projection.choicePrompt
         if cachedChoicePrompt != visibleChoicePrompt { cachedChoicePrompt = visibleChoicePrompt }
     }
 
     /// Warm an already cached session on appearance or palette changes.
-    func prewarmRecentMarkdown(dark: Bool) {
+    func prewarmRecentMarkdown(dark: Bool, mode: ChatMarkdownCache.PrewarmMode = .nativeProseLayout) {
         let recent = rawTranscript.entries.reversed().lazy
-            .filter { $0.kind == "assistant" && !$0.text.isEmpty }
+            .filter { $0.kind == "assistant" && !$0.text.isEmpty && $0.text.utf8.count <= ChatTextLayoutEngine.maxNativeBytes }
             .prefix(60)
-        if let viewport {
+        if let viewport, mode == .nativeProseLayout {
             ChatTextLayoutEngine.shared.prefetch(items: recent.map { (id: $0.id, text: $0.text) },
                                                  width: viewport.width, dark: dark, category: viewport.category)
         } else if !recent.isEmpty {
-            ChatMarkdownCache.shared.prewarmWindow(sources: recent.map(\.text), dark: dark, priority: .utility)
+            ChatMarkdownCache.shared.prewarmWindow(sources: recent.map(\.text), dark: dark, priority: .utility, mode: mode)
         }
     }
 
@@ -202,9 +362,9 @@ import MoshiCore
 
     /// Also distinguishes A -> B -> A when the first A's command completes late.
     @discardableResult
-    func beginPolling(pairingKey: String, sessionID: String) -> Int {
+    func beginPolling(pairingKey: String, sessionID: String, hostID: String = "") -> Int {
         pollGeneration &+= 1
-        let next = SessionInstantCache.Key(pairingKey: pairingKey, sessionID: sessionID)
+        let next = ConversationScope(pairingKey: pairingKey, hostID: hostID, sessionID: sessionID)
         if let target, target != next {
             transcript = AgentTranscript()
             error = nil
@@ -216,23 +376,27 @@ import MoshiCore
             approvalGeneration += 1
         }
         loadingOlder = false
-        target = next
+        if target != next { target = next }
         return pollGeneration
     }
 
     func isPolling(_ generation: Int) -> Bool { pollGeneration == generation }
 
     func run(store: WorkspaceStore, sessionID: String, isCurrent: () -> Bool = { true },
-             allowsActions: () -> Bool = { true }, catchUp: () -> Bool) async {
+             allowsActions: () -> Bool = { true }, hasPendingDelivery: () -> Bool = { false },
+             catchUp: () -> Bool) async {
         let connection = store.connectionGeneration
-        let run = beginPolling(pairingKey: store.macClient?.credentials.pairingCacheKey ?? "local", sessionID: sessionID)
+        let hostID = store.session(sessionID)?.hostID
+        let run = beginPolling(pairingKey: store.macClient?.pairingCacheKey ?? "local",
+                               sessionID: sessionID, hostID: hostID ?? "")
         func current() -> Bool {
-            !Task.isCancelled && isPolling(run) && connection == store.connectionGeneration && isCurrent()
+            !Task.isCancelled && isPolling(run) && connection == store.connectionGeneration && hostID == store.session(sessionID)?.hostID && isCurrent()
         }
         var backgroundPagesRemaining = 3
         while current() {
             guard let session = store.session(sessionID) else { error = "会话已不存在"; return }
-            var delay: Duration = allowsActions() ? .seconds(2) : .seconds(8)
+            if loadingOlder, await loadEarlierInRecord(isCurrent: current) { continue }
+            var delay: Duration = allowsActions() ? .seconds(2) : .seconds(30)
             let input = transcriptRequest(hostID: session.hostID, sessionID: sessionID)
             let history = input["beforeOffset"].number != nil
             do {
@@ -267,16 +431,21 @@ import MoshiCore
                     continue
                 }
                 if error != nil { error = nil }
-                if allowsActions(), previewCatchUp == nil {
+                if previewCatchUp == nil, allowsActions() || hasPendingDelivery() {
                     await deliverQueued(store: store, sessionID: sessionID)
                     guard current() else { return }
+                }
+                if previewCatchUp == nil, allowsActions() {
                     await loadApproval(store: store, sessionID: sessionID, isCurrent: current)
                     guard current() else { return }
                 }
 
                 let hasMore = (previewCatchUp ?? rawTranscript).hasMore
                 if !hasMore { backgroundPagesRemaining = 0 }
-                if catchUp() {
+                if !allowsActions() {
+                    // Only an actual queued delivery competes with the foreground for catch-up pages.
+                    delay = hasMore && hasPendingDelivery() ? .seconds(2) : .seconds(30)
+                } else if catchUp() {
                     if hasMore { delay = .milliseconds(60) }
                     else if rawTranscript.state == "working" { delay = .milliseconds(1_200) }
                 } else if hasMore, backgroundPagesRemaining > 0 {
@@ -298,21 +467,42 @@ import MoshiCore
         }
     }
 
-    /// Returns true when the Mac confirmed the text reached the Agent.
+    func scope(store: WorkspaceStore, sessionID: String) -> ConversationScope? {
+        guard let scope = store.conversationScope(sessionID, transcriptIdentity: transcriptIdentity, agentSessionID: publishedAgentSessionID),
+              target == nil || target == scope.session else { return nil }
+        return scope
+    }
+
+    /// Capture before scheduling an async action. A late response must never
+    /// acknowledge another pairing, host or incarnation of the same pane.
     func send(_ text: String, store: WorkspaceStore, sessionID: String, transcriptIdentity: String? = nil) async -> Bool {
-        guard transcriptIdentity == nil || transcriptIdentity == rawTranscript.identity else { return false }
-        guard let session = store.session(sessionID), !sending, !transcriptUnavailable else { return false }
-        sending = true; defer { sending = false }
+        guard let destination = scope(store: store, sessionID: sessionID), destination.isAgent,
+              transcriptIdentity == nil || transcriptIdentity == destination.transcriptIdentity,
+              !sending, !transcriptUnavailable, !showingCachedPreview else { return false }
+        let connection = store.connectionGeneration
+        let sequence = rawTranscript.sequence
+        func current() -> Bool {
+            connection == store.connectionGeneration && scope(store: store, sessionID: sessionID) == destination
+        }
+        sending = true
+        defer { sending = false }
         do {
-            let result = try await store.command("mobile:session-chat-send", input: ["hostId": .string(session.hostID),
+            let result = try await store.command("mobile:session-chat-send", input: ["hostId": .string(destination.hostID),
                 "sessionId": .string(sessionID), "identity": .string(rawTranscript.identity),
-                "sequence": .number(Double(rawTranscript.sequence)), "text": .string(text)])
+                "sequence": .number(Double(sequence)), "text": .string(text)])
+            guard current() else { return false }
             guard result["sent"].bool else { throw MacError.invalidResponse }
             error = nil
-            updateQueue(store: store, sessionID: sessionID) { $0.lastSentSequence = rawTranscript.sequence }
+            if inFlightID == nil {
+                await updateQueue(store: store, sessionID: sessionID) {
+                    $0.lastSentSequence = sequence
+                    $0.lastSentIdentity = destination.transcriptIdentity
+                }
+            }
             wake()
             return true
         } catch {
+            guard current() else { return false }
             self.error = "发送结果未确认，文字已保留。请查看原会话后决定是否重发。\n\(error.localizedDescription)"
             return false
         }
@@ -363,48 +553,131 @@ import MoshiCore
 
     // MARK: Queue for the next turn
 
-    /// Only messages queued against the currently paired Mac are shown or sent.
+    /// Keep the old transcript's paused messages accessible for explicit
+    /// recovery. Eligibility is checked per message, never inferred from this key.
     func queue(store: WorkspaceStore, sessionID: String) -> AgentMessageQueue? {
         guard let fingerprint = store.macClient?.credentials.fingerprint,
-              let queue = store.preferences.agentMessageQueues?[sessionID], queue.macFingerprint == fingerprint else { return nil }
+              let key = scope(store: store, sessionID: sessionID)?.session.storageKey,
+              let queues = store.agentMessageQueues,
+              let queue = queues[key] ?? queues[sessionID], queue.macFingerprint == fingerprint else { return nil }
         return queue
     }
+
     func canQueue(store: WorkspaceStore) -> Bool {
-        store.macClient != nil && !transcriptUnavailable && !transcriptIdentity.isEmpty
+        store.macClient != nil && !transcriptUnavailable && !transcriptIdentity.isEmpty && !showingCachedPreview
             && ["working", "waiting", "waiting_permission", "idle"].contains(transcriptState)
     }
-    func updateQueue(store: WorkspaceStore, sessionID: String, _ change: (inout AgentMessageQueue) -> Void) {
-        guard let fingerprint = store.macClient?.credentials.fingerprint else { return }
-        var queues = store.preferences.agentMessageQueues ?? [:]
-        var queue = queues[sessionID].flatMap { $0.macFingerprint == fingerprint ? $0 : nil } ?? AgentMessageQueue(macFingerprint: fingerprint)
-        change(&queue)
-        queues[sessionID] = queue.messages.isEmpty && queue.lastSentSequence == nil ? nil : queue
-        store.preferences.agentMessageQueues = queues.isEmpty ? nil : queues
+
+    @discardableResult
+    func updateQueue(store: WorkspaceStore, sessionID: String, delivery: WorkspaceStore.AgentDelivery? = nil,
+                     _ change: @escaping @MainActor (inout AgentMessageQueue) throws -> Void) async -> Bool {
+        guard let target = scope(store: store, sessionID: sessionID) else { return false }
+        do {
+            try await store.commitAgentQueue(in: target, delivery: delivery, change)
+            queueError = nil
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            queueError = "队列更改未保存，原内容已保留。请检查手机缓存后重试。\n\(error.localizedDescription)"
+            return false
+        }
     }
-    /// Sends at most one queued message, only after the Agent reported a new
-    /// idle turn. A failure stays on the message; nothing is resent on its own.
-    private func deliverQueued(store: WorkspaceStore, sessionID: String) async {
-        guard !sending, let client = store.macClient, let session = store.session(sessionID),
-              let message = queue(store: store, sessionID: sessionID)?.next(state: rawTranscript.state, sequence: rawTranscript.sequence) else { return }
-        if let identity = message.transcriptIdentity, identity != rawTranscript.identity {
-            updateQueue(store: store, sessionID: sessionID) {
-                $0.failed(message.id, reason: "访客留言属于原会话记录，当前 Agent 会话已变化。")
+
+    func enqueue(_ text: String, in destination: ConversationScope, store: WorkspaceStore) async -> Bool {
+        guard destination.isAgent, scope(store: store, sessionID: destination.sessionID) == destination,
+              canQueue(store: store), text.contains(where: { !$0.isWhitespace }) else { return false }
+        let committed = await updateQueue(store: store, sessionID: destination.sessionID) {
+            $0.enqueue(text, in: destination)
+        }
+        if committed { wake() }
+        return committed
+    }
+
+    /// Both files have a durable copy during the handoff. A crash can leave a
+    /// paused item, but never a sendable item alongside the recovered draft.
+    func moveToDraft(_ message: QueuedAgentMessage, in destination: ConversationScope,
+                     scratch: SessionScratch, store: WorkspaceStore) async -> Bool {
+        let id = destination.sessionID
+        let connection = store.connectionGeneration
+        func current() -> Bool {
+            connection == store.connectionGeneration && scope(store: store, sessionID: id) == destination
+                && destination.isAgent && scratch.matches(destination) && !showingCachedPreview && !transcriptUnavailable
+        }
+        guard current(), store.deliveringMessage(in: destination) != message.id else { return false }
+        let paused = await updateQueue(store: store, sessionID: id) {
+            guard $0.messages.contains(message) else { throw CancellationError() }
+            $0.beginDraftTransfer(message.id)
+        }
+        guard paused, current() else { return false }
+        do {
+            try await scratch.importChat(id: "queue/" + message.id, text: message.text)
+        } catch {
+            queueError = "转回草稿失败，消息仍保留在队列中。\(error.localizedDescription)"
+            return false
+        }
+        guard current() else { return false }
+        return await updateQueue(store: store, sessionID: id) {
+            guard $0.messages.contains(where: { $0.id == message.id && $0.movingToDraft == true }) else { throw CancellationError() }
+            $0.remove(message.id)
+        }
+    }
+
+    func deliverQueued(store: WorkspaceStore, sessionID: String) async {
+        guard !Task.isCancelled, !sending, inFlightID == nil, !transcriptUnavailable, !showingCachedPreview,
+              let destination = scope(store: store, sessionID: sessionID), destination.isAgent,
+              let queue = queue(store: store, sessionID: sessionID), let head = queue.messages.first,
+              head.failure == nil else { return }
+        let sequence = rawTranscript.sequence
+        guard head.matches(destination) else {
+            await updateQueue(store: store, sessionID: sessionID) {
+                guard $0.messages.first == head else { throw CancellationError() }
+                $0.failed(head.id, reason: "原会话已变化或身份不明，已暂停发送。可保留或转为当前草稿。")
             }
             return
         }
-        sending = true; inFlightID = message.id; defer { sending = false; inFlightID = nil }
-        let sequence = rawTranscript.sequence
-        do {
-            let result = try await store.command("mobile:session-chat-send", input: ["hostId": .string(session.hostID),
-                "sessionId": .string(sessionID), "identity": .string(rawTranscript.identity),
-                "sequence": .number(Double(sequence)), "text": .string(message.text)])
-            guard result["sent"].bool else { throw MacError.invalidResponse }
-            guard store.macClient === client else { return }
-            updateQueue(store: store, sessionID: sessionID) { $0.delivered(message.id, atSequence: sequence) }
-            wake()
-        } catch {
-            guard store.macClient === client else { return }
-            updateQueue(store: store, sessionID: sessionID) { $0.failed(message.id, reason: "发送结果未确认，请查看原会话后决定重试或删除。\(error.localizedDescription)") }
+        if let last = queue.lastSentSequence, sequence < last, queue.lastSentIdentity == destination.transcriptIdentity {
+            await updateQueue(store: store, sessionID: sessionID) {
+                guard $0.messages.first == head else { throw CancellationError() }
+                $0.failed(head.id, reason: "会话计数已重置，请核对后转为草稿。")
+                $0.lastSentSequence = nil
+            }
+            return
         }
+        guard let message = queue.next(state: rawTranscript.state, sequence: sequence, in: destination),
+              let delivery = store.claimAgentDelivery(in: destination, message: message) else { return }
+        let connection = store.connectionGeneration
+        inFlightID = message.id
+        defer {
+            store.endAgentDelivery(delivery)
+            inFlightID = nil
+            deliveryFinished?()
+        }
+        // A withdrawal or another sender may already be in the disk FIFO.
+        let uncertain = AgentMessageQueue.unconfirmedDelivery
+        let reserved = await updateQueue(store: store, sessionID: sessionID, delivery: delivery) {
+            guard $0.next(state: "idle", sequence: sequence, in: destination) == message else { throw CancellationError() }
+            $0.failed(message.id, reason: uncertain)
+        }
+        guard reserved else { return }
+        guard !Task.isCancelled, !sending, !showingCachedPreview, !transcriptUnavailable,
+              connection == store.connectionGeneration, scope(store: store, sessionID: sessionID) == destination,
+              rawTranscript.sequence == sequence, rawTranscript.state == "idle",
+              let current = self.queue(store: store, sessionID: sessionID)?.messages.first,
+              current.id == message.id, current.failure == uncertain, current.matches(destination) else {
+            // No request left the phone. Undo only our own reservation.
+            if connection == store.connectionGeneration {
+                await updateQueue(store: store, sessionID: sessionID, delivery: delivery) {
+                    guard let head = $0.messages.first, head.id == message.id, head.failure == uncertain,
+                          head.matches(destination) else { throw CancellationError() }
+                    $0.retry(message.id)
+                }
+            }
+            return
+        }
+        guard store.markDispatched(delivery),
+              await send(message.text, store: store, sessionID: sessionID, transcriptIdentity: message.transcriptIdentity),
+              connection == store.connectionGeneration, scope(store: store, sessionID: sessionID) == destination else { return }
+        await updateQueue(store: store, sessionID: sessionID, delivery: delivery) { $0.delivered(message.id, atSequence: sequence) }
     }
 }

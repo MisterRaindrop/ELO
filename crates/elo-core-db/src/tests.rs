@@ -172,6 +172,24 @@ fn fresh_database_and_schema_inspection() {
 }
 
 #[test]
+fn version_tracks_local_and_external_writes_without_changing_on_reads() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let db = CoreDatabase::open(&path).unwrap();
+    let initial = db.content_version().unwrap();
+    db.repository().set_setting("local", "true").unwrap();
+    let local = db.content_version().unwrap();
+    assert_ne!(initial, local);
+    db.repository().setting("local").unwrap();
+    assert_eq!(db.content_version().unwrap(), local);
+    let external = Connection::open(&path).unwrap();
+    external
+        .execute("UPDATE settings SET value='false' WHERE key='local'", [])
+        .unwrap();
+    assert_ne!(db.content_version().unwrap(), local);
+}
+
+#[test]
 fn reopen_applies_zero_migrations_and_keeps_rows() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("core.sqlite");

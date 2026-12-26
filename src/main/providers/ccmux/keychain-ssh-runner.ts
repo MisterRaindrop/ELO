@@ -93,6 +93,7 @@ interface UnixForward {
 }
 
 export interface UploadOptions {
+  signal?: AbortSignal;
   /** Bytes sent so far and the file's size, after each chunk. */
   onProgress?: (sent: number, total: number) => void;
   /** Give up when nothing could be sent for this long (default: none, ssh keepalive only). */
@@ -262,29 +263,31 @@ export class KeychainSshRunner implements RemoteCommandRunner, RemoteProcessSpaw
   async uploadFile(host: HostRecord, localPath: string, remotePath: string, options: UploadOptions = {}): Promise<void> {
     validateTransferPath(localPath, "local upload path");
     validateTransferPath(remotePath, "remote upload path");
-    const route = await this.routeForHost(host);
+    options.signal?.throwIfAborted();
+    const route = await waitWithSignal(this.routeForHost(host), options.signal);
     const invocation = await this.createInvocation(route, [
       "sh",
       "-c",
       UPLOAD_FILE_SCRIPT,
       "moshi-hub-upload",
       remotePath,
-    ]);
+    ], undefined, options.signal);
     await this.streamTransfer(route, invocation, "upload", localPath, options).finally(invocation.dispose);
   }
 
-  async downloadFile(host: HostRecord, remotePath: string, localPath: string): Promise<void> {
+  async downloadFile(host: HostRecord, remotePath: string, localPath: string, options: { signal?: AbortSignal } = {}): Promise<void> {
     validateTransferPath(remotePath, "remote download path");
     validateTransferPath(localPath, "local download path");
-    const route = await this.routeForHost(host);
+    options.signal?.throwIfAborted();
+    const route = await waitWithSignal(this.routeForHost(host), options.signal);
     const invocation = await this.createInvocation(route, [
       "sh",
       "-c",
       DOWNLOAD_FILE_SCRIPT,
       "moshi-hub-download",
       remotePath,
-    ]);
-    await this.streamTransfer(route, invocation, "download", localPath).finally(invocation.dispose);
+    ], undefined, options.signal);
+    await this.streamTransfer(route, invocation, "download", localPath, options).finally(invocation.dispose);
   }
 
   private async routeForHost(host: HostRecord): Promise<SshRoute> {
@@ -436,6 +439,8 @@ export class KeychainSshRunner implements RemoteCommandRunner, RemoteProcessSpaw
     localPath: string,
     upload: UploadOptions = {},
   ): Promise<void> {
+    const { signal } = upload;
+    signal?.throwIfAborted();
     const child = spawn(this.sshPath, invocation.sshArgs, {
       env: invocation.environment,
       stdio: ["pipe", "pipe", "pipe"],
@@ -452,10 +457,14 @@ export class KeychainSshRunner implements RemoteCommandRunner, RemoteProcessSpaw
     const exited = new Promise<number | null>((resolve, reject) => {
       child.once("error", reject);
       child.once("close", (code) => {
-        if (transportFailed({ code }, stderr)) this.reportFailure(route, "io-failure");
+        if (!signal?.aborted && transportFailed({ code }, stderr)) this.reportFailure(route, "io-failure");
         resolve(code);
       });
     });
+    // stdin may have drained while the peer is still writing its temporary file.
+    // Abort the child as well as the pipeline and wait for it before returning.
+    const abort = () => { if (child.exitCode === null) child.kill("SIGKILL"); };
+    signal?.addEventListener("abort", abort, { once: true });
     let timedOut: string | undefined;
     const giveUp = (reason: string): void => {
       timedOut ??= reason;
@@ -482,12 +491,13 @@ export class KeychainSshRunner implements RemoteCommandRunner, RemoteProcessSpaw
             done(null, chunk);
           },
         });
-        streamed = pipeline(createReadStream(localPath), meter, child.stdin);
+        streamed = pipeline(createReadStream(localPath), meter, child.stdin, { signal });
       } else {
-        streamed = pipeline(child.stdout, createWriteStream(localPath, { flags: "wx", mode: 0o600 }));
+        streamed = pipeline(child.stdout, createWriteStream(localPath, { flags: "wx", mode: 0o600 }), { signal });
       }
       if (direction === "upload") child.stdout.resume();
       const [exitCode] = await Promise.all([exited, streamed]);
+      signal?.throwIfAborted();
       if (exitCode !== 0) {
         if (stderr.includes("MOSHI_NOT_READABLE")) {
           throw new RemoteCommandError("Remote file does not exist or is not readable", exitCode ?? undefined);
@@ -502,12 +512,17 @@ export class KeychainSshRunner implements RemoteCommandRunner, RemoteProcessSpaw
       }
     } catch (error) {
       if (child.exitCode === null) child.kill("SIGKILL");
+      if (signal?.aborted) {
+        await exited.catch(() => undefined);
+        throw signal.reason;
+      }
       if (timedOut) throw new RemoteCommandError(timedOut);
       if (error instanceof RemoteCommandError) throw error;
       throw new RemoteCommandError(
         direction === "upload" ? "Unable to read the local upload file" : "Unable to write the downloaded file",
       );
     } finally {
+      signal?.removeEventListener("abort", abort);
       if (overall) clearTimeout(overall);
       if (idle) clearTimeout(idle);
       this.activeTransfers.delete(child);

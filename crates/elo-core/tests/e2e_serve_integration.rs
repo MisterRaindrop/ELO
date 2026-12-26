@@ -225,6 +225,22 @@ async fn guest_links(gateway: &Gateway, bearer: &str, peer: &RpcPeer, repo: &Pat
         "fixture-file",
         "fixture-system-event",
     ];
+    let snapshot_request = || {
+        gateway
+            .http
+            .app_client()
+            .get(format!("{}/v1/snapshot", gateway.url))
+            .bearer_auth(bearer)
+    };
+    let before = snapshot_request().send().await.unwrap();
+    assert_eq!(before.status().as_u16(), 200);
+    let validator = before.headers()["etag"].clone();
+    let unchanged = snapshot_request()
+        .header("If-None-Match", &validator)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unchanged.status().as_u16(), 304);
     let bot = peer
         .call("bots.save", json!({"name": "Fixture bot"}), 3000)
         .await
@@ -267,9 +283,14 @@ async fn guest_links(gateway: &Gateway, bearer: &str, peer: &RpcPeer, repo: &Pat
         }
     }
 
-    let owner_snapshot = gateway
-        .request("GET", "/v1/snapshot", Some(bearer), None, 200)
-        .await;
+    let changed = snapshot_request()
+        .header("If-None-Match", &validator)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status().as_u16(), 200);
+    assert_ne!(changed.headers()["etag"], validator);
+    let owner_snapshot = changed.text().await.unwrap();
     for fixture in PRIVATE {
         assert!(
             owner_snapshot.contains(fixture),

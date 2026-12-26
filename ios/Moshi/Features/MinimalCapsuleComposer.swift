@@ -42,6 +42,26 @@ struct MinimalCapsuleComposerCallbacks {
     var onOpenTerminal: (() -> Void)? = nil
     var onReferenceKnowledge: (() -> Void)? = nil
 
+    func action(_ item: PendingPlusAction) -> (() -> Void)? {
+        switch item {
+        case .camera: onCamera
+        case .photos: onPhotos
+        case .files: onFiles
+        case .voice: onVoice
+        case .permission: onPermission
+        case .referenceRepoFile: onReferenceRepoFile
+        case .openTerminal: onOpenTerminal
+        case .referenceKnowledge: onReferenceKnowledge
+        }
+    }
+
+    func available(in context: MinimalComposerContext) -> [PendingPlusAction] {
+        let items: [PendingPlusAction] = context == .chat
+            ? [.camera, .photos, .files, .voice, .referenceKnowledge]
+            : [.camera, .photos, .files, .voice, .permission, .referenceRepoFile, .openTerminal]
+        return items.filter { action($0) != nil }
+    }
+
     init(
         onCamera: (() -> Void)? = nil,
         onPhotos: (() -> Void)? = nil,
@@ -79,6 +99,8 @@ struct MinimalCapsuleComposer: View {
     var quotedLine: String? = nil
     var onClearQuote: (() -> Void)? = nil
     var hasAttachments: Bool = false
+    /// Some hosts acknowledge a send only after the remote accepts it.
+    var playsSendHaptic: Bool = true
     var canSend: Bool = true
     var isSendingOrRunning: Bool = false
     var onStop: (() -> Void)? = nil
@@ -87,6 +109,9 @@ struct MinimalCapsuleComposer: View {
     let onSend: () -> Void
 
     @Environment(\.moshiPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var stacked: Bool { typeSize >= .xxLarge }
+    private var actions: [PendingPlusAction] { callbacks.available(in: context) }
     @FocusState private var isInputFocused: Bool
     @State private var showPlusPopover = false
     @State private var showModelPopover = false
@@ -104,6 +129,7 @@ struct MinimalCapsuleComposer: View {
         quotedLine: String? = nil,
         onClearQuote: (() -> Void)? = nil,
         hasAttachments: Bool = false,
+        playsSendHaptic: Bool = true,
         canSend: Bool = true,
         isSendingOrRunning: Bool = false,
         onStop: (() -> Void)? = nil,
@@ -121,6 +147,7 @@ struct MinimalCapsuleComposer: View {
         self.quotedLine = quotedLine
         self.onClearQuote = onClearQuote
         self.hasAttachments = hasAttachments
+        self.playsSendHaptic = playsSendHaptic
         self.canSend = canSend
         self.isSendingOrRunning = isSendingOrRunning
         self.onStop = onStop
@@ -171,7 +198,7 @@ struct MinimalCapsuleComposer: View {
     }
 
     private var capsuleBorderColor: Color {
-        isInputFocused ? palette.muted.opacity(0.75) : palette.subtleLine
+        isInputFocused ? palette.decorative : palette.subtleLine
     }
 
     private var capsuleShadowColor: Color {
@@ -201,7 +228,7 @@ struct MinimalCapsuleComposer: View {
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
             pendingPlusAction = nil
-            invokePlusAction(pending)
+            callbacks.action(pending)?()
         }
     }
 
@@ -223,9 +250,9 @@ struct MinimalCapsuleComposer: View {
                 .accessibilityHidden(true)
 
             Text(statusText)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(.caption, weight: .medium))
                 .foregroundStyle(palette.ink)
-                .lineLimit(2)
+                .lineLimit(stacked ? 3 : 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
@@ -236,10 +263,10 @@ struct MinimalCapsuleComposer: View {
                 }
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(.caption2, weight: .semibold))
                     .foregroundStyle(palette.secondary)
                     .frame(width: 24, height: 24)
-                    .contentShape(Circle())
+                    .controlHitTarget()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("取消语音输入")
@@ -248,24 +275,25 @@ struct MinimalCapsuleComposer: View {
             Button {
                 Haptics.tap()
                 Task { @MainActor in
-                    let spoken = await VoiceInput.shared.release(as: .send)
+                    let result = await VoiceInput.shared.releaseResult(as: .send)
                     isTapRecording = false
-                    if let spoken { voiceConfig.onFinished(spoken, .send) }
+                    if let result { voiceConfig.onFinished(result.text, result.zone) }
                 }
             } label: {
                 Text("完成")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(.caption, weight: .semibold))
                     .foregroundStyle(palette.invertedFg)
                     .padding(.horizontal, 10)
-                    .frame(height: 24)
+                    .padding(.vertical, 4)
+                    .frame(minHeight: 24)
                     .background(palette.invertedBg, in: Capsule())
+                    .controlHitTarget()
             }
             .buttonStyle(.plain)
             .disabled(liveVoice.phase == .finishing)
             .accessibilityLabel("完成语音输入")
             .accessibilityIdentifier("composer.voice.done")
         }
-        .padding(.vertical, 6)
         .padding(.leading, 11)
         .padding(.trailing, 7)
         .background(
@@ -287,7 +315,7 @@ struct MinimalCapsuleComposer: View {
             Text("引用 \(quote)")
                 .font(EloTypography.navSubtitleMono)
                 .foregroundStyle(palette.secondary)
-                .lineLimit(1)
+                .lineLimit(stacked ? 2 : 1)
                 .truncationMode(.tail)
 
             Spacer(minLength: 0)
@@ -298,17 +326,17 @@ struct MinimalCapsuleComposer: View {
                     onClearQuote()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(.caption2, weight: .semibold))
                         .foregroundStyle(palette.secondary)
                         .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
+                        .controlHitTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除引用")
                 .accessibilityIdentifier("composer.quote.clear")
             }
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, onClearQuote == nil ? 5 : 0)
         .padding(.leading, 10)
         .padding(.trailing, onClearQuote == nil ? 10 : 6)
         .background(
@@ -326,15 +354,16 @@ struct MinimalCapsuleComposer: View {
         // and maintains clean concentric geometry if the user wraps to 2–4 lines.
         let shape = RoundedRectangle(cornerRadius: 23, style: .continuous)
 
-        return HStack(alignment: .bottom, spacing: 5) {
-            plusButton
-            inputField
-            modelPillButton
-            sendOrStopButton
+        return VStack(spacing: 0) {
+            HStack(alignment: .bottom, spacing: 0) {
+                if !actions.isEmpty { plusButton }
+                inputField
+                if !stacked { modelPillButton }
+                sendOrStopButton
+            }
+            if stacked { modelPillButton.padding(.horizontal, 8) }
         }
-        .padding(.leading, 7)
-        .padding(.trailing, 6)
-        .padding(.vertical, 7)
+        .padding(1)
         .frame(minHeight: 46)
         .background(capsuleBackground, in: shape)
         .overlay(
@@ -353,11 +382,11 @@ struct MinimalCapsuleComposer: View {
             showPlusPopover.toggle()
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 16.5, weight: .medium))
+                .font(.system(.callout, weight: .medium))
                 .foregroundStyle(palette.ink)
                 .frame(width: 32, height: 32)
                 .background(showPlusPopover ? palette.fill : .clear, in: Circle())
-                .contentShape(Circle())
+                .controlHitTarget()
         }
         .buttonStyle(CapsulePressButtonStyle())
         .accessibilityLabel("附件与工具")
@@ -367,96 +396,40 @@ struct MinimalCapsuleComposer: View {
             attachmentAnchor: .rect(.bounds),
             arrowEdge: .bottom
         ) {
-            plusPopoverContent
+            Group {
+                if typeSize.isAccessibilitySize {
+                    ScrollView { plusPopoverContent }.presentationDetents([.medium, .large])
+                } else { plusPopoverContent }
+            }
                 .environment(\.moshiPalette, palette)
                 .preferredColorScheme(palette.dark ? .dark : .light)
-                .presentationCompactAdaptation(.popover)
+                .presentationCompactAdaptation(typeSize.isAccessibilitySize ? .sheet : .popover)
                 .presentationBackground(.regularMaterial)
         }
     }
 
     private var plusPopoverContent: some View {
         VStack(spacing: 0) {
-            // Top 3-column media strip (相机 / 照片 / 文件)
-            HStack(spacing: 2) {
-                plusMediaButton(
-                    title: "相机",
-                    symbol: "camera",
-                    action: .camera,
-                    accessibilityID: "composer.plus.camera"
-                )
-                plusMediaButton(
-                    title: "照片",
-                    symbol: "photo",
-                    action: .photos,
-                    accessibilityID: "composer.plus.photos"
-                )
-                plusMediaButton(
-                    title: "文件",
-                    symbol: "doc",
-                    action: .files,
-                    accessibilityID: "composer.plus.files"
-                )
+            let media = actions.filter { $0 == .camera || $0 == .photos || $0 == .files }
+            let rows = actions.filter { !media.contains($0) }
+            if !media.isEmpty {
+                HStack(spacing: 2) {
+                    ForEach(media, id: \.self) { item in
+                        plusMediaButton(title: item.title, symbol: item.symbol, action: item,
+                                        accessibilityID: item.identifier)
+                    }
+                }
+                .padding(6)
+                if !rows.isEmpty { popoverHairline }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 6)
-
-            popoverHairline
-
-            // Compact 42pt action rows
-            plusActionRow(
-                title: "语音输入",
-                symbol: "mic",
-                trailingValue: nil,
-                showChevron: false,
-                showDivider: true,
-                action: .voice,
-                accessibilityID: "composer.plus.voice"
-            )
-
-            switch context {
-            case .work:
-                plusActionRow(
-                    title: "权限",
-                    symbol: "shield",
-                    trailingValue: permissionLabel,
-                    showChevron: true,
-                    showDivider: true,
-                    action: .permission,
-                    accessibilityID: "composer.plus.permission"
-                )
-                plusActionRow(
-                    title: "引用仓库文件",
-                    symbol: "chevron.left.forwardslash.chevron.right",
-                    trailingValue: nil,
-                    showChevron: false,
-                    showDivider: true,
-                    action: .referenceRepoFile,
-                    accessibilityID: "composer.plus.repoFile"
-                )
-                plusActionRow(
-                    title: "直接打开终端",
-                    symbol: "terminal",
-                    trailingValue: nil,
-                    showChevron: false,
-                    showDivider: false,
-                    action: .openTerminal,
-                    accessibilityID: "composer.plus.terminal"
-                )
-
-            case .chat:
-                plusActionRow(
-                    title: "引用知识库",
-                    symbol: "book.closed",
-                    trailingValue: nil,
-                    showChevron: false,
-                    showDivider: false,
-                    action: .referenceKnowledge,
-                    accessibilityID: "composer.plus.knowledge"
-                )
+            ForEach(rows, id: \.self) { item in
+                plusActionRow(title: item.title, symbol: item.symbol,
+                              trailingValue: item == .permission ? permissionLabel : nil,
+                              showChevron: item == .permission, showDivider: item != rows.last,
+                              action: item, accessibilityID: item.identifier)
             }
         }
-        .frame(width: 236)
+        .frame(width: typeSize.isAccessibilitySize ? nil : 236)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -471,13 +444,13 @@ struct MinimalCapsuleComposer: View {
         } label: {
             VStack(spacing: 4) {
                 Image(systemName: symbol)
-                    .font(.system(size: 16.5, weight: .regular))
+                    .font(.system(.callout, weight: .regular))
                     .foregroundStyle(palette.ink)
                     .frame(height: 20)
                 Text(title)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(.caption2, weight: .medium))
                     .foregroundStyle(palette.ink)
-                    .lineLimit(1)
+                    .lineLimit(stacked ? 2 : 1)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
@@ -503,16 +476,16 @@ struct MinimalCapsuleComposer: View {
                 HStack(spacing: 10) {
                     HStack(spacing: 9) {
                         Image(systemName: symbol)
-                            .font(.system(size: 14.5, weight: .regular))
+                            .font(.system(.subheadline, weight: .regular))
                             .foregroundStyle(palette.secondary)
                             .frame(width: 18, height: 18)
                             .accessibilityHidden(true)
 
                         Text(title)
-                            .font(.system(size: 13.5, weight: .medium))
+                            .font(.system(.footnote, weight: .medium))
                             .tracking(-0.15)
                             .foregroundStyle(palette.ink)
-                            .lineLimit(1)
+                            .lineLimit(stacked ? 2 : 1)
                     }
 
                     Spacer(minLength: 8)
@@ -521,13 +494,13 @@ struct MinimalCapsuleComposer: View {
                         HStack(spacing: 3) {
                             if let trailingValue, !trailingValue.isEmpty {
                                 Text(trailingValue)
-                                    .font(.system(size: 12, weight: .regular))
+                                    .font(.system(.caption, weight: .regular))
                                     .foregroundStyle(palette.secondary)
-                                    .lineLimit(1)
+                                    .lineLimit(stacked ? 2 : 1)
                             }
                             if showChevron {
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(.caption2, weight: .semibold))
                                     .foregroundStyle(palette.muted)
                                     .accessibilityHidden(true)
                             }
@@ -535,7 +508,7 @@ struct MinimalCapsuleComposer: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .frame(height: 42)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(PopoverSurfaceButtonStyle(cornerRadius: 0, highlight: palette.fill))
@@ -555,7 +528,7 @@ struct MinimalCapsuleComposer: View {
             text: $text,
             prompt: Text(placeholder)
                 .font(EloTypography.bodyInput)
-                .foregroundStyle(palette.muted),
+                .foregroundStyle(palette.placeholder),
             axis: .vertical
         )
         .textFieldStyle(.plain)
@@ -571,7 +544,7 @@ struct MinimalCapsuleComposer: View {
         .padding(.leading, 3)
         .padding(.trailing, 2)
         .padding(.vertical, 5)
-        .frame(maxWidth: .infinity, minHeight: 32, alignment: .center)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
         .accessibilityIdentifier("composer.input")
     }
 
@@ -591,21 +564,21 @@ struct MinimalCapsuleComposer: View {
                 )
 
                 Text(activeModel.compactPillLabel(effort: effort))
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(.caption, weight: .medium))
                     .tracking(-0.1)
                     .foregroundStyle(showModelPopover ? palette.ink : palette.secondary)
-                    .lineLimit(1)
+                    .lineLimit(stacked ? 2 : 1)
                     .truncationMode(.tail)
             }
             .padding(.leading, 7)
             .padding(.trailing, 8)
-            .frame(height: 28)
-            .frame(maxWidth: 120)
+            .padding(.vertical, 4)
+            .frame(minHeight: 28)
+            .frame(maxWidth: stacked ? .infinity : 120)
             .background(showModelPopover ? palette.fill : palette.bgSoft, in: Capsule())
-            .contentShape(Capsule())
+            .controlHitTarget()
         }
         .buttonStyle(CapsulePressButtonStyle(pressedScale: 0.96))
-        .frame(height: 32)
         .layoutPriority(1)
         .accessibilityLabel("模型与思考深度")
         .accessibilityValue("\(activeModel.displayName)，思考深度\(effort.label)")
@@ -615,10 +588,14 @@ struct MinimalCapsuleComposer: View {
             attachmentAnchor: .rect(.bounds),
             arrowEdge: .bottom
         ) {
-            modelPopoverContent
+            Group {
+                if typeSize.isAccessibilitySize {
+                    ScrollView { modelPopoverContent }.presentationDetents([.medium, .large])
+                } else { modelPopoverContent }
+            }
                 .environment(\.moshiPalette, palette)
                 .preferredColorScheme(palette.dark ? .dark : .light)
-                .presentationCompactAdaptation(.popover)
+                .presentationCompactAdaptation(typeSize.isAccessibilitySize ? .sheet : .popover)
                 .presentationBackground(.regularMaterial)
         }
     }
@@ -631,18 +608,19 @@ struct MinimalCapsuleComposer: View {
             // Section 1: 思考深度 (5-segment picker, updates live without dismissing)
             HStack {
                 Text("思考深度")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(.caption2, weight: .semibold))
                     .foregroundStyle(palette.secondary)
                 Spacer(minLength: 8)
                 Text(effort.label)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(.caption2, weight: .semibold))
                     .foregroundStyle(palette.ink)
             }
             .padding(.horizontal, 14)
             .padding(.top, 11)
             .padding(.bottom, 7)
 
-            HStack(spacing: 2) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2),
+                                       count: stacked ? 2 : MinimalEffortLevel.allCases.count), spacing: 2) {
                 ForEach(MinimalEffortLevel.allCases) { level in
                     let isSelected = effort == level
                     Button {
@@ -653,12 +631,12 @@ struct MinimalCapsuleComposer: View {
                         }
                     } label: {
                         Text(level.label)
-                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                            .font(.caption.weight(isSelected ? .semibold : .medium))
                             .foregroundStyle(isSelected ? palette.ink : palette.secondary)
-                            .lineLimit(1)
+                            .lineLimit(stacked ? 2 : 1)
                             .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 26)
+                            .frame(minHeight: 26)
                             .background {
                                 if isSelected {
                                     RoundedRectangle(cornerRadius: 7.5, style: .continuous)
@@ -671,7 +649,7 @@ struct MinimalCapsuleComposer: View {
                                         )
                                 }
                             }
-                            .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                            .controlHitTarget()
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("composer.effort.\(level.rawValue)")
@@ -691,7 +669,7 @@ struct MinimalCapsuleComposer: View {
             // Section 2: 模型 list (selecting dismisses popover)
             HStack {
                 Text("模型")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(.caption2, weight: .semibold))
                     .foregroundStyle(palette.secondary)
                 Spacer(minLength: 0)
             }
@@ -699,7 +677,7 @@ struct MinimalCapsuleComposer: View {
             .padding(.top, 10)
             .padding(.bottom, 4)
 
-            if availableModels.count > 7 {
+            if availableModels.count > 7, !typeSize.isAccessibilitySize {
                 ScrollView {
                     modelListRows
                 }
@@ -709,7 +687,7 @@ struct MinimalCapsuleComposer: View {
                 modelListRows
             }
         }
-        .frame(width: 278)
+        .frame(width: typeSize.isAccessibilitySize ? nil : 278)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -735,20 +713,22 @@ struct MinimalCapsuleComposer: View {
                                 size: 16
                             )
 
-                            HStack(spacing: 4) {
+                            let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                                                 : AnyLayout(HStackLayout(spacing: 4))
+                            layout {
                                 Text(option.provider)
-                                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
                                     .tracking(-0.15)
                                     .foregroundStyle(palette.ink)
 
                                 if !option.model.isEmpty {
                                     Text(option.model)
-                                        .font(.system(size: 13.5, weight: .regular))
+                                        .font(.system(.footnote, weight: .regular))
                                         .tracking(-0.15)
                                         .foregroundStyle(palette.secondary)
                                 }
                             }
-                            .lineLimit(1)
+                            .lineLimit(stacked ? 2 : 1)
                             .truncationMode(.tail)
                         }
 
@@ -756,13 +736,13 @@ struct MinimalCapsuleComposer: View {
 
                         if isSelected {
                             Image(systemName: "checkmark")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(.footnote, weight: .semibold))
                                 .foregroundStyle(palette.ink)
                                 .accessibilityHidden(true)
                         }
                     }
                     .padding(.horizontal, 14)
-                    .frame(height: 42)
+                    .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PopoverSurfaceButtonStyle(cornerRadius: 0, highlight: palette.fill))
@@ -786,23 +766,23 @@ struct MinimalCapsuleComposer: View {
                 onStop()
             } label: {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(.caption2, weight: .semibold))
                     .foregroundStyle(Color.white)
                     .frame(width: 32, height: 32)
                     .background(palette.bad, in: Circle())
-                    .contentShape(Circle())
+                    .controlHitTarget()
             }
             .buttonStyle(CapsulePressButtonStyle())
             .accessibilityLabel("停止")
             .accessibilityIdentifier("composer.stop")
         } else if let voiceConfig = voice, (isTapRecording || shouldShowVoiceButton) {
-            let voiceBackground = isClaudeSelected ? palette.claudeClay : palette.invertedBg
+            let voiceBackground = isClaudeSelected ? palette.claudeSendBackground : palette.invertedBg
             let voiceForeground = isClaudeSelected ? Color.white : palette.invertedFg
             CapsuleVoiceCircleButton(
                 background: voiceBackground,
                 foreground: voiceForeground,
                 recordingBackground: palette.bad,
-                size: 32,
+                size: 44,
                 canEdit: voiceConfig.canEdit,
                 releaseTitle: voiceConfig.releaseTitle,
                 context: voiceConfig.context,
@@ -810,27 +790,26 @@ struct MinimalCapsuleComposer: View {
                 onQuickTap: voiceConfig.onSwitchToTalkBar,
                 isTapRecording: $isTapRecording
             )
+            .disabled(isTapRecording && VoiceInput.shared.phase == .finishing)
             .animation(.easeInOut(duration: 0.18), value: isClaudeSelected)
         } else {
-            // ONLY Claude uses signature terracotta (#D97757) with white arrow;
-            // Codex, Gemini, Antigravity and others use monochrome inverted send button.
-            let sendBackground = isClaudeSelected ? palette.claudeClay : palette.invertedBg
+            let sendBackground = isClaudeSelected ? palette.claudeSendBackground : palette.invertedBg
             let sendForeground = isClaudeSelected ? Color.white : palette.invertedFg
             let buttonOpacity: Double = {
                 if !canSend || isSendingOrRunning { return 0.45 }
-                return (hasText || hasAttachments) ? 1.0 : 0.90
+                return isSendEnabled ? 1.0 : 0.90
             }()
 
             Button {
                 triggerSendIfAllowed()
             } label: {
                 Image(systemName: "arrow.up")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(.subheadline, weight: .semibold))
                     .foregroundStyle(sendForeground)
                     .frame(width: 32, height: 32)
                     .background(sendBackground, in: Circle())
                     .opacity(buttonOpacity)
-                    .contentShape(Circle())
+                    .controlHitTarget()
             }
             .buttonStyle(CapsulePressButtonStyle())
             .disabled(!isSendEnabled)
@@ -851,7 +830,7 @@ struct MinimalCapsuleComposer: View {
 
     private func triggerSendIfAllowed() {
         guard isSendEnabled else { return }
-        Haptics.tap()
+        if playsSendHaptic { MoshiHaptics.play(.send) }
         showPlusPopover = false
         showModelPopover = false
         onSend()
@@ -862,24 +841,11 @@ struct MinimalCapsuleComposer: View {
         pendingPlusAction = action
         showPlusPopover = false
     }
-
-    private func invokePlusAction(_ action: PendingPlusAction) {
-        switch action {
-        case .camera: callbacks.onCamera?()
-        case .photos: callbacks.onPhotos?()
-        case .files: callbacks.onFiles?()
-        case .voice: callbacks.onVoice?()
-        case .permission: callbacks.onPermission?()
-        case .referenceRepoFile: callbacks.onReferenceRepoFile?()
-        case .openTerminal: callbacks.onOpenTerminal?()
-        case .referenceKnowledge: callbacks.onReferenceKnowledge?()
-        }
-    }
 }
 
 // MARK: - Private Supporting Types
 
-private enum PendingPlusAction: Hashable, Sendable {
+enum PendingPlusAction: Hashable, Sendable, CaseIterable {
     case camera
     case photos
     case files
@@ -888,6 +854,41 @@ private enum PendingPlusAction: Hashable, Sendable {
     case referenceRepoFile
     case openTerminal
     case referenceKnowledge
+
+    var title: String {
+        switch self {
+        case .camera: "相机"
+        case .photos: "照片"
+        case .files: "文件"
+        case .voice: "语音输入"
+        case .permission: "权限"
+        case .referenceRepoFile: "引用仓库文件"
+        case .openTerminal: "直接打开终端"
+        case .referenceKnowledge: "引用知识库"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .camera: "camera"
+        case .photos: "photo"
+        case .files: "doc"
+        case .voice: "mic"
+        case .permission: "shield"
+        case .referenceRepoFile: "chevron.left.forwardslash.chevron.right"
+        case .openTerminal: "terminal"
+        case .referenceKnowledge: "book.closed"
+        }
+    }
+
+    var identifier: String {
+        switch self {
+        case .referenceRepoFile: "composer.plus.repoFile"
+        case .openTerminal: "composer.plus.terminal"
+        case .referenceKnowledge: "composer.plus.knowledge"
+        default: "composer.plus.\(self)"
+        }
+    }
 }
 
 /// Official brand SVG renderer following the dual-world minimalist color rule:

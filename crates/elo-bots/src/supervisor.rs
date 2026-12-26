@@ -227,6 +227,8 @@ pub struct BotSupervisor {
     runtime: Arc<dyn BotAgentRuntime>,
     queue: Arc<BotMessageQueue>,
     slots: Semaphore,
+    pause_poll: tokio::sync::Mutex<()>,
+    pause_updates: watch::Sender<CoreResult<(bool, i64)>>,
     shutting_down: AtomicBool,
     active: Mutex<HashMap<QueueLane, (String, watch::Sender<bool>)>>,
 }
@@ -245,6 +247,8 @@ impl BotSupervisor {
             runtime,
             queue: Arc::new(BotMessageQueue::new(parallelism, 10_000)?),
             slots: Semaphore::new(parallelism),
+            pause_poll: tokio::sync::Mutex::new(()),
+            pause_updates: watch::channel(Ok((false, 0))).0,
             shutting_down: AtomicBool::new(false),
             active: Mutex::default(),
         })
@@ -346,7 +350,7 @@ impl BotSupervisor {
         execution_id: &str,
         expected_revision: u64,
     ) -> CoreResult<ExecutionRecord> {
-        assert_bots_running(self.store.pause_state()?.0)?;
+        assert_bots_running(self.pause_state().await?.0)?;
         let current = self.required_execution(execution_id)?;
         if current.waiting_for != Some(WaitReason::Pause) || current.revision != expected_revision {
             return Err(conflict("Execution is no longer paused at that revision"));
@@ -465,7 +469,7 @@ impl BotSupervisor {
 
     async fn run_turn(&self, id: &str, turn: Turn<'_>) -> CoreResult<ExecutionRecord> {
         use ExecutionState::*;
-        let (paused, pause_generation) = self.store.pause_state()?;
+        let (paused, pause_generation) = self.pause_state().await?;
         assert_bots_running(paused)?;
         let current = self.required_execution(id)?;
         let (state, purpose) = match &turn {
@@ -587,7 +591,7 @@ impl BotSupervisor {
             Turn::Answer(_, answer) => Some(json!(answer).to_string()),
             _ => None,
         };
-        if self.store.pause_state()? != (false, pause_generation) {
+        if self.pause_state().await? != (false, pause_generation) {
             return Err(conflict("Bot pause state changed before dispatch"));
         }
         let running = match turn {
@@ -623,7 +627,7 @@ impl BotSupervisor {
                     .await;
             }
             let reply = self.runtime.run(request.clone(), cancel.clone()).await?;
-            if self.store.pause_state()? != (false, pause_generation) {
+            if self.pause_state().await? != (false, pause_generation) {
                 return self.required_execution(id);
             }
             self.on_reply(
@@ -651,7 +655,7 @@ impl BotSupervisor {
             Ok(record) => Ok(record),
             Err(error) => {
                 let latest = self.required_execution(id)?;
-                if latest.state.terminal() || self.store.pause_state()? != (false, pause_generation)
+                if latest.state.terminal() || self.pause_state().await? != (false, pause_generation)
                 {
                     return Ok(latest);
                 }
@@ -665,12 +669,34 @@ impl BotSupervisor {
         }
     }
 
+    async fn pause_state(&self) -> CoreResult<(bool, i64)> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.pause_state())
+            .await
+            .map_err(|error| CoreError::internal(error.to_string()))?
+    }
+
     async fn wait_for_global_pause(&self, generation: i64) -> CoreResult<()> {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+        // Exactly one active turn polls for changes made by the desktop.
+        // Dropping the turn releases the poller; an idle supervisor has no timer.
+        let mut updates = self.pause_updates.subscribe();
         loop {
-            interval.tick().await;
-            if self.store.pause_state()? != (false, generation) {
-                return Ok(());
+            tokio::select! {
+                biased;
+                _ = updates.changed() => {
+                    if updates.borrow_and_update().clone()? != (false, generation) {
+                        return Ok(());
+                    }
+                }
+                _poller = self.pause_poll.lock() => {
+                    let state = self.pause_state().await;
+                    let _ = self.pause_updates.send_replace(state.clone());
+                    updates.borrow_and_update();
+                    if state? != (false, generation) {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
             }
         }
     }

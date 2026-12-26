@@ -26,6 +26,7 @@ export interface RemoteInstructionInstallerOptions {
   runner: RemoteCommandRunner;
   profile: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 const clients = AGENT_HUB_CLIENTS;
@@ -281,6 +282,7 @@ async function runScript(
   host: HostRecord, options: RemoteInstructionInstallerOptions, script: string, args: string[], stdin?: string,
 ): Promise<string> {
   const result = await options.runner.run(host, ["sh", "-c", script, "moshi-remote-instructions", ...args], {
+    signal: options.signal,
     timeoutMs: options.timeoutMs ?? 20_000,
     stdin,
   });

@@ -1,3 +1,4 @@
+import MoshiCore
 import Foundation
 import ImageIO
 import OSLog
@@ -114,11 +115,11 @@ struct AttachmentFiles: Sendable {
         catch { Self.log.error("Could not refresh the attachment recovery copy.") }
     }
 
-    func append(_ data: Data, fileName: String, sessionID: String,
+    func append(_ data: Data, fileName: String, scope: ConversationScope,
                 keeping items: [QueuedAttachmentItem], evicting: [UUID]) throws -> QueuedAttachmentItem {
         let id = UUID(), file = url(id), name = Self.cleanName(fileName)
         let item = QueuedAttachmentItem(
-            id: id, sessionID: sessionID, fileName: name, mimeType: Self.mimeType(for: data, fileName: name),
+            id: id, sessionID: scope.sessionID, scope: scope, fileName: name, mimeType: Self.mimeType(for: data, fileName: name),
             localFilePath: file.path, byteCount: data.count, status: .queued, attemptCount: 0,
             lastError: nil, createdAt: Date()
         )
@@ -137,13 +138,11 @@ struct AttachmentFiles: Sendable {
         for id in ids { try? FileManager.default.removeItem(at: url(id)) }
     }
 
-    func payload(_ item: QueuedAttachmentItem) throws -> Data {
+    func payloadURL(_ item: QueuedAttachmentItem) throws -> URL {
         let file = url(item.id)
         let info = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
         guard (1...Self.fileLimit).contains(item.byteCount), info.isRegularFile == true,
               info.isSymbolicLink != true, info.fileSize == item.byteCount else { throw CocoaError(.fileReadCorruptFile) }
-        let data = try Data(contentsOf: file, options: .mappedIfSafe)
-        guard data.count == item.byteCount else { throw CocoaError(.fileReadCorruptFile) }
-        return data
+        return file
     }
 }

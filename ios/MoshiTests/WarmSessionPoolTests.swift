@@ -6,6 +6,63 @@ import XCTest
 @testable import Moshi
 
 @MainActor final class WarmSessionPoolTests: XCTestCase {
+    func testUplinkAndActiveRouteBoundSpeculativeWork() {
+        for (uplink, route) in [(true, TransportRouteStatus.Kind.direct), (false, .relay), (true, .lan)] {
+            let budget = WarmSessionPool.Budget(capacity: 5, isUplink: uplink, route: route, constrained: false)
+            XCTAssertTrue(budget.prioritizeForeground)
+            XCTAssertEqual(budget.warmTerminals, 1)
+            XCTAssertEqual(budget.warmAgents, 1)
+        }
+        let direct = WarmSessionPool.Budget(capacity: 5, isUplink: false, route: .lan, constrained: false)
+        XCTAssertEqual(direct.warmTerminals, 3)
+        XCTAssertEqual(direct.warmAgents, 1)
+        for low in [false, true] {
+            let budget = WarmSessionPool.Budget(capacity: low ? 5 : 1, isUplink: false, route: .direct, constrained: low)
+            XCTAssertEqual(budget.warmTerminals, 0)
+            XCTAssertEqual(budget.warmAgents, 0)
+        }
+    }
+
+    func testPrewarmPollsOnlyOneOffscreenTranscriptAndConstrainedPathStopsIt() async throws {
+        let (store, network) = try await relayStoreWithAgentPolling()
+        let ids = store.snapshot.sessions.map(\.id)
+        let fixture = PoolTerminalFixture()
+        var limited = false
+        let pool = WarmSessionPool(constrained: { limited }, makeTransport: { _ in fixture })
+        defer { pool.reset() }
+        pool.prewarm(sessionIDs: ids, store: store)
+        try await waitUntil { network.requests.count == 1 && fixture.opened.count == 1 }
+        let first = pool.peekModels(for: ids[0], store: store)
+        try await waitUntil { first.agent.transcript.cursor == "cached" }
+        first.agent.wake()
+        try await waitUntil { network.requests.count == 2 }
+        XCTAssertTrue(network.requests.allSatisfy { $0.contains(#""sessionId":"\#(ids[0])""#) })
+        limited = true
+        pool.prewarm(sessionIDs: ids, store: store)
+        try await waitUntil { fixture.closed.contains("connection-1") && network.heldReadCancelled }
+        _ = pool.activate(sessionID: ids[1], store: store)
+        try await waitUntil { fixture.opened.last == ids[1] && network.requests.count == 3 }
+        XCTAssertEqual(fixture.opened.count, 2)
+    }
+
+    func testSameSessionIDOnAnotherHostDropsPreviewAndLiveModels() async throws {
+        let store = try await connectedStore()
+        var workspace = store.snapshot
+        let session = try XCTUnwrap(workspace.sessions.first)
+        let fixture = PoolTerminalFixture()
+        let pool = WarmSessionPool(makeTransport: { _ in fixture })
+        defer { pool.reset() }
+        let first = pool.activate(sessionID: session.id, store: store)
+        let host = "another-host"
+        let key = SessionInstantCache.Key(pairingKey: "mac", sessionID: session.id, hostID: session.hostID)
+        XCTAssertNotEqual(key.fileName, SessionInstantCache.Key(pairingKey: "mac", sessionID: session.id, hostID: host).fileName)
+        workspace.sessions[0].hostID = host
+        await apply(workspace, to: store, revision: 2)
+        let second = pool.peekModels(for: session.id, store: store)
+        XCTAssertFalse(first.terminal === second.terminal)
+        XCTAssertFalse(first.agent === second.agent)
+    }
+
     func testDefaultCapacityEvictsLeastRecentlyUsedInactiveEntry() async {
         let pool = WarmSessionPool()
         let initial = (1...5).map { lookup(String($0), in: pool) }
@@ -60,7 +117,7 @@ import XCTest
         let credentials = client().credentials
         let transport = PinnedHTTPTransport(origin: credentials.baseURL, fingerprint: credentials.fingerprint,
                                             pool: PinnedConnectionPool()) { _, _, _ in agentNetwork.connection() }
-        try store.connect(to: MacClient(credentials: credentials, transport: transport), persistence: PoolMemoryPersistence())
+        try await store.connect(to: MacClient(credentials: credentials, transport: transport), persistence: PoolMemoryPersistence())
         await apply(workspace, to: store, instance: nil, capabilities: ["mobile:session-chat"])
         XCTAssertNil(store.remoteInstanceID)
 
@@ -226,7 +283,8 @@ import XCTest
         defer { pool.reset() }
         let store = try await connectedStore()
         let id = try XCTUnwrap(store.snapshot.sessions.first?.id)
-        let key = SessionInstantCache.Key(pairingKey: try XCTUnwrap(store.macClient).credentials.pairingCacheKey, sessionID: id)
+        let key = SessionInstantCache.Key(pairingKey: try XCTUnwrap(store.macClient).credentials.pairingCacheKey, sessionID: id,
+                                          hostID: store.session(id)?.hostID)
         let model = pool.activate(sessionID: id, store: store).terminal
         let surface = pool.terminalSurface(for: model)
         surface.frame = CGRect(x: 0, y: 0, width: 420, height: 300)
@@ -234,12 +292,12 @@ import XCTest
         surface.prepareDetachedInMemorySurface()
         let grid = try XCTUnwrap(surface.surface)
         try await waitUntil { transport.polls["connection-1"] != nil && surface.assistantScreen().text.contains("before suspend") }
-        try await waitUntil { cache.read(key).terminalResume?.lastCursor == 2 }
+        try await waitUntil { cache.peekMemory(key)?.terminalResume?.lastCursor == 2 }
         transport.output("live poll\r\n", connectionID: "connection-1", cursor: 5)
         try await waitUntil { model.recentOutput.contains("live poll") }
 
         pool.suspendAll()
-        let resume = try XCTUnwrap(cache.read(key).terminalResume)
+        let resume = try XCTUnwrap(cache.peekMemory(key)?.terminalResume)
         XCTAssertEqual(resume.lastCursor, 5)
         try await waitUntil { !model.connected && transport.polls.isEmpty }
         XCTAssertTrue(transport.closed.isEmpty)
@@ -255,7 +313,7 @@ import XCTest
         XCTAssertTrue(surface.surface === grid)
         XCTAssertTrue(surface.assistantScreen().text.contains("before suspend"))
         XCTAssertEqual(model.recentOutput, "before suspend\r\nlive poll\r\nafter resume\r\n")
-        try await waitUntil { cache.read(key).terminalResume?.lastCursor == 8 }
+        try await waitUntil { cache.peekMemory(key)?.terminalResume?.lastCursor == 8 }
         XCTAssertTrue(transport.closed.isEmpty)
     }
 
@@ -512,7 +570,7 @@ import XCTest
         let credentials = client().credentials
         let transport = PinnedHTTPTransport(origin: credentials.baseURL, fingerprint: credentials.fingerprint,
                                             pool: PinnedConnectionPool()) { _, _, _ in network.connection() }
-        try store.connect(to: MacClient(credentials: credentials, transport: transport), persistence: PoolMemoryPersistence())
+        try await store.connect(to: MacClient(credentials: credentials, transport: transport), persistence: PoolMemoryPersistence())
         await apply(workspace, to: store, capabilities: ["mobile:session-chat"])
 
         let id = try XCTUnwrap(workspace.sessions.first?.id)
@@ -562,12 +620,13 @@ import XCTest
         let relay = RelayEndpointConfig(serverID: "test", macPublicKey: "unused", relayURL: URL(string: "wss://relay.example")!,
                                         relayFingerprint: nil, relayAccessToken: "test")
         let mac = client(relay: relay)
-        try store.connect(to: mac, persistence: PoolMemoryPersistence(document: WorkspaceDocument(snapshot: cached)))
+        try await store.connect(to: mac, persistence: PoolMemoryPersistence(document: WorkspaceDocument(snapshot: cached)))
         let ids = cached.sessions.map(\.id)
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let cache = SessionInstantCache(directory: directory)
-        cache.storeTerminal("third terminal preview", for: .init(pairingKey: mac.credentials.pairingCacheKey, sessionID: ids[2]))
+        cache.storeTerminal("third terminal preview", for: .init(pairingKey: mac.credentials.pairingCacheKey, sessionID: ids[2],
+                                                                         hostID: store.session(ids[2])?.hostID))
         let transport = PoolTerminalFixture()
         transport.initialOutput = TerminalOutput(cursor: 1, data: "initial screen")
         transport.holdImmediatePoll = true
@@ -669,13 +728,14 @@ import XCTest
         try await waitUntil { transport.closed == ["connection-1"] }
     }
 
-    func testColdPeekHydratesBothModelsSynchronouslyBeforeActivation() async throws {
+    func testColdPeekReturnsBeforeAsynchronousPreviewHydration() async throws {
         let store = try await connectedStore()
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let cache = SessionInstantCache(directory: directory)
         let id = try XCTUnwrap(store.snapshot.sessions.first?.id)
-        let key = SessionInstantCache.Key(pairingKey: try XCTUnwrap(store.macClient).credentials.pairingCacheKey, sessionID: id)
+        let key = SessionInstantCache.Key(pairingKey: try XCTUnwrap(store.macClient).credentials.pairingCacheKey, sessionID: id,
+                                          hostID: store.session(id)?.hostID)
         var transcript = AgentTranscript()
         try transcript.apply([
             "available": .bool(true), "identity": .string("agent"), "cursor": .string("live-cursor"),
@@ -690,8 +750,9 @@ import XCTest
         defer { pool.reset() }
         let start = ContinuousClock.now
         let models = pool.peekModels(for: id, store: store)
-        print("Issue 28 cold synchronous pool hydration: \(start.duration(to: .now))")
-        XCTAssertEqual(models.terminal.cachedPreviewText, "cached CLI")
+        XCTAssertNil(models.terminal.cachedPreviewText)
+        print("Wave 2 cold peek: \(start.duration(to: .now))")
+        try await waitUntil { models.terminal.cachedPreviewText == "cached CLI" }
         XCTAssertEqual(models.agent.transcript.entries.map(\.text), ["cached chat"])
         XCTAssertEqual(models.agent.cachedBlocks.count, 1)
         XCTAssertTrue(models.agent.showingCachedPreview)
@@ -717,11 +778,13 @@ import XCTest
         defer { try? FileManager.default.removeItem(at: directory) }
         let cache = SessionInstantCache(directory: directory)
         let id = try XCTUnwrap(store.snapshot.sessions.first?.id)
-        let key = SessionInstantCache.Key(pairingKey: try XCTUnwrap(store.macClient).credentials.pairingCacheKey, sessionID: id)
+        let key = SessionInstantCache.Key(pairingKey: try XCTUnwrap(store.macClient).credentials.pairingCacheKey, sessionID: id,
+                                          hostID: store.session(id)?.hostID)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try Data(#"{"terminalText":"old preview"}"#.utf8).write(to: directory.appending(path: key.fileName))
-        XCTAssertEqual(cache.read(key).terminalText, "old preview")
-        XCTAssertNil(cache.read(key).terminalResume)
+        let old = await cache.loadAsync(key)
+        XCTAssertEqual(old.terminalText, "old preview")
+        XCTAssertNil(cache.peekMemory(key)?.terminalResume)
         let state = SessionInstantCache.TerminalResumeState(attachmentId: "persisted", generation: "old-generation",
                                                            lastCursor: 42, savedAt: Date())
         cache.storeTerminalResume(state, for: key)
@@ -729,8 +792,9 @@ import XCTest
         await cache.waitForWrites()
 
         let reloaded = SessionInstantCache(directory: directory)
-        XCTAssertEqual(reloaded.read(key).terminalResume, state)
-        XCTAssertEqual(reloaded.read(key).terminalText, "latest preview")
+        let resumed = await reloaded.loadResume(key)
+        XCTAssertEqual(resumed, state)
+        XCTAssertNil(reloaded.peekMemory(key))
         let transport = PoolTerminalFixture()
         transport.initialOutput = TerminalOutput(cursor: 43, data: "complete screen", reset: true)
         let pool = WarmSessionPool(cache: reloaded, makeTransport: { _ in transport })
@@ -745,7 +809,7 @@ import XCTest
         pool.reset()
         reloaded.clearTerminalResume(for: key)
         await reloaded.waitForWrites()
-        let cleared = SessionInstantCache(directory: directory).read(key)
+        let cleared = await SessionInstantCache(directory: directory).loadAsync(key)
         XCTAssertNil(cleared.terminalResume)
         XCTAssertEqual(cleared.terminalText, "latest preview")
     }
@@ -762,7 +826,7 @@ import XCTest
     private func connectedStore() async throws -> WorkspaceStore {
         let store = WorkspaceStore()
         let workspace = onlineWorkspace(from: store)
-        try store.connect(to: client(), persistence: PoolMemoryPersistence())
+        try await store.connect(to: client(), persistence: PoolMemoryPersistence())
         await apply(workspace, to: store)
         return store
     }
@@ -776,7 +840,7 @@ import XCTest
         let credentials = client(relay: relay).credentials
         let transport = PinnedHTTPTransport(origin: credentials.baseURL, fingerprint: credentials.fingerprint,
                                             pool: PinnedConnectionPool()) { _, _, _ in network.connection() }
-        try store.connect(to: MacClient(credentials: credentials, transport: transport), persistence: PoolMemoryPersistence())
+        try await store.connect(to: MacClient(credentials: credentials, transport: transport), persistence: PoolMemoryPersistence())
         await apply(workspace, to: store, capabilities: ["mobile:session-chat"])
         return (store, network)
     }
@@ -862,8 +926,8 @@ private final class AgentPollFixture: @unchecked Sendable {
 
     init(document: WorkspaceDocument? = nil) { self.document = document }
 
-    func load() throws -> WorkspaceDocument? { document }
-    func save(_ document: WorkspaceDocument) throws {}
+    func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { document }
+    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {}
 }
 
 @MainActor private final class PoolTerminalFixture: LiveTerminalTransport {
@@ -955,5 +1019,20 @@ private final class AgentPollFixture: @unchecked Sendable {
 
     private func cancelPoll(_ connectionID: String) {
         polls.removeValue(forKey: connectionID)?.resume(throwing: CancellationError())
+    }
+}
+
+extension WarmSessionPoolTests {
+    func testInFlightQueueHeadSurvivesSixthCandidateAndPressure() {
+        let pool = WarmSessionPool(capacity: 5)
+        let sending = lookup("one", in: pool)
+        sending.agent.inFlightID = "reserved"
+        for index in 2...6 { _ = lookup(String(index), in: pool) }
+        XCTAssertTrue(sending.agent === lookup("one", in: pool).agent)
+        pool.handleMemoryWarning()
+        XCTAssertTrue(sending.agent === lookup("one", in: pool).agent)
+        sending.agent.inFlightID = nil
+        sending.agent.deliveryFinished?()
+        XCTAssertFalse(sending.agent === lookup("one", in: pool).agent)
     }
 }

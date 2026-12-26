@@ -370,11 +370,44 @@ describe("ChatView", () => {
     const events = Array.from({ length: 160 }, (_, index) => ({ id: `m${index}`, kind: "assistant" as const, text: `第 ${index} 条` }));
     const { feed } = fakeFeed({ events });
     const { container } = render(<ChatView feed={feed} language="zh-CN" />);
-    expect(container.querySelectorAll(".chat-row--assistant")).toHaveLength(150);
+    const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
+    expect(scroll.querySelector('[data-row="m159"]')).toBeTruthy();
+    Object.defineProperties(scroll, { clientHeight: { value: 480 }, scrollHeight: { value: 14400 } });
+    fireEvent.scroll(scroll);
     expect(container.querySelector(".chat-row--assistant")?.textContent).toBe("第 10 条");
     fireEvent.click(screen.getByRole("button", { name: "加载更早的消息" }));
-    expect(container.querySelectorAll(".chat-row--assistant")).toHaveLength(160);
+    expect(container.querySelector(".chat-row--assistant")?.textContent).toBe("第 0 条");
+    expect(screen.queryByRole("button", { name: "加载更早的消息" })).toBeNull();
     expect(feed.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("freezes the measured middle window while hidden, including late zero-height scroll events", () => {
+    const events = Array.from({ length: 1500 }, (_, i) => ({ id: `m${i}`, kind: "notice" as const, text: `Line ${i}` }));
+    const { feed, unsubscribe } = fakeFeed({ events });
+    const { container, rerender } = render(<ChatView feed={feed} language="en" />);
+    const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
+    let height = 768;
+    const measure = vi.fn(() => height);
+    Object.defineProperties(scroll, { clientHeight: { get: measure }, scrollHeight: { value: 14400 } });
+    scroll.scrollTop = 4800;
+    fireEvent.scroll(scroll);
+    const rows = () => [...scroll.querySelectorAll<HTMLElement>("[data-row]")];
+    const measured = rows();
+    expect(measured).toHaveLength(24);
+    expect(measured[0].dataset.row).toBe("m1392");
+    height = 0;
+    measure.mockClear();
+    rerender(<ChatView feed={feed} language="en" visible={false} />);
+    fireEvent.scroll(scroll);
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(measure).not.toHaveBeenCalled();
+    expect(rows()).toEqual(measured);
+    rerender(<ChatView feed={feed} language="en" />);
+    expect(rows()).toEqual(measured);
+    height = 384;
+    fireEvent.scroll(scroll);
+    expect(rows()).toHaveLength(20);
+    expect(rows()[0]).toBe(measured[0]);
   });
 
   it("keeps the reader on the same row when a full page is prepended to a virtual list", () => {

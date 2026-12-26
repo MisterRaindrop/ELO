@@ -42,19 +42,22 @@ async function exact(handle: FileHandle, length: number): Promise<Buffer> {
   }
   return bytes;
 }
-async function copyBytes(source: FileHandle, target: FileHandle, length: number): Promise<void> {
+async function copyBytes(source: FileHandle, target: FileHandle, length: number, signal?: AbortSignal): Promise<void> {
   for (let remaining = length; remaining > 0;) {
+    signal?.throwIfAborted();
     const chunk = await exact(source, Math.min(remaining, 64 * 1024));
     await target.writeFile(chunk); remaining -= chunk.length;
   }
 }
 
-export async function packFolder(source: string, destination: string): Promise<void> {
+export async function packFolder(source: string, destination: string, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const root = await lstat(source);
   if (!root.isDirectory() || root.isSymbolicLink()) throw new Error("请选择普通文件夹");
   const entries: Entry[] = []; let bytes = 0;
   const visit = async (relative: string): Promise<void> => {
     for (const name of (await readdir(join(source, relative))).sort()) {
+      signal?.throwIfAborted();
       const path = relative ? `${relative}/${name}` : name;
       const info = await lstat(join(source, path));
       if (info.isSymbolicLink() || !info.isFile() && !info.isDirectory()) throw new Error("文件夹包含符号链接或不支持的文件");
@@ -72,16 +75,18 @@ export async function packFolder(source: string, destination: string): Promise<v
   try {
     await output.writeFile(header); await output.writeFile(manifest);
     for (const entry of entries) if (entry.kind === "file") {
+      signal?.throwIfAborted();
       const path = join(source, entry.path); const info = await lstat(path);
       if (!info.isFile() || info.isSymbolicLink() || info.size !== entry.size) throw new Error("文件夹在传输期间发生变化");
       const file = await open(path, "r");
-      try { await copyBytes(file, output, entry.size); if ((await file.stat()).size !== entry.size) throw new Error("文件在传输期间发生变化"); }
+      try { await copyBytes(file, output, entry.size, signal); if ((await file.stat()).size !== entry.size) throw new Error("文件在传输期间发生变化"); }
       finally { await file.close(); }
     }
   } finally { await output.close(); }
 }
 
-export async function unpackFolder(source: string, destination: string): Promise<void> {
+export async function unpackFolder(source: string, destination: string, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const input = await open(source, "r");
   try {
     const size = (await input.stat()).size;
@@ -92,11 +97,12 @@ export async function unpackFolder(source: string, destination: string): Promise
     if (12 + length + manifest.entries.reduce((sum, entry) => sum + entry.size, 0) !== size) throw new Error("文件夹传输长度不匹配");
     await mkdir(destination, { mode: 0o700 }); // Must be new; never merge into existing data.
     for (const entry of manifest.entries) {
+      signal?.throwIfAborted();
       const path = join(destination, entry.path);
       if (entry.kind === "directory") await mkdir(path, { mode: 0o700 });
       else {
         const output = await open(path, "wx", 0o600);
-        try { await copyBytes(input, output, entry.size); } finally { await output.close(); }
+        try { await copyBytes(input, output, entry.size, signal); } finally { await output.close(); }
       }
     }
   } finally { await input.close(); }

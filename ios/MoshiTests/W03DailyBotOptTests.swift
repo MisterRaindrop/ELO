@@ -33,9 +33,38 @@ import XCTest
         XCTAssertFalse(timeline.prepend([message("a")], before: "a"))
         XCTAssertFalse(timeline.canLoadEarlier)
         timeline.update([message("u"), message("v"), message("w")])
-        XCTAssertEqual(timeline.messages.map(\.botMessageID), ["a", "b", "c", "d", "e", "f", "u", "v", "w"])
-        XCTAssertEqual(timeline.firstID, "a")
+        XCTAssertEqual(timeline.messages.map(\.botMessageID), ["u", "v", "w"])
+        XCTAssertEqual(timeline.firstID, "u")
         XCTAssertTrue(timeline.canLoadEarlier)
+        XCTAssertFalse(timeline.prepend([message("stale")], before: "a"))
+        XCTAssertTrue(timeline.prepend([message("r"), message("s"), message("t")], before: "u"))
+        XCTAssertEqual(timeline.firstID, "r")
+    }
+
+    func testShortBotWindowReplacesMetadataAndClearsDeletedOffers() {
+        let timeline = BotMessageTimeline()
+        timeline.update([["id": "1", "meta": ["state": "offered"]], ["id": "2"]])
+        timeline.update([["id": "1", "meta": ["state": "started"]]])
+        XCTAssertEqual(timeline.messages, [["id": "1", "meta": ["state": "started"]]])
+        XCTAssertFalse(timeline.canLoadEarlier)
+        timeline.update([])
+        XCTAssertNil(timeline.firstID)
+    }
+
+    func testRefreshBurstDuringPagingRunsOnlyLatestAndDrainsNewEvents() async {
+        let queue = ChatRefreshQueue()
+        var requests = [String]()
+        await queue.run {
+            requests.append("page")
+            for index in 0..<100 {
+                await queue.run {
+                    requests.append("event-\(index)")
+                    await queue.run { requests.append("receipt") }
+                }
+            }
+            XCTAssertEqual(requests, ["page"])
+        }
+        XCTAssertEqual(requests, ["page", "event-99", "receipt"])
     }
 
     func testShortPageUpdateRefreshesExistingMessageContentInPlace() {
@@ -342,5 +371,136 @@ extension W03DailyBotOptTests {
         }
         XCTAssertEqual(probe.renderedText, probe.draft.text)
         XCTAssertEqual(probe.parentPasses, before)
+    }
+}
+
+extension W03DailyBotOptTests {
+    func testPrewarmMatchesDailyAndBotContent() throws {
+        let daily = DailyChatPresentationCache()
+        daily.update(events: [try event("answer"), try event("short", kind: "user"),
+                              try event("long", kind: "user", text: String(repeating: "x", count: 500))], running: false)
+        XCTAssertEqual(daily.rows.first?.proseText, "body")
+        XCTAssertNil(daily.rows[1].proseText)
+        XCTAssertEqual(daily.rows[1].prefetchText, "body")
+        XCTAssertNil(daily.rows[2].prefetchText)
+        XCTAssertEqual(daily.prewarmSources(dark: false, hybridOnly: true), ["body"])
+        let reply: JSONValue = ["id": "b", "sender": "bot", "text": "reply", "meta": ["kind": "reply"]]
+        let approval: JSONValue = ["id": "a", "sender": "bot", "text": "review", "meta": ["kind": "approval"]]
+        let answered: JSONValue = ["id": "c", "sender": "bot", "text": "review",
+                                   "meta": ["kind": "approval", "decision": "approved"]]
+        func row(_ message: JSONValue) -> ChatFeedRowItem {
+            .botMessage(message, sender: "Bot", context: 0, busy: false)
+        }
+        XCTAssertEqual(row(reply).proseText, "reply")
+        XCTAssertEqual(row(reply).accessory, .sender("Bot"))
+        XCTAssertNil(row(approval).proseText)
+        XCTAssertEqual(row(approval).prefetchText, "review")
+        XCTAssertNil(row(answered).prefetchText)
+    }
+
+    func testHostedBotImageReceivesWorkspaceStoreAndLaysOutThumbnail() async throws {
+        let store = WorkspaceStore()
+        let key = BotImageCache.Key(connection: store.connectionGeneration, id: UUID().uuidString)
+        BotImageCache.shared.store(photo(), for: key)
+        let message: JSONValue = ["id": "photo", "sender": "bot", "text": "",
+                                  "meta": ["kind": "attachments", "items": [["kind": "image", "id": .string(key.id)]]]]
+        let root = BotMessageCollectionView(
+            messages: [message], context: BotCardContext(), senderNames: [:], actions: BotCardActions(),
+            busy: false, isReplying: false, canLoadEarlier: false, loadingEarlier: false, state: BotScrollState(),
+            contextSignature: 0, onLoadEarlier: {}, scrollCommand: nil, onScrollCommandConsumed: {}
+        ).environment(store)
+        let host = UIHostingController(rootView: root)
+        let window = UIWindow(frame: .init(x: 0, y: 0, width: 390, height: 600))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func feed(in view: UIView) -> ChatFeedView? {
+            if let feed = view as? ChatFeedView { return feed }
+            for child in view.subviews {
+                if let feed = feed(in: child) { return feed }
+            }
+            return nil
+        }
+        for _ in 0..<50 {
+            host.view.layoutIfNeeded()
+            if let cell = feed(in: host.view)?.cellForItem(at: IndexPath(item: 0, section: 0)),
+               cell.contentConfiguration != nil, cell.bounds.height >= 160 { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail("The UIKit-hosted Bot image row did not contain the 160pt thumbnail")
+    }
+}
+
+extension W03DailyBotOptTests {
+    func testBackgroundPollingRequiresActiveWorkAndConsumerAndDisconnectedStream() {
+        for events in [true, false] {
+            for notifications in [true, false] {
+                for live in [true, false] {
+                    for active in [true, false] {
+                        let needed = BotMonitor.backgroundNeeded(events: events, notifications: notifications,
+                                                                liveActivity: live, hasRunning: active)
+                        XCTAssertEqual(needed, active && !events && (live || notifications))
+                    }
+                }
+            }
+        }
+    }
+}
+
+extension W03DailyBotOptTests {
+    func testLargeDecodedPhotoCanDisplayWithoutBeingRetainedByTheCache() throws {
+        let cache = ChatMarkdownCache()
+        let data = photo().base64EncodedString()
+        let image = try XCTUnwrap(cache.decodedImage(base64: data, cacheKey: "large"))
+        let cg = try XCTUnwrap(image.cgImage)
+        XCTAssertGreaterThan(cg.bytesPerRow * cg.height, 16 << 20)
+        XCTAssertFalse(cache.decodedImage(base64: data, cacheKey: "large") === image)
+    }
+}
+
+extension W03DailyBotOptTests {
+    func testPendingMessageFreezesPreviewAndAcceptsOnlyItsOwnReceipt() {
+        let connection = UUID()
+        let scope = ConversationScope(pairingKey: "mac", hostID: "daily", sessionID: "chat/a")
+        let image = DailyChatImage(name: "photo.jpg", mimeType: "image/jpeg", data: "AQID")
+        var input: [String: JSONValue] = [
+            "chatId": "a", "text": .string(String(repeating: "图", count: 150)), "images": .array([image.payload])
+        ]
+        let submission = DailyChatSubmission(scope: scope, revision: 4, payload: input, retry: nil)
+        let pending = DailyPendingMessage(submission, connection: connection, instance: "first")
+        input["text"] = "new draft"
+        input["images"] = []
+        let edit = DailyChatSubmission(scope: scope, revision: 5, payload: input, retry: submission)
+        XCTAssertEqual(pending.text, String(repeating: "图", count: 120))
+        XCTAssertEqual(pending.thumbnail, image)
+        XCTAssertEqual(pending.imageCount, 1)
+        XCTAssertTrue(pending.accepts(chatID: "a", echo: submission.messageID))
+        XCTAssertTrue(pending.accepts(chatID: "a", echo: nil))
+        XCTAssertFalse(pending.accepts(chatID: "b", echo: nil))
+        XCTAssertFalse(pending.accepts(chatID: "a", echo: edit.messageID))
+        XCTAssertFalse(pending.matches(scope: scope, connection: UUID(), instance: "first"))
+        XCTAssertFalse(pending.matches(scope: scope, connection: connection, instance: "second"))
+        let other = ConversationScope(pairingKey: "other", hostID: "daily", sessionID: "chat/a")
+        XCTAssertFalse(pending.matches(scope: other, connection: connection, instance: "first"))
+        let create = DailyChatSubmission(scope: scope, revision: 6, payload: ["text": "new"], retry: nil)
+        let fresh = DailyPendingMessage(create, connection: connection, instance: nil)
+        XCTAssertTrue(fresh.matches(scope: scope, connection: connection, instance: "first"))
+        XCTAssertTrue(fresh.accepts(chatID: "created", echo: create.messageID))
+        XCTAssertFalse(fresh.accepts(chatID: "", echo: create.messageID))
+    }
+
+    func testSendingFeedbackDistinguishesRejectionFromMissingReceipt() {
+        let local = DailyPendingMessage.failureMessage(MacError.server("图片过大"), dispatched: false)
+        XCTAssertTrue(local.hasPrefix("发送失败"))
+        XCTAssertTrue(local.contains("图片过大"))
+        let rejection = MacError.http(statusCode: 413, code: nil, message: "too large")
+        XCTAssertTrue(DailyPendingMessage.failureMessage(rejection, dispatched: true).hasPrefix("发送失败"))
+        let errors: [Error] = [URLError(.timedOut), MacError.disconnected, MacError.invalidResponse,
+                               MacError.http(statusCode: 503, code: nil, message: "unavailable")]
+        for error in errors {
+            let text = DailyPendingMessage.failureMessage(error, dispatched: true)
+            XCTAssertTrue(text.hasPrefix("发送结果未知"))
+            XCTAssertTrue(text.contains("核对"))
+        }
     }
 }

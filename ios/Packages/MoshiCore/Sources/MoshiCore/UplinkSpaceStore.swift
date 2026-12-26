@@ -126,12 +126,20 @@ public actor NodeCatalogStore {
     private let client: UplinkEnrollClient
     private enum AccountChange { case enrolling, removing }
     private var accountChange: AccountChange?
+    private struct PushRegistration: Equatable {
+        let account: SpaceAccount
+        let token: String
+        let topic: String
+        let environment: UplinkPushEnvironment
+    }
     private var pendingPushSync: Task<Void, Error>?
+    private var pendingRegistration: PushRegistration?
+    private var registered: PushRegistration?
 
     public init(client: UplinkEnrollClient = .init()) {
         read = { try PairingKeychainItem.catalog.read() }
         write = { try PairingKeychainItem.catalog.write($0) }
-        legacy = MacCredentials.load
+        legacy = MacCredentials.readMac
         self.client = client
     }
 
@@ -182,14 +190,25 @@ public actor NodeCatalogStore {
     public func syncPushToken(_ deviceTokenHex: String, topic: String, environment: UplinkPushEnvironment = .production,
                               pushClient: UplinkPushClient = .init()) async throws {
         guard accountChange != .removing, let account = try record().account else { return }
+        let key = PushRegistration(account: account, token: deviceTokenHex, topic: topic, environment: environment)
+        if pendingRegistration == key, let pendingPushSync { return try await pendingPushSync.value }
+        guard registered != key || pendingPushSync != nil else { return }
+        registered = nil
         // Actor calls can interleave during HTTP requests. Keep rotations in order and DELETE last.
         let sync = Task { [previous = pendingPushSync] in
             _ = await previous?.result
             try await pushClient.registerPushToken(deviceTokenHex, topic: topic, environment: environment, for: account)
         }
         pendingPushSync = sync
-        defer { if pendingPushSync == sync { pendingPushSync = nil } }
+        pendingRegistration = key
+        defer {
+            if pendingPushSync == sync {
+                pendingPushSync = nil
+                pendingRegistration = nil
+            }
+        }
         try await sync.value
+        if pendingPushSync == sync, pendingRegistration == key, accountChange != .removing { registered = key }
     }
 
     /// Select and persist the startup node using the current reachability snapshot.
@@ -213,7 +232,10 @@ public actor NodeCatalogStore {
         if macOnline, let mac = try? legacy() {
             onlineIDs.insert(PairedNode(mac: mac).id)
         }
-        let selected = try catalog(try record(), save: false, onlineIDs: onlineIDs)
+        try Task.checkCancellation()
+        let latest = try record()
+        guard latest.account == account, latest.activeNodeID == current.activeNodeID else { throw CancellationError() }
+        let selected = try catalog(latest, save: false, onlineIDs: onlineIDs)
         return (selected, hosts)
     }
 
@@ -239,6 +261,8 @@ public actor NodeCatalogStore {
         defer { accountChange = nil }
         let account = try await client.enroll(pairing, deviceName: deviceName)
         var current = try record()
+        registered = nil
+        pendingRegistration = nil
         current.account = account
         _ = try catalog(current, save: true)
         return try await refreshRoster()
@@ -265,6 +289,8 @@ public actor NodeCatalogStore {
     @discardableResult
     public func removeSpace() throws -> NodeCatalog {
         guard accountChange == nil else { throw UplinkSpaceError.invalidEnrollment }
+        registered = nil
+        pendingRegistration = nil
         return try catalog(CatalogRecord(), save: true)
     }
 
@@ -278,6 +304,8 @@ public actor NodeCatalogStore {
         _ = await pendingPushSync?.result
         try await pushClient.unregisterPushToken(for: account)
         guard try record().account == account else { throw UplinkSpaceError.differentSpace }
+        registered = nil
+        pendingRegistration = nil
         return try catalog(CatalogRecord(), save: true)
     }
 }

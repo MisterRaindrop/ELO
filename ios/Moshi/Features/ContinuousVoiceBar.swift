@@ -55,7 +55,7 @@ struct ContinuousVoiceBar: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 0) {
                     Button {
                         let speaker = VoiceSummarySpeaker.shared
                         if speaker.isSpeaking {
@@ -71,6 +71,7 @@ struct ContinuousVoiceBar: View {
                             .foregroundStyle(speaker.autoSpeakEnabled || speaker.isSpeaking ? palette.working : palette.secondary)
                             .frame(width: 30, height: 30)
                             .background(palette.fill, in: Circle())
+                            .controlHitTarget()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(VoiceSummarySpeaker.shared.autoSpeakEnabled ? "关闭结果语音播报" : "开启结果语音播报")
@@ -84,6 +85,7 @@ struct ContinuousVoiceBar: View {
                                 .foregroundStyle(palette.onAccent)
                                 .frame(width: 30, height: 30)
                                 .background(palette.accent, in: Circle())
+                                .controlHitTarget()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("立即发送")
@@ -97,6 +99,7 @@ struct ContinuousVoiceBar: View {
                             .foregroundStyle(palette.ink)
                             .frame(width: 30, height: 30)
                             .background(palette.fill, in: Circle())
+                            .controlHitTarget()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(showsResume ? "继续收音" : "暂停收音")
@@ -110,6 +113,7 @@ struct ContinuousVoiceBar: View {
                             .foregroundStyle(palette.secondary)
                             .frame(width: 30, height: 30)
                             .background(palette.fill, in: Circle())
+                            .controlHitTarget()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("结束连续语音")

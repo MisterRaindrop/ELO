@@ -98,6 +98,51 @@ describe("usage-limit continue time", () => {
 });
 
 describe("structured chats cut by a quit, crash or update", () => {
+  it("defers only probing hosts, checks current marks, and never replays the same turn twice", async () => {
+    const t = await setup();
+    const turn = { startedAt: "2026-11-24T10:00:00Z" };
+    const record = {
+      hostId: "box", cwd: "/srv/app", agent: "codex" as const, title: "chat", turn, createdAt: turn.startedAt,
+    };
+    for (const id of ["continue", "handled", "deleted", "changed"]) await t.store.put({ ...record, id });
+    await t.store.put({ ...record, hostId: "other", id: "other", turn: { ...turn, auto: true } });
+    let ready!: () => void;
+    const pending = new Promise<void>((resolve) => { ready = resolve; });
+    const gate = vi.fn((hostId: string) => hostId === "box" ? pending : undefined);
+    const restarted = t.make();
+    expect(await restarted.resumeAfterRestart(gate)).toBe(0);
+    expect(gate).toHaveBeenCalledTimes(2);
+    expect(await recoveryOf(restarted, "other")).toMatchObject({ kind: "restart" });
+    expect(t.connections).toHaveLength(0);
+    await restarted.resumeAfterRestart(gate);
+    await t.store.update("handled", ({ turn: _turn, ...rest }) => rest);
+    await t.store.remove("deleted");
+    await t.store.update("changed", (item) => ({ ...item, turn: { startedAt: "2026-11-25T10:00:00Z" } }));
+    ready();
+    await vi.waitFor(() => expect(t.connections[0]?.sent).toEqual([CHAT_CONTINUE_TEXT]));
+    expect(t.connections).toHaveLength(1);
+    expect((await t.store.get("continue"))?.turn?.auto).toBe(true);
+    expect((await t.store.get("changed"))?.turn?.auto).toBeUndefined();
+    await restarted.closeAll(0);
+  });
+
+  it("ignores late host probes after shutdown", async () => {
+    const t = await setup();
+    const first = t.make();
+    await first.create({ hostId: "box", directory: "/srv/app", agent: "claude", prompt: "work" });
+    await first.closeAll(0);
+    let ready!: () => void;
+    const pending = new Promise<void>((resolve) => { ready = resolve; });
+    const restarted = t.make();
+    await restarted.resumeAfterRestart(() => pending);
+    const read = vi.spyOn(t.store, "get");
+    await restarted.closeAll(0);
+    ready();
+    await pending;
+    expect(read).not.toHaveBeenCalled();
+    expect(t.connections).toHaveLength(1);
+  });
+
   it("marks a running turn, keeps the mark through a quit, and continues it once after the restart", async () => {
     const t = await setup();
     const first = t.make();
@@ -241,6 +286,24 @@ describe("a turn's mark follows the turn it belongs to", () => {
 });
 
 describe("structured chats a usage limit stopped", () => {
+  it("cancels a scheduled continue on explicit close, including across restart", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const t = await setup();
+    const chats = t.make();
+    const { chat } = await chats.create({ hostId: "box", directory: "/srv/app", agent: "claude", prompt: "部署" });
+    t.connections[0].end({ kind: "usage_limit", message: "limit", resetsAt: Date.now() + 60_000 });
+    expect((await recoveryOf(chats, chat.id))?.continueAt).toBeDefined();
+    await chats.close({ chatId: chat.id });
+    await vi.advanceTimersByTimeAsync(120_000);
+    await chats.closeAll(0);
+    const restarted = t.make();
+    expect(await restarted.resumeAfterRestart()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect((await recoveryOf(restarted, chat.id))?.continueAt).toBeUndefined();
+    expect(t.connections).toHaveLength(1);
+    await restarted.closeAll(0);
+  });
+
   it("continues a cut automatically once: refused again, it waits for the user, after a restart too", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.setSystemTime(new Date("2026-11-24T10:00:00Z"));
@@ -443,6 +506,7 @@ describe("structured chats a usage limit stopped", () => {
     t.connections[0].end({ kind: "usage_limit", message: "limit", resetsAt: Date.now() + 60_000 });
     expect(await recoveryOf(chats, chat.id)).toEqual({ kind: "usage_limit", action: "continue", text: expect.stringContaining("设置里关掉了自动继续") });
     t.settings.autoContinueAfterUsageLimit = true;
+    await chats.recover({ chatId: chat.id });
     t.connections[0].end({ kind: "usage_limit", message: "limit" });
     expect(await recoveryOf(chats, chat.id)).toEqual({ kind: "usage_limit", action: "continue", text: "Codex 用量已达上限，没有给出重置时间。到时点“继续”接着做。" });
   });

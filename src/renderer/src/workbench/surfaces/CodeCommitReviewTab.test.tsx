@@ -264,3 +264,71 @@ it("parses line numbers, no-newline markers, multiple hunks and unpaired split a
   expect(rows.find(line => line.text === "next")).toMatchObject({ newLine: 40 });
   expect(splitReviewDiff(rows)).toContainEqual({ left: undefined, right: expect.objectContaining({ text: "extra" }) });
 });
+
+it("recycles 64-row blocks across large files, preserving measured height and split line numbers", async () => {
+  let notify!: IntersectionObserverCallback;
+  const observed = new Set<Element>();
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(callback: IntersectionObserverCallback) { notify = callback; }
+    observe(target: Element) { observed.add(target); }
+    unobserve(target: Element) { observed.delete(target); }
+    disconnect() { observed.clear(); }
+  });
+  const source = "@@ -0,0 +1,6100 @@\n" + Array.from({ length: 6100 }, (_, i) => `+added ${i + 1}`).join("\n");
+  expect(parseReviewDiff(source, 3)).toHaveLength(3);
+  const manifest = Array.from({ length: 8 }, (_, i) => ({ path: `file-${i}.ts`, status: "A" }));
+  vi.stubGlobal("moshi", { invoke: vi.fn(async () => diff(source)) });
+  const { container, unmount } = render(<CodeCommitReviewTab {...props} initialFiles={manifest} />);
+  await waitFor(() => expect(screen.getAllByText(/Large diff/)).toHaveLength(8));
+  const block = (file: number, start: number) => container.querySelector<HTMLElement>(
+    `[aria-label="file-${file}.ts"] [data-diff-block="${start}"]`,
+  )!;
+  const hit = (node: HTMLElement, visible: boolean, height = 1150) => {
+    expect(observed.has(node)).toBe(true);
+    return { target: node, isIntersecting: visible, boundingClientRect: new DOMRect(0, 0, 400, height) } as unknown as IntersectionObserverEntry;
+  };
+  const update = (...items: IntersectionObserverEntry[]) => act(() => notify(items, {} as IntersectionObserver));
+  update(hit(block(0, 0), true), hit(block(0, 64), true));
+  expect(container.querySelectorAll("tr")).toHaveLength(128);
+  expect(screen.getByText("added 1")).toBeVisible();
+  update(hit(block(0, 0), false, 1205), hit(block(0, 64), false), hit(block(7, 5952), true));
+  expect(block(0, 0)).toHaveStyle({ height: "1205px" });
+  expect(screen.queryByText("added 1")).toBeNull();
+  expect(container.querySelectorAll("tr")).toHaveLength(48);
+  expect(screen.getByText("added 5999")).toBeVisible();
+  expect(screen.queryByText("added 6000")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Split" }));
+  update(hit(block(7, 128), true));
+  expect(screen.getByText("added 128").closest("tr")).toHaveTextContent("128added 128");
+  update(hit(block(7, 128), false, 2200));
+  expect(block(7, 128)).toHaveStyle({ height: "2200px" });
+  expect(container.querySelectorAll("tr")).toHaveLength(0);
+  unmount();
+  expect(observed.size).toBe(0);
+});
+
+it("fills a tall viewport and rechecks blocks on mode changes without IntersectionObserver", async () => {
+  vi.stubGlobal("IntersectionObserver", undefined);
+  const source = "@@ -0,0 +1,160 @@\n" + Array.from({ length: 160 }, (_, i) => `+row ${i + 1}`).join("\n");
+  vi.stubGlobal("moshi", { invoke: vi.fn(async () => diff(source)) });
+  let height = 1400;
+  let offset = 0;
+  const rects = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.classList.contains("code-commit-review__stream")) return new DOMRect(0, 0, 800, height);
+    if (this.dataset.diffBlock) return new DOMRect(0, Number(this.dataset.diffBlock) * 18 - offset, 800, 1152);
+    return new DOMRect();
+  });
+  try {
+    const { container } = render(<CodeCommitReviewTab {...props} initialFiles={[files[0]]} />);
+    expect(await screen.findByText("row 100")).toBeVisible();
+    expect(screen.queryByText("row 160")).toBeNull();
+    height = 2100;
+    fireEvent.resize(window);
+    expect(screen.getByText("row 160")).toBeVisible();
+    offset = 2000;
+    fireEvent.scroll(container.querySelector(".code-commit-review__stream")!);
+    fireEvent.click(screen.getByRole("button", { name: "Split" }));
+    expect(screen.getByText("row 160")).toBeVisible();
+    expect(screen.queryByText("row 1")).toBeNull();
+  } finally { rects.mockRestore(); }
+});

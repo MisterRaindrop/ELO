@@ -44,6 +44,7 @@ export interface BoardCardDropTarget {
   dropIndex: number;
   laneRect?: { left: number; top: number; width: number };
   cardRects?: readonly BoardCardDropRect[];
+  cardOriginY?: number;
 }
 
 interface TrackedDropTarget {
@@ -66,6 +67,7 @@ interface DragState {
   started: boolean;
   frameId: number | null;
   latestDropTarget: TrackedDropTarget | null;
+  geometry: BoardDropGeometry;
 }
 
 export function resolveStatusDropTargetFromRects(
@@ -87,14 +89,25 @@ export function resolveStatusDropTargetFromRects(
   return nearest?.status ?? null;
 }
 
+function firstMatchingSlot(
+  rects: readonly BoardCardDropRect[],
+  matches: (rect: BoardCardDropRect, index: number) => boolean,
+): number {
+  let low = 0, high = rects.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (matches(rects[mid], mid)) high = mid;
+    else low = mid + 1;
+  }
+  return low;
+}
+
 export function resolveCardDropIndexFromRects(
   rects: readonly BoardCardDropRect[],
   y: number,
 ): number {
-  for (let index = 0; index < rects.length; index += 1) {
-    const rect = rects[index]!;
-    if (y < (rect.top + rect.bottom) / 2) return rect.index ?? index;
-  }
+  const slot = firstMatchingSlot(rects, (rect) => y < (rect.top + rect.bottom) / 2);
+  if (slot < rects.length) return rects[slot].index ?? slot;
   const last = rects.at(-1);
   return last?.index !== undefined ? last.index + 1 : rects.length;
 }
@@ -105,24 +118,75 @@ export function resolveCardDropIndicatorY(
   laneTop: number,
 ): number {
   if (rects.length === 0) return laneTop + 14;
-  const slot = rects.findIndex((rect, index) => (rect.index ?? index) >= dropIndex);
-  if (slot === -1) return rects.at(-1)!.bottom + 4;
+  const slot = firstMatchingSlot(rects, (rect, index) => (rect.index ?? index) >= dropIndex);
+  if (slot === rects.length) return rects.at(-1)!.bottom + 4;
   if (slot === 0) return rects[0]!.top - 4;
   return (rects[slot - 1]!.bottom + rects[slot]!.top) / 2;
 }
 
-function getLaneCardDropRects(lane: HTMLElement): BoardCardDropRect[] {
-  return Array.from(lane.querySelectorAll<HTMLElement>(BOARD_CARD_SELECTOR))
-    .filter((card) => card.getClientRects().length > 0)
-    .map((card) => {
-      const rect = card.getBoundingClientRect();
-      const parsed = Number.parseInt(card.dataset.workspaceBoardCardIndex ?? "", 10);
-      return {
-        top: rect.top,
-        bottom: rect.bottom,
-        ...(Number.isInteger(parsed) ? { index: parsed } : {}),
-      };
+function getLaneCardDropRects(lane: HTMLElement, origin = 0, cards?: Map<Element, BoardCardDropRect>): BoardCardDropRect[] {
+  const rects: BoardCardDropRect[] = [];
+  for (const card of lane.querySelectorAll<HTMLElement>(BOARD_CARD_SELECTOR)) {
+    if (!card.getClientRects().length) continue;
+    const rect = card.getBoundingClientRect();
+    const parsed = Number.parseInt(card.dataset.workspaceBoardCardIndex ?? "", 10);
+    const item = { top: rect.top - origin, bottom: rect.bottom - origin, ...(Number.isInteger(parsed) ? { index: parsed } : {}) };
+    cards?.set(card, item);
+    rects.push(item);
+  }
+  return rects;
+}
+
+/** Capture a lane on first hover, in scroll-content coordinates. Lifetime is one drag. */
+export class BoardDropGeometry {
+  private readonly lanes = new Map<HTMLElement, { rects: BoardCardDropRect[]; disconnect(): void }>();
+
+  rects(lane: HTMLElement, origin: number): BoardCardDropRect[] {
+    const cached = this.lanes.get(lane);
+    if (cached) return cached.rects;
+    const cards = new Map<Element, BoardCardDropRect>();
+    const rects = getLaneCardDropRects(lane, origin, cards);
+    const invalidate = () => {
+      this.lanes.get(lane)?.disconnect();
+      this.lanes.delete(lane);
+    };
+    // Reordering or filtering changes the slots. Ignore churn inside cards:
+    // their actual height changes are delivered separately by ResizeObserver.
+    const mutations = new MutationObserver((records) => {
+      if (records.some((record) => record.type === "attributes" ||
+        (record.target instanceof Element && !record.target.closest(BOARD_CARD_SELECTOR)))) invalidate();
     });
+    mutations.observe(lane, { subtree: true, childList: true, attributeFilter: ["data-workspace-board-card-index", "data-workspace-board-card-id"] });
+
+    const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver((entries) => {
+      const changed = new Map<BoardCardDropRect, number>();
+      for (const entry of entries) {
+        const rect = cards.get(entry.target);
+        if (!rect) continue;
+        const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.target.getBoundingClientRect().height;
+        if (height === 0) { invalidate(); return; }
+        const delta = height - (rect.bottom - rect.top);
+        if (Math.abs(delta) > 0.01) changed.set(rect, delta);
+      }
+      if (!changed.size) return;
+      // The lane is a single flex column with a fixed gap. Apply all changed
+      // heights in one pass, without reading the following cards' layout.
+      let offset = 0;
+      for (const rect of rects) {
+        rect.top += offset;
+        offset += changed.get(rect) ?? 0;
+        rect.bottom += offset;
+      }
+    });
+    if (resize) for (const card of cards.keys()) resize.observe(card, { box: "border-box" });
+    this.lanes.set(lane, { rects, disconnect: () => { mutations.disconnect(); resize?.disconnect(); } });
+    return rects;
+  }
+
+  clear(): void {
+    this.lanes.forEach(({ disconnect }) => disconnect());
+    this.lanes.clear();
+  }
 }
 
 function getStatusDropRects(board: HTMLElement): BoardStatusDropRect[] {
@@ -153,60 +217,35 @@ function getLaneForStatus(board: HTMLElement, status: WorkspaceStatus): HTMLElem
   ) ?? null;
 }
 
-export function getCardDropTarget(board: HTMLElement, x: number, y: number): BoardCardDropTarget {
-  const hasElementFromPoint = typeof document.elementFromPoint === "function";
-  const hit = hasElementFromPoint ? document.elementFromPoint(x, y) : null;
-  // When elementFromPoint identifies an element outside the board (e.g., over the sidebar),
-  // never fall back to raw lane bounds underneath it.
-  if (hit instanceof Element && !board.contains(hit)) {
-    return { status: null, isPinDrop: false, dropIndex: 0 };
-  }
-  if (hit instanceof Element && board.contains(hit)) {
-    const pinTarget = hit.closest<HTMLElement>(PIN_DROP_TARGET_SELECTOR);
-    if (pinTarget && board.contains(pinTarget)) {
-      return { status: null, isPinDrop: true, dropIndex: 0 };
-    }
-    const directLane = hit.closest<HTMLElement>(STATUS_DROP_TARGET_SELECTOR);
-    const directStatus = directLane && board.contains(directLane)
-      ? (directLane.dataset.workspaceStatus ?? null)
-      : null;
-    const status = directStatus ?? resolveStatusDropTargetFromRects(getStatusDropRects(board), x, y);
-    if (!status) return { status: null, isPinDrop: false, dropIndex: 0 };
-    const lane = directStatus ? directLane : getLaneForStatus(board, status);
-    if (!lane) return { status, isPinDrop: false, dropIndex: 0 };
-    const laneContent = lane.querySelector<HTMLElement>("[data-workspace-board-lane-scroll]");
-    const laneClientRect = (laneContent ?? lane).getBoundingClientRect();
-    const cardRects = getLaneCardDropRects(lane);
-    return {
-      status,
-      isPinDrop: false,
-      dropIndex: resolveCardDropIndexFromRects(cardRects, y),
-      laneRect: { left: laneClientRect.left, top: laneClientRect.top, width: laneClientRect.width },
-      cardRects,
-    };
-  }
-
-  // Fallback for environments where elementFromPoint returns null (e.g. jsdom / synthetic tests):
-  const pinElement = board.querySelector<HTMLElement>(PIN_DROP_TARGET_SELECTOR);
-  if (pinElement) {
-    const rect = pinElement.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+export function getCardDropTarget(board: HTMLElement, x: number, y: number, geometry?: BoardDropGeometry): BoardCardDropTarget {
+  const hit = typeof document.elementFromPoint === "function" ? document.elementFromPoint(x, y) : null;
+  // Never fall back to raw lane bounds underneath an element outside the board.
+  if (hit && !board.contains(hit)) return { status: null, isPinDrop: false, dropIndex: 0 };
+  if (hit?.closest(PIN_DROP_TARGET_SELECTOR)) return { status: null, isPinDrop: true, dropIndex: 0 };
+  if (!hit) {
+    const rect = board.querySelector<HTMLElement>(PIN_DROP_TARGET_SELECTOR)?.getBoundingClientRect();
+    if (rect && rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
       return { status: null, isPinDrop: true, dropIndex: 0 };
     }
   }
-  const status = resolveStatusDropTargetFromRects(getStatusDropRects(board), x, y);
+  const direct = hit?.closest<HTMLElement>(STATUS_DROP_TARGET_SELECTOR);
+  const directStatus = direct && board.contains(direct) ? direct.dataset.workspaceStatus : undefined;
+  const status = directStatus ?? resolveStatusDropTargetFromRects(getStatusDropRects(board), x, y);
   if (!status) return { status: null, isPinDrop: false, dropIndex: 0 };
-  const lane = getLaneForStatus(board, status);
+  const lane = directStatus ? direct : getLaneForStatus(board, status);
   if (!lane) return { status, isPinDrop: false, dropIndex: 0 };
-  const laneContent = lane.querySelector<HTMLElement>("[data-workspace-board-lane-scroll]");
-  const laneClientRect = (laneContent ?? lane).getBoundingClientRect();
-  const cardRects = getLaneCardDropRects(lane);
+  const content = lane.querySelector<HTMLElement>("[data-workspace-board-lane-scroll]") ?? lane;
+  const { left, top, width } = content.getBoundingClientRect();
+  const cardOriginY = geometry ? top - content.scrollTop : 0;
+  // Release intentionally bypasses the drag cache to validate the final layout.
+  const cardRects = geometry ? geometry.rects(lane, cardOriginY) : getLaneCardDropRects(lane);
   return {
     status,
     isPinDrop: false,
-    dropIndex: resolveCardDropIndexFromRects(cardRects, y),
-    laneRect: { left: laneClientRect.left, top: laneClientRect.top, width: laneClientRect.width },
+    dropIndex: resolveCardDropIndexFromRects(cardRects, y - cardOriginY),
+    laneRect: { left, top, width },
     cardRects,
+    cardOriginY,
   };
 }
 
@@ -285,7 +324,8 @@ export function updateCardDropIndicator(board: HTMLElement, target: BoardCardDro
   }
   const laneRect = target.laneRect ?? lane.getBoundingClientRect();
   const cardRects = target.cardRects ?? getLaneCardDropRects(lane);
-  const y = resolveCardDropIndicatorY(cardRects, Math.max(0, target.dropIndex), laneRect.top);
+  const origin = target.cardOriginY ?? 0;
+  const y = origin + resolveCardDropIndicatorY(cardRects, Math.max(0, target.dropIndex), laneRect.top - origin);
   let indicator = document.querySelector<HTMLElement>(`[${POINTER_DROP_INDICATOR_ATTR}]`);
   if (!indicator) {
     indicator = document.createElement("div");
@@ -385,6 +425,7 @@ export function useWorkspaceBoardPointerDrag({
         }
       }
     }
+    state.geometry.clear();
     dragRef.current = null;
     if (state.frameId !== null) window.cancelAnimationFrame(state.frameId);
     setDraggedCardsDragging(boardRef.current, state.worktreeKeys, false);
@@ -449,7 +490,7 @@ export function useWorkspaceBoardPointerDrag({
       removeCardDropIndicator();
       return;
     }
-    const target = getCardDropTarget(board, state.currentX, state.currentY);
+    const target = getCardDropTarget(board, state.currentX, state.currentY, state.geometry);
     state.latestDropTarget = { target, x: state.currentX, y: state.currentY };
     pinTargetChangeRef.current(target.isPinDrop);
     dragTargetChangeRef.current(target.status);
@@ -586,6 +627,7 @@ export function useWorkspaceBoardPointerDrag({
       started: false,
       frameId: null,
       latestDropTarget: null,
+      geometry: new BoardDropGeometry(),
     };
   }, [boardRef, open]);
 

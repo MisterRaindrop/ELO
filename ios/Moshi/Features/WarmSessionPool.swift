@@ -11,13 +11,28 @@ import MoshiCore
     static let shared = WarmSessionPool(cache: .shared)
     private static let log = Logger(subsystem: "com.misterraindrop.moshi", category: "terminal")
 
+    struct Budget: Equatable {
+        let prioritizeForeground: Bool
+        let warmTerminals: Int
+        let warmAgents: Int
+
+        init(capacity: Int, isUplink: Bool, route: TransportRouteStatus.Kind, constrained: Bool) {
+            // A paired Mac can move to LAN even when its credentials include a relay.
+            prioritizeForeground = isUplink || route == .relay
+            warmTerminals = constrained ? 0 : min(max(0, capacity - 1), prioritizeForeground ? 1 : 3)
+            warmAgents = min(1, warmTerminals)
+        }
+    }
+
     @MainActor private final class Entry {
         let id: String
         let terminal = LiveTerminalModel()
         let agent = AgentSessionModel()
         var nextSessionID: String?
         var chatVisible = false
-        var hasActivated = false
+        var wasVisited = false
+        var pendingMessageID: String?
+        var hostID: String?
         var terminalLease: UUID?
         var terminalEnded = false
         var waitForSnapshotAfter: Date?
@@ -29,6 +44,8 @@ import MoshiCore
         var transport: ManagedTransport?
         var terminalTask: Task<Void, Never>?
         var agentTask: Task<Void, Never>?
+        var resumeLoad: Task<Void, Never>?
+        var previewLoad: Task<Void, Never>?
 
         init(id: String, observedNetworkChange: Int) {
             self.id = id
@@ -49,6 +66,7 @@ import MoshiCore
     private let capacity: Int
     private let cache: SessionInstantCache?
     private let networkChange: () -> Int
+    private let constrained: () -> Bool
     private let makeTransport: (MacClient) -> any LiveTerminalTransport
     private var entries: [String: Entry] = [:]
     private var recency: [String] = []
@@ -69,11 +87,15 @@ import MoshiCore
     private var networkChangeTask: Task<Void, Never>?
 
     init(capacity: Int = 5, cache: SessionInstantCache? = nil, networkChange: @escaping () -> Int = { VoiceNetwork.shared.changes },
+         constrained: @escaping () -> Bool = {
+             MobileDataSaver.shared.suppressSessionPrewarming || ProcessInfo.processInfo.isLowPowerModeEnabled
+         },
          makeTransport: @escaping (MacClient) -> any LiveTerminalTransport = { $0 }) {
         precondition(capacity > 0)
         self.capacity = capacity
         self.cache = cache
         self.networkChange = networkChange
+        self.constrained = constrained
         self.makeTransport = makeTransport
     }
 
@@ -108,6 +130,7 @@ import MoshiCore
         -> (terminal: LiveTerminalModel, agent: AgentSessionModel) {
         bind(to: store)
         updateScope(client: store.macClient, instanceID: store.remoteInstanceID)
+        discardMismatchedTarget(sessionID, in: store)
         // SwiftUI constructs the destination again on unrelated store changes.
         if let activeEntry, activeEntry.id == sessionID { return (activeEntry.terminal, activeEntry.agent) }
         let entry = entry(for: sessionID, preserveForActivation: true)
@@ -125,13 +148,14 @@ import MoshiCore
         -> (terminal: LiveTerminalModel, agent: AgentSessionModel) {
         bind(to: store)
         updateScope(client: store.macClient, instanceID: store.remoteInstanceID)
+        discardMismatchedTarget(sessionID, in: store)
         if let previous = activeEntry, previous.id != sessionID { deactivate(terminal: previous.terminal) }
         let entry = entry(for: sessionID, preserveForActivation: true)
         let entering = entry !== activeEntry
         entry.terminalEnded = false
         entry.nextSessionID = nextSessionID
-        if !entry.hasActivated { entry.agent.wake() }
-        entry.hasActivated = true
+        if entering, entry.agentTask != nil { entry.agent.wake() }
+        entry.wasVisited = true
         activeEntry = entry
         if store.session(sessionID) == nil { waitForSnapshot(in: entry) }
         synchronize(with: store)
@@ -253,7 +277,9 @@ import MoshiCore
     /// this on the next workspace update. Resume warming next foreground.
     func handleMemoryWarning() {
         underMemoryPressure = true
-        for id in recency where id != activeSessionID { removeEntry(id) }
+        ChatMemoryPressure.clearCaches()
+        SessionScratch.sharedPool.trim(memoryWarning: true)
+        for id in recency where id != activeSessionID && entries[id]?.agent.inFlightID == nil { removeEntry(id) }
     }
 
     func prune(validSessionIDs: Set<String>) {
@@ -289,19 +315,60 @@ import MoshiCore
         return entries.values.first { $0.terminal === terminal }
     }
 
+    private func discardMismatchedTarget(_ id: String, in store: WorkspaceStore) {
+        guard let session = store.session(id),
+              let existing = entries[id] ?? (activeEntry?.id == id ? activeEntry : nil),
+              let hostID = existing.hostID, hostID != session.hostID || existing.target.map({ $0.kind != session.kind }) == true
+        else { return }
+        if entries[id] != nil {
+            removeEntry(id)
+        } else {
+            releaseSurface(in: existing)
+            activeEntry = nil
+        }
+    }
+
     private func makeEntry(_ id: String) -> Entry {
         let entry = Entry(id: id, observedNetworkChange: networkChange())
+        entry.agent.deliveryFinished = { [weak self, weak entry] in
+            guard let self, let entry, self.entries[id] === entry else { return }
+            if self.underMemoryPressure, self.activeEntry !== entry { self.removeEntry(id) }
+            else if let store = self.store { self.synchronize(with: store) }
+            else { self.trimToCapacity() }
+        }
+        if let hostID = store?.session(id)?.hostID { bindPreview(in: entry, hostID: hostID) }
+        return entry
+    }
+
+    private func bindPreview(in entry: Entry, hostID: String) {
+        entry.hostID = hostID
         if let cache, let client {
-            let key = SessionInstantCache.Key(pairingKey: client.credentials.pairingCacheKey, sessionID: id)
-            let cached = cache.read(key)
-            entry.terminal.hydratePreview(cached.terminalText)
-            entry.terminal.hydrateResumeState(cached.terminalResume)
-            if let chat = cached.chat { entry.agent.hydratePreview(chat) }
+            let key = SessionInstantCache.Key(pairingKey: client.pairingCacheKey, sessionID: entry.id, hostID: hostID)
+            if let cached = cache.peekMemory(key) {
+                entry.terminal.hydratePreview(cached.terminalText)
+                if let chat = cached.chat { entry.agent.hydratePreview(chat) }
+            }
+            entry.resumeLoad = Task { [weak entry] in
+                let state = await cache.loadResume(key)
+                guard let entry, !Task.isCancelled else { return }
+                entry.terminal.hydrateResumeState(state)
+                entry.resumeLoad = nil
+            }
+            entry.previewLoad = Task { [weak entry] in
+                await entry?.resumeLoad?.value
+                guard !Task.isCancelled else { return }
+                let cached = await cache.loadAsync(key)
+                guard let entry, !Task.isCancelled else { return }
+                entry.previewLoad = nil
+                if !entry.terminal.connected, !entry.livePollSucceeded {
+                    entry.terminal.hydratePreview(cached.terminalText)
+                }
+                if let chat = cached.chat { entry.agent.hydratePreview(chat) }
+            }
             entry.terminal.saveViewportPreview = { [weak cache] in cache?.storeTerminal($0, for: key) }
             entry.terminal.saveTerminalResume = { [weak cache] in cache?.storeTerminalResume($0, for: key) }
             entry.agent.saveTranscriptPreview = { [weak cache] in cache?.storeChat($0, for: key) }
         }
-        return entry
     }
 
     private var limit: Int {
@@ -316,7 +383,7 @@ import MoshiCore
 
     private func trimToCapacity(protecting id: String? = nil) {
         while entries.count > limit,
-              let oldest = recency.first(where: { $0 != id && $0 != activeSessionID }) {
+              let oldest = recency.first(where: { $0 != id && $0 != activeSessionID && entries[$0]?.agent.inFlightID == nil }) {
             removeEntry(oldest)
         }
     }
@@ -336,6 +403,13 @@ import MoshiCore
         if UIApplication.shared.applicationState == .background { suspendAll() }
         lifecycleObservers = [
             NotificationCenter.default.addObserver(
+                forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if let self, let store = self.store { self.synchronize(with: store) }
+                }
+            },
+            NotificationCenter.default.addObserver(
                 forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
             ) { [weak self] _ in MainActor.assumeIsolated { self?.handleMemoryWarning() } },
             NotificationCenter.default.addObserver(
@@ -351,9 +425,13 @@ import MoshiCore
         withObservationTracking {
             _ = store.macClient
             _ = store.remoteInstanceID
-            _ = store.snapshot.sessions
+            _ = store.sessionsRevision
+            _ = store.hostsRevision
             _ = store.lastSyncedAt
             _ = store.capabilities
+            _ = store.activeRoute.kind
+            _ = store.agentMessageQueues
+            _ = constrained()
             if tracksRecentSessions { _ = RecentSessions.shared.ids }
         } onChange: { [weak self, weak store] in
             Task { @MainActor in
@@ -367,9 +445,10 @@ import MoshiCore
 
     private func synchronize(with store: WorkspaceStore) {
         updateScope(client: store.macClient, instanceID: store.remoteInstanceID)
-        let sessions = store.snapshot.sessions
+        let sessions = store.sessions
         let index = Dictionary(sessions.indices.lazy.map { (sessions[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
         prune { index[$0] != nil }
+        if let activeSessionID { discardMismatchedTarget(activeSessionID, in: store) }
         if let activeEntry, entries[activeEntry.id] == nil, let waitedAt = activeEntry.waitForSnapshotAfter,
            let syncedAt = store.lastSyncedAt, syncedAt > waitedAt, index[activeEntry.id] != nil {
             _ = entry(for: activeEntry.id, preserveForActivation: true)
@@ -390,7 +469,7 @@ import MoshiCore
         } else {
             recentIDs = prewarmIDs
         }
-        let online = Set(store.snapshot.hosts.lazy.filter(\.online).map(\.id))
+        let online = Set(store.hosts.lazy.filter(\.online).map(\.id))
         func eligible(_ id: String) -> Bool {
             guard id != activeSessionID, let position = index[id] else { return false }
             let session = sessions[position]
@@ -401,9 +480,22 @@ import MoshiCore
         let recentLimit = limit - (activeSessionID == nil ? 0 : 1)
         // Retain the most recent return target before warming the next
         // sibling. Both compete within the existing direct/relay budgets.
-        var candidates: [String] = []
+        // A persisted reservation temporarily makes the head ineligible.
+        // Reserve its slot until the command or the preflight rollback finishes.
+        var candidates = recency.filter { entries[$0]?.agent.inFlightID != nil }
+        if !underMemoryPressure, let client {
+            // Keep a pending send in scope even after navigating elsewhere.
+            // Unscoped legacy drafts cannot start work for a different target.
+            let queued = store.agentMessageQueues?.values.compactMap { queue -> String? in
+                guard let message = queue.messages.first, message.failure == nil,
+                      let scope = message.scope, scope.isAgent, scope.pairingKey == client.pairingCacheKey,
+                      let i = index[scope.sessionID], sessions[i].hostID == scope.hostID else { return nil }
+                return scope.sessionID
+            }
+            candidates.append(contentsOf: (queued ?? []).sorted())
+        }
         if let next = activeEntry?.nextSessionID, !underMemoryPressure {
-            if let previous = recency.reversed().first(where: { entries[$0]?.hasActivated == true && eligible($0) }) {
+            if let previous = recency.reversed().first(where: { entries[$0]?.wasVisited == true && eligible($0) }) {
                 candidates.append(previous)
             }
             candidates.append(next)
@@ -417,23 +509,27 @@ import MoshiCore
         // single new candidate must not evict and rebuild another selected grid.
         let misses = preferred.count { entries[$0] == nil }
         while entries.count + misses > limit,
-              let victim = recency.first(where: { !seen.contains($0) && $0 != activeSessionID }) {
+              let victim = recency.first(where: { !seen.contains($0) && $0 != activeSessionID && entries[$0]?.agent.inFlightID == nil }) {
             removeEntry(victim)
         }
         for id in preferred.reversed() where entries[id] == nil { _ = entry(for: id) }
         var scheduled = Set<String>()
         let runOrder = ([activeSessionID].compactMap { $0 } + preferred + recency.reversed())
             .filter { scheduled.insert($0).inserted }
-        let relay = client?.credentials.relay != nil || client?.isUplink == true
-        let warmLimit = min(limit - 1, relay ? 1 : 3)
-        let warmIDs = Set(runOrder.filter(eligible).prefix(warmLimit))
+        let budget = Budget(capacity: limit, isUplink: client?.isUplink == true,
+                            route: store.activeRoute.kind, constrained: constrained())
+        let candidatesForWarming = runOrder.filter(eligible)
+        let warmIDs = Set(candidatesForWarming.prefix(budget.warmTerminals))
+        let agentIDs = Set(candidatesForWarming.prefix(budget.warmAgents))
         for entry in entries.values where entry !== activeEntry && !warmIDs.contains(entry.id) { stopTerminal(in: entry) }
-        let mayStartWarm = !relay || (store.lastSyncedAt != nil && (activeEntry == nil || foregroundLiveReady))
+        let mayStartWarm = !budget.prioritizeForeground || (store.lastSyncedAt != nil && (activeEntry == nil || foregroundLiveReady))
         for id in runOrder {
             if let entry = entries[id], let position = index[id] {
                 updateRuns(for: entry, session: sessions[position], store: store,
                            canStartTerminal: entry === activeEntry || (mayStartWarm && warmIDs.contains(id)),
-                           terminalBudget: 1 + warmLimit)
+                           terminalBudget: 1 + budget.warmTerminals,
+                           canPoll: mayStartWarm && (entry === activeEntry || agentIDs.contains(id)),
+                           allowQueued: mayStartWarm && eligible(id))
             }
         }
     }
@@ -482,6 +578,8 @@ import MoshiCore
     }
 
     private func releaseSurface(in entry: Entry) {
+        entry.resumeLoad?.cancel()
+        entry.previewLoad?.cancel()
         if let surface = entry.surface {
             surface.stop()
             if entry.terminal.view === surface { entry.terminal.view = nil }
@@ -490,12 +588,14 @@ import MoshiCore
     }
 
     private func updateRuns(for entry: Entry, session: TerminalSession, store: WorkspaceStore,
-                            canStartTerminal: Bool, terminalBudget: Int) {
-        if let target = entry.target, target.hostID != session.hostID || target.kind != session.kind {
+                            canStartTerminal: Bool, terminalBudget: Int, canPoll: Bool, allowQueued: Bool) {
+        if let hostID = entry.hostID, hostID != session.hostID || entry.target.map({ $0.kind != session.kind }) == true {
             // A terminal and transcript belong to the original target.
             removeEntry(entry.id)
             return
         }
+        if entry.hostID == nil { bindPreview(in: entry, hostID: session.hostID) }
+        let previousTarget = entry.target
         entry.target = session
         guard !suspended, let client, store.macClient === client else { return }
         if let waitedAt = entry.waitForSnapshotAfter, let syncedAt = store.lastSyncedAt, syncedAt > waitedAt {
@@ -508,13 +608,22 @@ import MoshiCore
         if canStartTerminal, entry.terminalLease == nil, !entry.terminalEnded, entry.waitForSnapshotAfter == nil, used < budget {
             startTerminal(in: entry, session: session, client: client, store: store, scope: scope)
         }
-        if session.kind == .tmux && store.capabilities.contains("mobile:session-chat") {
-            let foregroundHasPriority = client.credentials.relay != nil && activeEntry != nil && !foregroundLiveReady
-            if entry.agentTask == nil, !foregroundHasPriority || (entry === activeEntry && entry.chatVisible) {
-                startAgent(in: entry, store: store, client: client)
-            }
-        } else {
+        let head = entry.agent.queue(store: store, sessionID: entry.id)?.messages.first
+        let pending = allowQueued && head?.failure == nil && head?.scope?.isAgent == true
+            && head?.scope?.session == store.conversationScope(entry.id) ? head?.id : nil
+        let changed = entry.pendingMessageID != pending || previousTarget?.state != session.state
+            || previousTarget?.attentionType != session.attentionType || previousTarget?.hookEvent != session.hookEvent
+        entry.pendingMessageID = pending
+        guard session.kind == .tmux, store.capabilities.contains("mobile:session-chat"),
+              canPoll || (entry === activeEntry && entry.chatVisible) || pending != nil || entry.agent.inFlightID != nil
+        else {
             stopAgent(in: entry)
+            return
+        }
+        if entry.agentTask == nil {
+            startAgent(in: entry, store: store, client: client)
+        } else if changed && pending != nil {
+            entry.agent.wake()
         }
     }
 
@@ -542,6 +651,7 @@ import MoshiCore
         }
         entry.terminalTask = Task { [weak self, weak entry, terminal = entry.terminal, weak store] in
             var waitForSnapshotAfter: Date?
+            await entry?.resumeLoad?.value
             if !Task.isCancelled, let store {
                 self?.prepareSurface(for: terminal, store: store)
                 await terminal.runRecovering(client: transport, session: session)
@@ -569,12 +679,12 @@ import MoshiCore
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
         guard let bounds = scene?.coordinateSpace.bounds, !bounds.isEmpty else { return }
-        let theme = store.preferences.resolvedTheme
+        let theme = store.appearancePreferences.resolvedTheme
         let dark = theme == .dark || (theme == .system && scene?.traitCollection.userInterfaceStyle == .dark)
-        let palette = Palette(dark: dark, terminalDark: dark || store.preferences.terminalAlwaysDark == true)
+        let palette = Palette(dark: dark, terminalDark: dark || store.appearancePreferences.terminalAlwaysDark == true)
         surface.frame = bounds.insetBy(dx: 8, dy: 0)
         surface.renderingVisible = false
-        surface.applyAppearance(font: store.preferences.terminalFont, size: store.preferences.terminalSize,
+        surface.applyAppearance(font: store.appearancePreferences.terminalFont, size: store.appearancePreferences.terminalSize,
                                 foreground: UIColor(palette.terminalText), background: UIColor(palette.terminalBackground))
         surface.prepareDetachedInMemorySurface()
         if let grid = surface.surfaceGridDimensions {
@@ -603,7 +713,10 @@ import MoshiCore
                       store.macClient === client, store.connectionGeneration == connection else { return false }
                 if let current = store.remoteInstanceID, let known = self.instanceID, current != known { return false }
                 return store.session(target.id)?.hostID == target.hostID && store.session(target.id)?.kind == .tmux
-            }, allowsActions: { [weak entry] in entry?.hasActivated == true },
+            }, allowsActions: { [weak self, weak entry] in
+                guard let self, let entry else { return false }
+                return self.activeEntry === entry && !self.suspended
+            }, hasPendingDelivery: { [weak entry] in entry?.pendingMessageID != nil },
                catchUp: { [weak entry] in entry?.chatVisible == true })
         }
     }

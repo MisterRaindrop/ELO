@@ -71,6 +71,21 @@ describe("RemoteFileService", () => {
     expect(run).toHaveBeenCalledTimes(2);
   });
 
+  it("validates pages and forwards cancellation to the runner", async () => {
+    const controller = new AbortController();
+    const run = vi.fn().mockResolvedValue({ stdout: `OK\t${b64("/")}`, exitCode: 0 });
+    const files = new RemoteFileService({ run });
+    await expect(files.list(host, "/", { pageSize: 5001 })).rejects.toThrow("page size");
+    await expect(files.list(host, "/", { cursor: "-1:abc" })).rejects.toThrow("cursor");
+    expect(run).not.toHaveBeenCalled();
+    const pending = files.list(host, "/", { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+    await expect(files.list(host, "/", { signal: controller.signal })).rejects.toThrow();
+    expect(run).toHaveBeenCalledOnce();
+    expect(run.mock.calls[0][2].signal).toBe(controller.signal);
+  });
+
   it("lists directories with arbitrary names through an encoded protocol", async () => {
     const run = vi.fn().mockResolvedValue({
       stdout: [

@@ -48,7 +48,6 @@
   border-bottom: 1px solid var(--elo-border, var(--mac-separator));
   background: var(--elo-bg, var(--mac-window));
   -webkit-app-region: drag;
-  transition: padding-left 220ms var(--ease-out);
 }
 
 .workspace__titlebar--v6 {
@@ -227,7 +226,7 @@
 }
 
 .hub-layout--sidebar-hidden .workspace__titlebar {
-  padding-left: 84px;
+  padding-left: var(--traffic-light-inset, 84px);
 }
 
 .workspace__titlebar button {
@@ -993,10 +992,6 @@ button.status-bar__item--warn:hover:not(:disabled) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .workspace__titlebar {
-    transition: none;
-  }
-
   .board-sheet,
   [data-presence="closing"] .board-sheet {
     animation: none;

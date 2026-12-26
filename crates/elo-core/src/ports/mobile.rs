@@ -64,6 +64,7 @@ impl BoardStages {
 #[derive(Clone)]
 pub(crate) struct CoreMobileWorkspace {
     pub hosts: Arc<HostStore>,
+    pub reads: Arc<WorkspaceReads>,
     pub bots: BotsModule,
     pub bot_store: Arc<SqliteBotStore>,
     pub autopilot: AutopilotEngine,
@@ -74,6 +75,57 @@ pub(crate) struct CoreMobileWorkspace {
     pub worktrees: Arc<WorktreesModule>,
     pub usage: Arc<UsageStatsModule>,
     pub headless: Option<Arc<crate::serve::HeadlessMobile>>,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkspaceReads {
+    // One full model and one narrow projection for project checks. Access to
+    // the shared SQLite connection is queued before spawning a blocking job.
+    full: tokio::sync::Mutex<Option<ReadModel>>,
+    project: tokio::sync::Mutex<Option<ReadModel>>,
+    gate: Arc<tokio::sync::Mutex<WorkspaceRevision>>,
+}
+
+// The HTTP validator surrounds a separate model read. Even if A is restored
+// after a model observed B, the second A must not validate B's response.
+#[derive(Default)]
+struct WorkspaceRevision {
+    last: Option<[u8; 32]>,
+    generation: u64,
+}
+
+impl WorkspaceRevision {
+    fn observe(&mut self, digest: [u8; 32]) -> u64 {
+        if self.last != Some(digest) {
+            self.last = Some(digest);
+            self.generation += 1;
+        }
+        self.generation
+    }
+}
+
+type DatabaseVersions = ((u64, i64), (u64, i64));
+
+struct WorkspaceInputs {
+    databases: DatabaseVersions,
+    hosts: Vec<Value>,
+    stages: Vec<Value>,
+    sessions: BTreeMap<String, Value>,
+}
+
+impl WorkspaceInputs {
+    fn digest(&self) -> CoreResult<[u8; 32]> {
+        let sources = (&self.databases, &self.hosts, &self.stages, &self.sessions);
+        Ok(token_hash(
+            &serde_json::to_string(&sources)
+                .map_err(|error| CoreError::internal(error.to_string()))?,
+        ))
+    }
+}
+
+struct ReadModel {
+    version: u64,
+    value: Arc<Value>,
 }
 
 #[derive(Clone)]
@@ -131,10 +183,86 @@ impl TaskCreation {
 }
 
 impl CoreMobileWorkspace {
-    fn snapshot(&self, hosts: Vec<elo_protocol::snapshot::HostRecord>) -> CoreResult<Value> {
-        let hosts = public_hosts(hosts);
-        let sessions = self.sessions()?;
-        let mut stages = self.board.stages()?;
+    async fn blocking<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&Self) -> CoreResult<T> + Send + 'static,
+    ) -> CoreResult<T> {
+        let permit = self.reads.gate.clone().lock_owned().await;
+        let workspace = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            operation(&workspace)
+        })
+        .await
+        .map_err(|error| CoreError::internal(error.to_string()))?
+    }
+
+    fn database_versions(&self) -> CoreResult<DatabaseVersions> {
+        let core = self
+            .tasks
+            .0
+            .lock()
+            .map_err(|_| CoreError::internal("Core database lock poisoned"))?
+            .content_version()?;
+        Ok((core, self.autopilot.store().content_version()?))
+    }
+
+    async fn inputs(&self) -> CoreResult<(u64, WorkspaceInputs)> {
+        let mut revision = self.reads.gate.clone().lock_owned().await;
+        let hosts = self.hosts.list_hosts().await?;
+        let workspace = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // The digest and the model consume exactly the same in-memory
+            // projection. Do not resample approvals or reread configuration.
+            let inputs = WorkspaceInputs {
+                databases: workspace.database_versions()?,
+                hosts: public_hosts(hosts),
+                stages: workspace.board.stages()?,
+                sessions: workspace.live_sessions(),
+            };
+            let digest = inputs.digest()?;
+            let version = revision.observe(digest);
+            Ok((version, inputs))
+        })
+        .await
+        .map_err(|error| CoreError::internal(error.to_string()))?
+    }
+
+    async fn model(&self, project: bool) -> CoreResult<Arc<Value>> {
+        let cache = if project {
+            &self.reads.project
+        } else {
+            &self.reads.full
+        };
+        let mut entry = cache.lock().await;
+        let (version, inputs) = self.inputs().await?;
+        if let Some(current) = entry.as_ref()
+            && current.version == version
+        {
+            return Ok(current.value.clone());
+        }
+        let before = inputs.databases;
+        let (value, after) = self
+            .blocking(move |workspace| {
+                let value = workspace.snapshot(inputs, project)?;
+                Ok((Arc::new(value), workspace.database_versions()?))
+            })
+            .await?;
+        // The two databases are read during construction, so check their
+        // monotonic change counters again before publishing a cached model.
+        if after == before {
+            *entry = Some(ReadModel {
+                version,
+                value: value.clone(),
+            });
+        }
+        Ok(value)
+    }
+
+    fn snapshot(&self, inputs: WorkspaceInputs, project: bool) -> CoreResult<Value> {
+        let hosts = inputs.hosts;
+        let sessions = self.sessions(inputs.sessions)?;
+        let mut stages = inputs.stages;
         let mut stage_ids = stages
             .iter()
             .filter_map(|stage| stage["id"].as_str().map(str::to_owned))
@@ -153,31 +281,28 @@ impl CoreMobileWorkspace {
                 })
             })
             .collect();
-        let conversations = self.bot_store.list_conversations()?;
-        let mut messages = Vec::new();
-        for room in &conversations {
-            if let Some(id) = &room.draft.id {
+        let (conversations, messages) = if project {
+            (Vec::new(), Vec::new())
+        } else {
+            self.bot_store.root_history(100)?
+        };
+        let members: BTreeMap<_, _> = conversations
+            .iter()
+            .filter_map(|room| {
                 let member = room
                     .draft
                     .lead_bot_id
                     .as_ref()
-                    .or_else(|| room.draft.bot_ids.first());
-                messages.extend(
-                    self.bot_store
-                        .recent_messages(id, None, 100)?
-                        .into_iter()
-                        .map(|message| (message, member)),
-                );
-            }
-        }
-        messages.sort_by_key(|(message, _)| message.seq);
+                    .or_else(|| room.draft.bot_ids.first())?;
+                Some((room.draft.id.as_deref()?, member))
+            })
+            .collect();
         let times = unix_seconds(
             &self.tasks.0,
-            tasks.iter().map(|task| task.updated_at.as_str()).chain(
-                messages
-                    .iter()
-                    .map(|(message, _)| message.created_at.as_str()),
-            ),
+            tasks
+                .iter()
+                .map(|task| task.updated_at.as_str())
+                .chain(messages.iter().map(|message| message.created_at.as_str())),
         )?;
         let (updated, created) = times.split_at(tasks.len());
         let tasks = tasks.iter().zip(updated).map(|(task, updated_at)| {
@@ -189,9 +314,12 @@ impl CoreMobileWorkspace {
                 "assistant": "", "needsAttention": false, "editRevision": task.edit_revision()?,
             }))
         }).collect::<CoreResult<Vec<_>>>()?;
-        let messages = messages.into_iter().zip(created).map(|((message, member), created_at)| json!({
+        if project {
+            return Ok(json!({"hosts":hosts, "sessions":sessions, "stages":stages, "tasks":tasks}));
+        }
+        let messages = messages.into_iter().zip(created).map(|(message, created_at)| json!({
             "id": message.draft.id, "conversationId": message.draft.conversation_id,
-            "botID": message.draft.sender_bot_id.as_ref().or(member).map_or("", String::as_str),
+            "botID": message.draft.sender_bot_id.as_ref().or_else(|| members.get(message.draft.conversation_id.as_str()).copied()).map_or("", String::as_str),
             "author": match message.draft.sender { Sender::Me => "user", Sender::Bot => "bot", Sender::System => "system" },
             "text": message.draft.text, "createdAt": created_at,
         })).collect::<Vec<_>>();
@@ -215,7 +343,7 @@ impl CoreMobileWorkspace {
         }))
     }
 
-    fn sessions(&self) -> CoreResult<Vec<Value>> {
+    fn live_sessions(&self) -> BTreeMap<String, Value> {
         let mut sessions: BTreeMap<_, _> = self.terminals.active_ids().into_iter().map(|id| {
             let session = json!({
                 "id": id, "name": id, "kind": "shell", "state": "running", "remoteSessionID": id,
@@ -256,6 +384,12 @@ impl CoreMobileWorkspace {
                 });
                 sessions.entry(thread.id).or_insert(session);
             }
+        }
+        sessions
+    }
+
+    fn sessions(&self, mut sessions: BTreeMap<String, Value>) -> CoreResult<Vec<Value>> {
+        if self.headless.is_some() {
             let executions = self.bot_store.list_executions(None)?;
             let mut linked = BTreeMap::new();
             for execution in &executions {
@@ -298,8 +432,8 @@ impl CoreMobileWorkspace {
         }
         let directories = if input["directories"].is_null() {
             let directories: BTreeSet<_> = self
-                .bot_store
-                .list_executions(None)?
+                .blocking(|workspace| workspace.bot_store.list_executions(None))
+                .await?
                 .into_iter()
                 .filter(|execution| execution.draft.host_id == host)
                 .filter_map(|execution| execution.draft.cwd)
@@ -381,7 +515,7 @@ impl CoreMobileWorkspace {
             item["agentType"] = json!(execution.draft.agent);
             items.insert(key, item);
         }
-        for session in self.sessions()? {
+        for session in self.sessions(self.live_sessions())? {
             let id = required_str(&session, "id")?;
             let key = format!("session:{id}");
             let state = match session["state"].as_str().unwrap_or("idle") {
@@ -524,7 +658,6 @@ impl CoreMobileWorkspace {
         input: Value,
     ) -> CoreResult<Value> {
         let store = &self.bot_store;
-        let engine = &self.autopilot;
         if let Some(headless) = self.headless.as_deref() {
             match command.name() {
                 "mobile:health" | "mobile:server-info" => {
@@ -534,11 +667,8 @@ impl CoreMobileWorkspace {
                     }));
                 }
                 "mobile:hosts" => return Ok(json!(public_hosts(self.hosts.list_hosts().await?))),
-                "mobile:sessions" => return Ok(json!(self.sessions()?)),
                 "mobile:worktrees" => return self.worktrees(&input).await,
                 "mobile:usage" | "mobile:rate-limits" => return self.usage(input).await,
-                "mobile:inbox" => return self.inbox(headless, None),
-                "mobile:inbox-action" => return self.inbox(headless, Some(&input)),
                 "mobile:secret-requests" => return Ok(headless.secrets.list()),
                 "mobile:secret-submit" => return headless.secrets.submit(input),
                 "mobile:secret-cancel" => return headless.secrets.cancel(&input),
@@ -550,18 +680,6 @@ impl CoreMobileWorkspace {
         }
         match command.name() {
             "mobile:bot-snapshot" => call(&self.bots, "bots.snapshot", Value::Null).await,
-            "mobile:bot-messages" => {
-                let id = required_str(&input, "conversationId")?;
-                store
-                    .get_conversation(id)?
-                    .ok_or_else(|| CoreError::not_found("Conversation not found"))?;
-                let limit = input["limit"].as_u64().unwrap_or(100).clamp(1, 200) as usize;
-                Ok(json!(store.recent_messages(
-                    id,
-                    input["beforeId"].as_str(),
-                    limit
-                )?))
-            }
             "mobile:bot-send" => {
                 if input["attachments"]
                     .as_array()
@@ -607,6 +725,41 @@ impl CoreMobileWorkspace {
                     json!({"id": key, "answer": {"selected": input["optionIds"]}}),
                 )
                 .await
+            }
+            "mobile:autopilot-run-action" if input["action"] == "cancel" => {
+                self.autopilot.cancel(required_str(&input, "runId")?).await
+            }
+            _ => {
+                let device_id = context.device_id.to_owned();
+                self.blocking(move |workspace| workspace.dispatch_sync(&device_id, command, input))
+                    .await
+            }
+        }
+    }
+
+    fn dispatch_sync(&self, device_id: &str, command: Command, input: Value) -> CoreResult<Value> {
+        let store = &self.bot_store;
+        let engine = &self.autopilot;
+        if let Some(headless) = self.headless.as_deref() {
+            match command.name() {
+                "mobile:sessions" => return Ok(json!(self.sessions(self.live_sessions())?)),
+                "mobile:inbox" => return self.inbox(headless, None),
+                "mobile:inbox-action" => return self.inbox(headless, Some(&input)),
+                _ => {}
+            }
+        }
+        match command.name() {
+            "mobile:bot-messages" => {
+                let id = required_str(&input, "conversationId")?;
+                store
+                    .get_conversation(id)?
+                    .ok_or_else(|| CoreError::not_found("Conversation not found"))?;
+                let limit = input["limit"].as_u64().unwrap_or(100).clamp(1, 200) as usize;
+                Ok(json!(store.recent_messages(
+                    id,
+                    input["beforeId"].as_str(),
+                    limit
+                )?))
             }
             "mobile:task-create" => {
                 let key = required_str(&input, "operationKey")?;
@@ -716,7 +869,7 @@ impl CoreMobileWorkspace {
                 )?;
                 Ok(json!({"resolved": true}))
             }
-            "mobile:autopilot-summary" => autopilot_summary(engine),
+            "mobile:autopilot-summary" => engine.store().summary(),
             "mobile:autopilot-approval" => {
                 let approval_id = required_str(&input, "approvalId")?;
                 let approval = engine.store().require(Entity::Approval, approval_id)?;
@@ -726,20 +879,19 @@ impl CoreMobileWorkspace {
                     input["approve"]
                         .as_bool()
                         .ok_or_else(|| CoreError::invalid_argument("Invalid approval decision"))?,
-                    context.device_id,
+                    device_id,
                 )
             }
             "mobile:autopilot-decision" => engine.answer_decision(
                 required_str(&input, "decisionId")?,
                 required_str(&input, "answer")?,
-                context.device_id,
+                device_id,
             ),
             "mobile:autopilot-run-action" => {
                 let id = required_str(&input, "runId")?;
                 match required_str(&input, "action")? {
                     "pause" => engine.pause(id),
                     "resume" => engine.resume(id),
-                    "cancel" => engine.cancel(id).await,
                     _ => Err(CoreError::invalid_argument("Invalid Autopilot run action")),
                 }
             }
@@ -755,12 +907,30 @@ impl MobileHandlers for CoreMobileWorkspace {
         Self: 'f,
     {
         Box::pin(async move {
-            let hosts = self.hosts.list_hosts().await?;
-            let workspace = self.clone();
-            tokio::task::spawn_blocking(move || workspace.snapshot(hosts))
+            let value = self.model(false).await?;
+            tokio::task::spawn_blocking(move || (*value).clone())
                 .await
-                .map_err(|error| CoreError::internal(error.to_string()))?
+                .map_err(|error| CoreError::internal(error.to_string()))
         })
+    }
+
+    fn workspace_version<'a, 'f>(&'a self) -> BoxFuture<'f, CoreResult<Option<[u8; 32]>>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let (version, _) = self.inputs().await?;
+            Ok(Some(token_hash(&version.to_string())))
+        })
+    }
+
+    fn project_workspace<'a, 'f>(&'a self) -> BoxFuture<'f, CoreResult<Arc<Value>>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        Box::pin(self.model(true))
     }
 
     fn resolve_project<'a, 'b, 'f>(
@@ -773,10 +943,10 @@ impl MobileHandlers for CoreMobileWorkspace {
         Self: 'f,
     {
         Box::pin(async move {
+            let id = id.to_owned();
             Ok(self
-                .autopilot
-                .store()
-                .get(Entity::Project, id)?
+                .blocking(move |workspace| workspace.autopilot.store().get(Entity::Project, &id))
+                .await?
                 .and_then(|project| {
                     let path = project["path"].as_str()?.to_owned();
                     let host_id = if project["location"]["kind"] == "local" {
@@ -898,58 +1068,6 @@ fn approval_sequence(approval: &ApprovalRequest) -> u64 {
     u64::from_be_bytes([0, 0, hash[0], hash[1], hash[2], hash[3], hash[4], hash[5]])
 }
 
-fn autopilot_summary(engine: &AutopilotEngine) -> CoreResult<Value> {
-    let store = engine.store();
-    let projects: BTreeMap<_, _> = store
-        .list(Entity::Project, None)?
-        .into_iter()
-        .filter_map(|project| Some((project["id"].as_str()?.to_owned(), project["name"].clone())))
-        .collect();
-    let mut runs = BTreeMap::new();
-    let mut active = Vec::new();
-    let mut inbox = Vec::new();
-    for mut run in store.list(Entity::Run, None)? {
-        let id = required_str(&run, "id")?.to_owned();
-        run["projectName"] = projects
-            .get(required_str(&run, "projectId")?)
-            .cloned()
-            .unwrap_or(json!(""));
-        runs.insert(
-            id.clone(),
-            (run["title"].clone(), run["projectName"].clone()),
-        );
-        match run["state"].as_str() {
-            Some("inbox_ready") => {
-                run["findingsCount"] = json!(store.list(Entity::Finding, Some(&id))?.len());
-                inbox.push(run);
-            }
-            Some(
-                "queued" | "preparing" | "running" | "verifying" | "cross_reviewing"
-                | "waiting_decision" | "waiting_approval" | "rate_limited" | "paused",
-            ) => active.push(run),
-            _ => {}
-        }
-    }
-    let open = |kind| -> CoreResult<Vec<Value>> {
-        Ok(store
-            .list(kind, None)?
-            .into_iter()
-            .filter(|entry| entry["status"] == "open")
-            .map(|mut entry| {
-                if let Some((title, project)) = entry["runId"].as_str().and_then(|id| runs.get(id))
-                {
-                    entry["runTitle"] = title.clone();
-                    entry["projectName"] = project.clone();
-                }
-                entry
-            })
-            .collect())
-    };
-    Ok(json!({"activeRuns": active, "inboxRuns": inbox,
-        "openDecisions": open(Entity::Decision)?, "openApprovals": open(Entity::Approval)?,
-    }))
-}
-
 // Preserve SQLite's legacy date formats and millisecond rounding in one query.
 // Serialize the input and assemble the response outside the shared database lock.
 fn unix_seconds<'a>(
@@ -1066,6 +1184,34 @@ pub(super) async fn send_bot_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_revision_distinguishes_approval_aba_during_snapshot() -> CoreResult<()> {
+        let capture = |state| WorkspaceInputs {
+            databases: ((0, 1), (0, 1)),
+            hosts: vec![],
+            stages: vec![],
+            sessions: BTreeMap::from([(
+                "agent".into(),
+                json!({
+                    "id": "agent", "eventId": "turn", "updatedAt": 42, "state": state,
+                }),
+            )]),
+        };
+        let mut revision = WorkspaceRevision::default();
+        let before = revision.observe(capture("working").digest()?);
+        let model = capture("waiting");
+        let cache_key = revision.observe(model.digest()?);
+        let after = revision.observe(capture("working").digest()?);
+        assert_ne!(
+            before, after,
+            "cannot reuse a validator across an observed change"
+        );
+        assert_ne!(cache_key, after, "waiting must not hit the working cache");
+        assert_eq!(model.sessions["agent"]["state"], "waiting");
+        assert_eq!(revision.observe(capture("working").digest()?), after);
+        Ok(())
+    }
 
     #[test]
     fn batched_mobile_timestamps_keep_order_subseconds_and_invalid_fallback() -> CoreResult<()> {

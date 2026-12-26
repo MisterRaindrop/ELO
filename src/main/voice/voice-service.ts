@@ -349,7 +349,7 @@ type QueueClaim = {
 };
 type QueueReceipt = { owner: string; discussionId: string; outcome: VoiceQueueOutcome };
 
-type CreationReceipt = { key: string; fingerprint: string; discussionId: string };
+type CreationReceipt = Readonly<{ key: string; fingerprint: string; discussionId: string }>;
 type LiveThread = { threadId?: string; discussionId: string; controller: AbortController; preview?: boolean; previewStarted?: boolean; timer?: ReturnType<typeof setTimeout> };
 
 export class VoiceService extends EventEmitter {
@@ -358,7 +358,7 @@ export class VoiceService extends EventEmitter {
   private readonly queueReceipts = new Map<string, QueueReceipt>();
   private readonly closedQueueOwners = new Set<string>();
   private readonly discussions = new Map<string, VoiceDiscussion>();
-  private creationReceipts = new Map<string, CreationReceipt>();
+  private readonly creationReceipts = new Map<string, CreationReceipt>();
   private readonly openDocuments = new Map<string, { documents: VoiceOpenDocument[]; updatedAt: number }>();
   private readonly terminalSyncTimes = new Map<string, number>();
   private readonly terminalReads = new Map<string, Promise<VoiceContext>>();
@@ -448,29 +448,37 @@ export class VoiceService extends EventEmitter {
     // a process exit. Persist recovery before making the store available.
     if ([...this.discussions.values()].some((item) => item.queue?.some((message) => message.status === "running"))) {
       await this.persist((records) => {
-        for (const item of records.values()) item.queue = item.queue?.map((message) => message.status === "running"
-          ? { ...message, status: "failed", error: "上次执行中断，可能已经执行。请检查结果后再重试。" } : message);
+        for (const item of records.values()) {
+          if (!item.queue?.some((message) => message.status === "running")) continue;
+          records.set(item.id, { ...item, queue: item.queue.map((message) => message.status === "running"
+            ? { ...message, status: "failed", error: "上次执行中断，可能已经执行。请检查结果后再重试。" } : message) });
+        }
       });
     }
   }
 
-  private persist(change: (records: Map<string, VoiceDiscussion>, receipts: Map<string, CreationReceipt>) => void): Promise<void> {
+  private persist(change: (records: Map<string, VoiceDiscussion>, receipts: ReadonlyMap<string, CreationReceipt>) => CreationReceipt | void): Promise<void> {
     const write = this.writeQueue.catch(() => undefined).then(async () => {
-      // Rebase each mutation on the last successful write. Pending or failed
-      // messages must never appear in list() or leak into a later snapshot.
-      const records = structuredClone(this.discussions);
-      const receipts = structuredClone(this.creationReceipts);
-      change(records, receipts);
+      // Rebase on the last commit. Share unchanged records, and replace or
+      // draft a record before editing it. Receipts are immutable and append-only.
+      const records = new Map(this.discussions);
+      const receipt = change(records, this.creationReceipts);
+      const discussions = [...records.values()];
+      if (!receipt && records.size === this.discussions.size
+        && discussions.every((record) => record === this.discussions.get(record.id))) return;
       // Upgrade when a durable mobile operation is committed. Discussion
       // and receipt must share one atomic replacement, including after deletion.
-      const text = JSON.stringify(receipts.size ? { version: 2, discussions: [...records.values()], creationReceipts: [...receipts.values()] } : [...records.values()]);
+      const creationReceipts = [...this.creationReceipts.values()];
+      if (receipt) creationReceipts.push(receipt);
+      const text = JSON.stringify(creationReceipts.length ? { version: 2, discussions, creationReceipts } : discussions);
       await mkdir(this.options.dataDirectory, { recursive: true });
       await writeFile(`${this.file}.tmp`, text, { encoding: "utf8", mode: 0o600 });
       await rename(`${this.file}.tmp`, this.file);
-      this.creationReceipts = receipts;
+      if (receipt) this.creationReceipts.set(receipt.key, receipt);
       for (const id of this.discussions.keys()) if (!records.has(id)) this.discussions.delete(id);
       for (const [id, record] of records) {
         const current = this.discussions.get(id);
+        if (current === record) continue;
         // Active voice calls retain a discussion reference; publish its new
         // context only after the whole write commits.
         if (current) Object.assign(current, record);
@@ -481,12 +489,16 @@ export class VoiceService extends EventEmitter {
     return write;
   }
 
+  private draftDiscussion(records: Map<string, VoiceDiscussion>, id: string): VoiceDiscussion {
+    const discussion = records.get(id);
+    if (!discussion) throw new Error(this.text("讨论不存在或已删除。", "The discussion no longer exists."));
+    const draft = structuredClone(discussion);
+    records.set(id, draft);
+    return draft;
+  }
+
   private updateDiscussion(id: string, change: (discussion: VoiceDiscussion) => void): Promise<void> {
-    return this.persist((records) => {
-      const discussion = records.get(id);
-      if (!discussion) throw new Error(this.text("讨论不存在或已删除。", "The discussion no longer exists."));
-      change(discussion);
-    });
+    return this.persist((records) => { change(this.draftDiscussion(records, id)); });
   }
 
   private environmentKey(): string | undefined {
@@ -591,7 +603,10 @@ export class VoiceService extends EventEmitter {
       const title = discussionTitle(discussion.messages); return title && discussion.title !== title;
     })) {
       await this.persist((records) => {
-        for (const discussion of records.values()) discussion.title = discussionTitle(discussion.messages) ?? discussion.title;
+        for (const discussion of records.values()) {
+          const title = discussionTitle(discussion.messages);
+          if (title && title !== discussion.title) records.set(discussion.id, { ...discussion, title });
+        }
       });
     }
     return structuredClone([...this.discussions.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)));
@@ -680,7 +695,7 @@ export class VoiceService extends EventEmitter {
     return this.createRecord(undefined, project, { key, fingerprint });
   }
 
-  private creationResult(records: Map<string, VoiceDiscussion>, receipts: Map<string, CreationReceipt>, request: Pick<CreationReceipt, "key" | "fingerprint">): VoiceDiscussion | undefined {
+  private creationResult(records: ReadonlyMap<string, VoiceDiscussion>, receipts: ReadonlyMap<string, CreationReceipt>, request: Pick<CreationReceipt, "key" | "fingerprint">): VoiceDiscussion | undefined {
     const receipt = receipts.get(request.key);
     if (!receipt) return undefined;
     if (receipt.fingerprint !== request.fingerprint) throw new Error("同一创建编号不能用于不同讨论内容。");
@@ -728,7 +743,6 @@ export class VoiceService extends EventEmitter {
         if (previous) return;
         // Never evict a receipt and silently turn a late retry into a new object.
         if (receipts.size >= 10_000) throw new Error("讨论创建回执已满，请在 Mac 处理后重试。");
-        receipts.set(request.key, { ...request, discussionId: discussion.id });
       }
       if (records.size >= 50) throw new Error("已保存 50 个讨论，请先删除不需要的记录。");
       if (phoneScreen) {
@@ -740,6 +754,7 @@ export class VoiceService extends EventEmitter {
           terminalSnapshot: redactVoiceSecrets(screen.text.slice(-16_000)), capturedAt: screen.capturedAt };
       }
       records.set(discussion.id, discussion);
+      if (request) return { ...request, discussionId: discussion.id };
     });
     if (previous) return previous;
     if (phoneScreen) { this.phoneScreens.set(discussion.id, phoneScreen); return this.discussion(discussion.id); }
@@ -802,7 +817,10 @@ export class VoiceService extends EventEmitter {
           terminalSnapshot: screen ? redactVoiceSecrets(screen.text.slice(-16_000)) : original.context.terminalSnapshot,
           sessionRuntimeState: "unknown", ...(screen ? { capturedAt: screen.capturedAt } : {}) };
         const changed = next.terminalStatus !== original.context.terminalStatus || next.terminalSnapshot !== original.context.terminalSnapshot
-          || next.capturedAt !== original.context.capturedAt;
+          || next.sessionRuntimeState !== original.context.sessionRuntimeState;
+        // Freshness is observable during the call, but a clock tick alone
+        // must not clone and rewrite every discussion and creation receipt.
+        if (!changed) original.context.capturedAt = next.capturedAt;
         this.terminalSyncTimes.set(id, screen ? Date.parse(screen.capturedAt) : 0);
         if (changed) await this.updateDiscussion(id, (current) => {
           current.context = { ...current.context, terminalStatus: next.terminalStatus, terminalSnapshot: next.terminalSnapshot,
@@ -838,7 +856,8 @@ export class VoiceService extends EventEmitter {
         ...(available ? { capturedAt: new Date().toISOString() } : {}),
       };
       const changed = next.terminalSnapshot !== latest.context.terminalSnapshot || next.terminalStatus !== latest.context.terminalStatus
-        || next.sessionRuntimeState !== latest.context.sessionRuntimeState || next.capturedAt !== latest.context.capturedAt;
+        || next.sessionRuntimeState !== latest.context.sessionRuntimeState;
+      if (!changed) latest.context.capturedAt = next.capturedAt;
       if (changed) await this.updateDiscussion(id, (current) => {
         if ((this.terminalVersions.get(id) ?? 0) !== previousVersion) return;
         current.context = { ...current.context, terminalSnapshot: next.terminalSnapshot, terminalStatus: next.terminalStatus,
@@ -936,8 +955,7 @@ export class VoiceService extends EventEmitter {
         return;
       }
       if (receipts.size >= 10_000) throw new Error("操作确认记录已满，暂时不能新增消息。");
-      const discussion = records.get(id);
-      if (!discussion) throw new Error(this.text("讨论不存在或已删除。", "The discussion no longer exists."));
+      const discussion = this.draftDiscussion(records, id);
       if ((discussion.queue?.length ?? 0) >= 20) throw new Error("待处理消息已满，请等待处理或撤销后再添加。");
       const source = discussion.context.source;
       if (backend === "claude" && source) {
@@ -948,7 +966,7 @@ export class VoiceService extends EventEmitter {
         settings: { backend, voice: "vivian", playback: "steady", reasoningEffort: "auto" } }])[0]!;
       if (discussion.messages.some((message) => message.id === item.id) || discussion.queue?.some((message) => message.id === item.id)) throw new Error("消息编号已经使用，请检查讨论记录。");
       discussion.queue = [...(discussion.queue ?? []), item]; discussion.updatedAt = new Date().toISOString();
-      receipts.set(key, { key, fingerprint, discussionId: id });
+      return { key, fingerprint, discussionId: id };
     });
     return { id, applied: true, deleted: !this.discussions.has(id) };
   }
@@ -978,8 +996,7 @@ export class VoiceService extends EventEmitter {
         return;
       }
       if (receipts.size >= 10_000) throw new Error("操作确认记录已满，请在 Mac 管理记录后继续。");
-      const discussion = records.get(id);
-      if (!discussion) throw new Error(this.text("讨论不存在或已删除。", "The discussion no longer exists."));
+      const discussion = this.draftDiscussion(records, id);
       const item = discussion.queue?.find((candidate) => candidate.id === itemId);
       if (!item || this.queueRevision(item) !== revision) throw new Error("消息已变化，请刷新队列后重新选择操作。原输入仍保留。");
       if (item.status === "running") throw new Error("消息正在执行，不能编辑、撤销或重试。");
@@ -992,7 +1009,7 @@ export class VoiceService extends EventEmitter {
         item.text = redactVoiceSecrets(text!);
       }
       discussion.updatedAt = new Date().toISOString();
-      receipts.set(key, { key, fingerprint, discussionId: id });
+      return { key, fingerprint, discussionId: id };
     });
     return { id, applied: true, deleted: !this.discussions.has(id) };
   }
@@ -1140,12 +1157,14 @@ export class VoiceService extends EventEmitter {
     const version = (this.terminalVersions.get(id) ?? 0) + 1;
     this.terminalVersions.set(id, version);
     const capturedAt = available ? new Date().toISOString() : discussion.context.capturedAt;
-    if (discussion.context.terminalSnapshot !== terminalSnapshot || discussion.context.terminalStatus !== terminalStatus || discussion.context.sessionRuntimeState !== sessionRuntimeState || capturedAt !== discussion.context.capturedAt) {
+    if (discussion.context.terminalSnapshot !== terminalSnapshot || discussion.context.terminalStatus !== terminalStatus || discussion.context.sessionRuntimeState !== sessionRuntimeState) {
       await this.updateDiscussion(id, (current) => {
         if (this.terminalVersions.get(id) !== version) return;
         current.context = { ...current.context, terminalSnapshot, terminalStatus, sessionRuntimeState,
           capturedAt };
       });
+    } else {
+      discussion.context.capturedAt = capturedAt;
     }
     return (await this.discussion(id)).context;
   }

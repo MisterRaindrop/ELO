@@ -62,6 +62,29 @@ function makeRun(overrides: Partial<AutopilotRun> & { id: string; projectId: str
 }
 
 describe("AutopilotStore", () => {
+  it("schedules and recovers past 500 newer results and skips blocked FIFO entries before LIMIT", () => {
+    const { store, close } = createRawDbStore();
+    try {
+      const projectId = store.saveProject({ name: "repo", location: { kind: "local" }, path: "/tmp/repo" }).id;
+      const remote = store.saveProject({ name: "ssh", location: { kind: "ssh", hostId: "slow" }, path: "/tmp/repo" });
+      const run = (id: string, overrides: Partial<AutopilotRun> = {}) =>
+        store.createRun(makeRun({ id, projectId, createdAt: "2026-01-01T00:00:00Z", ...overrides }));
+      run("ssh", { projectId: remote.id });
+      run("old");
+      run("running", { state: "running" });
+      run("limited", { state: "rate_limited" });
+      run("locked", { state: "inbox_ready", worktree: {
+        mode: "direct_lock", repoPath: "/tmp/repo", workPath: "/tmp/repo", location: { kind: "local" },
+      } });
+      for (let i = 0; i < 512; ++i) run("history-" + i, { state: "silent_done" });
+      run("new");
+      expect(store.listQueuedRunIds(3)).toEqual(["ssh", "old", "new"]);
+      expect(store.listQueuedRunIds(1, ["old"], ["slow"])).toEqual(["new"]);
+      expect(store.listRecoverableRuns().map((r) => r.id)).toEqual(["running", "limited"]);
+      expect(store.listDirectLockCandidates().map((r) => r.id)).toEqual(["locked"]);
+    } finally { close(); }
+  });
+
   it("works with both raw DatabaseSync and CoreDatabase", () => {
     const raw = createRawDbStore();
     try {

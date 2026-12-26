@@ -82,6 +82,12 @@ final class DiffReviewBridgeTests: XCTestCase {
         XCTAssertEqual(prompt, bridge.formattedPrompt())
         XCTAssertEqual(bridge.fallbackDraft, prompt)
         XCTAssertEqual(bridge.annotations.count, 1)
+        bridge.bindSession(id: nil, hostID: "mac", directory: "/work/other")
+        XCTAssertNil(bridge.fallbackDraft)
+        XCTAssertTrue(bridge.annotations.isEmpty)
+        bridge.bindSession(id: nil, hostID: "mac", directory: "/work/moshi")
+        XCTAssertEqual(bridge.fallbackDraft, prompt)
+        XCTAssertEqual(bridge.annotations.count, 1)
         bridge.clear()
         XCTAssertNil(bridge.fallbackDraft)
     }

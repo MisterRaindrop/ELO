@@ -74,7 +74,12 @@ struct RemoteTaskEditor: View {
                 }
             }
             .confirmationDialog("放弃确认会清除手机记录，Mac 上可能已创建的任务会保留。请先查看任务列表，避免再次新建同一个任务。", isPresented: $discardConfirmation, titleVisibility: .visible) {
-                Button("放弃确认", role: .destructive) { do { try store.discardPendingTaskCreation(); dismiss() } catch { self.error = error.localizedDescription } }
+                Button("放弃确认", role: .destructive) {
+                    Task {
+                        do { try await store.discardPendingTaskCreation(); dismiss() }
+                        catch { self.error = error.localizedDescription }
+                    }
+                }
             }
             .alert("载入 Mac 最新内容？", isPresented: $reloadConfirmation) {
                 Button("取消", role: .cancel) {}

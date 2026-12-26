@@ -1,6 +1,7 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { PageFailure, PageSkeleton } from "../app/PageBoundary";
 import { RefreshSymbol } from "./symbols";
 
 import type {
@@ -130,9 +131,10 @@ export function DocumentViewer({
       </header>
       <div className="workbench-document__body">
         {state?.error ? (
-          <div className="workbench-document__message" role="alert">{state.error}</div>
+          <PageFailure language={language} label={item.title} error={state.error} retry={onRefresh} />
         ) : state?.loading && !state.file && !state.diff && !state.commit ? (
-          <div className="workbench-document__message">{t.loading}</div>
+          item.kind === "git-diff" ? <PageSkeleton language={language} label="Diff" />
+            : <div className="workbench-document__message">{t.loading}</div>
         ) : item.kind === "git-commit" && state?.commit ? (
           <>
             {state.commit.truncated ? <div className="workbench-document__notice">{t.truncated}</div> : null}

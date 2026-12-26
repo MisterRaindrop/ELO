@@ -19,9 +19,9 @@ import { MoreIcon, PlusIcon } from "../shell/icons";
 import {
   endSidebarWorktreeDrag,
   getActiveSidebarWorktreeDrag,
-  moveWorktreeIdsWithinGroup,
   startSidebarWorktreeDrag,
-} from "../workspace-board";
+} from "../workspace-board/sidebar-drag-bridge";
+import { moveWorktreeIdsWithinGroup } from "../workspace-board/manual-order";
 import { getWorkspaceStatusVisual } from "../workspace-board/status-visuals";
 import type { WorktreeInvoke } from "./useWorktreeOverviews";
 import {

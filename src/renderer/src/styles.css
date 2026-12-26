@@ -3,10 +3,8 @@
  * the approved Orca-style redesign: neutral greys, hairline separators, one green accent for state
  * and selection, and near-black (light) / near-white (dark) primary buttons.
  *
- * The window is transparent with native sidebar vibrancy (see src/main/index.ts). --mac-sidebar is
- * a mostly opaque tint over that material, so the sidebar reads as the flat side panel of the
- * design with only a trace of the desktop behind it; panels inside the window that need the same
- * grey without vibrancy use the opaque --mac-panel. Content panes paint --mac-window.
+ * Native macOS windows expose sidebar vibrancy under a translucent tint. Opaque windows
+ * and content panes paint solid surfaces. Custom skins supply their own panel material.
  *
  * Names are a contract with every view and skin: add tokens, never rename one.
  */
@@ -44,7 +42,7 @@
   --mac-danger-soft: rgba(255, 105, 97, 0.15);
   --mac-danger-text: #ff8a84;
   /* Behind white text (a destructive button), where --mac-danger is too light to read on. */
-  --mac-danger-fill: #ff453a;
+  --mac-danger-fill: #cc332b;
   /* A Bot at work (its dot); yellow is the Bot views' "busy". */
   --mac-yellow: #ffd60a;
   --mac-purple: #bf8cff;
@@ -63,7 +61,7 @@
   /* Surfaces, from the back: side panels, the window, cards, sheets, menus. */
   --mac-panel: #111113;
   --mac-window: #161618;
-  --mac-sidebar: rgba(17, 17, 19, 0.92);
+  --mac-sidebar: rgba(17, 17, 19, 0.68);
   --mac-toolbar: rgba(22, 22, 24, 0.88);
   --mac-card: #1d1d20;
   --mac-elevated: #26262a;
@@ -100,6 +98,8 @@
 [data-reduce-effects="true"] *::after {
   animation-duration: 0.001ms !important;
   transition-duration: 0.001ms !important;
+  transition-delay: 0s !important;
+  animation-delay: 0s !important;
   backdrop-filter: none !important;
 }
 
@@ -152,7 +152,7 @@
   --mac-on-primary: #fcfcfa;
   --mac-panel: #f4f3ef;
   --mac-window: #fcfcfa;
-  --mac-sidebar: rgba(244, 243, 239, 0.94);
+  --mac-sidebar: rgba(244, 243, 239, 0.72);
   --mac-toolbar: rgba(252, 252, 250, 0.88);
   --mac-card: #ffffff;
   --mac-elevated: #ebeae4;
@@ -167,7 +167,7 @@
   --mac-field-border: rgba(20, 20, 19, 0.13);
   --mac-text: #141413;
   --mac-secondary: #3d3c38;
-  --mac-tertiary: #73726c;
+  --mac-tertiary: #62615b;
   --mac-shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.05);
   --mac-shadow-popover: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 12px 32px rgba(0, 0, 0, 0.13);
   --mac-shadow-sheet: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 24px 70px rgba(0, 0, 0, 0.18);
@@ -339,6 +339,7 @@ time,
 
 .hub-layout {
   --status-bar-height: 0px;
+  --traffic-light-inset: 84px;
   display: grid;
   grid-template-columns: var(--sidebar-width, 284px) 1px minmax(0, 1fr);
   /* Classic bottom status bar is off by default in v6; restored when opt-in class is set. */
@@ -401,11 +402,11 @@ time,
   }
 
   /* The content rides along with the sidebar edge; the column beyond the window is clipped. */
-  .hub-layout[data-sidebar-motion="hiding"] > :is(.workspace, .plugin-workspace, .tasks-page, .bot-workspace) {
+  .hub-layout[data-sidebar-motion="hiding"] > :is(.workspace, .plugin-workspace, .tasks-page, .bot-workspace, .daily-chat-workspace) {
     animation: hub-content-follow-out 220ms var(--ease-out);
   }
 
-  .hub-layout[data-sidebar-motion="showing"] > :is(.workspace, .plugin-workspace, .tasks-page, .bot-workspace) {
+  .hub-layout[data-sidebar-motion="showing"] > :is(.workspace, .plugin-workspace, .tasks-page, .bot-workspace, .daily-chat-workspace) {
     animation: hub-content-follow-in 220ms var(--ease-out) forwards;
   }
 }
@@ -1058,6 +1059,7 @@ time,
 }
 
 .command-palette__list {
+  --palette-row-height: 34px;
   position: relative;
   display: grid;
   align-content: start;
@@ -1071,21 +1073,21 @@ time,
 /* The highlighted command: the selection fill, as rows elsewhere; the text keeps its colours. */
 .command-palette__highlight {
   position: absolute;
-  top: 0;
+  top: 6px;
+  height: var(--palette-row-height);
   right: 6px;
   left: 6px;
   border-radius: var(--mac-radius);
   background: var(--mac-selection);
-  opacity: 0;
   pointer-events: none;
-  transition: transform var(--dur-pop) var(--ease-out), height var(--dur-pop) var(--ease-out);
+  transition: transform var(--dur-pop) var(--ease-out);
 }
 
 .command-palette__item {
   position: relative;
   min-width: 0;
   display: flex;
-  min-height: 34px;
+  height: var(--palette-row-height);
   align-items: center;
   gap: 10px;
   padding: 0 10px;

@@ -139,6 +139,17 @@ pub trait MobileHandlers: Send + Sync + 'static {
         Ok(json!({"hosts":[],"sessions":[],"stages":[],"tasks":[],"bots":[],"messages":[]}))
     }
 
+    /// Return a version covering every source of workspace and project data.
+    /// Mutable adapters without a reliable version use the uncached path.
+    async fn workspace_version(&self) -> CoreResult<Option<[u8; 32]>> {
+        Ok(None)
+    }
+
+    /// Project authorization only needs hosts, sessions, tasks and stages.
+    async fn project_workspace(&self) -> CoreResult<std::sync::Arc<Value>> {
+        self.workspace().await.map(std::sync::Arc::new)
+    }
+
     /// Resolves opaque project IDs from trusted local state.
     async fn resolve_project(&self, _id: &str) -> CoreResult<Option<ProjectRoot>> {
         Ok(None)
@@ -248,7 +259,7 @@ pub(crate) async fn run_command(
         artifacts::validate_list(&input)?;
     }
     if let Some(projects) = device.scope.projects() {
-        let workspace = handlers.workspace().await?;
+        let workspace = handlers.project_workspace().await?;
         let scope = projects::Scope::new(handlers, &workspace, projects).await?;
         scope.command_input(command.name(), &mut input).await?;
     }
@@ -284,13 +295,13 @@ pub(crate) async fn scope_workspace(
     handlers: &dyn MobileHandlers,
     device: &Device,
 ) -> CoreResult<Value> {
-    let workspace = handlers.workspace().await?;
     if let Some(ids) = device.scope.projects() {
+        let workspace = handlers.project_workspace().await?;
         return Ok(projects::Scope::new(handlers, &workspace, ids)
             .await?
             .workspace());
     }
-    Ok(workspace)
+    handlers.workspace().await
 }
 
 pub(crate) async fn scope_file(
@@ -302,7 +313,7 @@ pub(crate) async fn scope_file(
     let Some(ids) = device.scope.projects() else {
         return Ok(None);
     };
-    let workspace = handlers.workspace().await?;
+    let workspace = handlers.project_workspace().await?;
     let scope = projects::Scope::new(handlers, &workspace, ids).await?;
     Ok(Some(scope.file(host, path).await?))
 }
@@ -317,7 +328,7 @@ pub(crate) async fn scoped_download(
     let Some(ids) = device.scope.projects() else {
         return Ok(None);
     };
-    let workspace = handlers.workspace().await?;
+    let workspace = handlers.project_workspace().await?;
     let scope = projects::Scope::new(handlers, &workspace, ids).await?;
     Ok(Some(scope.download(host, path, directory).await?))
 }

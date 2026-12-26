@@ -101,7 +101,9 @@ struct ActivityApproval: Codable, Hashable, Sendable {
     /// Stable identifier binding a lock-screen tap to this exact approval request so a
     /// newer request arriving during Face ID unlock cannot be approved by mistake.
     var token: String {
-        let seqText = permissionSeq.map { String(Int64($0)) } ?? ""
+        let seqText = permissionSeq.map { value in
+            Int64(exactly: value).map { String($0) } ?? String(value)
+        } ?? ""
         return "\(kind)|\(executionID ?? "")|\(approvalID ?? "")|\(hostID ?? "")|\(sessionID ?? "")|\(seqText)"
     }
 }

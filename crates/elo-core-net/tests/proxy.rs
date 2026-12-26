@@ -390,3 +390,51 @@ async fn wire_requests_use_socks5_with_remote_dns() {
     assert_eq!(response.status(), StatusCode::OK);
     proxy.await.unwrap();
 }
+
+#[tokio::test]
+async fn two_ai_handles_reuse_one_connection_without_following_redirects() {
+    let Some(listener) = loopback_listener().await else {
+        return;
+    };
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let direct = NetworkProxyConfig {
+        mode: ProxyMode::Direct,
+        ..Default::default()
+    };
+    let pool = DualHttpClientPool::with_options(
+        DualProxyConfig {
+            app_proxy: direct.clone(),
+            ai_proxy: direct,
+        },
+        test_timeouts(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_http_request(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        read_http_request(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 302 Found\r\nLocation: /private\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    assert_eq!(
+        pool.ai_client().get(&url).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        pool.clone()
+            .ai_client()
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FOUND
+    );
+    server.await.unwrap();
+}

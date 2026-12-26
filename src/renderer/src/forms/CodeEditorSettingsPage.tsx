@@ -968,6 +968,7 @@ export function CodeEditorSettingsPage({
                     type="button"
                     className={`settings-button settings-button--small${recording ? " settings-button--primary" : ""}`}
                     aria-pressed={recording}
+                    data-block-command-palette={recording || undefined}
                     onClick={() => setRecordingAction(recording ? null : action)}
                   >
                     {recording ? t.recordingShortcut : t.editShortcut}

@@ -6,6 +6,8 @@ import { describeRunnerFailure, GitActionError, HostCommandRunner, outputExcerpt
 
 describe("running a command on the host and reading how it ended", () => {
   const scratch = makeScratch("moshi-host-command-");
+  // Count only this suite's mktemp directories, even with other host commands running in parallel.
+  scratch.env.TMPDIR = scratch.home;
   const runner = new LocalHostRunner(scratch.env);
   const commands = new HostCommandRunner(runner, testShells);
   afterAll(() => scratch.cleanup());

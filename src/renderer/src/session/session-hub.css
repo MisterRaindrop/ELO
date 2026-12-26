@@ -30,6 +30,19 @@
   font-size: 13px;
 }
 
+/* Only the window-facing panel exposes vibrancy. Menus and sticky content
+   retain their own solid backing so scrolled text cannot bleed through. */
+[data-sidebar-material="native"] .session-hub,
+[data-sidebar-material="tinted"] .session-hub {
+  background: var(--mac-sidebar);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-sidebar-material="native"] .session-hub {
+    background: var(--elo-sidebar);
+  }
+}
+
 .session-hub__header {
   container-type: inline-size;
   display: flex;
@@ -39,7 +52,7 @@
   padding: 0 10px 0 0;
 }
 
-/* Clears macOS traffic lights cleanly (72px exact) while aligning collapse, < >, and [ 💭 | </> ] */
+/* Leave room for the traffic lights and the collapse button hit area. */
 .session-hub__titlebar {
   display: flex;
   width: 100%;
@@ -47,7 +60,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding-left: 72px;
+  padding-left: calc(var(--traffic-light-inset, 84px) - 12px);
   -webkit-app-region: drag;
 }
 

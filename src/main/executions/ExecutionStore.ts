@@ -223,17 +223,56 @@ const jsonColumns = new Set<keyof ExecutionPatch>(["acceptance", "verification",
 
 export type ExecutionListener = (execution: StoredExecution) => void;
 
+type RuntimeEventInput = Omit<AgentRuntimeEvent, "id" | "at"> & { id?: string; at?: string };
+interface PendingRuntimeEvent {
+  event: AgentRuntimeEvent;
+  dataJson: string | null;
+  hookActivity?: AgentActivity;
+}
+interface RuntimeBatch {
+  entries: PendingRuntimeEvent[];
+  bytes: number;
+  timer?: NodeJS.Timeout;
+}
+
+function projectActivity(activities: AgentActivity[], event: AgentRuntimeEvent): void {
+  const seq = Math.max(0, ...activities.map((activity) => activity.seq)) + 1;
+  const data = event.data ?? {};
+  const detail = typeof data.rawDetail === "string" && data.rawDetail.trim() ? data.rawDetail : event.detail || event.title;
+  const activity: AgentActivity = { seq, event: event.type, ...(detail ? { detail } : {}), at: event.at };
+  for (const key of ["callId", "tool", "summary", "approvalId", "output"] as const) {
+    if (typeof data[key] === "string") activity[key] = data[key];
+  }
+  if (["tool", "reasoning", "approval", "status", "error"].includes(String(data.kind))) activity.kind = data.kind as AgentActivity["kind"];
+  if (["pending_approval", "running", "done", "failed", "cancelled"].includes(String(data.status))) activity.status = data.status as AgentActivity["status"];
+  if (["approved_once", "approved_always", "denied", "auto_approved"].includes(String(data.approvalDecision))) activity.approvalDecision = data.approvalDecision as AgentActivity["approvalDecision"];
+  const index = event.type === "reasoning" && activity.callId
+    ? activities.findIndex((previous) => previous.event === "reasoning" && previous.callId === activity.callId) : -1;
+  if (index >= 0) activities[index] = { ...activities[index], ...activity, seq: activities[index].seq };
+  else activities.push(activity);
+}
+
 export class ExecutionStore {
+  private readonly runtimeBatches = new Map<string, RuntimeBatch>();
+  private readonly stateListeners = new Set<() => void>();
+
+  onStateChange(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => this.stateListeners.delete(listener);
+  }
+
   private readonly listeners = new Set<ExecutionListener>();
+  private readonly businessListeners = new Set<ExecutionListener>();
 
   constructor(
     private readonly core: CoreDatabase,
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  onChange(listener: ExecutionListener): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+  onChange(listener: ExecutionListener, options?: { businessOnly: boolean }): () => void {
+    const listeners = options?.businessOnly ? this.businessListeners : this.listeners;
+    listeners.add(listener);
+    return () => listeners.delete(listener);
   }
 
   settings(): CoreSettings {
@@ -324,7 +363,7 @@ export class ExecutionStore {
       this.event(id, "created", { target: input.target, goal: input.goal, mode: input.mode ?? "supervised", workflow: input.workflow ?? "general", dispatchedBy: input.dispatchedBy ?? "user", ...(input.readOnly ? { readOnly: true } : {}) });
     });
     const created = this.get(id)!;
-    this.emit(created);
+    this.emit(created, true);
     return created;
   }
 
@@ -617,9 +656,14 @@ export class ExecutionStore {
    * gets a StaleExecutionError instead of overwriting a newer user decision.
    */
   transition(id: string, to: ExecutionState, patch: ExecutionPatch = {}, detail?: Record<string, unknown>, from?: ExecutionState | readonly ExecutionState[]): StoredExecution {
+    this.flushRuntimeEvents(id);
+    let changed = false;
     const updated = this.core.transaction(() => {
-      const current = this.get(id);
-      if (!current) throw new Error("执行记录不存在");
+      const row = this.core.db.prepare("SELECT state, deadline_at, waiting_since FROM executions WHERE id = ?")
+        .get(id) as { state: ExecutionState; deadline_at: string; waiting_since: string | null } | undefined;
+      if (!row) throw new Error("执行记录不存在");
+      const current = { state: row.state, deadlineAt: row.deadline_at };
+      changed = current.state !== to;
       const expected = from === undefined ? undefined : typeof from === "string" ? [from] : from;
       if (expected && !expected.includes(current.state)) throw new StaleExecutionError(id, current.state);
       // Same-state refreshes are allowed except out of a finished state.
@@ -628,27 +672,24 @@ export class ExecutionStore {
       // The time limit counts the Bot's work, not the time it waits for the user (plan, question, pause, approval).
       const clock: Record<string, string | null> = {};
       const waiting = (state: ExecutionState): boolean => state === "waiting_user" || state === "waiting_approval";
-      const since = (this.core.db.prepare("SELECT waiting_since FROM executions WHERE id = ?").get(id) as { waiting_since: string | null }).waiting_since;
+      const since = row.waiting_since;
       if (waiting(to) && !since) clock.waiting_since = this.now().toISOString();
       if (!waiting(to) && since) {
         clock.waiting_since = null;
         const waited = Math.max(0, this.now().getTime() - Date.parse(since));
         if (!patch.deadlineAt) clock.deadline_at = new Date(Date.parse(current.deadlineAt) + waited).toISOString();
       }
-      this.writePatch(id, patch, { state: to, ...clock, ...(finished ? { finished_at: finished } : {}) });
+      const result = this.writePatch(id, patch, { state: to, ...clock, ...(finished ? { finished_at: finished } : {}) });
       this.event(id, "state", { from: current.state, to, ...detail });
-      return this.get(id)!;
+      return result;
     });
-    this.emit(updated);
+    this.emit(updated, changed);
     return updated;
   }
 
   update(id: string, patch: ExecutionPatch): StoredExecution {
-    const updated = this.core.transaction(() => {
-      if (!this.get(id)) throw new Error("执行记录不存在");
-      this.writePatch(id, patch, {});
-      return this.get(id)!;
-    });
+    if (patch.activities !== undefined) this.flushRuntimeEvents(id);
+    const updated = this.writePatch(id, patch, {});
     this.emit(updated);
     return updated;
   }
@@ -748,39 +789,110 @@ export class ExecutionStore {
     return updated;
   }
 
-  appendRuntimeEvent(event: Omit<AgentRuntimeEvent, "id" | "at"> & { id?: string; at?: string }): AgentRuntimeEvent {
-    const id = event.id ?? `agent-event-${randomUUID()}`;
-    const at = event.at ?? this.now().toISOString();
-    const inserted = this.core.db.prepare(`
-      INSERT OR IGNORE INTO agent_runtime_events (id, execution_id, source, type, at, title, detail, data_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, event.executionId, event.source, event.type, at, event.title ?? null, event.detail ?? null, event.data ? JSON.stringify(event.data) : null);
-    if (inserted.changes > 0 && (event.source !== "tmux" || event.type === "approval_resolved")) {
-      const execution = this.get(event.executionId);
-      if (execution) {
-        const activities = [...(execution.activities ?? [])];
-        const seq = Math.max(0, ...activities.map((activity) => activity.seq)) + 1;
-        const data = event.data ?? {};
-        const detail = typeof data.rawDetail === "string" && data.rawDetail.trim() ? data.rawDetail : event.detail || event.title;
-        const activity: AgentActivity = { seq, event: event.type, ...(detail ? { detail } : {}), at };
-        for (const key of ["callId", "tool", "summary", "approvalId", "output"] as const) {
-          if (typeof data[key] === "string") activity[key] = data[key];
-        }
-        if (["tool", "reasoning", "approval", "status", "error"].includes(String(data.kind))) activity.kind = data.kind as AgentActivity["kind"];
-        if (["pending_approval", "running", "done", "failed", "cancelled"].includes(String(data.status))) activity.status = data.status as AgentActivity["status"];
-        if (["approved_once", "approved_always", "denied", "auto_approved"].includes(String(data.approvalDecision))) activity.approvalDecision = data.approvalDecision as AgentActivity["approvalDecision"];
-        const index = event.type === "reasoning" && activity.callId
-          ? activities.findIndex((previous) => previous.event === "reasoning" && previous.callId === activity.callId) : -1;
-        if (index >= 0) activities[index] = { ...activities[index], ...activity, seq: activities[index].seq };
-        else activities.push(activity);
-        this.update(event.executionId, { activities: activities.slice(-80) });
-      }
+  /** Backend callbacks can coalesce ordinary progress. Receipts and turn
+   * boundaries always commit synchronously, including preceding progress. */
+  queueRuntimeEvent(input: RuntimeEventInput): void {
+    const progress = ["message", "reasoning", "tool_started", "tool_completed"].includes(input.type)
+      && !["failed", "cancelled", "pending_approval"].includes(String(input.data?.status))
+      && input.data?.kind !== "error" && input.data?.kind !== "approval";
+    if (!progress || this.core.db.isTransaction) {
+      this.appendRuntimeEvent(input);
+      return;
     }
-    return { id, executionId: event.executionId, source: event.source, type: event.type, at,
-      ...(event.title ? { title: event.title } : {}), ...(event.detail ? { detail: event.detail } : {}), ...(event.data ? { data: event.data } : {}) };
+    const id = input.executionId;
+    const entry = this.runtimeEntry(input);
+    const bytes = Buffer.byteLength(entry.dataJson ?? "") + Buffer.byteLength(input.detail ?? "") + Buffer.byteLength(input.title ?? "");
+    let batch = this.runtimeBatches.get(id);
+    if (batch && (batch.entries.length >= 128 || batch.bytes + bytes > 512 * 1024)) {
+      this.flushRuntimeEvents(id);
+      batch = undefined;
+    }
+    if (!batch) {
+      batch = { entries: [], bytes: 0 };
+      this.runtimeBatches.set(id, batch);
+    }
+    batch.entries.push(entry);
+    batch.bytes += bytes;
+    if (batch.entries.length >= 128 || batch.bytes >= 512 * 1024) this.flushRuntimeEvents(id);
+    else if (!batch.timer) this.scheduleRuntimeFlush(id, batch, 40);
+  }
+
+  private scheduleRuntimeFlush(id: string, batch: RuntimeBatch, delay: number): void {
+    batch.timer = setTimeout(() => {
+      batch.timer = undefined;
+      try { this.flushRuntimeEvents(id); }
+      catch (error) {
+        console.error("Could not persist agent runtime events", id, error);
+        if (this.runtimeBatches.get(id) === batch && this.core.db.isOpen && delay < 2_000) {
+          this.scheduleRuntimeFlush(id, batch, delay * 5);
+        }
+      }
+    }, delay);
+    batch.timer.unref();
+  }
+
+  private runtimeEntry(input: RuntimeEventInput): PendingRuntimeEvent {
+    const event = { ...input, id: input.id ?? `agent-event-${randomUUID()}`, at: input.at ?? this.now().toISOString() };
+    // Adapters can mutate a cumulative summary again before the window expires.
+    const dataJson = input.data ? JSON.stringify(input.data) : null;
+    if (dataJson) event.data = JSON.parse(dataJson);
+    return { event, dataJson };
+  }
+
+  appendRuntimeEvent(input: RuntimeEventInput, hookActivity?: AgentActivity): AgentRuntimeEvent {
+    const entry = this.runtimeEntry(input);
+    this.commitRuntimeEvents(input.executionId, { ...entry, hookActivity });
+    return entry.event;
+  }
+
+  flushRuntimeEvents(executionId?: string): void {
+    if (executionId !== undefined) this.commitRuntimeEvents(executionId);
+    else for (const id of [...this.runtimeBatches.keys()]) this.commitRuntimeEvents(id);
+  }
+
+  private commitRuntimeEvents(id: string, immediate?: PendingRuntimeEvent): void {
+    const batch = this.runtimeBatches.get(id);
+    if (!batch && !immediate) return;
+    const entries = [...(batch?.entries ?? []), ...(immediate ? [immediate] : [])];
+    const updated = this.core.transaction(() => {
+      const values = entries.flatMap(({ event, dataJson }) => [
+        event.id, id, event.source, event.type, event.at, event.title ?? null, event.detail ?? null, dataJson,
+      ]);
+      const inserted = this.core.db.prepare(`
+        INSERT INTO agent_runtime_events (id, execution_id, source, type, at, title, detail, data_json)
+        VALUES ${entries.map(() => "(?,?,?,?,?,?,?,?)").join(",")}
+        ON CONFLICT(id) DO NOTHING RETURNING id
+      `).all(...values);
+      // RETURNING order is unspecified. Project only the first occurrence of
+      // each newly inserted event, in the original stream order.
+      const fresh = new Set(inserted.map((row) => row.id));
+      let activities: AgentActivity[] | undefined;
+      for (const { event, hookActivity } of entries) {
+        if (!fresh.delete(event.id)) continue;
+        if (!hookActivity && event.source === "tmux" && event.type !== "approval_resolved") continue;
+        if (!activities) {
+          const row = this.core.db.prepare("SELECT activity_json FROM executions WHERE id = ?").get(id);
+          activities = agentActivities(row?.activity_json as string | null);
+        }
+        if (hookActivity) activities.push(hookActivity);
+        else projectActivity(activities, event);
+        if (activities.length > 80) activities.shift();
+      }
+      return activities && this.writePatch(id, { activities }, {});
+    });
+    // A failed transaction leaves the batch intact for retry. Drop it before
+    // notifying listeners so a synchronous read cannot re-enter the flush.
+    this.core.afterCommit(() => {
+      if (batch && this.runtimeBatches.get(id) === batch) {
+        if (batch.timer) clearTimeout(batch.timer);
+        this.runtimeBatches.delete(id);
+      }
+      if (updated) this.emit(updated, false, true);
+    });
   }
 
   runtimeEvents(executionId: string, limit = 500): AgentRuntimeEvent[] {
+    this.flushRuntimeEvents(executionId);
     const rows = this.core.db.prepare(`
       SELECT id, execution_id, source, type, at, title, detail, data_json FROM agent_runtime_events
       WHERE execution_id = ? ORDER BY seq DESC LIMIT ?
@@ -825,6 +937,18 @@ export class ExecutionStore {
     return row ? toApproval(row) : undefined;
   }
 
+  pendingApprovals(active = this.active()): ApprovalRecord[] {
+    const waiting = active.filter((e) => e.state === "waiting_approval").map((e) => e.id);
+    if (!waiting.length) return [];
+    const rows = this.core.db.prepare(`
+      SELECT a.* FROM json_each(?) e JOIN approvals a ON a.rowid = (
+        SELECT rowid FROM approvals WHERE execution_id = e.value AND decision IS NULL
+        ORDER BY requested_at DESC LIMIT 1
+      ) ORDER BY e.key
+    `).all(JSON.stringify(waiting));
+    return rows.map(toApproval).map(({ paneSeq: _, ...approval }) => approval);
+  }
+
   pendingApproval(executionId: string): (ApprovalRecord & { paneSeq: number }) | undefined {
     const row = this.core.db.prepare("SELECT * FROM approvals WHERE execution_id = ? AND decision IS NULL ORDER BY requested_at DESC LIMIT 1")
       .get(executionId) as Record<string, unknown> | undefined;
@@ -848,7 +972,7 @@ export class ExecutionStore {
     });
   }
 
-  private writePatch(id: string, patch: ExecutionPatch, extra: Record<string, unknown>): void {
+  private writePatch(id: string, patch: ExecutionPatch, extra: Record<string, unknown>): StoredExecution {
     const assignments: string[] = [];
     const values: Array<string | number | null> = [];
     for (const [key, value] of Object.entries(patch) as Array<[keyof ExecutionPatch, unknown]>) {
@@ -862,11 +986,18 @@ export class ExecutionStore {
     }
     assignments.push("updated_at = ?");
     values.push(this.now().toISOString());
-    this.core.db.prepare(`UPDATE executions SET ${assignments.join(", ")} WHERE id = ?`).run(...values, id);
+    const row = this.core.db.prepare(`UPDATE executions SET ${assignments.join(", ")} WHERE id = ? RETURNING *`)
+      .get(...values, id) as unknown as ExecutionRow | undefined;
+    if (!row) throw new Error("执行记录不存在");
+    return toExecution(row);
   }
 
-  private emit(execution: StoredExecution): void {
-    for (const listener of this.listeners) listener(execution);
+  private emit(execution: StoredExecution, stateChanged = false, activityOnly = false): void {
+    this.core.afterCommit(() => {
+      if (stateChanged) for (const listener of this.stateListeners) listener();
+      for (const listener of this.listeners) listener(execution);
+      if (!activityOnly) for (const listener of this.businessListeners) listener(execution);
+    });
   }
 }
 

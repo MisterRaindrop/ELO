@@ -52,6 +52,18 @@ struct HomeView: View {
             .onChange(of: MoshiDeepLinkRouter.shared.pending, initial: true) { _, _ in
                 drainDeepLinks()
             }
+            .task(id: PromptLinkInbox.shared.threadRequestID) {
+                guard PromptLinkInbox.shared.threadRequestID != nil else { return }
+                restoredSession = true
+                await PromptLinkInbox.shared.resolveThread(in: store, coordinator: coordinator, allowed: { canHandleDeepLinks })
+            }
+            .onChange(of: store.connectionGeneration) { _, generation in
+                coordinator.workspaceChanged(to: generation)
+                citationPreview = nil
+                showCommandPalette = false
+                showTriageInbox = false
+                showArchivedSessions = false
+            }
             .onChange(of: canHandleDeepLinks) { _, allowed in
                 if allowed { drainDeepLinks() }
             }
@@ -95,24 +107,30 @@ struct HomeView: View {
             .onChange(of: scenePhase, initial: true) { _, phase in
                 handleScenePhaseChange(phase)
             }
-            .task(id: DailyChatPollingKey(phase: scenePhase, client: store.macClient.map(ObjectIdentifier.init),
-                                          instance: store.remoteInstanceID, supported: DailyChatStore.supported(store))) {
+            .onChange(of: store.dailyChatEventVersion) { _, _ in
+                guard scenePhase == .active, DailyChatStore.supported(store) else { return }
+                Task { await dailyChats.refresh(store, force: true) }
+            }
+            .task(id: DailyChatPollingKey(phase: scenePhase, connection: store.connectionGeneration,
+                                          instance: store.remoteInstanceID, supported: DailyChatStore.supported(store),
+                                          streaming: store.isEventStreamConnected)) {
                 dailyChats.reset(for: store)
                 guard scenePhase == .active, DailyChatStore.supported(store) else { return }
                 await dailyChats.refresh(store, force: true)
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(coordinator.selectedTab == .chat ? 3 : 8))
+                    let seconds = store.isEventStreamConnected ? 30 : (coordinator.selectedTab == .chat ? 3 : 8)
+                    try? await Task.sleep(for: .seconds(seconds))
                     if !Task.isCancelled { await dailyChats.refresh(store) }
                 }
             }
             .onAppear {
                 guard !didChooseInitialTab else { return }
                 didChooseInitialTab = true
-                if SessionNavigation.shared.requestedSessionID == nil,
+                if !restoredSession, SessionNavigation.shared.requestedSessionID == nil,
                    BotMonitor.shared.requestedConversationID == nil,
                    coordinator.feedPath.isEmpty, coordinator.botPath.isEmpty {
                     if UIDevice.current.userInterfaceIdiom == .pad {
-                        coordinator.selectTab(store.preferences.mode == .chat ? .bot : .feed)
+                        coordinator.selectTab(store.navigationPreferences.mode == .chat ? .bot : .feed)
                     } else {
                         coordinator.openWorkHome()
                     }
@@ -121,8 +139,8 @@ struct HomeView: View {
                 restoreLastSession()
             }
             .onChange(of: coordinator.selectedTab) { _, tab in
-                if tab == .feed, store.preferences.mode != .task { store.preferences.mode = .task }
-                if tab == .bot, store.preferences.mode != .chat { store.preferences.mode = .chat }
+                if tab == .feed, store.navigationPreferences.mode != .task { store.preferences.mode = .task }
+                if tab == .bot, store.navigationPreferences.mode != .chat { store.preferences.mode = .chat }
                 if tab != .feed { restoredSession = true }
             }
             .onChange(of: coordinator.feedPath.isEmpty) { _, empty in
@@ -168,8 +186,13 @@ struct HomeView: View {
                 case .voicePrompt: MoshiDeepLinkRouter.shared.enqueue(.voicePrompt)
                 }
             }
-            if !MoshiShareInboxStore().pending().isEmpty {
-                showIncomingShare = true
+            Task {
+                let pending = await Task.detached(priority: .utility) {
+                    let inbox = MoshiShareInboxStore()
+                    try? inbox.collectOrphans()
+                    return !inbox.pending().isEmpty
+                }.value
+                if pending, scenePhase == .active { showIncomingShare = true }
             }
         } else {
             DraftPersistenceHelper.shared.flush()
@@ -193,10 +216,10 @@ struct HomeView: View {
                 if store.session(id) != nil {
                     openLinkedSession(id, warning: warning)
                 } else if store.isRemote {
-                    let client = store.macClient
+                    let generation = store.connectionGeneration
                     Task {
                         await store.refreshRemote()
-                        guard store.macClient === client else { return }
+                        guard canHandleDeepLinks, store.connectionGeneration == generation else { return }
                         openLinkedSession(id, warning: warning)
                     }
                 } else {
@@ -204,12 +227,8 @@ struct HomeView: View {
                 }
             case .pendingBoard:
                 coordinator.openPendingBoard()
-            case .dailyChat(let id, _):
-                if UIDevice.current.userInterfaceIdiom == .pad {
-                    coordinator.push(.dailyChat(chatID: id))
-                } else {
-                    coordinator.openDailyChat(id)
-                }
+            case .dailyChat(let id, let prompt):
+                coordinator.openComposer(id, intent: prompt.map(NavigationCoordinator.ComposerIntent.text), store: store)
             case .newTask(let hostID, let worktreePath, let prompt):
                 if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     if UIDevice.current.userInterfaceIdiom == .pad {
@@ -231,10 +250,13 @@ struct HomeView: View {
                                 directory: worktreePath,
                                 kind: .tmux
                             )
+                            guard canHandleDeepLinks, connection == store.connectionGeneration,
+                                  session.hostID == hostID, store.session(session.id)?.hostID == hostID else { return }
                             let siblings = store.topology
                                 .siblings(for: session.id).map(\.id)
                             coordinator.openTerminal(session.id, siblings: siblings)
                         } catch {
+                            guard connection == store.connectionGeneration else { return }
                             routingError = "无法在指定 Worktree 中创建会话：\(error.localizedDescription)"
                         }
                     }
@@ -254,11 +276,7 @@ struct HomeView: View {
             case .incomingShare:
                 showIncomingShare = true
             case .voicePrompt:
-                if UIDevice.current.userInterfaceIdiom == .pad {
-                    coordinator.push(.dailyChat(chatID: nil))
-                } else {
-                    coordinator.openDailyChat(nil)
-                }
+                coordinator.openComposer(nil, intent: .beginVoice, store: store)
             case .triage:
                 showTriageInbox = true
             case .diagnostics:
@@ -271,7 +289,7 @@ struct HomeView: View {
             case .archived:
                 showArchivedSessions = true
             case .fileCitation(let hostID, let path, let line):
-                let resolvedHost = hostID ?? store.chatLinkHostID ?? store.snapshot.hosts.first?.id ?? "local"
+                let resolvedHost = hostID ?? store.chatLinkHostID ?? store.hosts.first?.id ?? "local"
                 citationPreview = RemoteFilePreview.Request(
                     hostID: resolvedHost,
                     path: path,
@@ -294,25 +312,26 @@ struct HomeView: View {
 
     private struct DailyChatPollingKey: Equatable {
         let phase: ScenePhase
-        let client: ObjectIdentifier?
+        let connection: UUID
         let instance: String?
         let supported: Bool
+        let streaming: Bool
     }
 
     private func restoreLastSession() {
         guard didChooseInitialTab, !restoredSession, coordinator.selectedTab == .feed,
-              store.preferences.mode == .task, coordinator.feedPath.isEmpty,
+              store.navigationPreferences.mode == .task, coordinator.feedPath.isEmpty,
               SessionNavigation.shared.requestedSessionID == nil,
               BotMonitor.shared.requestedConversationID == nil,
-              store.preferences.lastTerminalMacFingerprint == store.macClient?.credentials.fingerprint,
-              let id = store.preferences.lastTerminalSessionID, store.session(id) != nil else { return }
+              store.navigationPreferences.lastTerminalMacFingerprint == store.macClient?.credentials.fingerprint,
+              let id = store.navigationPreferences.lastTerminalSessionID, store.session(id) != nil else { return }
         restoredSession = true
         coordinator.openTerminal(id, siblings: store.topology.siblings(for: id).map(\.id))
     }
 
     private func openRequestedSession() {
         let navigation = SessionNavigation.shared
-        guard let id = navigation.requestedSessionID else { return }
+        guard let id = navigation.requestedSessionID, !store.isRestoringCache else { return }
         guard navigation.requestedMacFingerprint == store.macClient?.credentials.fingerprint else {
             restoredSession = true
             coordinator.selectTab(.feed)
@@ -340,7 +359,7 @@ struct HomeView: View {
             return
         }
         if case .terminal(let currentID, _, _, _) = coordinator.feedPath.last,
-           currentID == id, store.preferences.lastTerminalSessionID == id { return }
+           currentID == id, store.navigationPreferences.lastTerminalSessionID == id { return }
         coordinator.openTerminal(id, siblings: store.topology.siblings(for: id).map(\.id))
     }
 }
@@ -353,7 +372,7 @@ private struct SessionAvailabilityObserver: View {
 
     var body: some View {
         let requested = SessionNavigation.shared.requestedSessionID
-        let target = requested ?? (restored ? nil : store.preferences.lastTerminalSessionID)
+        let target = requested ?? (restored ? nil : store.navigationPreferences.lastTerminalSessionID)
         Color.clear
             .onChange(of: target.flatMap { store.session($0)?.hostID }) { _, _ in resolve() }
     }
@@ -485,8 +504,8 @@ struct BotHomeView: View {
 
     var body: some View {
         let local = store.isRemote ? nil : LocalBotListInput(
-            bots: store.snapshot.bots, messages: store.snapshot.messages,
-            pinnedIDs: store.preferences.pinnedConversationIDs ?? [], query: searchText
+            bots: store.bots, messages: store.messages,
+            pinnedIDs: store.navigationPreferences.pinnedConversationIDs ?? [], query: searchText
         )
         NavigationStack(path: $path) {
             List {
@@ -634,10 +653,10 @@ private struct LocalConversationPickerView: View {
     @Environment(\.eloLanguage) private var lang
     var body: some View {
         List {
-            if store.snapshot.bots.isEmpty {
+            if store.bots.isEmpty {
                 ContentUnavailableView(lang.t("No Bots Yet", zh: "还没有 Bot"), systemImage: "person.crop.circle.badge.plus", description: Text(lang.t("Go back and create a Bot first.", zh: "请先返回并新建 Bot。")))
             }
-            ForEach(store.snapshot.bots) { bot in
+            ForEach(store.bots) { bot in
                 Button { open(bot.id) } label: { Label(bot.name, systemImage: bot.symbol).frame(minHeight: 44) }
             }
         }

@@ -4,11 +4,11 @@ import XCTest
 @testable import Moshi
 
 @MainActor final class NavigationCoordinatorTests: XCTestCase {
-    func testHostSelectionPersistsAndSoloTemporarilyOverridesIt() throws {
+    func testHostSelectionPersistsAndSoloTemporarilyOverridesIt() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let disk = try seededPersistence(in: directory)
-        let store = WorkspaceStore(persistence: disk)
+        let disk = try await seededPersistence(in: directory)
+        let store = await WorkspaceStore(persistence: disk)
         let coordinator = NavigationCoordinator()
         let selected = ["host-1", "host-3", "host-5"]
 
@@ -25,16 +25,17 @@ import XCTest
 
         coordinator.clearSoloHost()
         XCTAssertEqual(coordinator.effectiveHostIDs(store: store), Set(selected))
-        let reloadedStore = WorkspaceStore(persistence: disk)
+        await store.flushPersistence()
+        let reloadedStore = await WorkspaceStore(persistence: disk)
         let reloadedCoordinator = NavigationCoordinator()
         XCTAssertEqual(reloadedStore.preferences.selectedServerIDs, selected)
         XCTAssertEqual(reloadedCoordinator.effectiveHostIDs(store: reloadedStore), Set(selected))
     }
 
-    func testPendingBoardSelectsWaitingOnFeedAndKeepsHostScope() throws {
+    func testPendingBoardSelectsWaitingOnFeedAndKeepsHostScope() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = WorkspaceStore(persistence: try seededPersistence(in: directory))
+        let store = await WorkspaceStore(persistence: try await seededPersistence(in: directory))
         let coordinator = NavigationCoordinator()
         let selected = ["host-1", "host-3", "host-5"]
         store.preferences.selectedServerIDs = selected
@@ -66,9 +67,9 @@ import XCTest
         XCTAssertEqual(topology.waitingCount(hostIDs: coordinator.effectiveHostIDs(store: store)), 2)
     }
 
-    private func seededPersistence(in directory: URL) throws -> FileWorkspacePersistence {
+    private func seededPersistence(in directory: URL) async throws -> FileWorkspacePersistence {
         let disk = FileWorkspacePersistence(url: directory.appending(path: "workspace.json"))
-        try disk.save(WorkspaceDocument(snapshot: snapshot()))
+        try await disk.save(WorkspaceDocument(snapshot: snapshot()))
         return disk
     }
 
@@ -109,11 +110,11 @@ import XCTest
                        .terminal(sessionID: item.id, siblingIDs: ["regression", "logs"], messageID: "match"))
     }
 
-    func testMoveHostPersistsOrderAndRetainsHostsOutsideTheVisibleScope() throws {
+    func testMoveHostPersistsOrderAndRetainsHostsOutsideTheVisibleScope() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let disk = try seededPersistence(in: directory)
-        let store = WorkspaceStore(persistence: disk)
+        let disk = try await seededPersistence(in: directory)
+        let store = await WorkspaceStore(persistence: disk)
         let coordinator = NavigationCoordinator()
         let visible = ["host-1", "host-3", "host-5"]
 
@@ -121,7 +122,9 @@ import XCTest
 
         let expected = ["host-3", "host-5", "host-1", "host-2", "host-4"]
         XCTAssertEqual(store.preferences.hostOrder, expected)
-        XCTAssertEqual(WorkspaceStore(persistence: disk).preferences.hostOrder, expected)
+        await store.flushPersistence()
+        let restored = await WorkspaceStore(persistence: disk)
+        XCTAssertEqual(restored.preferences.hostOrder, expected)
     }
 
     func testMoveFolderReordersOnlyTheTargetHostsProjects() {
@@ -186,5 +189,75 @@ import XCTest
         }
         """
         return try JSONDecoder().decode(WorkspaceSnapshot.self, from: Data(json.utf8))
+    }
+}
+
+extension NavigationCoordinatorTests {
+    func testComposerIntentsAreScopedAndConsumedOnceOnPhoneAndPad() {
+        for compact in [true, false] {
+            let store = WorkspaceStore()
+            let coordinator = NavigationCoordinator(compact: compact)
+            coordinator.openComposer(nil, intent: .beginVoice, store: store)
+            XCTAssertEqual(coordinator.selectedTab, .chat)
+            XCTAssertNil(coordinator.takeComposerIntent(for: store.dailyScope("other"), store: store))
+            XCTAssertEqual(coordinator.takeComposerIntent(for: store.dailyScope(nil), store: store), .beginVoice)
+            XCTAssertNil(coordinator.takeComposerIntent(for: store.dailyScope(nil), store: store))
+            coordinator.openComposer("chat", intent: .text("新问题"), store: store)
+            let intent = coordinator.takeComposerIntent(for: store.dailyScope("chat"), store: store)
+            XCTAssertEqual(intent?.appending(to: "已存草稿"), "已存草稿\n新问题")
+            XCTAssertEqual(intent?.appending(to: ""), "新问题")
+            coordinator.openComposer("chat", intent: .text("old"), store: store)
+            store.detach()
+            XCTAssertNil(coordinator.takeComposerIntent(for: store.dailyScope("chat"), store: store))
+        }
+    }
+}
+
+extension NavigationCoordinatorTests {
+    func testLeavingChatCancelsAnUnconsumedComposerIntentWithoutErasingNewRequests() {
+        let store = WorkspaceStore()
+        let nav = NavigationCoordinator(compact: true)
+        nav.openComposer(nil, intent: .beginVoice, store: store)
+        nav.switchWorld(.work)
+        nav.switchWorld(.chat)
+        XCTAssertNil(nav.takeComposerIntent(for: store.dailyScope(nil), store: store))
+
+        let pad = NavigationCoordinator(compact: false)
+        pad.openComposer("one", intent: .text("old"), store: store)
+        pad.chatPath = []
+        pad.push(.dailyChat(chatID: "one"))
+        XCTAssertNil(pad.takeComposerIntent(for: store.dailyScope("one"), store: store))
+        pad.openComposer("two", intent: .text("current"), store: store)
+        pad.workspaceChanged(to: store.connectionGeneration)
+        XCTAssertEqual(pad.takeComposerIntent(for: store.dailyScope("two"), store: store), .text("current"))
+    }
+
+    func testProjectedRoutesValidateHostAndConnectionAndResetOnWorkspaceSwitch() throws {
+        let store = WorkspaceStore(initialSnapshot: try snapshot())
+        let connection = store.connectionGeneration
+        let nav = NavigationCoordinator(compact: true)
+        nav.openProjectedSession("regression", hostID: "host-5", connection: connection, store: store)
+        nav.openProjectedSession("regression", hostID: "host-3", connection: UUID(), store: store)
+        XCTAssertTrue(nav.feedPath.isEmpty)
+        nav.openProjectedSession("regression", hostID: "host-3", connection: connection, store: store)
+        XCTAssertEqual(nav.feedPath.last, .terminal(sessionID: "regression", siblingIDs: ["regression", "logs"]))
+        nav.openProjectedSession("offline", hostID: "host-4", connection: connection, store: store)
+        XCTAssertEqual(nav.feedPath.last, .sessionDetail(sessionID: "offline"))
+
+        nav.openBotConversation("previous")
+        nav.openComposer("daily", intent: .beginVoice, store: store)
+        nav.openNewWork(prefill: .init(hostID: "host-3", directory: "/work/Aurora", prompt: "old"))
+        nav.setSoloHost("host-3")
+        nav.openFullSettings(initialRoute: .connection)
+        store.detach()
+        nav.workspaceChanged(to: store.connectionGeneration)
+        XCTAssertTrue(nav.feedPath.isEmpty && nav.chatPath.isEmpty && nav.botPath.isEmpty)
+        XCTAssertNil(nav.activeDailyChatID)
+        XCTAssertNil(nav.soloHostID)
+        XCTAssertNil(nav.newWorkPrefill)
+        XCTAssertFalse(nav.showNewWork)
+        XCTAssertTrue(nav.showFullSettings)
+        XCTAssertEqual(nav.fullSettingsPath, [.connection])
+        XCTAssertNil(nav.takeComposerIntent(for: store.dailyScope("daily"), store: store))
     }
 }

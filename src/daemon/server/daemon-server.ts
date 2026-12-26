@@ -138,6 +138,10 @@ export class DaemonServer {
     this.batcher = new DaemonStreamBatcher(
       (clientId) => this.connections.get(clientId)?.streamSocket,
       {
+        isOnlyReader: (clientId, sessionId) => {
+          const clients = this.attachments.get(sessionId)
+          return clients?.size === 1 && clients.has(clientId)
+        },
         onProducerBackpressureChanged: (sessionId, paused, onStall) =>
           this.host.find(sessionId)?.setStreamPaused(paused, onStall)
       }
@@ -172,6 +176,7 @@ export class DaemonServer {
           clients.detach()
         }
         this.attachments.delete(sessionId)
+        this.batcher.readersChanged()
         this.broadcast(sessionId, { type: 'event', event: 'closed', sessionId })
         this.reevaluateIdle()
       }
@@ -202,6 +207,13 @@ export class DaemonServer {
         })
       },
       onStreamDrain: (clientId) => this.batcher.flush(clientId),
+      onStreamReplaced: (clientId) => {
+        this.batcher.clear(clientId)
+        // Only a new snapshot can replace the bytes left in the old stream's socket.
+        for (const [sessionId, clients] of this.attachments) {
+          if (clients.has(clientId)) this.batcher.enqueueControl(clientId, sessionId, { type: 'event', event: 'dataGap', sessionId })
+        }
+      },
       onClientDisconnected: (clientId) => this.detachClient(clientId)
     })
     this.endpoint = new DaemonEndpointLifecycle({
@@ -425,7 +437,7 @@ export class DaemonServer {
       }
       if (this.history) {
         this.history.stop()
-        await this.history.flushAll()
+        await this.history.flushAllNow()
       }
       if (!killTerminals) {
         // The terminals are not ending: readers see the daemon go, not an exit of each terminal.
@@ -555,6 +567,7 @@ export class DaemonServer {
       }
     } else {
       this.subscribe(clients, clientId, session)
+      this.batcher.readersChanged()
     }
     if (attachmentId !== undefined) {
       this.batcher.enqueueControl(clientId, sessionId, { type: 'event', event: 'attached', sessionId, attachmentId })
@@ -580,11 +593,12 @@ export class DaemonServer {
   private detach(clientId: string, sessionId: string): boolean {
     const clients = this.attachments.get(sessionId)
     const attachment = clients?.get(clientId)
-    if (!attachment) {
+    if (!clients || !attachment) {
       return false
     }
     attachment.detach()
-    clients!.delete(clientId)
+    clients.delete(clientId)
+    if (!clients.size) this.attachments.delete(sessionId)
     this.batcher.clearSession(clientId, sessionId)
     return true
   }
