@@ -65,6 +65,7 @@ import { projectKey } from "../session/projects";
 import { hasSessionDrag } from "../terminal/session-drag";
 import { PinIcon, WorktreeContextMenu } from "../session/WorktreeContextMenu";
 import { WorktreeDeleteDialog, type WorktreeDeleteTarget } from "../session/WorktreeDeleteDialog";
+import type { WorktreeCleanupRemoveResult } from "../../../shared/worktree-cleanup";
 import { WorktreeDetailsDialog, WorktreeParentPickerDialog, WorktreeProjectGroupDialog } from "../session/WorktreeDetailsDialog";
 import { WorktreeSettingsDialog } from "../session/WorktreeSettingsDialog";
 import { PlusIcon } from "../shell/icons";
@@ -211,6 +212,7 @@ export interface WorkspaceBoardProps {
   unreadCompletedSessionIds: ReadonlySet<string>;
   worktreeInvoke?: WorktreeInvoke;
   onRefreshWorktrees?(hostId: string): void;
+  onWorktreeDeleted?(target: WorktreeDeleteTarget, result?: WorktreeCleanupRemoveResult): void;
   onProjectsChange(next: SidebarProjectsState): void;
   /** Optional live functional updater hosted in App so async callbacks (e.g. sleep) never merge stale snapshots after unmount. */
   onUpdateProjects?(updater: (current: SidebarProjectsState) => SidebarProjectsState): void;
@@ -250,6 +252,7 @@ export function WorkspaceBoard({
   unreadCompletedSessionIds,
   worktreeInvoke,
   onRefreshWorktrees,
+  onWorktreeDeleted,
   onProjectsChange,
   onUpdateProjects,
   onOpenSession,
@@ -1370,9 +1373,10 @@ export function WorkspaceBoard({
             sessionCwds={sessionCwds}
             invoke={worktreeInvoke}
             onClose={() => setDialog(null)}
-            onDeleted={() => {
+            onDeleted={(result) => {
               onRefreshWorktrees?.(dialog.target.hostId);
               commitProjects((current) => cleanDeletedWorktreeState(current, dialog.target.hostId, dialog.target.path));
+              onWorktreeDeleted?.(dialog.target, result);
             }}
           />
         ) : dialog.kind === "settings" && worktreeInvoke ? (

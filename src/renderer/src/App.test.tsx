@@ -37,6 +37,7 @@ import { chatSettings, defaultChatSettings, setAgentSurface, setChatSettings, se
 import { agentCatalogChannels } from "../../shared/agent-launch-defaults";
 import { handoffChannels } from "../../shared/handoff";
 import { worktreeChannels, type WorktreeOverview } from "../../shared/worktrees";
+import { worktreeCleanupChannels, type WorktreeCleanupCandidate } from "../../shared/worktree-cleanup";
 import { TerminalLayoutStore } from "../../main/sessions/TerminalLayoutStore";
 import type { MonacoCodeSurfaceProps } from "./workbench/surfaces/MonacoCodeSurface";
 
@@ -5879,5 +5880,125 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
     newSession();
     expect((box() as HTMLTextAreaElement).value).toBe("");
     expect(screen.queryByAltText("draft.png")).toBeNull();
+  });
+
+  it("discards active worktree sessions and falls back to the parent repo on Home when a worktree is deleted", async () => {
+    const REPO = "/Users/dev/ELO";
+    const WT = "/Users/dev/.moshi/worktrees/ELO-25b8f153";
+    const BRANCH = "moshi/25b8f153";
+    const wtSession = {
+      ...snapshot.hosts[0]!.sessions[0]!,
+      id: "session-wt",
+      hostId: "host-1",
+      provider: "tmux" as const,
+      remoteSessionId: "elo-wt",
+      displayName: "ELO task",
+      cwd: WT,
+      lastActivityAt: "2026-09-08T01:00:00.000Z",
+    };
+    const wtSnapshot: AppSnapshot = {
+      ...snapshot,
+      hosts: [{
+        ...snapshot.hosts[0]!,
+        sessions: [wtSession],
+      }],
+    };
+    const overview: WorktreeOverview = {
+      hostId: "host-1",
+      directories: {
+        [REPO]: { repo: REPO, worktree: REPO, top: true },
+        [WT]: { repo: REPO, worktree: WT, top: true },
+      },
+      repos: [{
+        path: REPO,
+        worktrees: [
+          { path: REPO, branch: "main", main: true, bare: false, locked: false, prunable: false, moshi: false },
+          { path: WT, branch: BRANCH, main: false, bare: false, locked: false, prunable: false, moshi: true },
+        ],
+      }],
+      checkedAt: 1,
+    };
+    const inspectCandidate: WorktreeCleanupCandidate = {
+      id: "cand-wt",
+      token: "tok-1",
+      hostId: "host-1",
+      hostName: "server",
+      repo: REPO,
+      repoName: "ELO",
+      path: WT,
+      realPath: WT,
+      name: "ELO-25b8f153",
+      branch: BRANCH,
+      head: "abc1234",
+      missing: false,
+      git: {
+        checked: true,
+        clean: true,
+        changes: 0,
+        changeSamples: [],
+        ahead: 0,
+        behind: 0,
+        unpushed: 0,
+        landedIn: "main",
+        ignoredFiles: null,
+        submodules: false,
+        nested: [],
+      },
+      branchFate: "delete",
+      running: {
+        sessions: [{ id: "session-wt", kind: "tmux", name: "ELO task" }],
+        tmux: [],
+        stoppedChats: 0,
+      },
+      flags: [],
+      fingerprint: "fp-1",
+    };
+    let deleted = false;
+    window.sessionStorage.setItem(NEW_SESSION_DRAFT_KEY, JSON.stringify({ hostId: "host-1", directory: WT }));
+
+    const invoke = bridge();
+    const baseImpl = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (channel: string, payload?: unknown) => {
+      if (channel === ipcChannels.snapshotGet) return wtSnapshot;
+      if (channel === worktreeChannels.overview) {
+        return deleted ? { ...overview, repos: [{ path: REPO, worktrees: [overview.repos[0]!.worktrees[0]!] }] } : overview;
+      }
+      if (channel === worktreeCleanupChannels.inspect) return inspectCandidate;
+      if (channel === worktreeCleanupChannels.remove) {
+        deleted = true;
+        return { id: "cand-wt", ok: true, endedSessions: ["session-wt"], branch: { name: BRANCH, outcome: "deleted" } };
+      }
+      if (channel === ipcChannels.remoteGitInspect) {
+        const dir = (payload as { directory?: string } | undefined)?.directory;
+        if (deleted && dir === WT) throw new Error("ENOENT: directory deleted");
+        return { repositoryPath: REPO, branch: "main", commits: [] };
+      }
+      if (channel === worktreeChannels.settingsGet) {
+        return { hostId: "host-1", repo: REPO, sharedDirectories: [] };
+      }
+      return baseImpl(channel, payload);
+    });
+
+    render(<App />);
+    await sidebar().findByText(`⎇ ${BRANCH}`);
+    fireEvent.click(await findSidebarSession("ELO task"));
+    await screen.findByText("connection-session-wt");
+
+    // Delete the active worktree from its session's sidebar context menu.
+    fireEvent.contextMenu(sidebarSession("ELO task"));
+    const sessionMenu = await screen.findByRole("menu", { name: "会话操作" });
+    fireEvent.click(within(sessionMenu).getByRole("menuitem", { name: "删除所属工作树…" }));
+    const dialog = await screen.findByRole("dialog", { name: `删除 worktree「${BRANCH}」？` });
+    const removeButton = await within(dialog).findByRole("button", { name: "删除 worktree" });
+    await act(async () => { fireEvent.click(removeButton); });
+
+    // The active terminal is discarded, returning cleanly to Home on the parent repo ELO with no Git failure.
+    const home = await screen.findByRole("region", { name: "新建会话" });
+    await waitFor(() => {
+      expect(within(home).getByTitle(`server:${REPO}`)).toBeTruthy();
+    });
+    expect(within(home).queryByText("ELO-25b8f153")).toBeNull();
+    expect(within(home).queryByRole("button", { name: /Git 检测失败/ })).toBeNull();
+    expect(within(home).queryByText(/没能检查这个目录的 Git 状态/)).toBeNull();
   });
 });

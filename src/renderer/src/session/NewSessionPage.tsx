@@ -39,7 +39,16 @@ import {
   AgentGlyph, ArrowUpIcon, ChevronIcon, CloseIcon, CloudIcon, FolderIcon, FolderOffIcon, FolderPlusIcon, GearIcon, LaptopIcon, PlusIcon,
   ServerIcon, TerminalIcon, TerminalPromptIcon, WorktreeBoardIcon,
 } from "../shell/icons";
-import { createNewSessionDraftStore, hasNewSessionDraft, useNewSessionDraftField, type NewSessionDraftStore, type PastedImage } from "./new-session-draft";
+import {
+  createNewSessionDraftStore,
+  hasNewSessionDraft,
+  readRecentDirectories,
+  rememberRecentDirectory,
+  subscribeRecentDirectories,
+  useNewSessionDraftField,
+  type NewSessionDraftStore,
+  type PastedImage,
+} from "./new-session-draft";
 import "./new-session.css";
 
 /** Where the page opens: a host, and a directory on it (a project). */
@@ -153,8 +162,6 @@ type Effort = "auto" | NewSessionEffort;
 
 const SESSION_NAME = /^[\p{L}\p{N}\p{M}_-]{1,64}$/u;
 const PREFERENCES_KEY = "moshi-hub.new-session.v1";
-const RECENT_KEY = "moshi-hub.new-session.recent-directories";
-const RECENT_LIMIT = 8;
 const EFFORTS: readonly Effort[] = ["auto", "low", "medium", "high", "xhigh", "max"];
 const PERMISSIONS: readonly NewSessionPermission[] = ["default", "read-only", "auto", "full"];
 const IMAGE_TYPES = /^image\/(?:png|jpeg|gif|webp)$/u;
@@ -414,27 +421,6 @@ function writePreferences(preferences: Preferences): void {
   }
 }
 
-function readRecent(): Record<string, string[]> {
-  try {
-    const stored = JSON.parse(window.localStorage.getItem(RECENT_KEY) ?? "null") as unknown;
-    if (!stored || typeof stored !== "object" || Array.isArray(stored)) return {};
-    return Object.fromEntries(Object.entries(stored as Record<string, unknown>)
-      .map(([hostId, list]) => [hostId, Array.isArray(list) ? list.filter((item): item is string => typeof item === "string" && item.startsWith("/")) : []]));
-  } catch {
-    return {};
-  }
-}
-
-function rememberDirectory(hostId: string, directory: string): void {
-  try {
-    const recent = readRecent();
-    recent[hostId] = [directory, ...(recent[hostId] ?? []).filter((item) => item !== directory)].slice(0, RECENT_LIMIT);
-    window.localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
-  } catch {
-    // Only a convenience.
-  }
-}
-
 function leaf(path: string): string {
   return path.replace(/\/+$/u, "").split("/").pop() || path;
 }
@@ -539,7 +525,8 @@ export function NewSessionPage({
   const zh = language !== "en";
   const rootRef = useRef<HTMLElement>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
-  const [recent, setRecent] = useState(readRecent);
+  const [recent, setRecent] = useState(readRecentDirectories);
+  useEffect(() => subscribeRecentDirectories(() => setRecent(readRecentDirectories())), []);
   const [localDraftStore] = useState(() => createNewSessionDraftStore());
   const draftStore = providedDraftStore ?? localDraftStore;
   const [cloudTarget, setCloudTarget] = useState<CloudTarget>();
@@ -812,6 +799,7 @@ export function NewSessionPage({
     if (previousDraftTarget.current !== gitKey) {
       draftStore.update({ checkout: "current", start: { kind: "head" }, checkoutChosen: false,
         taskName: "", branchName: "", runSetup: true });
+      setError("");
       previousDraftTarget.current = gitKey;
     }
     if (!gitKey || !hostId || !directory) {
@@ -1161,8 +1149,7 @@ export function NewSessionPage({
       }
       if (draftStore.getSnapshot() === launchedDraft) draftStore.clear();
       if (directory) {
-        rememberDirectory(host.id, directory);
-        setRecent(readRecent());
+        setRecent(rememberRecentDirectory(host.id, directory));
       }
     };
     const hasPendingPastes = agent !== "shell" && pendingPastesRef.current.size > 0;
