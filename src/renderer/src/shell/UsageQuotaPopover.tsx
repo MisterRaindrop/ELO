@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { isBuiltinAgent, terminalAgent, terminalAgentIds, type TerminalAgentId } from "../../../shared/agent-catalog";
 import type { HostSnapshot, Language } from "../../../shared/contracts";
 import type { HostHookStatus } from "../../../shared/hook-contracts";
@@ -177,9 +186,12 @@ export function UsageQuotaPopover({
 }: UsageQuotaPopoverProps): React.JSX.Element {
   const zh = language === "zh-CN";
   const mainCardRef = useRef<HTMLElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const detailFlyoutRef = useRef<HTMLDivElement | null>(null);
   const detailCardRef = useRef<HTMLElement | null>(null);
   const closeFlyoutTimerRef = useRef<number | undefined>(undefined);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const lockedOrderRef = useRef<TerminalAgentId[]>([]);
 
   useEffect(() => {
     previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -190,19 +202,44 @@ export function UsageQuotaPopover({
 
   const [densityMode, setDensityMode] = useState<QuotaDensityMode>(() => readStoredDensityMode());
 
-  const entries = useMemo(
-    () => buildPopoverEntries(rateLimits, disabledAgents),
-    [rateLimits, disabledAgents],
-  );
+  const entries = useMemo(() => {
+    const sorted = buildPopoverEntries(rateLimits, disabledAgents);
+    if (sorted.length === 0) return sorted;
 
-  // Only reveal the right detail flyout when the user actively hovers or selects a provider row (matching Orca).
+    const lockedOrder = lockedOrderRef.current;
+    if (lockedOrder.length === 0) {
+      lockedOrderRef.current = sorted.map((entry) => entry.snapshot.provider);
+      return sorted;
+    }
+
+    const orderIndex = new Map<TerminalAgentId, number>(lockedOrder.map((providerId, index) => [providerId, index]));
+    for (const entry of sorted) {
+      if (!orderIndex.has(entry.snapshot.provider)) {
+        const nextIndex = lockedOrder.length;
+        lockedOrder.push(entry.snapshot.provider);
+        orderIndex.set(entry.snapshot.provider, nextIndex);
+      }
+    }
+
+    return [...sorted].sort(
+      (a, b) => (orderIndex.get(a.snapshot.provider) ?? 999) - (orderIndex.get(b.snapshot.provider) ?? 999),
+    );
+  }, [rateLimits, disabledAgents]);
+
+  // Only reveal the right detail flyout when the user actively hovers or focuses a provider row (matching Orca).
   const [hoveredAgent, setHoveredAgent] = useState<TerminalAgentId | undefined>(undefined);
+  const [focusedAgent, setFocusedAgent] = useState<TerminalAgentId | undefined>(undefined);
 
   const cancelFlyoutClose = useCallback((): void => {
     if (closeFlyoutTimerRef.current !== undefined) {
       window.clearTimeout(closeFlyoutTimerRef.current);
       closeFlyoutTimerRef.current = undefined;
     }
+  }, []);
+
+  const isWithinFlyoutRegion = useCallback((node: EventTarget | null): boolean => {
+    if (!(node instanceof Node)) return false;
+    return Boolean(listRef.current?.contains(node) || detailFlyoutRef.current?.contains(node));
   }, []);
 
   const scheduleFlyoutClose = useCallback((): void => {
@@ -213,16 +250,49 @@ export function UsageQuotaPopover({
     }, FLYOUT_CLOSE_DELAY_MS);
   }, [cancelFlyoutClose]);
 
-  const openFlyout = useCallback((agentId: TerminalAgentId): void => {
+  const handleFlyoutRegionMouseLeave = useCallback((event: ReactMouseEvent<HTMLElement>): void => {
+    if (isWithinFlyoutRegion(event.relatedTarget)) {
+      cancelFlyoutClose();
+      return;
+    }
+    scheduleFlyoutClose();
+  }, [cancelFlyoutClose, isWithinFlyoutRegion, scheduleFlyoutClose]);
+
+  const handleFlyoutRegionBlur = useCallback((event: ReactFocusEvent<HTMLElement>): void => {
+    if (isWithinFlyoutRegion(event.relatedTarget)) return;
+    setFocusedAgent(undefined);
+  }, [isWithinFlyoutRegion]);
+
+  const hoverFlyout = useCallback((agentId: TerminalAgentId): void => {
     cancelFlyoutClose();
     setHoveredAgent(agentId);
+    setFocusedAgent((prev) => (prev && prev !== agentId ? undefined : prev));
+  }, [cancelFlyoutClose]);
+
+  const focusFlyout = useCallback((agentId: TerminalAgentId): void => {
+    cancelFlyoutClose();
+    setFocusedAgent(agentId);
+    setHoveredAgent(undefined);
+  }, [cancelFlyoutClose]);
+
+  const clickFlyout = useCallback((agentId: TerminalAgentId): void => {
+    cancelFlyoutClose();
+    setHoveredAgent(agentId);
+    setFocusedAgent(agentId);
   }, [cancelFlyoutClose]);
 
   useEffect(() => () => cancelFlyoutClose(), [cancelFlyoutClose]);
 
+  useEffect(() => {
+    const present = new Set(entries.map((entry) => entry.snapshot.provider));
+    setHoveredAgent((prev) => (prev && !present.has(prev) ? undefined : prev));
+    setFocusedAgent((prev) => (prev && !present.has(prev) ? undefined : prev));
+  }, [entries]);
+
+  const activeAgentId = hoveredAgent ?? focusedAgent;
   const activeEntry = useMemo(
-    () => (hoveredAgent ? entries.find((entry) => entry.snapshot.provider === hoveredAgent) : undefined),
-    [entries, hoveredAgent],
+    () => (activeAgentId ? entries.find((entry) => entry.snapshot.provider === activeAgentId) : undefined),
+    [entries, activeAgentId],
   );
 
   useEffect(() => {
@@ -337,6 +407,7 @@ export function UsageQuotaPopover({
       role="dialog"
       aria-modal="false"
       aria-label={zh ? "使用量与代理额度" : "Agent usage and quotas"}
+      data-no-swipe-navigation=""
     >
       {/* Left main roster card (Orca UsageRosterPanel style) */}
       <section ref={mainCardRef} className="usage-quota-card usage-quota-card--main">
@@ -390,11 +461,13 @@ export function UsageQuotaPopover({
         </div>
 
         <div
+          ref={listRef}
           className="usage-quota__list"
           role="listbox"
           aria-label={zh ? "代理列表" : "Agents"}
           onKeyDown={handleListboxKeyDown}
-          onMouseLeave={scheduleFlyoutClose}
+          onMouseLeave={handleFlyoutRegionMouseLeave}
+          onBlur={handleFlyoutRegionBlur}
         >
           {entries.length === 0 ? (
             <div className="usage-quota__roster-empty" role="status" aria-live="polite">
@@ -420,9 +493,9 @@ export function UsageQuotaPopover({
                 role="option"
                 aria-selected={isHovered}
                 className={`usage-quota__row${isHovered ? " usage-quota__row--active" : ""}`}
-                onMouseEnter={() => openFlyout(snapshot.provider)}
-                onFocus={() => openFlyout(snapshot.provider)}
-                onClick={() => openFlyout(snapshot.provider)}
+                onMouseEnter={() => hoverFlyout(snapshot.provider)}
+                onFocus={() => focusFlyout(snapshot.provider)}
+                onClick={() => clickFlyout(snapshot.provider)}
               >
                 <div className="usage-quota__row-body">
                   <div className="usage-quota__row-head">
@@ -506,15 +579,20 @@ export function UsageQuotaPopover({
         </footer>
       </section>
 
-      {/* Right detail flyout card: only shown while hovering/focusing a provider row */}
+      {/* Right detail flyout card: absolutely positioned so its height never shifts the main card */}
       {activeEntry ? (
-        <section
-          ref={detailCardRef}
-          className="usage-quota-card usage-quota-card--detail"
-          aria-label={zh ? `${shortAgentName(activeEntry.snapshot.provider)} 详情` : `${shortAgentName(activeEntry.snapshot.provider)} details`}
+        <div
+          ref={detailFlyoutRef}
+          className="usage-quota-flyout"
           onMouseEnter={cancelFlyoutClose}
-          onMouseLeave={scheduleFlyoutClose}
+          onMouseLeave={handleFlyoutRegionMouseLeave}
+          onBlur={handleFlyoutRegionBlur}
         >
+          <section
+            ref={detailCardRef}
+            className="usage-quota-card usage-quota-card--detail"
+            aria-label={zh ? `${shortAgentName(activeEntry.snapshot.provider)} 详情` : `${shortAgentName(activeEntry.snapshot.provider)} details`}
+          >
           <header className="usage-quota__detail-head">
             <div className="usage-quota__detail-brand">
               <AgentGlyph agent={activeEntry.snapshot.provider} size="md" />
@@ -615,7 +693,8 @@ export function UsageQuotaPopover({
               </div>
             ) : null}
           </div>
-        </section>
+          </section>
+        </div>
       ) : null}
     </div>
   );

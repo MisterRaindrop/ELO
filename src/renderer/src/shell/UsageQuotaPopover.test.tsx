@@ -403,4 +403,136 @@ describe("UsageQuotaPopover", () => {
     const cursorDetail = screen.getByLabelText("Cursor 详情");
     expect(within(cursorDetail).getByText("无限额度计划")).toBeInTheDocument();
   });
+
+  it("mounts the detail card inside an out-of-flow flyout bridge and opts out of swipe navigation", () => {
+    const onClose = vi.fn();
+    render(
+      <UsageQuotaPopover
+        language="zh-CN"
+        rateLimits={sampleRateLimits}
+        onClose={onClose}
+        nowMs={NOW_MS}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "使用量与代理额度" });
+    expect(dialog).toHaveAttribute("data-no-swipe-navigation");
+
+    fireEvent.mouseEnter(screen.getByRole("option", { name: /^Claude/ }));
+    const detailCard = screen.getByLabelText("Claude 详情");
+    const flyoutBridge = detailCard.parentElement;
+    expect(flyoutBridge).toHaveClass("usage-quota-flyout");
+
+    // Moving from list directly into the bridge keeps the flyout open without closing
+    const list = screen.getByRole("listbox", { name: "代理列表" });
+    fireEvent.mouseLeave(list, { relatedTarget: flyoutBridge });
+    expect(screen.getByLabelText("Claude 详情")).toBeInTheDocument();
+
+    // Clicking the transparent bridge outside the detail card closes the popover
+    fireEvent.mouseDown(flyoutBridge!);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps keyboard-focused detail open on mouse leave and closes when focus exits the flyout region", () => {
+    vi.useFakeTimers();
+    render(
+      <UsageQuotaPopover
+        language="zh-CN"
+        rateLimits={sampleRateLimits}
+        onClose={vi.fn()}
+        nowMs={NOW_MS}
+      />,
+    );
+
+    const list = screen.getByRole("listbox", { name: "代理列表" });
+    const claudeRow = screen.getByRole("option", { name: /^Claude/ });
+    fireEvent.focus(claudeRow);
+    claudeRow.focus();
+    expect(screen.getByLabelText("Claude 详情")).toBeInTheDocument();
+
+    // Accidental mouse leave must not dismiss keyboard-selected detail
+    fireEvent.mouseLeave(list);
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(screen.getByLabelText("Claude 详情")).toBeInTheDocument();
+
+    // Moving focus into the detail card keeps it open
+    const detailCard = screen.getByLabelText("Claude 详情");
+    const detailModeBtn = within(detailCard).getByRole("button", { name: /当前显示已用百分比/ });
+    fireEvent.blur(list, { relatedTarget: detailModeBtn });
+    expect(screen.getByLabelText("Claude 详情")).toBeInTheDocument();
+
+    // Moving focus to a footer button outside list/detail clears the focused flyout
+    const footerBtn = screen.getByRole("button", { name: "使用详情与历史" });
+    fireEvent.blur(detailCard.parentElement!, { relatedTarget: footerBtn });
+    expect(screen.queryByLabelText("Claude 详情")).toBeNull();
+  });
+
+  it("locks provider row order during live refreshes and clears stale flyout state when a provider disappears", () => {
+    const { rerender } = render(
+      <UsageQuotaPopover
+        language="zh-CN"
+        rateLimits={sampleRateLimits}
+        onClose={vi.fn()}
+        nowMs={NOW_MS}
+      />,
+    );
+
+    const list = screen.getByRole("listbox", { name: "代理列表" });
+    expect(within(list).getAllByRole("option")[0]).toHaveTextContent(/Claude/);
+    expect(within(list).getAllByRole("option")[1]).toHaveTextContent(/Antigravity/);
+
+    // Hover Antigravity, then refresh with swapped percentages: order must stay locked
+    fireEvent.mouseEnter(screen.getByRole("option", { name: /Antigravity/ }));
+    expect(screen.getByLabelText("Antigravity 详情")).toBeInTheDocument();
+
+    const swappedRateLimits: RateLimitsSnapshot = {
+      ...sampleRateLimits,
+      providers: sampleRateLimits.providers.map((provider) => {
+        if (provider.provider === "claude") {
+          return { ...provider, windows: provider.windows.map((w) => ({ ...w, usedPercent: 10 })) };
+        }
+        if (provider.provider === "antigravity") {
+          return { ...provider, windows: provider.windows.map((w) => ({ ...w, usedPercent: 99 })) };
+        }
+        return provider;
+      }),
+    };
+    rerender(
+      <UsageQuotaPopover
+        language="zh-CN"
+        rateLimits={swappedRateLimits}
+        onClose={vi.fn()}
+        nowMs={NOW_MS}
+      />,
+    );
+    expect(within(list).getAllByRole("option")[0]).toHaveTextContent(/Claude/);
+    expect(within(list).getAllByRole("option")[1]).toHaveTextContent(/Antigravity/);
+
+    // If hovered provider temporarily errors out and later recovers, flyout stays cleared
+    const withoutAntigravity: RateLimitsSnapshot = {
+      ...swappedRateLimits,
+      providers: swappedRateLimits.providers.map((provider) =>
+        provider.provider === "antigravity" ? { ...provider, status: "unavailable", windows: [] } : provider,
+      ),
+    };
+    rerender(
+      <UsageQuotaPopover
+        language="zh-CN"
+        rateLimits={withoutAntigravity}
+        onClose={vi.fn()}
+        nowMs={NOW_MS}
+      />,
+    );
+    expect(screen.queryByLabelText("Antigravity 详情")).toBeNull();
+
+    rerender(
+      <UsageQuotaPopover
+        language="zh-CN"
+        rateLimits={swappedRateLimits}
+        onClose={vi.fn()}
+        nowMs={NOW_MS}
+      />,
+    );
+    expect(screen.queryByLabelText("Antigravity 详情")).toBeNull();
+  });
 });
