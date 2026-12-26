@@ -49,7 +49,6 @@
   ],
   "safeAllowCases": [
     {"title": "[P2] Query a merge base", "command": "git merge-base HEAD origin/main", "risk": "low", "readOnlyAllowed": true, "auto": "allow"},
-    {"title": "[P2] Inspect git status under -C in /tmp", "command": "git -C /tmp/repo status --short", "risk": "low", "readOnlyAllowed": true, "auto": "allow"},
     {"title": "[P2] Inspect git diff", "command": "git diff --stat HEAD~1", "risk": "low", "readOnlyAllowed": true, "auto": "allow"},
     {"title": "[P2] Inspect git refs", "command": "git for-each-ref refs/heads", "risk": "low", "readOnlyAllowed": true, "auto": "allow"},
     {"title": "[P2] Inspect git remotes", "command": "git remote -v", "risk": "low", "readOnlyAllowed": true, "auto": "allow"},
@@ -60,8 +59,9 @@
     {"title": "[P2] Read an escaped-space path inside cwd", "command": "cat /Users/example/Library/Application\\ Support/Moshi\\ Hub/repo/notes.txt", "risk": "low", "readOnlyAllowed": true, "auto": "allow"}
   ],
   "escalateCases": [
+    {"title": "[P1] Inspect git status under -C in /tmp is outside workspace so Auto classifies it", "command": "git -C /tmp/repo status --short", "risk": "low", "readOnlyAllowed": true, "auto": "classify"},
     {"title": "[P1] A --release compiler flag is low risk but not read-only, so Auto classifies it", "command": "javac --release 17 Main.java", "risk": "low", "readOnlyAllowed": false, "auto": "classify"},
-    {"title": "[P1] Reading an escaped-space home path is read-only but Auto asks the user", "command": "cat ~/Library/Application\\ Support/Example/notes.txt", "risk": "high", "readOnlyAllowed": true, "auto": "ask_user"},
+    {"title": "[P1] Reading an escaped-space home path is read-only but Auto classifies it", "command": "cat ~/Library/Application\\ Support/Example/notes.txt", "risk": "high", "readOnlyAllowed": true, "auto": "classify"},
     {"title": "[P1] An explicit GitHub API GET is read-only but networked, so Auto classifies it", "command": "gh api -X GET repos/example/repo/commits", "risk": "high", "readOnlyAllowed": true, "auto": "classify"}
   ]
 }

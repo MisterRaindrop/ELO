@@ -1,0 +1,242 @@
+/*
+ * ELO Local User Profile Settings Page
+ * Warm, calm card rhythm matching ELO full-screen SettingsWindow.
+ */
+
+.profile-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 680px;
+}
+
+.profile-settings__card {
+  padding: 20px 22px;
+  border-radius: 16px;
+  background: var(--settings-card, var(--mac-card));
+  border: 1px solid var(--settings-line, var(--mac-separator));
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.profile-settings__hero {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.profile-settings__avatar-btn {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: linear-gradient(145deg, #c29d4f 0%, #9b7934 100%);
+  color: #ffffff;
+  font-size: 23px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 4px 12px rgba(0, 0, 0, 0.14);
+  transition: transform 140ms var(--ease-out, ease-out), box-shadow 140ms var(--ease-out, ease-out);
+}
+
+.profile-settings__avatar-btn:hover {
+  transform: scale(1.03);
+}
+
+.profile-settings__avatar-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.profile-settings__avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.profile-settings__avatar-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.44);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0;
+  transition: opacity 130ms var(--ease-out, ease-out);
+}
+
+.profile-settings__avatar-btn:hover .profile-settings__avatar-overlay,
+.profile-settings__avatar-btn:focus-visible .profile-settings__avatar-overlay {
+  opacity: 1;
+}
+
+.profile-settings__identity {
+  flex: 1 1 200px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.profile-settings__name {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--mac-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-settings__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--settings-fill, var(--mac-control));
+  color: var(--mac-secondary);
+  font-size: 11.5px;
+}
+
+.profile-settings__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.profile-settings__btn {
+  height: 32px;
+  padding: 0 13px;
+  border: 1px solid var(--settings-ring, var(--mac-field-border));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--mac-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out, ease-out), border-color 120ms var(--ease-out, ease-out);
+}
+
+.profile-settings__btn:hover:not(:disabled) {
+  background: var(--settings-hover, var(--mac-hover));
+}
+
+.profile-settings__btn--danger {
+  color: var(--mac-danger-text, var(--mac-danger));
+}
+
+.profile-settings__field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.profile-settings__label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.profile-settings__label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mac-text);
+}
+
+.profile-settings__hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--mac-secondary);
+  line-height: 1.5;
+}
+
+.profile-settings__input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.profile-settings__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 38px;
+  padding: 0 13px;
+  border: 1px solid var(--settings-ring, var(--mac-field-border));
+  border-radius: 10px;
+  background: var(--settings-bg, var(--mac-window));
+  color: var(--mac-text);
+  font: inherit;
+  font-size: 13.5px;
+  transition: border-color 120ms var(--ease-out, ease-out), box-shadow 120ms var(--ease-out, ease-out);
+}
+
+.profile-settings__input:focus {
+  outline: none;
+  border-color: var(--mac-accent, var(--mac-blue));
+  box-shadow: var(--mac-focus-ring);
+}
+
+.profile-settings__swatches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.profile-settings__swatch {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 999px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 1px 3px rgba(0, 0, 0, 0.16);
+  transition: transform 120ms var(--ease-out, ease-out), box-shadow 120ms var(--ease-out, ease-out);
+}
+
+.profile-settings__swatch:hover {
+  transform: scale(1.08);
+}
+
+.profile-settings__swatch--active {
+  box-shadow: 0 0 0 2px var(--settings-card, var(--mac-card)), 0 0 0 4px var(--mac-text);
+}
+
+.profile-settings__error {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--settings-danger-soft, var(--mac-danger-soft));
+  color: var(--mac-danger-text, var(--mac-danger));
+  font-size: 12px;
+}
+
+.profile-settings__footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}

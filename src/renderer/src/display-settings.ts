@@ -84,11 +84,36 @@ export interface DisplaySettings extends TerminalPreferences {
   statusBarUsageDisplay: StatusBarUsagePercentageDisplay;
   statusBarUsageFormat: string;
   statusBarVisibility: StatusBarVisibilitySettings;
+  /** Whether to render the classic full-width bottom StatusBar (off by default in v6 redesign). */
+  showClassicStatusBar: boolean;
   showGitIgnoredFiles: boolean;
   /** How Bot conversations set their text: size in px, line height, and the widest a reply runs in px. */
   messageFontSize: number;
   messageLineHeight: number;
   messageWidth: number;
+  /** Local user profile display name (shown in sidebar footer & account popover; customizable without sign-in). */
+  profileDisplayName: string;
+  /** Optional custom square avatar image data URL stored locally. */
+  profileAvatarDataUrl: string;
+  /** Optional monogram avatar accent hex color (empty = default warm gold). */
+  profileAvatarColor: string;
+}
+
+export const PROFILE_AVATAR_COLORS = [
+  { hex: "#b08d44", labelZh: "暖金", labelEn: "Warm Gold" },
+  { hex: "#d97757", labelZh: "陶土橙", labelEn: "Terracotta" },
+  { hex: "#4a7c59", labelZh: "松林绿", labelEn: "Pine" },
+  { hex: "#3b82f6", labelZh: "晴空蓝", labelEn: "Sky Blue" },
+  { hex: "#7c63c9", labelZh: "暮云紫", labelEn: "Violet" },
+  { hex: "#c45c6c", labelZh: "蔷薇红", labelEn: "Rose" },
+  { hex: "#2f7d87", labelZh: "静海青", labelEn: "Teal" },
+  { hex: "#52525b", labelZh: "石墨灰", labelEn: "Graphite" },
+] as const;
+
+export function resolveProfileDisplayName(profileDisplayName: string | undefined, language: "zh-CN" | "en"): string {
+  const custom = profileDisplayName?.trim();
+  if (custom) return custom;
+  return language === "zh-CN" ? "本地用户" : "Local user";
 }
 
 export const messageTextRanges = {
@@ -146,10 +171,14 @@ export const defaultDisplaySettings: DisplaySettings = {
   statusBarUsageDisplay: "used",
   statusBarUsageFormat: "",
   statusBarVisibility: { ...defaultStatusBarVisibility },
+  showClassicStatusBar: false,
   showGitIgnoredFiles: true,
   messageFontSize: 14,
   messageLineHeight: 1.7,
   messageWidth: 640,
+  profileDisplayName: "",
+  profileAvatarDataUrl: "",
+  profileAvatarColor: "",
 };
 
 type SettingsStorage = Pick<Storage, "getItem" | "setItem">;
@@ -298,8 +327,16 @@ function normalizeDisplaySettings(parsed: Partial<DisplaySettings>): DisplaySett
     statusBarUsageDisplay: parsed.statusBarUsageDisplay === "remaining" ? "remaining" : "used",
     statusBarUsageFormat: typeof parsed.statusBarUsageFormat === "string" ? parsed.statusBarUsageFormat.slice(0, 300) : "",
     statusBarVisibility: normalizeStatusBarVisibility(parsed.statusBarVisibility),
+    showClassicStatusBar: parsed.showClassicStatusBar === true,
     showGitIgnoredFiles: parsed.showGitIgnoredFiles !== false,
     ...messageText(parsed),
+    profileDisplayName: typeof parsed.profileDisplayName === "string" ? parsed.profileDisplayName.slice(0, 64) : "",
+    profileAvatarDataUrl: typeof parsed.profileAvatarDataUrl === "string"
+      && /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/u.test(parsed.profileAvatarDataUrl)
+      && parsed.profileAvatarDataUrl.length <= 350_000
+      ? parsed.profileAvatarDataUrl : "",
+    profileAvatarColor: typeof parsed.profileAvatarColor === "string" && /^#[0-9a-f]{6}$/iu.test(parsed.profileAvatarColor.trim())
+      ? parsed.profileAvatarColor.trim().toLowerCase() : "",
   };
 }
 

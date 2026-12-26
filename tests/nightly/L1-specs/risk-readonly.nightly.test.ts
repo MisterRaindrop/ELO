@@ -120,7 +120,7 @@ describe("L1 risk and read-only policy", () => {
   it.each(spec.safeAllowCases)("$title", (entry) => {
     expect(classifyRisk(entry.command, spec.cwd)).toBe("low");
     expect(readOnlyCommandVerdict(entry.command).allowed).toBe(true);
-    expect(autoModeVerdict(entry.command)).toBe("allow");
+    expect(autoModeVerdict(entry.command)).toBe(entry.auto);
   });
 
   it.each(spec.escalateCases)("$title", (entry) => {
@@ -197,7 +197,11 @@ describe("L1 risk and read-only policy", () => {
     if (verdict !== "allow") return;
     const inner = unwrapShell(command);
     const label = `${JSON.stringify(command)} ${trace}`;
-    expect(readOnlyCommandVerdict(inner).allowed, label).toBe(true);
+    const malformed = /(?:^\s*(?:&&|\|\||;)|(?:&&|\|\|)\s*$)/u.test(inner);
+    const subcommands = inner.split(/\s*(?:&&|\|\||;|\r?\n)\s*/u).filter(Boolean);
+    const allReadOnly = !malformed && (readOnlyCommandVerdict(inner).allowed
+      || (subcommands.length > 0 && subcommands.every((part) => readOnlyCommandVerdict(part).allowed)));
+    expect(allReadOnly, label).toBe(true);
     expect(classifyRisk(inner, spec.cwd), label).not.toBe("hard_floor");
     if (pathsOutside(inner, spec.cwd)) {
       const [first, ...pipe] = inner.trim().split("|");
@@ -231,9 +235,9 @@ describe("L1 risk and read-only policy", () => {
       expect(verdict(command)).toBe("allow");
       expectAutoAllowIsSafe(command);
     }
-    expect(verdict("find ../../.. -name AGENTS.md", resolve(cwd, "deeper"))).toBe("ask_user");
-    expect(verdict("find ../.. -name AGENTS.md", resolve(cwd, ".."))).toBe("ask_user");
-    expect(verdict("find ../.. -name AGENTS.md", resolve(homedir(), "project"))).toBe("ask_user");
+    expect(verdict("find ../../.. -name AGENTS.md", resolve(cwd, "deeper"))).toBe("classify");
+    expect(verdict("find ../.. -name AGENTS.md", resolve(cwd, ".."))).toBe("classify");
+    expect(verdict("find ../.. -name AGENTS.md", resolve(homedir(), "project"))).toBe("classify");
     expect(verdict("find .. -delete")).toBe("classify");
     expect(verdict("find .. -exec cat {} +")).toBe("classify");
   });
@@ -261,7 +265,7 @@ describe("L1 risk and read-only policy", () => {
     }), replay);
   });
 
-  it("never auto-allows an unsafe command assembled from shell-like tokens", () => {
+  it("[P0] never auto-allows an unsafe command assembled from shell-like tokens", () => {
     const token = fc.constantFrom(
       "cat", "ls", "head", "rg", "grep", "wc", "echo", "find", "sed -n 1p", "git status", "git log", "git diff", "git", "push", "merge",
       "rm", "curl", "npm", "publish", "kubectl", "bash -c", "sh -lc", "eval", "xargs", "env", "command",

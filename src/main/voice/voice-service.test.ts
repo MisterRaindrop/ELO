@@ -118,6 +118,7 @@ describe("optional voice dependencies", () => {
       } });
       const intent = { action: "create_task", target: { kind: "board", id: "board-1" }, params: { title: "复查" } };
       const chat = (requestId: string) => service.chat({ id, requestId, kind: "chat", messages: [userMessage] });
+      await settings.set({ writeActionsEnabled: false });
       subscription.chat.mockImplementationOnce(async ({ tools, runTool }) => {
         expect(tools.map((tool: { name: string }) => tool.name)).toEqual(["list_tasks", ...Object.keys(contextToolSpecs)]);
         await expect(runTool("propose_action", intent)).rejects.toThrow("工具不可用");
@@ -125,7 +126,7 @@ describe("optional voice dependencies", () => {
       });
       await chat("disabled");
       expect(propose).not.toHaveBeenCalled();
-      await settings.set({ writeActionsEnabled: true });
+      await settings.set({ writeActionsEnabled: true, actionApprovalMode: "approve-each" });
       subscription.chat.mockImplementationOnce(async ({ tools, runTool }, signal) => {
         expect(tools.map((tool: { name: string }) => tool.name)).toContain("propose_action");
         for (const [name, args] of [

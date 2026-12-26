@@ -31,6 +31,7 @@ export interface GeminiLiveConfig {
   /** Required for a custom endpoint. Confirm the canonical URL through trusted UI before saving its fingerprint. */
   endpointFingerprint?: string;
   voice?: string;
+  systemInstruction?: string;
   thinkingLevel?: typeof GEMINI_LIVE_DEFAULT_THINKING_LEVEL;
   maxSessionMs?: number;
   toolTimeoutMs?: number;

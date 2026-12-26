@@ -262,7 +262,7 @@ describe("ffeb727 live read-only settings", () => {
       expect(signal?.aborted).toBe(true);
       expect(store.approval(pending.id)).toMatchObject({ decision: "denied", decidedBy: "system-readonly" });
       await expect(reply.promise).resolves.toBe(false);
-      expect(store.get(run.id)).toMatchObject({ state: "waiting_user", waitingFor: "paused" });
+      expect(store.get(run.id)).toMatchObject({ state: "cancelled" });
     } finally {
       await supervisor.stop();
       core.close();
@@ -302,6 +302,8 @@ describe("renderer regressions", () => {
       });
       const listed = (name: string): TmuxSessionInfo => ({ name, windows: 1, attachedClients: 0 });
       const view = render(hub([snapshot()]));
+      fireEvent.contextMenu(view.container.querySelector(".flat-project-group__toggle")!);
+      fireEvent.click(screen.getByRole("menuitem", { name: new RegExp(`文件夹操作 · ${host.displayName}`) }));
       await act(async () => pending[0]([listed(session.remoteSessionId)]));
       await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
       view.rerender(hub([snapshot([])]));
@@ -402,7 +404,7 @@ describe("renderer regressions", () => {
       },
       onTerminalExit: subscribe, onTerminalError: subscribe, onTerminalShellEvent: subscribe, onSessionFocus: subscribe,
     });
-    const row = () => document.querySelector<HTMLElement>(`[data-session-id="${session.id}"] .sidebar-session`);
+    const row = () => document.querySelector<HTMLElement>(`button.flat-project-row[data-session-id="${session.id}"]`);
     const output = () => { for (const listener of dataListeners) listener({ connectionId: "c1", data: "working\r\n" }); };
     render(createElement(App));
     await waitFor(() => expect(row()).not.toBeNull());
@@ -411,12 +413,12 @@ describe("renderer regressions", () => {
 
     vi.useFakeTimers();
     act(output);
-    expect(row()?.textContent).toContain("未知");
+    expect(row()?.querySelector(".elo-status-dot--working")).toBeNull();
     act(() => push(appSnapshot(session)));
     act(output);
     act(() => vi.advanceTimersByTime(700));
     act(output);
-    expect(row()?.textContent).toContain("工作中");
+    expect(row()?.querySelector(".elo-status-dot--working")?.getAttribute("aria-label")).toBe("工作中");
     expect(invoke.mock.calls.filter(([channel]) => channel === ipcChannels.terminalOpen)).toHaveLength(1);
   });
 });

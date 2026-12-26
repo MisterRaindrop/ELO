@@ -1,5 +1,6 @@
 import type { AppSnapshot, HostRecord } from "../../shared/contracts";
 import type { PaneHookState } from "../../shared/hook-contracts";
+import { PYTHON_MOSHI_HOME } from "../../shared/moshi-paths";
 import type { AgentTerminal } from "../executions/AgentTerminal";
 import type { RemoteCommandRunner } from "../remote";
 import { sessionBackendId, sessionTarget } from "../sessions/session-backend";
@@ -28,7 +29,7 @@ for arg in sys.argv[1:]:
     key,_,pid=arg.partition(":")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}",key): continue
     try:
-        with open(os.path.expanduser("~/.moshi/state/"+key+".transcript.json"),"rb") as f: meta=json.loads(f.read(131072).decode("utf-8","replace"))
+        with open(${PYTHON_MOSHI_HOME}+"/state/"+key+".transcript.json","rb") as f: meta=json.loads(f.read(131072).decode("utf-8","replace"))
     except (OSError,ValueError): continue
     if not isinstance(meta,dict) or str(meta.get("panePid"))!=pid: continue
     payload=meta.get("payload") or {}

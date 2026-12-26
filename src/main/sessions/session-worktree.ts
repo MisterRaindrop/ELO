@@ -22,6 +22,7 @@ import {
   worktreeLeafFromTask,
   type WorktreeRepoSettings,
 } from "../../shared/worktrees";
+import { SHELL_MOSHI_HOME } from "../../shared/moshi-paths";
 import type { RemoteCommandRunner } from "../remote";
 
 export interface SessionWorktree {
@@ -75,7 +76,7 @@ const COMMIT = /^[0-9a-f]{4,64}$/u;
  */
 const SCRIPT = String.raw`
 dir=$1; kind=$2; base=$3; id=$4; root=$5; limit=$6; branch=$7; naming=$8; leaf=$9
-[ -n "$root" ] || root="$HOME/.moshi/worktrees"
+[ -n "$root" ] || root="${SHELL_MOSHI_HOME}/worktrees"
 top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || { echo MOSHI_NOT_GIT; exit 0; }
 prefix=$(git -C "$dir" rev-parse --show-prefix 2>/dev/null) || prefix=
 main=$(git -C "$top" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')

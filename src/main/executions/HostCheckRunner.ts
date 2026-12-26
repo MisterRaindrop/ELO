@@ -1,4 +1,5 @@
 import type { HostRecord, Language } from "../../shared/contracts";
+import { SHELL_MOSHI_HOME } from "../../shared/moshi-paths";
 import { remotePathPreamble } from "../remote-environment";
 import type { RemoteCommandRunner } from "../remote";
 
@@ -25,7 +26,7 @@ export class RemoteHostCheckRunner implements HostCheckRunner {
     // The script always exits 0 and reports the status after a marker.
     const seconds = Math.max(5, Math.floor(timeoutMs / 1000));
     const script = `${remotePathPreamble}; cd "$1" || { echo "${language === "en" ? "Could not enter directory" : "无法进入目录"} $1"; printf '\\n${EXIT_MARKER}97\\n'; exit 0; };`
-      + ` out=$(mktemp 2>/dev/null) || { mkdir -p "$HOME/.moshi" && out="$HOME/.moshi/check.$$" && : > "$out"; };`
+      + ` out=$(mktemp 2>/dev/null) || { mkdir -p "${SHELL_MOSHI_HOME}" && out="${SHELL_MOSHI_HOME}/check.$$" && : > "$out"; };`
       + ` checkshell=$(command -v bash 2>/dev/null || command -v zsh 2>/dev/null);`
       + ` if [ -z "$checkshell" ]; then echo "${language === "en" ? "No acceptance-check shell with pipefail was found." : "找不到支持 pipefail 的验收 shell"}" >"$out"; code=98;`
       // Without a `timeout` that takes -k (macOS has none; busybox lacks -k), fall back step by step.

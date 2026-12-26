@@ -1,0 +1,210 @@
+// @vitest-environment jsdom
+
+import "@testing-library/jest-dom/vitest";
+import { readFileSync } from "node:fs";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { HostSnapshot, SessionRecord } from "../../../shared/contracts";
+import type { StructuredChatSummary } from "../../../shared/structured-chat";
+import type { WorktreeEntry } from "../../../shared/worktrees";
+import { FlatProjectList } from "./FlatProjectList";
+import { buildFlatProjectGroups, type FlatProjectGroup } from "./flat-project-groups";
+import { deriveFolders } from "./folders";
+import { groupWorktrees, worktreeKey } from "./worktree-groups";
+
+afterEach(cleanup);
+
+const repo = "/src/cloudberry";
+const hostId = "vm-1";
+const topic = "/wt/feature";
+const empty = "/wt/review";
+const working: SessionRecord = {
+  id: "run", hostId, remoteSessionId: "Build", provider: "tmux", cwd: topic, runtimeState: "working",
+};
+const waiting: StructuredChatSummary = {
+  id: "chat", hostId, agent: "codex", title: "Check plan", status: "waiting", cwd: topic, createdAt: "",
+};
+const entry = (path: string, branch: string): WorktreeEntry => ({
+  path, branch, main: path === repo, bare: false, locked: false, prunable: false, moshi: path !== repo,
+});
+
+function machine(id: string, displayName: string, sessions: SessionRecord[]): HostSnapshot {
+  return {
+    host: {
+      id, displayName, address: id === "mac" ? "127.0.0.1" : displayName, username: "me", sshPort: 22,
+      authKind: "ssh-agent", preferredTransport: "ssh", createdAt: "", updatedAt: "",
+    },
+    runtimeState: "online",
+    sessions,
+  };
+}
+
+function groups(): FlatProjectGroup[] {
+  const hosts = [
+    machine(hostId, "test-245", [working, { ...working, id: "done", remoteSessionId: "Tests", runtimeState: "completed" }]),
+    machine("vm-2", "test-169", [{ ...working, hostId: "vm-2", id: "s2", remoteSessionId: "Deploy", cwd: repo }]),
+    machine("mac", "Laptop", [{ ...working, hostId: "mac", id: "s3", remoteSessionId: "Shell", cwd: repo, runtimeState: "idle" }]),
+  ];
+  const folders = deriveFolders(hosts, { directories: [{ hostId, path: "/src/empty" }] }, [
+    waiting, { ...waiting, id: "past", title: "History", cwd: "/src/archive", status: "stopped" },
+  ]);
+  const grouped = groupWorktrees(folders, {
+    [hostId]: {
+      hostId, checkedAt: 1, directories: { [topic]: { repo, worktree: topic } },
+      repos: [{ path: repo, worktrees: [entry(repo, "main"), entry(topic, "feature"), entry(empty, "review")] }],
+    },
+  }, { worktreeParents: { [worktreeKey(hostId, empty)]: worktreeKey(hostId, topic) } });
+  return buildFlatProjectGroups({
+    folders: grouped, localUser: "me", sessionNamesById: new Map(), unreadCompletedSessionIds: new Set(["done"]),
+    language: "en",
+  });
+}
+
+function props() {
+  return {
+    groups: groups(),
+    language: "en" as const,
+    onNewSession: vi.fn(),
+    onSelectSession: vi.fn(),
+    onSelectChat: vi.fn(),
+    onSessionMenu: vi.fn(),
+    onChatMenu: vi.fn(),
+    onWorktreeMenu: vi.fn(),
+    onDirectoryMenu: vi.fn(),
+  };
+}
+
+const row = (title: string) => screen.getByText(title).closest("button")!;
+
+describe("FlatProjectList", () => {
+  it("disambiguates identical repos, flattens nested worktrees and renders only the appropriate status dot", () => {
+    const input = props();
+    const { container, rerender } = render(<FlatProjectList {...input} selectedSessionId="run" />);
+    expect(screen.getAllByText("cloudberry")).toHaveLength(3);
+    expect([...container.querySelectorAll(".flat-project-group__host")].map((node) => node.textContent))
+      .toEqual(["☁ test-245", "☁ test-169", "· local"]);
+    const build = row("Build");
+    expect(build).toHaveClass("flat-project-row--active");
+    expect(build).toHaveAttribute("aria-current", "true");
+    expect(build.parentElement).toHaveClass("flat-project-group__items");
+    expect(row("review").parentElement).toBe(build.parentElement);
+    for (const button of container.querySelectorAll(".flat-project-row")) {
+      expect(button.firstElementChild).toHaveClass("flat-project-row__title");
+      expect(button.querySelector("svg, img, .agent-glyph")).toBeNull();
+      expect(button.querySelectorAll(".elo-status-dot").length).toBeLessThanOrEqual(1);
+    }
+    expect(within(build).getByText("⎇ feature")).toHaveClass("flat-project-row__branch");
+    expect(within(build).getByLabelText("Working")).toHaveClass("elo-status-dot--working");
+    expect(within(row("Check plan")).getByLabelText("Waiting")).toHaveClass("elo-status-dot--waiting");
+    expect(within(row("Tests")).getByLabelText("Unread")).toHaveClass("elo-status-dot--unread");
+    expect(row("Shell").querySelector(".elo-status-dot, .flat-project-row__branch")).toBeNull();
+    expect(row("review").querySelector(".elo-status-dot")).toBeNull();
+    rerender(<FlatProjectList {...input} activeChatId="chat" language="zh-CN" />);
+    expect(row("Build")).not.toHaveClass("flat-project-row--active");
+    expect(row("Check plan")).toHaveClass("flat-project-row--active");
+    expect(within(row("Check plan")).getByLabelText("等待处理")).toBeInTheDocument();
+  });
+
+  it("reveals the add action on header hover and uses the v6 spacing and status colors", () => {
+    const styles = ["../shell/redesign-tokens.css", "./flat-project-list.css"]
+      .map((file) => readFileSync(new URL(file, import.meta.url), "utf8")).join("\n");
+    render(<style>{styles}</style>);
+    const { container } = render(<FlatProjectList {...props()} />);
+    const header = container.querySelector(".flat-project-group__header")!;
+    const add = header.querySelector(".flat-project-group__add")!;
+    expect(getComputedStyle(add).opacity).toBe("0");
+    fireEvent.mouseOver(header);
+    // jsdom caches computed styles across mouseover until the DOM changes.
+    header.setAttribute("data-test-refresh", "");
+    expect(getComputedStyle(add).opacity).toBe("1");
+    expect(getComputedStyle(row("Build")).minHeight).toContain("--elo-row-min-height");
+    expect(getComputedStyle(document.querySelector(".flat-projects")!).gap).toContain("--elo-group-gap");
+    const dot = (title: string) => getComputedStyle(within(row(title)).getByRole("img"));
+    expect(dot("Build").background).toBe("var(--elo-blue)");
+    expect(dot("Build").animation).toContain("elo-dot-pulse");
+    expect(dot("Check plan").background).toBe("var(--elo-orange)");
+    expect(dot("Tests").background).toBe("var(--elo-accent)");
+  });
+
+  it("passes the original records, correct new-session paths and exact menu targets and coordinates", () => {
+    const input = props();
+    render(<FlatProjectList {...input} />);
+    const header = screen.getByText("☁ test-245").closest<HTMLElement>(".flat-project-group__header")!;
+    fireEvent.mouseEnter(header);
+    const add = within(header).getByRole("button", { name: /New session here/ });
+    expect(add).toHaveClass("flat-project-group__add");
+    fireEvent.click(add);
+    fireEvent.click(row("Build"));
+    fireEvent.click(row("Check plan"));
+    fireEvent.click(row("review"));
+    expect(input.onNewSession.mock.calls).toEqual([
+      [{ hostId, directory: repo }], [{ hostId, directory: empty, fromWorktree: true }],
+    ]);
+    expect(input.onSelectSession).toHaveBeenCalledExactlyOnceWith(working);
+    expect(input.onSelectChat).toHaveBeenCalledExactlyOnceWith(waiting);
+    const point = { clientX: 15, clientY: 43 };
+    for (const target of [header, row("Build"), row("Check plan"), row("review")]) {
+      expect(fireEvent.contextMenu(target, point)).toBe(false);
+    }
+    expect(input.onDirectoryMenu).toHaveBeenCalledExactlyOnceWith("vm-1\0/src/cloudberry", 15, 43);
+    expect(input.onSessionMenu).toHaveBeenCalledExactlyOnceWith("run", 15, 43);
+    expect(input.onChatMenu).toHaveBeenCalledExactlyOnceWith("chat", 15, 43);
+    expect(input.onWorktreeMenu).toHaveBeenCalledExactlyOnceWith(worktreeKey(hostId, empty), 15, 43);
+  });
+
+  it.each([
+    ["en", "▸ Show 2 silent projects...", "⌄ Hide silent projects"],
+    ["zh-CN", "▸ 展开其余 2 个静默项目...", "⌄ 收起静默项目"],
+  ] as const)("folds silent projects at the bottom in %s", (language, show, hide) => {
+    render(<FlatProjectList {...props()} language={language} />);
+    expect(screen.queryByText("History")).toBeNull();
+    expect(screen.queryByText("empty")).toBeNull();
+    fireEvent.click(screen.getByText(show));
+    expect(screen.getByText("History")).toBeInTheDocument();
+    expect(screen.getByText("empty")).toBeInTheDocument();
+    expect(screen.getByText(hide)).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByText(hide));
+    expect(screen.queryByText("History")).toBeNull();
+    expect(screen.getByText(show)).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("distinguishes quiet lists and disabled folding", () => {
+    const input = props();
+    const quiet = input.groups.filter((group) => !group.active);
+    const { rerender } = render(<FlatProjectList {...input} groups={quiet} />);
+    expect(screen.getByText("History")).toBeInTheDocument();
+    expect(screen.queryByText("empty")).toBeNull();
+    rerender(<FlatProjectList {...input} foldIdleGroups={false} />);
+    expect(screen.getByText("empty")).toBeInTheDocument();
+    expect(screen.queryByText(/silent projects/)).toBeNull();
+  });
+
+  it.each([
+    ["en", "No projects"],
+    ["zh-CN", "暂无项目"],
+  ] as const)("shows only the empty project message in %s", (language, message) => {
+    render(<FlatProjectList {...props()} groups={[]} language={language} />);
+    const emptyState = screen.getByText(message);
+    expect(emptyState).toHaveClass("flat-projects__empty");
+    expect(emptyState.querySelector("button")).toBeNull();
+  });
+
+  it("collapses a single host locally and leaves controlled toggles to the parent", () => {
+    const input = props();
+    const { rerender } = render(<FlatProjectList {...input} />);
+    const toggle = screen.getByRole("button", { name: "cloudberry ☁ test-245" });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Build")).toBeNull();
+    expect(screen.getByText("Deploy")).toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(screen.getByText("Build")).toBeInTheDocument();
+    const onToggleGroup = vi.fn();
+    rerender(<FlatProjectList {...input} isGroupCollapsed={() => false} onToggleGroup={onToggleGroup} />);
+    fireEvent.click(toggle);
+    expect(onToggleGroup).toHaveBeenCalledExactlyOnceWith("vm-1\0/src/cloudberry");
+    expect(screen.getByText("Build")).toBeInTheDocument();
+    rerender(<FlatProjectList {...input} isGroupCollapsed={(key) => key === input.groups[0].key} onToggleGroup={onToggleGroup} />);
+    expect(screen.queryByText("Build")).toBeNull();
+  });
+});

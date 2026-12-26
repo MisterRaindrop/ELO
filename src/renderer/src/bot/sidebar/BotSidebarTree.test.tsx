@@ -184,6 +184,17 @@ describe("BotSidebarTree", () => {
     expect(invoke).toHaveBeenCalledTimes(3);
   });
 
+  it("hides only the + menu when hideCreateMenu is set", () => {
+    const { props } = setup();
+    const compose = <button type="button">发起新对话</button>;
+    render(<BotSidebarTree {...props} hideCreateMenu toolbarActions={compose} />);
+
+    expect(button("搜索 Bots")).toBeInTheDocument();
+    expect(button("筛选和折叠 Bot")).toBeInTheDocument();
+    expect(button("发起新对话")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "新建 Bot 或群聊" })).toBeNull();
+  });
+
   it("dispatches each + menu action and returns keyboard focus to its trigger", () => {
     const { props } = setup();
     const onOpenNewFromTemplate = vi.fn();

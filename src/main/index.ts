@@ -253,6 +253,7 @@ import { installDualTrackIpcRouter, type DualTrackIpcRouterHandle } from "./shel
 import { registerPluginInstallIpc, ThirdPartyPluginInstaller } from "./shell/plugin-installer";
 import { registerWindowSnapshotIpc, WindowSnapshotService } from "./snapshots/WindowSnapshotService";
 import { windowSnapshotChannels } from "../shared/window-snapshots";
+import { VoiceCompanionWindowManager } from "./voice/VoiceCompanionWindowManager";
 
 let disposeIpc: (() => void) | undefined;
 let disposeVoiceIpc: (() => void) | undefined;
@@ -264,6 +265,7 @@ let disposeHookIpc: (() => void) | undefined;
 let disposeUpdaterIpc: (() => void) | undefined;
 let updateService: UpdateService | undefined;
 let voiceModule: VoiceModule | undefined;
+let voiceCompanion: VoiceCompanionWindowManager | undefined;
 let agentCliLatestRelease: LatestReleaseService | undefined;
 let agentCliUpdateService: AgentCliUpdateService | undefined;
 let disposeAgentCliUpdateIpc: (() => void) | undefined;
@@ -372,10 +374,11 @@ const desktop = createDesktopWindow({
   detachWorkspaces: () => { floatingWorkspace?.detach(); surfaceWorkbench?.detach(); },
   closeTerminals: () => terminalManager?.closeAll(),
   onWindowFocused: () => updateService?.onWindowFocused(),
+  extraTrustedWindows: () => [voiceCompanion?.getWindow() ?? null],
 });
 const { createWindow, getMainWindow, showMainWindow, rendererEntryUrl, trustedMainWindowSender } = desktop;
 const trustedIpcSender = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean =>
-  trustedMainWindowSender(event) || Boolean(surfaceWorkbench?.isTrustedPopoutEvent(event));
+  trustedMainWindowSender(event) || Boolean(surfaceWorkbench?.isTrustedPopoutEvent(event)) || Boolean(voiceCompanion?.isTrustedEvent(event));
 
 const threadpoolRestartDialog = createThreadpoolRestartDialog(showMainWindow);
 
@@ -2840,8 +2843,22 @@ app.whenReady().then(async () => {
     isDeviceAuthorized: (id) => mobile?.isDeviceAuthorized(id) ?? false,
   });
   const { service: voiceService } = voice;
-  disposeVoiceIpc = registerVoiceIpc(voiceService, dataDirectory, { voiceModule: voice, localVoiceAgentName: runtimeProfile.localVoiceAgentName,
-    trustedSender: trustedIpcSender, trustedWindow: (window) => !isHelperWindow(browserRuntime?.helperRegistry, window)
+  voiceCompanion = new VoiceCompanionWindowManager({
+    mainWindow: getMainWindow,
+    rendererEntryUrl,
+    localUser: () => localUser,
+    testMode: Boolean(testRoot),
+    preloadPath: join(__dirname, "../preload/index.cjs"),
+    rendererPath: join(__dirname, "../renderer/index.html"),
+    onFocusUpdated: (focus) => voice.setActiveFocus(focus),
+  });
+  voiceCompanion.registerShortcut();
+  disposeVoiceIpc = registerVoiceIpc(voiceService, dataDirectory, {
+    voiceModule: voice,
+    companion: voiceCompanion,
+    localVoiceAgentName: runtimeProfile.localVoiceAgentName,
+    trustedSender: trustedIpcSender,
+    trustedWindow: (window) => !isHelperWindow(browserRuntime?.helperRegistry, window)
       && isTrustedRendererUrl(window.webContents.getURL(), rendererEntryUrl()),
   });
   void voice.start(!testRoot).catch((error) => console.error("语音模块启动失败", error));
@@ -3082,6 +3099,8 @@ function closeChats(): Promise<void> {
 }
 
 function closeVoice(): Promise<void> {
+  voiceCompanion?.dispose();
+  voiceCompanion = undefined;
   disposeVoiceIpc?.();
   disposeVoiceIpc = undefined;
   return stoppingVoice ??= (voiceModule?.dispose() ?? Promise.resolve())

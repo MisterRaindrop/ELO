@@ -10,7 +10,7 @@ import { CodexDailyChatAdapter } from "./codex-adapter";
 const host = { id: "local" } as HostRecord;
 const turn: DailyChatAdapterTurn = { chatId: "chat", turnId: "turn", clientMessageId: "msg", attempt: 1, text: "hello", history: [] };
 
-function fixture(permission?: "approve-each", accountId = "system") {
+function fixture(permission?: DailyChatRecord["permission"], accountId = "system") {
   const record: DailyChatRecord = {
     id: turn.chatId, draftId: "draft", driver: "codex", binding: { kind: "cli", provider: "codex", accountId, effort: "auto" },
     title: "Chat", pinned: false, createdAt: "", updatedAt: "", lastReplySeq: 0, readReplySeq: 0,
@@ -30,13 +30,13 @@ function fixture(permission?: "approve-each", accountId = "system") {
 }
 
 describe("Codex daily adapter", () => {
-  it("launches with the bound profile, read-only policy and no automatic effort override", async () => {
-    const f = fixture(undefined, "managed");
+  it.each([undefined, "full"] as const)("launches the bound profile with permission %s and no automatic effort override", async (permission) => {
+    const f = fixture(permission, "managed");
     const result = f.adapter.sendTurn(turn, f.emit);
     await vi.waitFor(() => expect(f.connection.send).toHaveBeenCalledWith("hello", []));
     const launch = f.connect.mock.calls[0][0];
     expect(f.resolveCliLaunch).toHaveBeenCalledExactlyOnceWith("codex", "managed");
-    expect(launch).toMatchObject({ dailyPolicy: "read-only", cwd: tmpdir(), executable: process.execPath, env: { CODEX_HOME: tmpdir() } });
+    expect(launch).toMatchObject({ dailyPolicy: permission ?? "read-only", cwd: tmpdir(), executable: process.execPath, env: { CODEX_HOME: tmpdir() } });
     expect(launch.env).not.toHaveProperty("OPENAI_API_KEY");
     expect(launch.env).not.toHaveProperty("TMUX");
     expect(launch).not.toHaveProperty("permission");

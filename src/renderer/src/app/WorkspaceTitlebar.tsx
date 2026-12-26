@@ -6,11 +6,11 @@ import type {
   TerminalSplitDirection,
   TerminalSplitLayout,
 } from "../../../shared/contracts";
+import { getRuntimePathBasename } from "../../../shared/orca/file-access/cross-platform-path";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
-import { sessionAgent } from "../session/projects";
-import { AgentGlyph, CloseIcon, PlusIcon, SplitIcon, WorktreeBoardIcon } from "../shell/icons";
-import { leafIds } from "../terminal/split-layout";
+import { ChatModeIcon, EloBrandIcon, FloatingChatIcon, PanelRightIcon, SplitIcon, TerminalPromptIcon } from "../shell/icons";
 import type { AppCopyStrings, WorkspaceMode } from "./workspace-helpers";
+import "../shell/app-shell.css";
 
 export interface WorkspaceTitlebarProps {
   language: Language;
@@ -18,27 +18,44 @@ export interface WorkspaceTitlebarProps {
   showSidebarToggle: boolean;
   sidebarToggle?: ReactNode;
   voiceButton?: ReactNode;
-  terminalTabs: SessionRecord[];
   sessionsById: ReadonlyMap<string, SessionRecord>;
   sessionNames: ReadonlyMap<string, string>;
-  terminalLayouts: Record<string, TerminalSplitLayout>;
   selectedSessionId?: string;
   activeChatId?: string;
-  mode: WorkspaceMode;
   hostsById: ReadonlyMap<string, HostRecord>;
-  chatTabs: string[];
   structuredChats: readonly StructuredChatSummary[];
   boardShown: boolean;
   activeTerminalSessionId?: string;
   surfacePanelOpen: boolean;
-  onSelectSession(session: SessionRecord): void;
-  onCloseTab(tabId: string): void;
-  onOpenStructuredChat(chat: StructuredChatSummary): void;
-  onCloseChatTab(chatId: string): void;
-  onOpenNewSession(): void;
-  onToggleBoard(): void;
   onSplitTerminalPane(direction: TerminalSplitDirection): void;
   onToggleSurfacePanel(): void;
+  activeHostName?: string;
+  activeRepoName?: string;
+  activeBranch?: string;
+  diffStats?: { added: number; removed: number };
+  surfaceViewMode?: "chat" | "terminal";
+  canFlipSurface?: boolean;
+  flipBusy?: boolean;
+  onFlipSurface?(): void;
+  floatingChatOpen?: boolean;
+  onToggleFloatingChat?(): void;
+  splitActive?: boolean;
+
+  // Accepted while callers migrate from the tab strip.
+  terminalTabs?: SessionRecord[];
+  terminalLayouts?: Record<string, TerminalSplitLayout>;
+  mode?: WorkspaceMode;
+  chatTabs?: string[];
+  onSelectSession?(session: SessionRecord): void;
+  onCloseTab?(tabId: string): void;
+  onOpenStructuredChat?(chat: StructuredChatSummary): void;
+  onCloseChatTab?(chatId: string): void;
+  onOpenNewSession?(): void;
+  onToggleBoard?(): void;
+}
+
+function buttonClass(active?: boolean): string {
+  return `workspace__titlebar-button${active ? " workspace__titlebar-button--on" : ""}`;
 }
 
 export function WorkspaceTitlebar({
@@ -47,152 +64,106 @@ export function WorkspaceTitlebar({
   showSidebarToggle,
   sidebarToggle,
   voiceButton,
-  terminalTabs,
   sessionsById,
   sessionNames,
-  terminalLayouts,
   selectedSessionId,
   activeChatId,
-  mode,
   hostsById,
-  chatTabs,
   structuredChats,
   boardShown,
   activeTerminalSessionId,
   surfacePanelOpen,
-  onSelectSession,
-  onCloseTab,
-  onOpenStructuredChat,
-  onCloseChatTab,
-  onOpenNewSession,
-  onToggleBoard,
   onSplitTerminalPane,
   onToggleSurfacePanel,
+  activeHostName,
+  activeRepoName,
+  activeBranch,
+  diffStats,
+  surfaceViewMode,
+  canFlipSurface,
+  flipBusy,
+  onFlipSurface,
+  floatingChatOpen,
+  onToggleFloatingChat,
+  splitActive,
 }: WorkspaceTitlebarProps): React.JSX.Element {
+  const chat = activeChatId ? structuredChats.find((item) => item.id === activeChatId) : undefined;
+  const context = chat ?? (selectedSessionId ? sessionsById.get(selectedSessionId) : undefined);
+  const hostLabel = activeHostName ?? (context && hostsById.get(context.hostId)?.displayName);
+  const fallbackName = chat ? chat.title : selectedSessionId && sessionNames.get(selectedSessionId);
+  const repoLabel = activeRepoName ?? (context && (getRuntimePathBasename(context.cwd?.trim() ?? "") || fallbackName));
+  const separator = <span className="workspace-breadcrumb__sep" aria-hidden="true">/</span>;
+  const zh = language === "zh-CN";
+  const isChatView = surfaceViewMode ? surfaceViewMode === "chat" : Boolean(activeChatId);
+  const flipLabel = isChatView ? (zh ? "切到终端" : "Switch to terminal") : (zh ? "切回对话" : "Switch to chat");
+  const surfaceLabel = zh ? "右侧 Surface 工作台" : "Right Surface Workbench";
+
   return (
-    <header className="workspace__titlebar">
-      {showSidebarToggle ? sidebarToggle : null}
-      <div className="workspace__tabs" role="tablist" aria-label={t.tabs}>
-        {terminalTabs.map((tab) => {
-          const name = sessionNames.get(tab.id) ?? tab.remoteSessionId;
-          const layout = terminalLayouts[tab.id];
-          const paneIds = layout ? leafIds(layout.root) : [tab.id];
-          const waiting = paneIds.some((id) => sessionsById.get(id)?.runtimeState === "waiting");
-          const selected = tab.id === selectedSessionId && !activeChatId;
-          const hostName = hostsById.get(tab.hostId)?.displayName ?? tab.hostId;
-          return (
-            <div key={tab.id} className={`workspace-tab${selected ? " workspace-tab--active" : ""}`}>
-              <button
-                type="button"
-                role="tab"
-                className="workspace-tab__main"
-                aria-selected={selected}
-                title={`${name} · ${hostName}`}
-                onClick={() => onSelectSession(tab)}
-                onAuxClick={(event) => {
-                  if (event.button !== 1) return;
-                  event.preventDefault();
-                  onCloseTab(tab.id);
-                }}
-              >
-                <AgentGlyph agent={sessionAgent(tab)} />
-                <span className="workspace-tab__label">{name}</span>
-                {paneIds.length > 1 ? <span className="workspace-tab__split">+{paneIds.length - 1}</span> : null}
-                {waiting ? <span className="workspace-tab__waiting" role="img" aria-label={t.waitingTab} title={t.waitingTab} /> : null}
-              </button>
-              <button
-                type="button"
-                className="workspace-tab__close"
-                aria-label={`${t.closeTab}: ${name}`}
-                title={t.closeTab}
-                onClick={() => onCloseTab(tab.id)}
-              >
-                <CloseIcon size={11} />
-              </button>
-            </div>
-          );
-        })}
-        {chatTabs.map((chatId) => {
-          const chat = structuredChats.find((candidate) => candidate.id === chatId);
-          if (!chat) return null;
-          const selected = chatId === activeChatId && mode === "terminal";
-          const hostName = hostsById.get(chat.hostId)?.displayName ?? "";
-          return (
-            <div key={`chat:${chatId}`} className={`workspace-tab${selected ? " workspace-tab--active" : ""}`}>
-              <button
-                type="button"
-                role="tab"
-                className="workspace-tab__main"
-                aria-selected={selected}
-                title={`${chat.title} · ${hostName}`}
-                onClick={() => onOpenStructuredChat(chat)}
-                onAuxClick={(event) => {
-                  if (event.button !== 1) return;
-                  event.preventDefault();
-                  onCloseChatTab(chatId);
-                }}
-              >
-                <AgentGlyph agent={chat.agent} />
-                <span className="workspace-tab__label">{chat.title}</span>
-                {chat.status === "waiting" ? <span className="workspace-tab__waiting" role="img" aria-label={t.waitingTab} title={t.waitingTab} /> : null}
-              </button>
-              <button
-                type="button"
-                className="workspace-tab__close"
-                aria-label={`${t.closeTab}: ${chat.title}`}
-                title={t.closeTab}
-                onClick={() => onCloseChatTab(chatId)}
-              >
-                <CloseIcon size={11} />
-              </button>
-            </div>
-          );
-        })}
+    <header className="workspace__titlebar workspace__titlebar--v6">
+      <div className="workspace__titlebar-left">
+        {showSidebarToggle ? sidebarToggle : null}
+        <div className="workspace-breadcrumb">
+          {hostLabel ? <span className="workspace-breadcrumb__host" title={hostLabel}>{hostLabel}</span> : null}
+          {hostLabel && repoLabel ? separator : null}
+          {repoLabel ? <span className="workspace-breadcrumb__repo" title={repoLabel}>{repoLabel}</span> : null}
+          {(hostLabel || repoLabel) && activeBranch ? separator : null}
+          {activeBranch ? <span className="workspace-breadcrumb__branch" title={activeBranch}>⎇ {activeBranch}</span> : null}
+          {!hostLabel && !repoLabel && !activeBranch ? (
+            <span className="workspace-breadcrumb__placeholder">
+              <EloBrandIcon size={16} />
+              <span>ELO</span>
+            </span>
+          ) : null}
+          {diffStats && (diffStats.added > 0 || diffStats.removed > 0) ? (
+            <span className="workspace-breadcrumb__diff">+{diffStats.added} / -{diffStats.removed}</span>
+          ) : null}
+        </div>
       </div>
-      <button
-        type="button"
-        className="workspace__titlebar-button"
-        aria-label={t.newSession}
-        title={t.newSession}
-        onClick={onOpenNewSession}
-      >
-        <PlusIcon size={15} />
-      </button>
-      <span className="workspace__titlebar-spacer" />
-      <button
-        type="button"
-        className={`workspace__titlebar-button${boardShown ? " workspace__titlebar-button--on" : ""}`}
-        aria-label={t.workspaceBoard}
-        aria-pressed={boardShown}
-        title={`${t.workspaceBoard}（⇧⌘B）`}
-        onClick={onToggleBoard}
-      >
-        <WorktreeBoardIcon size={16} />
-      </button>
-      <button
-        type="button"
-        className="workspace__titlebar-button"
-        aria-label={t.splitRight}
-        title={t.splitRight}
-        disabled={!activeTerminalSessionId}
-        onClick={() => onSplitTerminalPane("vertical")}
-      >
-        <SplitIcon size={16} />
-      </button>
-      {!boardShown ? voiceButton : null}
-      <button
-        type="button"
-        className={`workspace__titlebar-button${surfacePanelOpen ? " workspace__titlebar-button--on" : ""}`}
-        aria-label={language === "zh-CN" ? "右侧 Surface 工作台 (Code / Browser / Files / MD)" : "Right Surface Workbench (Code / Browser / Files / MD)"}
-        aria-pressed={surfacePanelOpen}
-        title={language === "zh-CN" ? "右侧工作台" : "Right workbench"}
-        onClick={onToggleSurfacePanel}
-      >
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <polyline points="16 18 22 12 16 6" />
-          <polyline points="8 6 2 12 8 18" />
-        </svg>
-      </button>
+      <div className="workspace__titlebar-actions">
+        <button
+          type="button"
+          className="workspace__titlebar-button"
+          aria-label={flipLabel}
+          title={`${flipLabel} (⇧⌘J)`}
+          disabled={!onFlipSurface || canFlipSurface === false || flipBusy}
+          aria-busy={flipBusy || undefined}
+          onClick={() => onFlipSurface?.()}
+        >
+          {isChatView ? <TerminalPromptIcon size={15} /> : <ChatModeIcon size={15} />}
+        </button>
+        <button
+          type="button"
+          className={buttonClass(floatingChatOpen)}
+          aria-pressed={Boolean(floatingChatOpen)}
+          aria-label="Chat"
+          title="Chat (⌘;)"
+          onClick={() => onToggleFloatingChat?.()}
+        >
+          <FloatingChatIcon size={15} />
+        </button>
+        <button
+          type="button"
+          className={buttonClass(splitActive)}
+          data-testid="titlebar-split-right"
+          aria-label={t.splitRight}
+          title={t.splitRight.includes("⌘D") ? t.splitRight : `${t.splitRight} (⌘D)`}
+          disabled={!activeTerminalSessionId}
+          onClick={() => onSplitTerminalPane("vertical")}
+        >
+          <SplitIcon size={15} />
+        </button>
+        <button
+          type="button"
+          className={buttonClass(surfacePanelOpen)}
+          aria-pressed={surfacePanelOpen}
+          aria-label={surfaceLabel}
+          title={surfaceLabel}
+          onClick={onToggleSurfacePanel}
+        >
+          <PanelRightIcon size={16} />
+        </button>
+        {!boardShown && voiceButton ? voiceButton : null}
+      </div>
     </header>
   );
 }

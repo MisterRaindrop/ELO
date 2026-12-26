@@ -9,6 +9,7 @@ import { remotePathPreamble } from "../remote-environment";
 import type { RemoteCommandRunner } from "../remote";
 import { MOSHI_ANTIGRAVITY_HOOK_KEY, addMoshiHooks, installedEvents, removeMoshiHooks, untrustedCodexEvents } from "./hook-config";
 import { HOOK_RELATIVE_PATH, HOOK_SCRIPT, HOOK_SCRIPT_VERSION, HOOK_STATE_RELATIVE_DIR, hookEvents, type HookAgent } from "./hook-script";
+import { MOSHI_HOME_RELATIVE } from "../../shared/moshi-paths";
 import { CODEX_HASH_LOOKUP_SCRIPT, TRUST_EDIT_SCRIPT, codexHookEntries, codexLookupEntries } from "./codex-hook-trust";
 
 const BEGIN = "__MOSHI_HOOK_PROBE_BEGIN__";
@@ -57,7 +58,7 @@ cat > "$HOME/$1.tmp" && chmod 700 "$HOME/$1.tmp" && mv -f "$HOME/$1.tmp" "$HOME/
 const REMOVE_SCRIPT_SCRIPT = String.raw`
 rm -f "$HOME/${HOOK_RELATIVE_PATH}"
 rm -rf "$HOME/${HOOK_STATE_RELATIVE_DIR}"
-rmdir "$HOME/.moshi/hooks" "$HOME/.moshi" 2>/dev/null
+rmdir "$HOME/${MOSHI_HOME_RELATIVE.hooks}" "$HOME/${MOSHI_HOME_RELATIVE.root}" 2>/dev/null
 exit 0
 `;
 

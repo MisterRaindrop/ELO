@@ -9,6 +9,8 @@
 // worktree-shared-directories.ts). Moshi keeps its sidebar: worktrees appear inside a machine's
 // directory folders, and the per-repository settings are Moshi's own, never read from orca.yaml.
 
+import { MOSHI_HOME_RELATIVE } from "./moshi-paths";
+
 /** The window's only: they run git on hosts (never in the phone's registry). */
 export const worktreeChannels = {
   /** A host's worktrees for the sidebar: WorktreeOverviewInput → WorktreeOverview. */
@@ -290,7 +292,7 @@ export function summarizeInitialPrompt(prompt?: string, fallback?: string): stri
 }
 
 /** Where the new-session page puts the worktrees it makes, on every host. */
-export const MOSHI_WORKTREE_ROOT = "~/.moshi/worktrees";
+export const MOSHI_WORKTREE_ROOT = `~/${MOSHI_HOME_RELATIVE.worktrees}`;
 /** A branch derived from a task name starts with this, like the default `moshi/<id>`. */
 export const WORKTREE_BRANCH_PREFIX = "moshi/";
 

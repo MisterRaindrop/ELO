@@ -68,7 +68,14 @@ function globMatches(file, pattern) {
   return file === pattern;
 }
 
-export function classifySeverity({ file, title, sourceFile }, rules = loadSeverityRules()) {
+function isRedline({ title, testName, error }) {
+  const marker = /\b(?:duplicate[ _-]+approvals?|stale[ _-]+approvals?|silent[ _-]+resend|data[ _-]+loss)\b|重复审批|旧审批错发新终端|静默重发|数据丢失/i;
+  return /^\[REDLINE\]/i.test(title) || [title, testName, error].some((text) => text && marker.test(text));
+}
+
+export function classifySeverity(test, rules = loadSeverityRules()) {
+  if (isRedline(test)) return "P0";
+  const { file, title, sourceFile } = test;
   for (const [prefix, severity] of Object.entries(rules.titles)) {
     if (title?.startsWith(prefix)) return severity;
   }
@@ -156,14 +163,18 @@ export function triageReport({
   const failures = [];
   for (const [key, test] of readTestCases(report, root)) {
     if (test.status !== "failed") continue;
+    const redline = isRedline(test);
     const severity = classifySeverity(test, rules);
     const evidence = attempts.map((run) => run.get(key));
+    const observed = evidence.filter((run) => ["passed", "failed"].includes(run?.status)).length;
     const matched = evidence.filter((run) => run?.status === "failed" && run.errorHead === test.errorHead).length;
     const failed = evidence.filter((run) => run?.status === "failed").length;
-    const complete = evidence.length === 3 && evidence.every((run) => ["passed", "failed"].includes(run?.status));
+    const hitRate = observed ? `${matched}/${observed}` : "1/1";
+    const complete = evidence.length === 3 && observed === 3;
     const baselineCase = baseline.get(key);
     const previous = baselineCase?.ambiguous ? undefined : baselineCase?.status;
     const passesOnLastGreen = previous === "passed" ? true : previous === "failed" ? false : null;
+    const attribution = previous === "passed" ? "regression" : previous === "failed" ? "preexisting" : "unknown";
     const records = [test, ...evidence, baselineCase];
     const types = records.map((record) => failureType(record?.error ?? "", rules));
     let classification = types.includes("infra") ? "infra" : types.find(Boolean);
@@ -173,18 +184,19 @@ export function triageReport({
       else if (!complete) classification = "unverified";
       else if (matched === 3) classification = "deterministic";
       else if (failed === 3) classification = "unstable_fingerprint";
+      else if (redline) classification = "intermittent_redline";
       else if (failed === 0) classification = "not_reproduced";
       else classification = "flaky";
     }
     const reason =
       classification !== "deterministic" ? classification :
-        passesOnLastGreen === false ? "preexisting" :
+        attribution === "preexisting" ? "preexisting" :
           !["P0", "P1"].includes(severity) ? severity :
-            passesOnLastGreen !== true ? "last_green_unverified" :
+            attribution !== "regression" ? "last_green_unverified" :
               !test.errorHead ? "missing_error_head" : null;
     const { file, testName, error, errorHead, sourceFile } = test;
     failures.push({
-      file, testName, severity, classification, passesOnLastGreen,
+      file, testName, severity, redline, hitRate, attribution, classification, passesOnLastGreen,
       fingerprint: failureFingerprint(file, testName, errorHead), error, errorHead, sourceFile,
       reruns: { attempted: attempts.length, failed, matched },
       autofix: reason ? `skipped:${reason}` : "eligible",
@@ -205,10 +217,13 @@ export function renderNightlyReport(report) {
     `- Last green ${markdownText(report.lastGreen ?? "unavailable")}`,
     `- Time zone ${markdownText(report.timezone ?? "default")}`,
     "",
-    "| Severity | Test | Classification | Last green passes | Autofix | Fingerprint |",
-    "| --- | --- | --- | --- | --- | --- |",
-    ...report.failures.map((failure) =>
-      `| ${[failure.severity, `${failure.file} / ${failure.testName}`, failure.classification, failure.passesOnLastGreen ?? "unknown", failure.autofix, failure.fingerprint].map(markdownText).join(" | ")} |`),
+    "| Severity | Hit rate | Attribution | Test | Classification | Last green passes | Autofix | Fingerprint |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ...report.failures.map((failure) => [
+      failure.redline ? `${failure.severity} REDLINE` : failure.severity,
+      failure.hitRate ?? "unknown", failure.attribution ?? "unknown", `${failure.file} / ${failure.testName}`,
+      failure.classification, failure.passesOnLastGreen ?? "unknown", failure.autofix, failure.fingerprint,
+    ]).map((row) => `| ${row.map(markdownText).join(" | ")} |`),
     ...report.failures.flatMap((failure) => ["", `### ${markdownText(failure.fingerprint)}`, "", markdownText(failure.errorHead)]),
     "",
   ].join("\n");

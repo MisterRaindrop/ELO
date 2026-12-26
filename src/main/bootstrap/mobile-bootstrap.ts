@@ -412,8 +412,15 @@ export function createDesktopVoice({
     actions: {
       boardId: "board", tasks: taskStore, stages: boardStageStore, snapshot: () => coordinator.getSnapshot(),
       reloadTasks: () => coordinator.reloadTasks(), bots: botRepository, executions: executionStore, supervisor, terminal: sessionBackends,
-      canAccessTarget: (_sessionId, target) => target.kind === "board" && target.id === "board"
-        || target.kind === "task" && coordinator.getSnapshot().tasks.some((task) => task.id === target.id),
+      canAccessTarget: (_sessionId, target) => {
+        if (target.kind === "board") return target.id === "board";
+        const snapshot = coordinator.getSnapshot();
+        if (target.kind === "task") return snapshot.tasks.some((task) => task.id === target.id);
+        if (target.kind === "session") return snapshot.hosts.some((entry) => entry.sessions.some((session) => session.id === target.id));
+        if (target.kind === "bot") return Boolean(botRepository.getConversation(target.id));
+        if (target.kind === "bot_question") return Boolean(executionStore.get(target.id));
+        return false;
+      },
     },
     isDeviceAuthorized: (id) => isDeviceAuthorized(id),
     gemini: { apiKey: readPluginModelSecret, env: dailyChatEnv, socketFactory: geminiSocket },

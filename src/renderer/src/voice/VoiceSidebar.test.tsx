@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -9,7 +10,7 @@ import { ipcChannels } from "../../../shared/contracts";
 import type { GeminiLiveEvent } from "../../../shared/gemini-live";
 import { defaultVoiceFeatureSettings, voiceActionChannels, voiceFeatureChannels, voiceGeminiChannels, voiceRuntimeChannels } from "../../../shared/voice-settings";
 import type { ActionProposal } from "../../../main/voice/action-broker";
-import { publishQwenRuntime } from "./voice-shared-state";
+import { publishQwenRuntime, subscribeVoiceSettings } from "./voice-shared-state";
 
 const clients = vi.hoisted(() => [] as Array<{
   connect: ReturnType<typeof vi.fn>;
@@ -212,18 +213,207 @@ function view(overrides: Partial<React.ComponentProps<typeof VoiceSidebar>> = {}
   />);
 }
 
+describe("VoiceSidebar companion controls", () => {
+  const key = "moshi-hub.local-voice.settings";
+  const saved = () => JSON.parse(localStorage.getItem(key)!);
+  const select = (name: string) => screen.getByRole<HTMLSelectElement>("combobox", { name });
+  const toggleSettings = () => fireEvent.click(screen.getByRole("button", { name: "语音设置" }));
+  const change = (name: string, value: string) => fireEvent.change(select(name), { target: { value } });
+  const options = (name: string) => Array.from(select(name).options, (option) => option.value);
+
+  function expectSingleProvider(excluded: RegExp): void {
+    const settings = select("通话引擎").closest<HTMLElement>(".local-voice-settings")!;
+    expect(settings.querySelectorAll(".local-voice-settings__scroll > section")).toHaveLength(1);
+    // The engine menu itself must still offer the other providers.
+    expect(within(settings).queryAllByText(excluded, { ignore: "option" })).toHaveLength(0);
+    expect(within(settings).queryByText("对话后端")).toBeNull();
+    expect(within(settings).queryByRole("combobox", { name: "选择后端" })).toBeNull();
+  }
+
+  it("defaults to Gemini Live, routes permission changes from the card and keeps Codex out of Gemini settings", async () => {
+    const onChange = vi.fn();
+    const onOpenVoiceSettings = vi.fn();
+    const { container } = view({ companion: true, approvalControl: { mode: "approve-each", onChange }, onOpenVoiceSettings });
+    await screen.findByRole("button", { name: "继续语音通话" });
+    const card = container.querySelector<HTMLElement>(".local-voice-composer--card")!;
+    expect(card.querySelector(".local-voice-composer__input-row input")).toHaveAttribute("placeholder", "输入消息，或开始语音通话…");
+    const footer = card.querySelector<HTMLElement>(".local-voice-composer__footer")!;
+    expect(footer.querySelector(".local-voice-composer__actions")).toContainElement(screen.getByRole("button", { name: "切换输入方式" }));
+    expect(within(footer).getAllByRole("combobox")).toEqual([select("跨会话权限模式"), select("语音引擎")]);
+    expect(footer.querySelector(".local-voice-composer__pill--permission")).toHaveAttribute("data-mode", "approve-each");
+    expect(options("跨会话权限模式")).toEqual(["approve-each", "read-only", "auto-low-risk", "full-auto"]);
+    expect(Array.from(select("跨会话权限模式").options).map((option) => option.textContent)).toEqual(["默认", "只读", "自动", "完全访问"]);
+    expect(screen.getByText("语音对话")).toBeVisible();
+    expect(screen.queryByText(/全局跨会话/)).toBeNull();
+    change("跨会话权限模式", "auto-low-risk");
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("auto-low-risk");
+    expect(select("语音引擎")).toHaveValue("gemini-live");
+    expect(options("语音引擎")).toEqual(["gemini-live", "subscription"]);
+    expect(screen.queryByRole("combobox", { name: /快捷切换/ })).toBeNull();
+
+    toggleSettings();
+    expect(select("通话引擎")).toHaveValue("gemini-live");
+    expect(options("通话引擎")).toEqual(["gemini-live", "subscription"]);
+    expectSingleProvider(/Codex|ChatGPT|思考深度|OpenAI|Claude|Ollama|语音输入|语音输出/);
+    expect(screen.getByText("gemini-4-live · Kore")).toBeVisible();
+    expect(screen.getByText(/Gemini API Key/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "在插件中配置 →" }));
+    expect(onOpenVoiceSettings).toHaveBeenCalledExactlyOnceWith();
+    fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
+    expect(saved()).toMatchObject({ voiceEngine: "local", backend: "codex", realtimeFrontend: "gemini-live" });
+    expect(invoke).not.toHaveBeenCalledWith(voiceChannels.config, expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith(voiceChannels.codexModels, expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith(voiceChannels.localSpeakerStatus);
+  });
+
+  it("loads Codex models in live view and immediately saves, publishes and uses the quick selections", async () => {
+    view({ companion: true, approvalControl: { mode: "read-only", onChange: vi.fn() } });
+    await screen.findByRole("button", { name: "继续语音通话" });
+    const published = vi.fn();
+    const unsubscribe = subscribeVoiceSettings(published);
+    try {
+      change("语音引擎", "subscription");
+      expect(saved()).toMatchObject({ voiceEngine: "subscription", backend: "codex" });
+      expect(saved()).not.toHaveProperty("realtimeFrontend");
+      expect(select("语音引擎")).toHaveDisplayValue("Codex");
+      expect(select("跨会话权限模式")).toHaveValue("read-only");
+      expect(select("快捷切换 Codex 模型")).toHaveDisplayValue("跟随默认");
+      await waitFor(() => expect(options("快捷切换 Codex 模型")).toEqual(["", "gpt-6-sol", "gpt-6-luna"]));
+      expect(invoke).toHaveBeenCalledWith(voiceChannels.codexModels, { id: work.id });
+      change("快捷切换思考深度", "ultra");
+      expect(saved().reasoningEffort).toBe("ultra");
+      change("快捷切换 Codex 模型", "gpt-6-luna");
+      expect(saved()).toMatchObject({ codexModel: "gpt-6-luna", reasoningEffort: "auto" });
+      expect(options("快捷切换思考深度")).toEqual(["auto", "low", "medium", "high"]);
+      change("快捷切换思考深度", "high");
+      expect(saved().reasoningEffort).toBe("high");
+      expect(published).toHaveBeenCalledTimes(4);
+      expect(published).toHaveBeenLastCalledWith(expect.objectContaining({ settings: expect.objectContaining(saved()) }));
+    } finally {
+      unsubscribe();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "继续语音通话" }));
+    await waitFor(() => expect(subscriptionClients[0]?.start).toHaveBeenCalledWith(work.id, expect.any(Array),
+      "subscription", expect.objectContaining({ codexModel: "gpt-6-luna", reasoningEffort: "high" })));
+    expect(liveKitClients[0].start).not.toHaveBeenCalled();
+    change("语音引擎", "gemini-live");
+    expect(saved()).toMatchObject({ voiceEngine: "local", realtimeFrontend: "gemini-live" });
+    expect(screen.queryByRole("combobox", { name: /快捷切换/ })).toBeNull();
+    expect(subscriptionClients[0].stop).not.toHaveBeenCalled();
+    toggleSettings();
+    expectSingleProvider(/Codex|ChatGPT|思考深度/);
+  });
+
+  it("switches a legacy mixed Gemini preference to one unified Codex settings card and back", async () => {
+    localStorage.setItem(key, JSON.stringify({ voiceEngine: "subscription", realtimeFrontend: "gemini-live", backend: "codex" }));
+    view({ companion: true, approvalControl: { mode: "full-auto", onChange: vi.fn() } });
+    await screen.findByRole("button", { name: "继续语音通话" });
+    toggleSettings();
+    expectSingleProvider(/Codex|ChatGPT|思考深度/);
+    change("通话引擎", "subscription");
+    expect(await screen.findByText(/ChatGPT 已登录/)).toBeVisible();
+    expectSingleProvider(/Gemini|OpenAI|Claude|Ollama|语音输入|语音输出/);
+    expect(select("Codex 音色")).toBeEnabled();
+    expect(screen.getByRole("button", { name: "试听音色" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "刷新状态" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "刷新模型列表" })).toBeEnabled();
+    expect(options("Codex 模型")).toContain("gpt-6-luna");
+    expect(options("思考深度")).toContain("ultra");
+    fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
+    toggleSettings();
+    expect(select("跨会话权限模式")).toHaveValue("full-auto");
+    expect(select("语音引擎")).toHaveValue("subscription");
+    expect(select("快捷切换 Codex 模型")).toBeVisible();
+    expect(select("快捷切换思考深度")).toBeVisible();
+    toggleSettings();
+    change("通话引擎", "gemini-live");
+    expectSingleProvider(/Codex|ChatGPT|思考深度/);
+    fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
+    expect(saved()).toMatchObject({ voiceEngine: "local", realtimeFrontend: "gemini-live" });
+  });
+
+  it("keeps a disabled saved Gemini selection without falling through to a different call engine", async () => {
+    localStorage.setItem(key, JSON.stringify({ voiceEngine: "subscription", realtimeFrontend: "gemini-live" }));
+    const fallback = invoke.getMockImplementation() as (channel: string, payload?: unknown) => Promise<unknown>;
+    invoke.mockImplementation((channel, payload) => channel === voiceFeatureChannels.get
+      ? Promise.resolve({ ...defaultVoiceFeatureSettings, geminiLiveEnabled: false })
+      : fallback(channel, payload));
+    view({ companion: true });
+    fireEvent.click(await screen.findByRole("button", { name: "继续语音通话" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Gemini Live 已关闭");
+    expect(select("语音引擎")).toHaveValue("gemini-live");
+    expect(liveKitClients[0].start).not.toHaveBeenCalled();
+    expect(subscriptionClients).toHaveLength(0);
+    change("语音引擎", "subscription");
+    expect(options("语音引擎")).toEqual(["subscription"]);
+    await waitFor(() => expect(select("快捷切换思考深度")).toBeEnabled());
+  });
+
+  it("repairs an unsupported saved effort and keeps unsaved model edits separate from quick changes", async () => {
+    localStorage.setItem(key, JSON.stringify({ voiceEngine: "subscription", codexModel: "gpt-6-luna", reasoningEffort: "ultra" }));
+    view({ companion: true });
+    await waitFor(() => expect(saved().reasoningEffort).toBe("auto"));
+    expect(select("快捷切换思考深度")).toHaveValue("auto");
+    toggleSettings();
+    change("Codex 模型", "gpt-6-sol");
+    toggleSettings();
+    expect(select("快捷切换 Codex 模型")).toHaveValue("gpt-6-luna");
+    change("快捷切换思考深度", "high");
+    expect(saved()).toMatchObject({ codexModel: "gpt-6-luna", reasoningEffort: "high" });
+    toggleSettings();
+    expect(select("Codex 模型")).toHaveValue("gpt-6-sol");
+    expect(select("思考深度")).toHaveValue("high");
+    await screen.findByText(/ChatGPT 已登录/);
+  });
+
+  it("adds only the permission pill when a regular sidebar receives approvalControl", async () => {
+    const { container } = view({ approvalControl: { mode: "read-only", onChange: vi.fn() } });
+    await ready(false);
+    const card = container.querySelector<HTMLElement>(".local-voice-composer--card")!;
+    expect(within(card).getAllByRole("combobox")).toEqual([select("跨会话权限模式")]);
+    toggleSettings();
+    expect(options("通话引擎")).toEqual(["gemini-live", "openai-api", "subscription", "local"]);
+  });
+
+  it.each(["local", "openai-api"])("keeps a saved %s available only until the companion switches providers", async (engine) => {
+    localStorage.setItem(key, JSON.stringify({ voiceEngine: "local", realtimeFrontend: engine === "local" ? undefined : engine, backend: "codex" }));
+    view({ companion: true });
+    await screen.findByRole("button", { name: "继续语音通话" });
+    expect(select("语音引擎")).toHaveValue(engine);
+    expect(screen.queryByRole("combobox", { name: /快捷切换/ })).toBeNull();
+    toggleSettings();
+    expect(select("通话引擎")).toHaveValue(engine);
+    if (engine === "openai-api") {
+      expectSingleProvider(/Gemini|Codex|ChatGPT|Ollama|Claude/);
+      expect(screen.getByLabelText("OpenAI API Key")).toBeVisible();
+      expect(screen.getByRole("button", { name: "保存 Key" })).toBeDisabled();
+      expect(select("思考深度")).toBeEnabled();
+      expect(invoke).not.toHaveBeenCalledWith(voiceChannels.codexModels, expect.anything());
+    } else {
+      expect(select("选择后端")).toHaveValue("codex");
+      expect(select("角色音色")).toBeVisible();
+    }
+    toggleSettings();
+    change("语音引擎", "gemini-live");
+    expect(options("语音引擎")).toEqual(["gemini-live", "subscription"]);
+    toggleSettings();
+    expect(options("通话引擎")).toEqual(["gemini-live", "subscription"]);
+  });
+});
+
 describe("VoiceSidebar realtime extensions", () => {
   it("shows Gemini Live only after the feature switch is enabled", async () => {
     const fallback = invoke.getMockImplementation() as (channel: string, payload?: unknown) => Promise<unknown>;
+    const disabledGemini = { ...defaultVoiceFeatureSettings, geminiLiveEnabled: false };
     invoke.mockImplementation(async (channel, payload) => {
-      if (channel === voiceFeatureChannels.get) return defaultVoiceFeatureSettings;
-      if (channel === voiceFeatureChannels.set) return { ...defaultVoiceFeatureSettings, ...payload };
+      if (channel === voiceFeatureChannels.get) return disabledGemini;
+      if (channel === voiceFeatureChannels.set) return { ...disabledGemini, ...payload };
       return fallback(channel, payload);
     });
     view();
     await ready(false);
     fireEvent.click(screen.getByRole("button", { name: "语音设置" }));
-    expect(screen.queryByRole("option", { name: "Gemini Live" })).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("option", { name: "Gemini Live" })).toBeNull());
     await act(async () => { await updateVoiceFeatureSettings({ geminiLiveEnabled: true }); });
     expect(await screen.findByRole("option", { name: "Gemini Live" })).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith(voiceFeatureChannels.set, { geminiLiveEnabled: true });
@@ -232,7 +422,7 @@ describe("VoiceSidebar realtime extensions", () => {
   it("keeps call settings and links to the plugin for permissions and runtime management", async () => {
     const fallback = invoke.getMockImplementation() as (channel: string, payload?: unknown) => Promise<unknown>;
     invoke.mockImplementation(async (channel, payload) => channel === voiceFeatureChannels.get
-      ? { ...defaultVoiceFeatureSettings, geminiLiveEnabled: true, writeActionsEnabled: true }
+      ? { ...defaultVoiceFeatureSettings, geminiLiveEnabled: true, crossSessionReadEnabled: false, writeActionsEnabled: true }
       : fallback(channel, payload));
     const onOpenVoiceSettings = vi.fn();
     view({ onOpenVoiceSettings });
@@ -319,7 +509,7 @@ describe("VoiceSidebar realtime extensions", () => {
     expect(screen.getByText("实时转写")).toBeTruthy();
   });
 
-  it("lists and updates pending approvals, and submits each decision once", async () => {
+  it("lists pending tasks in approve-each mode and submits each decision once", async () => {
     const proposal: ActionProposal = {
       id: "proposal-1", sessionId: work.id, action: "create_task",
       target: { kind: "board", id: "board" }, targetDisplayName: "项目任务板",
@@ -334,6 +524,7 @@ describe("VoiceSidebar realtime extensions", () => {
     let pending = [proposal, { ...proposal, sessionId: "other", params: { title: "其他讨论任务" } }];
     const fallback = invoke.getMockImplementation() as (channel: string, payload?: unknown) => Promise<unknown>;
     invoke.mockImplementation(async (channel, payload) => {
+      if (channel === voiceFeatureChannels.get) return { ...defaultVoiceFeatureSettings, actionApprovalMode: "approve-each" };
       if (channel === voiceActionChannels.listProposals) return pending;
       if (channel === voiceActionChannels.approve || channel === voiceActionChannels.decline) {
         pending = pending.filter((item) => item.id !== payload.proposalId);
@@ -1439,7 +1630,7 @@ describe("VoiceSidebar", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "输入文字参与讨论" }), { target: { value: "模型是谁？" } });
     fireEvent.click(screen.getByRole("button", { name: "发送文字" }));
     await screen.findByText(answer);
-    expect(screen.getByText(label)).toBeTruthy();
+    expect(within(screen.getByRole("log")).getByText(label)).toBeTruthy();
     expect(screen.queryByText("本地助手")).toBeNull();
   });
 

@@ -15,6 +15,7 @@ const host: HostSnapshot = {
   sessions: [
     { id: "s1", provider: "tmux", hostId: "host-1", remoteSessionId: "1", displayName: "api", cwd: "/srv/app", runtimeState: "ready" },
     { id: "s2", provider: "tmux", hostId: "host-1", remoteSessionId: "2", displayName: "worker", cwd: "/srv/app", runtimeState: "ready" },
+    { id: "s3", provider: "tmux", hostId: "host-1", remoteSessionId: "3", displayName: "build", cwd: "/srv/tools", runtimeState: "ready" },
   ],
 };
 
@@ -29,35 +30,54 @@ afterEach(() => {
 function hub(overrides: Partial<SessionHubProps> = {}): React.JSX.Element {
   return (
     <SessionHub
-      hosts={[host]} language="zh-CN" onSelectSession={vi.fn()} onMoveHost={vi.fn()} onDeleteSession={vi.fn()}
+      hosts={[host]} language="zh-CN" appMode="work" onSelectSession={vi.fn()} onMoveHost={vi.fn()} onDeleteSession={vi.fn()}
       onMoveSession={vi.fn()} onSyncHost={vi.fn()} onConnectHost={vi.fn()} onNewSession={vi.fn()}
-      onSearch={vi.fn()} onOpenTasks={vi.fn()} onOpenAutomation={vi.fn()} onOpenPhone={vi.fn()} onOpenSettings={vi.fn()} onToggleBoard={vi.fn()}
-      projects={{ directories: [], expanded: ["host:host-1"] }} onProjectsChange={vi.fn()} {...overrides}
+      onSearch={vi.fn()} onOpenSettings={vi.fn()} {...overrides}
     />
   );
 }
 
+function openDirectoryMenu() {
+  const toggle = screen.getByRole("button", { name: "app ☁ dev" });
+  fireEvent.contextMenu(toggle.closest(".flat-project-group__header")!);
+  return within(screen.getByRole("menu", { name: "目录操作" }));
+}
+
+function openSessionMenu() {
+  const row = screen.getByRole("button", { name: "api" });
+  expect(row).toHaveClass("flat-project-row");
+  fireEvent.contextMenu(row);
+  return within(screen.getByRole("menu", { name: "会话操作" }));
+}
+
 describe("SessionHub 交给 Bot…", () => {
-  it("hands a machine folder's sessions to a Bot from its menu", () => {
+  it("hands over only the clicked project's sessions, excluding other directories on the host", () => {
     const onHandToBot = vi.fn();
     render(hub({ onHandToBot }));
-    fireEvent.click(screen.getByRole("button", { name: "文件夹操作: dev" }));
-    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "交给 Bot…" }));
-    expect(onHandToBot).toHaveBeenCalledWith({ label: "dev", sessions: host.sessions });
+    fireEvent.click(openDirectoryMenu().getByRole("menuitem", { name: "交给 Bot…" }));
+    expect(onHandToBot).toHaveBeenCalledExactlyOnceWith({ label: "app", sessions: [host.sessions[0], host.sessions[1]] });
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("hands over all of the host's sessions through the linked machine menu", () => {
+    const onHandToBot = vi.fn();
+    render(hub({ onHandToBot }));
+    fireEvent.click(openDirectoryMenu().getByRole("menuitem", { name: "文件夹操作 · dev →" }));
+    const machine = screen.getByRole("menu", { name: "文件夹操作" });
+    fireEvent.click(within(machine).getByRole("menuitem", { name: "交给 Bot…" }));
+    expect(onHandToBot).toHaveBeenCalledExactlyOnceWith({ label: "dev", sessions: host.sessions });
   });
 
   it("hands one session from its row's menu", () => {
     const onHandToBot = vi.fn();
     render(hub({ onHandToBot }));
-    const row = screen.getAllByText("api").find((element) => element.closest("[data-session-id], .sidebar-session"));
-    fireEvent.contextMenu(row!);
-    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "交给 Bot…" }));
-    expect(onHandToBot).toHaveBeenCalledWith({ label: "api", sessions: [host.sessions[0]] });
+    fireEvent.click(openSessionMenu().getByRole("menuitem", { name: "交给 Bot…" }));
+    expect(onHandToBot).toHaveBeenCalledExactlyOnceWith({ label: "api", sessions: [host.sessions[0]] });
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 
-  it("leaves it out where the app offers no hand-over", () => {
+  it.each([openDirectoryMenu, openSessionMenu])("omits the action without a hand-over callback in %s", (openMenu) => {
     render(hub());
-    fireEvent.click(screen.getByRole("button", { name: "文件夹操作: dev" }));
-    expect(within(screen.getByRole("menu")).queryByRole("menuitem", { name: "交给 Bot…" })).toBeNull();
+    expect(openMenu().queryByRole("menuitem", { name: "交给 Bot…" })).toBeNull();
   });
 });

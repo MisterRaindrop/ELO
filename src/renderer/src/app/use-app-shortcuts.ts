@@ -22,6 +22,8 @@ export interface UseAppShortcutsOptions {
   openNewDailyChat(): void;
   requestRuntimeCenter(toggle?: boolean): void;
   togglePalette(): void;
+  onSwitchMode?(mode: "chat" | "work"): void;
+  onToggleFloatingChat?(): void;
 }
 
 const ARROW_DIRECTIONS: Record<string, PaneDirection> = {
@@ -40,6 +42,10 @@ export type PaneShortcutCommand =
 
 function isMonacoEditorElement(value: EventTarget | null): boolean {
   return value instanceof Element && Boolean(value.closest(".monaco-editor, .monaco-editor .inputarea, textarea.inputarea"));
+}
+
+function hasBlockingModal(): boolean {
+  return [...document.querySelectorAll("[aria-modal='true'], .dialog-backdrop, .command-palette-backdrop")].some(shownOnScreen);
 }
 
 /** Whether the global command-palette chord may handle this key event. */
@@ -84,6 +90,8 @@ export function useAppShortcuts({
   openNewDailyChat,
   requestRuntimeCenter,
   togglePalette,
+  onSwitchMode,
+  onToggleFloatingChat,
 }: UseAppShortcutsOptions): void {
   const paneActionsRef = useRef(paneActions);
   paneActionsRef.current = paneActions;
@@ -128,6 +136,30 @@ export function useAppShortcuts({
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
+
+  // ⌘1 / ⌘2 switch modes. ⌘; (or Ctrl+;) and ⌥Space toggle floating chat.
+  useEffect(() => {
+    if (!onSwitchMode && !onToggleFloatingChat) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.repeat || event.isComposing || event.shiftKey || event.defaultPrevented) return;
+      const { metaKey, ctrlKey, altKey, code, key } = event;
+      const commandOnly = metaKey && !ctrlKey && !altKey;
+      const semicolon = (metaKey || ctrlKey) && !altKey && (code === "Semicolon" || key === ";");
+      const optionSpace = altKey && !metaKey && !ctrlKey && code === "Space";
+
+      let action: (() => void) | undefined;
+      if (onSwitchMode && commandOnly && (code === "Digit1" || key === "1")) action = () => onSwitchMode("chat");
+      else if (onSwitchMode && commandOnly && (code === "Digit2" || key === "2")) action = () => onSwitchMode("work");
+      else if (semicolon || optionSpace) action = onToggleFloatingChat;
+      if (!action || hasBlockingModal()) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      action();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [onSwitchMode, onToggleFloatingChat]);
 
   // ⇧⌘B toggles the Workspace Board from anywhere except modal dialogs.
   useEffect(() => {
@@ -185,7 +217,7 @@ export function useAppShortcuts({
       if (key === "n") {
         if (event.repeat || event.defaultPrevented
           || document.activeElement?.closest(".xterm, .workspace__content--terminal")
-          || [...document.querySelectorAll("[aria-modal='true'], .dialog-backdrop, .command-palette-backdrop")].some(shownOnScreen)) return;
+          || hasBlockingModal()) return;
         event.preventDefault();
         event.stopPropagation();
         openNewDailyChat();

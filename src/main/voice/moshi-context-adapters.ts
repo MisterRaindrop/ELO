@@ -1,5 +1,6 @@
 import type { AppSnapshot, HostRecord, Language, SessionRecord } from "../../shared/contracts";
 import type { VoiceDiscussion } from "../../shared/voice";
+import type { VoiceCompanionFocus } from "../../shared/voice-companion";
 import type { DailyChatService } from "../daily-chat/daily-chat-service";
 import { MoshiLookup, type MoshiLookupOptions } from "../mcp/MoshiLookup";
 import type { ContextCandidate, ContextPage, ContextReader, ContextScope } from "./context-broker";
@@ -15,6 +16,8 @@ export interface MoshiContextAdapterOptions extends MoshiLookupOptions {
   /** Read the saved discussion by exact ID without refreshing its terminal or persisting changes. */
   discussion(id: string): (VoiceDiscussion & { projectId?: string }) | undefined | Promise<(VoiceDiscussion & { projectId?: string }) | undefined>;
   dailyChat: Pick<DailyChatService, "list" | "snapshot">;
+  /** Optional live snapshot of what the user is currently viewing in ELO. */
+  activeFocus?: () => VoiceCompanionFocus | undefined;
 }
 
 const scopes = ["discussion", "project", "workspace"] as const;
@@ -161,6 +164,28 @@ export function createMoshiContextReaders(options: MoshiContextAdapterOptions): 
     return {
       source, scopes,
       queries: {
+        current_workspace_context: (_, { scope, limit }) => {
+          if (scope.kind !== "workspace" || source !== "sessions") return [];
+          const list = sessions(options.snapshot()).slice(0, Math.min(limit, 12));
+          if (!list.length) return [];
+          return [{
+            id: "sessions-overview",
+            read: () => {
+              const english = options.snapshot().language === "en";
+              const lines = list.map(({ host, session }) => {
+                const name = session.displayName || session.remoteSessionId || session.id;
+                const agent = session.agentType || session.provider;
+                const state = session.runtimeState ?? "unknown";
+                const cwd = session.cwd ? ` · ${session.cwd}` : "";
+                return `[session:${session.id}] ${name} (${host.displayName} / ${agent} / ${state}${cwd})`;
+              });
+              return {
+                text: `${english ? "Active sessions:" : "当前活跃会话："}\n${lines.join("\n")}`,
+                capturedAt: new Date().toISOString(),
+              };
+            },
+          }];
+        },
         search_moshi_context: ({ query }, { scope, limit }) => sessions(options.snapshot())
           .filter(({ host, session }) => scoped(options.ownership(source, session.id) ?? {}, scope)
             && matches(query, session.id, session.displayName, session.agentType, session.cwd, host.displayName))
@@ -185,6 +210,32 @@ export function createMoshiContextReaders(options: MoshiContextAdapterOptions): 
 
   return [
     {
+      source: "active-focus", scopes: ["discussion", "workspace"],
+      queries: {
+        current_workspace_context: (_, { scope }) => {
+          const focus = options.activeFocus?.();
+          if (!focus || focus.kind === "none") return [];
+          return [{
+            id: "active-focus",
+            ...(scope.kind === "discussion" ? { discussionId: scope.discussionId } : {}),
+            read: () => {
+              const english = options.snapshot().language === "en";
+              const lines = [
+                english ? `Current user focus: ${focus.kind}` : `用户当前焦点：${focus.kind}`,
+                focus.title && `${english ? "Title: " : "标题："}${focus.title}`,
+                focus.sessionId && `${english ? "Session ID: " : "会话 ID："}${focus.sessionId}${focus.sessionName ? ` (${focus.sessionName})` : ""}`,
+                focus.hostName && `${english ? "Host: " : "主机："}${focus.hostName}`,
+                focus.agent && `${english ? "Agent: " : "Agent："}${focus.agent}`,
+                focus.projectPath && `${english ? "Project: " : "项目目录："}${focus.projectPath}`,
+                focus.conversationId && `${english ? "Bot Conversation ID: " : "Bot 会话 ID："}${focus.conversationId}`,
+              ].filter(Boolean);
+              return { text: lines.join("\n"), capturedAt: focus.updatedAt };
+            },
+          }];
+        },
+      },
+    },
+    {
       source: "discussion", scopes: ["discussion"],
       queries: {
         current_workspace_context: (_, { scope }) => scope.kind === "discussion" ? currentDiscussion(scope.discussionId) : [],
@@ -195,6 +246,27 @@ export function createMoshiContextReaders(options: MoshiContextAdapterOptions): 
     {
       source: "tasks", scopes,
       queries: {
+        current_workspace_context: (_, { scope, limit }) => {
+          if (scope.kind !== "workspace") return [];
+          const openTasks = options.snapshot().tasks.filter((task) => !task.completed).slice(0, Math.min(limit, 8));
+          if (!openTasks.length) return [];
+          return [{
+            id: "tasks-summary",
+            read: () => {
+              const { language, stages } = options.snapshot();
+              const english = language === "en";
+              const lines = openTasks.map((task) => {
+                const stage = stages.find((item) => item.id === task.stage);
+                const stageName = english ? stage?.labelEn ?? task.stage : stage?.labelZh ?? task.stage;
+                return `[task:${task.id}] ${task.title} (${stageName} · ${task.priority})`;
+              });
+              return {
+                text: `${english ? "Open board tasks:" : "看板进行中任务："}\n${lines.join("\n")}`,
+                capturedAt: new Date().toISOString(),
+              };
+            },
+          }];
+        },
         tasks_overview: ({ taskIds }, { scope, limit }) => {
           const tasks = options.snapshot().tasks;
           return (taskIds ? tasks.filter(({ id }) => taskIds.includes(id))
@@ -212,6 +284,22 @@ export function createMoshiContextReaders(options: MoshiContextAdapterOptions): 
     {
       source: "bot", scopes,
       queries: {
+        current_workspace_context: (_, { scope, limit }) => {
+          if (scope.kind !== "workspace") return [];
+          const conversations = bots.snapshot().conversations.slice(0, Math.min(limit, 10));
+          if (!conversations.length) return [];
+          return [{
+            id: "bots-overview",
+            read: () => {
+              const english = options.snapshot().language === "en";
+              const lines = conversations.map((conv) => `[bot:${conv.id}] ${conv.name} (${conv.kind})`);
+              return {
+                text: `${english ? "Bot conversations:" : "Bot 会话列表："}\n${lines.join("\n")}`,
+                capturedAt: new Date().toISOString(),
+              };
+            },
+          }];
+        },
         async *search_moshi_context({ query }, { scope, signal, limit }) {
           if (scope.kind === "workspace") {
             const messages = bots.searchMessages(query, limit + 1);
@@ -257,6 +345,23 @@ export function createMoshiContextReaders(options: MoshiContextAdapterOptions): 
     {
       source: "executions", scopes,
       queries: {
+        current_workspace_context: (_, { scope, limit }) => {
+          if (scope.kind !== "workspace") return [];
+          const recent = store.list({ limit: Math.min(limit, 8) });
+          if (!recent.length) return [];
+          return [{
+            id: "executions-overview",
+            read: () => {
+              const english = options.snapshot().language === "en";
+              const lines = recent.map((exec) =>
+                `[execution:${exec.id}] ${exec.agent ?? "Agent"} · ${exec.state}${exec.question ? ` · Q: ${exec.question}` : ""}${exec.goal ? ` · ${exec.goal}` : ""}`);
+              return {
+                text: `${english ? "Recent Bot executions:" : "最近 Bot 执行记录："}\n${lines.join("\n")}`,
+                capturedAt: new Date().toISOString(),
+              };
+            },
+          }];
+        },
         search_moshi_context: ({ query }, { scope, limit }) => store.list({ limit: 200 })
           .filter((execution) => scoped(options.ownership("executions", execution.id) ?? {}, scope)
             && matches(query, execution.id, execution.goal, execution.state, execution.agent, execution.question, execution.lastReply))

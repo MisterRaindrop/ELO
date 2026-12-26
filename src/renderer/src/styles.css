@@ -61,20 +61,20 @@
   --mac-on-primary: #121214;
 
   /* Surfaces, from the back: side panels, the window, cards, sheets, menus. */
-  --mac-panel: #151517;
-  --mac-window: #1b1b1d;
-  --mac-sidebar: rgba(21, 21, 23, 0.88);
-  --mac-toolbar: rgba(27, 27, 29, 0.86);
-  --mac-card: #202023;
-  --mac-elevated: #2a2a2e;
-  --mac-menu: rgba(42, 42, 46, 0.96);
-  --mac-fill: rgba(255, 255, 255, 0.04);
+  --mac-panel: #111113;
+  --mac-window: #161618;
+  --mac-sidebar: rgba(17, 17, 19, 0.92);
+  --mac-toolbar: rgba(22, 22, 24, 0.88);
+  --mac-card: #1d1d20;
+  --mac-elevated: #26262a;
+  --mac-menu: rgba(34, 34, 39, 0.96);
+  --mac-fill: rgba(255, 255, 255, 0.045);
   --mac-control: rgba(255, 255, 255, 0.07);
-  --mac-control-hover: rgba(255, 255, 255, 0.11);
-  --mac-hover: rgba(255, 255, 255, 0.05);
-  --mac-selection: rgba(255, 255, 255, 0.09);
-  --mac-separator: rgba(255, 255, 255, 0.07);
-  --mac-separator-strong: rgba(255, 255, 255, 0.12);
+  --mac-control-hover: rgba(255, 255, 255, 0.115);
+  --mac-hover: rgba(255, 255, 255, 0.06);
+  --mac-selection: rgba(255, 255, 255, 0.105);
+  --mac-separator: rgba(255, 255, 255, 0.075);
+  --mac-separator-strong: rgba(255, 255, 255, 0.13);
   --mac-field-border: rgba(255, 255, 255, 0.12);
 
   /* Text. Tertiary keeps 4.5:1 on every surface, a selected row included, while fainter than secondary. */
@@ -147,27 +147,27 @@
   --mac-codex-soft: rgba(75, 95, 209, 0.1);
   --mac-shell: #6b6f78;
   --mac-shell-soft: rgba(0, 0, 0, 0.06);
-  --mac-primary: #18181b;
-  --mac-primary-hover: #2c2c31;
-  --mac-on-primary: #ffffff;
-  --mac-panel: #f5f5f6;
-  --mac-window: #ffffff;
-  --mac-sidebar: rgba(245, 245, 246, 0.9);
-  --mac-toolbar: rgba(255, 255, 255, 0.86);
+  --mac-primary: #141413;
+  --mac-primary-hover: #2c2b28;
+  --mac-on-primary: #fcfcfa;
+  --mac-panel: #f4f3ef;
+  --mac-window: #fcfcfa;
+  --mac-sidebar: rgba(244, 243, 239, 0.94);
+  --mac-toolbar: rgba(252, 252, 250, 0.88);
   --mac-card: #ffffff;
-  --mac-elevated: #ffffff;
+  --mac-elevated: #ebeae4;
   --mac-menu: rgba(255, 255, 255, 0.97);
-  --mac-fill: rgba(0, 0, 0, 0.04);
-  --mac-control: rgba(0, 0, 0, 0.055);
-  --mac-control-hover: rgba(0, 0, 0, 0.085);
-  --mac-hover: rgba(0, 0, 0, 0.045);
-  --mac-selection: rgba(0, 0, 0, 0.075);
-  --mac-separator: rgba(0, 0, 0, 0.08);
-  --mac-separator-strong: rgba(0, 0, 0, 0.13);
-  --mac-field-border: rgba(0, 0, 0, 0.13);
-  --mac-text: #121214;
-  --mac-secondary: rgba(60, 60, 67, 0.85);
-  --mac-tertiary: rgba(60, 60, 67, 0.75);
+  --mac-fill: rgba(20, 20, 19, 0.04);
+  --mac-control: rgba(20, 20, 19, 0.055);
+  --mac-control-hover: rgba(20, 20, 19, 0.09);
+  --mac-hover: rgba(20, 20, 19, 0.055);
+  --mac-selection: rgba(20, 20, 19, 0.09);
+  --mac-separator: rgba(20, 20, 19, 0.08);
+  --mac-separator-strong: rgba(20, 20, 19, 0.13);
+  --mac-field-border: rgba(20, 20, 19, 0.13);
+  --mac-text: #141413;
+  --mac-secondary: #3d3c38;
+  --mac-tertiary: #73726c;
   --mac-shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.05);
   --mac-shadow-popover: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 12px 32px rgba(0, 0, 0, 0.13);
   --mac-shadow-sheet: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 24px 70px rgba(0, 0, 0, 0.18);
@@ -338,14 +338,20 @@ time,
 }
 
 .hub-layout {
+  --status-bar-height: 0px;
   display: grid;
-  grid-template-columns: var(--sidebar-width, 290px) 1px minmax(0, 1fr);
-  /* The status bar runs across the window's bottom, under the sidebar and the main area. */
-  grid-template-rows: minmax(0, 1fr) 26px;
+  grid-template-columns: var(--sidebar-width, 284px) 1px minmax(0, 1fr);
+  /* Classic bottom status bar is off by default in v6; restored when opt-in class is set. */
+  grid-template-rows: minmax(0, 1fr);
   width: 100vw;
   height: 100vh;
   overflow: hidden;
   background: transparent;
+}
+
+.hub-layout--classic-status-bar {
+  --status-bar-height: 26px;
+  grid-template-rows: minmax(0, 1fr) 26px;
 }
 
 .hub-layout--sidebar-hidden {
@@ -361,7 +367,7 @@ time,
   display: flex;
   grid-row: 1;
   grid-column: 1;
-  width: var(--sidebar-width, 290px);
+  width: var(--sidebar-width, 284px);
   min-width: 0;
   height: 100%;
   min-height: 0;
@@ -370,14 +376,14 @@ time,
 }
 
 .hub-sidebar-shell .session-hub {
-  flex: 1 1 var(--sidebar-panel-width, 244px);
+  flex: 1 1 var(--sidebar-panel-width, 284px);
   min-width: 0;
 }
 
 .hub-layout--sidebar-hidden .hub-sidebar-shell {
   pointer-events: none;
   visibility: hidden;
-  transform: translateX(calc(-1 * var(--sidebar-width, 290px) - 1px));
+  transform: translateX(calc(-1 * var(--sidebar-width, 284px) - 1px));
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -476,7 +482,7 @@ time,
   height: 100%;
   min-width: 0;
   min-height: 0;
-  grid-template-rows: 42px minmax(0, 1fr);
+  grid-template-rows: var(--elo-topbar-height, 46px) minmax(0, 1fr);
   overflow: hidden;
   background: var(--mac-window);
 }
@@ -585,9 +591,10 @@ time,
 }
 
 .terminal-workspace {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   height: 100%;
-  grid-template-rows: 40px minmax(0, 1fr);
+  min-height: 0;
   background: var(--mac-window);
 }
 
@@ -596,7 +603,17 @@ time,
 }
 
 .terminal-workspace--active {
-  display: grid;
+  display: flex;
+}
+
+.terminal-workspace > header.pane-head {
+  height: 34px;
+  flex: 0 0 auto;
+}
+
+.terminal-workspace > :not(header):not(.terminal-error):not(.takeover-banner) {
+  flex: 1 1 0%;
+  min-height: 0;
 }
 
 /* A terminal's head: its name in bold, host and agent quiet, on the card colour above the screen. */

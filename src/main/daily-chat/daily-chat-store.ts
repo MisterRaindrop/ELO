@@ -3,7 +3,7 @@ import { constants, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, type FileHandle } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
-  DAILY_CHAT_STORE_MAX_RECORDS, isNativeDailyChatDriver, isValidDailyChatId,
+  DAILY_CHAT_STORE_MAX_RECORDS, isDailyChatPermission, isNativeDailyChatDriver, isValidDailyChatId,
   type DailyChatRecord, type DailyChatRecordUpdate, type DailyChatStoreContract,
   type DailyChatTranscriptEntry, type DailyChatTranscriptPage, type DailyChatTranscriptUserEntry,
 } from "../../shared/daily-chat";
@@ -460,6 +460,10 @@ export class DailyChatStore implements DailyChatStoreContract {
       if (this.tombstones.has(key)) {
         changed = true;
         continue;
+      }
+      if (record.permission !== undefined && !isDailyChatPermission(record.permission)) {
+        record.permission = "read-only";
+        changed = true;
       }
       if (record.scratchCwd !== undefined) {
         const scratch = isNativeDailyChatDriver(record.driver)

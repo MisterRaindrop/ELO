@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
@@ -12,7 +12,7 @@ import { ElectronPlaywrightDriver } from "../../harness/drivers/electron-playwri
 import { assertFirstScreen, assertHealthy, hostMoshiStamp } from "../../harness/oracle";
 
 const exec = promisify(execFile);
-const boardButton = 'button.workspace__titlebar-button[aria-label="工作区板"]';
+const boardButton = 'button.sidebar-nav-item:has-text("工作区看板")';
 
 interface SeedIds {
   botId: string;
@@ -38,6 +38,7 @@ async function prepareBotProfile(root: string, env: Record<string, string>, seed
 
   const userData = join(root, "userData");
   await mkdir(userData, { recursive: true });
+  await writeFile(join(userData, "language.json"), JSON.stringify({ language: "zh-CN" }));
   const core = new CoreDatabase(join(userData, "moshi-core.sqlite"));
   try {
     const bots = new BotRepository(core);
@@ -126,12 +127,10 @@ describe("Moshi Hub Bot & Schedule Electron GUI", () => {
       const page = driver.getPage();
       const root = driver.getIsolationRoot();
 
-      // Expand the sidebar Bots section if it starts collapsed, then open our seeded Bot conversation.
-      const botsToggle = page.locator("section.sidebar-section--bots button.sidebar-section__toggle");
-      await botsToggle.waitFor({ state: "visible", timeout: 15_000 });
-      if (await botsToggle.getAttribute("aria-expanded") === "false") {
-        await botsToggle.click();
-      }
+      // Open the redesigned sidebar Bot & Autopilot subview, then open our seeded Bot conversation.
+      const botsNav = page.locator('button.sidebar-nav-item:has-text("Bot")');
+      await botsNav.waitFor({ state: "visible", timeout: 15_000 });
+      await botsNav.click();
       const botEntry = page.locator(`button[data-conversation-id="${seeded.conversationId!}"]`);
       await botEntry.waitFor({ state: "visible", timeout: 15_000 });
       await botEntry.click();
@@ -145,7 +144,8 @@ describe("Moshi Hub Bot & Schedule Electron GUI", () => {
       await pausedRow.getByRole("button", { name: "取消", exact: true }).waitFor({ state: "visible" });
 
       // 2. Open Runtime Center (⌥⌘R): verify 继续推进 on paused chat row and 取消 on queued row.
-      await page.keyboard.press(process.platform === "darwin" ? "Alt+Meta+r" : "Alt+Control+r");
+      // use-app-shortcuts.ts matches metaKey + altKey + KeyR across all platforms.
+      await page.keyboard.press("Alt+Meta+r");
       const runtimeDialog = page.locator('section[role="dialog"][aria-label="运行中心"]');
       await runtimeDialog.waitFor({ state: "visible", timeout: 10_000 });
 

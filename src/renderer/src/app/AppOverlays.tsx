@@ -18,7 +18,9 @@ import { AgentCliUpdateFailedDialog, type useAgentCliUpdates } from "../agent-cl
 import type { HandToBotRequest } from "../bot/HandToBotDialog";
 import type { PaletteCommand } from "../CommandPalette";
 import { WorkspaceCommandPalette } from "./WorkspaceExposure";
+import type { DailyChats } from "../daily-chat/use-daily-chats";
 import type { DisplaySettings } from "../display-settings";
+import { FloatingChatWindow, type FloatingChatContext } from "../floating-chat/FloatingChatWindow";
 import { FloatingWorkspace } from "../floating-workspace/FloatingWorkspace";
 import { HostDialog, type HostFormValue, type SettingsPage } from "../forms";
 import { TerminalSettingsContext } from "../forms/terminal-settings/TerminalSessionsSection";
@@ -124,7 +126,13 @@ export interface AppOverlaysProps {
   getPaletteCommands(): PaletteCommand[];
   searchHistoryFromPalette: (query: string) => void;
   closePalette: () => void;
+  floatingChatOpen: boolean;
+  setFloatingChatOpen: Dispatch<SetStateAction<boolean>>;
+  dailyChats: DailyChats;
+  floatingChatContext?: FloatingChatContext;
+  rightDrawerOpen?: boolean;
   displaySettingsOpen: boolean;
+  openSettings: (page: SettingsPage) => void;
   setSettingsOpen: (open: boolean, page?: SettingsPage) => void;
   settingsPage: SettingsPage;
   settingsInitialPluginKey: string | null;
@@ -192,7 +200,13 @@ export function AppOverlays({
   getPaletteCommands,
   searchHistoryFromPalette,
   closePalette,
+  floatingChatOpen,
+  setFloatingChatOpen,
+  dailyChats,
+  floatingChatContext,
+  rightDrawerOpen,
   displaySettingsOpen,
+  openSettings,
   setSettingsOpen,
   settingsPage,
   settingsInitialPluginKey,
@@ -502,6 +516,19 @@ export function AppOverlays({
           />
         </Suspense>
       ) : null}
+      <FloatingChatWindow
+        open={floatingChatOpen}
+        suppressed={displaySettingsOpen}
+        language={language}
+        dailyChats={dailyChats}
+        workContext={floatingChatContext}
+        rightDrawerOpen={rightDrawerOpen}
+        onClose={() => setFloatingChatOpen(false)}
+        onOpenSettings={(page) => {
+          setFloatingChatOpen(false);
+          openSettings(page);
+        }}
+      />
       <FloatingWorkspace
         language={language}
         terminalSettings={displaySettings}

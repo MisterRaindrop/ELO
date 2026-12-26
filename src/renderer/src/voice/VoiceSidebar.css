@@ -987,3 +987,1451 @@
 .voice-approval-card__parameters dd { margin: 1px 0 0; }
 .voice-approval-card__parameters code { font: 11.5px/1.5 var(--mac-mono); white-space: pre-wrap; }
 .voice-approval-card__actions { justify-content: flex-end; }
+
+/* ==================== Companion craft: composer card and floating chrome ==================== */
+
+/*
+ * The soft geometry of the Work composer (new-session.css) and the Chat dock (daily-chat.css),
+ * brought to the voice discussion: one continuous-curve card, a circle to send, capsules for
+ * triggers, a frosted popover, and hairlines mixed from the ink colour instead of drawn borders.
+ *
+ * Everything from here on is additive. The rules above still draw the plain sidebar; these reach
+ * only the two-row composer card (.local-voice-composer--card) and the floating companion
+ * (.local-voice-sidebar--companion). Several rules above set colours with !important, so a rule
+ * here that restates one has to carry it too.
+ *
+ * Colours come through the --lv-* names. In the companion window they resolve to its --vc-*
+ * palette (VoiceCompanionWindow.css); anywhere else they fall back to the app's own tokens. A
+ * resting shadow recipe and its focused twin keep the same layers in the same order, so the change
+ * animates layer by layer instead of snapping.
+ */
+.local-voice-sidebar {
+  --lv-ink: var(--vc-ink, var(--elo-fg, var(--mac-text)));
+  --lv-ink-2: var(--vc-ink-2, var(--elo-secondary, var(--mac-secondary)));
+  --lv-ink-3: var(--vc-ink-3, var(--elo-muted, var(--mac-tertiary)));
+  --lv-card: var(--vc-card, var(--elo-card, var(--mac-card)));
+  --lv-hairline: var(--vc-hairline, var(--elo-border, var(--mac-separator)));
+  --lv-hover: var(--vc-hover, var(--elo-hover, var(--mac-hover)));
+  --lv-press: var(--vc-press, var(--elo-active, var(--mac-control-hover)));
+  --lv-well: var(--vc-well, var(--mac-fill));
+  --lv-bubble: var(--vc-bubble, var(--mac-control));
+  --lv-primary: var(--vc-primary, var(--mac-primary));
+  --lv-primary-hover: var(--vc-primary-hover, var(--mac-primary-hover));
+  --lv-on-primary: var(--vc-on-primary, var(--mac-on-primary));
+  --lv-warm: var(--vc-warm, var(--elo-terracotta, #d97757));
+  --lv-emerald: var(--vc-emerald, var(--mac-accent));
+  --lv-amber: var(--vc-amber, var(--mac-orange));
+  --lv-blue: var(--vc-blue, var(--mac-blue));
+  --lv-crimson: var(--vc-crimson, var(--mac-danger));
+  --lv-crimson-fill: var(--vc-crimson-fill, var(--mac-danger-fill));
+  --lv-menu: var(--elo-menu, var(--mac-menu));
+  /* Tighter than the app's popover shadow: this menu opens just above a bright send circle. */
+  --lv-menu-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 3px 8px rgba(0, 0, 0, 0.3),
+    0 12px 26px -8px rgba(0, 0, 0, 0.55);
+  --lv-ring: color-mix(in srgb, var(--lv-ink) 10%, transparent);
+  --lv-ring-strong: color-mix(in srgb, var(--lv-ink) 17%, transparent);
+  --lv-ring-focus: color-mix(in srgb, color-mix(in srgb, var(--lv-warm) 35%, var(--lv-ink)) 17%, transparent);
+  --lv-halo: color-mix(in srgb, var(--lv-warm) 15%, transparent);
+  /* Keyboard focus is a neutral ink ring; a filled button adds a gap so the ring stays apart. */
+  --lv-focus-ring: 0 0 0 2px color-mix(in srgb, var(--lv-ink) 52%, transparent);
+  --lv-focus-ring-gap: 0 0 0 2px var(--lv-card), 0 0 0 4px color-mix(in srgb, var(--lv-ink) 52%, transparent);
+  /* A text field in use: a darker hairline inside a faint ink halo. */
+  --lv-field-edge: color-mix(in srgb, var(--lv-ink) 34%, transparent);
+  --lv-field-halo: 0 0 0 3px color-mix(in srgb, var(--lv-ink) 9%, transparent);
+  --lv-card-shadow:
+    0 0 0 0 transparent,
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 1px 2px rgba(0, 0, 0, 0.24),
+    0 6px 16px -8px rgba(0, 0, 0, 0.42),
+    0 14px 28px -18px rgba(0, 0, 0, 0.4);
+  --lv-card-shadow-focus:
+    0 0 16px 1px var(--lv-halo),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 2px 4px rgba(0, 0, 0, 0.28),
+    0 8px 20px -8px rgba(0, 0, 0, 0.5),
+    0 18px 34px -18px rgba(0, 0, 0, 0.46);
+  --lv-send-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.36),
+    0 4px 10px -3px rgba(0, 0, 0, 0.48);
+  --lv-send-shadow-hover:
+    0 2px 4px rgba(0, 0, 0, 0.38),
+    0 7px 16px -4px rgba(0, 0, 0, 0.56);
+  --lv-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23ffffff' stroke-opacity='.6' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2 3.75 3 3 3-3'/%3E%3C/svg%3E");
+}
+
+[data-theme="light"] .local-voice-sidebar {
+  --lv-ring: color-mix(in srgb, var(--lv-ink) 9%, transparent);
+  --lv-ring-strong: color-mix(in srgb, var(--lv-ink) 15%, transparent);
+  --lv-ring-focus: color-mix(in srgb, color-mix(in srgb, var(--lv-warm) 35%, var(--lv-ink)) 14%, transparent);
+  --lv-halo: color-mix(in srgb, var(--lv-warm) 14%, transparent);
+  --lv-menu-shadow:
+    0 0 0 1px rgba(20, 20, 19, 0.08),
+    0 3px 8px rgba(20, 20, 19, 0.06),
+    0 12px 26px -8px rgba(20, 20, 19, 0.2);
+  --lv-card-shadow:
+    0 0 0 0 transparent,
+    0 1px 2px rgba(20, 20, 19, 0.035),
+    0 6px 16px -8px rgba(20, 20, 19, 0.09),
+    0 14px 28px -18px rgba(20, 20, 19, 0.08);
+  --lv-card-shadow-focus:
+    0 0 14px 1px var(--lv-halo),
+    0 2px 4px rgba(20, 20, 19, 0.04),
+    0 8px 20px -8px rgba(20, 20, 19, 0.12),
+    0 18px 34px -18px rgba(20, 20, 19, 0.1);
+  --lv-send-shadow:
+    0 1px 2px rgba(20, 20, 19, 0.16),
+    0 4px 10px -3px rgba(20, 20, 19, 0.26);
+  --lv-send-shadow-hover:
+    0 2px 4px rgba(20, 20, 19, 0.18),
+    0 7px 14px -4px rgba(20, 20, 19, 0.32);
+  --lv-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23141413' stroke-opacity='.58' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2 3.75 3 3 3-3'/%3E%3C/svg%3E");
+}
+
+/* ---------- The two-row composer card ---------- */
+
+/* The card floats on the pane: no rule above it, and 10px of the pane showing at its sides and
+   below it. */
+.local-voice-compose-area:has(> .local-voice-composer--card) {
+  gap: 8px;
+  padding: 6px 10px 10px;
+  border-top: 0;
+}
+
+/* The edge is a hairline border the pane shows through, because the fill stops at the padding
+   box. It stays an edge in forced-colours modes and is the border a focused card warms. */
+.local-voice-composer.local-voice-composer--card {
+  position: relative;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border: 1px solid var(--lv-ring);
+  border-radius: 20px;
+  background: var(--lv-card);
+  background-clip: padding-box;
+  box-shadow: var(--lv-card-shadow);
+  transition: border-color 220ms var(--ease-out, ease), box-shadow 220ms var(--ease-out, ease);
+}
+
+/* The continuous curve of the Work and Chat cards: 30px here reads as the 20px arc above. */
+@supports (corner-shape: superellipse(1.7)) {
+  .local-voice-composer.local-voice-composer--card {
+    border-radius: 30px;
+    corner-shape: superellipse(1.7);
+  }
+}
+
+/* A focused card warms its hairline, gains a soft halo and lifts a touch; never an accent rim. */
+.local-voice-composer.local-voice-composer--card:focus-within {
+  border-color: var(--lv-ring-focus);
+  box-shadow: var(--lv-card-shadow-focus);
+}
+
+/* Row 1: the message. */
+.local-voice-composer--card > .local-voice-composer__input-row {
+  display: flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 11px 14px 5px;
+}
+
+.local-voice-composer--card .local-voice-composer__input-row > input {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  flex: 1 1 auto;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  color: var(--lv-ink);
+  background: transparent;
+  font-size: 13.5px;
+  line-height: 24px;
+  text-overflow: ellipsis;
+}
+
+.local-voice-composer--card .local-voice-composer__input-row > input::placeholder {
+  color: var(--lv-ink-3);
+  opacity: 0.82;
+}
+
+/* Row 2: settings capsules on the left, the call and send controls on the right. When the
+   capsules need a second line the controls stay on the bottom one, seated in the card's corner. */
+.local-voice-composer--card > .local-voice-composer__footer {
+  display: flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 8px 10px;
+}
+
+/* The 2.5px lift centres a single row of 27px capsules on the 32px controls beside it. */
+.local-voice-composer--card .local-voice-composer__pills {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding-bottom: 2.5px;
+}
+
+/* A capsule around a native select. The select is laid over the whole capsule, shield included,
+   so any point on it opens the menu; the chevron and the shield let the click through. */
+.local-voice-composer--card .local-voice-composer__pill {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  height: 27px;
+  flex: 0 1 auto;
+  align-items: center;
+  border: 1px solid var(--lv-ring);
+  border-radius: 999px;
+  color: var(--lv-ink-2);
+  background: color-mix(in srgb, var(--lv-ink) 3.5%, transparent);
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out, ease),
+    border-color 120ms var(--ease-out, ease),
+    color 120ms var(--ease-out, ease),
+    box-shadow 120ms var(--ease-out, ease);
+}
+
+.local-voice-composer--card .local-voice-composer__pill:hover {
+  border-color: var(--lv-ring-strong);
+  color: var(--lv-ink);
+  background: color-mix(in srgb, var(--lv-ink) 7%, transparent);
+}
+
+.local-voice-composer--card .local-voice-composer__pill:active {
+  background: var(--lv-press);
+}
+
+.local-voice-composer--card .local-voice-composer__pill:has(> select:focus-visible) {
+  border-color: transparent;
+  box-shadow: var(--lv-focus-ring);
+}
+
+.local-voice-composer--card .local-voice-composer__pill:has(> select:disabled) {
+  opacity: 0.48;
+  pointer-events: none;
+}
+
+.local-voice-composer--card .local-voice-composer__pill > select {
+  min-width: 0;
+  max-width: 128px;
+  height: 100%;
+  margin: 0;
+  padding: 0 22px 0 10px;
+  border: 0;
+  border-radius: inherit;
+  outline: 0;
+  appearance: none;
+  field-sizing: content;
+  color: inherit;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.local-voice-composer--card .local-voice-composer__pill > svg {
+  position: relative;
+  z-index: 1;
+  width: 13px;
+  height: 13px;
+  flex: none;
+  margin-left: 9px;
+  color: var(--lv-ink-3);
+  stroke-width: 1.8;
+  pointer-events: none;
+  transition: color 160ms var(--ease-out, ease);
+}
+
+/* 22px is the shield and its inset; the select starts under them and pads its text clear. */
+.local-voice-composer--card .local-voice-composer__pill > svg + select {
+  margin-left: -22px;
+  padding-left: 27px;
+}
+
+.local-voice-composer--card .local-voice-composer__pill::after {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  width: 9px;
+  height: 9px;
+  margin-top: -4.5px;
+  background: currentColor;
+  content: "";
+  opacity: 0.55;
+  pointer-events: none;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2 3.75 3 3 3-3'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2 3.75 3 3 3-3'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+/* The permission mode colours only its shield: muted for read-only, blue for asking each time,
+   amber for low-risk automation, emerald for full automation. The capsule itself stays neutral. */
+.local-voice-composer--card .local-voice-composer__pill--permission[data-mode="approve-each"] > svg { color: var(--lv-blue); }
+.local-voice-composer--card .local-voice-composer__pill--permission[data-mode="auto-low-risk"] > svg { color: var(--lv-amber); }
+.local-voice-composer--card .local-voice-composer__pill--permission[data-mode="full-auto"] > svg { color: var(--lv-emerald); }
+
+.local-voice-composer--card .local-voice-composer__actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.local-voice-composer--card .local-voice-composer__actions button {
+  cursor: pointer;
+}
+
+.local-voice-composer--card .local-voice-composer__actions button:disabled {
+  cursor: default;
+}
+
+.local-voice-composer--card .local-voice-composer__actions button:focus-visible {
+  outline: none;
+  box-shadow: var(--lv-focus-ring);
+}
+
+/* On a call the microphone is live, and says so in emerald; muted, it turns crimson. */
+.local-voice-composer--card .local-voice-mic,
+.local-voice-composer--card .local-voice-call-control {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  transition:
+    background-color 120ms var(--ease-out, ease),
+    color 120ms var(--ease-out, ease),
+    transform var(--dur-press, 160ms) var(--ease-out, ease);
+}
+
+.local-voice-composer--card .local-voice-mic svg,
+.local-voice-composer--card .local-voice-call-control svg {
+  width: 15px;
+  height: 15px;
+}
+
+.local-voice-composer--card .local-voice-mic {
+  color: var(--lv-emerald) !important;
+  background: color-mix(in srgb, var(--lv-emerald) 13%, transparent) !important;
+}
+
+.local-voice-composer--card .local-voice-mic:not(:disabled):hover {
+  color: var(--lv-emerald) !important;
+  background: color-mix(in srgb, var(--lv-emerald) 21%, transparent) !important;
+}
+
+.local-voice-composer--card .local-voice-mic:disabled {
+  color: var(--lv-ink-3) !important;
+  background: var(--lv-hover) !important;
+}
+
+.local-voice-composer--card .local-voice-mic.muted,
+.local-voice-composer--card .local-voice-call-control {
+  color: var(--lv-crimson) !important;
+  background: color-mix(in srgb, var(--lv-crimson) 12%, transparent) !important;
+}
+
+.local-voice-composer--card .local-voice-mic.muted:not(:disabled):hover,
+.local-voice-composer--card .local-voice-call-control:not(:disabled):hover {
+  color: var(--lv-crimson) !important;
+  background: color-mix(in srgb, var(--lv-crimson) 20%, transparent) !important;
+}
+
+.local-voice-composer--card .local-voice-mic:not(:disabled):active,
+.local-voice-composer--card .local-voice-call-control:not(:disabled):active {
+  transform: scale(0.94);
+}
+
+/* The input-mode switch: a slim capsule that turns its chevron over while the menu is open. */
+.local-voice-composer--card .local-voice-mode-toggle {
+  width: 20px;
+  height: 32px;
+  border-radius: 999px;
+  color: var(--lv-ink-3) !important;
+  transition: background-color 120ms var(--ease-out, ease), color 120ms var(--ease-out, ease);
+}
+
+.local-voice-composer--card .local-voice-mode-toggle:hover,
+.local-voice-composer--card .local-voice-mode-toggle[aria-expanded="true"] {
+  color: var(--lv-ink) !important;
+  background: var(--lv-hover) !important;
+}
+
+.local-voice-composer--card .local-voice-mode-toggle svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 2;
+  transition: transform 180ms var(--ease-out, ease);
+}
+
+.local-voice-composer--card .local-voice-mode-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+/* A 14px frosted popover with a 5px inset and 9px rows, so the radii stay concentric. Its right
+   edge lines up with the send circle's. */
+.local-voice-composer--card .local-voice-mode-menu {
+  right: -38px;
+  bottom: calc(100% + 8px);
+  z-index: 20;
+  min-width: 164px;
+  gap: 2px;
+  padding: 5px;
+  border-radius: 14px;
+  color: var(--lv-ink);
+  background: var(--lv-menu);
+  box-shadow: var(--lv-menu-shadow);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  backdrop-filter: blur(22px) saturate(140%);
+  transform-origin: 100% 100%;
+  animation: local-voice-pop-in 130ms var(--ease-out, ease);
+}
+
+.local-voice-composer--card .local-voice-mode-menu button {
+  min-height: 30px;
+  gap: 9px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  color: var(--lv-ink-2);
+  font-size: 12.5px !important;
+  font-weight: 450;
+  transition: background-color 110ms var(--ease-out, ease), color 110ms var(--ease-out, ease);
+}
+
+.local-voice-composer--card .local-voice-mode-menu button:hover {
+  color: var(--lv-ink) !important;
+  background: var(--lv-hover);
+}
+
+.local-voice-composer--card .local-voice-mode-menu button:focus-visible {
+  box-shadow: none;
+  background: var(--lv-hover);
+}
+
+.local-voice-composer--card .local-voice-mode-menu button[aria-checked="true"] {
+  color: var(--lv-ink);
+  font-weight: 550;
+}
+
+/* The chosen mode carries a check at the row's end instead of a colour. */
+.local-voice-composer--card .local-voice-mode-menu button[aria-checked="true"]::after {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  margin-left: auto;
+  background: currentColor;
+  content: "";
+  opacity: 0.7;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 6.4 2.4 2.4 4.6-5.2'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 6.4 2.4 2.4 4.6-5.2'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.local-voice-composer--card .local-voice-mode-menu svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--lv-ink-3);
+}
+
+@keyframes local-voice-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.97);
+  }
+}
+
+/* The primary circle: warm ink in the light theme, warm ivory in the dark one. It lifts a touch
+   on hover and settles on press. Elevation and the keyboard ring are separate shadow layers, so
+   a state swaps one without dropping the other. */
+.local-voice-composer--card .local-voice-primary {
+  --lv-send-elevation: var(--lv-send-shadow);
+  --lv-send-ring: 0 0 0 0 transparent, 0 0 0 0 transparent;
+  width: 32px;
+  height: 32px;
+  margin-left: 2px;
+  border-radius: 999px;
+  color: var(--lv-on-primary) !important;
+  background: var(--lv-primary) !important;
+  box-shadow: var(--lv-send-ring), var(--lv-send-elevation);
+  transition:
+    transform var(--dur-press, 160ms) var(--ease-out, ease),
+    box-shadow var(--dur-press, 160ms) var(--ease-out, ease),
+    background-color 130ms var(--ease-out, ease),
+    opacity 130ms var(--ease-out, ease);
+}
+
+.local-voice-composer--card .local-voice-primary svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 2;
+}
+
+.local-voice-composer--card .local-voice-primary:not(:disabled):hover {
+  --lv-send-elevation: var(--lv-send-shadow-hover);
+  background: var(--lv-primary-hover) !important;
+  filter: none;
+  transform: scale(1.05);
+}
+
+.local-voice-composer--card .local-voice-primary:not(:disabled):active {
+  --lv-send-elevation: var(--lv-send-shadow);
+  transform: scale(0.95);
+  transition-duration: 90ms;
+}
+
+.local-voice-composer--card .local-voice-composer__actions .local-voice-primary:focus-visible {
+  --lv-send-ring: var(--lv-focus-ring-gap);
+  box-shadow: var(--lv-send-ring), var(--lv-send-elevation);
+}
+
+.local-voice-composer--card .local-voice-composer__actions .local-voice-primary:disabled {
+  opacity: 0.3;
+  box-shadow: none;
+}
+
+/* With the microphone beside it the circle is the hang-up button, and turns a calm crimson. */
+.local-voice-composer--card .local-voice-composer__actions:has(> .local-voice-mic) > .local-voice-primary {
+  --lv-send-elevation:
+    0 1px 2px color-mix(in srgb, var(--lv-crimson-fill) 34%, transparent),
+    0 4px 12px -3px color-mix(in srgb, var(--lv-crimson-fill) 48%, transparent);
+  color: #ffffff !important;
+  background: var(--lv-crimson-fill) !important;
+}
+
+.local-voice-composer--card .local-voice-composer__actions:has(> .local-voice-mic) > .local-voice-primary:not(:disabled):hover {
+  --lv-send-elevation:
+    0 2px 4px color-mix(in srgb, var(--lv-crimson-fill) 38%, transparent),
+    0 7px 16px -4px color-mix(in srgb, var(--lv-crimson-fill) 56%, transparent);
+  background: color-mix(in srgb, var(--lv-crimson-fill) 88%, #000000) !important;
+}
+
+/* ---------- The floating companion's inner chrome ---------- */
+
+/* The window's titlebar already names the product, so the pane's own header steps back: one airy
+   block with the context strip under it, on the companion's surface. */
+.local-voice-sidebar--companion {
+  grid-template-rows: 40px minmax(0, 1fr);
+  color: var(--lv-ink);
+}
+
+.local-voice-sidebar--companion button:focus-visible {
+  outline: none;
+  box-shadow: var(--lv-focus-ring);
+}
+
+/* The right inset and the gap repeat the titlebar's, so the two rows of circles share columns. */
+.local-voice-sidebar--companion .local-voice-sidebar__header {
+  padding: 0 8px 0 16px;
+  border-bottom: 0;
+  color: var(--lv-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+
+/* History, settings and the summary scroll under the header, which then needs an edge. */
+.local-voice-sidebar--companion:has(> .local-voice-sidebar__body > .local-voice-live[hidden]) > .local-voice-sidebar__header {
+  box-shadow: 0 1px 0 var(--lv-hairline);
+}
+
+.local-voice-sidebar--companion .local-voice-sidebar__header > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.local-voice-sidebar--companion .local-voice-sidebar__header > div {
+  flex: none;
+  gap: 2px;
+}
+
+.local-voice-sidebar--companion .local-voice-sidebar__header button {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  color: var(--lv-ink-3);
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out, ease),
+    color 120ms var(--ease-out, ease),
+    transform var(--dur-press, 160ms) var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .local-voice-sidebar__header button:disabled {
+  cursor: default;
+}
+
+.local-voice-sidebar--companion .local-voice-sidebar__header button:hover:not(:disabled) {
+  color: var(--lv-ink);
+  background: var(--lv-hover);
+}
+
+.local-voice-sidebar--companion .local-voice-sidebar__header button:active:not(:disabled) {
+  background: var(--lv-press);
+  transform: scale(0.94);
+}
+
+/* The open view's button: ink on a faint ink disc, never the accent. */
+.local-voice-sidebar--companion .local-voice-sidebar__header button.active {
+  color: var(--lv-ink);
+  background: var(--lv-press);
+}
+
+.local-voice-sidebar--companion .local-voice-sidebar__header svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* The context strip: what the assistant can see, then what the call is doing. */
+.local-voice-sidebar--companion .local-voice-call {
+  gap: 4px;
+  padding: 1px 16px 12px;
+  border-bottom: 1px solid var(--lv-hairline);
+}
+
+.local-voice-sidebar--companion .local-voice-call__title strong {
+  gap: 6px;
+  color: var(--lv-ink-2);
+  font-size: 12px;
+  font-weight: 450;
+}
+
+.local-voice-sidebar--companion .local-voice-call__title strong svg {
+  width: 12px;
+  height: 12px;
+  color: var(--lv-ink-3);
+}
+
+.local-voice-sidebar--companion .local-voice-context-refresh {
+  width: 26px;
+  height: 26px;
+  margin: -4px -6px -4px 0;
+  border-radius: 999px;
+  color: var(--lv-ink-3) !important;
+  cursor: pointer;
+}
+
+.local-voice-sidebar--companion .local-voice-context-refresh:hover:not(:disabled) {
+  color: var(--lv-ink) !important;
+  background: var(--lv-hover) !important;
+}
+
+.local-voice-sidebar--companion .local-voice-project-path,
+.local-voice-sidebar--companion .local-voice-context-notice {
+  color: var(--lv-ink-3);
+  font-size: 11px;
+}
+
+.local-voice-sidebar--companion .local-voice-state {
+  gap: 7px;
+  color: var(--lv-ink-3);
+  font-size: 11.5px;
+}
+
+/* Idle bars rest in the muted ink; they only turn emerald while something is live. */
+.local-voice-sidebar--companion .local-voice-wave {
+  width: 12px;
+  justify-content: center;
+  color: color-mix(in srgb, var(--lv-ink-3) 70%, transparent);
+  transition: color 200ms var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .local-voice-wave.active {
+  color: var(--lv-emerald);
+}
+
+.local-voice-sidebar--companion .local-voice-error {
+  gap: 10px;
+  margin: 10px 12px 0;
+  padding: 8px 8px 8px 12px;
+  border-radius: 12px;
+  color: var(--lv-ink);
+  background: color-mix(in srgb, var(--lv-crimson) 11%, transparent);
+  font-size: 12px;
+}
+
+.local-voice-sidebar--companion .local-voice-error button {
+  min-width: 20px;
+  width: auto;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--lv-ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.local-voice-sidebar--companion .local-voice-error button:hover {
+  color: var(--lv-ink);
+  background: var(--lv-press);
+}
+
+/* The transcript fades out as it reaches the card instead of being cut by a rule. Room for the
+   scrollbar is held on its own side only, so the text keeps the header's left edge. */
+.local-voice-sidebar--companion .local-voice-transcript {
+  gap: 16px;
+  padding: 16px 16px 20px;
+  scrollbar-color: color-mix(in srgb, var(--lv-ink) 18%, transparent) transparent;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  -webkit-mask-image: linear-gradient(180deg, #000000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(180deg, #000000 calc(100% - 18px), transparent 100%);
+}
+
+.local-voice-sidebar--companion .local-voice-message__identity {
+  padding-left: 1px;
+  color: var(--lv-ink-3);
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+}
+
+.local-voice-sidebar--companion .local-voice-message__content p,
+.local-voice-sidebar--companion .local-voice-message__markdown :is(ul, ol) {
+  line-height: 1.62;
+}
+
+.local-voice-sidebar--companion .local-voice-message[data-role="assistant"] .local-voice-message__content {
+  padding: 0 1px;
+}
+
+/* The user's turn sits in a warm neutral bubble, as in Chat, not an accent block. */
+.local-voice-sidebar--companion .local-voice-message[data-role="user"] .local-voice-message__content {
+  max-width: 86%;
+  padding: 7px 13px;
+  border-radius: 17px;
+  color: var(--lv-ink);
+  background: var(--lv-bubble);
+}
+
+.local-voice-sidebar--companion .local-voice-message__markdown a {
+  color: var(--lv-blue);
+}
+
+.local-voice-sidebar--companion .local-voice-message__markdown :not(pre) > code {
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--lv-ink) 7%, transparent);
+}
+
+.local-voice-sidebar--companion .local-voice-message__markdown pre {
+  border-radius: 12px;
+  background: var(--lv-well);
+  box-shadow: inset 0 0 0 1px var(--lv-hairline);
+}
+
+/* An empty discussion: one balanced line of guidance under a quiet mark, resting just above the
+   middle of the pane. */
+.local-voice-sidebar--companion .local-voice-empty {
+  max-width: 272px;
+  margin: auto;
+  padding: 8px 16px 12%;
+  color: var(--lv-ink-3);
+  font-size: 12.5px;
+  line-height: 1.65;
+  text-wrap: balance;
+}
+
+.local-voice-sidebar--companion .local-voice-transcript > .local-voice-empty::before {
+  display: block;
+  width: 40px;
+  height: 40px;
+  margin: 0 auto 14px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lv-ink) 42%, transparent);
+  content: "";
+  -webkit-mask:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='20' cy='20' r='19' stroke-width='1' stroke-opacity='.38'/%3E%3Cpath d='M13 18v4M16.5 15v10M20 12.5v15M23.5 15.5v9M27 18.5v3'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='20' cy='20' r='19' stroke-width='1' stroke-opacity='.38'/%3E%3Cpath d='M13 18v4M16.5 15v10M20 12.5v15M23.5 15.5v9M27 18.5v3'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+
+.local-voice-sidebar--companion .local-voice-empty--icon-only {
+  padding: 0 16px 8%;
+}
+
+.local-voice-sidebar--companion .local-voice-transcript > .local-voice-empty--icon-only::before {
+  width: 52px;
+  height: 52px;
+  margin: 0 auto;
+}
+
+/* A short window keeps the guidance and gives up the mark (except when the empty state is icon-only). */
+@media (max-height: 520px) {
+  .local-voice-sidebar--companion .local-voice-empty {
+    padding-bottom: 8px;
+  }
+
+  .local-voice-sidebar--companion .local-voice-transcript > .local-voice-empty:not(.local-voice-empty--icon-only)::before {
+    display: none;
+  }
+}
+
+.local-voice-sidebar--companion .local-voice-activity {
+  min-height: 28px;
+  color: var(--lv-ink-3);
+  font-size: 12px;
+}
+
+.local-voice-sidebar--companion .local-voice-activity__spinner {
+  border-color: color-mix(in srgb, var(--lv-ink) 14%, transparent);
+  border-top-color: var(--lv-ink-2);
+}
+
+.local-voice-sidebar--companion .local-voice-activity button {
+  padding: 4px 10px;
+  color: var(--lv-crimson);
+  background: color-mix(in srgb, var(--lv-crimson) 11%, transparent) !important;
+  cursor: pointer;
+}
+
+.local-voice-sidebar--companion .local-voice-activity button:hover {
+  background: color-mix(in srgb, var(--lv-crimson) 19%, transparent) !important;
+}
+
+/* Above the card: the summary action as a quiet capsule, and the queue as a soft well. */
+.local-voice-sidebar--companion .local-voice-summary {
+  min-height: 26px;
+  gap: 6px;
+  margin-left: 2px;
+  padding: 0 11px 0 8px;
+  border-radius: 999px;
+  color: var(--lv-ink-2) !important;
+  background: color-mix(in srgb, var(--lv-ink) 4.5%, transparent);
+  font-size: 11.5px !important;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out, ease), color 120ms var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .local-voice-summary:hover:not(:disabled) {
+  color: var(--lv-ink) !important;
+  background: var(--lv-press);
+}
+
+.local-voice-sidebar--companion .local-voice-queue {
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--lv-ink) 4.5%, transparent);
+}
+
+.local-voice-sidebar--companion .local-voice-queue__item {
+  padding: 6px 8px 6px 12px;
+}
+
+.local-voice-sidebar--companion .local-voice-queue__item + .local-voice-queue__item {
+  border-top-color: var(--lv-hairline);
+}
+
+.local-voice-sidebar--companion .local-voice-queue__state {
+  color: var(--lv-ink-3);
+}
+
+.local-voice-sidebar--companion .local-voice-queue__item[data-state="running"] .local-voice-queue__state {
+  color: var(--lv-emerald);
+}
+
+.local-voice-sidebar--companion .local-voice-queue__item[data-state="failed"] .local-voice-queue__state {
+  color: var(--lv-crimson);
+}
+
+.local-voice-sidebar--companion :is(.local-voice-queue__actions, .local-voice-queue__editor) button {
+  padding: 3px 8px;
+  border-radius: 999px;
+  color: var(--lv-ink-2);
+  cursor: pointer;
+}
+
+.local-voice-sidebar--companion :is(.local-voice-queue__actions, .local-voice-queue__editor) button:hover:not(:disabled) {
+  color: var(--lv-ink);
+  background: var(--lv-press);
+}
+
+.local-voice-sidebar--companion .local-voice-queue__editor input {
+  height: 26px;
+  padding: 0 9px;
+  border-color: var(--lv-ring-strong);
+  border-radius: 8px;
+  color: var(--lv-ink);
+  background: var(--lv-card);
+}
+
+.local-voice-sidebar--companion .local-voice-queue__editor input:focus {
+  border-color: var(--lv-field-edge);
+  box-shadow: var(--lv-field-halo);
+}
+
+/* An approval raised inside the transcript joins the same family: a soft card, capsule buttons. */
+.local-voice-sidebar--companion .voice-approval-card.settings-box {
+  gap: 9px;
+  padding: 12px 12px 12px 14px;
+  border-radius: 16px;
+  background: var(--lv-card);
+  box-shadow:
+    inset 0 0 0 1px var(--lv-ring),
+    0 1px 2px rgba(0, 0, 0, 0.04),
+    0 6px 16px -10px rgba(0, 0, 0, 0.16);
+}
+
+.local-voice-sidebar--companion .voice-approval-card__parameters dl {
+  border: 0;
+  border-radius: 10px;
+  background: var(--lv-well);
+}
+
+.local-voice-sidebar--companion .voice-approval-card .settings-button {
+  min-height: 28px;
+  padding: 3px 13px;
+  border-color: transparent;
+  border-radius: 999px;
+  color: var(--lv-ink);
+  background: var(--lv-hover);
+}
+
+.local-voice-sidebar--companion .voice-approval-card .settings-button:hover:not(:disabled) {
+  background: var(--lv-press);
+}
+
+.local-voice-sidebar--companion .voice-approval-card .settings-button--primary {
+  color: var(--lv-on-primary);
+  background: var(--lv-primary);
+  box-shadow: var(--lv-send-shadow);
+}
+
+.local-voice-sidebar--companion .voice-approval-card .settings-button--primary:hover:not(:disabled) {
+  background: var(--lv-primary-hover);
+}
+
+/* ---------- History ---------- */
+
+.local-voice-sidebar--companion .local-voice-current,
+.local-voice-sidebar--companion .local-voice-settings__current {
+  margin: 10px 12px 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  color: var(--lv-ink-2);
+  background: color-mix(in srgb, var(--lv-emerald) 11%, transparent);
+}
+
+.local-voice-sidebar--companion .local-voice-current i {
+  background: var(--lv-emerald);
+}
+
+.local-voice-sidebar--companion .local-voice-settings__current svg {
+  color: var(--lv-emerald);
+}
+
+.local-voice-sidebar--companion .local-voice-history__toolbar {
+  min-height: 38px;
+  padding: 6px 8px 4px 16px;
+  color: var(--lv-ink-3);
+  font-size: 11.5px;
+}
+
+.local-voice-sidebar--companion .local-voice-history__toolbar button {
+  padding: 4px 10px;
+  border-radius: 999px;
+  color: var(--lv-crimson);
+  font-size: 11.5px !important;
+  cursor: pointer;
+}
+
+.local-voice-sidebar--companion .local-voice-history__toolbar button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--lv-crimson) 11%, transparent);
+}
+
+.local-voice-sidebar--companion .local-voice-history__confirm {
+  margin: 0 12px 8px;
+  padding: 12px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--lv-crimson) 9%, transparent);
+}
+
+.local-voice-sidebar--companion .local-voice-history__confirm button {
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 999px;
+  background: var(--lv-press) !important;
+  cursor: pointer;
+}
+
+.local-voice-sidebar--companion .local-voice-history__confirm button:last-child {
+  color: #ffffff;
+  background: var(--lv-crimson-fill) !important;
+}
+
+.local-voice-sidebar--companion .local-voice-history__list {
+  padding: 0 8px 12px;
+  scrollbar-color: color-mix(in srgb, var(--lv-ink) 18%, transparent) transparent;
+  scrollbar-gutter: stable both-edges;
+  scrollbar-width: thin;
+}
+
+.local-voice-sidebar--companion .local-voice-history__entry {
+  border-radius: 12px;
+  transition: background-color 110ms var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .local-voice-history__entry + .local-voice-history__entry {
+  margin-top: 2px;
+}
+
+.local-voice-sidebar--companion .local-voice-history__entry:hover {
+  background: var(--lv-hover);
+}
+
+.local-voice-sidebar--companion .local-voice-history__entry:has(.local-voice-history__open[aria-current="true"]) {
+  background: var(--lv-press);
+}
+
+.local-voice-sidebar--companion .local-voice-history__open {
+  gap: 3px 8px;
+  padding: 9px 4px 9px 10px;
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+.local-voice-sidebar--companion .local-voice-history__list strong {
+  color: var(--lv-ink);
+  font-weight: 550;
+}
+
+.local-voice-sidebar--companion .local-voice-history__list span,
+.local-voice-sidebar--companion .local-voice-history__list small {
+  color: var(--lv-ink-3);
+}
+
+.local-voice-sidebar--companion .local-voice-history__delete {
+  width: 28px;
+  height: 28px;
+  margin-right: 5px;
+  border-radius: 999px;
+  color: var(--lv-ink-3) !important;
+  cursor: pointer;
+}
+
+.local-voice-sidebar--companion .local-voice-history__delete:hover:not(:disabled) {
+  color: var(--lv-crimson) !important;
+  background: color-mix(in srgb, var(--lv-crimson) 12%, transparent) !important;
+}
+
+/* ---------- Summary to send back ---------- */
+
+.local-voice-sidebar--companion .local-voice-back {
+  min-height: 28px;
+  margin: 10px 10px 0;
+  padding: 0 12px 0 7px;
+  border-radius: 999px;
+  color: var(--lv-ink-2) !important;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out, ease), color 120ms var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .local-voice-back:hover {
+  color: var(--lv-ink) !important;
+  background: var(--lv-hover);
+}
+
+.local-voice-sidebar--companion .local-voice-review {
+  gap: 12px;
+  padding: 0 12px 12px;
+}
+
+.local-voice-sidebar--companion .local-voice-review > div:nth-of-type(1) {
+  padding: 0 4px;
+}
+
+.local-voice-sidebar--companion .local-voice-review textarea {
+  padding: 12px 14px;
+  border-color: var(--lv-ring);
+  border-radius: 14px;
+  color: var(--lv-ink);
+  background: var(--lv-card);
+  line-height: 1.6;
+  transition: border-color 160ms var(--ease-out, ease), box-shadow 160ms var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .local-voice-review textarea:focus {
+  border-color: var(--lv-field-edge);
+  box-shadow: var(--lv-field-halo);
+}
+
+/* ---------- Voice settings ---------- */
+
+/* Soft 14px cards on the companion's surface, 32px fields with a neutral focus ring, capsule
+   buttons, and one ink button to save. */
+.local-voice-sidebar--companion .local-voice-settings__scroll {
+  gap: 10px;
+  padding: 12px 12px 14px;
+  scrollbar-color: color-mix(in srgb, var(--lv-ink) 18%, transparent) transparent;
+  scrollbar-gutter: stable both-edges;
+  scrollbar-width: thin;
+}
+
+.local-voice-sidebar--companion .local-voice-settings__scroll > section {
+  gap: 11px;
+  padding: 14px 14px 15px;
+  border-radius: 14px;
+  background: var(--lv-card);
+  box-shadow:
+    0 0 0 1px var(--lv-ring),
+    0 1px 2px rgba(0, 0, 0, 0.03);
+}
+
+/* 21px reads as the 14px arc above, by the same ratio as the composer card's 30px for 20px. */
+@supports (corner-shape: superellipse(1.7)) {
+  .local-voice-sidebar--companion .local-voice-settings__scroll > section {
+    border-radius: 21px;
+    corner-shape: superellipse(1.7);
+  }
+}
+
+.local-voice-sidebar--companion .local-voice-settings h3,
+.local-voice-sidebar--companion .local-voice-review h3 {
+  color: var(--lv-ink);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+
+.local-voice-sidebar--companion .local-voice-settings p,
+.local-voice-sidebar--companion .local-voice-review p {
+  color: var(--lv-ink-3);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.local-voice-sidebar--companion .local-voice-settings p[role="alert"] {
+  color: var(--lv-crimson);
+}
+
+.local-voice-sidebar--companion .local-voice-settings__heading > span {
+  padding: 2px 8px;
+  color: var(--lv-ink-3);
+  background: color-mix(in srgb, var(--lv-ink) 5.5%, transparent);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.local-voice-sidebar--companion .local-voice-settings label,
+.local-voice-sidebar--companion .local-voice-model-field__heading > span {
+  gap: 6px;
+  color: var(--lv-ink-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.local-voice-sidebar--companion .local-voice-settings select,
+.local-voice-sidebar--companion .local-voice-settings label > input:not([type="checkbox"]),
+.local-voice-sidebar--companion .local-voice-settings label > textarea,
+.local-voice-sidebar--companion .local-voice-subscription-account > input {
+  border: 1px solid var(--lv-ring-strong);
+  border-radius: 10px;
+  outline: none;
+  color: var(--lv-ink);
+  background-color: var(--lv-well);
+  font-size: 13px;
+  font-weight: 400;
+  transition:
+    border-color 140ms var(--ease-out, ease),
+    box-shadow 140ms var(--ease-out, ease),
+    background-color 140ms var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .local-voice-settings select {
+  height: 32px;
+  padding: 0 30px 0 11px;
+  appearance: none;
+  background-image: var(--lv-chevron);
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  background-size: 10px 10px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.local-voice-sidebar--companion .local-voice-settings label > input:not([type="checkbox"]),
+.local-voice-sidebar--companion .local-voice-subscription-account > input {
+  height: 32px;
+  padding: 0 11px;
+}
+
+.local-voice-sidebar--companion .local-voice-settings label > textarea {
+  min-height: 58px;
+  padding: 7px 11px;
+}
+
+.local-voice-sidebar--companion .local-voice-settings label > input:not([type="checkbox"])::placeholder,
+.local-voice-sidebar--companion .local-voice-settings label > textarea::placeholder,
+.local-voice-sidebar--companion .local-voice-subscription-account > input::placeholder {
+  color: var(--lv-ink-3);
+  opacity: 0.8;
+}
+
+.local-voice-sidebar--companion .local-voice-settings select:hover:not(:disabled, :focus) {
+  border-color: color-mix(in srgb, var(--lv-ink) 24%, transparent);
+}
+
+/* A field in use darkens its hairline inside a faint ink halo. No accent outline. */
+.local-voice-sidebar--companion .local-voice-settings select:focus,
+.local-voice-sidebar--companion .local-voice-settings label > input:not([type="checkbox"]):focus,
+.local-voice-sidebar--companion .local-voice-settings label > textarea:focus,
+.local-voice-sidebar--companion .local-voice-subscription-account > input:focus {
+  border-color: var(--lv-field-edge);
+  box-shadow: var(--lv-field-halo);
+}
+
+.local-voice-sidebar--companion .local-voice-settings select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Gemini Live's model and voice: one crisp line in a soft well, marked with the brand's indigo. */
+.local-voice-sidebar--companion .local-voice-settings__scroll > section > strong {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  color: var(--lv-ink);
+  background: var(--lv-well);
+  font: 500 11.5px/1.45 var(--mac-mono);
+  overflow-wrap: anywhere;
+}
+
+.local-voice-sidebar--companion .local-voice-settings__scroll > section > strong::before {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 999px;
+  background: radial-gradient(circle at 34% 28%, #b3a6ff 0%, #7462f2 46%, #4133b4 100%);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, #7b61ff 17%, transparent);
+  content: "";
+}
+
+/* The link to the plugin page reads as a quiet capsule, not an accent link. */
+.local-voice-sidebar--companion .local-voice-settings .local-voice-back {
+  min-height: 28px;
+  justify-self: start;
+  margin: 0;
+  padding: 0 13px;
+  color: var(--lv-ink) !important;
+  background: var(--lv-hover);
+  font-size: 12px !important;
+  font-weight: 500;
+}
+
+.local-voice-sidebar--companion .local-voice-settings .local-voice-back:hover {
+  background: var(--lv-press);
+}
+
+/* Codex: the account, the voice, the model and the effort are rows of one card. */
+.local-voice-sidebar--companion .local-voice-subscription-account {
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 7px 7px 12px;
+  border-radius: 10px;
+  color: var(--lv-ink-2);
+  background: var(--lv-well);
+}
+
+.local-voice-sidebar--companion .local-voice-subscription-account > input {
+  min-width: 0;
+  flex: 1 1 140px;
+  background-color: var(--lv-card);
+}
+
+.local-voice-sidebar--companion .local-voice-subscription-account > p {
+  flex: 1 0 100%;
+}
+
+.local-voice-sidebar--companion .local-voice-subscription-account button,
+.local-voice-sidebar--companion .local-voice-settings__refresh {
+  min-height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  color: var(--lv-ink-2);
+  background: color-mix(in srgb, var(--lv-ink) 6%, transparent);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out, ease), color 120ms var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .local-voice-settings__refresh {
+  background: transparent;
+}
+
+.local-voice-sidebar--companion .local-voice-subscription-account button:hover:not(:disabled),
+.local-voice-sidebar--companion .local-voice-settings__refresh:hover:not(:disabled) {
+  color: var(--lv-ink);
+  background: var(--lv-press);
+}
+
+.local-voice-sidebar--companion .local-voice-subscription-voice {
+  gap: 9px;
+  padding-top: 0;
+}
+
+.local-voice-sidebar--companion .local-voice-model-field {
+  gap: 6px;
+}
+
+/* Secondary push buttons become quiet capsules. */
+.local-voice-sidebar--companion :is(.local-voice-recognition-model, .local-voice-dictionary, .local-voice-speaker-actions, .local-voice-import__fields) button,
+.local-voice-sidebar--companion .local-voice-preview,
+.local-voice-sidebar--companion .local-voice-review__actions button {
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 999px;
+  color: var(--lv-ink) !important;
+  background: var(--lv-hover) !important;
+  box-shadow: none;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out, ease), transform var(--dur-press, 160ms) var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .local-voice-recognition-model button {
+  height: 32px;
+}
+
+.local-voice-sidebar--companion :is(.local-voice-recognition-model, .local-voice-dictionary, .local-voice-speaker-actions, .local-voice-import__fields) button:hover:not(:disabled),
+.local-voice-sidebar--companion .local-voice-preview:hover:not(:disabled),
+.local-voice-sidebar--companion .local-voice-review__actions button:hover:not(:disabled) {
+  background: var(--lv-press) !important;
+  filter: none;
+}
+
+.local-voice-sidebar--companion .local-voice-speaker-toggle {
+  color: var(--lv-ink-3);
+  cursor: pointer;
+}
+
+.local-voice-sidebar--companion .local-voice-speaker-toggle__track {
+  background: color-mix(in srgb, var(--lv-ink) 14%, transparent);
+  box-shadow: none;
+}
+
+.local-voice-sidebar--companion .local-voice-speaker-toggle[aria-checked="true"] .local-voice-speaker-toggle__track {
+  background: var(--lv-emerald);
+}
+
+.local-voice-sidebar--companion .local-voice-speaker-prompt {
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--lv-emerald) 10%, transparent);
+}
+
+.local-voice-sidebar--companion .local-voice-speaker-prompt > span {
+  color: var(--lv-emerald);
+}
+
+.local-voice-sidebar--companion .local-voice-settings .qwen-runtime-settings,
+.local-voice-sidebar--companion .local-voice-import,
+.local-voice-sidebar--companion .local-voice-static {
+  border-radius: 10px;
+  background: var(--lv-well);
+}
+
+/* The local speech service's buttons are drawn by the settings page's sheet, which this window
+   does not load; here they join the capsules. */
+.local-voice-sidebar--companion .qwen-runtime-settings .settings-button {
+  min-height: 26px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  color: var(--lv-ink);
+  background: var(--lv-hover);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .qwen-runtime-settings .settings-button:hover:not(:disabled) {
+  background: var(--lv-press);
+}
+
+.local-voice-sidebar--companion .qwen-runtime-settings .settings-button.is-active {
+  color: var(--lv-emerald);
+  background: color-mix(in srgb, var(--lv-emerald) 12%, transparent);
+}
+
+/* The save bar: the notice on the left, one ink capsule on the right. */
+.local-voice-sidebar--companion .local-voice-settings__footer {
+  gap: 12px;
+  padding: 10px 10px 10px 16px;
+  border-top: 1px solid var(--lv-hairline);
+}
+
+.local-voice-sidebar--companion .local-voice-settings__footer span {
+  color: var(--lv-ink-3);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.local-voice-sidebar--companion .local-voice-settings__footer button,
+.local-voice-sidebar--companion .local-voice-review__actions button:last-child {
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 999px;
+  color: var(--lv-on-primary) !important;
+  background: var(--lv-primary) !important;
+  box-shadow: var(--lv-send-shadow);
+  font-size: 12.5px !important;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 130ms var(--ease-out, ease),
+    box-shadow var(--dur-press, 160ms) var(--ease-out, ease),
+    transform var(--dur-press, 160ms) var(--ease-out, ease);
+}
+
+.local-voice-sidebar--companion .local-voice-settings__footer button:hover:not(:disabled),
+.local-voice-sidebar--companion .local-voice-review__actions button:last-child:hover:not(:disabled) {
+  background: var(--lv-primary-hover) !important;
+  box-shadow: var(--lv-send-shadow-hover);
+  filter: none;
+}
+
+.local-voice-sidebar--companion .local-voice-settings__footer button:active:not(:disabled),
+.local-voice-sidebar--companion .local-voice-review__actions button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.local-voice-sidebar--companion .local-voice-settings__footer button:focus-visible,
+.local-voice-sidebar--companion .local-voice-review__actions button:last-child:focus-visible {
+  box-shadow: var(--lv-focus-ring-gap), var(--lv-send-shadow);
+}
+
+.local-voice-sidebar--companion .local-voice-review__actions button:last-child:disabled {
+  box-shadow: none;
+}
+
+/* Anyone who asks the system for less motion keeps the colour and shadow feedback, not the scale. */
+@media (prefers-reduced-motion: reduce) {
+  .local-voice-composer--card .local-voice-mode-menu {
+    animation: none;
+  }
+
+  .local-voice-composer--card .local-voice-primary:not(:disabled):is(:hover, :active),
+  .local-voice-composer--card :is(.local-voice-mic, .local-voice-call-control):not(:disabled):active,
+  .local-voice-sidebar--companion .local-voice-sidebar__header button:active:not(:disabled),
+  .local-voice-sidebar--companion .local-voice-settings__footer button:active:not(:disabled),
+  .local-voice-sidebar--companion .local-voice-review__actions button:active:not(:disabled) {
+    transform: none;
+  }
+}

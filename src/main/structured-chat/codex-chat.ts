@@ -83,11 +83,12 @@ export function codexLaunchSettings(launch: Pick<ConnectionLaunch, "model" | "ef
     else if (flag === "--ask-for-approval") thread.approvalPolicy = value;
     else throw new Error(`Codex 结构化聊天不认识启动参数 ${flag}`);
   }
-  if (launch.dailyPolicy) {
-    thread.sandbox = launch.dailyPolicy === "read-only" ? "read-only" : "workspace-write";
-    thread.approvalPolicy = launch.dailyPolicy === "read-only" ? "never" : "on-request";
+  const dailyPolicy = launch.dailyPolicy;
+  if (dailyPolicy) {
+    thread.sandbox = dailyPolicy === "full" ? "danger-full-access" : dailyPolicy === "read-only" ? "read-only" : "workspace-write";
+    thread.approvalPolicy = dailyPolicy === "approve-each" ? "on-request" : "never";
     args.push("-c", "features.hooks=false", "-c", "features.plugins=false", "-c", "features.remote_plugin=false");
-    if (launch.dailyPolicy === "approve-each") {
+    if (dailyPolicy === "approve-each") {
       args.push(
         "-c", "sandbox_workspace_write.writable_roots=[]",
         "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
@@ -488,8 +489,9 @@ export class CodexChat implements ChatConnection {
     const threadId = opened?.thread?.id;
     if (typeof threadId !== "string" || !threadId) throw new Error("Codex 没有给出对话的标识");
     if (resume && !this.launch.resumeOptional && threadId !== resume) throw new Error("Codex 打开的不是这段对话");
-    if (this.launch.dailyPolicy) {
-      const sandboxType = this.launch.dailyPolicy === "read-only" ? "readOnly" : "workspaceWrite";
+    const dailyPolicy = this.launch.dailyPolicy;
+    if (dailyPolicy) {
+      const sandboxType = dailyPolicy === "full" ? "dangerFullAccess" : dailyPolicy === "read-only" ? "readOnly" : "workspaceWrite";
       if (opened.sandbox?.type !== sandboxType || opened.approvalPolicy !== permissions.approvalPolicy ||
           (opened.approvalsReviewer != null && opened.approvalsReviewer !== "user")) {
         throw new Error("Codex 没有应用日常 Chat 的权限策略");
@@ -750,7 +752,7 @@ export class CodexChat implements ChatConnection {
     // 完全访问 runs Codex with approvalPolicy "never"; anything it still asks to approve is allowed,
     // as Orca's Full access does. Questions (requestUserInput) are always the person's.
     const dailyPolicy = this.launch.dailyPolicy;
-    if (!dailyPolicy && this.permission === "full" && this.autoApprove(id, method, params)) return;
+    if ((dailyPolicy ?? this.permission) === "full" && this.autoApprove(id, method, params)) return;
     switch (method) {
       case "item/commandExecution/requestApproval": {
         const cwd = params.cwd ?? this.launch.cwd;

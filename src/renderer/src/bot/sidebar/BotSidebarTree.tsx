@@ -57,6 +57,7 @@ export interface BotSidebarTreeProps {
   arrangement?: Pick<ReturnType<typeof useBotSidebarArrangement>, "tools" | "searchField" | "query" | "matchOrder" | "empty" | "name" | "line">;
   conversationRow?(conversation: BotConversationRecord, bot: BotRecord | undefined, members: readonly BotRecord[]): BotSidebarConversationRow;
   toolbarActions?: React.ReactNode;
+  hideCreateMenu?: boolean;
   /** In the app the existing Bots section owns the heading and collapse control. */
   toolbarTarget?: HTMLElement | null;
   emptyMessage?: string;
@@ -512,12 +513,14 @@ export function BotSidebarTree(props: BotSidebarTreeProps): React.JSX.Element {
         </>
       )}
       {props.toolbarActions}
-      <ToolbarMenu label={en ? "New Bot or group chat" : "新建 Bot 或群聊"} icon="+" items={[
-        { label: en ? "New Bot from template" : "从模板新建 Bot", action: props.onOpenNewFromTemplate },
-        { label: en ? "Blank Bot" : "空白 Bot", action: props.onOpenNewBlankBot },
-        { label: en ? "New group chat" : "新建群聊", action: props.onOpenNewGroup },
-        { label: en ? "Import Bot…" : "导入 Bot…", action: props.onOpenImportBot },
-      ]} />
+      {!props.hideCreateMenu && (
+        <ToolbarMenu label={en ? "New Bot or group chat" : "新建 Bot 或群聊"} icon="+" items={[
+          { label: en ? "New Bot from template" : "从模板新建 Bot", action: props.onOpenNewFromTemplate },
+          { label: en ? "Blank Bot" : "空白 Bot", action: props.onOpenNewBlankBot },
+          { label: en ? "New group chat" : "新建群聊", action: props.onOpenNewGroup },
+          { label: en ? "Import Bot…" : "导入 Bot…", action: props.onOpenImportBot },
+        ]} />
+      )}
     </div>
   );
 

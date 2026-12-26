@@ -249,6 +249,9 @@ export class GeminiLiveClient {
             } } },
             thinkingConfig: { thinkingLevel: GEMINI_LIVE_DEFAULT_THINKING_LEVEL },
           },
+          ...(this.config.systemInstruction?.trim()
+            ? { systemInstruction: { parts: [{ text: this.config.systemInstruction.trim() }] } }
+            : {}),
           inputAudioTranscription: {},
           outputAudioTranscription: {},
           contextWindowCompression: { slidingWindow: {} },

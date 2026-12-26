@@ -201,6 +201,18 @@ export function AutopilotTaskDialog({
     }
   }, [open, projectId, projects, defaultProjectId]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== "Escape" || event.isComposing || submitting) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, submitting, onClose]);
+
   const filteredTasks = useMemo(() => {
     const q = taskQuery.trim().toLowerCase();
     if (!q) return tasks;

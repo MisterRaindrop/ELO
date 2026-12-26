@@ -532,10 +532,14 @@
 
 .new-session__menu-heading {
   display: block;
-  padding: 6px 9px 3px;
-  color: var(--mac-tertiary);
-  font-size: 11px;
-  font-weight: 600;
+  margin: 4px 0 3px;
+  padding: 6px 9px 5px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--elo-fg, var(--mac-text)) 5%, transparent);
+  color: var(--elo-fg, var(--mac-text));
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
 }
 
 .new-session__menu-note {
@@ -839,4 +843,1037 @@
   justify-content: flex-end;
   gap: 6px;
   padding: 0 5px;
+}
+
+/* ==================== ELO v6 Rev 4 Pure Claude Desktop Code Composer ==================== */
+
+/*
+ * Rev 6 soft geometry. The card, the dialog and every control share one rounded grammar: a
+ * continuous-curve card, circles for the icon and send buttons, capsules for triggers, and nested
+ * radii that stay concentric (18px popover, 6px inset, 12px rows).
+ *
+ * Elevation is a hairline ring over layered ambient shadows instead of a drawn border. The ring
+ * is mixed from the foreground colour, so it follows the theme and any skin; the shadow recipes
+ * differ between the dark default and [data-theme="light"]. The create-project dialog is
+ * portalled to <body>, outside .new-session--composer, so its backdrop declares the same tokens.
+ * A resting recipe and its focused or hovered twin keep the same layers in the same order, so the
+ * change animates layer by layer instead of snapping.
+ */
+.new-session--composer,
+.create-project-backdrop {
+  --fc-ink: var(--elo-fg, var(--mac-text));
+  --fc-warm: var(--elo-terracotta, #d97757);
+  --fc-ring: color-mix(in srgb, var(--fc-ink) 9.5%, transparent);
+  --fc-ring-focus: color-mix(in srgb, color-mix(in srgb, var(--fc-warm) 35%, var(--fc-ink)) 13%, transparent);
+  --fc-halo: color-mix(in srgb, var(--fc-warm) 15%, transparent);
+  --fc-card-shadow:
+    0 0 0 1px var(--fc-ring),
+    0 0 0 0 transparent,
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 1px 2px rgba(0, 0, 0, 0.26),
+    0 10px 28px -10px rgba(0, 0, 0, 0.5),
+    0 28px 56px -24px rgba(0, 0, 0, 0.46);
+  --fc-card-shadow-focus:
+    0 0 0 1px var(--fc-ring-focus),
+    0 0 20px 1px var(--fc-halo),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 2px 4px rgba(0, 0, 0, 0.3),
+    0 14px 34px -10px rgba(0, 0, 0, 0.58),
+    0 34px 68px -26px rgba(0, 0, 0, 0.54);
+  --fc-send-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.36),
+    0 4px 12px -3px rgba(0, 0, 0, 0.5);
+  --fc-send-shadow-hover:
+    0 2px 4px rgba(0, 0, 0, 0.38),
+    0 8px 18px -4px rgba(0, 0, 0, 0.58);
+  --fc-send-glow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 1px 2px color-mix(in srgb, var(--fc-warm) 34%, transparent),
+    0 4px 14px -3px color-mix(in srgb, var(--fc-warm) 52%, transparent);
+  --fc-send-glow-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 2px 4px color-mix(in srgb, var(--fc-warm) 38%, transparent),
+    0 8px 20px -4px color-mix(in srgb, var(--fc-warm) 60%, transparent);
+  --fc-dialog-shadow:
+    0 0 0 1px color-mix(in srgb, var(--fc-ink) 11%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 2px 6px rgba(0, 0, 0, 0.3),
+    0 20px 48px -12px rgba(0, 0, 0, 0.6),
+    0 48px 96px -28px rgba(0, 0, 0, 0.66);
+  /* A recessed track: on dark surfaces the raised pill must sit on something darker than itself. */
+  --fc-well: rgba(0, 0, 0, 0.26);
+}
+
+[data-theme="light"] .new-session--composer,
+[data-theme="light"] .create-project-backdrop {
+  --fc-ring: color-mix(in srgb, var(--fc-ink) 7.5%, transparent);
+  --fc-ring-focus: color-mix(in srgb, color-mix(in srgb, var(--fc-warm) 35%, var(--fc-ink)) 10.5%, transparent);
+  --fc-halo: color-mix(in srgb, var(--fc-warm) 14%, transparent);
+  --fc-card-shadow:
+    0 0 0 1px var(--fc-ring),
+    0 0 0 0 transparent,
+    0 1px 2px rgba(20, 20, 19, 0.025),
+    0 8px 24px -8px rgba(20, 20, 19, 0.07),
+    0 24px 48px -20px rgba(20, 20, 19, 0.06);
+  --fc-card-shadow-focus:
+    0 0 0 1px var(--fc-ring-focus),
+    0 0 16px 1px var(--fc-halo),
+    0 2px 4px rgba(20, 20, 19, 0.03),
+    0 12px 30px -10px rgba(20, 20, 19, 0.1),
+    0 30px 60px -22px rgba(20, 20, 19, 0.09);
+  --fc-send-shadow:
+    0 1px 2px rgba(20, 20, 19, 0.16),
+    0 4px 10px -3px rgba(20, 20, 19, 0.26);
+  --fc-send-shadow-hover:
+    0 2px 4px rgba(20, 20, 19, 0.18),
+    0 8px 16px -4px rgba(20, 20, 19, 0.32);
+  --fc-send-glow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 1px 2px color-mix(in srgb, var(--fc-warm) 30%, transparent),
+    0 4px 12px -3px color-mix(in srgb, var(--fc-warm) 46%, transparent);
+  --fc-send-glow-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    0 2px 4px color-mix(in srgb, var(--fc-warm) 34%, transparent),
+    0 8px 18px -4px color-mix(in srgb, var(--fc-warm) 54%, transparent);
+  --fc-dialog-shadow:
+    0 0 0 1px color-mix(in srgb, var(--fc-ink) 8%, transparent),
+    0 2px 6px rgba(20, 20, 19, 0.04),
+    0 18px 44px -12px rgba(20, 20, 19, 0.16),
+    0 44px 88px -28px rgba(20, 20, 19, 0.2);
+  --fc-well: var(--elo-elevated, var(--mac-control));
+}
+
+.new-session--composer {
+  background: var(--elo-bg, var(--mac-window));
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.new-session--composer .new-session__bar {
+  height: var(--elo-topbar-height, 46px);
+  border-bottom: 0;
+  background: transparent;
+  padding: 0 14px;
+}
+
+/* The bar's own controls join the rounded grammar: a circle to close, a capsule to clear. */
+.new-session--composer .new-session__close {
+  border-radius: 999px;
+}
+
+.new-session--composer .new-session__clear {
+  padding: 3px 10px;
+  border-radius: 999px;
+}
+
+/* The larger bottom inset lifts the block above the pane's centre, where it reads as centred. */
+.fast-composer {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 28px clamp(56px, 11vh, 116px);
+}
+
+.fast-composer__inner {
+  width: min(660px, 100%);
+  display: flex;
+  flex-direction: column;
+}
+
+.fast-composer__hero {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-bottom: 26px;
+}
+
+/* The mark is a touch shorter than the heading's glyphs; one pixel down centres it on their ink. */
+.fast-composer__agent-mark {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  color: var(--elo-fg, var(--mac-text));
+  transform: translateY(1px);
+}
+
+.fast-composer__agent-mark .agent-glyph {
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+}
+
+.fast-composer__agent-mark svg,
+.fast-composer__agent-mark img {
+  width: 26px;
+  height: 26px;
+  display: block;
+  object-fit: contain;
+}
+
+.fast-composer__heading {
+  margin: 0;
+  text-align: center;
+  text-wrap: balance;
+  font-family: var(--elo-font-serif, "New York", "Iowan Old Style", "Songti SC", Georgia, serif);
+  font-size: 29px;
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  color: var(--elo-fg, var(--mac-text));
+  line-height: 1.28;
+}
+
+/* Seamless Claude Desktop single elevated card — zero sliced top gray bar.
+   The edge is a shadow ring, which forced-colours modes drop; the transparent outline is
+   invisible here and becomes the card's edge there. */
+.fast-composer-shell {
+  position: relative;
+  border: 0;
+  border-radius: 26px;
+  outline: 1px solid transparent;
+  outline-offset: -1px;
+  background: var(--elo-card, var(--mac-card));
+  box-shadow: var(--fc-card-shadow);
+  display: flex;
+  flex-direction: column;
+  transition: box-shadow 220ms var(--ease-out);
+}
+
+.fast-composer-shell:focus-within {
+  box-shadow: var(--fc-card-shadow-focus);
+}
+
+/* Where the engine draws superellipse corners, trade the circular arc for a continuous curve.
+   A superellipse hugs its corner more tightly than an arc of the same radius, so the radius
+   grows by about 1.5x to keep the arc's depth: the curve starts earlier and eases in, with no
+   visible joint where it meets the straight edge. 40px here reads as the 26px arc above. */
+@supports (corner-shape: superellipse(1.7)) {
+  .fast-composer-shell {
+    border-radius: 40px;
+    corner-shape: superellipse(1.7);
+  }
+}
+
+/* Clean generous prompt area directly at the top of the card */
+.fast-composer-body {
+  padding: 20px 22px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fast-composer-body .new-session__image {
+  border-radius: 12px;
+}
+
+.fast-composer-card__input {
+  width: 100%;
+  min-height: 78px;
+  max-height: 220px;
+  padding: 0;
+  border: 0;
+  resize: none;
+  background: transparent;
+  color: var(--elo-fg, var(--mac-text));
+  font: inherit;
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+.fast-composer-card__input::placeholder {
+  color: var(--elo-muted, var(--mac-tertiary));
+  opacity: 0.85;
+}
+
+.fast-composer-card__input:focus {
+  outline: none;
+}
+
+/* Inside-card bottom toolbar: left [ + | Permission ⌄ ], right [ Model·Effort ⌄ | Terracotta ↑ ].
+   The 14px right and bottom insets seat the 34px send circle inside the card's corner. */
+.fast-composer-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 8px 14px 14px 16px;
+}
+
+.fast-composer-toolbar__left,
+.fast-composer-toolbar__right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* The send circle stays in the card's corner at every width: when the two groups no longer fit
+   side by side, the right one moves onto its own row, still pinned to the right edge. */
+.fast-composer-toolbar__right {
+  margin-left: auto;
+}
+
+/* Quiet lower workspace strip tucked cleanly directly below the card (Claude Desktop Code style) */
+.fast-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 12px 10px 0;
+}
+
+.fast-composer-footer__left,
+.fast-composer-footer__right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  min-width: 0;
+}
+
+/* Each trigger sits in an anchor. Letting the anchor shrink lets a long project name end in an
+   ellipsis inside its capsule instead of pushing the strip wider than the pane. */
+.fast-composer-footer .new-session__anchor {
+  min-width: 0;
+}
+
+.fast-composer-icon-btn {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--elo-secondary, var(--mac-secondary));
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.fast-composer-icon-btn:hover:not(:disabled),
+.fast-composer-icon-btn[aria-expanded="true"] {
+  background: var(--elo-hover, var(--mac-hover));
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.fast-composer-icon-btn:active:not(:disabled) {
+  background: var(--elo-active, var(--mac-control-hover));
+}
+
+.fast-composer-icon-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.fast-composer-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Adaptive circular send button: Claude terracotta for Claude, crisp neutral ink for other agents.
+   It lifts a touch on hover and settles on press, so it reads as a button rather than a stamp.
+   Elevation and the keyboard focus ring are separate shadow layers: a state swaps one without
+   dropping the other. */
+.fast-composer-card__send {
+  --send-elevation: var(--fc-send-shadow);
+  --send-ring: 0 0 0 0 transparent;
+  width: 34px;
+  height: 34px;
+  margin-left: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--elo-fg, var(--mac-primary));
+  color: var(--elo-bg, var(--mac-on-primary));
+  box-shadow: var(--send-ring), var(--send-elevation);
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition:
+    transform var(--dur-press, 160ms) var(--ease-out),
+    box-shadow var(--dur-press, 160ms) var(--ease-out),
+    background-color 130ms var(--ease-out),
+    opacity 130ms var(--ease-out);
+}
+
+/* A bolder arrow than the 16px line icon the markup asks for: it has to carry a filled circle. */
+.fast-composer-card__send svg {
+  width: 18px;
+  height: 18px;
+  stroke-width: 2;
+}
+
+.fast-composer-card__send[data-agent="claude"] {
+  --send-elevation: var(--fc-send-glow);
+  background: var(--elo-terracotta, #d97757);
+  color: #ffffff;
+}
+
+.fast-composer-card__send:hover:not(:disabled) {
+  --send-elevation: var(--fc-send-shadow-hover);
+  background: var(--mac-primary-hover, var(--elo-fg, var(--mac-primary)));
+  transform: scale(1.04);
+}
+
+.fast-composer-card__send[data-agent="claude"]:hover:not(:disabled) {
+  --send-elevation: var(--fc-send-glow-hover);
+  background: var(--elo-terracotta-hover, #c66747);
+}
+
+.fast-composer-card__send:active:not(:disabled) {
+  --send-elevation: var(--fc-send-shadow);
+  transform: scale(0.96);
+  transition-duration: 90ms;
+}
+
+.fast-composer-card__send[data-agent="claude"]:active:not(:disabled) {
+  --send-elevation: var(--fc-send-glow);
+}
+
+.fast-composer-card__send:focus-visible {
+  --send-ring: var(--mac-focus-ring);
+  outline: none;
+}
+
+.fast-composer-card__send:disabled {
+  opacity: 0.34;
+  box-shadow: none;
+  cursor: default;
+}
+
+/* Crisp borderless capsule trigger buttons inside card toolbar */
+.fast-composer-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--elo-secondary, var(--mac-secondary));
+  font: inherit;
+  font-size: 13px;
+  font-weight: 450;
+  white-space: nowrap;
+  min-width: 0;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.fast-composer-trigger:hover:not(:disabled),
+.fast-composer-trigger[aria-expanded="true"] {
+  background: var(--elo-hover, var(--mac-hover));
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.fast-composer-trigger:active:not(:disabled) {
+  background: var(--elo-active, var(--mac-control-hover));
+}
+
+.fast-composer-trigger:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.fast-composer-trigger:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.fast-composer-trigger svg {
+  flex: 0 0 auto;
+  color: var(--elo-muted, var(--mac-tertiary));
+}
+
+.fast-composer-trigger:hover svg,
+.fast-composer-trigger[aria-expanded="true"] svg {
+  color: var(--elo-fg, var(--mac-text));
+}
+
+/* Even quieter secondary capsules for the lower outside-card workspace strip */
+.fast-composer-trigger--footer {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 450;
+  color: var(--elo-muted, var(--mac-secondary));
+}
+
+.fast-composer-trigger--footer:hover:not(:disabled),
+.fast-composer-trigger--footer[aria-expanded="true"] {
+  background: var(--elo-hover, var(--mac-hover));
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.fast-composer-trigger--footer:active:not(:disabled) {
+  background: var(--elo-active, var(--mac-control-hover));
+}
+
+.fast-composer-trigger.new-session__project {
+  margin: 0;
+  padding: 0 10px;
+  font-size: 12.5px;
+  font-weight: 450;
+  color: var(--elo-muted, var(--mac-secondary));
+}
+
+.fast-composer-trigger.new-session__project:hover:not(:disabled),
+.fast-composer-trigger.new-session__project[aria-expanded="true"] {
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.fast-composer-trigger__chevron {
+  opacity: 0.58;
+  flex: 0 0 auto;
+}
+
+.fast-composer-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 90;
+  min-width: 280px;
+  max-width: min(380px, calc(100vw - 32px));
+  max-height: min(400px, 60vh);
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 18px;
+  background: var(--elo-menu, var(--mac-menu));
+  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  animation: elo-pop-in 130ms var(--ease-out);
+}
+
+.fast-composer-popover--right {
+  left: auto;
+  right: 0;
+}
+
+.fast-composer-popover--up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.fast-composer-popover__section {
+  padding: 6px 8px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--elo-muted, var(--mac-tertiary));
+}
+
+.fast-composer-popover__sep {
+  height: 1px;
+  margin: 6px 4px;
+  border: 0;
+  background: var(--elo-border, var(--mac-separator));
+}
+
+.fast-composer-popover__badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--elo-elevated, var(--mac-control));
+  color: var(--elo-muted, var(--mac-tertiary));
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+/* The shared menu parts keep their own rules above; inside these popovers only their corners
+   soften, so a row, a chip or a field never reads as a hard rectangle beside the capsules. */
+.fast-composer-popover .new-session__item {
+  border-radius: 10px;
+}
+
+.fast-composer-popover .new-session__attach-row {
+  border-radius: 12px;
+}
+
+.fast-composer-popover .new-session__option,
+.fast-composer-popover .new-session__small-button,
+.fast-composer-popover .new-session__efforts button,
+.fast-composer-popover .new-session__tag,
+.fast-composer-popover .new-session__chip,
+.fast-composer-trigger .new-session__tag {
+  border-radius: 999px;
+}
+
+.fast-composer-popover .new-session__menu-input,
+.fast-composer-popover .new-session__model-input input,
+.fast-composer-popover .new-session__install-command {
+  border-radius: 9px;
+}
+
+.fast-composer-error {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+  font-size: 12px;
+}
+
+/* ==================== Rev 5 Image-2 Environment Popover & Flyout Submenus ==================== */
+
+.fast-composer-popover--env {
+  min-width: 248px;
+  padding: 6px;
+  overflow: visible;
+}
+
+.env-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.env-menu__submenu-wrap {
+  position: relative;
+}
+
+.env-menu__row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--elo-fg, var(--mac-text));
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms var(--ease-out);
+}
+
+.env-menu__row:hover,
+.env-menu__row[aria-expanded="true"] {
+  background: var(--elo-hover, var(--mac-hover));
+}
+
+.env-menu__row:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.env-menu__icon {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.env-menu__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.env-menu__title {
+  font-size: 13.5px;
+  font-weight: 450;
+  line-height: 1.25;
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.env-menu__sub {
+  font-size: 12px;
+  line-height: 1.25;
+  color: var(--elo-muted, var(--mac-tertiary));
+}
+
+.env-menu__check {
+  font-size: 14px;
+  color: var(--elo-fg, var(--mac-text));
+  flex: 0 0 auto;
+}
+
+.env-menu__arrow {
+  color: var(--elo-muted, var(--mac-tertiary));
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+}
+
+.env-menu__submenu {
+  position: absolute;
+  top: -6px;
+  left: calc(100% + 6px);
+  z-index: 95;
+  min-width: 232px;
+  max-width: min(320px, calc(100vw - 32px));
+  max-height: min(320px, 55vh);
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 18px;
+  background: var(--elo-menu, var(--mac-menu));
+  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  animation: elo-pop-in 110ms var(--ease-out);
+}
+
+.env-menu__submenu--left {
+  left: auto;
+  right: calc(100% + 6px);
+}
+
+.env-menu__submenu-inline {
+  margin: 2px 0 4px 12px;
+  padding-left: 8px;
+  border-left: 1px solid var(--elo-border, var(--mac-separator));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.env-menu__host-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* The host row's gear matches the project menu's: one small circle for both. */
+.env-menu__host-row .fast-composer-icon-btn {
+  width: 28px;
+  height: 28px;
+}
+
+/* ==================== Rev 5 Image-3 Project Picker Menu ==================== */
+
+.fast-composer-popover--project {
+  min-width: 244px;
+  padding: 6px;
+}
+
+.project-menu__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 236px;
+  overflow-y: auto;
+}
+
+.project-menu__entry {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 12px;
+  transition: background-color 110ms var(--ease-out);
+}
+
+.project-menu__entry:hover {
+  background: var(--elo-hover, var(--mac-hover));
+}
+
+.project-menu__item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--elo-fg, var(--mac-text));
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 450;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.project-menu__item:hover {
+  background: var(--elo-hover, var(--mac-hover));
+}
+
+.project-menu__entry .project-menu__item:hover {
+  background: transparent;
+}
+
+.project-menu__item:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
+.project-menu__item svg {
+  flex: 0 0 auto;
+  color: var(--elo-secondary, var(--mac-secondary));
+}
+
+.project-menu__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-menu__host-tag {
+  font-size: 11px;
+  color: var(--elo-muted, var(--mac-tertiary));
+  flex: 0 0 auto;
+}
+
+.project-menu__gear {
+  width: 28px;
+  height: 28px;
+  margin-right: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--elo-muted, var(--mac-tertiary));
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 110ms var(--ease-out), color 110ms var(--ease-out), background-color 110ms var(--ease-out);
+}
+
+.project-menu__entry:hover .project-menu__gear,
+.project-menu__entry:focus-within .project-menu__gear {
+  opacity: 1;
+}
+
+.project-menu__gear:hover {
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-hover, var(--mac-hover));
+}
+
+/* ==================== Rev 5 Image-4 Create Project Modal ==================== */
+
+.create-project-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 130;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  animation: elo-pop-in 120ms var(--ease-out);
+}
+
+.create-project-modal {
+  width: min(500px, calc(100vw - 32px));
+  max-height: min(620px, calc(100vh - 48px));
+  overflow-y: auto;
+  padding: 20px 22px 18px;
+  border: 0;
+  border-radius: 24px;
+  outline: 1px solid transparent;
+  outline-offset: -1px;
+  background: var(--elo-card, var(--mac-card));
+  box-shadow: var(--fc-dialog-shadow);
+  color: var(--elo-fg, var(--mac-text));
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* The same continuous curve as the composer card: 37px reads as the 24px arc above. */
+@supports (corner-shape: superellipse(1.7)) {
+  .create-project-modal {
+    border-radius: 37px;
+    corner-shape: superellipse(1.7);
+  }
+}
+
+.create-project-modal__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.create-project-modal__title {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.create-project-modal__close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--elo-muted, var(--mac-tertiary));
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 110ms var(--ease-out), color 110ms var(--ease-out);
+}
+
+.create-project-modal__close:hover {
+  background: var(--elo-hover, var(--mac-hover));
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.create-project-modal__segment {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--fc-well);
+  border: 1px solid var(--elo-border, var(--mac-separator));
+}
+
+.create-project-modal__tab {
+  height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--elo-secondary, var(--mac-secondary));
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 450;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out), box-shadow 130ms var(--ease-out);
+}
+
+.create-project-modal__tab--active {
+  background: var(--elo-pill-active-bg, var(--elo-card));
+  color: var(--elo-fg, var(--mac-text));
+  font-weight: 500;
+  box-shadow: var(--elo-pill-active-shadow, 0 1px 3px rgba(0, 0, 0, 0.1));
+}
+
+.create-project-modal__section-label {
+  font-size: 13px;
+  color: var(--elo-secondary, var(--mac-secondary));
+}
+
+.create-project-modal__add-btn {
+  width: 100%;
+  height: 46px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--elo-hover, var(--mac-control));
+  color: var(--elo-fg, var(--mac-text));
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out);
+}
+
+.create-project-modal__add-btn:hover:not(:disabled) {
+  background: var(--elo-active, var(--mac-control-hover));
+}
+
+.create-project-modal__add-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.create-project-modal__hosts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.create-project-modal__host-chip {
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--elo-border, var(--mac-separator));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--elo-secondary, var(--mac-secondary));
+  font: inherit;
+  font-size: 12.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.create-project-modal__host-chip--active {
+  background: var(--elo-active, var(--mac-control-hover));
+  border-color: var(--elo-border-strong, var(--mac-separator-strong));
+  color: var(--elo-fg, var(--mac-text));
+  font-weight: 500;
+}
+
+/* The remote folder browser reuses the shared menu parts; in the dialog only their corners soften. */
+.create-project-modal .new-session__item {
+  border-radius: 10px;
+}
+
+.create-project-modal .new-session__icon-button,
+.create-project-modal .new-session__small-button {
+  border-radius: 999px;
+}
+
+.create-project-modal .new-session__browse-path input {
+  border-radius: 9px;
+}
+
+.create-project-modal__footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+.create-project-modal__skip {
+  height: 34px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--elo-hover, var(--mac-control));
+  color: var(--elo-fg, var(--mac-text));
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out);
+}
+
+.create-project-modal__skip:hover {
+  background: var(--elo-active, var(--mac-control-hover));
+}
+
+/* Anyone who asks the system for less motion keeps the colour and shadow feedback, not the scale. */
+@media (prefers-reduced-motion: reduce) {
+  .fast-composer-card__send:hover:not(:disabled),
+  .fast-composer-card__send:active:not(:disabled) {
+    transform: none;
+  }
 }

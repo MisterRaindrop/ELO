@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { HostRecord } from "../../../shared/contracts";
+import { SHELL_MOSHI_HOME } from "../../../shared/moshi-paths";
 import type { RemoteCommandRunner } from "../../remote";
 import startScript from "./start.sh?raw";
 import zshenv from "./zshenv.zsh?raw";
@@ -19,7 +20,7 @@ export const shellIntegrationVersion = createHash("sha256")
   .slice(0, 12);
 
 /** Where the launcher sits on a host, for a remote shell to expand. */
-export const shellLauncherPath = `$HOME/.moshi/shell/${shellIntegrationVersion}/start`;
+export const shellLauncherPath = `${SHELL_MOSHI_HOME}/shell/${shellIntegrationVersion}/start`;
 
 /**
  * Writes the files to a temporary directory and renames it into place, so a shell never starts
@@ -27,7 +28,7 @@ export const shellLauncherPath = `$HOME/.moshi/shell/${shellIntegrationVersion}/
  */
 const INSTALL_SCRIPT = String.raw`
 umask 077
-root="$HOME/.moshi/shell"
+root="${SHELL_MOSHI_HOME}/shell"
 final="$root/$1"
 shift
 [ -r "$final/start" ] && exit 0

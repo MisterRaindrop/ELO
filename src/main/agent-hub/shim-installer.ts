@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { writePrivateFile } from "../../daemon/agent/private-files";
+import { resolveMoshiPath } from "../moshi-home";
 
 export interface LocalShimInstallOptions {
   homeDir: string;
@@ -87,7 +88,7 @@ export function sanitizeProfileName(profile: string): string {
 }
 
 export function localShimCommandPath(homeDir: string): string {
-  return resolve(homeDir, ".moshi", "bin", "moshi-mcp-stdio");
+  return resolveMoshiPath(["bin", "moshi-mcp-stdio"], { homeDir });
 }
 
 export function localShimArgs(profile: string): ["--profile", string] {

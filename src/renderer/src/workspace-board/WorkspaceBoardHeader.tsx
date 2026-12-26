@@ -272,6 +272,7 @@ export function WorkspaceBoardHeader({
             ref={searchInputRef}
             type="text"
             className="wb-search__input"
+            data-testid="board-search-input"
             value={query}
             aria-label={t.searchPlaceholder}
             placeholder={t.searchPlaceholder}
@@ -295,6 +296,7 @@ export function WorkspaceBoardHeader({
               <button
                 type="button"
                 className="wb-search__clear"
+                data-testid="board-search-clear"
                 aria-label={t.clearSearch} title={t.clearSearch}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => {

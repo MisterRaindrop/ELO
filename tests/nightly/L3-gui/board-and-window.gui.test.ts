@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -14,7 +14,7 @@ import { ElectronPlaywrightDriver } from "../../harness/drivers/electron-playwri
 import { assertFirstScreen, assertHealthy, assertTaskPersisted, assertViewportControls, hostMoshiStamp, invokeMoshi, readProfileJson } from "../../harness/oracle";
 
 const exec = promisify(execFile);
-const boardButton = 'button.workspace__titlebar-button[aria-label="工作区板"]';
+const boardButton = 'button.sidebar-nav-item:has-text("工作区看板")';
 const board = 'section.workspace-board-sheet[aria-label="工作区板"]';
 const closeBoard = `${board} button[aria-label="收起工作区板"]`;
 const lane = (status: string) => `${board} [data-workspace-status-drop-target][data-workspace-status="${status}"]`;
@@ -52,7 +52,13 @@ async function withProfiles(
     await run(({ repo } = {}) => {
       const driver = new ElectronPlaywrightDriver({
         readySelector: boardButton,
-        ...(repo ? { prepareProfile: prepareLocalRepo, dialogPath: "workspaces/board-fixture" } : {}),
+        prepareProfile: async (root, env) => {
+          const userData = join(root, "userData");
+          await mkdir(userData, { recursive: true });
+          await writeFile(join(userData, "language.json"), JSON.stringify({ language: "zh-CN" }));
+          if (repo) await prepareLocalRepo(root, env);
+        },
+        ...(repo ? { dialogPath: "workspaces/board-fixture" } : {}),
       });
       drivers.push(driver);
       return driver;
@@ -134,6 +140,11 @@ describe("Moshi Hub Electron GUI", () => {
         selector: `${board} button.wb-card__trigger[aria-label="board-fixture"]`,
       });
       await driver.executeAction(click(laneAdd("in-progress")));
+      await driver.executeAction({
+        type: "waitVisible",
+        selector: '.new-session [data-ns-menu="checkout"] button:has-text("新 worktree")',
+      });
+      await driver.executeAction(click('.new-session [data-ns-menu="checkout"] button'));
       await driver.executeAction(click('.new-session button[aria-label^="新分支: "]'));
       await driver.executeAction({ type: "fill", selector: taskName, value: title });
       await driver.executeAction({ type: "press", selector: taskName, key: "Enter" });
@@ -142,8 +153,9 @@ describe("Moshi Hub Electron GUI", () => {
         type: "click",
         target: { selector: '.new-session [role="menuitemradio"]', text: "终端" },
       });
-      await driver.executeAction(click('.new-session button[aria-label="打开终端（⌘↩）"]'));
-      await driver.executeAction({ type: "waitVisible", selector: '[role="tab"].workspace-tab__main[aria-selected="true"]' });
+      await driver.executeAction(click('.new-session button.fast-composer-card__send[aria-label="开始任务"]'));
+      await driver.executeAction({ type: "waitVisible", selector: `.workspace-breadcrumb__branch:has-text("${branch}")` });
+      await driver.executeAction({ type: "waitVisible", selector: "button.flat-project-row--active" });
       await driver.executeAction(click(boardButton));
       await driver.executeAction({ type: "waitVisible", selector: `${lane("in-progress")} ${trigger}` });
       const key = await driver.getPage().locator(`${board} ${card}`).getAttribute("data-workspace-board-card-id");

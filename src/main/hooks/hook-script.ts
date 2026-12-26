@@ -1,12 +1,14 @@
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
+import { MOSHI_HOME_RELATIVE } from "../../shared/moshi-paths";
+
 /** Bumped whenever the script body changes so status checks can offer an update. */
 export const HOOK_SCRIPT_VERSION = 17;
 
-export const HOOK_RELATIVE_PATH = ".moshi/hooks/moshi-hook";
-export const HOOK_STATE_RELATIVE_DIR = ".moshi/state";
+export const HOOK_RELATIVE_PATH = MOSHI_HOME_RELATIVE.hookScript;
+export const HOOK_STATE_RELATIVE_DIR = MOSHI_HOME_RELATIVE.state;
 
 /** Where each running Moshi daemon names its moshi-pane tool (src/daemon/daemon-hook-registry.ts). */
-export const HOOK_DAEMONS_RELATIVE_DIR = ".moshi/daemons";
+export const HOOK_DAEMONS_RELATIVE_DIR = MOSHI_HOME_RELATIVE.daemons;
 
 /**
  * The Moshi daemon parts of the script, each inserted at one place of the tmux hook. A tmux pane

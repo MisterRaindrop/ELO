@@ -77,26 +77,34 @@ describe("voice protocol aliases", () => {
 });
 
 describe("voice feature settings contract", () => {
-  it("enables realtime by default and leaves additional capabilities opt-in", () => {
+  it("defaults to automatic low-risk actions with local auto-start off", () => {
     expect(defaultVoiceFeatureSettings).toEqual({
       realtimeVoiceEnabled: true,
       codexVoiceEnabled: true,
       localVoiceEnabled: true,
       nativeToolsWriteEnabled: false,
-      geminiLiveEnabled: false,
-      crossSessionReadEnabled: false,
-      writeActionsEnabled: false,
+      geminiLiveEnabled: true,
+      crossSessionReadEnabled: true,
+      writeActionsEnabled: true,
+      actionApprovalMode: "auto-low-risk",
       localRuntimeAutoStart: false,
-      providerCrossSessionConsent: {},
+      providerCrossSessionConsent: {
+        "gemini-live": true,
+        "openai-api": true,
+        codex: true,
+        claude: true,
+        ollama: true,
+      },
     });
   });
 
-  it("keeps explicit booleans and ignores inherited, malformed and unrelated settings", () => {
+  it("keeps explicit booleans and approval modes and ignores inherited, malformed and unrelated settings", () => {
     const value = Object.assign(Object.create({ nativeToolsWriteEnabled: true }), {
       realtimeVoiceEnabled: false,
       geminiLiveEnabled: "true",
       crossSessionReadEnabled: true,
       writeActionsEnabled: 1,
+      actionApprovalMode: "auto-low-risk",
       localRuntimeAutoStart: null,
       legacyToggleMigrated: false,
       providerCrossSessionConsent: JSON.parse(
@@ -106,8 +114,10 @@ describe("voice feature settings contract", () => {
     expect(parseVoiceFeatureSettingsPatch(value)).toEqual({
       realtimeVoiceEnabled: false,
       crossSessionReadEnabled: true,
+      actionApprovalMode: "auto-low-risk",
       providerCrossSessionConsent: { codex: true, "gemini-live": false },
     });
+    expect(parseVoiceFeatureSettingsPatch({ actionApprovalMode: "yolo" })).toEqual({});
     expect(parseVoiceFeatureSettingsPatch({ providerCrossSessionConsent: [true] })).toEqual({});
     expect(parseVoiceFeatureSettingsPatch(null)).toEqual({});
   });

@@ -1550,14 +1550,21 @@ describe("Wave-2 workspace integration", () => {
     const view = render(workspace(false));
     await workspaceLoaded();
     const row = sidebar.list.querySelector(".bot-conversation");
-    const action = within(sidebar.actions).getByRole("button", { name: "发起新对话" });
+    const actions = within(sidebar.actions);
+    const action = actions.getByRole("button", { name: "发起新对话" });
+    expect(actions.queryByRole("button", { name: "新建 Bot 或群聊" })).toBeNull();
+    expect(actions.getAllByRole("button")).toEqual([
+      actions.getByRole("button", { name: "搜索 Bot 和对话" }),
+      actions.getByRole("button", { name: "Bot 选项" }),
+      action,
+    ]);
 
     view.rerender(workspace(true));
     const toggle = screen.getByRole("button", { name: "Show sidebar" });
     const identity = view.container.querySelector(".bot-chat__header .bot-chat__identity");
     expect(identity?.firstElementChild?.contains(toggle)).toBe(true);
     expect(sidebar.list.querySelector(".bot-conversation")).toBe(row);
-    expect(within(sidebar.actions).getByRole("button", { name: "发起新对话" })).toBe(action);
+    expect(actions.getByRole("button", { name: "发起新对话" })).toBe(action);
     fireEvent.click(toggle);
     expect(onToggle).toHaveBeenCalledOnce();
   });

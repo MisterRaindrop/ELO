@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { loadDisplaySettings, resolveColorScheme } from "./display-settings";
 import "./styles.css";
+import "./shell/redesign-tokens.css";
 import "./skins/skins.css";
 
 export function WorkspaceLoadRecovery(): React.JSX.Element {
@@ -49,6 +50,8 @@ export function WorkspaceLoadRecovery(): React.JSX.Element {
 
 const StandaloneCodePopoutApp = React.lazy(() => import("./workbench/surfaces/StandaloneCodePopoutApp")
   .then(({ StandaloneCodePopoutApp }) => ({ default: StandaloneCodePopoutApp })));
+const VoiceCompanionWindow = React.lazy(() => import("./voice/VoiceCompanionWindow")
+  .then(({ VoiceCompanionWindow }) => ({ default: VoiceCompanionWindow })));
 
 const initialSettings = loadDisplaySettings();
 const initialColorScheme = resolveColorScheme(
@@ -62,6 +65,8 @@ document.documentElement.style.colorScheme = initialColorScheme;
 
 const isCodePopout =
   typeof window !== "undefined" && window.location.hash.startsWith("#surface-popout=");
+const isVoiceCompanion =
+  typeof window !== "undefined" && window.location.hash.startsWith("#voice-companion");
 
 function mount(view: React.ReactNode): void {
   ReactDOM.createRoot(document.getElementById("root")!).render(<React.StrictMode>{view}</React.StrictMode>);
@@ -71,6 +76,12 @@ if (isCodePopout) {
   mount(
     <React.Suspense fallback={<div className="standalone-code-popout" aria-busy="true" />}>
       <StandaloneCodePopoutApp />
+    </React.Suspense>,
+  );
+} else if (isVoiceCompanion) {
+  mount(
+    <React.Suspense fallback={<div className="voice-companion" aria-busy="true" />}>
+      <VoiceCompanionWindow />
     </React.Suspense>,
   );
 } else {

@@ -8,8 +8,12 @@ export type DailyChatHeadlessCliDriver = "gemini" | "antigravity" | "opencode";
 export type DailyChatCliProvider = DailyChatNativeDriver | DailyChatHeadlessCliDriver;
 export type DailyChatApiProvider = "deepseek" | "openai" | "gemini" | "custom";
 export type DailyChatDriver = "api" | DailyChatCliProvider;
-export type DailyChatPermission = "read-only" | "approve-each";
+export type DailyChatPermission = "read-only" | "approve-each" | "full";
 export type DailyChatStatus = "idle" | "working" | "waiting" | "stopped" | "error";
+
+export function isDailyChatPermission(value: unknown): value is DailyChatPermission {
+  return value === "read-only" || value === "approve-each" || value === "full";
+}
 
 export function isNativeDailyChatDriver(driver: DailyChatDriver): driver is DailyChatNativeDriver {
   return driver === "codex" || driver === "claude";

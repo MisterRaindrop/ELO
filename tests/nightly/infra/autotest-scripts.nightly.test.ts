@@ -2,7 +2,7 @@
 
 import { spawnSync } from "node:child_process";
 import {
-  copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+  chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   rmSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,7 +19,7 @@ import { renderCoverageMarkdown, summarizeCoverage } from "../../../scripts/auto
 import { loadSeverityRules } from "../../../scripts/autotest/triage.mjs";
 import {
   acquireLock, buildNightlyPlan, cleanStaleTemporaries, DEFAULT_STEP_TIMEOUT_S, DEFAULT_TOTAL_TIMEOUT_S, notificationArgs,
-  redactLogText, renderNightlyMarkdown, reportWarnings, runCommand, snapshotSkips, summarizeVitestJson, vitestReporterArgs,
+  redactLogText, renderNightlyMarkdown, reportWarnings, runCommand, snapshotSkips, summarizeVitestJson, verifyExecutionCounts, vitestReporterArgs,
 // @ts-expect-error The standalone Node ESM scripts do not ship TypeScript declarations.
 } from "../../../scripts/autotest/run-local-nightly.mjs";
 
@@ -309,18 +309,53 @@ describe("bundle measurement", () => {
 });
 
 describe("local nightly runner", () => {
+  it.each(["all", "full", "code"])("skips empty regressions and activates nested tests in %s", (suite) => {
+    const regression = () => buildNightlyPlan(suite, root).find((step: { id: string }) => step.id === "regressions");
+    expect(regression()).toMatchObject({ status: "skipped", expectedCount: 0, executedCount: 0,
+      skippedReason: expect.stringContaining("No *.test.*") });
+    file("tests/nightly/regressions/README.md", "");
+    file("tests/nightly/regressions/fixture.test.ts/notes.md", "");
+    expect(regression()?.status).toBe("skipped");
+    file("tests/nightly/regressions/sub/example.test.ts", "it('runs', () => {})");
+    expect(regression()).toMatchObject({ command: "npx", args: expect.arrayContaining(["tests/nightly/regressions/"]),
+      vitest: true, expectedCount: 1 });
+    expect(regression()?.status).toBeUndefined();
+  });
+
+  it("fails empty, skipped, missing and under-minimum tracks while counting failed assertions as executed", () => {
+    const results = verifyExecutionCounts([
+      { id: "empty", status: "passed", vitest: true, tests: { passed: 0, failed: 0, skipped: 3, todo: 1 } },
+      { id: "skip", status: "skipped", reason: "offline" },
+      { id: "short", status: "passed", executedCount: 1 },
+      { id: "mixed", status: "failed", tests: { passed: 2, failed: 1 } },
+      { id: "ok", status: "passed", tests: { passed: 1, failed: 0 } },
+      { id: "optional", status: "skipped", reason: "empty" },
+      { id: "slow", status: "timeout", vitest: true },
+    ], { skip: 1, short: 2, missing: 1, mixed: 3, ok: 1 });
+    expect(results).toMatchObject([
+      { status: "failed", expectedCount: 1, executedCount: 0 },
+      { status: "failed", skippedReason: "offline" },
+      { status: "failed", expectedCount: 2, executedCount: 1 },
+      { status: "failed", executedCount: 3 },
+      { status: "passed", executedCount: 1, skippedReason: null },
+      { status: "skipped", expectedCount: 0, executedCount: 0 },
+      { status: "timeout", executedCount: 0 },
+      { id: "missing", status: "failed", executedCount: 0 },
+    ]);
+  });
+
   it("selects the ordered suites without retrying and with exact Vitest reporting", () => {
     const ids = (suite: string) => buildNightlyPlan(suite).map(({ id }: { id: string }) => id);
-    expect(ids("all")).toEqual(["typecheck", "L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "bundle-metrics"]);
-    expect(ids("full")).toEqual(["typecheck", "L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "L3-gui", "bundle-metrics"]);
-    expect(ids("code")).toEqual(["typecheck", "L1-specs", "L1-infra", "L4-pipeline"]);
+    expect(ids("all")).toEqual(["typecheck", "L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "regressions", "bundle-metrics"]);
+    expect(ids("full")).toEqual(["typecheck", "L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "regressions", "L3-gui", "bundle-metrics"]);
+    expect(ids("code")).toEqual(["typecheck", "L1-specs", "L1-infra", "L4-pipeline", "regressions"]);
     expect(ids("upgrade")).toEqual(["L2-upgrade"]);
     expect(ids("gui")).toEqual(["L3-gui"]);
     expect(ids("quick")).toEqual(["typecheck", "bundle-metrics"]);
     expect(JSON.stringify(buildNightlyPlan("all"))).not.toContain("--retry");
     expect(() => buildNightlyPlan("constructor")).toThrow("Unknown suite");
     expect(buildNightlyPlan("all").filter((step: { vitest?: boolean }) => step.vitest).map(({ id }: { id: string }) => id))
-      .toEqual(["L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline"]);
+      .toEqual(["L1-specs", "L2-upgrade", "L1-infra", "L4-pipeline", "regressions"]);
     expect(vitestReporterArgs("/r/x.json")).toEqual(["--reporter=default", "--reporter=./scripts/autotest/nightly-json-reporter.mjs", "--outputFile=/r/x.json", "--includeTaskLocation"]);
     expect([DEFAULT_STEP_TIMEOUT_S, DEFAULT_TOTAL_TIMEOUT_S]).toEqual([300, 1_200]);
   });
@@ -560,6 +595,34 @@ describe("local nightly runner", () => {
     return { runner, gitEnv, isolatedParent, reports: join(root, "results") };
   }
 
+  it("fails the nightly report when Vitest exits zero but every regression was skipped", () => {
+    const { runner, gitEnv, isolatedParent, reports } = nightlyFixture("process.exit(0)");
+    file("tests/nightly/regressions/example.test.ts", "");
+    const npx = file("bin/npx", `#!/usr/bin/env node
+      const path = process.argv.find(arg => arg.startsWith("--outputFile=")).slice("--outputFile=".length);
+      const status = process.argv.includes("tests/nightly/regressions/") ? "skipped" : "passed";
+      const testResults = [{ assertionResults: [{ title: "case", status }] }];
+      require("node:fs").writeFileSync(path, JSON.stringify({ testResults }));
+    `);
+    chmodSync(npx, 0o755);
+    // The runner prepends Node's own bin directory to PATH, so bind the fixture explicitly.
+    writeFileSync(runner, readFileSync(runner, "utf8").replaceAll('command: "npx"', `command: ${JSON.stringify(npx)}`));
+    const result = run(runner, ["--suite", "code", "--out-dir", "results"], {
+      ...gitEnv, TMPDIR: isolatedParent,
+    });
+    expect(result.status, result.stderr).toBe(1);
+    const report = JSON.parse(readFileSync(join(reports, "latest.json"), "utf8"));
+    expect(report.status).toBe("failed");
+    expect(report.steps).toMatchObject([
+      { id: "typecheck", status: "passed" },
+      { id: "L1-specs", status: "passed", executedCount: 1 },
+      { id: "L1-infra", status: "passed", executedCount: 1 },
+      { id: "L4-pipeline", status: "passed", executedCount: 1 },
+      { id: "regressions", status: "failed", exitCode: 0, expectedCount: 1, executedCount: 0,
+        reason: expect.stringContaining("executed 0") },
+    ]);
+  });
+
   it("uses a writable snapshot and private host state, writes full logs and both reports and propagates failure", () => {
     const { runner, gitEnv, isolatedParent, reports } = nightlyFixture(`
       import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -571,9 +634,10 @@ describe("local nightly runner", () => {
       writeFileSync("source-marker.txt", "temporary");
       console.log("in-progress marker present: " + existsSync(${JSON.stringify(join(root, "results", "in-progress.json"))}));
       console.log("lock present: " + existsSync(${JSON.stringify(join(root, "results", ".lock"))}));
-      for (let line = 0; line < 400; line++) console.log("filler line " + line);
+      // Keep the excerpt on one pipe. The runner can receive stdout and stderr in either order.
+      for (let line = 0; line < 400; line++) console.error("filler line " + line);
       console.error("fixture failure ghp_reportSecret refreshToken=rt-hidden");
-      process.exit(7);
+      process.exitCode = 7;
     `);
     const staleSnapshot = join(isolatedParent, "moshihub-nightly-stale");
     mkdirSync(staleSnapshot);
@@ -608,6 +672,7 @@ describe("local nightly runner", () => {
     const fullLog = readFileSync(join(reports, stamp, "steps", "typecheck.log"), "utf8");
     expect(fullLog).toContain("filler line 0\n");
     expect(fullLog).toContain("filler line 399");
+    expect(fullLog).toContain("fixture failure [REDACTED]");
     expect(fullLog).toContain("in-progress marker present: true");
     expect(fullLog).toContain("lock present: true");
     expect(fullLog).not.toContain("ghp_reportSecret");

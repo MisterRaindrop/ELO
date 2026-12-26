@@ -1166,6 +1166,7 @@ export function WorkspaceBoard({
                     <button
                       type="button"
                       className="wb-lane__add-btn"
+                      data-testid={`board-lane-add-${status.id}`}
                       aria-label={createLabel}
                       title={createLabel}
                       onClick={() => handleCreateWorktreeForStatus(status.id)}
