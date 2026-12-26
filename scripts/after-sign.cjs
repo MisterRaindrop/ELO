@@ -193,6 +193,7 @@ module.exports = async function afterSignMacApp(context) {
     join(resourcesPath, "qwen-runtime"),
     join(resourcesPath, "local-voice"),
     join(resourcesPath, "simulator-preview"),
+    join(resourcesPath, "mac-window-capture"),
     join(resourcesPath, "app.asar.unpacked"),
   ];
   const nestedBinaries = [
