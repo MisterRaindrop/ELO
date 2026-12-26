@@ -44,8 +44,19 @@ extension JSONValue {
             messages = prefix.filter { !ids.contains($0.botMessageID) } + incoming
             canLoadEarlier = page.count >= pageSize && serverID(in: page) != nil
         } else {
-            let existing = Set(messages.lazy.map(\.botMessageID))
-            messages = messages + incoming.filter { !existing.contains($0.botMessageID) }
+            let incomingByID = Dictionary(uniqueKeysWithValues: incoming.map { ($0.botMessageID, $0) })
+            var seen = Set<String>()
+            var merged: [JSONValue] = []
+            merged.reserveCapacity(messages.count + incoming.count)
+            for row in messages {
+                let rowID = row.botMessageID
+                seen.insert(rowID)
+                merged.append(incomingByID[rowID] ?? row)
+            }
+            for row in incoming where seen.insert(row.botMessageID).inserted {
+                merged.append(row)
+            }
+            messages = merged
             canLoadEarlier = page.count >= pageSize && serverID(in: page) != nil
         }
         latest = incoming

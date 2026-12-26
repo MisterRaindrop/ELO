@@ -491,6 +491,8 @@ export interface BotDraftInput {
   environment: string;
   runHostId?: string;
   hostIds?: string[];
+  /** When explicitly false, empty `hostIds` is rejected instead of widening to all hosts. */
+  allowAllHosts?: boolean;
   defaultAgent?: AgentBackendId;
   model?: string;
   agentModels?: Partial<Record<string, string>>;

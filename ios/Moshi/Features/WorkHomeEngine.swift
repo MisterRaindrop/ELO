@@ -61,6 +61,7 @@ enum WorkHomeEngine {
             for bot in botSnapshot["bots"].array {
                 if let id = bot["id"].string { botNames[id] = bot["name"].string }
             }
+            let botStatuses = BotMonitor.statuses(in: botSnapshot)
             for conversation in botSnapshot["conversations"].array {
                 let kind = conversation["kind"].string
                 guard kind == "direct" || kind == "group",
@@ -69,7 +70,7 @@ enum WorkHomeEngine {
                 let title = kind == "group"
                     ? (conversation["name"].string ?? "群聊")
                     : (member.flatMap { botNames[$0] } ?? conversation["name"].string ?? "Bot")
-                let status: MinimalWorkHomeStatus = switch BotMonitor.status(botSnapshot, id) {
+                let status: MinimalWorkHomeStatus = switch botStatuses[id] ?? .idle {
                 case .needsYou: .waiting
                 case .running: .running
                 case .idle: .idle
@@ -384,6 +385,7 @@ extension WorkHomeEngine {
             for bot in botSnapshot["bots"].array {
                 if let id = bot["id"].string { botNames[id] = bot["name"].string }
             }
+            let botStatuses = BotMonitor.statuses(in: botSnapshot)
             for conversation in botSnapshot["conversations"].array {
                 let kind = conversation["kind"].string
                 guard kind == "direct" || kind == "group",
@@ -399,7 +401,7 @@ extension WorkHomeEngine {
                 let isLocallyArchived = localArchivedEvents[key] == eventID
                 let isOptimisticallyArchived = optimisticallyArchivedIDs.contains(key)
                 let isOptimisticallyUnarchived = optimisticallyUnarchivedIDs.contains(key)
-                let status = BotMonitor.status(botSnapshot, id)
+                let status = botStatuses[id] ?? .idle
                 let time = relativeTimeLabel(from: date, now: now)
 
                 switch status {

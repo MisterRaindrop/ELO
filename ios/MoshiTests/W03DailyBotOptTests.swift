@@ -38,6 +38,44 @@ import XCTest
         XCTAssertTrue(timeline.canLoadEarlier)
     }
 
+    func testShortPageUpdateRefreshesExistingMessageContentInPlace() {
+        let timeline = BotMessageTimeline(pageSize: 100)
+        XCTAssertTrue(timeline.update([
+            ["id": "m1", "text": "waiting", "meta": ["approvalId": "ap-1"]],
+            ["id": "m2", "text": "second"],
+        ]))
+        XCTAssertTrue(timeline.update([
+            ["id": "m1", "text": "approved", "meta": ["approvalId": "ap-1"]],
+            ["id": "m2", "text": "second"],
+            ["id": "m3", "text": "third"],
+        ]))
+        XCTAssertEqual(timeline.messages.map(\.botMessageID), ["m1", "m2", "m3"])
+        XCTAssertEqual(timeline.messages[0]["text"], "approved")
+    }
+
+    func testBotCardContextSignatureIgnoresUnrelatedBotUpdates() {
+        let messages: [JSONValue] = [
+            ["id": "m1", "meta": ["executionId": "ex-1", "approvalId": "ap-1"]]
+        ]
+        let snap1: JSONValue = [
+            "executions": [["id": "ex-1", "state": "running"], ["id": "ex-other", "state": "running"]],
+            "pendingApprovals": [["id": "ap-1"], ["id": "ap-other"]],
+        ]
+        let snap2: JSONValue = [
+            "executions": [["id": "ex-1", "state": "running"], ["id": "ex-other", "state": "done"]],
+            "pendingApprovals": [["id": "ap-1"]],
+        ]
+        let snap3: JSONValue = [
+            "executions": [["id": "ex-1", "state": "waiting_approval"], ["id": "ex-other", "state": "done"]],
+            "pendingApprovals": [["id": "ap-1"]],
+        ]
+        let c1 = BotCardContext(snapshot: snap1, messages: messages, capabilities: [])
+        let c2 = BotCardContext(snapshot: snap2, messages: messages, capabilities: [])
+        let c3 = BotCardContext(snapshot: snap3, messages: messages, capabilities: [])
+        XCTAssertEqual(c1.signature, c2.signature)
+        XCTAssertNotEqual(c2.signature, c3.signature)
+    }
+
     func testLegacyRowsDoNotBecomeServerPaginationCursors() {
         let legacy: [JSONValue] = (0..<3).map { index in
             ["text": .string("legacy \(index)"), "sender": .string("bot")]

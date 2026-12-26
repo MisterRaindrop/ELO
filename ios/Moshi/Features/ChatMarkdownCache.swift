@@ -288,7 +288,8 @@ final class ChatMarkdownCache: @unchecked Sendable {
 
     private func linkified(for source: String, generation: Int?) -> AttributedString {
         value(in: linkifiedText, for: source, generation: generation) {
-            linkify(source)
+            guard source.utf8.count <= 8_000 else { return AttributedString(source) }
+            return linkify(source)
         }
     }
 

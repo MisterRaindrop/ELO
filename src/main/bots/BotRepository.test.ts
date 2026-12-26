@@ -337,6 +337,9 @@ describe("BotRepository", () => {
     const { bot, conversation } = repository.createBot({ ...draft, hostIds: ["h1", "h2", "h1"] });
     expect(repository.getBot(bot.id)?.hostIds).toEqual(["h1", "h2"]);
     expect(repository.updateBot(bot.id, { ...draft, hostIds: [] }).hostIds).toBeUndefined();
+    expect(() => repository.createBot({ ...draft, allowAllHosts: false, hostIds: [] })).toThrow("至少选择一台主机");
+    expect(() => repository.createBot({ ...draft, allowAllHosts: false })).toThrow("至少选择一台主机");
+    expect(repository.createBot({ ...draft, allowAllHosts: false, hostIds: ["h1"] }).bot.hostIds).toEqual(["h1"]);
     // Many hosts are kept, not silently cut; an absurd number is refused.
     const many = Array.from({ length: 80 }, (_, index) => `h${index}`);
     expect(repository.updateBot(bot.id, { ...draft, hostIds: many }).hostIds).toHaveLength(80);

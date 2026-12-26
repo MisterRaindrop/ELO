@@ -180,6 +180,19 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         errorMessage = nil
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let createWorktree = dir.isGit && branch == Self.newWorktree
+        let resolvedModel = selectedAgent.dailyChatModelID ?? ""
+        let resolvedEffort: String = switch effort {
+        case .auto: ""
+        case .low: "low"
+        case .medium: "medium"
+        case .high: "high"
+        case .xhigh: "xhigh"
+        }
+        let resolvedPermission: String = switch permission {
+        case .auto: "auto"
+        case .ask: "default"
+        case .full: "full"
+        }
         do {
             let (session, result) = try await store.startSession(
                 hostID: env.hostID,
@@ -189,12 +202,21 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
                 createWorktree: createWorktree,
                 worktreeTask: createWorktree ? String(trimmed.prefix(14)) : "",
                 worktreeBranch: dir.isGit && !createWorktree ? branch : "",
+                model: resolvedModel,
+                effort: resolvedEffort,
+                permission: resolvedPermission,
                 prompt: trimmed
             )
-            // The bridge can keep the terminal even if the agent or first message failed.
+            // The bridge can keep the terminal even if the agent or first message failed or stayed pending.
             let message = result.launchError ?? ""
-            if !message.isEmpty || result.launch == "failed" || result.launch == "unavailable" {
-                let reason = message.isEmpty ? "Agent 启动失败。" : message
+            if !message.isEmpty || result.launch == "failed" || result.launch == "unavailable" ||
+                result.launch == "busy" || result.launch == "copy_mode" {
+                let fallback: String = switch result.launch {
+                case "busy": "目标终端正在忙，首条指令未发出，草稿已保留。"
+                case "copy_mode": "目标终端处于复制模式，首条指令未发出，草稿已保留。"
+                default: "Agent 启动失败。"
+                }
+                let reason = message.isEmpty ? fallback : message
                 errorMessage = "会话「\(session.name)」已创建。\(reason)"
                 return nil
             }

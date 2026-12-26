@@ -112,6 +112,7 @@ final class TerminalHolder: UIView {
     private var appearance: Appearance?
     private var scrollbar: TerminalScrollbar?
     private(set) var cellHeight: CGFloat = 20
+    private(set) var cellWidth: CGFloat = 9
     private weak var model: LiveTerminalModel?
     private var pinchResize: (Int, Int)?
     var canDisplayOutput: Bool { renderingVisible && window != nil }
@@ -300,9 +301,14 @@ final class TerminalHolder: UIView {
 
     /// The lower of the cursor and the last nonblank line, in points from the top.
     func contentBottom() -> CGFloat {
+        let cursor = cursorBottom ?? 0
+        if alternateScreenEnabled { return max(cursor, bounds.height) }
+        if cursor > 0, bounds.height > 0, cursor >= bounds.height - cellHeight {
+            return cursor
+        }
         let rows = session?.readViewportText()?.split(separator: "\n", omittingEmptySubsequences: false) ?? []
         let lastRow = rows.lastIndex { !$0.allSatisfy(\.isWhitespace) }.map { CGFloat($0 + 1) * cellHeight } ?? 0
-        return max(lastRow, cursorBottom ?? 0)
+        return max(lastRow, cursor)
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -395,6 +401,9 @@ final class TerminalHolder: UIView {
         // changes the remote PTY size, after Ghostty has applied the grid resize.
         let scale = window?.screen.scale ?? UIScreen.main.scale
         cellHeight = CGFloat(size.cellHeightPixels) / scale
+        if size.cellWidthPixels > 0 {
+            cellWidth = CGFloat(size.cellWidthPixels) / scale
+        }
     }
     func terminalDidRequestClipboardConfirmation(_ request: TerminalClipboardConfirmationRequest) {
         guard let model else {

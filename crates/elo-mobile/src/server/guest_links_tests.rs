@@ -558,3 +558,26 @@ async fn guest_link_expires_at_exactly_24_hours() {
     assert_eq!(server.list().await, json!([]));
     assert_eq!(server.view(&link).await.status, 410);
 }
+
+#[tokio::test]
+async fn write_receipts_evict_oldest_completed_instead_of_failing_at_cap() {
+    let server = TestServer::start().await;
+    let device = server.state.0.auth.active_devices().unwrap().into_iter().next().unwrap();
+    for i in 0..(MAX_RECEIPTS + 5) {
+        let req_id = format!("req-{i}");
+        let mut fp = [0u8; 32];
+        fp[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let val = server
+            .state
+            .once(&device, Some(&req_id), fp, false, async move {
+                Ok(json!({ "n": i }))
+            })
+            .await
+            .expect("write beyond MAX_RECEIPTS must evict oldest completed receipt");
+        assert_eq!(val["n"], json!(i));
+    }
+    let writes = server.state.0.writes.lock().unwrap();
+    assert_eq!(writes.receipts.len(), MAX_RECEIPTS);
+    assert!(!writes.receipts.contains_key(&(device.id.clone(), "req-0".to_owned())));
+    assert!(writes.receipts.contains_key(&(device.id, format!("req-{}", MAX_RECEIPTS + 4))));
+}

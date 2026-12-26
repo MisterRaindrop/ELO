@@ -77,6 +77,18 @@ struct UplinkSpaceDiscoveryTests {
         state.apply(try #require(try UplinkSpaceEventsClient.decodeEvent(onlineJSON)))
         #expect(state.onlineNodeIDs(for: "spc_1") == Set(["uplink/spc_1/host_off"]))
 
+        // Out-of-order stale incremental event (seq 2 < lastSnapshotSeq 4) must be ignored.
+        let staleOfflineJSON = Data("""
+        {
+          "type": "host_offline",
+          "snapshotSeq": 2,
+          "hostId": "host_off",
+          "host": {"host_id": "host_off", "name": "offline-box", "status": "active", "online": false, "capabilities": ["ssh", "core"]}
+        }
+        """.utf8)
+        state.apply(try #require(try UplinkSpaceEventsClient.decodeEvent(staleOfflineJSON)))
+        #expect(state.onlineNodeIDs(for: "spc_1") == Set(["uplink/spc_1/host_off"]))
+
         let rosterJSON = Data("""
         {"type": "roster_updated", "version": 7, "root_epoch": 1}
         """.utf8)

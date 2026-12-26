@@ -135,7 +135,7 @@ interface MobileBotCommands {
 export function registerMobileBotCommands(commandRegistry: CommandRegistry, {
   mobileBots, botSharing, botComputers, botCore, handlers, supervisor, scheduleStore, getBotScheduler,
 }: MobileBotCommands): void {
-  commandRegistry.set("mobile:bot-snapshot", () => mobileBots.snapshot());
+  commandRegistry.set("mobile:bot-snapshot", (value) => mobileBots.snapshot(value));
   commandRegistry.set("mobile:bot-needs-you", () => mobileBots.needsYou());
   commandRegistry.set("mobile:bot-repo-rules", (value) => mobileBots.repoRules(value));
   commandRegistry.set("mobile:bot-repo-rule-toggle", (value) => mobileBots.setRepoRuleEnabled(value));

@@ -13,24 +13,37 @@ import os
 
     static func install(_ store: WorkspaceStore) {
         self.store = store
-        ActivityDecisions.handler = { activityID, approve in await decide(activityID: activityID, approve: approve) }
+        ActivityDecisions.tokenHandler = { activityID, approve, approvalToken in
+            await decide(activityID: activityID, approve: approve, approvalToken: approvalToken)
+        }
     }
 
     /// Answers the request on a card, then shows on the card what happened.
-    static func decide(activityID: String, approve: Bool) async {
+    static func decide(activityID: String, approve: Bool, approvalToken: String? = nil) async {
         log.info("card decision \(approve ? "approve" : "deny", privacy: .public) store=\(store != nil) cards=\(Activity<MoshiActivityAttributes>.activities.count)")
         guard let store, let activity = Activity<MoshiActivityAttributes>.activities.first(where: { $0.id == activityID }) else { return }
-        await decide(state: activity.content.state, approve: approve, store: store) { content in
+        if !activity.attributes.macFingerprint.isEmpty,
+           let connectedFingerprint = store.macClient?.credentials.fingerprint,
+           connectedFingerprint != activity.attributes.macFingerprint {
+            log.warning("card decision ignored: mac fingerprint mismatch")
+            return
+        }
+        await decide(state: activity.content.state, approve: approve, expectedApprovalToken: approvalToken, store: store) { content in
             await BotActivity.update(activityID, content)
         }
     }
 
     static func decide(
-        state initial: MoshiActivityAttributes.ContentState, approve: Bool, store: WorkspaceStore,
+        state initial: MoshiActivityAttributes.ContentState, approve: Bool,
+        expectedApprovalToken: String? = nil, store: WorkspaceStore,
         publish: (ActivityContent<MoshiActivityAttributes.ContentState>) async -> Void
     ) async {
         var state = initial
         guard let approval = state.approval else { log.info("card has no request"); return }
+        if let expectedApprovalToken, !expectedApprovalToken.isEmpty, approval.token != expectedApprovalToken {
+            log.warning("card decision aborted: approval changed during unlock")
+            return
+        }
         guard deciding.insert(approval).inserted else { return }
         defer { deciding.remove(approval) }
         do {

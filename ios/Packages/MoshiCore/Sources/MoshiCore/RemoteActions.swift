@@ -115,6 +115,9 @@ extension WorkspaceStore {
         worktreeTask: String = "",
         worktreeBranch: String = "",
         worktreeBase: String? = nil,
+        model: String = "",
+        effort: String = "",
+        permission: String = "",
         prompt: String = ""
     ) async throws -> (session: TerminalSession, result: MobileSessionStartResult) {
         if !isRemote {
@@ -131,7 +134,8 @@ extension WorkspaceStore {
         ]
         for (key, value) in [
             "directory": directory, "name": name, "worktreeTask": worktreeTask,
-            "worktreeBranch": worktreeBranch, "worktreeBase": worktreeBase ?? "", "prompt": prompt,
+            "worktreeBranch": worktreeBranch, "worktreeBase": worktreeBase ?? "",
+            "model": model, "effort": effort, "permission": permission, "prompt": prompt,
         ] where !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             input[key] = .string(value)
         }

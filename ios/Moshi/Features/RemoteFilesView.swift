@@ -492,7 +492,7 @@ private struct RemoteDocumentSource: View {
 
     init(content: String, filePath: String = "", highlightLine: Int? = nil) {
         let ext = (filePath as NSString).pathExtension
-        tokenizedLines = CodeHighlighter.tokenize(content, language: ext)
+        tokenizedLines = CodeHighlighter.tokenizeAll(content, language: ext)
         self.highlightLine = highlightLine
     }
 

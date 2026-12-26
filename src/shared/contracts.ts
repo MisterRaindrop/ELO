@@ -241,6 +241,8 @@ export interface SaveHostInput {
   preferredTransport: PreferredTransport;
   /** Ignored for hosts other than this Mac, which keep tmux for now. */
   sessionKeeper?: SessionKeeper;
+  /** When true (and `hostId` is omitted), fail instead of silently overwriting an existing host with the same SSH identity. */
+  createOnly?: boolean;
 }
 
 export interface MoveHostInput {

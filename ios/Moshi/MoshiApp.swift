@@ -42,7 +42,7 @@ struct MoshiApp: App {
             }
             VoiceSettings.resetForTesting()
         }
-        let store = WorkspaceStore(persistence: FileWorkspacePersistence(url: url))
+        let store = WorkspaceStore(persistence: FileWorkspacePersistence(url: url, asyncWrites: !testing))
         var restoreConnection = !testing
         #if DEBUG
         if testing && ProcessInfo.processInfo.arguments.contains("--restore-ui-test-connection") { restoreConnection = true }
@@ -162,10 +162,15 @@ struct AppRoot: View {
             .onChange(of: [security.appLockEnabled, security.approvalBiometricRequired]) { _, _ in
                 BotMonitor.registerCategories()
             }
+            .onChange(of: scenePhase) { _, nextPhase in
+                if nextPhase != .active { store.flushPersistence() }
+            }
             .task(id: scenePhase) {
                 guard scenePhase == .active else { return }
                 await discovery.restoreOnStartup(store: store)
-                await discovery.syncPushTokenIfAvailable()
+                // Push token registration runs in parallel so cold-start/foreground wake never stalls up to 15s.
+                let pushSyncTask = Task { await discovery.syncPushTokenIfAvailable() }
+                defer { pushSyncTask.cancel() }
                 if let client = store.macClient {
                     try? await client.resumeForeground()
                     await client.probeDirectNow()

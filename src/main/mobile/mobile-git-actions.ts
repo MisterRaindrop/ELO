@@ -339,8 +339,15 @@ export class MobileGitActions {
     const input = request(value), number = positiveInteger(input.number, "PR number");
     const method = input.method === undefined ? "merge" : input.method;
     if (typeof method !== "string" || !mergeMethods.includes(method)) throw new Error("Invalid PR merge method");
+    const expectedHeadSha = input.expectedHeadSha === undefined ? undefined : text(input.expectedHeadSha, "PR head SHA", 64).trim();
+    if (expectedHeadSha !== undefined && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(expectedHeadSha)) {
+      throw new Error("Invalid expected PR head SHA");
+    }
     return this.repository(input, async (host, cwd) => {
-      const { stdout, stderr } = await this.runGh(host, cwd, ["pr", "merge", String(number), `--${method}`], "合并 PR", { outputLimitBytes: 64 * 1024, tail: true });
+      const { stdout, stderr } = await this.runGh(host, cwd, [
+        "pr", "merge", String(number), `--${method}`,
+        ...(expectedHeadSha ? [`--match-head-commit=${expectedHeadSha}`] : []),
+      ], "合并 PR", { outputLimitBytes: 64 * 1024, tail: true });
       return { ok: true, number, output: redactSecrets([stdout, stderr].filter(Boolean).join("\n").trim()) };
     });
   }

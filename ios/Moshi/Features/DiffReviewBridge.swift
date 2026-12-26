@@ -14,20 +14,41 @@ public struct DiffReviewItem: Identifiable, Equatable, Sendable {
 @Observable @MainActor public final class DiffReviewBridge {
     public static let shared = DiffReviewBridge()
 
+    private struct Scope: Hashable {
+        let sessionID: String?
+        let hostID: String?
+        let repository: String?
+    }
+
     public private(set) var activeSessionID: String?
     public private(set) var activeHostID: String?
     public private(set) var activeRepository: String?
     public private(set) var annotations: [DiffReviewItem] = []
     /// A prompt ready to paste into a composer when the bound Agent cannot receive it.
     public private(set) var fallbackDraft: String?
+    @ObservationIgnored private var scopedAnnotations: [Scope: [DiffReviewItem]] = [:]
+    @ObservationIgnored private var scopedFallbackDrafts: [Scope: String] = [:]
     private var isSending = false
 
     public init() {}
 
+    private var currentScope: Scope {
+        Scope(sessionID: activeSessionID, hostID: activeHostID, repository: activeRepository)
+    }
+
     public func bindSession(id: String?, hostID: String?, directory: String?) {
+        let next = Scope(sessionID: id, hostID: hostID, repository: directory)
+        let previous = currentScope
+        guard next != previous else { return }
+        if annotations.isEmpty { scopedAnnotations.removeValue(forKey: previous) }
+        else { scopedAnnotations[previous] = annotations }
+        if let fallbackDraft { scopedFallbackDrafts[previous] = fallbackDraft }
+        else { scopedFallbackDrafts.removeValue(forKey: previous) }
         activeSessionID = id
         activeHostID = hostID
         activeRepository = directory
+        annotations = scopedAnnotations[next] ?? []
+        fallbackDraft = scopedFallbackDrafts[next]
     }
 
     public func addAnnotation(filePath: String, startLine: Int, endLine: Int, snippetLines: [String], comment: String) {
@@ -35,15 +56,20 @@ public struct DiffReviewItem: Identifiable, Equatable, Sendable {
         guard !comment.isEmpty else { return }
         annotations.append(DiffReviewItem(id: UUID(), filePath: filePath, startLine: startLine, endLine: endLine,
                                           snippetLines: snippetLines, comment: comment))
+        scopedAnnotations[currentScope] = annotations
     }
 
     public func removeAnnotation(id: UUID) {
         annotations.removeAll { $0.id == id }
+        if annotations.isEmpty { scopedAnnotations.removeValue(forKey: currentScope) }
+        else { scopedAnnotations[currentScope] = annotations }
     }
 
     public func clear() {
         annotations.removeAll()
         fallbackDraft = nil
+        scopedAnnotations.removeValue(forKey: currentScope)
+        scopedFallbackDrafts.removeValue(forKey: currentScope)
     }
 
     public func formattedPrompt(repository: String? = nil) -> String {
@@ -99,6 +125,7 @@ public struct DiffReviewItem: Identifiable, Equatable, Sendable {
               store.session(sessionID)?.hostID == hostID,
               let client = store.macClient, store.capabilities.contains(chat), store.capabilities.contains(send) else {
             fallbackDraft = prompt
+            scopedFallbackDrafts[currentScope] = prompt
             return prompt
         }
         // This read can fail when the pane has no Agent. The draft remains usable in that case.
@@ -111,6 +138,7 @@ public struct DiffReviewItem: Identifiable, Equatable, Sendable {
               let identity = transcript["identity"].string, !identity.isEmpty,
               let sequence = transcript["sequence"].number else {
             fallbackDraft = prompt
+            scopedFallbackDrafts[currentScope] = prompt
             return prompt
         }
 
@@ -120,7 +148,10 @@ public struct DiffReviewItem: Identifiable, Equatable, Sendable {
         ])
         guard receipt["sent"].bool else { throw MacError.invalidResponse }
         annotations.removeAll { sentIDs.contains($0.id) }
+        if annotations.isEmpty { scopedAnnotations.removeValue(forKey: currentScope) }
+        else { scopedAnnotations[currentScope] = annotations }
         fallbackDraft = nil
+        scopedFallbackDrafts.removeValue(forKey: currentScope)
         return prompt
     }
 }

@@ -251,6 +251,7 @@ describe("DailyChatService", () => {
     await f.service.closeAll();
     const restarted = new DailyChatService(f.deps);
     expect(await restarted.createAndSend(req)).toMatchObject({ chat: { id: first.chat.id }, turnId: first.turnId });
+    await expect(restarted.createAndSend({ ...req, text: "Edited prompt on retry" })).rejects.toThrow("草稿内容已修改");
     expect(f.createAdapter).toHaveBeenCalledOnce();
     await restarted.closeAll();
   });

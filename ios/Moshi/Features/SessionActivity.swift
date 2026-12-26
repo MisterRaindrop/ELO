@@ -119,6 +119,9 @@ import MoshiCore
 
     static func respond(_ info: [String: String], action: String, text: String) async {
         if let conversationID = info["botConversationID"] {
+            if let mac = info["macFingerprint"], !mac.isEmpty {
+                guard let credentials = try? MacCredentials.load(), credentials.fingerprint == mac else { return }
+            }
             // A button pressed on the notification is answered in place; only a tap opens the chat.
             switch action {
             case "approve", "deny":

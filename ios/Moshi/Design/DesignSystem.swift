@@ -194,11 +194,12 @@ extension TerminalFont {
 // MARK: Shared pieces of the black-and-white lists
 
 /// A tap you can feel, for the few moments that deserve one.
+/// Routed through `MoshiHaptics` so all call sites respect the user's haptics toggle and reuse generators.
 @MainActor enum Haptics {
-    static func tap() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-    static func select() { UISelectionFeedbackGenerator().selectionChanged() }
-    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
-    static func warning() { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+    static func tap() { MoshiHaptics.play(.send) }
+    static func select() { MoshiHaptics.play(.selection) }
+    static func success() { MoshiHaptics.play(.buildSucceeded) }
+    static func warning() { MoshiHaptics.play(.errorOrAbort) }
 }
 
 extension SessionBoardColumn {
