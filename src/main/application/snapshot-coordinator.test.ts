@@ -80,6 +80,32 @@ describe("SnapshotCoordinator", () => {
     expect(coordinator.getSnapshot().hosts[0].runtimeState).toBe("online");
   });
 
+  it.each(["online", "offline", "disconnect"])("holds the original barrier through replacement until %s", async (result) => {
+    const probes: Array<{ resolve: (value: SessionRecord[]) => void; reject: (error: Error) => void }> = [];
+    const coordinator = new SnapshotCoordinator(
+      { list: async () => [] }, { list: async () => [host] },
+      { snapshot: () => new Promise<SessionRecord[]>((resolve, reject) => probes.push({ resolve, reject })) },
+    );
+    await coordinator.initialize(() => false);
+    const ready = coordinator.pendingInitialProbes.get(host.id)!;
+    const settled = vi.fn();
+    void ready.then(settled);
+    const replaced = coordinator.syncHost(host.id);
+    const latest = coordinator.syncHost(host.id);
+    await replaced;
+    expect(coordinator.pendingInitialProbes.get(host.id)).toBe(ready);
+    expect(settled).not.toHaveBeenCalled();
+    if (result === "disconnect") coordinator.disconnectHost(host.id);
+    else if (result === "offline") probes[2].reject(new Error("offline"));
+    else probes[2].resolve([session]);
+    await ready;
+    expect(coordinator.pendingInitialProbes.size).toBe(0);
+    expect(coordinator.getSnapshot().hosts[0]).toMatchObject({
+      runtimeState: result === "disconnect" ? "disconnected" : result, sessions: result === "online" ? [session] : [],
+    });
+    await latest;
+  });
+
   it("uses the supplied startup language and publishes language changes to renderers", async () => {
     const coordinator = new SnapshotCoordinator(
       { list: async () => [] }, { list: async () => [] }, { snapshot: async () => [] }, "en",

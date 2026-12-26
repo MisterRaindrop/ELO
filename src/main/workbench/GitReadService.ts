@@ -17,6 +17,14 @@ const HISTORY_CONTEXT_TTL = 5 * 60_000;
 const HISTORY_CONTEXT_COUNT = 12;
 const HISTORY_CONTEXT_MAX_BYTES = 512 * 1024;
 
+type WorktreeStatus = Omit<RemoteGitStatus, "directory" | "commits" | "hasMoreCommits" | "historyRef">;
+interface HistoryContext {
+  generation: number;
+  historyRef?: string;
+  checkout?: string;
+  cached?: { expires: number; status: WorktreeStatus };
+}
+
 const DISCOVER_REPOSITORY_SCRIPT = String.raw`
 directory=$1
 if [ -z "$directory" ]; then directory=$HOME; fi
@@ -81,15 +89,26 @@ root=$1
 offset=$2
 limit=$3
 ref=$4
-if [ -n "$ref" ]; then
-  if ! git -C "$root" show-ref --verify --quiet "$ref"; then
-    printf 'MISSING_REF\n'
-    exit 0
+snapshot() {
+  head=$(git -C "$root" rev-parse --verify HEAD 2>/dev/null || true)
+  branch=$(git -C "$root" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  tip=
+  if [ -n "$ref" ]; then
+    tip=$(git -C "$root" show-ref --verify --hash "$ref" 2>/dev/null) || return 1
   fi
+  printf 'CHECKOUT\t%s\t%s\t%s' "$head" "$branch" "$tip"
+}
+if ! before=$(snapshot); then
+  printf 'MISSING_REF\n'
+  exit 0
+fi
+printf '%s\n' "$before"
+if [ -n "$ref" ]; then
   git -C "$root" log "$ref" --topo-order --skip "$offset" -n "$limit" --date=iso-strict '--format=%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%D%x1f%s%x1e' 2>/dev/null || true
 else
   git -C "$root" log --all --topo-order --skip "$offset" -n "$limit" --date=iso-strict '--format=%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%D%x1f%s%x1e' 2>/dev/null || true
 fi
+if [ "$before" != "$(snapshot)" ]; then printf '\nCHANGED_HEAD\n'; fi
 `;
 
 const DIFF_SCRIPT = String.raw`
@@ -156,10 +175,8 @@ const COMMIT_NUMSTAT_SCRIPT = COMMIT_FILES_SCRIPT.replaceAll("--name-status", "-
 export class GitReadService {
   // Both renderers replace the whole status when appending commits. Only a
   // continuation may reuse its worktree context. Offset zero always refreshes.
-  private readonly contexts = new Map<string, {
-    expires: number;
-    status: Omit<RemoteGitStatus, "directory" | "commits" | "hasMoreCommits" | "historyRef">;
-  }>();
+  private readonly contexts = new Map<string, HistoryContext>();
+  private generation = 0;
 
   constructor(private readonly runner: RemoteCommandRunner) {}
 
@@ -168,6 +185,8 @@ export class GitReadService {
     if (!Number.isSafeInteger(historyOffset) || historyOffset < 0) {
       throw new Error("Invalid Git history offset");
     }
+    // Discovery itself can finish out of order for two paths in the same repository.
+    const generation = ++this.generation;
     const discovery = await this.runner.run(
       host,
       ["sh", "-c", DISCOVER_REPOSITORY_SCRIPT, "moshi-hub-git", safeDirectory],
@@ -187,6 +206,7 @@ export class GitReadService {
     const root = parsed.repositoryPath;
     const key = JSON.stringify([hostConnectionKey(host), host.updatedAt, root]);
     const context = this.contexts.get(key);
+    const changed = () => new Error("Git 分支或提交已变化，请刷新历史记录。");
     const readPage = async () => {
       const log = await this.runner.run(
         host,
@@ -195,22 +215,43 @@ export class GitReadService {
         { timeoutMs: 20_000 },
       );
       if (log.stdout.trim() === "MISSING_REF") throw new Error("选定的 Git 分支已不存在，请刷新分支列表。");
-      const history = parseGitLog(log.stdout);
+      if (log.stdout.endsWith("\nCHANGED_HEAD\n")) throw changed();
+      const header = /^CHECKOUT\t([^\t\n]*)\t([^\t\n]*)\t([^\t\n]*)\n/u.exec(log.stdout);
+      if (historyOffset > 0) {
+        if (this.contexts.get(key) !== context || (context && context.generation > generation)) throw changed();
+        if (context?.checkout && context.historyRef === historyRef && context.checkout !== header?.[0]) throw changed();
+      }
+      const history = parseGitLog(header ? log.stdout.slice(header[0].length) : log.stdout);
       return {
-        commits: history.slice(0, REMOTE_GIT_HISTORY_PAGE_SIZE),
-        hasMoreCommits: history.length > REMOTE_GIT_HISTORY_PAGE_SIZE,
+        check(status: WorktreeStatus): void {
+          if (header && (header[1] !== (status.headHash ?? "") || header[2] !== (status.detached ? "" : status.branch ?? ""))) throw changed();
+        },
+        checkout: header?.[0],
+        page: {
+          commits: history.slice(0, REMOTE_GIT_HISTORY_PAGE_SIZE),
+          hasMoreCommits: history.length > REMOTE_GIT_HISTORY_PAGE_SIZE,
+        },
       };
     };
-    if (historyOffset > 0 && context && context.expires > Date.now()
-      && (!historyRef || context.status.branches?.includes(historyRef))) {
+    const cached = context?.cached;
+    if (historyOffset > 0 && cached && cached.expires > Date.now() && historyRef === context?.historyRef) {
+      const log = await readPage();
+      log.check(cached.status);
       return {
         directory: parsed.directory,
-        ...context.status,
+        ...cached.status,
         ...(historyRef ? { historyRef } : {}),
-        ...await readPage(),
+        ...log.page,
       };
     }
-    this.contexts.delete(key);
+    // Reserve the cache entry before reading. A late read, an evicted entry, or
+    // a continuation on a cold cache cannot publish over a newer first page.
+    const refresh: HistoryContext = { generation, historyRef };
+    if (historyOffset === 0 && (!context || generation > context.generation)) {
+      this.contexts.delete(key);
+      this.contexts.set(key, refresh);
+      if (this.contexts.size > HISTORY_CONTEXT_COUNT) this.contexts.delete(this.contexts.keys().next().value!);
+    }
     const readRefs = () => this.runner.run(host,
       ["git", "-C", root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"],
       { timeoutMs: 20_000 });
@@ -242,7 +283,7 @@ export class GitReadService {
       branches = branchList(refs);
       rest = others;
     }
-    const [branchResult, statusResult, page] = rest;
+    const [branchResult, statusResult, log] = rest;
     const branch = parseBranch(branchResult.stdout);
     const status = {
       repositoryPath: root,
@@ -252,12 +293,17 @@ export class GitReadService {
       detached: branch.detached,
       changes: parseGitStatus(statusResult.stdout),
     };
-    if (Buffer.byteLength(statusResult.stdout) + branches.reduce((sum, ref) => sum + Buffer.byteLength(ref), 0)
-      <= HISTORY_CONTEXT_MAX_BYTES) {
-      this.contexts.set(key, { status, expires: Date.now() + HISTORY_CONTEXT_TTL });
-      if (this.contexts.size > HISTORY_CONTEXT_COUNT) this.contexts.delete(this.contexts.keys().next().value!);
+    log.check(status);
+    if (this.contexts.get(key) === refresh) {
+      // Keep the small checkout identity even when the worktree data is too
+      // large or too old to reuse. A refresh of that data must not cross HEAD.
+      refresh.checkout = log.checkout;
+      if (Buffer.byteLength(statusResult.stdout) + branches.reduce((sum, ref) => sum + Buffer.byteLength(ref), 0)
+        <= HISTORY_CONTEXT_MAX_BYTES) {
+        refresh.cached = { status, expires: Date.now() + HISTORY_CONTEXT_TTL };
+      }
     }
-    return { directory: parsed.directory, ...status, ...(historyRef ? { historyRef } : {}), ...page };
+    return { directory: parsed.directory, ...status, ...(historyRef ? { historyRef } : {}), ...log.page };
   }
 
   async diff(

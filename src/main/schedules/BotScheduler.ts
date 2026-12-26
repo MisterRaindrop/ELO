@@ -173,11 +173,6 @@ export class BotScheduler {
       if (!this.store.claim(due.schedule.id, due.runKey, at, due.scheduledAt)) continue;
       const run = this.store.run(due.schedule.id, due.runKey);
       if (!run) continue;
-      if (this.store.shouldSkip(due, at)) {
-        this.settle(() => this.store.completeRun(run.id, "skipped", "错过执行时间且计划策略为跳过", at));
-        this.emit(due.schedule.conversationId);
-        continue;
-      }
       await this.dispatch(run);
     }
     // Upkeep owns its single-flight guard and durable weekly claims. Its brain calls must not
@@ -256,6 +251,15 @@ export class BotScheduler {
   private async dispatch(pending: BotScheduleRunRecord): Promise<void> {
     if (this.supervisor.pausedAll) return;
     const schedule = this.store.get(pending.scheduleId);
+    // A pending occurrence can outlive its grace period while a host is probing.
+    // Check the original scheduled time on every entry, including startup replay.
+    const at = this.now();
+    if (schedule && pending.trigger === "schedule" && pending.attempt === 0
+      && this.store.shouldSkip({ schedule, runKey: pending.runKey, scheduledAt: pending.scheduledAt }, at)) {
+      this.settle(() => this.store.completeRun(pending.id, "skipped", "错过执行时间且计划策略为跳过", at));
+      this.emit(schedule.conversationId);
+      return;
+    }
     const conversation = schedule && this.bots.getConversation(schedule.conversationId);
     // A tmux session only appears after its host's first scan. Keep the durable
     // receipt pending without consuming an attempt or counting a breaker failure.
@@ -268,7 +272,7 @@ export class BotScheduler {
       runs.set(pending.id, pending);
       return;
     }
-    const run = this.store.tryStartRun(pending.id, this.now());
+    const run = this.store.tryStartRun(pending.id, at);
     if (!run) {
       this.emitSchedule(pending.scheduleId);
       return;

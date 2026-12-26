@@ -69,6 +69,7 @@ import { ClaudeChat } from "./claude-chat";
 import { CodexChat } from "./codex-chat";
 import {
   checkChatMessage,
+  DeliveryUnknownError,
   withoutTerminalVariables,
   type ChatActivity,
   type ChatConnection,
@@ -91,6 +92,8 @@ const IDLE_STOPPED_REASON = "空闲超时已自动停止，发消息会接着这
 const PATCH_INTERVAL_MS = 50;
 const RUNTIME_WRITE_SHUTDOWN_TIMEOUT_MS = 1_000;
 const ENDING = "正在结束 Agent…";
+const QUEUE_UNKNOWN = "这条队列消息送达状态未知，请核对历史后再处理。";
+const QUEUE_CLOSED = "Agent 已关闭，队列已暂停";
 const MINIMAL_SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const MINIMAL_ENV_KEYS = ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "TERM"] as const;
 
@@ -293,6 +296,18 @@ function classifyChange(
   return "timeline-delta";
 }
 
+interface Outstanding {
+  seq: number;
+  auto: boolean;
+  state: "sending" | "turn" | "ended";
+  clientMessageId: string;
+  queued: boolean;
+  submitted?: boolean;
+  accepted?: boolean;
+  joined?: boolean;
+  joinedIds?: string[];
+}
+
 interface Chat {
   record: StructuredChatRecord;
   timeline: ChatTimeline;
@@ -355,15 +370,13 @@ interface Chat {
   idleStopped?: boolean;
   /** The user's last message, which 重试 sends again. */
   lastSent?: { text: string; images: ChatImage[]; clientMessageId?: string };
-  /** Active clientMessageId awaiting provider acceptance / turn completion. */
-  activeSubmissionId?: string;
   /**
    * The messages Moshi handed the Agent, oldest first, by where each stands: "sending" until its
    * send settles, then "turn" (it started a turn of its own) or gone (it joined the running turn, or
    * was refused); "ended" when its own turn ended before its send settled. The running-turn mark
    * stands while any is sending or running. One rule decides a cut (see `turnEnded`).
    */
-  outstanding: Array<{ seq: number; auto: boolean; state: "sending" | "turn" | "ended"; clientMessageId?: string }>;
+  outstanding: Outstanding[];
   /** Numbers the entries of `outstanding`. */
   turnSeq: number;
   /**
@@ -377,8 +390,6 @@ interface Chat {
   restartHandled?: boolean;
   /** Per-chat follow-up message queue drained FIFO when a turn completes. */
   queue: ChatMessageQueue;
-  dispatchingItemId?: string;
-  pendingDispatchId?: string;
   pendingQueueWrites: Array<() => void>;
   queueRetryTimer?: ReturnType<typeof setTimeout>;
   queueRetryDelay?: number;
@@ -507,7 +518,6 @@ export class StructuredChatService {
         this.ledger.updateQueueState(chatId, chat.queue.isPaused, chat.queue.pauseReason);
       });
       chat.pendingQueueWrites.length = 0;
-      chat.pendingDispatchId = undefined;
       chat.queueRetryDelay = undefined;
     } catch (error) {
       if (!chat.queueRetryDelay || this.quitting) console.error("聊天队列保存失败", chatId, error);
@@ -522,7 +532,7 @@ export class StructuredChatService {
         if (chat.queueRetryTimer) return;
         chat.timeline.upsert({ id, kind: "notice", text: "队列已重新保存。" });
         this.schedule(chat, true);
-        if (chat.activity === "idle") this.scheduleDrainQueue(chatId);
+        if (!chat.queue.isPaused && chat.stopReason !== "user_closed" && chat.activity === "idle") this.scheduleDrainQueue(chatId);
       }, chat.queueRetryDelay);
       chat.queueRetryTimer.unref?.();
     }
@@ -960,6 +970,7 @@ export class StructuredChatService {
       const input = value as { id?: unknown; text?: unknown };
       if (typeof input.id !== "string" || !input.id) throw new Error("无效的队列消息");
       this.requireWritableQueue(chat);
+      this.requireRetryableItem(chat, input.id);
       const updated = chat.queue.edit(input.id, input.text as string);
       if (!updated) throw new Error("队列里找不到这条消息");
       this.persistQueue(chat, () => this.ledger.updateItemText(chatId, updated.id, updated.text));
@@ -975,6 +986,7 @@ export class StructuredChatService {
       if (typeof input.id !== "string" || !input.id) throw new Error("无效的队列消息");
       this.requireWritableQueue(chat);
       const id = input.id;
+      if (chat.outstanding.some((entry) => entry.clientMessageId === id)) throw new Error("队列消息正在发送，请稍后重试");
       if (!chat.queue.remove(id)) throw new Error("队列里找不到这条消息");
       this.persistQueue(chat, () => this.ledger.removeItem(chatId, id));
       this.syncIdleTimer(chat);
@@ -1001,6 +1013,8 @@ export class StructuredChatService {
     return this.withChatLock(chatId, async () => {
       const chat = await this.chat(chatId);
       this.requireWritableQueue(chat);
+      // Validate all original keys before combineAll replaces them with a fresh submission key.
+      for (const item of chat.queue.items) this.requireRetryableItem(chat, item.id);
       const combined = chat.queue.combineAll();
       if (!combined) return;
       const item = chat.queue.enqueue(combined.text, combined.images, combined.target);
@@ -1014,48 +1028,73 @@ export class StructuredChatService {
     });
   }
 
+  private requireRetryableItem(chat: Chat, id: string): void {
+    const status = this.ledger.getSubmission(chat.record.id, id)?.status;
+    if (!status || status === "not_sent" || status === "rejected") return;
+    const reason = status === "sent_unknown" ? QUEUE_UNKNOWN : "这条队列消息已送达，请核对历史后再处理。";
+    chat.queue.pause(reason);
+    this.persistQueue(chat);
+    this.schedule(chat, true);
+    throw new Error(reason);
+  }
+
   private async dispatchQueued(chat: Chat, item: QueuedMessageEntry): Promise<void> {
-    // Use a stable submission key on retry. Keep the item and its attachments until accepted.
-    if (this.ledger.getSubmission(chat.record.id, item.id)?.status === "sent_unknown") {
-      const reason = "这条队列消息送达状态未知，请核对历史后再处理。";
-      chat.queue.pause(reason);
-      this.persistQueue(chat);
-      this.schedule(chat, true);
-      throw new Error(reason);
-    }
-    const options = { clientMessageId: item.id };
-    chat.dispatchingItemId = item.id;
+    // A queue row + sent_unknown receipt is a durable in-flight send until the provider confirms.
+    this.requireRetryableItem(chat, item.id);
+    const options = { clientMessageId: item.id, queued: true };
     try {
       if (item.target && item.target.agent !== chat.record.agent) {
         await this.switchAgentAndDeliver(chat, item.target, item.text, item.images, options);
       } else {
         await this.deliver(chat, item.text, item.images, options);
       }
-      // A prior synchronous acceptance or turn-end callback may already have committed it.
-      this.commitDispatch(chat, item.id);
     } catch (error) {
       if (chat.queue.reorder(item.id, 0)) {
-        chat.queue.pause("队列消息发送失败，已保留在队首");
+        chat.queue.pause(error instanceof DeliveryUnknownError ? QUEUE_UNKNOWN : "队列消息发送失败，已保留在队首");
         this.persistQueue(chat, () => this.ledger.moveItem(chat.record.id, item.id, 0));
       }
       throw error;
     } finally {
-      chat.dispatchingItemId = undefined;
       this.schedule(chat, true);
     }
   }
 
-  private commitDispatch(chat: Chat, id: string, receipt?: () => void): void {
-    if (chat.dispatchingItemId !== id || !chat.queue.remove(id)) {
-      if (receipt && chat.pendingDispatchId === id) chat.pendingQueueWrites.push(receipt);
-      else receipt?.();
+  private recordReceipt(chat: Chat, entry: Outstanding, status: "accepted" | "completed" | "rejected"): void {
+    if (!this.ledgerOpen() || chat.removed) return;
+    const id = entry.clientMessageId;
+    const now = this.now().toISOString();
+    const dequeue = entry.queued && status !== "rejected" && chat.queue.remove(id);
+    // Freeze the group at callback time. A later steer has its own acceptance and write order.
+    const joined = status === "completed" ? entry.joinedIds?.slice() : undefined;
+    const write = (): void => {
+      this.ledger.updateSubmissionStatus(chat.record.id, id, status, { clearHandoff: status !== "rejected", now });
+      for (const child of joined ?? []) {
+        this.ledger.updateSubmissionStatus(chat.record.id, child, "completed", { clearHandoff: true, now });
+      }
+      if (dequeue) this.ledger.removeItem(chat.record.id, id);
+    };
+    // A failed acceptance transaction must commit before any subsequent terminal receipt.
+    if (entry.queued || chat.queueRetryTimer || joined?.length) this.persistQueue(chat, write);
+    else write();
+    if (dequeue) this.schedule(chat, true);
+  }
+
+  private acceptTurn(chat: Chat, entry: Outstanding, joinedTo?: number): void {
+    if (entry.accepted || entry.state === "ended") return;
+    entry.accepted = true;
+    if (joinedTo !== undefined) {
+      const owner = chat.outstanding.find((item) => item.seq === joinedTo && item.state !== "ended");
+      if (owner) (owner.joinedIds ??= []).push(entry.clientMessageId);
+      entry.joined = true;
+      this.recordReceipt(chat, entry, owner ? "accepted" : "completed");
+      // A Claude echo can join a running turn after send() has already resolved.
+      if (entry.state === "turn") {
+        chat.outstanding = chat.outstanding.filter((item) => item !== entry);
+        this.reconcileTurnMark(chat);
+      }
       return;
     }
-    chat.pendingDispatchId = id;
-    this.persistQueue(chat, () => {
-      receipt?.();
-      this.ledger.removeItem(chat.record.id, id);
-    });
+    this.recordReceipt(chat, entry, "accepted");
   }
 
   async queueResume(value: unknown): Promise<void> {
@@ -1063,6 +1102,11 @@ export class StructuredChatService {
     await this.withChatLock(chatId, async () => {
       const chat = await this.chat(chatId);
       this.requireWritableQueue(chat);
+      for (const item of chat.queue.items) this.requireRetryableItem(chat, item.id);
+      if (chat.stopReason === "user_closed") {
+        this.ledger.upsertState(chatId, { stopReason: undefined });
+        chat.stopReason = undefined;
+      }
       chat.queue.resume();
       this.persistQueue(chat);
       this.schedule(chat, true);
@@ -1547,8 +1591,11 @@ export class StructuredChatService {
       if (chat) {
         chat.restartHandled = true;
         chat.stopReason = "user_closed";
+        this.clearRecovery(chat);
         if (this.ledgerOpen() && !forget) {
-          this.ledger.upsertState(id, { stopReason: "user_closed" });
+          chat.queue.pause(QUEUE_CLOSED);
+          this.persistQueue(chat, () => { this.ledger.upsertState(id, { stopReason: "user_closed" }); });
+          this.schedule(chat, true);
         }
         await this.persistLocalAcpEvents(chat);
       }
@@ -1594,7 +1641,7 @@ export class StructuredChatService {
         chat.queueRetryTimer = undefined;
         this.persistQueue(chat);
       }
-      if (chat.connection && !chat.connection.ended) {
+      if (chat.connection && !chat.connection.ended && chat.stopReason !== "user_closed") {
         chat.stopReason = "app_quit";
         if (this.ledgerOpen()) this.ledger.upsertState(chat.record.id, { stopReason: "app_quit" });
       }
@@ -1686,6 +1733,11 @@ export class StructuredChatService {
     const queue = new ChatMessageQueue(() => this.now());
     if (savedQueue && savedQueue.items.length > 0) {
       queue.restore(savedQueue.items, savedQueue.paused, savedQueue.pauseReason);
+      if (savedQueue.items.some((item) => this.ledger.getSubmission(record.id, item.id)?.status === "sent_unknown")) {
+        queue.pause(QUEUE_UNKNOWN);
+      } else if (ledgerState?.stopReason === "user_closed") {
+        queue.pause(QUEUE_CLOSED);
+      }
     }
     const restoredModel = isValidChatModel(record.model)
       ? record.model
@@ -1844,7 +1896,7 @@ export class StructuredChatService {
     target: ChatTargetSelection,
     text: string,
     images: readonly ChatImage[],
-    options: { clientMessageId?: string } = {},
+    options: { clientMessageId?: string; queued?: boolean } = {},
   ): Promise<void> {
     if (chat.removed) throw new Error("这段聊天已关闭");
     if (chat.ending) throw new Error(ENDING);
@@ -1985,6 +2037,7 @@ export class StructuredChatService {
       wireText,
       handoffPending: Boolean(backgroundPrefix),
       clientMessageId: options.clientMessageId,
+      queued: options.queued,
     });
   }
 
@@ -1993,7 +2046,7 @@ export class StructuredChatService {
     chat: Chat,
     text: string,
     images: readonly ChatImage[],
-    options: { auto?: boolean; wireText?: string; handoffPending?: boolean; clientMessageId?: string } = {},
+    options: { auto?: boolean; wireText?: string; handoffPending?: boolean; clientMessageId?: string; queued?: boolean } = {},
   ): Promise<void> {
     if (chat.removed) throw new Error("这段聊天已关闭");
     if (chat.ending) throw new Error(ENDING);
@@ -2080,9 +2133,10 @@ export class StructuredChatService {
     };
     // The turn is marked running, on disk, before the Agent is told: a quit or crash then leaves it
     // marked as cut, and its end may be read before the send itself returns.
-    const entry = { seq: ++chat.turnSeq, auto: options.auto === true, state: "sending" as "sending" | "turn" | "ended", clientMessageId };
+    const entry: Outstanding = {
+      seq: ++chat.turnSeq, auto: options.auto === true, state: "sending", clientMessageId, queued: options.queued === true,
+    };
     chat.outstanding.push(entry);
-    chat.activeSubmissionId = clientMessageId;
     chat.pendingSubmission = undefined;
     try {
       await this.saveTurnMark(chat);
@@ -2096,17 +2150,25 @@ export class StructuredChatService {
       this.schedule(chat, true);
       throw new Error(`Moshi 没能记下这一轮，消息没有发出：${message}`);
     }
-    if (this.ledgerOpen()) {
-      this.ledger.updateSubmissionStatus(chat.record.id, clientMessageId, "sent_unknown", { now: this.now().toISOString() });
-    }
     let steered = false;
+    const priorTurn = chat.outstanding.find((other) => other.state === "turn");
     try {
-      steered = await connection.send(wireText, images) === "steer";
+      if (this.ledgerOpen()) {
+        this.ledger.updateSubmissionStatus(chat.record.id, clientMessageId, "sent_unknown", { now: this.now().toISOString() });
+      }
+      entry.submitted = true;
+      steered = await connection.send(wireText, images, entry.seq) === "steer";
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (this.ledgerOpen()) this.ledger.updateSubmissionStatus(chat.record.id, clientMessageId, "rejected", { now: this.now().toISOString() });
+      const unknown = error instanceof DeliveryUnknownError || (entry.submitted && !chat.outstanding.includes(entry));
+      if (!unknown && !entry.accepted && entry.state !== "ended") this.recordReceipt(chat, entry, "rejected");
       settled();
-      this.sendSettled(chat, entry, "refused", priorRecovery);
+      this.sendSettled(chat, entry, entry.accepted ? (entry.joined ? "joined" : "turn") : "refused", priorRecovery);
+      if (unknown) {
+        chat.timeline.upsert({ id: `notice:${randomUUID()}`, kind: "notice", text: `这条消息送达状态未知，请核对历史后再处理：${message}` });
+        this.schedule(chat, true);
+        throw new DeliveryUnknownError(message);
+      }
       chat.timeline.upsert({ id: `notice:${randomUUID()}`, kind: "notice", text: `这条消息没有送到 Agent：${message}` });
       this.schedule(chat, true);
       throw new Error(message);
@@ -2115,15 +2177,10 @@ export class StructuredChatService {
     const settledEvent = chat.timeline.get(rowId);
     if (settledEvent) void this.persistLocalAcpEvents(chat, [settledEvent]);
     const isNativeAcked = steered
-      || chat.record.agent === "codex"
-      || (chat.record.agent === "claude" && connection.asyncTurnAcceptance !== true);
-    if (isNativeAcked && entry.state !== "ended" && this.ledgerOpen()) {
-      this.commitDispatch(chat, clientMessageId, () => {
-        this.ledger.updateSubmissionStatus(chat.record.id, clientMessageId, "accepted", { clearHandoff: true, now: this.now().toISOString() });
-      });
-    }
+      || ((chat.record.agent === "codex" || chat.record.agent === "claude") && connection.asyncTurnAcceptance !== true);
+    if (isNativeAcked) this.acceptTurn(chat, entry, steered ? priorTurn?.seq : undefined);
     // Taken: from here this message is an ordinary turn (or part of the running one); what follows is bookkeeping.
-    this.sendSettled(chat, entry, steered ? "joined" : "turn", priorRecovery);
+    this.sendSettled(chat, entry, steered || entry.joined ? "joined" : "turn", priorRecovery);
     chat.lastSent = { text, images: [...images], clientMessageId };
     // The cut it picked up is gone; a cut its own turn already made stays.
     const dropLimit = priorLimit !== undefined && chat.record.usageLimit === priorLimit;
@@ -2143,9 +2200,6 @@ export class StructuredChatService {
     const ownTurnEnded = entry.state === "ended";
     if (how === "turn" && !ownTurnEnded) entry.state = "turn";
     else chat.outstanding = chat.outstanding.filter((candidate) => candidate !== entry);
-    if (how === "refused" && chat.activeSubmissionId === entry.clientMessageId) {
-      chat.activeSubmissionId = chat.outstanding.at(-1)?.clientMessageId;
-    }
     this.reconcileTurnMark(chat);
     this.syncIdleTimer(chat);
     if (how === "refused") this.stepIn(chat, priorRecovery);
@@ -2257,6 +2311,10 @@ export class StructuredChatService {
       chat.stoppedReason = undefined;
       chat.idleStopped = false;
       if (!connection.ended) {
+        if (chat.stopReason === "user_closed") {
+          chat.stopReason = undefined;
+          if (this.ledgerOpen()) this.ledger.upsertState(chat.record.id, { stopReason: undefined });
+        }
         chat.connection = connection;
         const desiredPermission = chat.record.permission ?? "default";
         const actualLaunchPermission = connection.launchPermission ?? launch.permission ?? "default";
@@ -2411,14 +2469,11 @@ export class StructuredChatService {
         chat.countStart = false;
         this.options.onAgentStarted?.();
       },
-      turnAccepted: () => {
-        if (!current() || !chat.activeSubmissionId) return;
-        if (this.ledgerOpen()) {
-          const id = chat.activeSubmissionId;
-          this.commitDispatch(chat, id, () => {
-            this.ledger.updateSubmissionStatus(chat.record.id, id, "accepted", { clearHandoff: true, now: this.now().toISOString() });
-          });
-        }
+      turnAccepted: (seq, joinedTo) => {
+        if (!current()) return;
+        const entry = chat.outstanding.find((item) => item.submitted && item.state !== "ended"
+          && (seq === undefined ? !item.accepted : item.seq === seq));
+        if (entry) this.acceptTurn(chat, entry, joinedTo);
       },
       activity: (activity) => {
         if (!current() || chat.activity === activity) return;
@@ -2443,21 +2498,10 @@ export class StructuredChatService {
           this.schedule(chat);
         });
       },
-      turnEnded: (outcome) => {
+      turnEnded: (outcome, seq) => {
         if (!current()) return;
-        if (chat.activeSubmissionId && this.ledgerOpen()) {
-          const finalStatus = outcome.kind === "completed" || outcome.kind === "interrupted" ? "completed" : "rejected";
-          const id = chat.activeSubmissionId;
-          this.commitDispatch(chat, id, () => {
-            this.ledger.updateSubmissionStatus(chat.record.id, id, finalStatus, {
-              clearHandoff: outcome.kind === "completed",
-              now: this.now().toISOString(),
-            });
-          });
-          chat.activeSubmissionId = undefined;
-        }
         void this.persistLocalAcpEvents(chat);
-        this.turnEnded(chat, outcome);
+        this.turnEnded(chat, outcome, seq);
         this.syncIdleTimer(chat);
         this.flush(chat);
       },
@@ -2651,14 +2695,14 @@ export class StructuredChatService {
         });
         return false;
       }
-      if (settings.resumeWorkOnRestart && !record.turn.auto) {
+      if (settings.resumeWorkOnRestart && !record.turn.auto && chat.stopReason !== "user_closed") {
         this.autoContinue(chat, RESTART_CONTINUED_NOTICE);
         return true;
       } else {
         this.markTurnEnded(chat);
         this.setRecovery(chat, restartRecovery(record.turn.auto === true));
       }
-    } else if (record.usageLimit) {
+    } else if (record.usageLimit && chat.stopReason !== "user_closed") {
       const resetsAt = record.usageLimit.resetsAt ? Date.parse(record.usageLimit.resetsAt) : undefined;
       // Its one automatic continue is spent when that continue was itself refused by the limit.
       const auto = settings.autoContinueAfterUsageLimit && settings.resumeWorkOnRestart && !record.usageLimit.cancelled && !record.usageLimit.autoSpent;
@@ -2687,6 +2731,12 @@ export class StructuredChatService {
         return;
       }
       const retry = recovery.action === "retry" && chat.lastSent;
+      const queued = retry && chat.queue.items.find((item) => item.id === retry.clientMessageId);
+      if (queued) {
+        this.requireWritableQueue(chat);
+        await this.dispatchQueued(chat, queued);
+        return;
+      }
       await this.deliver(chat, retry ? chat.lastSent!.text : CHAT_CONTINUE_TEXT, retry ? chat.lastSent!.images : []);
     });
   }
@@ -2701,16 +2751,26 @@ export class StructuredChatService {
    * its own already following it (a message the Agent took after it) picks the cut up; a message
    * still being sent decides when it settles (`sendSettled`); otherwise the cut stands.
    */
-  private turnEnded(chat: Chat, outcome: ChatTurnOutcome): void {
+  private turnEnded(chat: Chat, outcome: ChatTurnOutcome, seq?: number): void {
+    // Legacy connections report turns in FIFO order. A tagged receipt must never fall back to
+    // a newer turn, nor can a receipt belong to a message still waiting for its on-disk mark.
+    const eligible = chat.outstanding.filter((item) => item.submitted && item.state !== "ended" && !item.joined);
+    const ended = seq === undefined
+      ? eligible.find((item) => item.state === "turn") ?? eligible[0]
+      : eligible.find((item) => item.seq === seq);
+    if (!ended) return;
+    if (ended.accepted || outcome.kind === "completed") {
+      this.recordReceipt(chat, ended, "completed");
+    } else if (outcome.kind !== "interrupted") {
+      this.recordReceipt(chat, ended, "rejected");
+    }
     chat.lastTurn = {
       status: outcome.kind === "completed" ? "done" : outcome.kind === "interrupted" ? "interrupted" : "failed",
       endedAt: this.now().toISOString(),
     };
     this.schedule(chat);
-    const running = chat.outstanding.find((entry) => entry.state === "turn");
-    const ended = running ?? chat.outstanding.find((entry) => entry.state === "sending");
-    if (running) chat.outstanding = chat.outstanding.filter((entry) => entry !== running);
-    else if (ended) ended.state = "ended";
+    if (ended.state === "turn") chat.outstanding = chat.outstanding.filter((entry) => entry !== ended);
+    else ended.state = "ended";
     this.reconcileTurnMark(chat);
     if (outcome.kind !== "usage_limit" && outcome.kind !== "failed") {
       chat.held = undefined;
@@ -2778,6 +2838,7 @@ export class StructuredChatService {
       this.quitting
       || chat.removed
       || chat.ending
+      || chat.stopReason === "user_closed"
       || chat.permissionPendingRestart
       || chat.queue.isEmpty
       || chat.queue.isPaused
@@ -2812,7 +2873,7 @@ export class StructuredChatService {
       return;
     }
     const now = this.now();
-    if (!userSteppedIn && !this.quitting && this.options.accountFailover && !chat.failoverInProgress) {
+    if (!userSteppedIn && !this.quitting && chat.stopReason !== "user_closed" && this.options.accountFailover && !chat.failoverInProgress) {
       void this.tryAccountFailover(chat, outcome, spent, now);
       return;
     }
@@ -2840,10 +2901,12 @@ export class StructuredChatService {
     now: Date,
   ): Promise<void> {
     chat.failoverInProgress = true;
+    const stopped = () => chat.removed || this.quitting || chat.stopReason === "user_closed";
     try {
       const host = await this.options.host(chat.record.hostId);
-      if (!host || !this.options.isLocal(host) || chat.removed || this.quitting) {
-        if (!chat.removed && !this.quitting) this.completeUsageLimitCut(chat, outcome, spent, now, false);
+      if (stopped()) return;
+      if (!host || !this.options.isLocal(host)) {
+        this.completeUsageLimitCut(chat, outcome, spent, now, false);
         return;
       }
       const currentAccountId = chat.record.accountId ?? SYSTEM_ACCOUNT_ID;
@@ -2857,8 +2920,9 @@ export class StructuredChatService {
         events: chat.timeline.events,
       }).catch(() => undefined);
 
-      if (!next || chat.removed || this.quitting) {
-        if (!chat.removed && !this.quitting) this.completeUsageLimitCut(chat, outcome, spent, now, false);
+      if (stopped()) return;
+      if (!next) {
+        this.completeUsageLimitCut(chat, outcome, spent, now, false);
         return;
       }
 
@@ -2883,6 +2947,7 @@ export class StructuredChatService {
       chat.prompts.clear();
       oldConnection?.close();
       await oldConnection?.waitExit?.(3_000);
+      if (stopped()) return;
 
       // Re-pin chat to the alternate account and clear the previous account's session id & usageLimit.
       const { agentSessionId: _oldSessionId, usageLimit: _oldLimit, ...rest } = chat.record;
@@ -2893,6 +2958,7 @@ export class StructuredChatService {
         accountId: next.accountId,
       })).catch(() => undefined);
 
+      if (stopped()) return;
       this.clearRecovery(chat);
       chat.timeline.upsert({
         id: `notice:${randomUUID()}`,
@@ -2925,7 +2991,7 @@ export class StructuredChatService {
     chat.recoveryAcrossRestart = how.acrossRestart === true;
     chat.recoveryTimer = setTimeout(() => {
       chat.recoveryTimer = undefined;
-      if (chat.removed || this.quitting || chat.recovery?.continueAt !== due) return;
+      if (chat.removed || this.quitting || chat.stopReason === "user_closed" || chat.recovery?.continueAt !== due) return;
       // The settings may have changed since it was scheduled: looked at again right before sending.
       if (!this.usageContinueAllowed(chat)) {
         this.offerUsageLimit(chat, resetsAt, undefined);

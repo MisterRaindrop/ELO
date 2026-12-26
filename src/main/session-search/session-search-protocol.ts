@@ -91,6 +91,7 @@ function readStatus(value: unknown): SessionSearchIndexStatus | undefined {
     ...(value.mode === "trigram" || value.mode === "like" ? { mode: value.mode } : {}),
     ...(count(value.sessions) !== undefined ? { sessions: count(value.sessions) } : {}),
     ...(count(value.messages) !== undefined ? { messages: count(value.messages) } : {}),
+    ...(count(value.revision) !== undefined ? { revision: count(value.revision) } : {}),
     ...(count(value.due) !== undefined ? { due: count(value.due) } : {}),
     ...(typeof value.partial === "boolean" ? { partial: value.partial } : {}),
     ...(lastPass ? { lastPassAt: lastPass * 1000 } : {}),

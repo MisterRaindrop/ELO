@@ -166,6 +166,7 @@ import { ShellIntegrationInstaller } from "./terminal/shell-integration";
 import { buildCustomLocalShellCommand, shellStartCommand } from "./terminal/command";
 import type { LocalTerminalShellConfig } from "../shared/settings/terminal-channels";
 import { openDaemonPty } from "./terminal/daemon-pty";
+import { mirrorScrollback } from "./terminal/terminal-mirror";
 import { createDaemonManager, daemonEntryPath, warmPaneTool } from "./daemon/electron-daemon";
 import type { DaemonManager } from "./daemon/daemon-manager";
 import { ExecFileProcessRunner } from "./providers/ccmux/ssh-runner";
@@ -2175,7 +2176,7 @@ app.whenReady().then(async () => {
     hookAutoUpdater.observe(coordinator.getSnapshot());
   }
 
-  const terminalOptions: ConstructorParameters<typeof TerminalManager>[0] = {
+  const terminalOptions = (scrollbackRows?: number): ConstructorParameters<typeof TerminalManager>[0] => ({
     bindingRegistry: uplink.bindingRegistry,
     uplinkRouteResolver: uplink.resolveTerminalRoute,
     resolveTarget: ({ hostId, sessionId }) => {
@@ -2194,16 +2195,17 @@ app.whenReady().then(async () => {
       const host = coordinator.getSnapshot().hosts.find((candidate) => candidate.host.id === target.host.id)?.host;
       if (!host) throw new Error("Host not found");
       const id = await daemonBackend.terminalId(host, sessionTarget(target.session));
-      return openDaemonPty(isLocalHost(host, localUser) ? daemon : remoteDaemonHosts.client(host), id, columns, rows);
+      return openDaemonPty(isLocalHost(host, localUser) ? daemon : remoteDaemonHosts.client(host), id, columns, rows, scrollbackRows);
     },
     prepareShellIntegration: (target) => {
       const host = coordinator.getSnapshot().hosts.find((candidate) => candidate.host.id === target.host.id)?.host;
       return host ? shellIntegration.ensure(host) : Promise.resolve(false);
     },
-  };
-  terminalManager = new TerminalManager({ ...terminalOptions, noteTmuxClients: true });
-  // The phone's terminals take no part in window sizing, so they leave no client note behind.
-  mobileTerminal = new TerminalManager(terminalOptions);
+  });
+  terminalManager = new TerminalManager({ ...terminalOptions(), noteTmuxClients: true });
+  // Phones cannot follow a paged snapshot. Request the whole buffer, then apply
+  // the mobile replay and per-transport byte limits to the actual encoded text.
+  mobileTerminal = new TerminalManager(terminalOptions(mirrorScrollback));
   const commandRegistry = createMobileCommandRegistry({ coordinator, providerAccounts, rateLimits, usageStats, sessionChat, autopilotRuntime, sshRunner, secretRequests: secretRequestService });
   commandRegistry.set(mobileGuestLinkSecretsCommand, getMobileProviderSecrets);
   const mobileRuntimeControls = createMobileRuntimeControlsHandlers({

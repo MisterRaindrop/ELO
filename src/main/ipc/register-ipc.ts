@@ -183,6 +183,8 @@ export interface IpcDependencies {
   localUser?: string;
   coordinator: SnapshotCoordinator;
   trySendPort?: (contents: WebContents, channel: string, payload: unknown) => boolean;
+  /** Only a preload that exposes both delta delivery and ACK may opt in. */
+  supportsSnapshotDeltas?: (contents: WebContents) => boolean;
   taskStore: TaskStore;
   boardStageStore: BoardStageStore;
   hostStore: HostStore;
@@ -451,8 +453,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       const owner = watchRenderer(contents);
       const baseline = { snapshot, revision: coordinator.businessRevision };
       owner.snapshots?.dispose();
-      owner.snapshots = new SnapshotDelivery(contents, baseline, options.delta === true);
-      if (options.delta === true) return baseline;
+      const delta = options.delta === true && dependencies.supportsSnapshotDeltas?.(contents) === true;
+      owner.snapshots = new SnapshotDelivery(contents, baseline, delta);
+      if (delta) return baseline;
     }
     return snapshot;
   });
@@ -1520,8 +1523,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     terminalOutput.removeSubscriber(connectionId, senderId);
     state.updateOutputPause();
     if (state.subscribers.size === 0) {
-      terminalOutput.writeOff(connectionId);
-      if (state.exited) terminalSubscriptions.delete(connectionId);
+      if (state.exited) {
+        terminalOutput.close(connectionId);
+        terminalSubscriptions.delete(connectionId);
+      } else terminalOutput.writeOff(connectionId);
     }
   };
   const watchRenderer = (contents: WebContents): RendererSubscriptions => {
@@ -1578,6 +1583,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   const generationMatches = (subscriber: TerminalSubscriber, generation: unknown): boolean =>
     generation === subscriber.generation || (generation === undefined && subscriber.legacy);
 
+  const sendSnapshot = (subscriber: TerminalSubscriber, chunk: TerminalChunk): boolean =>
+    terminalOutput.sendRecoverySnapshot(chunk, subscriber.contents.id,
+      (snapshot) => sendTerminalEvent(subscriber, ipcChannels.terminalData, snapshot));
   const deliverTerminalChunk = (state: TerminalSubscriptionState, chunk: TerminalChunk): void => {
     if (!chunk.reset) {
       for (const subscriber of state.subscribers.values()) {
@@ -1588,9 +1596,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       return;
     }
     terminalOutput.flushConnection(chunk.connectionId);
-    terminalOutput.writeOff(chunk.connectionId);
     for (const subscriber of state.subscribers.values()) {
-      if (subscriber.output === "live" && sendTerminalEvent(subscriber, ipcChannels.terminalData, chunk)) {
+      if (subscriber.output === "live" && sendSnapshot(subscriber, chunk)) {
         subscriber.outputSeq = chunk.outputSeq ?? subscriber.outputSeq + chunk.data.length;
       }
     }
@@ -1605,12 +1612,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
           terminal.setPaused(connectionId, paused, "restore");
         } catch { /* flow control must never stop delivery */ }
       },
-      sendRecovery: (chunk) => {
-        const send = (snapshot: TerminalChunk) => sendTerminalEvent(subscriber, ipcChannels.terminalData, snapshot);
-        return typeof subscriber.output === "object" && subscriber.output.draining
-          ? terminalOutput.sendRecoverySnapshot(chunk, subscriber.contents.id, send)
-          : send(chunk);
-      },
+      sendRecovery: (chunk) => sendSnapshot(subscriber, chunk),
       goLive: () => terminalOutput.addSubscriber(connectionId, subscriber.contents.id),
     });
 
@@ -1805,8 +1807,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     const input = value as { connectionId?: string; data?: string; binary?: unknown };
     try {
       const connectionId = requireId(input.connectionId, "connection");
+      const state = terminalSubscriptions.get(connectionId);
+      if (state?.exited) return;
       // A local transport can echo synchronously inside write().
-      if (terminalSubscriptions.has(connectionId)) terminalOutput.noteInput(connectionId);
+      if (state) terminalOutput.noteInput(connectionId);
       if (input.binary === true) terminal.write(connectionId, input.data ?? "", { binary: true });
       else terminal.write(connectionId, input.data ?? "");
     } catch (error) {
@@ -2020,16 +2024,18 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       terminalOutput.flushConnection(connectionId);
       for (const [senderId, subscriber] of state.subscribers) {
         if (subscriber.output === "pending") continue;
-        const sendExit = () => {
+        const sendExit = (timedOut = false) => {
           if (terminalSubscriptions.get(connectionId)?.subscribers.get(senderId) !== subscriber) return;
-          sendTerminalEvent(subscriber, ipcChannels.terminalExit, state.exitPayload);
+          sendTerminalEvent(subscriber, ipcChannels.terminalExit, timedOut
+            ? { connectionId, reason: reason ?? "process-exit", outputGap: "ack-timeout" }
+            : state.exitPayload);
           removeTerminalSubscriber(connectionId, senderId);
         };
         // IPC can overtake a port write. Drain only this subscriber's final
         // epoch, without retaining PTY buffers or blocking other subscribers.
         const credit = subscriber.usedPort && terminalOutput.outstanding(connectionId, senderId);
         if (!credit) sendExit();
-        else subscriber.exiting = { ...credit, finish: sendExit, timer: setTimeout(sendExit, 500).unref() };
+        else subscriber.exiting = { ...credit, finish: sendExit, timer: setTimeout(() => sendExit(true), 500).unref() };
       }
       terminalOutput.close(connectionId);
       state.close();

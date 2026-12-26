@@ -85,6 +85,7 @@ export type PtySnapshotMetadata = {
   reset: true;
   snapshotSize: NonNullable<TerminalChunk["snapshotSize"]>;
   synchronizedOutputMode: boolean;
+  scrollbackTruncated?: boolean;
 };
 
 export interface PtyLike {

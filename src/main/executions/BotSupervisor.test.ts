@@ -3311,6 +3311,24 @@ describe("BotSupervisor", () => {
         pane.state = { ...pane.state, panePid: 6000, currentCommand: "zsh", seq: 0, state: undefined, event: undefined,
           daemon: { lineageId, generation: 1, resume } };
       }
+      it.each(["same command", "new command"])("projects a reused hook sequence exactly once after restore (%s)", async (detail) => {
+        const t = await supervised();
+        t.pane.emit("working", "PreToolUse", "same command");
+        const seq = t.pane.state.seq;
+        await t.cycle();
+        restored(t.pane, { state: "resumed", agent: "claude", sessionId });
+        t.pane.state = { ...t.pane.state, currentCommand: "claude", state: "working",
+          seq, event: "PreToolUse", detail,
+          daemon: { ...t.pane.state.daemon!, agentSession: { agent: "claude", sessionId } } };
+        await t.cycle(); // Rebind to the restored process.
+        await t.cycle();
+        await t.cycle();
+        const events = t.store.runtimeEvents(t.execution.id).filter((event) => event.title === "PreToolUse");
+        expect(events.map((event) => event.data)).toMatchObject([{ lineageId, generation: 0, seq }, { lineageId, generation: 1, seq }]);
+        expect(t.store.get(t.execution.id)?.activities?.slice(-2)).toMatchObject([
+          { seq, detail: "same command" }, { seq, detail },
+        ]);
+      });
       for (const agent of ["claude", "codex"] as const) {
         it(`holds ${agent} at the restored shell and rebinds only after its same conversation reports`, async () => {
           const t = await supervised(agent);

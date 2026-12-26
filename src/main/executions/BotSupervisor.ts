@@ -3653,8 +3653,13 @@ export class BotSupervisor {
     if (!pane.event || pane.seq <= 0) return;
     const detail = pane.detail?.trim();
     const latest = execution.activities?.at(-1);
-    if (latest?.seq === pane.seq && latest.event === pane.event && latest.detail === detail) return;
+    const producer = pane.daemon
+      ? `daemon:${pane.daemon.lineageId}:${pane.daemon.generation}`
+      : `pane:${pane.paneId}:${pane.panePid ?? pane.sessionName}`;
+    const hookEventId = `${execution.id}:tmux:${producer}:${pane.seq}:${pane.event}`;
+    if (latest?.hookEventId === hookEventId) return;
     const activity: AgentActivity = {
+      hookEventId,
       seq: pane.seq,
       event: pane.event,
       ...(detail ? { detail } : {}),
@@ -3667,14 +3672,14 @@ export class BotSupervisor {
           : lower === "stop" || lower.includes("end") ? "turn_completed"
             : lower.includes("start") || lower.includes("submit") ? "turn_started" : "message";
     this.options.store.appendRuntimeEvent({
-      id: `${execution.id}:tmux:${pane.seq}:${pane.event}`,
+      id: hookEventId,
       executionId: execution.id,
       source: "tmux",
       type,
       at: activity.at,
       title: pane.event,
       ...(detail ? { detail } : {}),
-      data: { paneId: pane.paneId, seq: pane.seq },
+      data: { paneId: pane.paneId, seq: pane.seq, ...this.terminalOwnership.daemonIdentity(pane) },
     }, activity);
   }
 

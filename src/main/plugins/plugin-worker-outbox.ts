@@ -7,6 +7,7 @@ export const MAX_WORKER_BYTES = 16 * 1024 * 1024;
 interface QueuedMessage {
   message: PluginEnvelope;
   bytes: number;
+  onFlushed?(): void;
 }
 
 /** Bound both our FIFO and messages accepted by Node but not yet flushed to the pipe. */
@@ -19,7 +20,7 @@ export class PluginWorkerOutbox {
 
   constructor(private readonly child: Pick<ChildProcess, "send" | "connected">, private readonly failed: () => void) {}
 
-  send(message: PluginEnvelope, bytes = estimatePluginPayloadBytes(message, MAX_WORKER_BYTES)): boolean {
+  send(message: PluginEnvelope, bytes = estimatePluginPayloadBytes(message, MAX_WORKER_BYTES), onFlushed?: () => void): boolean {
     if (this.closed) return false;
     // Reserve room for cancellations, shutdown and overload replies under data pressure.
     const control = message.kind === "evt" || message.kind === "cancel" ||
@@ -29,7 +30,7 @@ export class PluginWorkerOutbox {
     if (this.count >= limit || this.bytes + bytes > byteLimit) return false;
     this.count++;
     this.bytes += bytes;
-    this.queue.push({ message, bytes });
+    this.queue.push({ message, bytes, onFlushed });
     this.drain();
     return true;
   }
@@ -61,6 +62,7 @@ export class PluginWorkerOutbox {
           if (error) return this.fail();
           this.bytes -= entry.bytes;
           this.count--;
+          entry.onFlushed?.();
           if (this.blocked === entry) {
             this.blocked = undefined;
             this.drain();

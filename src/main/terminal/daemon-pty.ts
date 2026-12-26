@@ -7,11 +7,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { TerminalSnapshot } from "../../daemon/protocol/terminal-snapshot";
 import { clampToSafeSplitIndex } from "../../daemon/shared/utf16-split";
 import type { TerminalDisconnectReason } from "../../shared/contracts";
-import type { DaemonManager } from "../daemon/daemon-manager";
+import type { DaemonManager, TerminalInputWriter } from "../daemon/daemon-manager";
 import type { ScreenAttachment } from "./terminal-screen-source";
 import type { DisposableLike, PtyExitEvent, PtyLike, PtySnapshotMetadata } from "./types";
 
-export type DaemonPtyClient = Pick<DaemonManager, "attach" | "notify" | "request" | "supportsBinaryWrite">;
+export type DaemonPtyClient = Pick<DaemonManager, "attach" | "notify" | "request" | "supportsBinaryWrite"> &
+  Partial<Pick<DaemonManager, "openInputWriter">>;
 
 /** The PTY factory can cross host/session lookup awaits before calling its daemon manager. */
 export const screenAttachmentObserver = new AsyncLocalStorage<(attachment: ScreenAttachment) => void>();
@@ -34,13 +35,21 @@ export function snapshotMetadata(snapshot: TerminalSnapshot): PtySnapshotMetadat
     reset: true,
     snapshotSize: { columns: snapshot.cols, rows: snapshot.rows },
     synchronizedOutputMode: snapshot.synchronizedOutputMode ?? false,
+    ...(snapshot.scrollbackTruncated && { scrollbackTruncated: true }),
   };
 }
 
 type Size = { cols: number; rows: number };
 
 // A single ordered input stream per terminal, including its other attached views.
-type InputQueue = { tail?: Promise<boolean>; acknowledged: boolean; bytes: number };
+type InputQueue = {
+  tail?: Promise<boolean>;
+  acknowledged: boolean;
+  bytes: number;
+  writer?: TerminalInputWriter;
+  /** A lost fragment makes even a later, otherwise valid submit unsafe across all views. */
+  interrupted?: boolean;
+};
 const acknowledgedWriteChars = 4 * 1024;
 const writeBatchChars = 64 * 1024;
 // One maximum renderer paste (16 Mi characters plus framing), a small tail
@@ -96,6 +105,7 @@ export class DaemonViewSizing {
   private readonly byKey = new Map<string, SizedView>();
   private readonly applied = new Map<string, Size>();
   private readonly pendingResize = new Map<string, Promise<void>>();
+  private readonly resizeRetries = new Map<string, ReturnType<typeof setTimeout>>();
   private clock = 0;
 
   constructor(private readonly client: Pick<DaemonPtyClient, "notify" | "request">) {}
@@ -157,7 +167,10 @@ export class DaemonViewSizing {
     view.onSizeRecovered = undefined;
     for (const [key, named] of this.byKey) if (named === view) this.byKey.delete(key);
     if ([...this.views].some((other) => other.terminalId === view.terminalId)) void this.apply(view.terminalId, "notify");
-    else this.applied.delete(view.terminalId);
+    else {
+      this.cancelRetry(view.terminalId);
+      this.applied.delete(view.terminalId);
+    }
   }
 
   /** The size that applies to a terminal now: the latest claiming view's, else the latest view's. */
@@ -170,7 +183,26 @@ export class DaemonViewSizing {
     return best?.size;
   }
 
-  private markStaleAndCollectRecoveries(terminalId: string, appliedSize: Size): SizedView[] {
+  private cancelRetry(terminalId: string): void {
+    clearTimeout(this.resizeRetries.get(terminalId));
+    this.resizeRetries.delete(terminalId);
+  }
+
+  /** Retry only the current winning size, even if focus or dimensions changed under backpressure. */
+  private retryResize(terminalId: string): void {
+    if (this.resizeRetries.has(terminalId)) return;
+    const timer = setTimeout(() => {
+      this.resizeRetries.delete(terminalId);
+      void this.apply(terminalId, "notify");
+    }, 100);
+    timer.unref?.();
+    this.resizeRetries.set(terminalId, timer);
+  }
+
+  private acceptSize(terminalId: string, appliedSize: Size): Promise<void> | undefined {
+    this.cancelRetry(terminalId);
+    if (!this.sizeOf(terminalId)) return;
+    this.applied.set(terminalId, appliedSize);
     const recoveries: SizedView[] = [];
     for (const view of this.views) {
       if (view.terminalId !== terminalId) continue;
@@ -182,7 +214,9 @@ export class DaemonViewSizing {
         if (view.onSizeRecovered) recoveries.push(view);
       }
     }
-    return recoveries;
+    if (recoveries.length > 0) {
+      return Promise.all(recoveries.map((view) => view.onSizeRecovered?.())).then(() => undefined);
+    }
   }
 
   private apply(terminalId: string, how: "request" | "notify"): Promise<void> | undefined {
@@ -195,27 +229,16 @@ export class DaemonViewSizing {
     const size = this.sizeOf(terminalId);
     if (!size) return;
     const last = this.applied.get(terminalId);
-    const unchanged = Boolean(last && last.cols === size.cols && last.rows === size.rows);
-    const recoveries = this.markStaleAndCollectRecoveries(terminalId, size);
-    const recover = async () => {
-      await Promise.all(recoveries.map((view) => {
-        if (!view.staleSize) return view.onSizeRecovered?.();
-      }));
-    };
-    if (unchanged) return recoveries.length > 0 ? recover() : undefined;
-    this.applied.set(terminalId, size);
+    if (last && last.cols === size.cols && last.rows === size.rows) return this.acceptSize(terminalId, size);
     const payload = { id: terminalId, cols: size.cols, rows: size.rows };
     if (how === "notify") {
-      this.client.notify("resize", payload);
-      if (recoveries.length > 0) return recover();
+      if (this.client.notify("resize", payload)) return this.acceptSize(terminalId, size);
+      this.retryResize(terminalId);
       return;
     }
-    const pending = this.client.request("resize", payload).then(recover, (error: unknown) => {
-      if (this.applied.get(terminalId) === size) {
-        this.applied.delete(terminalId);
-        for (const view of recoveries) view.staleSize = true;
-      }
-      throw error;
+    const pending = this.client.request("resize", payload).then((reply) => {
+      if (reply?.resized === false) throw new Error("Terminal resize was rejected");
+      return this.acceptSize(terminalId, size);
     }).finally(() => {
       if (this.pendingResize.get(terminalId) === pending) this.pendingResize.delete(terminalId);
     });
@@ -260,6 +283,7 @@ class DaemonPty implements PtyLike {
     readonly terminalId: string,
     private readonly sizing: DaemonViewSizing,
     private readonly sized: SizedView,
+    private readonly scrollbackRows?: number,
   ) {}
 
   /** The view's name for size claims (TerminalManager's connection id). */
@@ -278,7 +302,7 @@ class DaemonPty implements PtyLike {
       onExit: (exitCode, signal) => this.exit({ exitCode, reason: "process-exit", ...(signal === null ? {} : { signal }) }),
       onGap: () => void this.resync(),
       onDisconnect: this.onDisconnect,
-    });
+    }, this.scrollbackRows);
     const attached = await (this.observer ? screenAttachmentObserver.run(this.observer, attach) : attach());
     this.detach = attached.detach;
     if (this.ended) {
@@ -345,13 +369,15 @@ class DaemonPty implements PtyLike {
    * "not accepted". A later in-flight slice could otherwise overtake it.
    * Never retry a transport error, timeout, or an ambiguous reply. */
   private async writeAcknowledged(text: string, binary: boolean): Promise<void> {
+    const input = this.sized.input;
+    if (!input.writer && this.client.openInputWriter) input.writer = await this.client.openInputWriter(this.terminalId);
     for (let start = 0; start < text.length;) {
       const end = clampToSafeSplitIndex(text, start, Math.min(start + writeBatchChars, text.length));
       const payload = { id: this.terminalId, data: text.slice(start, end), waitForWrite: true, ...(binary ? { binary } : {}) };
       const deadline = performance.now() + 10_000;
       for (let delay = 10; ; delay = Math.min(250, delay * 2)) {
         if (this.processExited) throw new Error("Terminal closed during input");
-        const reply = await this.client.request("write", payload);
+        const reply = await (input.writer ? input.writer.write(payload) : this.client.request("write", payload));
         if (reply?.written === true && reply.accepted !== false && reply.flushed !== false) break;
         if (reply?.written !== false || reply.accepted === true || performance.now() + delay > deadline) {
           throw new Error("Terminal input was not confirmed");
@@ -363,6 +389,7 @@ class DaemonPty implements PtyLike {
   }
 
   private inputFailed(): false {
+    this.sized.input.interrupted = true;
     if (!this.ended) {
       this.emit("\x18\x1b[?2026l\r\n[ELO: Terminal input was interrupted. Check the command before retrying.]\r\n");
       this.onDisconnect();
@@ -372,13 +399,21 @@ class DaemonPty implements PtyLike {
 
   write(data: string | Buffer): void {
     if (this.ended || !data.length) return;
+    const input = this.sized.input;
+    if (input.interrupted) throw new Error("Terminal input was interrupted. Reconnect all views and check the command before retrying.");
     const userInput = !isTerminalProtocolReply(data);
     const binary = typeof data !== "string" && data.some((byte) => byte >= 0x80);
-    if (binary && !this.client.supportsBinaryWrite(this.terminalId)) return;
+    if (binary && !this.client.supportsBinaryWrite(this.terminalId)) {
+      if (!userInput) return;
+      input.interrupted = true;
+      throw new Error("Binary terminal input is unsupported. Reconnect all views before retrying.");
+    }
     const text = typeof data === "string" ? data : data.toString("latin1");
-    const input = this.sized.input;
     const bytes = text.length * 2 + 256;
-    if (input.bytes + bytes > maxQueuedInputBytes) throw new Error("Terminal input queue is full");
+    if (input.bytes + bytes > maxQueuedInputBytes) {
+      input.interrupted = true;
+      throw new Error("Terminal input queue is full. Reconnect all views and check the command before retrying.");
+    }
     const previous = input.tail;
     const acknowledged = input.acknowledged || text.length >= acknowledgedWriteChars;
     const notify = () => this.client.notify("write", { id: this.terminalId, data: text, ...(binary ? { binary } : {}) });
@@ -408,6 +443,8 @@ class DaemonPty implements PtyLike {
       if (input.tail === pending) {
         input.tail = undefined;
         input.acknowledged = false;
+        input.writer?.close();
+        input.writer = undefined;
       }
       if (this.pendingWrites === pending) this.pendingWrites = undefined;
     });
@@ -463,10 +500,11 @@ export async function openDaemonPty(
   terminalId: string,
   columns: number,
   rows: number,
+  scrollbackRows?: number,
 ): Promise<PtyLike & { setViewKey(key: string): void }> {
   const sizing = daemonViewSizing(client);
   const { view, settled } = sizing.open(terminalId, { cols: columns, rows });
-  const pty = new DaemonPty(client, terminalId, sizing, view);
+  const pty = new DaemonPty(client, terminalId, sizing, view, scrollbackRows);
   try {
     await settled;
     await pty.attach();

@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +13,11 @@ import type {
 } from "../remote";
 import { RemoteFileService } from "./RemoteFileService";
 import { RemoteFileTransferService } from "./RemoteFileTransferService";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, lstat: vi.fn(fs.lstat), stat: vi.fn(fs.stat) };
+});
 
 const host = {
   id: "local-integration",
@@ -48,10 +53,28 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.mocked(lstat).mockReset();
+  vi.mocked(stat).mockReset();
   await rm(root, { recursive: true, force: true });
 });
 
 describe("remote file operations through their real shell protocol", () => {
+  it("keeps a leading U+FEFF distinct from a plain filename in listings and streamed downloads", async () => {
+    const source = join(root, "source");
+    const target = join(root, "target");
+    await mkdir(source);
+    await writeFile(join(source, "\uFEFF.env"), "prefixed");
+    await writeFile(join(source, ".env"), "plain");
+    const listing = await new RemoteFileService(runner, "local").list(host, source);
+    expect(listing.entries.map(({ name }) => name).sort()).toEqual([".env", "\uFEFF.env"]);
+    const transfers = new RemoteFileTransferService({
+      ...runner, spawnStream: async (_host, argv) => spawn(argv[0], argv.slice(1)),
+    }, transport, join(root, "cache"));
+    await transfers.download(host, source, target);
+    expect(await readFile(join(target, "\uFEFF.env"), "utf8")).toBe("prefixed");
+    expect(await readFile(join(target, ".env"), "utf8")).toBe("plain");
+  });
+
   it("streams a thousand files with one metadata read and one bounded binary stream", async () => {
     const source = join(root, "source");
     const target = join(root, "target");
@@ -134,6 +157,57 @@ describe("remote file operations through their real shell protocol", () => {
       await expect(result).rejects.toThrow();
       expect(await readdir(root)).toEqual(["source"]);
     }
+  });
+
+  it("invalidates remote pages when an external symlink target changes sort groups", async () => {
+    const folder = join(root, "folder");
+    const target = join(root, "elsewhere");
+    await mkdir(folder);
+    await mkdir(target);
+    await symlink(target, join(folder, "a"));
+    await writeFile(join(folder, "b"), "");
+    const files = new RemoteFileService(runner, "local");
+    const first = await files.list(host, folder, { pageSize: 1 });
+    expect(first.entries).toMatchObject([{ name: "a", kind: "directory", symbolicLink: true }]);
+    expect(first.nextCursor).toBeTruthy();
+    await rm(target, { recursive: true });
+    await expect(files.list(host, folder, { cursor: first.nextCursor })).rejects.toThrow("changed");
+    const refreshed = await files.list(host, folder, { pageSize: 1 });
+    await mkdir(target);
+    await expect(files.list(host, folder, { cursor: refreshed.nextCursor })).rejects.toThrow("changed");
+  });
+
+  it("keeps local pages stable when collating equal names finish metadata reads in opposite orders", async () => {
+    await writeFile(join(root, "file1"), "one");
+    await writeFile(join(root, "file01"), "two");
+    const files = new RemoteFileService(runner, host.username);
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let last = "file01";
+    let release!: () => void;
+    vi.mocked(lstat).mockImplementation(async path => {
+      if (String(path).endsWith(last)) await new Promise<void>(resolve => { release = resolve; });
+      else setImmediate(() => release());
+      return fs.lstat(path);
+    });
+    const first = await files.list(host, root, { pageSize: 1 });
+    expect(first.entries[0].name).toBe("file01");
+    last = "file1";
+    const second = await files.list(host, root, { cursor: first.nextCursor });
+    expect(second.entries.map(({ name }) => name)).toEqual(["file1"]);
+  });
+
+  it("stops local metadata batches and link target reads immediately on abort", async () => {
+    await Promise.all(Array.from({ length: 65 }, (_, index) => symlink("missing", join(root, String(index)))));
+    const files = new RemoteFileService(runner, host.username);
+    const controller = new AbortController();
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(lstat).mockImplementationOnce(async path => {
+      controller.abort();
+      return fs.lstat(path);
+    });
+    await expect(files.list(host, root, { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(lstat).toHaveBeenCalledOnce();
+    expect(stat).not.toHaveBeenCalled();
   });
 
   it("keeps the default listing bounded but can page beyond entry 5000 in natural order", async () => {

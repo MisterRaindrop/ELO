@@ -15,6 +15,29 @@ afterEach(async () => {
 });
 
 describe("StructuredChatLedger", () => {
+  it.each(["not_sent", "rejected", "sent_unknown", "accepted", "completed"] as const)(
+    "updates recovery content on retry only when safe (previous status %s)", (status) => {
+      const ledger = new StructuredChatLedger(":memory:");
+      try {
+        const key = { chatId: "a", clientMessageId: "q" };
+        const original = ledger.createSubmission({
+          ...key, segmentSeq: 1, displayText: "A", handoffPending: true, status, now: "first",
+        }).submission;
+        const retry = ledger.createSubmission({
+          ...key, segmentSeq: 2, displayText: "B", handoffPending: false, now: "retry",
+        });
+        const expected = status === "not_sent" || status === "rejected" ? {
+          ...key, segmentSeq: 2, displayText: "B", handoffPending: false,
+          status: "not_sent", createdAt: "first", updatedAt: "retry",
+        } : original;
+        expect(retry).toEqual({ submission: expected, created: false });
+        expect(ledger.getSubmission("a", "q")).toEqual(expected);
+      } finally {
+        ledger.close();
+      }
+    },
+  );
+
   it("migrates legacy inline images atomically and keeps content shared across queues", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sc-migration-"));
     dirs.push(dir);
@@ -92,7 +115,10 @@ describe("StructuredChatLedger", () => {
       ledger.combineItems("a", combined);
       expect(ledger.loadQueue("a")).toMatchObject({ items: [combined], paused: false });
       expect(ledger.db.prepare("SELECT count(*) n FROM writes WHERE kind = 'image'").get()?.n).toBe(1);
+      expect(ledger.db.prepare("SELECT source_id FROM chat_queue_merge_sources WHERE chat_id = 'a' AND combined_id = 'combined' ORDER BY ordinal")
+        .all().map((row) => row.source_id)).toEqual(order);
       ledger.markDeleted("a");
+      expect(ledger.db.prepare("SELECT count(*) n FROM chat_queue_merge_sources").get()?.n).toBe(0);
       expect(ledger.db.prepare("SELECT count(*) n FROM chat_attachments").get()?.n).toBe(0);
     } finally {
       ledger.close();

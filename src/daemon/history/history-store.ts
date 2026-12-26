@@ -43,6 +43,8 @@ export class HistoryStore {
   private pendingBytes = 0
   // Queue entries, not snapshots. Only one checkpoint can occupy memory at once.
   private writes = Promise.resolve()
+  private writing?: Entry
+  private readonly pendingCloses = new Set<Promise<void>>()
   private timer: ReturnType<typeof setInterval> | null = null
 
   constructor(
@@ -70,8 +72,16 @@ export class HistoryStore {
     }
   }
 
+  /** A writer already inside filesystem I/O may still reopen paths after an await. */
+  assertCanOpen(sessionId: string): void {
+    if (this.writing?.closed && this.writing.session.id === sessionId) {
+      throw Object.assign(new Error(`Terminal ${sessionId} history is closing`), { code: 'EBUSY' })
+    }
+  }
+
   /** Begin writing a terminal's history; a cold-restored terminal keeps its directory. */
   open(session: Session, opts: { restored: boolean }): void {
+    this.assertCanOpen(session.id)
     const dir = historySessionDir(this.basePath, session.id)
     mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE })
     tightenPathMode(dir, PRIVATE_DIR_MODE)
@@ -121,17 +131,34 @@ export class HistoryStore {
   }
 
   /** The terminal ended for good (exit or kill): its history goes with it. */
-  async close(sessionId: string): Promise<void> {
+  close(sessionId: string, exitCode: number | null = null): Promise<void> {
     const entry = this.entries.get(sessionId)
-    if (!entry) {
-      return
-    }
+    if (!entry) return Promise.resolve()
     entry.closed = true
     this.entries.delete(sessionId)
     entry.slot.delete(entry)
     entry.session.setHistoryBudget(undefined)
-    await entry.job
-    rmSync(entry.dir, { recursive: true, force: true })
+    // Mark the history ineligible for cold restore even if the daemon stops mid-write.
+    try {
+      updateTerminalHistoryMeta(entry.dir, { endedAt: new Date().toISOString(), exitCode })
+    } catch (error) {
+      this.log.log('history-end-marker-failed', { sessionId, error: String(error) })
+    }
+    // Queued jobs check closed before touching disk. Reclaim their directory
+    // synchronously so a new terminal can immediately take the same ID.
+    if (this.writing !== entry) this.removeClosed(entry)
+    if (!entry.job) return Promise.resolve()
+    const close = entry.job.finally(() => this.pendingCloses.delete(close))
+    this.pendingCloses.add(close)
+    return close
+  }
+
+  private removeClosed(entry: Entry): void {
+    try {
+      rmSync(entry.dir, { recursive: true, force: true })
+    } catch (error) {
+      this.log.log('history-cleanup-failed', { sessionId: entry.session.id, error: String(error) })
+    }
   }
 
   async flushAll(): Promise<void> {
@@ -141,6 +168,7 @@ export class HistoryStore {
   /** Write everything now (orderly daemon stop): the terminals stay restorable. */
   async flushAllNow(): Promise<void> {
     await this.flushAll()
+    while (this.pendingCloses.size) await Promise.all(this.pendingCloses)
   }
 
   private flush(entry: Entry): Promise<void> {
@@ -155,6 +183,7 @@ export class HistoryStore {
       await nextTurn()
       entry.again = false
       if (entry.closed || !entry.session.isDirty) return
+      this.writing = entry
       try {
         await this.write(entry)
       } catch (error) {
@@ -165,6 +194,9 @@ export class HistoryStore {
           sessionId: entry.session.id,
           error: error instanceof Error ? error.message : String(error)
         })
+      } finally {
+        if (entry.closed) this.removeClosed(entry)
+        this.writing = undefined
       }
     })
     // Only queue the follow-up after releasing the global writer. Keep it

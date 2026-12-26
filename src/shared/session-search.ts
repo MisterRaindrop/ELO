@@ -71,6 +71,8 @@ export interface SessionSearchIndexStatus {
   mode?: "trigram" | "like";
   sessions?: number;
   messages?: number;
+  /** Committed search content, independent of the most recent scan time. */
+  revision?: number;
   /** Conversation files seen but not read to the end yet: the index is still catching up. */
   due?: number;
   /** The last pass stopped before it had seen everything. */

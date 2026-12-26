@@ -277,10 +277,13 @@ describe("plugin service", () => {
     vi.useFakeTimers();
     const plugins = service({ manifest: onDemand, answer: allowIdleExit });
     await plugins.start();
+    await plugins.scheduler.tick();
     await plugins.invokeCommand(key, "collect.now");
     workers[0].holdExit = true;
     await vi.advanceTimersByTimeAsync(100);
     const scheduled = plugins.scheduler.runNow(key, "collect");
+    // Wait for the real claim rename before advancing the worker's simulated clock.
+    await plugins.scheduler.tick();
     await vi.advanceTimersByTimeAsync(PLUGIN_WORKER_COMMAND_TIMEOUT_MS + 1);
     expect(plugins.scheduler.state(key, "collect")?.runs.at(-1)?.state).toBe("running");
     expect(workers).toHaveLength(1);

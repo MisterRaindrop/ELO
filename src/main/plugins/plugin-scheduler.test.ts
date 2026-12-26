@@ -1,9 +1,15 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginSchedule } from "../../shared/plugins/plugin-manifest";
 import { lastOccurrence, localParts, PluginScheduler, type PluginScheduleTarget } from "./plugin-scheduler";
+
+vi.mock("node:fs/promises", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, rename: vi.fn(fs.rename) };
+});
 
 let directory: string;
 beforeEach(() => { directory = mkdtempSync(join(tmpdir(), "moshi-plugin-schedule-")); });
@@ -229,18 +235,91 @@ describe("plugin scheduler", () => {
     }
   });
 
-  it("stops draining on shutdown and restores the remaining manual FIFO on restart", async () => {
+  it("rebuilds a concurrent manual claim after a failed rename and never resurrects the rejected run", async () => {
+    const clock = { at: new Date("2026-11-19T02:00:00Z") };
+    const { instance, runs } = scheduler([weekly], clock);
+    const key = "moshi.knowledge/skills";
+    let fail!: () => void;
+    const writing = new Promise<string>(resolve => {
+      vi.mocked(rename).mockImplementationOnce(async source => {
+        resolve(JSON.parse(readFileSync(String(source), "utf8"))[key].runs[0].runKey);
+        await new Promise<void>(release => { fail = release; });
+        throw new Error("first rename failed");
+      });
+    });
+    const first = expect(instance.runNow("moshi.knowledge", "skills")).rejects.toThrow("first rename failed");
+    const rejectedKey = await writing;
+    const second = instance.runNow("moshi.knowledge", "skills");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    fail();
+    await Promise.all([first, second]);
+    await instance.settled();
+    expect(runs).toHaveLength(1);
+    expect(runs[0].runKey).not.toBe(rejectedKey);
+    const persisted = JSON.parse(readFileSync(join(directory, "schedules.json"), "utf8"));
+    expect(persisted[key].runs).toMatchObject([{ runKey: runs[0].runKey, state: "succeeded" }]);
+    const restarted = scheduler([weekly], clock);
+    await step(restarted.instance);
+    expect(restarted.runs).toHaveLength(0);
+  });
+
+  it("retains an accepted manual waiter across a transient failure claiming the FIFO head", async () => {
+    const clock = { at: new Date("2026-11-19T02:00:00Z") };
+    let release!: () => void;
+    const { instance, runs } = scheduler([interval], clock, async () => {
+      if (runs.length === 1) await new Promise<void>(resolve => { release = resolve; });
+    });
+    await instance.tick();
+    const queued = instance.runNow("moshi.knowledge", "collect");
+    await instance.tick();
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(rename).mockImplementationOnce(fs.rename).mockRejectedValueOnce(new Error("claim failed"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      release();
+      await instance.settled();
+      expect(log).toHaveBeenCalledOnce();
+      expect(runs).toHaveLength(1);
+      expect(instance.state("moshi.knowledge", "collect")?.runs.at(-1)?.state).toBe("pending");
+      await step(instance);
+      await queued;
+      expect(runs).toHaveLength(2);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it.each([true, false])("settles a manual claim racing shutdown according to its rename (success=%s)", async succeeds => {
+    const clock = { at: new Date("2026-11-19T02:00:00Z") };
+    const first = scheduler([weekly], clock);
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(rename).mockImplementationOnce(async (source, destination) => {
+      first.instance.stop();
+      if (!succeeds) throw new Error("claim failed during shutdown");
+      await fs.rename(source, destination);
+    });
+    const manual = first.instance.runNow("moshi.knowledge", "skills");
+    if (succeeds) await expect(manual).resolves.toBeUndefined();
+    else await expect(manual).rejects.toThrow("claim failed during shutdown");
+    await first.instance.settled();
+    expect(first.runs).toHaveLength(0);
+    const restarted = scheduler([weekly], clock);
+    await step(restarted.instance);
+    expect(restarted.runs).toHaveLength(succeeds ? 1 : 0);
+  });
+
+  it("acknowledges persisted pending requests on shutdown and restores the remaining FIFO on restart", async () => {
     const clock = { at: new Date("2026-11-19T02:00:00Z") };
     let release!: () => void;
     const first = scheduler([interval], clock, () => new Promise<void>((resolve) => { release = resolve; }));
     await first.instance.tick();
-    const queued = expect(first.instance.runNow("moshi.knowledge", "collect")).rejects.toThrow("已停止");
+    const queued = first.instance.runNow("moshi.knowledge", "collect");
     await first.instance.tick();
     const manual = first.instance.state("moshi.knowledge", "collect")?.runs.at(-1);
     expect(manual?.state).toBe("pending");
     first.instance.stop();
     release();
-    await queued;
+    await expect(queued).resolves.toBeUndefined();
     await first.instance.settled();
     expect(first.runs).toHaveLength(1);
     const next = scheduler([interval], clock);

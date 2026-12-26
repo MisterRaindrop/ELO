@@ -32,6 +32,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import {
@@ -230,7 +231,7 @@ export class ClaudeChat implements ChatConnection {
   private closing = false;
   private finished = false;
   private working = false;
-  private turnAcceptedReported = false;
+  private readonly pendingTurns: Array<{ uuid: string; seq?: number; accepted: boolean }> = [];
   private metadataLoaded = false;
   /** This turn: the user stopped it, or the usage limit refused it (with its reset when told). */
   private interrupted = false;
@@ -256,9 +257,12 @@ export class ClaudeChat implements ChatConnection {
       systemPrompt: { type: "preset", preset: "claude_code" },
       settingSources: ["user", "project", "local"],
       includePartialMessages: true,
-      extraArgs: dailyPolicy
-        ? { ...claudeExtraArgs({ model: launch.model, effort: launch.effort }), "disable-slash-commands": null }
-        : claudeExtraArgs(launch),
+      extraArgs: {
+        "replay-user-messages": null,
+        ...(dailyPolicy
+          ? { ...claudeExtraArgs({ model: launch.model, effort: launch.effort }), "disable-slash-commands": null }
+          : claudeExtraArgs(launch)),
+      },
       ...(launch.resume ? { resume: launch.resume } : {}),
       spawnClaudeCodeProcess: (spawned) => this.spawn(spawned, given),
       canUseTool: (toolName, input, permission) => this.canUseTool(toolName, input, permission),
@@ -307,7 +311,7 @@ export class ClaudeChat implements ChatConnection {
     });
   }
 
-  async send(text: string, images: readonly ChatImage[]): Promise<void> {
+  async send(text: string, images: readonly ChatImage[], seq?: number): Promise<void> {
     if (this.finished || this.closing || this.inbox.isClosed) throw new Error("Claude Code 已停止");
     const bytes = messageBytes(text, images);
     checkBacklog(this.inbox.pendingBytes + (this.process?.bufferedBytes ?? 0), bytes, this.launch.maxPendingInputBytes);
@@ -315,10 +319,13 @@ export class ClaudeChat implements ChatConnection {
       ...(text.trim() ? [{ type: "text", text }] : []),
       ...images.map((image) => ({ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data } })),
     ];
-    this.inbox.push({ type: "user", message: { role: "user", content: content as never }, parent_tool_use_id: null, session_id: "" } as SDKUserMessage, bytes);
-    this.interrupted = false;
-    this.limit = undefined;
-    this.turnAcceptedReported = false;
+    const uuid = randomUUID();
+    this.inbox.push({ type: "user", uuid, message: { role: "user", content: content as never }, parent_tool_use_id: null, session_id: "" } as SDKUserMessage, bytes);
+    if (!this.pendingTurns.length) {
+      this.interrupted = false;
+      this.limit = undefined;
+    }
+    this.pendingTurns.push({ uuid, seq, accepted: false });
     this.working = true;
     this.sink.activity("working");
   }
@@ -533,9 +540,10 @@ export class ClaudeChat implements ChatConnection {
   }
 
   private noteTurnAccepted(): void {
-    if (!this.turnAcceptedReported && this.working) {
-      this.turnAcceptedReported = true;
-      this.sink.turnAccepted?.();
+    const turn = this.pendingTurns[0];
+    if (turn && !turn.accepted) {
+      turn.accepted = true;
+      this.sink.turnAccepted?.(turn.seq);
     }
   }
 
@@ -555,10 +563,18 @@ export class ClaudeChat implements ChatConnection {
         this.setWorking(true);
         return;
       case "user":
-        if (!message.parent_tool_use_id) this.onToolResults(message);
+        if (!message.parent_tool_use_id) {
+          // Only an echo of this exact input can prove that a follow-up joined a live turn.
+          const index = this.pendingTurns.findIndex((turn) => turn.uuid === message.uuid);
+          if (index === 0) this.noteTurnAccepted();
+          if (index > 0) {
+            const [joined] = this.pendingTurns.splice(index, 1);
+            this.sink.turnAccepted?.(joined.seq, this.pendingTurns[0].seq);
+          }
+          this.onToolResults(message);
+        }
         return;
       case "result":
-        this.noteTurnAccepted();
         this.onResult(message);
         return;
       case "auth_status":
@@ -723,14 +739,15 @@ export class ClaudeChat implements ChatConnection {
       const why = subtype === "error_max_turns" ? "达到最大轮数" : subtype === "error_max_budget_usd" ? "达到费用上限" : subtype;
       this.sink.notice(`这一轮没有完成（${why}）${errors ? `：${errors.slice(0, 1_000)}` : ""}`);
     }
+    const turn = this.pendingTurns.shift();
     this.sink.turnEnded?.(this.limit ? { kind: "usage_limit", message: "Claude 用量已达上限", ...(this.limit.resetsAt !== undefined ? { resetsAt: this.limit.resetsAt } : {}) }
       : this.interrupted ? { kind: "interrupted" }
         : message.is_error === true || (subtype && subtype !== "success")
           ? { kind: "failed", message: (errors || (typeof message.result === "string" ? message.result : "") || (subtype !== "success" ? subtype : "") || "这一轮出错了").slice(0, 1_000) }
-          : { kind: "completed" });
+          : { kind: "completed" }, turn?.seq);
     this.interrupted = false;
     this.limit = undefined;
-    this.setWorking(false);
+    this.setWorking(this.pendingTurns.length > 0);
   }
 
   private setWorking(working: boolean): void {

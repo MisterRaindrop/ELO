@@ -114,6 +114,44 @@ describe('daemon history scheduling', () => {
     expect(await readFile(path)).toEqual(encodeLogHeader(10))
   })
 
+  it('isolates queued closes from a reused ID and fences an active writer through shutdown', async () => {
+    const active = open('active')
+    const queued = open('queued')
+    active.session.requestCheckpoint()
+    queued.output('old')
+    let release!: () => void
+    const blocked = new Promise<void>((resolve) => { release = resolve })
+    const checkpoint = vi.spyOn(TerminalHistorySessionWriter.prototype, 'checkpoint')
+      .mockImplementationOnce(async () => { await blocked; return { result: 'committed' } })
+    const writes = store.flushAll()
+    try {
+      await vi.waitFor(() => expect(checkpoint).toHaveBeenCalledOnce())
+      void store.close('active', 7)
+      void store.close('queued')
+      expect(() => store.assertCanOpen('active')).toThrow(/closing/)
+      expect(JSON.parse(await readFile(join(dir, 'active', 'meta.json'), 'utf8')))
+        .toMatchObject({ endedAt: expect.any(String), exitCode: 7 })
+      const replacement = open('queued')
+      const finished = vi.fn()
+      const stop = store.flushAllNow().then(finished)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(finished).not.toHaveBeenCalled()
+      release()
+      await stop
+      expect(() => store.assertCanOpen('active')).not.toThrow()
+      await expect(readFile(join(dir, 'active', 'meta.json'))).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(JSON.parse(await readFile(join(dir, 'queued', 'meta.json'), 'utf8')))
+        .toMatchObject({ endedAt: null, terminalIdentity: replacement.session.identity })
+      replacement.output('new')
+      await store.flushAllNow()
+      const bytes = await readFile(join(dir, 'queued', 'output.log'))
+      expect(decodeTerminalHistoryLog(bytes)?.batches[0].records).toEqual([{ kind: 'output', data: 'new' }])
+    } finally {
+      release()
+      await writes
+    }
+  })
+
   it('retains a retryable checkpoint for the next turn without spinning on a failed disk', async () => {
     const { session, snapshot } = open('retry')
     session.requestCheckpoint()

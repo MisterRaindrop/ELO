@@ -559,6 +559,8 @@ export class AcpChat implements ChatConnection {
   private lastContextMaxTokens?: number;
   private configOptions: AcpConfigOption[] = [];
   private turnInFlight = false;
+  readonly asyncTurnAcceptance = true;
+  private turnSeq?: number;
   private turnAcceptedReported = false;
   private turnAnchorId?: string;
   private turnActivityCollector?: TurnActivityCollector;
@@ -1058,7 +1060,7 @@ export class AcpChat implements ChatConnection {
    * Dispatches `session/prompt` once the ACP session is ready and returns immediately so chat
    * creation and permission prompts never block on full turn completion.
    */
-  async send(text: string, images: readonly ChatImage[]): Promise<void> {
+  async send(text: string, images: readonly ChatImage[], seq?: number): Promise<void> {
     if (this.finished || this.closing) throw new Error("连接已关闭");
     await this.readyPromise;
     if (this.finished || this.closing || !this.sessionId) throw new Error("连接已关闭");
@@ -1093,6 +1095,7 @@ export class AcpChat implements ChatConnection {
     }
 
     this.turnInFlight = true;
+    this.turnSeq = seq;
     this.turnAcceptedReported = false;
     this.turnAnchorId = randomUUID();
     this.turnActivityCollector = new TurnActivityCollector();
@@ -1107,7 +1110,7 @@ export class AcpChat implements ChatConnection {
         if (!this.finished && !this.closing) {
           if (!this.turnAcceptedReported) {
             this.turnAcceptedReported = true;
-            this.sink.turnAccepted?.();
+            this.sink.turnAccepted?.(seq);
           }
           const finalActivity = this.turnActivityCollector?.snapshot();
           if (finalActivity && this.turnAnchorId) {
@@ -1118,7 +1121,7 @@ export class AcpChat implements ChatConnection {
           const resultObj = result && typeof result === "object" ? result as Record<string, unknown> : undefined;
           this.emitContextUsage(resultObj?.usage ?? resultObj?.tokenUsage ?? resultObj);
           this.sink.activity("idle");
-          this.sink.turnEnded?.({ kind: this.interrupted ? "interrupted" : "completed" });
+          this.sink.turnEnded?.({ kind: this.interrupted ? "interrupted" : "completed" }, seq);
         }
       },
       (error: unknown) => {
@@ -1129,7 +1132,7 @@ export class AcpChat implements ChatConnection {
         if (!this.finished && !this.closing) {
           const message = error instanceof Error ? error.message : String(error);
           this.sink.activity("idle");
-          this.sink.turnEnded?.(this.interrupted ? { kind: "interrupted" } : { kind: "failed", message });
+          this.sink.turnEnded?.(this.interrupted ? { kind: "interrupted" } : { kind: "failed", message }, seq);
         }
       },
     );
@@ -1206,12 +1209,15 @@ export class AcpChat implements ChatConnection {
     if (this.finished || this.closing || method !== "session/update" || !params) return;
     if (this.replaying && this.suppressReplay) return;
     if (this.sessionId && params.sessionId && params.sessionId !== this.sessionId) return;
-    if (!this.replaying && this.turnInFlight && !this.turnAcceptedReported) {
-      this.turnAcceptedReported = true;
-      this.sink.turnAccepted?.();
-    }
     const update = (params.update && typeof params.update === "object" ? params.update : {}) as Record<string, unknown>;
     const kind = update.sessionUpdate;
+    // Session metadata can arrive independently, even for a prompt the provider then rejects.
+    if (!this.replaying && this.turnInFlight && !this.turnAcceptedReported
+      && (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "thought_chunk"
+        || kind === "tool_call" || kind === "plan")) {
+      this.turnAcceptedReported = true;
+      this.sink.turnAccepted?.(this.turnSeq);
+    }
     const content = (update.content && typeof update.content === "object" ? update.content : {}) as Record<string, unknown>;
 
     if (kind === "plan") {

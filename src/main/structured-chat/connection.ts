@@ -27,6 +27,9 @@ export type ChatTurnOutcome =
   | { kind: "usage_limit"; message: string; resetsAt?: number }
   | { kind: "failed"; message: string };
 
+/** The request was written, but a timeout or disconnect prevented a definitive receipt. */
+export class DeliveryUnknownError extends Error {}
+
 /** Generation-scoped timeline interface: adapters cannot mutate a superseded generation's timeline. */
 export interface ScopedTimeline {
   readonly events: readonly ChatEvent[];
@@ -76,11 +79,11 @@ export interface ChatSink {
   ended(reason: string | undefined): void;
   /** The Agent answered for the first time: it is really running (counted in 「已启动 Agent」). */
   started?(): void;
-  /** Called once the provider confirms acceptance of a dispatched turn. */
-  turnAccepted?(): void;
+  /** Echo the send attempt, and the owning turn's attempt if this message joined it. */
+  turnAccepted?(seq?: number, joinedTo?: number): void;
   /** A turn ended, and how (a cut one is offered to pick up again). */
   turnActivity?(anchor: string, activity: ChatTurnActivity): void;
-  turnEnded?(outcome: ChatTurnOutcome): void;
+  turnEnded?(outcome: ChatTurnOutcome, seq?: number): void;
 }
 
 export interface ChatConnection {
@@ -95,7 +98,7 @@ export interface ChatConnection {
    * Rejects with a user-facing Error when the message cannot be handed to the Agent. "steer": the
    * message joined the running turn (Codex) instead of starting one, so no turn of its own ends.
    */
-  send(text: string, images: readonly ChatImage[]): Promise<void | "steer">;
+  send(text: string, images: readonly ChatImage[], seq?: number): Promise<void | "steer">;
   interrupt(): Promise<void>;
   /** Updates the permission mode on a live connection and reconciles any open prompts. */
   setPermission?(permission: NewSessionPermission): Promise<{ applied: "immediate" | "next_turn" | "next_restart" } | void>;

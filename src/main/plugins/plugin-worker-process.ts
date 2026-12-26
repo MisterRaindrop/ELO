@@ -108,6 +108,7 @@ export function workerStopReason(intent: PluginWorkerStopIntent): string {
 
 const OUTPUT_LINE_LIMIT = 8192;
 const HOST_CALL_TIMEOUT_MS = 5 * 60_000;
+const PROBE_TRANSPORT_TIMEOUT_MS = 5_000;
 const TIMED_OUT_WORKER_GRACE_MS = 250;
 
 /** A worker's stdout and stderr go to the plugin log, a line at a time, each line bounded. */
@@ -196,11 +197,11 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
     hostCalls.clear();
     hostCallBytes = 0;
   };
-  const failChannel = (): void => {
+  const failChannel = (reason = "worker IPC channel failed"): void => {
     if (exited || hostCallsClosed && !child.connected) return;
     hostCallsClosed = true;
     outbox.close();
-    rejectAll(`${tag} worker IPC channel failed`);
+    rejectAll(`${tag} ${reason}`);
     cancelHostCalls();
     child.kill("SIGKILL");
   };
@@ -221,11 +222,22 @@ export async function startPluginWorker(options: StartPluginWorkerOptions): Prom
     // Both runtimes suppress cancelled responses. An idle reply (even "busy") proves
     // that the event loop is alive. Avoid terminating unrelated work on RPC timeout.
     const id = nextId++;
+    // Backpressure can delay even reserved control traffic. Give the transport
+    // its own deadline and only time the worker once Node has flushed the probe.
     probe = { id, timer: setTimeout(() => {
-      log("warn", "worker unresponsive after request cancellation");
-      child.kill("SIGKILL");
-    }, TIMED_OUT_WORKER_GRACE_MS) };
-    send(pluginRequest(id, WORKER_METHODS.canIdleExit, {}));
+      const reason = "worker IPC probe write timed out";
+      log("warn", reason);
+      failChannel(reason);
+    }, PROBE_TRANSPORT_TIMEOUT_MS) };
+    const queued = outbox.send(pluginRequest(id, WORKER_METHODS.canIdleExit, {}), undefined, () => {
+      if (probe?.id !== id) return; // A response or teardown can race the send callback.
+      clearTimeout(probe.timer);
+      probe.timer = setTimeout(() => {
+        log("warn", "worker unresponsive after request cancellation");
+        child.kill("SIGKILL");
+      }, TIMED_OUT_WORKER_GRACE_MS);
+    });
+    if (!queued) failChannel();
   };
   const dispose = (intent: PluginWorkerStopIntent = "appQuit"): Promise<void> => {
     if (exited) return terminated;

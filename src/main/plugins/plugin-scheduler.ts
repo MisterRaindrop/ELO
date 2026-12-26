@@ -66,7 +66,8 @@ export class PluginScheduler {
   private writer?: PluginSnapshotWriter;
   private loading?: Promise<void>;
   private stopped = false;
-  private readonly waiters = new Map<string, { key: string; resolve(): void; reject(reason: unknown): void }>();
+  private readonly waiters = new Map<string, { key: string; done?: boolean; resolve(): void }>();
+  private updates: Promise<void> = Promise.resolve();
   private readonly now: () => Date;
   private readonly timeZone: string;
   private timer?: ReturnType<typeof setInterval>;
@@ -103,6 +104,13 @@ export class PluginScheduler {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    // Wait through any enqueue rename or rollback. Durably pending requests
+    // resume next launch, so reporting their cancellation would invite duplicates.
+    void this.serialize(async () => {
+      for (const [runKey, waiter] of this.waiters) {
+        if (this.states[waiter.key]?.runs.some((run) => run.runKey === runKey && run.state === "pending")) waiter.resolve();
+      }
+    });
   }
 
   /** Runs everything due now, e.g. after the Mac wakes. */
@@ -116,8 +124,12 @@ export class PluginScheduler {
   async settled(): Promise<void> {
     await this.loading;
     await this.ticking;
-    while (this.inFlight.size) await Promise.allSettled([...this.inFlight.values()]);
-    await this.writer?.save(this.states);
+    await this.updates;
+    while (this.inFlight.size) {
+      await Promise.allSettled([...this.inFlight.values()]);
+      await this.updates;
+    }
+    await this.serialize(() => this.save());
   }
 
   state(pluginKey: string, scheduleId: string): PluginScheduleState | undefined {
@@ -133,18 +145,24 @@ export class PluginScheduler {
     const scheduledAt = this.now().toISOString();
     const runKey = `manual:${scheduledAt}:${randomUUID()}`;
     const key = stateKey(pluginKey, scheduleId);
-    const state = this.mutate(target, (current) => ({
-      ...current, runs: [...current.runs, { runKey, trigger: "manual", scheduledAt, state: "pending", attempt: 0 }],
-    }));
-    const finished = new Promise<void>((resolve, reject) => this.waiters.set(runKey, { key, resolve, reject }));
-    // The persisted pending records are the FIFO, including interrupted runs from a prior launch.
-    this.startQueue(target, state.runs.find((run) => run.state === "pending")!.runKey);
+    const finished = new Promise<void>((resolve) => this.waiters.set(runKey, { key, resolve }));
     try {
-      const accepted = this.writer!.save(this.states).catch((error) => {
-        // A caller whose manual request was never accepted must not see the
-        // command execute later, on an unrelated tick or after a restart.
-        this.mutate(target, (current) => ({ ...current, runs: current.runs.filter((run) => run.runKey !== runKey) }));
-        throw error;
+      const accepted = this.serialize(async () => {
+        if (this.stopped) throw new Error("插件定时任务已停止");
+        const before = this.states;
+        const state = this.mutate(target, (current) => ({
+          ...current, runs: [...current.runs, { runKey, trigger: "manual", scheduledAt, state: "pending", attempt: 0 }],
+        }));
+        try {
+          // Claim the FIFO head in the same write as the enqueue when idle.
+          const first = state.runs.find((run) => run.state === "pending")!;
+          await this.claim(this.inFlight.has(key) ? [] : [{ target, run: first }]);
+        } catch (error) {
+          // Rebuild the next snapshot from the state before this enqueue, including any trimmed history.
+          this.states = before;
+          this.options.onChange?.();
+          throw error;
+        }
       });
       await Promise.all([accepted, finished]);
     } finally {
@@ -152,9 +170,29 @@ export class PluginScheduler {
     }
   }
 
+  // All schedules share one file. Serialize changes through rename and rollback,
+  // but never hold the file queue while a plugin command is running.
+  private serialize(update: () => Promise<void>): Promise<void> {
+    const next = this.updates.then(update);
+    this.updates = next.catch(() => undefined);
+    return next;
+  }
+
+  private async save(): Promise<void> {
+    await this.writer?.save(this.states);
+    // If saving a completed command failed, its result stays in memory and
+    // the next successful snapshot (including shutdown) acknowledges it.
+    for (const waiter of this.waiters.values()) if (waiter.done) waiter.resolve();
+  }
+
   private async runDue(): Promise<void> {
     await this.load();
+    await this.serialize(() => this.claimDue());
+  }
+
+  private async claimDue(): Promise<void> {
     if (this.stopped) return;
+    const claims: Array<{ target: PluginScheduleTarget; run: PluginScheduleRun }> = [];
     const at = this.now();
     for (const target of this.options.targets()) {
       const key = stateKey(target.pluginKey, target.schedule.id);
@@ -162,21 +200,21 @@ export class PluginScheduler {
       const state = this.ensure(target, at);
       const waiting = state.runs.find((run) => run.state === "pending")
         ?? state.runs.find((run) => run.state === "retry_wait" && run.nextAttemptAt !== undefined && Date.parse(run.nextAttemptAt) <= at.getTime());
-      if (waiting) { this.startQueue(target, waiting.runKey); continue; }
+      if (waiting) { claims.push({ target, run: waiting }); continue; }
       const due = this.due(target, state, at);
       if (!due || state.runs.some((run) => run.runKey === due.runKey)) continue;
       // Claimed before it runs, so a crash or a failing command cannot loop.
       const next = target.schedule.kind === "interval" ? new Date(at.getTime() + target.schedule.intervalMinutes * 60_000).toISOString() : undefined;
       const skip = target.schedule.misfire === "skip" && at.getTime() - Date.parse(due.scheduledAt) > (this.options.misfireGraceMinutes ?? 60) * 60_000;
-      this.mutate(target, (current) => ({
+      const updated = this.mutate(target, (current) => ({
         ...current, lastRunKey: due.runKey, lastRunAt: at.toISOString(), ...(next ? { nextRunAt: next } : {}),
         runs: [...current.runs, skip
           ? { runKey: due.runKey, trigger: "schedule", scheduledAt: due.scheduledAt, state: "skipped", attempt: 0, finishedAt: at.toISOString(), error: "错过执行时间，按设置跳过" }
           : { runKey: due.runKey, trigger: "schedule", scheduledAt: due.scheduledAt, state: "pending", attempt: 0 }],
       }));
-      if (!skip) this.startQueue(target, due.runKey);
+      if (!skip) claims.push({ target, run: updated.runs.at(-1)! });
     }
-    await this.writer!.save(this.states);
+    await this.claim(claims);
   }
 
   /** The occurrence due now, if any. */
@@ -191,60 +229,63 @@ export class PluginScheduler {
     return occurrence;
   }
 
-  private startQueue(target: PluginScheduleTarget, first: string): void {
-    const key = stateKey(target.pluginKey, target.schedule.id);
-    if (this.inFlight.has(key)) return;
-    const drain = async (): Promise<void> => {
-      try {
-        let runKey: string | undefined = first;
-        while (runKey) {
-          if (this.stopped) throw new Error("插件定时任务已停止");
-          await this.execute(target, runKey);
-          this.waiters.get(runKey)?.resolve();
-          runKey = this.states[key]?.runs.find((run) => run.state === "pending")?.runKey;
-        }
-      } catch (error) {
-        for (const waiter of this.waiters.values()) if (waiter.key === key) waiter.reject(error);
-        if (!this.stopped) console.error("插件定时任务执行失败", error);
-      } finally {
-        this.inFlight.delete(key);
-      }
-    };
-    this.inFlight.set(key, drain());
+  private replace(target: PluginScheduleTarget, run: PluginScheduleRun, lastError?: string): void {
+    this.mutate(target, (state) => ({
+      ...state, lastError, runs: state.runs.map((entry) => entry.runKey === run.runKey ? run : entry),
+    }));
   }
 
-  private async execute(target: PluginScheduleTarget, runKey: string): Promise<void> {
-    const previous = this.state(target.pluginKey, target.schedule.id)!.runs.find((run) => run.runKey === runKey)!;
-    const attempt = previous.attempt + 1;
-    const running: PluginScheduleRun = { ...previous, state: "running", attempt, startedAt: this.now().toISOString(), nextAttemptAt: undefined };
-    const replace = (run: PluginScheduleRun, lastError?: string) => this.mutate(target, (state) => ({
-      ...state, lastError, runs: state.runs.map((entry) => entry.runKey === runKey ? run : entry),
-    }));
-    const lastError = this.state(target.pluginKey, target.schedule.id)?.lastError;
-    replace(running, lastError);
-    // A durable claim must precede any external effect. If the write fails, leave
-    // the occurrence eligible for the next check instead of stranding it as running.
+  /** Called inside serialize. A failed claim leaves previously accepted FIFO entries pending. */
+  private async claim(claims: Array<{ target: PluginScheduleTarget; run: PluginScheduleRun }>): Promise<void> {
+    const before = this.states;
+    const running = claims.map(({ target, run }) => {
+      const current: PluginScheduleRun = {
+        ...run, state: "running", attempt: run.attempt + 1, startedAt: this.now().toISOString(), nextAttemptAt: undefined,
+      };
+      this.replace(target, current, this.state(target.pluginKey, target.schedule.id)?.lastError);
+      return { target, current };
+    });
     try {
-      await this.writer!.save(this.states);
-      if (this.stopped) throw new Error("插件定时任务已停止");
+      await this.save();
     } catch (error) {
-      replace(previous, lastError);
+      this.states = before;
+      this.options.onChange?.();
       throw error;
     }
+    if (this.stopped) {
+      this.states = before;
+      return;
+    }
+    for (const { target, current } of running) {
+      const key = stateKey(target.pluginKey, target.schedule.id);
+      const job = this.execute(target, current).then((result) => this.serialize(async () => {
+        this.inFlight.delete(key);
+        this.replace(target, result, result.error);
+        const waiter = this.waiters.get(result.runKey);
+        if (waiter) waiter.done = true;
+        await this.save();
+        const next = this.states[key]?.runs.find((run) => run.state === "pending");
+        if (!this.stopped && next) await this.claim([{ target, run: next }]);
+      })).catch((error) => console.error("插件定时任务执行失败", error));
+      this.inFlight.set(key, job);
+    }
+  }
+
+  private async execute(target: PluginScheduleTarget, running: PluginScheduleRun): Promise<PluginScheduleRun> {
+    const { runKey, scheduledAt, attempt } = running;
     try {
-      await this.options.dispatch(target, { runKey, scheduledAt: previous.scheduledAt, attempt });
-      replace({ ...running, state: "succeeded", finishedAt: this.now().toISOString(), error: undefined });
+      await this.options.dispatch(target, { runKey, scheduledAt, attempt });
+      return { ...running, state: "succeeded", finishedAt: this.now().toISOString(), error: undefined };
     } catch (error) {
       const failedAt = this.now();
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 1_000);
       const retry = attempt <= (this.options.retryLimit ?? 3);
       const initial = this.options.retryInitialMinutes ?? 1;
       const delay = Math.min(this.options.retryMaxMinutes ?? 30, initial * 2 ** Math.max(0, attempt - 1));
-      replace(retry
+      return retry
         ? { ...running, state: "retry_wait", error: message, nextAttemptAt: new Date(failedAt.getTime() + delay * 60_000).toISOString() }
-        : { ...running, state: "failed", error: message, finishedAt: failedAt.toISOString() }, message);
+        : { ...running, state: "failed", error: message, finishedAt: failedAt.toISOString() };
     }
-    await this.writer!.save(this.states);
   }
 
   /** Runs left `running` by a Moshi that stopped mid-run go back to waiting, keeping their attempt count. */

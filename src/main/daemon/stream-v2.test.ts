@@ -17,7 +17,7 @@ import { DaemonBackend } from "../sessions/DaemonBackend";
 import { DaemonTerminalScreenSource, screenAttachmentObserver, type ScreenAttachment } from "../terminal/terminal-screen-source";
 import { openDaemonPty } from "../terminal/daemon-pty";
 import { TerminalManager } from "../terminal/TerminalManager";
-import { TerminalDelivery, TerminalMirrors } from "../terminal/terminal-mirror";
+import { mirrorScrollback, TerminalDelivery, TerminalMirrors } from "../terminal/terminal-mirror";
 import type { HostRecord, TerminalChunk, TerminalShellEvent } from "../../shared/contracts";
 import { DaemonClient, type DaemonConnectionError } from "./daemon-client";
 import { DaemonManager } from "./daemon-manager";
@@ -93,6 +93,7 @@ async function mockDaemon(options: {
   afterHello?: Buffer;
   attach?: (attachmentId: string, answer: (payload: object) => void, stream: Socket, sessionId: string) => void;
   onScreenRequest?: (type: string, answer: (payload: object) => void) => void;
+  onWrite?: (payload: { id: string; data: string }, answer: (payload: object) => void, control: Socket) => void;
 } = {}) {
   const root = await mkdtemp("/tmp/wp15-wire-");
   const tokenPath = join(root, "token");
@@ -131,7 +132,8 @@ async function mockDaemon(options: {
         if (message.type === "attach") {
           attachments.push(message.payload);
           options.attach?.(message.payload.attachmentId, answer, stream, message.payload.id);
-        } else if (message.type === "list") answer(infos);
+        } else if (message.type === "write" && options.onWrite) options.onWrite(message.payload, answer, socket);
+        else if (message.type === "list") answer(infos);
         else if (message.type === "create") answer(infos[0]);
         else if (message.type === "ping") answer({ ...fixtureDaemon, terminals: 1 });
         else if (message.type.startsWith("screen") && options.onScreenRequest) options.onScreenRequest(message.type, answer);
@@ -168,6 +170,48 @@ function mockManager(daemon: Awaited<ReturnType<typeof mockDaemon>>, engine: "no
 }
 
 describe.skipIf(process.platform === "win32")("negotiated stream", () => {
+  it("isolates blocked paste acknowledgements per terminal and closes each writer after submit", async () => {
+    const other = "d0123456788";
+    const writers = new Map<string, Socket>();
+    const bytes = new Map<string, string>();
+    let release!: () => void;
+    const daemon = await mockDaemon({
+      ids: [id, other],
+      attach(_attachmentId, reply) { reply({ snapshot }); },
+      onWrite(payload, reply, socket) {
+        const seen = bytes.get(payload.id) ?? "";
+        bytes.set(payload.id, seen + payload.data);
+        writers.set(payload.id, socket);
+        if (payload.id === id && !seen) release = () => reply({ written: true, flushed: true });
+        else reply({ written: true, flushed: true });
+      },
+    });
+    const manager = mockManager(daemon);
+    await manager.listTerminals();
+    const main = daemon.control();
+    const blocked = await openDaemonPty(manager, id, 80, 24);
+    const free = await openDaemonPty(manager, other, 80, 24);
+    const paste = "a".repeat(80_000);
+    blocked.write(paste);
+    blocked.write("\r");
+    await vi.waitFor(() => expect(bytes.has(id)).toBe(true));
+    free.write(paste);
+    free.write("\r");
+    await vi.waitFor(() => expect(bytes.get(other) === paste + "\r").toBe(true));
+    expect(bytes.get(id)?.length).toBe(65_536);
+    expect(writers.get(id)).not.toBe(writers.get(other));
+    expect(writers.get(other)).not.toBe(main);
+    expect(daemon.messages.map(({ role }) => role)).toEqual(["control", "stream", "control", "control"]);
+    await vi.waitFor(() => expect(writers.get(other)?.destroyed).toBe(true));
+    expect(writers.get(id)?.destroyed).toBe(false);
+    release();
+    await vi.waitFor(() => expect(writers.get(id)?.destroyed).toBe(true));
+    expect(bytes.get(id) === paste + "\r").toBe(true);
+    expect(main.destroyed).toBe(false);
+    blocked.kill();
+    free.kill();
+  });
+
   it.each([true, false])("isolates throwing and rejecting subscribers on binary=%s", async (binary) => {
     const daemon = await mockDaemon({ binary });
     const client = new DaemonClient(daemon.paths);
@@ -267,6 +311,81 @@ describe.skipIf(process.platform === "win32")("negotiated stream", () => {
     const full = await manager.attach(id, { onData: vi.fn() });
     expect(daemon.attachments[2].screenViewport).toBeUndefined();
     await Promise.all([first.detach(), explicit.detach(), full.detach()]);
+  });
+
+  it("keeps short mobile history on initial attach and resync while desktop views use paging", async () => {
+    vi.stubEnv("MOSHI_KEEP_MAIN_MIRROR", "0");
+    vi.stubEnv("MOSHI_DISABLE_LAYERED_RESTORE", "0");
+    vi.stubEnv("MOSHI_DISABLE_BINARY_STREAM_V2", "0");
+    let seq = 0;
+    const history = Array.from({ length: 800 }, (_, row) => `row ${row}\r\n`).join("");
+    const daemon = await mockDaemon({
+      authority: true, binary: true,
+      attach(attachmentId, reply, stream) {
+        const barrier = { generation: 3, attachmentId, snapshotSeq: ++seq };
+        stream.write(jsonFrame(StreamKind.ATTACH_BARRIER, seq, barrier));
+        reply({ snapshot: { ...snapshot, scrollbackAnsi: history, scrollbackLines: 800 }, ...barrier, screen: {} });
+      },
+    });
+    const manager = mockManager(daemon);
+    await manager.listTerminals();
+    const desktop = await openDaemonPty(manager, id, 80, 24);
+    const phone = await openDaemonPty(manager, id, 80, 24, mirrorScrollback);
+    const seen: string[] = [];
+    phone.onData((text) => seen.push(text));
+    daemon.stream().write(jsonFrame(StreamKind.CONTROL_JSON, ++seq, { type: "event", event: "dataGap", sessionId: id }));
+    await vi.waitFor(() => expect(seen).toHaveLength(2));
+    expect(seen.every((data) => data.startsWith(history))).toBe(true);
+    const phoneAttachments = daemon.attachments.filter(({ scrollbackRows }) => scrollbackRows === mirrorScrollback);
+    expect(phoneAttachments).toHaveLength(2);
+    expect(phoneAttachments.every(({ screenViewport }) => screenViewport === undefined)).toBe(true);
+    expect(daemon.attachments.filter(({ screenViewport }) => screenViewport)).toHaveLength(2);
+    desktop.kill();
+    phone.kill();
+  });
+
+  it("preserves history after prefix eviction without mistaking a byte-limited page for the end", async () => {
+    vi.stubEnv("MOSHI_KEEP_MAIN_MIRROR", "0");
+    vi.stubEnv("MOSHI_DISABLE_BINARY_STREAM_V2", "0");
+    const snapshotId = "cut";
+    const stale = { snapshotId, lines: [], startLine: 0, nextCursor: null, done: true, staleSnapshot: true };
+    const page = (startLine: number, ...lines: string[]) => ({
+      snapshotId, lines, startLine, nextCursor: `cut:${startLine}`, done: false,
+    });
+    const replies = [
+      page(4, "four"), page(3, "three"), // Byte limit, the next line exists.
+      page(2, "two", "three"),
+      page(1, "one"), stale, // Row zero has fallen out of the live ring.
+      page(2, "two", "three"), stale, // Eviction exactly at a page boundary.
+      stale, stale,
+    ];
+    const daemon = await mockDaemon({
+      authority: true, binary: true,
+      attach(attachmentId, reply, stream) {
+        const barrier = { generation: 3, attachmentId, snapshotSeq: 1 };
+        stream.write(jsonFrame(StreamKind.ATTACH_BARRIER, 1, barrier));
+        reply({ snapshot, ...barrier, screen: { snapshotId } });
+      },
+      onScreenRequest(_type, reply) { reply(replies.shift()!); },
+    });
+    const manager = mockManager(daemon);
+    await manager.listTerminals();
+    let observed: ScreenAttachment | undefined;
+    const view = await screenAttachmentObserver.run((value) => { observed = value; }, () => manager.attach(id, { onData: vi.fn() }));
+    const read = (cursor?: string) => observed!.authority!.readHistoryPage({ snapshotId, cursor, lines: 2 });
+    expect(await read()).toEqual(page(4, "four"));
+    expect(await read("cut:4")).toEqual(page(2, "two", "three"));
+    expect(await read("cut:2")).toEqual({
+      snapshotId, lines: ["one"], startLine: 1, nextCursor: null, done: true, truncated: true,
+    });
+    expect(await read()).toEqual(page(2, "two", "three"));
+    expect(await read("cut:2")).toEqual({
+      snapshotId, lines: [], startLine: 2, nextCursor: null, done: true, truncated: true,
+    });
+    expect(await read()).toEqual(stale);
+    expect(await read("unknown:1")).toEqual(stale);
+    expect(replies).toHaveLength(0);
+    await view.detach();
   });
 
   it.each([
@@ -541,6 +660,32 @@ async function realDaemon(binary: string) {
 }
 
 describe.skipIf(!rustBin || process.platform === "win32")("Node client ↔ Rust process", () => {
+  it("finishes another terminal's paste while a raw PTY is not reading", async () => {
+    const { manager, home } = await realDaemon(rustBin!);
+    const other = "d0123456788";
+    for (const terminalId of [id, other]) {
+      await manager.createTerminal({
+        id: terminalId, cols: 80, rows: 24, cwd: home,
+        command: "stty raw -echo && printf 'READY_FOR_INPUT' && exec " +
+          (terminalId === id ? "sleep 60" : "cat > received"),
+      });
+      await vi.waitFor(async () => {
+        expect((await manager.request("screenText", { id: terminalId })).text).toContain("READY_FOR_INPUT");
+      }, { timeout: 5_000 });
+    }
+    const blocked = await openDaemonPty(manager, id, 80, 24);
+    const free = await openDaemonPty(manager, other, 80, 24);
+    cleanup.push(() => { blocked.kill(); free.kill(); });
+    blocked.write("a".repeat(256 * 1024));
+    await delay(100);
+    const paste = "b".repeat(128 * 1024);
+    free.write(paste);
+    free.write("\r");
+    await vi.waitFor(async () => {
+      expect((await readFile(join(home, "received"), "utf8")) === paste + "\r").toBe(true);
+    }, { timeout: 5_000 });
+  }, 15_000);
+
   it("opens the first viewport with paged history and writes a framed 16 MiB paste to a raw PTY", async () => {
     vi.stubEnv("MOSHI_KEEP_MAIN_MIRROR", "0");
     vi.stubEnv("MOSHI_DISABLE_LAYERED_RESTORE", "0");

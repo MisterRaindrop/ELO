@@ -314,13 +314,16 @@ export function createTerminalOutputScheduler(options: {
       if (updateCredit(current) && timer !== undefined) roundNow();
     },
     sendRecoverySnapshot(chunk, subscriberId, send): boolean {
-      const current = states.get(chunk.connectionId);
-      const previous = current?.subscribers.get(subscriberId);
-      if (!current || !previous?.settleGap || previous.outstanding !== 0) return false;
-      const subscriber = { outstanding: Math.min(chunk.data.length, connectionInFlightChars), lastAckAt: now(), epoch: current.nextEpoch++ };
+      const current = state(chunk.connectionId);
+      const previous = current.subscribers.get(subscriberId);
+      if (previous?.settleGap && previous.outstanding !== 0) return false;
+      // A reset supersedes earlier frames, but the reset itself must be ACKed
+      // even for an empty screen. A late ACK cannot retire the new epoch.
+      const outstanding = Math.max(1, Math.min(chunk.data.length, connectionInFlightChars));
+      const subscriber = { outstanding, lastAckAt: now(), epoch: current.nextEpoch++ };
       if (!send({ ...chunk, ack: { chars: subscriber.outstanding, epoch: subscriber.epoch } })) return false;
       current.subscribers.set(subscriberId, subscriber);
-      updateCredit(current);
+      if (updateCredit(current) && waitingOnAcks) roundNow();
       if (inFlight > 0) schedule(ackSilenceMs, true);
       return true;
     },
@@ -340,7 +343,8 @@ export function createTerminalOutputScheduler(options: {
       if (updateCredit(current) && timer !== undefined && waitingOnAcks) roundNow();
     },
     noteInput(connectionId): void {
-      state(connectionId).lastInputAt = now();
+      const current = states.get(connectionId);
+      if (current) current.lastInputAt = now();
     },
     writeOff(connectionId): void {
       const current = states.get(connectionId);

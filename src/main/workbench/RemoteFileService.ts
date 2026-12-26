@@ -31,7 +31,7 @@ if ! CDPATH= cd -- "$root" 2>/dev/null; then
 fi
 if command -v python3 >/dev/null 2>&1; then
   python3 -I -S - "${"${2:-0}"}" "${"${3:-}"}" <<'PY'
-import base64, heapq, itertools, os, re, stat, sys
+import base64, hashlib, heapq, itertools, os, re, stat, sys
 if not hasattr(os, "scandir") or sys.version_info < (3, 6):
     sys.exit(125)
 def encoded(value):
@@ -45,18 +45,25 @@ cursor = sys.argv[2].split(":") if sys.argv[2] else None
 def sort_key(not_dir, name):
     natural = [int(p) if i % 2 else p for i, p in enumerate(re.split("([0-9]+)", name.casefold()))]
     return (not_dir, natural, name)
+linked_dirs = 0
 def candidates(entries, after):
+    global linked_dirs
     for item in entries:
         try:
             directory = item.is_dir()
         except OSError:
             directory = False
+        # Targets outside this directory can change the sort order without
+        # touching its mtime. Include the set before applying the keyset filter,
+        # in constant space and independently of scandir order.
+        if page and directory and item.is_symlink():
+            linked_dirs ^= int.from_bytes(hashlib.blake2b(os.fsencode(item.name), digest_size=16).digest(), "big")
         key = sort_key(not directory, item.name) if page else (not directory,)
         if not after or key > after:
             yield key, item
 try:
-    revision = version()
-    if cursor and (len(cursor) != 3 or cursor[1] != revision):
+    initial = version()
+    if cursor and len(cursor) != 3:
         print("ERROR\tCHANGED")
         sys.exit(0)
     after = sort_key(int(cursor[0]), os.fsdecode(base64.b64decode(cursor[2]))) if cursor else None
@@ -64,6 +71,10 @@ try:
         stream = candidates(entries, after)
         # Keyset paging bounds memory even beyond the legacy 5,000-entry cap.
         items = heapq.nsmallest(limit + 1, stream) if page else list(itertools.islice(stream, limit + 1))
+    revision = "%s-%x" % (initial, linked_dirs)
+    if cursor and cursor[1] != revision:
+        print("ERROR\tCHANGED")
+        sys.exit(0)
     truncated = len(items) > limit
     if truncated:
         items.pop()
@@ -84,7 +95,7 @@ try:
         rows.append("NEXT\t%d:%s:%s" % (not_dir, revision, encoded(item.name)))
     elif truncated:
         rows.append("LIMIT")
-    print("\n".join(rows) if not page or revision == version() else "ERROR\tCHANGED")
+    print("\n".join(rows) if not page or initial == version() else "ERROR\tCHANGED")
 except FileNotFoundError:
     print("ERROR\tCHANGED")
 except OSError:
@@ -202,7 +213,7 @@ export class RemoteFileService {
       throw new Error("Invalid directory cursor");
     }
     if (isLocalHost(host, this.localUser)) {
-      const listing = await listLocalDirectory(localPath(optionalPath));
+      const listing = await listLocalDirectory(localPath(optionalPath), signal);
       signal?.throwIfAborted();
       if (!pageSize) return listing;
       const version = createHash("sha256").update(JSON.stringify(listing.entries)).digest("hex");
@@ -352,11 +363,13 @@ function localKind(info?: Stats): RemoteDirectoryEntry["kind"] {
   return info?.isDirectory() ? "directory" : info?.isFile() ? "file" : "other";
 }
 
-async function listLocalDirectory(path: string): Promise<RemoteDirectoryListing> {
+async function listLocalDirectory(path: string, signal?: AbortSignal): Promise<RemoteDirectoryListing> {
   const root = await realpath(path);
+  signal?.throwIfAborted();
   const names: string[] = [];
   let truncated = false;
   for await (const entry of await opendir(root)) {
+    signal?.throwIfAborted();
     if (names.length >= REMOTE_DIRECTORY_ENTRY_LIMIT) {
       truncated = true;
       break;
@@ -366,9 +379,12 @@ async function listLocalDirectory(path: string): Promise<RemoteDirectoryListing>
   const entries: RemoteDirectoryEntry[] = [];
   // Bound concurrent metadata reads. A file can disappear while its directory is being listed.
   for (let i = 0; i < names.length; i += 32) {
+    signal?.throwIfAborted();
     await Promise.all(names.slice(i, i + 32).map(async (name) => {
+      signal?.throwIfAborted();
       const path = join(root, name);
       const info = await lstat(path).catch(() => undefined);
+      signal?.throwIfAborted();
       if (!info) return;
       const symbolicLink = info.isSymbolicLink();
       const target = symbolicLink ? await stat(path).catch(() => undefined) : info;
@@ -470,7 +486,9 @@ function directoryListing(
   if (options.sort !== false) entries.sort((left, right) => {
     if (left.kind === "directory" && right.kind !== "directory") return -1;
     if (left.kind !== "directory" && right.kind === "directory") return 1;
-    return directoryOrder.compare(left.name, right.name);
+    // Numeric and case-insensitive collation can tie distinct names. Metadata
+    // reads finish out of order, so ties must not influence the page revision.
+    return directoryOrder.compare(left.name, right.name) || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
   });
   return {
     path,
@@ -561,7 +579,7 @@ function requiredRemoteAbsolutePath(value: unknown, label: string): string {
 }
 
 function decodeBase64Text(value: string, label: string): string {
-  return new TextDecoder("utf-8", { fatal: true }).decode(decodeBase64(value, label));
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(decodeBase64(value, label));
 }
 
 function decodeBase64(value: string, label: string): Buffer {

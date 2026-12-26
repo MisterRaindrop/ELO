@@ -161,7 +161,19 @@ BEGIN
 END;
 `;
 
-const migrations: readonly string[] = [SCHEMA_V1_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL];
+// Source queue rows disappear on merge. Keep their ordered ids for the lifetime of the chat,
+// including after the combined message has been accepted or combined again.
+const SCHEMA_V4_SQL = `
+CREATE TABLE chat_queue_merge_sources (
+  chat_id TEXT NOT NULL,
+  combined_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  source_id TEXT NOT NULL,
+  PRIMARY KEY (chat_id, combined_id, ordinal)
+);
+`;
+
+const migrations: readonly string[] = [SCHEMA_V1_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL, SCHEMA_V4_SQL];
 
 function parseJson<T>(raw: unknown): T | undefined {
   if (typeof raw !== "string" || !raw) return undefined;
@@ -367,6 +379,7 @@ export class StructuredChatLedger {
         updatedAt: deletedAt,
       });
       this.db.prepare("DELETE FROM chat_queue_items WHERE chat_id = ?").run(chatId);
+      this.db.prepare("DELETE FROM chat_queue_merge_sources WHERE chat_id = ?").run(chatId);
     });
   }
 
@@ -491,10 +504,21 @@ export class StructuredChatLedger {
     now?: string;
   }): { submission: LedgerSubmission; created: boolean } {
     const existing = this.getSubmission(input.chatId, input.clientMessageId);
-    if (existing) return { submission: existing, created: false };
     const now = input.now ?? new Date().toISOString();
     const status: SubmissionStatus = input.status ?? "not_sent";
     const handoffPending = input.handoffPending === true;
+    if (existing) {
+      if (status !== "not_sent" || (existing.status !== "rejected" && existing.status !== "not_sent")) {
+        return { submission: existing, created: false };
+      }
+      const updated = this.db.prepare(`
+        UPDATE chat_submissions SET segment_seq = ?, display_text = ?, handoff_pending = ?,
+          status = 'not_sent', updated_at = ?
+        WHERE chat_id = ? AND client_message_id = ? AND status IN ('rejected', 'not_sent')
+        RETURNING *`).get(input.segmentSeq, input.displayText, handoffPending ? 1 : 0, now,
+        input.chatId, input.clientMessageId);
+      return { submission: updated ? this.mapSubmission(updated) : this.getSubmission(input.chatId, input.clientMessageId)!, created: false };
+    }
     this.db.prepare(
       `INSERT INTO chat_submissions (
          chat_id, client_message_id, segment_seq, display_text, handoff_pending, status, created_at, updated_at
@@ -547,7 +571,7 @@ export class StructuredChatLedger {
       `SELECT chat_id, client_message_id, segment_seq, display_text, handoff_pending, status, created_at, updated_at
        FROM chat_submissions
        WHERE chat_id = ? AND status IN ('not_sent', 'sent_unknown', 'accepted')
-       ORDER BY updated_at DESC LIMIT 1`,
+       ORDER BY status = 'accepted', updated_at DESC, rowid DESC LIMIT 1`,
     ).get(chatId) as Record<string, unknown> | undefined;
     return row ? this.mapSubmission(row) : undefined;
   }
@@ -659,6 +683,9 @@ export class StructuredChatLedger {
   combineItems(chatId: string, item: Omit<LedgerQueueItem, "chatId" | "position">): void {
     this.transaction(() => {
       if (this.isDeleted(chatId)) return;
+      this.db.prepare(`INSERT INTO chat_queue_merge_sources (chat_id, combined_id, ordinal, source_id)
+        SELECT chat_id, ?, ROW_NUMBER() OVER (ORDER BY position) - 1, id
+        FROM chat_queue_items WHERE chat_id = ?`).run(item.id, chatId);
       this.enqueueItem(chatId, { ...item, images: [] });
       this.db.prepare(`INSERT INTO chat_queue_attachments (chat_id, item_id, ordinal, name, mime_type, content_hash)
         SELECT r.chat_id, ?, ROW_NUMBER() OVER (ORDER BY q.position, r.ordinal) - 1, r.name, r.mime_type, r.content_hash

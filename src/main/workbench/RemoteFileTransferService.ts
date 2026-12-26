@@ -757,7 +757,10 @@ function decodeRemoteName(value: string): string {
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(value)) {
     throw new Error("Remote entry name is not valid base64");
   }
-  const name = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(value, "base64"));
+  // A leading U+FEFF is part of the filename, not a text encoding signature.
+  const bytes = Buffer.from(value, "base64");
+  const name = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  if (!Buffer.from(name).equals(bytes)) throw new Error("Invalid UTF-8 in remote entry name");
   return requiredLeafName(name);
 }
 

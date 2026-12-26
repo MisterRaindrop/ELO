@@ -1,7 +1,7 @@
 import type { AppSnapshot } from "./contracts";
 
-/** Opt in with snapshot:get { subscribe: true, delta: true }. Repeat for a new
- * full baseline on any revision mismatch. ACK each applied delta by revision. */
+/** Reserved for a preload with delta delivery and ACK support. The current
+ * preload receives full snapshots even when a renderer requests deltas. */
 export const snapshotDeltaChannels = { changed: "snapshot:delta", ack: "snapshot:ack" } as const;
 
 export interface SnapshotBaseline {

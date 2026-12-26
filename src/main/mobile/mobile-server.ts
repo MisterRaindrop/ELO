@@ -4,7 +4,7 @@ import {
 } from "./mobile-terminal-replay";
 import { snapshotText } from "../terminal/daemon-pty";
 import type { AuthorityScreen } from "../terminal/terminal-screen-source";
-import { TerminalMirrors } from "../terminal/terminal-mirror";
+import { mirrorScrollback, TerminalMirrors } from "../terminal/terminal-mirror";
 import { TerminalSessionEndedError } from "../terminal/TerminalSessionEndedError";
 import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate } from "node:crypto";
 import { createServer, type Server } from "node:https";
@@ -97,6 +97,8 @@ interface PendingTerminal {
 type TerminalSubscriber = { schedule: () => void; end: () => void; destroy: () => void };
 interface TerminalStream {
   authority?: AuthorityScreen;
+  /** First replay cursor of the latest incomplete reset, if any. */
+  truncatedAt?: number;
   unsubscribeShell?: () => void;
   connectionId: string; transport: string; attachmentId: string; generation: string;
   attachable: boolean; columns: number; rows: number;
@@ -128,7 +130,12 @@ function capTerminalOpenOutput<T extends { data: string }>(output: T, maxBytes: 
 
 function terminalOutputAfter(stream: TerminalStream, cursor: number, maxBytes = Infinity, raw = false) {
   const output = stream.replay.after(cursor, maxBytes, raw);
-  return output.cursor === stream.replay.seq ? { ...output, exitCode: stream.exitCode } : output;
+  const truncated = stream.truncatedAt !== undefined && cursor < stream.truncatedAt && stream.truncatedAt <= output.cursor;
+  return {
+    ...output,
+    ...(truncated && { truncated: true }),
+    ...(output.cursor === stream.replay.seq && { exitCode: stream.exitCode }),
+  };
 }
 
 const compressFrame = promisify(deflateRaw);
@@ -686,6 +693,7 @@ export class MobileServer {
         if (data && !reset) this.options.terminalActivity?.(stream.sessionId, "output");
         const text = reset ? "\x18\x1bc" + data : data;
         if (!text.length) return;
+        if (reset) stream.truncatedAt = chunk.scrollbackTruncated || chunk.hasOlderHistory ? stream.replay.seq + 1 : undefined;
         stream.replay.append(text, !!reset);
         stream.wake?.();
         stream.subscriber?.schedule();
@@ -1087,7 +1095,7 @@ export class MobileServer {
             const output = terminalOutputAfter(stream, cursor, maxBytes, true);
             if (output.cursor === cursor) { res.destroy(); return; }
             cursor = output.cursor;
-            await write(TerminalFrameType.Data, Buffer.from(output.data, "utf8"));
+            await write(TerminalFrameType.Data, Buffer.from(output.data, "utf8"), output.truncated ? TERMINAL_FRAME_TRUNCATED : 0);
           } else {
             if (stream.exitCode !== undefined) {
               const payload = Buffer.allocUnsafe(4);
@@ -1248,21 +1256,24 @@ export class MobileServer {
     }
   }
 
-  private async mobileSnapshot(stream: TerminalStream, maxBytes: number) {
+  private async mobileSnapshot(stream: TerminalStream, maxBytes: number, opening = false) {
     const { connectionId, authority } = stream;
     if (!authority) {
       const cursor = stream.replay.seq;
       const data = await this.terminalMirrors.mobileSnapshot(connectionId, maxBytes).catch(() => undefined);
-      return data === undefined ? undefined : { cursor, data };
+      return data === undefined ? undefined : { cursor, data, truncated: stream.truncatedAt !== undefined };
     }
     // The daemon's attach marker, not the start or completion of the RPC,
     // identifies which mobile deltas are already present in the snapshot.
-    for (const history of [250, 0]) {
+    for (const history of opening ? [mirrorScrollback, 250, 0] : [250, 0]) {
       let cursor: number | undefined;
       const result = await authority.captureViewport(false, () => { cursor = stream.replay.seq; }, history).catch(() => undefined);
       if (!result || cursor === undefined || stream.authority !== authority || this.streams.get(connectionId) !== stream) return;
       const data = snapshotText(result.snapshot);
-      if (Buffer.byteLength(data) <= maxBytes) return { cursor, data };
+      if (Buffer.byteLength(data) <= maxBytes) {
+        const truncated = !!result.snapshot.scrollbackTruncated || result.snapshot.scrollbackLines > history;
+        return { cursor, data, truncated };
+      }
       if (history === 0) {
         // Only exceptionally dense screens need the mirror's bounded text fallback.
         const temporary = new TerminalMirrors();
@@ -1270,7 +1281,7 @@ export class MobileServer {
           temporary.open(connectionId, result.snapshot.cols, result.snapshot.rows, 0);
           temporary.write(connectionId, data);
           const bounded = await temporary.mobileSnapshot(connectionId, maxBytes);
-          if (bounded !== undefined) return { cursor, data: bounded };
+          if (bounded !== undefined) return { cursor, data: bounded, truncated: true };
         } finally { temporary.dispose(); }
       }
     }
@@ -1278,13 +1289,13 @@ export class MobileServer {
 
   private async terminalOpenSnapshot(stream: TerminalStream, device: Device) {
     const { connectionId } = stream;
-    const snapshot = await this.mobileSnapshot(stream, TERMINAL_RING_BYTES);
+    const snapshot = await this.mobileSnapshot(stream, TERMINAL_RING_BYTES, true);
     this.ownedStream(connectionId, device);
     if (snapshot) {
-      const { cursor, data } = snapshot;
-      return { cursor, data, reset: true, truncated: false, exitCode: cursor === stream.replay.seq ? stream.exitCode : undefined };
+      const { cursor, data, truncated } = snapshot;
+      return { cursor, data, reset: true, truncated, exitCode: cursor === stream.replay.seq ? stream.exitCode : undefined };
     }
-    if (stream.replay.discardedThrough === 0) return { ...terminalOutputAfter(stream, 0), reset: true, truncated: false };
+    if (stream.replay.discardedThrough === 0) return { truncated: false, ...terminalOutputAfter(stream, 0), reset: true };
     throw new RequestError(409, "终端输出已更新，请重新连接", "terminal_output_gap");
   }
   private requireActive(device: Device): void {
@@ -1633,7 +1644,7 @@ export class MobileServer {
           if (body.generation === stream.generation && typeof lastCursor === "number"
             && lastCursor >= stream.replay.discardedThrough && lastCursor <= stream.replay.seq) {
             return await reply({ ...attachment, resumed: true,
-              initialOutput: capTerminalOpenOutput({ ...terminalOutputAfter(stream, lastCursor), reset: false, truncated: false }, maxBytes),
+              initialOutput: capTerminalOpenOutput({ truncated: false, ...terminalOutputAfter(stream, lastCursor), reset: false }, maxBytes),
             });
           }
           const initialOutput = await this.terminalOpenSnapshot(stream, device);

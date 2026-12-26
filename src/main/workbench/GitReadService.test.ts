@@ -175,6 +175,40 @@ describe("GitReadService", () => {
     }
   });
 
+  it.each(["moshi-hub-git", "moshi-hub-git-log"])("keeps the newest first page when an older %s request finishes late", async delayed => {
+    let release!: () => void;
+    let notify!: () => void;
+    const blocked = new Promise<void>(resolve => { notify = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    let branch = "old";
+    let delayedOnce = false;
+    const run = vi.fn(async (_host, argv: readonly string[]) => {
+      const name = branch;
+      if (!delayedOnce && argv.includes(delayed)) {
+        delayedOnce = true;
+        notify();
+        await wait;
+      }
+      const stdout = argv.includes("moshi-hub-git") ? `OK\t${b64("/repo")}\t${b64("/repo")}\n`
+        : argv.includes("for-each-ref") ? `refs/heads/${name}\n`
+        : argv.includes("moshi-hub-git-branch") ? `BRANCH\t${b64(name)}\n`
+        : argv.includes("status") ? ` M ${name}\0` : "";
+      return { stdout, stderr: "", exitCode: 0 };
+    });
+    const service = new GitReadService({ run });
+    const older = service.inspect(host, "/repo");
+    await blocked;
+    branch = "new";
+    const latest = await service.inspect(host, "/repo");
+    expect(latest.branch).toBe("new");
+    branch = "old";
+    release();
+    expect((await older).branch).toBe("old");
+    run.mockClear();
+    await expect(service.inspect(host, "/repo", 200)).resolves.toEqual(latest);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
   it("reads the selected branch history without changing the checkout", async () => {
     const run = vi.fn().mockImplementation(async (_host, argv: string[]) => {
       if (argv.includes("moshi-hub-git")) return { stdout: `OK\t${b64("/srv/project")}\t${b64("/srv/project")}\n` };
@@ -348,10 +382,24 @@ describe("immutable commit stats and graph order", () => {
       expect(diff.content).toContain("-four"); expect(diff.content).toContain("+changed");
       expect(runner.calls.find(call => call.argv.includes("moshi-hub-git-diff"))?.argv.slice(-2)).toEqual([first, "old name.ts"]);
       expect((await service.inspect(host, root)).headHash).toBe(last);
+      expect((await service.inspect(host, root, 1)).commits[0].hash).toBe(first);
+      git(scratch, root, "checkout", "-qb", "other");
+      await expect(service.inspect(host, root, 1)).rejects.toThrow("请刷新");
+      const expired = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+      try {
+        await expect(service.inspect(host, root, 1)).rejects.toThrow("请刷新");
+      } finally {
+        expired.mockRestore();
+      }
+      git(scratch, root, "checkout", "-q", "main");
+      await service.inspect(host, root, 0, "refs/heads/other");
+      git(scratch, root, "branch", "-f", "other", first);
+      await expect(service.inspect(host, root, 1, "refs/heads/other")).rejects.toThrow("请刷新");
       await service.inspect(host, root, 0, "refs/heads/main");
       const script = runner.calls.find(call => call.argv.includes("moshi-hub-git-log"))!.argv[2];
       expect(script).toContain('log "$ref" --topo-order'); expect(script).toContain("log --all --topo-order");
       git(scratch, root, "checkout", "-q", "--detach", first);
+      await expect(service.inspect(host, root, 1, "refs/heads/main")).rejects.toThrow("请刷新");
       expect(await service.inspect(host, root)).toMatchObject({ headHash: first, detached: true });
       expect((await service.diff(host, root, "old name.ts", first)).content).toContain("+one");
     } finally { scratch.cleanup(); }

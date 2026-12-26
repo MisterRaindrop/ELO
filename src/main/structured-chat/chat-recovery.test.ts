@@ -286,6 +286,24 @@ describe("a turn's mark follows the turn it belongs to", () => {
 });
 
 describe("structured chats a usage limit stopped", () => {
+  it("cancels a scheduled continue on explicit close, including across restart", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const t = await setup();
+    const chats = t.make();
+    const { chat } = await chats.create({ hostId: "box", directory: "/srv/app", agent: "claude", prompt: "部署" });
+    t.connections[0].end({ kind: "usage_limit", message: "limit", resetsAt: Date.now() + 60_000 });
+    expect((await recoveryOf(chats, chat.id))?.continueAt).toBeDefined();
+    await chats.close({ chatId: chat.id });
+    await vi.advanceTimersByTimeAsync(120_000);
+    await chats.closeAll(0);
+    const restarted = t.make();
+    expect(await restarted.resumeAfterRestart()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect((await recoveryOf(restarted, chat.id))?.continueAt).toBeUndefined();
+    expect(t.connections).toHaveLength(1);
+    await restarted.closeAll(0);
+  });
+
   it("continues a cut automatically once: refused again, it waits for the user, after a restart too", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.setSystemTime(new Date("2026-11-24T10:00:00Z"));
@@ -488,6 +506,7 @@ describe("structured chats a usage limit stopped", () => {
     t.connections[0].end({ kind: "usage_limit", message: "limit", resetsAt: Date.now() + 60_000 });
     expect(await recoveryOf(chats, chat.id)).toEqual({ kind: "usage_limit", action: "continue", text: expect.stringContaining("设置里关掉了自动继续") });
     t.settings.autoContinueAfterUsageLimit = true;
+    await chats.recover({ chatId: chat.id });
     t.connections[0].end({ kind: "usage_limit", message: "limit" });
     expect(await recoveryOf(chats, chat.id)).toEqual({ kind: "usage_limit", action: "continue", text: "Codex 用量已达上限，没有给出重置时间。到时点“继续”接着做。" });
   });

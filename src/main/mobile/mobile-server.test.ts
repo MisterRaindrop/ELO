@@ -14,7 +14,7 @@ import { MobileServer, type MobilePushEvent, type MobileTerminal, type MobileSer
 import type { MobilePermissions } from "./mobile-persistence";
 import { MuxStreamSocket } from "./relay/mux-stream-socket";
 import { muxPair } from "./relay/mux-test-support";
-import { TerminalMirrors } from "../terminal/terminal-mirror";
+import { mirrorScrollback, TerminalMirrors } from "../terminal/terminal-mirror";
 import { TerminalSessionEndedError } from "../terminal/TerminalSessionEndedError";
 import { MobileSimulator } from "./mobile-simulator";
 import { MobileNotifications, type PushRegistration } from "./mobile-notifications";
@@ -548,6 +548,17 @@ describe("authenticated native mobile service", () => {
     expect(screen.endsWith(data)).toBe(true);
     expect(data.endsWith("latest screen")).toBe(true);
   });
+  it("keeps a daemon truncation flag even when the initial text fits, without marking later deltas", async () => {
+    vi.mocked(terminal.ready).mockImplementation((connectionId) => {
+      output({ connectionId, data: "tail", reset: true, scrollbackTruncated: true });
+    });
+    const opened = await call("/v1/terminal/open", { ...terminalInput, requestId: "short-tail", initialOutput: 1 });
+    expect(opened.body.initialOutput).toEqual({ cursor: 1, data: "\x18\x1bctail", truncated: true });
+    const connectionID = opened.body.connectionId;
+    expect((await call("/v1/terminal/poll", { connectionID, cursor: 0 })).body.truncated).toBe(true);
+    output({ connectionId: connectionID, data: "live" });
+    expect((await call("/v1/terminal/poll", { connectionID, cursor: 1 })).body).toEqual({ cursor: 2, data: "live" });
+  });
   it("shares the daemon screen, subscribes once and cuts replay at its actual marker", async () => {
     const openMirror = vi.spyOn(TerminalMirrors.prototype, "open");
     const unsubscribe = vi.fn();
@@ -570,7 +581,7 @@ describe("authenticated native mobile service", () => {
       await call("/v1/terminal/open", input);
       const resumed = await call("/v1/terminal/open", { ...input, requestId: "next" });
       expect(resumed.body.initialOutput).toMatchObject({ cursor: 2, reset: true, data: "before" });
-      expect(captureViewport).toHaveBeenCalledWith(false, expect.any(Function), 250);
+      expect(captureViewport).toHaveBeenCalledWith(false, expect.any(Function), mirrorScrollback);
       expect((await call("/v1/terminal/poll", { connectionID: connectionId, cursor: 2 })).body).toEqual({ cursor: 3, data: "after" });
       expect(openMirror).not.toHaveBeenCalled();
       expect(onShellEvent).toHaveBeenCalledOnce();

@@ -409,7 +409,7 @@ export interface TerminalSubscription extends TerminalSubscribeInput {
 export type TerminalDisconnectReason = "daemon-disconnected" | "route-changed" | "rpc-timeout";
 export type TerminalExitReason = "process-exit" | TerminalDisconnectReason;
 /** Older senders and PTYs without a reason send just the connection ID. */
-export type TerminalExitPayload = string | { connectionId: string; reason: TerminalExitReason };
+export type TerminalExitPayload = string | { connectionId: string; reason: TerminalExitReason; outputGap?: "ack-timeout" };
 export type TerminalExitListener = (connectionId: string, reason?: TerminalExitReason) => void;
 
 export interface TerminalAckInput extends TerminalSubscribeInput {
@@ -441,6 +441,8 @@ export interface TerminalChunk {
   outputSeq?: number;
   snapshotId?: string;
   hasOlderHistory?: boolean;
+  /** The daemon omitted earlier rows even though a full snapshot was requested. */
+  scrollbackTruncated?: boolean;
   /** Number of normal-buffer rows in a viewport snapshot, before renderer clipping or reflow. */
   snapshotTailLines?: number;
   /** OSC 133 marks, with negative line offsets from the end of the replayed buffer. */
@@ -461,6 +463,8 @@ export interface TerminalHistoryPageResponse {
   nextCursor: string | null;
   done: boolean;
   staleSnapshot?: boolean;
+  /** Older rows have expired, but the returned lines and earlier pages are still usable. */
+  truncated?: boolean;
 }
 
 /** What a shell with Moshi's prompt marks (or any program ringing the bell) tells about itself. */

@@ -2474,6 +2474,45 @@ describe("IPC handlers", () => {
     } finally { dispose(); }
   });
 
+  it.each(["reset", "empty reset", "remount"])("holds IPC exit for the last port snapshot (%s) and stops accepting input", async mode => {
+    const owner = renderer();
+    const connectionId = "last-snapshot";
+    let data!: Parameters<TerminalManager["onData"]>[0];
+    let exit!: Parameters<TerminalManager["onExit"]>[0];
+    const write = vi.fn();
+    const values = dependencies({
+      open: vi.fn().mockResolvedValue({ connectionId, transport: "ssh" }), ready: vi.fn(), write,
+      onData: listener => { data = listener; return () => undefined; },
+      onExit: listener => { exit = listener; return () => undefined; },
+    });
+    const port = vi.fn().mockReturnValue(true);
+    values.trySendPort = port;
+    const dispose = registerIpcHandlers(values);
+    try {
+      const subscription = await electron.handlers.get(ipcChannels.terminalOpen)!(owner, { columns: 80, rows: 24 }) as TerminalSubscription;
+      await electron.handlers.get(ipcChannels.terminalReady)!(owner, subscription);
+      data({ connectionId, data: "before" });
+      if (mode === "remount") {
+        await electron.handlers.get(ipcChannels.terminalPark)!(owner, subscription);
+        await electron.handlers.get(ipcChannels.terminalRestore)!(owner, { ...subscription, redraw: true });
+      } else data({ connectionId, data: mode === "reset" ? "final" : "", reset: true });
+      exit({ connectionId, exitCode: 0, transport: "ssh" });
+      expect(port).toHaveBeenCalledTimes(2);
+      const first = port.mock.calls[0][2] as TerminalChunk;
+      const last = port.mock.calls[1][2] as TerminalChunk;
+      expect(last.reset).toBe(true);
+      expect(last.ack!.epoch).toBeGreaterThan(first.ack!.epoch);
+      expect(last.ack!.chars).toBeGreaterThan(0);
+      electron.listeners.get(ipcChannels.terminalWrite)!(owner, { connectionId, data: "late" });
+      expect(write).not.toHaveBeenCalled();
+      const ack = electron.listeners.get(ipcChannels.terminalAck)!;
+      ack(owner, { connectionId, ...first.ack });
+      expect(owner.sender.send).not.toHaveBeenCalled();
+      ack(owner, { connectionId, ...last.ack });
+      expect(owner.sender.send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalExit, connectionId);
+    } finally { dispose(); }
+  });
+
   it.each(["ack", "port lost", "navigation"])("keeps exit on IPC after the last port frame (%s)", async mode => {
     vi.useFakeTimers();
     const owner = renderer();
@@ -2508,14 +2547,39 @@ describe("IPC handlers", () => {
       }
       vi.advanceTimersByTime(1_000);
       if (mode === "navigation") expect(owner.sender.send).not.toHaveBeenCalled();
+      else if (mode === "port lost") expect(owner.sender.send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalExit,
+        { connectionId, reason: "process-exit", outputGap: "ack-timeout" });
       else expect(owner.sender.send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalExit, connectionId);
     } finally { dispose(); vi.useRealTimers(); }
+  });
+
+  it("keeps delivering full snapshots when the current preload cannot ACK a requested delta", async () => {
+    const app = renderer();
+    const values = dependencies();
+    let revision = 0;
+    let emit!: (snapshot: AppSnapshot) => void;
+    const snapshot: AppSnapshot = { hosts: [], tasks: [], stages: [], language: "en" };
+    values.coordinator = { get businessRevision() { return revision; }, getSnapshot: () => snapshot,
+      subscribe(listener: typeof emit) { emit = listener; return () => undefined; } } as unknown as IpcDependencies["coordinator"];
+    const dispose = registerIpcHandlers(values);
+    try {
+      const get = electron.handlers.get(ipcChannels.snapshotGet)!;
+      get(app, { subscribe: true });
+      expect(get(app, { subscribe: true, delta: true })).toBe(snapshot);
+      for (const language of ["zh-CN", "en"] as const) {
+        revision++;
+        emit({ ...snapshot, language });
+        await Promise.resolve();
+        expect(app.sender.send).toHaveBeenNthCalledWith(revision, ipcChannels.snapshotChanged, { ...snapshot, language });
+      }
+    } finally { dispose(); }
   });
 
   it("negotiates domain deltas, collapses bursts, and only advances a slow window after its ACK", async () => {
     const app = renderer();
     const legacy = renderer(2);
     const values = dependencies();
+    values.supportsSnapshotDeltas = contents => contents.id === app.sender.id;
     const host = { host: { id: "h" }, sessions: [], runtimeState: "online" } as unknown as AppSnapshot["hosts"][number];
     let snapshot: AppSnapshot = { hosts: [host], tasks: [], stages: [], language: "en" };
     let emit!: (snapshot: AppSnapshot) => void;

@@ -162,6 +162,7 @@ export class SnapshotCoordinator {
     this.statusRefreshDisposed = true;
     for (const controller of this.syncTokens.values()) controller.abort();
     this.syncTokens.clear();
+    for (const id of this.initialProbes.keys()) this.finishInitialProbe(id);
     for (const timer of this.statusTimers.values()) clearTimeout(timer);
     this.statusTimers.clear();
   }
@@ -230,6 +231,17 @@ export class SnapshotCoordinator {
   }
 
   private readonly initialProbes = new Map<string, Promise<void>>();
+  private readonly initialResolvers = new Map<string, () => void>();
+
+  private finishInitialProbe(id: string): void {
+    this.initialProbes.delete(id);
+    this.initialResolvers.get(id)?.();
+    this.initialResolvers.delete(id);
+  }
+
+  private startInitialProbe(id: string): void {
+    void this.syncHost(id).catch((error) => console.warn("Host initialization failed", id, error));
+  }
 
   /** A probe resolves for either an online or an offline result. A remote
    * host still probing must not hold up work on other hosts. */
@@ -267,19 +279,19 @@ export class SnapshotCoordinator {
     // the first snapshot is rendered, even when the host is currently offline
     // and the initial transport probe never succeeds.
     this.reconcileTaskLinks();
-    this.emit();
-
-    this.initialProbes.clear();
+    // Callers retain this promise even if a manual connection replaces the
+    // initial request. Only the current sync token can complete the barrier.
+    for (const id of this.initialProbes.keys()) this.finishInitialProbe(id);
     const required: Promise<void>[] = [];
     for (const host of hosts) {
       if (host.autoConnect === false) continue;
-      const probe = this.syncHost(host.id).then(() => undefined, (error) => {
-        console.warn("Host initialization failed", host.id, error);
-      }).finally(() => {
-        if (this.initialProbes.get(host.id) === probe) this.initialProbes.delete(host.id);
-      });
+      const probe = new Promise<void>((resolve) => this.initialResolvers.set(host.id, resolve));
       this.initialProbes.set(host.id, probe);
       if (waitForHost(host)) required.push(probe);
+    }
+    this.emit();
+    for (const id of this.initialProbes.keys()) {
+      if (!this.syncTokens.has(id)) this.startInitialProbe(id);
     }
     await Promise.all(required);
     return this.getSnapshot();
@@ -383,6 +395,10 @@ export class SnapshotCoordinator {
     for (const id of this.consecutiveFailures.keys()) if (!next.has(id)) this.consecutiveFailures.delete(id);
     this.hosts = next;
     this.emit();
+    for (const id of this.initialProbes.keys()) {
+      if (!next.has(id) || next.get(id)?.host.autoConnect === false) this.finishInitialProbe(id);
+      else if (!this.syncTokens.has(id)) this.startInitialProbe(id);
+    }
     return this.getSnapshot();
   }
 
@@ -475,7 +491,10 @@ export class SnapshotCoordinator {
         return this.hosts.get(hostId) ?? next;
       } finally {
         clearTimeout(timer);
-        if (this.syncTokens.get(hostId) === token) this.syncTokens.delete(hostId);
+        if (this.syncTokens.get(hostId) === token) {
+          this.syncTokens.delete(hostId);
+          this.finishInitialProbe(hostId);
+        }
       }
     })();
 
@@ -504,6 +523,7 @@ export class SnapshotCoordinator {
     this.consecutiveFailures.delete(hostId);
     this.hosts.set(hostId, next);
     this.reconcileHostLinks(hostId);
+    this.finishInitialProbe(hostId);
     this.emit();
     return this.hosts.get(hostId) ?? next;
   }
@@ -521,6 +541,7 @@ export class SnapshotCoordinator {
       error: undefined,
     });
     this.reconcileHostLinks(hostId);
+    this.finishInitialProbe(hostId);
     this.emit();
     return this.getSnapshot();
   }

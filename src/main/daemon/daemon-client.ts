@@ -69,6 +69,8 @@ type DaemonEventListener = (event: DaemonEvent) => void;
 export type DaemonClientOptions = {
   socketPath: string;
   tokenPath: string;
+  /** A short-lived writer needs only authenticated RPCs, never a second event subscription. */
+  controlOnly?: boolean;
   protocolVersion?: number;
   connectTimeoutMs?: number;
   transport?: SshRouteOwner;
@@ -289,47 +291,50 @@ export class DaemonClient {
       control.on("close", onClose);
       control.on("error", onClose);
       const controlHello = await hello(control, { ...base, role: "control", capabilities: controlCaps }, timeoutMs);
-      stream = await this.openTransport(timeoutMs);
-      if (generation !== this.generation || control.destroyed) {
-        throw new DaemonConnectionError("Daemon control connection closed before stream hello", true);
+      const controlIdentity = controlHello.reply.daemon;
+      let streamHello: Awaited<ReturnType<typeof hello>> | undefined;
+      if (!this.options.controlOnly) {
+        stream = await this.openTransport(timeoutMs);
+        if (generation !== this.generation || control.destroyed) {
+          throw new DaemonConnectionError("Daemon control connection closed before stream hello", true);
+        }
+        stream.on("close", onClose);
+        stream.on("error", onClose);
+        streamHello = await hello(stream, { ...base, role: "stream", capabilities: streamCaps }, timeoutMs);
+        const streamIdentity = streamHello.reply.daemon;
+        if (controlIdentity.pid !== streamIdentity.pid || controlIdentity.launchNonce !== streamIdentity.launchNonce) {
+          throw new DaemonConnectionError("Daemon identity changed during connection", true);
+        }
       }
-      stream.on("close", onClose);
-      stream.on("error", onClose);
-      const streamHello = await hello(stream, { ...base, role: "stream", capabilities: streamCaps }, timeoutMs);
-      if (generation !== this.generation || control.destroyed || stream.destroyed) {
+      if (generation !== this.generation || control.destroyed || stream?.destroyed) {
         throw new DaemonConnectionError("Daemon connection closed during hello", true);
       }
-      const controlIdentity = controlHello.reply.daemon;
-      const streamIdentity = streamHello.reply.daemon;
-      if (
-        controlIdentity.pid !== streamIdentity.pid ||
-        controlIdentity.launchNonce !== streamIdentity.launchNonce
-      ) {
-        throw new DaemonConnectionError("Daemon identity changed during connection", true);
-      }
-      this.capabilities = new Set(streamCaps.filter((capability) =>
-        streamHello.reply.capabilities?.includes(capability) &&
-        (capability !== screen || controlHello.reply.capabilities?.includes(capability)),
-      ));
       this.releaseTransport = release;
       this.controlSocket = control;
       this.streamSocket = stream;
       this.identity = controlIdentity;
       this.lastControlActivityAt = this.lastStreamActivityAt = performance.now();
       const controlReader = ndjsonReader((line) => { if (current()) this.settle(line); });
-      const binary = new StreamFrameDecoder((frame) => { if (current()) this.emitStreamFrame(frame); });
-      const streamReader = this.binaryStream
-        ? (chunk: Buffer) => {
-            try { binary.feed(chunk); } catch (error) { onClose(error as Error); }
-          }
-        : ndjsonReader((line) => { if (current()) this.emit(line as DaemonEvent); });
       control.on("data", controlReader);
-      stream.on("data", streamReader);
       controlReader(controlHello.remainder);
-      streamReader(streamHello.remainder);
+      if (stream && streamHello) {
+        const negotiated = streamHello.reply.capabilities;
+        this.capabilities = new Set(streamCaps.filter((capability) =>
+          negotiated?.includes(capability) &&
+          (capability !== screen || controlHello.reply.capabilities?.includes(capability)),
+        ));
+        const binary = new StreamFrameDecoder((frame) => { if (current()) this.emitStreamFrame(frame); });
+        const streamReader = this.binaryStream
+          ? (chunk: Buffer) => {
+              try { binary.feed(chunk); } catch (error) { onClose(error as Error); }
+            }
+          : ndjsonReader((line) => { if (current()) this.emit(line as DaemonEvent); });
+        stream.on("data", streamReader);
+        streamReader(streamHello.remainder);
+      }
       if (!current()) throw failure ?? new DaemonConnectionError("Daemon stream closed during hello", true);
       control.resume();
-      stream.resume();
+      stream?.resume();
       return controlIdentity;
     } catch (error) {
       release();

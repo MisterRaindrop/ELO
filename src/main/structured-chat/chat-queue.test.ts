@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../../shared/contracts";
 import type { ChatImage } from "../../shared/structured-chat";
 import { ChatMessageQueue, MAX_QUEUED_MESSAGES } from "./chat-queue";
-import type { ChatConnection, ChatSink, ChatTurnOutcome, ConnectionLaunch } from "./connection";
+import { DeliveryUnknownError, type ChatConnection, type ChatSink, type ChatTurnOutcome, type ConnectionLaunch } from "./connection";
 import { StructuredChatService, type StructuredChatServiceOptions } from "./structured-chat-service";
 import { StructuredChatLedger } from "./structured-chat-ledger";
 import { StructuredChatStore } from "./structured-chat-store";
@@ -35,6 +35,7 @@ const localHost: HostRecord = {
 
 class FakeConnection implements ChatConnection {
   ended = false;
+  asyncTurnAcceptance = false;
   readonly sent: Array<{ text: string; images: readonly ChatImage[] }> = [];
   onSend?: (text: string) => void | "steer" | Promise<void | "steer">;
   closed = false;
@@ -128,10 +129,11 @@ describe("ChatMessageQueue", () => {
 describe("StructuredChatService queue, checkpoints, and auto-failover", () => {
   function setup(options: {
     ledger?: StructuredChatLedger;
+    dir?: string;
     checkpoints?: StructuredChatServiceOptions["checkpoints"];
     accountFailover?: StructuredChatServiceOptions["accountFailover"];
   } = {}) {
-    const dir = tempDir();
+    const dir = options.dir ?? tempDir();
     const store = new StructuredChatStore({ dataDirectory: dir });
     const connections: FakeConnection[] = [];
     const service = new StructuredChatService({
@@ -156,6 +158,175 @@ describe("StructuredChatService queue, checkpoints, and auto-failover", () => {
     });
     return { dir, store, service, connections };
   }
+
+  const images = [{ name: "queued.png", mimeType: "image/png", data: "AA==" }];
+
+  it.each(["mark", "send"])("keeps B and its image when A ends during B's %s and B then fails", async (point) => {
+    const ledger = new StructuredChatLedger(":memory:");
+    const { dir, service, connections, store } = setup({ ledger });
+    try {
+      const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "codex", prompt: "A" });
+      const chatId = chat.id;
+      const a = ledger.getLatestUnfinishedSubmission(chatId)!;
+      await service.send({ chatId, text: "B", images });
+      const id = ledger.loadQueue(chatId).items[0].id;
+      const fail = (): never => {
+        connections[0].finishTurn();
+        throw new Error("refused");
+      };
+      if (point === "mark") vi.spyOn(store, "update").mockImplementationOnce(fail);
+      else connections[0].onSend = fail;
+      await expect(service.queueSteer({ chatId, id })).rejects.toThrow("refused");
+      expect(ledger.getSubmission(chatId, a.clientMessageId)?.status).toBe("completed");
+      expect(ledger.getSubmission(chatId, id)?.status).toBe("rejected");
+      expect(ledger.loadQueue(chatId)).toMatchObject({ paused: true, items: [{ id, text: "B", images }] });
+      expect((await service.snapshot({ chatId })).snapshot.queuedMessages).toMatchObject([{ id, imageCount: 1 }]);
+    } finally {
+      await service.closeAll(0);
+      ledger.close();
+    }
+  });
+
+  it.each(["claude", "antigravity"] as const)("keeps %s input until confirmed and ignores late events from a rejected attempt", async (agent) => {
+    const ledger = new StructuredChatLedger(":memory:");
+    const { dir, service, connections } = setup({ ledger });
+    try {
+      const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent, prompt: "A" });
+      const chatId = chat.id;
+      const connection = connections[0];
+      connection.asyncTurnAcceptance = true;
+      await service.send({ chatId, text: "B", images });
+      const id = ledger.loadQueue(chatId).items[0].id;
+      connection.finishTurn({ kind: "interrupted" });
+      await service.queueSteer({ chatId, id });
+      expect(ledger.getSubmission(chatId, id)?.status).toBe("sent_unknown");
+      expect(ledger.loadQueue(chatId).items).toMatchObject([{ id, text: "B", images }]);
+      await expect(service.queueRemove({ chatId, id })).rejects.toThrow("正在发送");
+      connection.sink.activity("idle");
+      connection.sink.turnEnded?.({ kind: "failed", message: "refused" }, 2);
+      expect(ledger.getSubmission(chatId, id)?.status).toBe("rejected");
+      expect(ledger.loadQueue(chatId)).toMatchObject({ paused: true, items: [{ id, text: "B", images }] });
+      await service.queueEdit({ chatId, id, text: "B edited" });
+      await service.recover({ chatId });
+      connection.sink.turnAccepted?.(2);
+      connection.sink.turnEnded?.({ kind: "completed" }, 2);
+      expect(connection.sent.at(-1)).toEqual({ text: "B edited", images });
+      expect(ledger.getSubmission(chatId, id)).toMatchObject({ status: "sent_unknown", displayText: "B edited" });
+      expect(ledger.loadQueue(chatId).items).toMatchObject([{ id, text: "B edited", images }]);
+      connection.sink.turnAccepted?.(3);
+      expect(ledger.getSubmission(chatId, id)?.status).toBe("accepted");
+      expect(ledger.loadQueue(chatId).items).toHaveLength(0);
+      expect(ledger.db.prepare("SELECT count(*) n FROM chat_attachments").get()?.n).toBe(0);
+      connection.sink.turnEnded?.({ kind: "failed", message: "turn failed after acceptance" }, 3);
+      expect(ledger.getSubmission(chatId, id)?.status).toBe("completed");
+    } finally {
+      await service.closeAll(0);
+      ledger.close();
+    }
+  });
+
+  it.each(["interrupted", "timeout"])("does not replay a queued message with an uncertain %s outcome", async (reason) => {
+    const ledger = new StructuredChatLedger(":memory:");
+    const { dir, service, connections } = setup({ ledger });
+    try {
+      const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "claude", prompt: "A" });
+      const chatId = chat.id;
+      const connection = connections[0];
+      connection.asyncTurnAcceptance = true;
+      await service.send({ chatId, text: "B", images });
+      const id = ledger.loadQueue(chatId).items[0].id;
+      connection.finishTurn({ kind: "interrupted" });
+      if (reason === "timeout") {
+        connection.onSend = () => { throw new DeliveryUnknownError("timeout"); };
+        await expect(service.queueSteer({ chatId, id })).rejects.toThrow("timeout");
+      } else {
+        await service.queueSteer({ chatId, id });
+        connection.finishTurn({ kind: "interrupted" });
+      }
+      expect(ledger.loadQueue(chatId)).toMatchObject({ paused: true, items: [{ id, images }] });
+      expect(ledger.getSubmission(chatId, id)?.status).toBe("sent_unknown");
+      await expect(service.queueSendAll({ chatId })).rejects.toThrow("送达状态未知");
+      expect(connection.sent).toHaveLength(2);
+    } finally {
+      await service.closeAll(0);
+      ledger.close();
+    }
+  });
+
+  it("allows a fresh queue to drain after closing an empty chat and explicitly sending again", async () => {
+    const { dir, service, connections } = setup();
+    try {
+      const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "codex", prompt: "A" });
+      const chatId = chat.id;
+      connections[0].finishTurn();
+      await service.close({ chatId, forget: false });
+      await service.send({ chatId, text: "B" });
+      await service.send({ chatId, text: "C" });
+      connections[1].finishTurn();
+      await vi.waitFor(() => expect(connections[1].sent.map((item) => item.text)).toEqual(["B", "C"]));
+    } finally {
+      await service.closeAll(0);
+    }
+  });
+
+  it.each([1, 2])("pauses unconfirmed input across restart and blocks combining %i source item(s)", async (count) => {
+    const ledger = new StructuredChatLedger(":memory:");
+    const { dir, service, connections } = setup({ ledger });
+    const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "claude", prompt: "A" });
+    const chatId = chat.id;
+    connections[0].asyncTurnAcceptance = true;
+    if (count === 2) await service.send({ chatId, text: "safe" });
+    await service.send({ chatId, text: "B", images });
+    const original = ledger.loadQueue(chatId).items;
+    const id = original.at(-1)!.id;
+    await service.queueSteer({ chatId, id });
+    await service.closeAll(0);
+    const restarted = setup({ ledger, dir });
+    try {
+      expect(await restarted.service.resumeAfterRestart()).toBe(0);
+      expect((await restarted.service.snapshot({ chatId })).snapshot).toMatchObject({
+        queuePaused: true, pendingSubmission: { clientMessageId: id, status: "sent_unknown", text: "B" },
+      });
+      await expect(restarted.service.queueSteer({ chatId, id })).rejects.toThrow("送达状态未知");
+      await expect(restarted.service.queueSendAll({ chatId })).rejects.toThrow("送达状态未知");
+      await expect(restarted.service.queueEdit({ chatId, id, text: "new" })).rejects.toThrow("送达状态未知");
+      await expect(restarted.service.queueResume({ chatId })).rejects.toThrow("送达状态未知");
+      expect(ledger.loadQueue(chatId).items).toEqual(original);
+      expect(restarted.connections).toHaveLength(0);
+    } finally {
+      await restarted.service.closeAll(0);
+      ledger.close();
+    }
+  });
+
+  it("retries storage after an explicit close without reconnecting until the user resumes", async () => {
+    const ledger = new StructuredChatLedger(":memory:");
+    const { dir, service, connections } = setup({ ledger });
+    const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "codex", prompt: "A" });
+    const chatId = chat.id;
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(ledger, "updateQueueState").mockImplementationOnce(() => { throw new Error("disk full"); });
+      await service.send({ chatId, text: "B", images });
+      connections[0].finishTurn();
+      await service.close({ chatId, forget: false });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(ledger.loadQueue(chatId)).toMatchObject({ paused: true, items: [{ text: "B", images }] });
+      expect(ledger.getState(chatId)?.stopReason).toBe("user_closed");
+      expect(connections).toHaveLength(1);
+      expect(connections[0].sent).toHaveLength(1);
+      vi.useRealTimers();
+      await service.queueResume({ chatId });
+      await vi.waitFor(() => expect(connections[1]?.sent).toEqual([{ text: "B", images }]));
+      expect(ledger.loadQueue(chatId).items).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      error.mockRestore();
+      await service.closeAll(0);
+      ledger.close();
+    }
+  });
 
   it("rolls queue writes back on failure, surfaces the unsaved state, and retries once storage recovers", async () => {
     const ledger = new StructuredChatLedger(":memory:");
@@ -197,6 +368,7 @@ describe("StructuredChatService queue, checkpoints, and auto-failover", () => {
     vi.useFakeTimers();
     try {
       vi.spyOn(ledger, "removeItem").mockImplementationOnce(() => { throw new Error("disk full"); });
+      connections[0].onSend = () => "steer";
       await service.queueSteer({ chatId, id });
       expect(ledger.getSubmission(chatId, id)?.status).toBe("sent_unknown");
       expect(ledger.loadQueue(chatId).items).toHaveLength(1);

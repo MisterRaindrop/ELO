@@ -76,6 +76,37 @@ describe("BotScheduler", () => {
     }
   });
 
+  it.each(["hostReady", "tick"])("rechecks grace on %s without skipping manual runs or retries", async (resume) => {
+    now = new Date("2026-10-20T01:00:59.000Z");
+    bots.setConversationOptions(conversationId, { linkedTargets: [{ hostId: "remote", sessionId: "shell", transport: "tmux" }] });
+    const { id } = store.save({ conversationId, name: "审核", prompt: "检查", kind: "daily", localTime: "09:00",
+      timeZone: "Asia/Shanghai", misfirePolicy: "skip", misfireGraceMinutes: 1, retryLimit: 1 });
+    let probing = true;
+    const createExecutions = vi.fn(() => [{ id: "exec" } as StoredExecution]);
+    const scheduler = new BotScheduler(store, bots, { createExecutions }, clock, undefined, undefined, { probing: () => probing });
+    scheduler.start();
+    try {
+      await scheduler.tick();
+      expect(store.run(id, "2026-10-20")).toMatchObject({ state: "pending", attempt: 0 });
+      await scheduler.runNow(id);
+      store.claim(id, "retry");
+      const retry = store.run(id, "retry")!;
+      store.startRun(retry.id);
+      store.failRun(retry.id, "启动失败");
+      now = new Date("2026-10-20T01:02:02.000Z");
+      probing = false;
+      if (resume === "hostReady") scheduler.hostReady("remote");
+      await scheduler.tick();
+      expect(store.run(id, "2026-10-20")).toMatchObject({ state: "skipped", attempt: 0 });
+      expect(store.runs({ scheduleId: id }).find((run) => run.trigger === "manual")?.state).toBe("dispatched");
+      await scheduler.tick();
+      expect(store.run(id, "retry")).toMatchObject({ state: "dispatched", attempt: 2 });
+      expect(createExecutions).toHaveBeenCalledTimes(2);
+    } finally {
+      scheduler.stop();
+    }
+  });
+
   it("runs local work while probing and handles the host becoming ready during an active tick", async () => {
     bots.setConversationOptions(conversationId, { linkedTargets: [{ hostId: "remote", sessionId: "shell", transport: "tmux" }] });
     const remote = store.save({ conversationId, name: "审核", prompt: "检查", kind: "daily", localTime: "09:00" });

@@ -29,7 +29,7 @@ import {
   type SessionSearchScriptAnswer,
   type SessionSearchScriptRequest,
 } from "./session-search-protocol";
-import { sessionQueryScript, sessionSearchScript } from "./session-search-script";
+import { sessionIndexScript, sessionQueryScript } from "./session-search-script";
 import type { SessionSearchSettings } from "./session-search-settings";
 
 export interface SessionSearchServiceOptions {
@@ -350,7 +350,10 @@ export class SessionSearchService {
         // Foreground reads skip COUNT(*) and file enumeration. Retain counts
         // from the last background pass, including one that finished mid-query.
         if (answer.index?.built && state.status?.built) {
-          answer.index = (state.status.lastPassAt ?? 0) > (answer.index.lastPassAt ?? 0)
+          const older = state.status.revision !== undefined && answer.index.revision !== undefined
+            ? state.status.revision > answer.index.revision
+            : (state.status.lastPassAt ?? 0) > (answer.index.lastPassAt ?? 0);
+          answer.index = older
             ? state.status : { ...state.status, ...answer.index };
         }
         this.record(source, answer);
@@ -451,8 +454,11 @@ export class SessionSearchService {
   private catchUp(key: string): Promise<void> {
     const running = this.passes.get(key);
     if (running) return running;
-    const counts = (): string => `${this.states.get(key)?.status?.sessions ?? ""}|${this.states.get(key)?.status?.messages ?? ""}`;
-    const before = counts();
+    const content = () => {
+      const status = this.states.get(key)?.status;
+      return status?.revision ?? `${status?.sessions ?? ""}|${status?.messages ?? ""}`;
+    };
+    const before = content();
     this.state(key).lastAttempt = this.now();
     const pass = (async (): Promise<void> => {
       for (let round = 0; round < this.timing.catchUpRounds && !this.stopped; round++) {
@@ -470,8 +476,10 @@ export class SessionSearchService {
         }
       }
     })().finally(() => {
-      // The window asks again when this changes: new conversations or messages came in.
-      if (counts() !== before) this.state(key).changedAt = this.now();
+      if (content() !== before) {
+        const state = this.state(key);
+        state.changedAt = Math.max(this.now(), (state.changedAt ?? 0) + 1);
+      }
       this.passes.delete(key);
     });
     this.passes.set(key, pass);
@@ -517,7 +525,7 @@ export class SessionSearchService {
     let stdout: string;
     try {
       // -I: nothing is imported from the host's working directory or user site, PYTHON* is ignored; -B: no bytecode is written.
-      const script = request.op === "search" ? sessionQueryScript : sessionSearchScript;
+      const script = request.op === "search" ? sessionQueryScript : sessionIndexScript;
       stdout = (await runner.run(target.host, ["python3", "-I", "-B", "-c", script], { stdin: JSON.stringify(body), timeoutMs, signal })).stdout;
     } catch (error) {
       if (error instanceof RemoteCommandError && error.exitCode === 127) throw new SearchFailure("no-python");

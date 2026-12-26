@@ -209,9 +209,11 @@ describe("moshi-hook in a Moshi daemon terminal", { timeout: 60_000 }, () => {
     writeFileSync(inner, `#!/bin/sh\n'${hook}' claude SessionStart < '${nestedStart}'\n'${hook}' claude SessionEnd < '${nestedEnd}'\n`);
     chmodSync(inner, 0o700);
     const outer = join(root, "outer", "claude");
-    writeFileSync(outer, `#!/bin/sh\n'${hook}' claude SessionStart < '${parentStart}'\n'${inner}'\necho "$1"\nexec sleep 30\n`);
+    // Only the script can emit the completion marker. A partial PTY echo of
+    // the submitted command can otherwise match it before the first hook runs.
+    writeFileSync(outer, `#!/bin/sh\n'${hook}' claude SessionStart < '${parentStart}'\n'${inner}'\necho nested-done\nexec sleep 30\n`);
     chmodSync(outer, 0o700);
-    await moshi.request("sendText", { id: shellId, text: `'${outer}' nested-done &\r` });
+    await moshi.request("sendText", { id: shellId, text: `'${outer}' &\r` });
     await until(() => screen(shellId), (text) => /nested-done$/mu.test(text));
     const record = JSON.parse(readFileSync(stateFile(shellId, "resume"), "utf8")) as { pid: number; running: boolean; session: { id: string } };
     expect(record).toMatchObject({ running: true, session: { id: parentId } });
