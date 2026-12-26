@@ -1,6 +1,6 @@
 {
   "name": "moshi-hub",
-  "version": "0.25.0",
+  "version": "0.26.0",
   "description": "A cross-platform workspace for AI coding agents, terminals, remote tmux sessions, and task coordination.",
   "author": "MisterRaindrop",
   "license": "Apache-2.0",

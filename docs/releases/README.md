@@ -4,6 +4,7 @@ Browse the notes for each version or see the full [changelog](../../CHANGELOG.md
 
 | Version | Highlights |
 | --- | --- |
+| [v0.26.0](v0.26.0.md) | Full-stack performance & native iOS/macOS polish (Desktop v0.26.0 + iOS 0.9.0 build 25): sharded Rust daemon, 10x-1,352x backend/SQL/IPC/SSH optimizations, 95.7% smaller Settings chunk, outward-expanding right surface workbench, dual-world iOS 120Hz runtime, hold-to-talk voice, and 92 review-hardening fixes |
 | [v0.25.0](v0.25.0.md) | Initial public Apache-2.0 open-source release under `MisterRaindrop/ELO`, migrating repository, updater, relay module, and packaging identities while preserving user profile and Keychain compatibility |
 | [v0.24.1](v0.24.1.md) | Align terminal/chat switching with Orca, speed up tab and handoff switches, and align ACP/Codex Auto mode with Claude Auto |
 | [v0.24.0](v0.24.0.md) | Upgrade structured chat with Claude Agent SDK, RFC 0005 isolated agent relay, and Bot-aligned composer, and fix blank Settings screen |

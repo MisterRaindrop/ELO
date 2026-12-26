@@ -6,6 +6,22 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-26
+
+### Added
+
+- **engine**: sharded Rust `moshi-daemon` VT parsing off global lock, added viewport-bounded snapshots, non-blocking cold restore, 16 MiB paste backpressure, 3-query `elo-bots` batching, `304` versioned mobile snapshots, 100x `elo-agent-hub` ledger sharing, Go relay control/data budget isolation, 1,352x push-auth index, and rolling-window Whisper + streaming PCM16 local voice
+- **backend**: batched `BotSupervisor` liveness checks (376x), incremental `StructuredChatLedger` queue with attachment dedupe (68.5x), decoupled streaming `ActivityInbox`, atomic 40 ms `ExecutionStore` batching, `SnapshotCoordinator` domain deltas (-95.6% to -99.8%), `MessagePortMain` terminal delivery, `os.scandir()` SSH directory listing and streaming folder downloads, and local/remote startup decoupling
+- **renderer**: shrank `SettingsWindow` chunk by 95.7% and `App` by 36.4%, fixed Command Palette `O(N^2)` (270x), froze hidden `ChatView` virtual windows, added `TerminalFrameScheduler` and `MessageChannel` delivery, restored macOS vibrancy and unified focus ownership, added semantic session titles/recency sorting/overflow folding, and expanded the right surface panel outward with a 2-icon header
+- **ios**: bumped to iOS 0.9.0 (build 25) with dual-world Chat/Work UI, live screen capture, 3-bucket Work inbox, WeChat-style hold-to-talk voice composer, async `WorkspacePersistence` actor, lightweight keyboard viewport tail tracking, `ConversationScope` isolation, virtualized Markdown tables, Dynamic Type, 44pt targets, and 120fps runtime hardening
+
+### Fixed
+
+- **review-hardening**: resolved 92 adversarial review findings across iOS, macOS frontend, Electron/Node backend, Rust crates, Go relay, local voice, and Web Remote
+- **mobile-backend**: hardened mobile protocol security, firewall enforcement, and write-receipt eviction
+- **worktree**: reconciled active tabs and composer targets cleanly after worktree deletion
+- **ui**: resolved 95 Computer Use E2E visual, regression, and boundary defects and eliminated quota popover flicker
+
 ## [0.25.0] - 2026-12-23
 
 ### Added

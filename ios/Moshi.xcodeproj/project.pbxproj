@@ -706,7 +706,7 @@
 		FEDDDAB9FD0743FF6A79C1D2 /* SessionLinkDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionLinkDetailView.swift; sourceTree = "<group>"; };
 		FFA82613EFE41820E776B857 /* EloLineIcons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EloLineIcons.swift; sourceTree = "<group>"; };
 		FFE34C9FE6DA5292A0910130 /* MoshiActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoshiActivityAttributes.swift; sourceTree = "<group>"; };
-		"TEMP_0B957947-55D3-40C9-92C2-EA1E7A403192" /* .signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = .signing.xcconfig; sourceTree = "<group>"; };
+		"TEMP_EAECE55F-D16B-4901-AD8A-27AAF3BC2A58" /* .signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = .signing.xcconfig; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1155,10 +1155,10 @@
 			path = Design;
 			sourceTree = "<group>";
 		};
-		"TEMP_5E3496F3-C9F9-4F2C-9152-B5E549BDC7B5" /* ios */ = {
+		"TEMP_B8E9F1A1-C6E4-4B9A-905D-F0E69396F494" /* ios */ = {
 			isa = PBXGroup;
 			children = (
-				"TEMP_0B957947-55D3-40C9-92C2-EA1E7A403192" /* .signing.xcconfig */,
+				"TEMP_EAECE55F-D16B-4901-AD8A-27AAF3BC2A58" /* .signing.xcconfig */,
 			);
 			path = ios;
 			sourceTree = "<group>";
@@ -1897,7 +1897,7 @@
 		};
 		4B55A3818856F67E5FBB6F57 /* Dev2 */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_0B957947-55D3-40C9-92C2-EA1E7A403192" /* .signing.xcconfig */;
+			baseConfigurationReference = "TEMP_EAECE55F-D16B-4901-AD8A-27AAF3BC2A58" /* .signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -1930,7 +1930,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -1949,7 +1949,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 0.8.1;
+				MARKETING_VERSION = 0.9.0;
 				MOSHI_APP_GROUP = "group.$(ELO_BUNDLE_ID_PREFIX).moshi.dev2.shared";
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
@@ -2091,7 +2091,7 @@
 		};
 		9030D4206E06D92410CCEF20 /* Debug */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_0B957947-55D3-40C9-92C2-EA1E7A403192" /* .signing.xcconfig */;
+			baseConfigurationReference = "TEMP_EAECE55F-D16B-4901-AD8A-27AAF3BC2A58" /* .signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -2124,7 +2124,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -2143,7 +2143,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 0.8.1;
+				MARKETING_VERSION = 0.9.0;
 				MOSHI_APP_GROUP = "group.$(ELO_BUNDLE_ID_PREFIX).moshi.dev.shared";
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
@@ -2193,7 +2193,7 @@
 		};
 		C12AD0EF34A738B0D96506BD /* Release */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_0B957947-55D3-40C9-92C2-EA1E7A403192" /* .signing.xcconfig */;
+			baseConfigurationReference = "TEMP_EAECE55F-D16B-4901-AD8A-27AAF3BC2A58" /* .signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -2226,7 +2226,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -2239,7 +2239,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 0.8.1;
+				MARKETING_VERSION = 0.9.0;
 				MOSHI_APP_GROUP = "group.$(ELO_BUNDLE_ID_PREFIX).moshi.shared";
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
@@ -2337,7 +2337,7 @@
 		};
 		F2E7B09242D93DD73BD547D1 /* Dev3 */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = "TEMP_0B957947-55D3-40C9-92C2-EA1E7A403192" /* .signing.xcconfig */;
+			baseConfigurationReference = "TEMP_EAECE55F-D16B-4901-AD8A-27AAF3BC2A58" /* .signing.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -2370,7 +2370,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -2389,7 +2389,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 0.8.1;
+				MARKETING_VERSION = 0.9.0;
 				MOSHI_APP_GROUP = "group.$(ELO_BUNDLE_ID_PREFIX).moshi.dev3.shared";
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
