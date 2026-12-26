@@ -48,7 +48,7 @@ export const mobileReadCommands = new Set([
   "mobile:bot-connectors", "mobile:bot-webhook-calls", "mobile:bot-access-requests", "mobile:bot-chat-connectors",
   "mobile:bot-chat-tree", "mobile:bot-activity", "mobile:bot-up-next",
   "mobile:bot-sharing", "mobile:bot-computer",
-  "mobile:task-read", "mobile:project-directories", "mobile:voice-library", "mobile:voice-runtime-status", "mobile:discussion-queue", "mobile:discussion-options", "mobile:discussion-status", "mobile:approvals", "mobile:secret-requests",
+  "mobile:task-read", "mobile:project-directories", "mobile:voice-library", "mobile:voice-runtime-status", "mobile:discussion-queue", "mobile:discussion-options", "mobile:discussion-status", "mobile:approvals", "mobile:secret-requests", "mobile:uplink-space-status",
   "tmux:list", "tmux:capture-history", "remote-directory:list", "remote-file:read", "remote-git:inspect", "remote-git-diff:read", "remote-git-commit:read",
   "voice:list", "voice:config", "voice:codex-models",
 ]);
@@ -112,6 +112,7 @@ export const mobileCommands = new Set([
   "mobile:discussion-send", "mobile:discussion-summary", "voice:config", "voice:codex-models", "voice:set-provider", "voice:set-voice",
   "mobile:approvals", "mobile:approval-resolve",
   "mobile:secret-requests", "mobile:secret-submit", "mobile:secret-cancel",
+  "mobile:uplink-space-status", "mobile:uplink-space-pair", "mobile:uplink-space-poll",
   "mobile:discussion-options", "mobile:discussion-status", "mobile:discussion-cancel",
 ]);
 
@@ -133,7 +134,11 @@ export function publicResult(value: unknown): unknown {
   ).map(([key, item]) => [key, publicResult(item)]));
 }
 
-export function mobileSnapshot(snapshot: AppSnapshot, isLocal?: (host: HostRecord) => boolean) {
+export function mobileSnapshot(
+  snapshot: AppSnapshot,
+  isLocal?: (host: HostRecord) => boolean,
+  uplinkHostIdFor?: (hostId: string) => string | undefined,
+) {
   const sessions = snapshot.hosts.flatMap(({ sessions }) => sessions);
   const firstSessionById = new Map<string, (typeof sessions)[number]>();
   const waitingSessionIds = new Set<string>();
@@ -142,11 +147,15 @@ export function mobileSnapshot(snapshot: AppSnapshot, isLocal?: (host: HostRecor
     if (session.runtimeState === "waiting") waitingSessionIds.add(session.id);
   }
   return {
-    hosts: snapshot.hosts.map(({ host, runtimeState }) => ({
-      id: host.id, name: host.displayName, address: host.address, username: host.username,
-      port: host.sshPort, online: runtimeState === "online", runtimeState,
-      authKind: host.authKind, preferredTransport: host.preferredTransport, isLocal: isLocal?.(host),
-    })),
+    hosts: snapshot.hosts.map(({ host, runtimeState }) => {
+      const uplinkHostID = uplinkHostIdFor?.(host.id);
+      return {
+        id: host.id, name: host.displayName, address: host.address, username: host.username,
+        port: host.sshPort, online: runtimeState === "online", runtimeState,
+        authKind: host.authKind, preferredTransport: host.preferredTransport, isLocal: isLocal?.(host),
+        ...(uplinkHostID ? { uplinkHostID } : {}),
+      };
+    }),
     stages: snapshot.stages.map((stage) => ({ id: stage.id, title: stage.labelZh, color: stage.color })),
     tasks: snapshot.tasks.map((task) => ({
       id: task.id, title: task.title, stageID: task.stage, sessionID: task.sessionId,

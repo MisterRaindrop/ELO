@@ -53,6 +53,8 @@ export function lanAddress(): string | undefined {
 export class MobileRuntime {
   private server?: MobileServer;
   private starting?: Promise<MobileServer>;
+  private activeTailscaleAddress?: string;
+  private activeLanAddress?: string;
   private relayTransport?: RelayTransport;
   private relayConfig?: MobileRelaySettings;
   private relaySecret?: string;
@@ -211,6 +213,8 @@ export class MobileRuntime {
       await this.persistSettings(true);
       if (generation !== this.generation) throw new Error(this.t("Phone connection startup was cancelled.", "手机连接已取消开启"));
       this.server = server;
+      this.activeTailscaleAddress = https.address;
+      this.activeLanAddress = lan?.lanAddress;
       this.relayTransport = transport;
       transport?.start();
       this.enabled = true;
@@ -441,6 +445,28 @@ export class MobileRuntime {
     this.relayTransport?.wake();
     this.retryEnabledConnection();
   }
+  onNetworkChanged(): void {
+    if (this.stopped || !this.enabled) return;
+    this.relayTransport?.wake();
+    if (!this.server) {
+      this.retryEnabledConnection();
+      return;
+    }
+    const nextTailscale = this.address();
+    const nextLan = this.localAddress();
+    if (nextTailscale === this.activeTailscaleAddress && nextLan === this.activeLanAddress) return;
+    if (!nextTailscale && !this.relayConfig?.enabled) return;
+    void this.mutate(async () => {
+      if (this.stopped || !this.enabled || !this.server) return;
+      const currentTailscale = this.address();
+      const currentLan = this.localAddress();
+      if (currentTailscale === this.activeTailscaleAddress && currentLan === this.activeLanAddress) return;
+      if (!currentTailscale && !this.relayConfig?.enabled) return;
+      await this.halt(false);
+      this.enabled = true;
+      await this.start();
+    }).catch(() => undefined);
+  }
   private retryEnabledConnection(): void {
     if (!this.enabled || this.starting || this.stopped) return;
     if (!this.server && (this.address() || this.relayConfig?.enabled)) {
@@ -565,6 +591,8 @@ export class MobileRuntime {
     const previous = this.stopping;
     const starting = this.starting;
     const server = this.server; this.server = undefined;
+    this.activeTailscaleAddress = undefined;
+    this.activeLanAddress = undefined;
     this.relayTransport?.stop();
     this.relayTransport = undefined;
     const stopping = (async () => {

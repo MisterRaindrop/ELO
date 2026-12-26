@@ -88,6 +88,7 @@ export function UplinkAddHostModal({
 }: UplinkAddHostModalProps): React.JSX.Element | null {
   const zh = language === "zh-CN";
   const [autoSshKey, setAutoSshKey] = useState(true);
+  const [withCore, setWithCore] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [sshPort, setSshPort] = useState("");
   const [customCaCertPath, setCustomCaCertPath] = useState("");
@@ -187,6 +188,7 @@ export function UplinkAddHostModal({
       }
       const input: UplinkCreateUpCommandInput = {
         autoSshKey,
+        withCore,
         ...(parsedPort !== undefined ? { sshPort: parsedPort } : {}),
         ...(customCaCertPath.trim() ? { customCaCertPath: customCaCertPath.trim() } : {}),
       };
@@ -290,6 +292,25 @@ export function UplinkAddHostModal({
                       {zh
                         ? "接入完成后可直接点开终端免密登录，无需手动配置密钥。"
                         : "Enables one-click passwordless terminal login right after onboarding."}
+                    </span>
+                  </span>
+                </label>
+                <label className="uplink-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={withCore}
+                    onChange={(event) => setWithCore(event.target.checked)}
+                  />
+                  <span className="uplink-checkbox__text">
+                    <span>
+                      {zh
+                        ? "启用手机中继直连（--with-core，推荐）"
+                        : "Enable direct iPhone relay access (--with-core, recommended)"}
+                    </span>
+                    <span className="uplink-checkbox__desc">
+                      {zh
+                        ? "开启后 iOS 端可自动发现并直连此主机（配合远端 elo-core serve --uplink-uds），Mac 离线也能继续访问。"
+                        : "Allows iOS to auto-discover and connect directly through the relay (with elo-core serve --uplink-uds), even while your Mac is offline."}
                     </span>
                   </span>
                 </label>

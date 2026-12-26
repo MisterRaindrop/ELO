@@ -116,6 +116,10 @@ import Observation
                     old.manualSessionWorktrees != newValue.manualSessionWorktrees || old.focusedTaskIDs != newValue.focusedTaskIDs ||
                     old.lastTerminalSessionID != newValue.lastTerminalSessionID { invalidateTopology() }
             }
+            if old.preferredConnectionPath != newValue.preferredConnectionPath, let client = macClient {
+                let preferred = PreferredConnectionRoute(preferenceString: newValue.preferredConnectionPath)
+                Task { await client.setPreferredRoute(preferred) }
+            }
             persist()
         }
     }
@@ -149,6 +153,8 @@ import Observation
     /// The likely cause of the last connection failure, cleared after recovery.
     public private(set) var connectionDiagnosis: ConnectionDiagnosis?
     @ObservationIgnored private var lastConnectionFailure: (any Error)?
+    @ObservationIgnored private var lastConnectionWasUplink = false
+    @ObservationIgnored private var lastConnectionTargetName: String?
     @ObservationIgnored private var lastConnectionRestorationFailed = false
     public private(set) var connectionLog = ConnectionLog()
     /// A cached workspace alone does not complete the current connection's first sync.
@@ -163,6 +169,7 @@ import Observation
     }
     public private(set) var macName = "Mac"
     public private(set) var macClient: MacClient?
+    public var isUplink: Bool { macClient?.isUplink == true }
     public private(set) var activeRoute = TransportRouteStatus(kind: .direct)
     public private(set) var isEventStreamConnected = false
     public private(set) var botEventVersion: UInt64 = 0
@@ -199,9 +206,13 @@ import Observation
         snapshot = WorkspaceSnapshot(hosts: [], stages: [], tasks: [], sessions: [], bots: [], messages: [])
         preferences = appPreferences(from: preferences)
         capabilities = []
-        connectionDiagnosis = nil; lastConnectionFailure = nil; lastConnectionRestorationFailed = false; connectionLog = ConnectionLog()
+        connectionDiagnosis = nil; lastConnectionFailure = nil; lastConnectionWasUplink = false; lastConnectionTargetName = nil; lastConnectionRestorationFailed = false; connectionLog = ConnectionLog()
         macName = client.credentials.name; connectionStatus = "正在连接"; connectionError = nil; lastSyncedAt = nil
         hasCompletedInitialSync = false
+        defer {
+            let preferred = PreferredConnectionRoute(preferenceString: preferences.preferredConnectionPath)
+            Task { await client.setPreferredRoute(preferred) }
+        }
         do {
             if let document = try persistence.load() {
                 snapshot = document.snapshot
@@ -477,13 +488,16 @@ import Observation
         } catch {
             guard macClient === client, generation == connectionGeneration, !isRepairingCache, !Task.isCancelled,
                   !responseOrder.hasAcceptedResponse(since: request) else { return }
-            let diagnosis = ConnectionDiagnosis.explain(error)
+            let diagnosis = ConnectionDiagnosis.explain(error, isUplink: client.isUplink, targetName: client.credentials.name)
             lastConnectionFailure = error
+            lastConnectionWasUplink = client.isUplink
+            lastConnectionTargetName = client.credentials.name
             lastConnectionRestorationFailed = false
             guard connectionDiagnosis != diagnosis else { return }
             connectionDiagnosis = diagnosis
             connectionLog.record("失败：\(diagnosis.cause)")
-            connectionStatus = "连接中断"; connectionError = "无法连接 Mac：\(diagnosis.cause)\n\(diagnosis.check)"
+            let prefix = client.isUplink ? "无法连接 \(client.credentials.name)" : "无法连接 Mac"
+            connectionStatus = "连接中断"; connectionError = "\(prefix)：\(diagnosis.cause)\n\(diagnosis.check)"
         }
     }
     private func applyMetadata(_ response: MacSnapshotResponse) {
@@ -643,7 +657,14 @@ import Observation
     public func localizedConnectionDiagnosis(in language: ResolvedAppLanguage) -> ConnectionDiagnosis? {
         guard connectionDiagnosis != nil else { return nil }
         if lastConnectionRestorationFailed { return ConnectionDiagnosis.unreadablePairing(language: language) }
-        if let lastConnectionFailure { return ConnectionDiagnosis.explain(lastConnectionFailure, language: language) }
+        if let lastConnectionFailure {
+            return ConnectionDiagnosis.explain(
+                lastConnectionFailure,
+                language: language,
+                isUplink: lastConnectionWasUplink,
+                targetName: lastConnectionTargetName
+            )
+        }
         return connectionDiagnosis
     }
     private func validatedPreferences(_ value: Preferences, for workspace: WorkspaceSnapshot) -> Preferences {

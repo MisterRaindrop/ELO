@@ -114,7 +114,7 @@ func (s *store) lockdown(start int64, enc *json.Encoder) error {
 		if clients, err = listClients(ctx, tx, start); err != nil {
 			return err
 		}
-		hosts, err = listHosts(ctx, tx, start, false)
+		hosts, err = listHosts(ctx, tx, start, false, s.version >= 2)
 		return err
 	})
 	if err != nil {

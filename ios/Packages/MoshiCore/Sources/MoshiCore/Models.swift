@@ -112,6 +112,8 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var defaultSessionView: DefaultSessionView?
     /// Preferred connection path label shown in System -> Pairing & Connection.
     public var preferredConnectionPath: String?
+    /// Per-node preferred connection path keyed by `PairedNode.id` ("Auto", "LAN", "Tailscale", "Relay").
+    public var preferredConnectionPathsByNodeID: [String: String]?
     /// Multi-selected server IDs on the server-first home; nil means all servers.
     public var selectedServerIDs: [String]?
     /// Manual same-host Worktree associations keyed by session ID; preserves original reported directory.
@@ -142,6 +144,28 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var resolvedTaskGrouping: TaskGrouping { taskGrouping ?? .status }
     public var resolvedDefaultSessionView: DefaultSessionView { defaultSessionView ?? .chat }
     public var resolvedConnectionPath: String { preferredConnectionPath ?? "Tailscale" }
+
+    /// Resolves the preferred connection route string for a specific paired node, falling back to the legacy global path or `"Auto"`.
+    public func resolvedConnectionPath(forNodeID nodeID: String?) -> String {
+        if let nodeID, let value = preferredConnectionPathsByNodeID?[nodeID]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+            return value
+        }
+        if let global = preferredConnectionPath?.trimmingCharacters(in: .whitespacesAndNewlines), !global.isEmpty {
+            return global
+        }
+        return "Auto"
+    }
+
+    public mutating func setConnectionPath(_ path: String?, forNodeID nodeID: String) {
+        var map = preferredConnectionPathsByNodeID ?? [:]
+        let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty, trimmed != "Auto" {
+            map[nodeID] = trimmed
+        } else {
+            map.removeValue(forKey: nodeID)
+        }
+        preferredConnectionPathsByNodeID = map.isEmpty ? nil : map
+    }
     public var resolvedLinkOpenMode: LinkOpenMode { publicLinkOpenMode ?? .inApp }
     public var resolvedAppLanguage: AppLanguage { appLanguage ?? .system }
     public var resolvedQuotaAlertThresholdPercent: Int { quotaAlertThresholdPercent ?? 15 }
@@ -161,6 +185,7 @@ public struct Host: Identifiable, Codable, Equatable, Sendable {
     public var environmentKind: String? = nil
     public var provider: String? = nil
     public var hibernated: Bool? = nil
+    public var uplinkHostID: String? = nil
 }
 
 public struct BoardStage: Identifiable, Codable, Equatable, Sendable {

@@ -190,7 +190,7 @@ func (u *uplink) channel(ctx context.Context, ws *websocket.Conn, id, boot, clie
 		host, err = u.store.activate(ctx, id, token)
 	} else {
 		if _, err = u.store.client(ctx, token); err == nil {
-			hosts, err = listHosts(ctx, u.store.db, 0, true)
+			hosts, err = listHosts(ctx, u.store.db, 0, true, true)
 		}
 	}
 	u.mu.Lock()

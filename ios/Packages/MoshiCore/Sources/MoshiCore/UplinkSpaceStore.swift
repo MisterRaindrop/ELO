@@ -59,6 +59,27 @@ public struct NodeCatalog: Sendable {
 
     public var activeNode: PairedNode? { nodes.first { $0.id == activeNodeID } }
 
+    public func node(forUplinkHostID hostID: String) -> PairedNode? {
+        nodes.first { node in
+            if case .uplink(let id, _) = node.endpoint { return id == hostID }
+            return false
+        }
+    }
+
+    public var macNode: PairedNode? {
+        nodes.first {
+            if case .mac = $0.endpoint { return true }
+            return false
+        }
+    }
+
+    public var uplinkNodes: [PairedNode] {
+        nodes.filter {
+            if case .uplink = $0.endpoint { return true }
+            return false
+        }
+    }
+
     fileprivate init(record: CatalogRecord, legacy: PairedMac?, selecting nodeID: String? = nil,
                      onlineIDs: Set<String> = []) throws {
         account = record.account
@@ -174,6 +195,26 @@ public actor NodeCatalogStore {
     /// Select and persist the startup node using the current reachability snapshot.
     public func selectForStartup(onlineIDs: Set<String>) throws -> NodeCatalog {
         try catalog(record(), save: false, onlineIDs: onlineIDs)
+    }
+
+    public func fetchLiveHosts() async throws -> [RelayDiscoveredHost] {
+        guard let account = try record().account else { return [] }
+        return try await client.fetchHosts(for: account)
+    }
+
+    /// Fetch live host reachability from the relay (and refresh the roster if possible), then pick the best startup node.
+    public func discoverAndSelectForStartup(macOnline: Bool = false) async throws -> (catalog: NodeCatalog, hosts: [RelayDiscoveredHost]) {
+        let current = try record()
+        guard let account = current.account else {
+            return (try catalog(current, save: false), [])
+        }
+        let hosts = try await client.fetchHosts(for: account)
+        var onlineIDs = Set(hosts.filter(\.isCoreReadyOnline).map { "uplink/\(account.spaceID)/\($0.hostID)" })
+        if macOnline, let mac = try? legacy() {
+            onlineIDs.insert(PairedNode(mac: mac).id)
+        }
+        let selected = try catalog(try record(), save: false, onlineIDs: onlineIDs)
+        return (selected, hosts)
     }
 
     @discardableResult

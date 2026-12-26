@@ -30,14 +30,90 @@ public struct ConnectionDiagnosis: Equatable, Sendable {
     }
 
     /// Use fixed text so the diagnosis can be shared in a copied report.
-    public static func explain(_ error: any Error) -> ConnectionDiagnosis {
-        explain(error, language: .zhHans)
+    public static func explain(_ error: any Error, isUplink: Bool = false, targetName: String? = nil) -> ConnectionDiagnosis {
+        explain(error, language: .zhHans, isUplink: isUplink, targetName: targetName)
     }
 
-    public static func explain(_ error: any Error, language: ResolvedAppLanguage) -> ConnectionDiagnosis {
-        if let transport = error as? MacTransportError { return explain(transport.underlying, language: language) }
+    public static func explain(
+        _ error: any Error,
+        language: ResolvedAppLanguage,
+        isUplink: Bool = false,
+        targetName: String? = nil
+    ) -> ConnectionDiagnosis {
+        if let transport = error as? MacTransportError {
+            return explain(transport.underlying, language: language, isUplink: isUplink, targetName: targetName)
+        }
+        if let ik = error as? NoiseIKError {
+            switch ik {
+            case .coreNotEnabled:
+                return .init(
+                    cause: language.t("Direct mobile access is not enabled on this host", zh: "这台主机尚未开启手机直连（Core 通道未启用）"),
+                    check: language.t(
+                        "Re-run elo-uplink up --with-core on the host and make sure elo-core serve --uplink-uds is running.",
+                        zh: "请在远端主机使用 elo-uplink up --with-core 重新接入，并确认 elo-core serve --uplink-uds 正在运行。"
+                    )
+                )
+            case .coreUnavailable:
+                return .init(
+                    cause: language.t("Host relay is online, but elo-core is not running", zh: "主机中继在线，但 elo-core 服务未运行"),
+                    check: language.t(
+                        "Start elo-core serve --uplink-uds on this Linux host and retry.",
+                        zh: "请在远端 Linux 主机启动 elo-core serve --uplink-uds 后重试。"
+                    )
+                )
+            case .coreUnsupported:
+                return .init(
+                    cause: language.t("Host elo-uplink version is too old for direct mobile access", zh: "主机 elo-uplink 版本过旧，暂不支持手机直连"),
+                    check: language.t(
+                        "Upgrade elo-uplink on the host and enable --with-core.",
+                        zh: "请升级远端主机的 elo-uplink 并开启 --with-core。"
+                    )
+                )
+            case .unauthorized:
+                return .init(
+                    cause: language.t("This iPhone is not authorized in the host's DeviceRoster", zh: "这台手机尚未获得该主机的空间授权"),
+                    check: language.t(
+                        "Refresh the Space roster after your primary Mac publishes the updated grant.",
+                        zh: "请在主控 Mac 发布新版名单后点击“同步 Space 主机名单”。"
+                    )
+                )
+            case .readyRejected(let reason):
+                return .init(
+                    cause: language.t("Host rejected the relay tunnel (\(reason))", zh: "主机拒绝了中继隧道（\(reason)）"),
+                    check: language.t(
+                        "Verify elo-uplink and elo-core status on the target host.",
+                        zh: "请检查目标主机的 elo-uplink 与 elo-core 运行状态。"
+                    )
+                )
+            default:
+                return .init(
+                    cause: language.t("Encrypted relay handshake failed", zh: "中继加密握手失败"),
+                    check: language.t(
+                        "Refresh the Space roster in case the host key changed, then retry.",
+                        zh: "如果主机密钥已轮换，请同步 Space 主机名单后重试。"
+                    )
+                )
+            }
+        }
         let relayError = error is RelayWebSocketError ? RelaySessionError.map(error) : error
         if let relay = relayError as? RelaySessionError {
+            if isUplink {
+                let name = targetName ?? language.t("the host", zh: "目标主机")
+                let check: String = switch relay {
+                case .macOffline:
+                    language.t("\(name) is currently offline on the relay. Confirm elo-uplink serve is running.",
+                               zh: "\(name) 当前在中继上离线，请确认远端 elo-uplink serve 正在运行。")
+                case .revoked:
+                    language.t("This iPhone's Space credential was revoked. Re-join the Space to reconnect.",
+                               zh: "这台手机的空间凭据已被撤销，请重新加入 Uplink 空间。")
+                default:
+                    relay.errorDescription ?? ""
+                }
+                return .init(
+                    cause: language.t("Relay Uplink connection issue", zh: "中继直连异常"),
+                    check: check
+                )
+            }
             return .init(
                 cause: language.t("Self-hosted relay connection issue", zh: "自建中继连接异常"),
                 check: relay.errorDescription ?? ""
@@ -142,6 +218,16 @@ public struct ConnectionDiagnosis: Equatable, Sendable {
                 )
             default: break
             }
+        }
+        if isUplink {
+            let name = targetName ?? language.t("this host", zh: "目标主机")
+            return .init(
+                cause: language.t("Unable to reach \(name) via relay", zh: "暂时无法通过中继连接 \(name)"),
+                check: language.t(
+                    "Confirm your relay server is reachable and elo-uplink serve + elo-core are running on \(name).",
+                    zh: "请确认中继服务器可访问，且 \(name) 上的 elo-uplink serve 与 elo-core 正在运行。"
+                )
+            )
         }
         return .init(
             cause: language.t("Unable to connect to your Mac", zh: "暂时无法连接 Mac"),

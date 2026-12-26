@@ -59,6 +59,22 @@ public struct TransportRouteStatus: Equatable, Sendable {
     }
 }
 
+public enum PreferredConnectionRoute: String, Codable, CaseIterable, Sendable {
+    case auto = "Auto"
+    case tailscale = "Tailscale"
+    case lan = "LAN"
+    case relay = "Relay"
+
+    public init(preferenceString: String?) {
+        switch preferenceString?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "relay": self = .relay
+        case "lan": self = .lan
+        case "tailscale": self = .tailscale
+        default: self = .auto
+        }
+    }
+}
+
 actor DualPathController {
     typealias Probe = @Sendable (DirectEndpoint, PinnedHTTPTransport) async throws -> Int
 
@@ -78,6 +94,7 @@ actor DualPathController {
     private var retryAfter: ContinuousClock.Instant?
     private var probing: Task<Void, Never>?
     private var probeGeneration = 0
+    private var preferredRoute: PreferredConnectionRoute = .auto
     private var routeObservers: [UUID: AsyncStream<TransportRouteStatus>.Continuation] = [:]
     private(set) var routeStatus = TransportRouteStatus(kind: .relay)
 
@@ -140,12 +157,27 @@ actor DualPathController {
         }
     }
 
+    func setPreferredRoute(_ route: PreferredConnectionRoute) {
+        guard preferredRoute != route else { return }
+        preferredRoute = route
+        if route == .relay {
+            stopProbing()
+            retryAfter = nil
+            setActive(nil)
+            return
+        }
+        if !candidates.isEmpty {
+            restartProbing()
+        }
+    }
+
     func networkPathChanged() {
         setActive(nil)
         restartProbing()
     }
 
     func probeNow() {
+        guard preferredRoute != .relay else { return }
         // Foreground recovery and the manual check can overlap. Only a new
         // candidate set or a changed network path invalidates an in-flight race.
         guard probing == nil else { return }
@@ -158,6 +190,7 @@ actor DualPathController {
     }
 
     func activeDirectTransport() -> (DirectEndpoint, PinnedHTTPTransport)? {
+        guard preferredRoute != .relay else { return nil }
         // Conditional snapshots can keep returning 304 after a failed probe.
         // Traffic on Relay gives the cached candidates another chance after cooldown.
         probeIfNeeded()
@@ -209,17 +242,20 @@ actor DualPathController {
     }
 
     private func probeIfNeeded() {
-        if !candidates.isEmpty, activeDirect == nil, probing == nil, retryAfter.map({ $0 <= .now }) ?? true {
+        if preferredRoute != .relay, !candidates.isEmpty, activeDirect == nil, probing == nil,
+           retryAfter.map({ $0 <= .now }) ?? true {
             startProbing()
         }
     }
 
     private func startProbing() {
         stopProbing()
-        guard !candidates.isEmpty else { return }
+        guard preferredRoute != .relay, !candidates.isEmpty else { return }
         let generation = probeGeneration
+        let preference = preferredRoute
         probing = Task { [weak self, candidates, makeTransport, probe] in
-            let winner = await Self.probeCandidates(candidates, makeTransport: makeTransport, probe: probe)
+            let winner = await Self.probeCandidates(candidates, preferredRoute: preference,
+                                                    makeTransport: makeTransport, probe: probe)
             guard let self else {
                 winner?.transport.closeAll()
                 return
@@ -229,7 +265,7 @@ actor DualPathController {
     }
 
     private func finishProbing(_ winner: DirectRoute?, generation: Int) {
-        guard probeGeneration == generation else {
+        guard probeGeneration == generation, preferredRoute != .relay else {
             winner?.transport.closeAll()
             return
         }
@@ -239,10 +275,12 @@ actor DualPathController {
     }
 
     private static func probeCandidates(
-        _ candidates: [DirectEndpoint], makeTransport: @Sendable @escaping (DirectEndpoint) -> PinnedHTTPTransport,
+        _ candidates: [DirectEndpoint], preferredRoute: PreferredConnectionRoute,
+        makeTransport: @Sendable @escaping (DirectEndpoint) -> PinnedHTTPTransport,
         probe: @escaping Probe
     ) async -> DirectRoute? {
-        await withTaskGroup(of: DirectRoute?.self) { group in
+        guard preferredRoute != .relay else { return nil }
+        return await withTaskGroup(of: DirectRoute?.self) { group in
             for endpoint in candidates {
                 group.addTask {
                     var transport = makeTransport(endpoint)
@@ -267,12 +305,31 @@ actor DualPathController {
                     fastestTailscale = faster(fastestTailscale, result)
                 }
             }
-            if let fastestLAN, fastestTailscale.map({ fastestLAN.latencyMs - $0.latencyMs <= 15 }) ?? true {
-                fastestTailscale?.transport.closeAll()
+            switch preferredRoute {
+            case .lan:
+                if let fastestLAN {
+                    fastestTailscale?.transport.closeAll()
+                    return fastestLAN
+                }
+                return fastestTailscale
+            case .tailscale:
+                if let fastestTailscale {
+                    fastestLAN?.transport.closeAll()
+                    return fastestTailscale
+                }
                 return fastestLAN
+            case .auto:
+                if let fastestLAN, fastestTailscale.map({ fastestLAN.latencyMs - $0.latencyMs <= 15 }) ?? true {
+                    fastestTailscale?.transport.closeAll()
+                    return fastestLAN
+                }
+                fastestLAN?.transport.closeAll()
+                return fastestTailscale
+            case .relay:
+                fastestLAN?.transport.closeAll()
+                fastestTailscale?.transport.closeAll()
+                return nil
             }
-            fastestLAN?.transport.closeAll()
-            return fastestTailscale
         }
     }
 

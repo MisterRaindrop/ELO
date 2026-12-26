@@ -124,4 +124,21 @@ describe.skipIf(process.platform === "win32")("local OpenSSH and shell compatibi
     expect(run().status).not.toBe(0);
     expect(await readdir(dir)).not.toContain("extracted");
   });
+
+  it("includes --with-core in the generated up command when enabled", () => {
+    const command = buildUpOneLiner(
+      {
+        v: 1,
+        space_id: "spc_home",
+        relay_url: "https://relay.example.com",
+        join_token: "a".repeat(64),
+        attest_secret: "b".repeat(43),
+        initial_client_pub: "c".repeat(43) + "=",
+        auto_ssh_key: true,
+      },
+      { x64: "1".repeat(64), arm64: "2".repeat(64) },
+      { withCore: true, sshPort: 2222 },
+    );
+    expect(command).toContain('up --stdin --with-core --ssh-port 2222');
+  });
 });
