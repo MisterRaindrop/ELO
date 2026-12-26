@@ -164,15 +164,15 @@ struct AgentApprovalCard: View {
         let canAnswer = approval["canAnswer"].bool
         let text = overTerminal ? palette.floatingText : palette.ink
         let secondary = overTerminal ? palette.floatingSecondary : palette.secondary
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                Circle().fill(palette.needDot).frame(width: 8, height: 8).accessibilityHidden(true)
+                Circle().fill(palette.dotWait).frame(width: 7.5, height: 7.5).accessibilityHidden(true)
                 Text(tool.isEmpty
-                     ? lang.t("Needs your confirmation", zh: "等你确认")
+                     ? lang.t("Waiting for approval", zh: "等待批准执行")
                      : tool == "AskUserQuestion"
                      ? lang.t("Agent is asking you", zh: "Agent 在问你")
                      : lang.t("Wants to use \(tool)", zh: "想使用 \(tool)"))
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(text)
+                    .font(.system(size: 12.5, weight: .semibold)).foregroundStyle(text)
                 Spacer(minLength: 4)
                 if summary.kind == .edit && summary.added + summary.removed > 0 {
                     Text("+\(summary.added) −\(summary.removed)").font(.caption.monospaced().weight(.semibold)).foregroundStyle(secondary)
@@ -189,10 +189,15 @@ struct AgentApprovalCard: View {
             }
             if !summary.detail.isEmpty {
                 Text(summary.kind == .command ? "$ " + summary.detail : summary.detail)
-                    .font(.footnote.monospaced()).lineLimit(4).textSelection(.enabled).foregroundStyle(text)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .foregroundStyle(text)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10).padding(.vertical, 9)
-                    .background(overTerminal ? palette.floatingButton : palette.fill, in: .rect(cornerRadius: 10))
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(overTerminal ? palette.floatingButton : palette.background, in: .rect(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(overTerminal ? palette.floatingLine : palette.subtleLine, lineWidth: 0.5))
                     .accessibilityIdentifier("approval.detail")
             }
             if let prompt = approval["prompt"].string, !prompt.isEmpty {
@@ -203,35 +208,56 @@ struct AgentApprovalCard: View {
             }
             if let error { Text(error).font(.caption).foregroundStyle(palette.bad).accessibilityIdentifier("approval.error") }
             if canAnswer {
+                // HANDOVER-SPEC §2.7 & §5: Refined right-aligned 28pt compact capsules (never full-width bars).
                 HStack(spacing: 8) {
+                    Spacer(minLength: 0)
                     Button { Haptics.warning(); decide(false) } label: {
-                        Text(lang.t("Deny", zh: "拒绝")).frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(palette.bad)
+                        Text(lang.t("Deny", zh: "拒绝"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .tracking(-0.1)
+                            .foregroundStyle(text)
+                            .padding(.horizontal, 13)
+                            .frame(height: 28)
                             .background(overTerminal ? palette.floatingButton : palette.fill, in: Capsule())
+                            .contentShape(Capsule())
                     }.buttonStyle(.plain).accessibilityIdentifier("approval.deny")
-                    // The card over the terminal follows the terminal's colors, which can be dark in a light app.
                     Button { Haptics.success(); decide(true) } label: {
-                        Group { if deciding { ProgressView().tint(overTerminal ? palette.terminalBackground : palette.onAccent) } else { Text(lang.t("Approve", zh: "批准")) } }
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .foregroundStyle(overTerminal ? palette.terminalBackground : palette.onAccent)
-                            .background(overTerminal ? palette.floatingText : palette.accent, in: Capsule())
+                        Group {
+                            if deciding {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(overTerminal ? palette.terminalBackground : palette.invertedFg)
+                            } else {
+                                Text(lang.t("Approve", zh: "批准"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .tracking(-0.1)
+                            }
+                        }
+                        .padding(.horizontal, 13)
+                        .frame(height: 28)
+                        .foregroundStyle(overTerminal ? palette.terminalBackground : palette.invertedFg)
+                        .background(overTerminal ? palette.floatingText : palette.invertedBg, in: Capsule())
+                        .contentShape(Capsule())
                     }.buttonStyle(.plain).accessibilityLabel(lang.t("Allow once", zh: "允许一次")).accessibilityIdentifier("approval.allow")
-                }.font(.body.weight(.semibold)).disabled(deciding)
+                }.disabled(deciding)
             } else if let returnToTerminal {
                 HStack {
                     Text(lang.t("This prompt requires selecting an option in the terminal.", zh: "这个提示需要在终端里选择。")).font(.caption).foregroundStyle(secondary)
                     Spacer(minLength: 4)
                     if !overTerminal {
-                        Button(lang.t("Open Terminal", zh: "去终端处理"), action: returnToTerminal).font(.footnote.weight(.semibold))
-                            .padding(.horizontal, 12).frame(height: 30).foregroundStyle(palette.onAccent).background(palette.accent, in: Capsule())
+                        Button(lang.t("Open Terminal", zh: "去终端处理"), action: returnToTerminal)
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 13).frame(height: 28)
+                            .foregroundStyle(palette.invertedFg).background(palette.invertedBg, in: Capsule())
                             .buttonStyle(.plain).accessibilityIdentifier("sessionChat.waiting.terminal")
                     }
                 }
             }
         }
-        .padding(14)
-        .background(overTerminal ? palette.floatingCard : palette.card, in: .rect(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(overTerminal ? palette.floatingLine : palette.line))
-        .shadow(color: .black.opacity(overTerminal ? 0.18 : 0.08), radius: 14, y: 6)
+        .padding(.horizontal, 14).padding(.vertical, 13)
+        .background(overTerminal ? palette.floatingCard : palette.bgSoft, in: .rect(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(overTerminal ? palette.floatingLine : palette.subtleLine, lineWidth: 0.8))
+        .shadow(color: .black.opacity(overTerminal ? 0.18 : 0.04), radius: overTerminal ? 14 : 6, y: overTerminal ? 6 : 2)
         .accessibilityElement(children: .contain).accessibilityIdentifier("approval.card")
     }
 }

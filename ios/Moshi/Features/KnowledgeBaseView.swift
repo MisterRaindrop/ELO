@@ -60,7 +60,9 @@ struct KnowledgeBaseView: View {
 
     var body: some View {
         ZStack {
-            WorkspaceBackground()
+            palette.bgSoft
+                .ignoresSafeArea()
+                .accessibilityHidden(true)
 
             if !store.isRemote {
                 notPairedView
@@ -182,7 +184,7 @@ struct KnowledgeBaseView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, 12)
+            .padding(.top, 10)
             .padding(.bottom, 28)
         }
         .refreshable {
@@ -196,13 +198,13 @@ struct KnowledgeBaseView: View {
     private var feedbackBanners: some View {
         if let actionNotice {
             let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.subheadline)
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.ok)
                     .accessibilityHidden(true)
                 Text(actionNotice)
-                    .font(.footnote.weight(.medium))
+                    .font(EloTypography.settingsValue.weight(.medium))
                     .foregroundStyle(palette.ok)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
@@ -210,45 +212,51 @@ struct KnowledgeBaseView: View {
                     self.actionNotice = nil
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.secondary)
                         .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(lang.t("Dismiss", zh: "关闭"))
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
+            .padding(.vertical, 7)
             .background(palette.okBackground, in: shape)
             .overlay(shape.strokeBorder(palette.okDot.opacity(0.28), lineWidth: 0.5))
         }
 
         if let actionError {
             let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.circle.fill")
-                    .font(.subheadline)
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.bad)
-                    .padding(.top, 1)
+                    .padding(.top, 5)
                     .accessibilityHidden(true)
                 Text(actionError)
-                    .font(.footnote)
+                    .font(EloTypography.settingsValue)
+                    .lineSpacing(1.5)
                     .foregroundStyle(palette.bad)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 4)
                 Spacer(minLength: 8)
                 Button {
                     self.actionError = nil
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.secondary)
                         .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(lang.t("Dismiss", zh: "关闭"))
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
+            .padding(.vertical, 7)
             .background(palette.badBackground, in: shape)
             .overlay(shape.strokeBorder(palette.bad.opacity(0.28), lineWidth: 0.5))
         }
@@ -257,20 +265,18 @@ struct KnowledgeBaseView: View {
     // MARK: - 1. Top Status & Quick Action Card
 
     private func statusAndActionCard(_ status: MobileKnowledgeStatus) -> some View {
-        let cardShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         let pendingTotal = displayPendingCount
         let hasPending = pendingTotal > 0
 
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "books.vertical")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                        .accessibilityHidden(true)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    EloSettingsLineIcon(kind: .book, size: 17)
                     Text(lang.t("Knowledge Worker", zh: "知识库服务"))
-                        .font(.subheadline.weight(.semibold))
+                        .font(EloTypography.settingsRow)
+                        .tracking(EloTypography.settingsRowTracking)
                         .foregroundStyle(palette.ink)
+                        .lineLimit(1)
                 }
 
                 Spacer(minLength: 8)
@@ -278,35 +284,16 @@ struct KnowledgeBaseView: View {
                 workerHealthBadge(workerRunning: status.workerRunning)
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button {
                     Haptics.select()
                     activeTab = .pending
                 } label: {
-                    let tileShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 5) {
-                            if hasPending {
-                                Circle()
-                                    .fill(palette.needDot)
-                                    .frame(width: 6, height: 6)
-                            }
-                            Text(lang.t("Pending Review", zh: "待审核"))
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(hasPending ? palette.need : palette.secondary)
-                        }
-                        Text(lang.t("\(pendingTotal) items", zh: "待审核 \(pendingTotal) 条"))
-                            .font(.subheadline.weight(.semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(hasPending ? palette.need : palette.ink)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(hasPending ? palette.needBackground : palette.fill, in: tileShape)
-                    .overlay(tileShape.strokeBorder(hasPending ? palette.needLine : palette.line, lineWidth: 0.5))
+                    statTile(
+                        label: lang.t("Pending Review", zh: "待审核"),
+                        value: lang.t("\(pendingTotal) items", zh: "待审核 \(pendingTotal) 条"),
+                        needsAttention: hasPending
+                    )
                 }
                 .buttonStyle(.plain)
 
@@ -314,39 +301,29 @@ struct KnowledgeBaseView: View {
                     Haptics.select()
                     activeTab = .search
                 } label: {
-                    let tileShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(lang.t("Stored", zh: "已入库"))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.secondary)
-                        Text(lang.t("\(status.entryCount) entries", zh: "已入库 \(status.entryCount) 条"))
-                            .font(.subheadline.weight(.semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(palette.fill, in: tileShape)
-                    .overlay(tileShape.strokeBorder(palette.line, lineWidth: 0.5))
+                    statTile(
+                        label: lang.t("Stored", zh: "已入库"),
+                        value: lang.t("\(status.entryCount) entries", zh: "已入库 \(status.entryCount) 条"),
+                        needsAttention: false
+                    )
                 }
                 .buttonStyle(.plain)
             }
 
             if let lastReportAt = status.lastReportAt, !lastReportAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "clock")
-                        .font(.caption2)
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(palette.secondary)
                         .accessibilityHidden(true)
                     Text(lang.t(
                         "Last summary · \(FeatureDateFormatter.format(lastReportAt, lang: lang))",
                         zh: "上次总结 · \(FeatureDateFormatter.format(lastReportAt, lang: lang))"
                     ))
-                    .font(.caption)
+                    .font(EloTypography.settingsSubtitle)
+                    .monospacedDigit()
                     .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
                 }
             }
 
@@ -354,49 +331,74 @@ struct KnowledgeBaseView: View {
                 Haptics.tap()
                 Task { await generateTodayReport() }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     if isGeneratingReport {
+                        // The capsule turns gray while disabled, so the spinner follows its secondary ink.
                         ProgressView()
                             .controlSize(.small)
-                            .tint(palette.onAccent)
+                            .tint(palette.secondary)
                     } else {
                         Image(systemName: "doc.text")
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 13, weight: .medium))
                     }
                     Text(isGeneratingReport
                         ? lang.t("Generating Today's Summary…", zh: "正在生成今日工作总结…")
                         : lang.t("Generate Today's Summary", zh: "生成今日工作总结"))
+                        .font(EloTypography.settingsButton)
                 }
             }
             .buttonStyle(PrimaryCapsuleStyle())
             .disabled(isGeneratingReport || !status.available || !canGenerateReport)
         }
-        .padding(16)
-        .background(palette.card, in: cardShape)
-        .overlay(cardShape.strokeBorder(palette.line, lineWidth: 0.5))
-        .shadow(color: palette.shadow, radius: 8, y: 2)
+        .padding(14)
+        .knowledgeCardSurface()
+    }
+
+    /// A tappable KPI tile inside the status card: muted 11.5pt label over a 15.5pt figure.
+    /// Only the label and dot carry the "needs you" color; the figure stays in ink.
+    private func statTile(label: String, value: String, needsAttention: Bool) -> some View {
+        let tileShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                if needsAttention {
+                    Circle()
+                        .fill(palette.needDot)
+                        .frame(width: 6, height: 6)
+                }
+                Text(label)
+                    .font(EloTypography.settingsSubtitle)
+                    .foregroundStyle(needsAttention ? palette.need : palette.secondary)
+                    .lineLimit(1)
+            }
+            Text(value)
+                .font(EloTypography.settingsTitle)
+                .tracking(EloTypography.settingsTitleTracking)
+                .monospacedDigit()
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(needsAttention ? palette.needBackground : palette.bgSoft, in: tileShape)
+        .overlay(tileShape.strokeBorder(needsAttention ? palette.needLine : palette.subtleLine, lineWidth: 0.5))
     }
 
     private func workerHealthBadge(workerRunning: Bool) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Circle()
                 .fill(workerRunning ? palette.okDot : palette.faint)
-                .frame(width: 7, height: 7)
+                .frame(width: 6, height: 6)
             Text(workerRunning
                 ? lang.t("Running", zh: "运行中")
                 : lang.t("Disabled", zh: "未启用"))
-                .font(.caption.weight(.semibold))
+                .font(EloTypography.settingsBadge)
                 .foregroundStyle(workerRunning ? palette.ok : palette.secondary)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
         .background(workerRunning ? palette.okBackground : palette.fill, in: Capsule())
-        .overlay(
-            Capsule().strokeBorder(
-                workerRunning ? palette.okDot.opacity(0.32) : palette.line,
-                lineWidth: 0.5
-            )
-        )
     }
 
     private func generatedReportBanner(_ report: MobileKnowledgeReportResult) -> some View {
@@ -405,14 +407,15 @@ struct KnowledgeBaseView: View {
             ?? lang.t("Today's Work Summary", zh: "今日工作总结")
         let previewText = (report.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "checkmark.seal.fill")
-                    .font(.subheadline)
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(palette.ok)
                     .accessibilityHidden(true)
                 Text(reportTitle)
-                    .font(.subheadline.weight(.semibold))
+                    .font(EloTypography.settingsRow)
+                    .tracking(EloTypography.settingsRowTracking)
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                 Spacer(minLength: 6)
@@ -421,10 +424,10 @@ struct KnowledgeBaseView: View {
                     showingReportSheet = true
                 } label: {
                     Text(lang.t("View", zh: "查看"))
-                        .font(.caption.weight(.semibold))
+                        .font(KnowledgeTypography.pill)
                         .foregroundStyle(palette.onAccent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 11)
+                        .frame(height: 26)
                         .background(palette.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -433,9 +436,10 @@ struct KnowledgeBaseView: View {
                     latestReport = nil
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(palette.secondary)
                         .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(lang.t("Dismiss", zh: "关闭"))
@@ -443,21 +447,25 @@ struct KnowledgeBaseView: View {
 
             if !previewText.isEmpty {
                 Text(previewText)
-                    .font(.footnote)
-                    .foregroundStyle(palette.ink2)
-                    .lineLimit(3)
+                    .font(EloTypography.settingsBody)
+                    .lineSpacing(2.5)
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(2)
                     .multilineTextAlignment(.leading)
             }
 
             if let generatedAt = report.generatedAt, !generatedAt.isEmpty {
                 Text(FeatureDateFormatter.format(generatedAt, lang: lang))
-                    .font(.caption2)
+                    .font(EloTypography.settingsSubtitle)
+                    .monospacedDigit()
                     .foregroundStyle(palette.secondary)
             }
         }
-        .padding(14)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .padding(.vertical, 12)
+        .knowledgeCardSurface()
         .contentShape(shape)
         .onTapGesture {
             Haptics.tap()
@@ -468,7 +476,7 @@ struct KnowledgeBaseView: View {
     // MARK: - 2. Segmented Tab Switcher
 
     private var tabSwitcher: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3) {
             tabButton(.pending) {
                 HStack(spacing: 6) {
                     if displayPendingCount > 0 {
@@ -482,15 +490,18 @@ struct KnowledgeBaseView: View {
             }
 
             tabButton(.search) {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "magnifyingglass")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 11, weight: .semibold))
                     Text(lang.t("Search KB", zh: "检索知识库"))
                 }
             }
         }
         .padding(3)
-        .background(palette.fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(palette.fill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .knowledgeCardSurface()
     }
 
     private func tabButton<Label: View>(
@@ -498,6 +509,7 @@ struct KnowledgeBaseView: View {
         @ViewBuilder label: () -> Label
     ) -> some View {
         let selected = activeTab == tab
+        let thumbShape = RoundedRectangle(cornerRadius: 8.5, style: .continuous)
         return Button {
             guard activeTab != tab else { return }
             Haptics.select()
@@ -506,20 +518,18 @@ struct KnowledgeBaseView: View {
             }
         } label: {
             label()
-                .font(.subheadline.weight(.semibold))
+                .font(EloTypography.settingsValue.weight(selected ? .semibold : .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity, minHeight: 36)
+                .frame(maxWidth: .infinity, minHeight: 32)
                 .foregroundStyle(selected ? palette.ink : palette.secondary)
-                .background(
-                    selected ? palette.card : .clear,
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(selected ? palette.line : .clear, lineWidth: 0.5)
-                )
-                .shadow(color: selected ? palette.shadow : .clear, radius: 2, y: 1)
+                .background {
+                    if selected {
+                        thumbShape
+                            .fill(palette.settingsCard)
+                            .shadow(color: Color.black.opacity(palette.dark ? 0.30 : 0.08), radius: 3, x: 0, y: 1)
+                    }
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -531,37 +541,39 @@ struct KnowledgeBaseView: View {
     @ViewBuilder
     private var pendingTabContent: some View {
         if pendingEntries.isEmpty {
-            let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-            VStack(spacing: 10) {
+            VStack(spacing: 6) {
                 Image(systemName: "checkmark.circle")
-                    .font(.system(size: 30, weight: .regular))
-                    .foregroundStyle(palette.secondary)
+                    .font(.system(size: 22, weight: .regular))
+                    .foregroundStyle(palette.muted)
+                    .padding(.bottom, 2)
                     .accessibilityHidden(true)
                 Text(lang.t("All Caught Up", zh: "暂无待审核条目"))
-                    .font(.headline)
+                    .font(EloTypography.settingsRow)
+                    .tracking(EloTypography.settingsRowTracking)
                     .foregroundStyle(palette.ink)
-                Text(lang.t(
+                EloSettingsSectionFooter(lang.t(
                     "New lessons, skills, and rules distilled on your Mac will appear here for quick approval.",
                     zh: "Mac 端新提炼的经验、Skill 与规则草稿会出现在这里，方便随时审核入库。"
                 ))
-                .font(.footnote)
-                .foregroundStyle(palette.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 12)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 32)
+            .padding(.vertical, 26)
             .padding(.horizontal, 16)
-            .background(palette.card, in: shape)
-            .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
+            .knowledgeCardSurface()
         } else {
-            ForEach(pendingEntries) { entry in
-                KnowledgePendingCard(
-                    entry: entry,
-                    isLoading: openingEntryID == entry.id,
-                    onOpen: { Task { await openEntry(entry) } }
-                )
+            LazyVStack(spacing: 0) {
+                ForEach(pendingEntries) { entry in
+                    KnowledgePendingCard(
+                        entry: entry,
+                        isLoading: openingEntryID == entry.id,
+                        onOpen: { Task { await openEntry(entry) } }
+                    )
+                    .knowledgeRowDivider(isLast: entry.id == pendingEntries.last?.id)
+                }
             }
+            .knowledgeCardSurface()
         }
     }
 
@@ -569,19 +581,18 @@ struct KnowledgeBaseView: View {
 
     private func unavailableView(_ status: MobileKnowledgeStatus) -> some View {
         ScrollView {
-            let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(spacing: 10) {
-                    Image(systemName: "books.vertical")
-                        .font(.system(size: 32, weight: .regular))
-                        .foregroundStyle(palette.secondary)
-                        .frame(width: 58, height: 58)
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(spacing: 8) {
+                    EloSettingsLineIcon(kind: .book, size: 22, tint: palette.secondary)
+                        .frame(width: 48, height: 48)
                         .background(palette.fill, in: Circle())
-                        .accessibilityHidden(true)
+                        .padding(.bottom, 2)
 
                     Text(lang.t("Knowledge Base Unavailable", zh: "知识库暂不可用"))
-                        .font(.headline)
+                        .font(EloTypography.settingsTitle)
+                        .tracking(EloTypography.settingsTitleTracking)
                         .foregroundStyle(palette.ink)
+                        .multilineTextAlignment(.center)
 
                     workerHealthBadge(workerRunning: status.workerRunning)
                 }
@@ -592,25 +603,25 @@ struct KnowledgeBaseView: View {
                     let calloutShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "info.circle.fill")
-                            .font(.footnote)
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(palette.need)
-                            .padding(.top, 2)
+                            .padding(.top, 2.5)
                             .accessibilityHidden(true)
                         Text(reason)
-                            .font(.footnote)
+                            .font(EloTypography.settingsBody)
+                            .lineSpacing(2.5)
                             .foregroundStyle(palette.ink2)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
                     }
-                    .padding(12)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                     .background(palette.needBackground, in: calloutShape)
                     .overlay(calloutShape.strokeBorder(palette.needLine, lineWidth: 0.5))
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(lang.t("How to enable on Mac", zh: "如何在 Mac 端开启"))
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(palette.ink)
+                    EloSettingsSectionHeader(lang.t("How to enable on Mac", zh: "如何在 Mac 端开启"))
 
                     guidanceStep(
                         index: "1",
@@ -634,31 +645,35 @@ struct KnowledgeBaseView: View {
                         )
                     )
                 }
-                .padding(14)
-                .background(palette.fill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(12)
+                .background(palette.bgSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(palette.subtleLine, lineWidth: 0.5)
+                )
 
                 Button {
                     Haptics.tap()
                     Task { await reloadAll() }
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         if isLoading {
+                            // The capsule turns gray while disabled, so the spinner follows its secondary ink.
                             ProgressView()
                                 .controlSize(.small)
-                                .tint(palette.onAccent)
+                                .tint(palette.secondary)
                         }
                         Text(lang.t("Check Again", zh: "重新检测"))
+                            .font(EloTypography.settingsButton)
                     }
                 }
                 .buttonStyle(PrimaryCapsuleStyle())
                 .disabled(isLoading)
             }
-            .padding(18)
-            .background(palette.card, in: shape)
-            .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
-            .shadow(color: palette.shadow, radius: 8, y: 2)
+            .padding(16)
+            .knowledgeCardSurface()
             .padding(.horizontal, 16)
-            .padding(.top, 20)
+            .padding(.top, 10)
             .padding(.bottom, 28)
         }
         .refreshable {
@@ -667,16 +682,17 @@ struct KnowledgeBaseView: View {
     }
 
     private func guidanceStep(index: String, text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 9) {
             Text(index)
-                .font(.caption2.weight(.semibold))
+                .font(EloTypography.settingsBadge)
                 .monospacedDigit()
                 .foregroundStyle(palette.ink)
-                .frame(width: 20, height: 20)
-                .background(palette.card, in: Circle())
-                .overlay(Circle().strokeBorder(palette.line, lineWidth: 0.5))
+                .frame(width: 18, height: 18)
+                .background(palette.settingsCard, in: Circle())
+                .overlay(Circle().strokeBorder(palette.subtleLine, lineWidth: 0.5))
             Text(text)
-                .font(.footnote)
+                .font(EloTypography.settingsBody)
+                .lineSpacing(2.5)
                 .foregroundStyle(palette.ink2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
@@ -684,61 +700,60 @@ struct KnowledgeBaseView: View {
     }
 
     private var notPairedView: some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-        return VStack(spacing: 12) {
-            Image(systemName: "books.vertical")
-                .font(.system(size: 32, weight: .regular))
-                .foregroundStyle(palette.secondary)
-                .accessibilityHidden(true)
+        VStack(spacing: 8) {
+            EloSettingsLineIcon(kind: .book, size: 22, tint: palette.secondary)
+                .frame(width: 48, height: 48)
+                .background(palette.fill, in: Circle())
+                .padding(.bottom, 2)
             Text(lang.t("Pair Your Mac First", zh: "请先配对 Mac"))
-                .font(.headline)
+                .font(EloTypography.settingsTitle)
+                .tracking(EloTypography.settingsTitleTracking)
                 .foregroundStyle(palette.ink)
-            Text(lang.t(
+                .multilineTextAlignment(.center)
+            EloSettingsSectionFooter(lang.t(
                 "Knowledge Base review, search, and daily summaries sync directly with the Knowledge plugin on your paired Mac.",
                 zh: "知识库审核、检索与每日工作总结直接同步自已配对 Mac 上的知识库插件。"
             ))
-            .font(.footnote)
-            .foregroundStyle(palette.secondary)
             .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 30)
+        .padding(.vertical, 28)
         .padding(.horizontal, 20)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
+        .knowledgeCardSurface()
         .padding(.horizontal, 16)
     }
 
     private var loadingView: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return HStack(spacing: 10) {
+        HStack(spacing: 9) {
             ProgressView()
                 .controlSize(.small)
                 .tint(palette.secondary)
             Text(lang.t("Loading Knowledge Base from Mac…", zh: "正在从 Mac 读取知识库…"))
-                .font(.subheadline)
+                .font(EloTypography.settingsValue)
                 .foregroundStyle(palette.secondary)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .knowledgeCardSurface()
         .padding(.horizontal, 16)
     }
 
     private func loadErrorView(_ message: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 9) {
                 Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(palette.need)
+                    .padding(.top, 1.5)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(lang.t("Unable to Load Knowledge Base", zh: "无法读取知识库"))
-                        .font(.subheadline.weight(.semibold))
+                        .font(EloTypography.settingsRow)
+                        .tracking(EloTypography.settingsRowTracking)
                         .foregroundStyle(palette.ink)
                     Text(message)
-                        .font(.footnote)
+                        .font(EloTypography.settingsValue)
+                        .lineSpacing(1.5)
                         .foregroundStyle(palette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -748,12 +763,12 @@ struct KnowledgeBaseView: View {
                 Task { await reloadAll() }
             } label: {
                 Text(lang.t("Retry", zh: "重试"))
+                    .font(EloTypography.settingsButton)
             }
             .buttonStyle(PrimaryCapsuleStyle())
         }
-        .padding(18)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
+        .padding(16)
+        .knowledgeCardSurface()
         .padding(.horizontal, 16)
     }
 

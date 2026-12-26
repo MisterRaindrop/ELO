@@ -74,16 +74,20 @@ struct MoshiApp: App {
     }
 
     var body: some Scene {
-        WindowGroup { AppRoot().environment(store) }
+        WindowGroup {
+            AppRoot()
+                .environment(store)
+                .environment(NodeDiscoveryCoordinator.shared)
+        }
     }
 }
 
 struct AppRoot: View {
     @Environment(WorkspaceStore.self) private var store
+    @Environment(NodeDiscoveryCoordinator.self) private var discovery
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var simulatorPreview = SimulatorPreviewSession()
-    @State private var restoredCatalog = false
 
     @ViewBuilder private var content: some View {
         #if DEBUG
@@ -160,40 +164,25 @@ struct AppRoot: View {
             }
             .task(id: scenePhase) {
                 guard scenePhase == .active else { return }
-                if !restoredCatalog {
-                    restoredCatalog = true
-                    if let catalog = try? await NodeCatalogStore.shared.load(),
-                       let activeNode = catalog.activeNode {
-                        switch activeNode.endpoint {
-                        case .uplink:
-                            if let client = try? catalog.makeClient(for: activeNode.id) {
-                                try? store.connect(to: client)
-                            }
-                        case .mac:
-                            if !store.isRemote, let client = try? catalog.makeClient(for: activeNode.id) {
-                                try? store.connect(to: client)
-                            }
-                        }
-                    }
-                }
-                if let token = MoshiNotificationDelegate.token,
-                   let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
-                    #if DEBUG
-                    let env: UplinkPushEnvironment = .sandbox
-                    #else
-                    let env: UplinkPushEnvironment = .production
-                    #endif
-                    try? await NodeCatalogStore.shared.syncPushToken(token, topic: bundleID, environment: env)
-                }
+                await discovery.restoreOnStartup(store: store)
+                await discovery.syncPushTokenIfAvailable()
                 if let client = store.macClient {
                     try? await client.resumeForeground()
                     await client.probeDirectNow()
                 }
                 while !Task.isCancelled {
                     await store.refreshRemote()
+                    await discovery.refreshMacSpaceStatus(store: store)
+                    if store.connectionError != nil && !store.isUplink {
+                        await discovery.evaluateOfflineMacFailover(store: store)
+                    }
                     await SessionActivity.shared.update(store)
                     try? await Task.sleep(for: .seconds(store.isEventStreamConnected ? 30 : 4))
                 }
+            }
+            .task(id: DiscoveryStreamKey(phase: scenePhase, accountKey: discovery.spaceAccountKey)) {
+                guard scenePhase == .active, discovery.hasSpaceAccount else { return }
+                await discovery.runDiscoveryLoop(store: store)
             }
             .task(id: EventStreamKey(phase: scenePhase, generation: store.connectionGeneration)) {
                 guard scenePhase == .active, store.isRemote else { return }
@@ -231,6 +220,7 @@ struct AppRoot: View {
                     if let catalog = try? await NodeCatalogStore.shared.activate(nodeID),
                        let client = try? catalog.makeClient(for: nodeID) {
                         try? store.connect(to: client)
+                        await discovery.reloadCatalog()
                         await store.refreshRemote()
                     }
                 }
@@ -266,5 +256,10 @@ struct AppRoot: View {
     private struct EventStreamKey: Equatable {
         let phase: ScenePhase
         let generation: UUID
+    }
+
+    private struct DiscoveryStreamKey: Equatable {
+        let phase: ScenePhase
+        let accountKey: String
     }
 }

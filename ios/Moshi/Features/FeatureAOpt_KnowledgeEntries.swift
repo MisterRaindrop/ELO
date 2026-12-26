@@ -1,46 +1,134 @@
 import SwiftUI
 import MoshiCore
 
-// MARK: - Pending Entry Card
+// MARK: - Shared Settings-Grade Surfaces
+
+/// Compact pill label shared by Knowledge Base filter chips and inline action pills: 12.5pt Medium.
+enum KnowledgeTypography {
+    static let pill = Font.system(size: 12.5, weight: .medium)
+}
+
+/// Knowledge Base card surface, identical to Settings groups: crisp `settingsCard` on the soft
+/// backdrop, 16pt continuous corners, and a whisper shadow in light mode only.
+private struct KnowledgeCardSurface: ViewModifier {
+    let radius: CGFloat
+    @Environment(\.moshiPalette) private var palette
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        content
+            .clipShape(shape)
+            .background(
+                shape
+                    .fill(palette.settingsCard)
+                    .shadow(color: Color.black.opacity(palette.dark ? 0 : 0.04), radius: 2, x: 0, y: 0.5)
+            )
+    }
+}
+
+/// Half-point separator in the same translucent line color as Settings rows.
+private struct KnowledgeHairline: View {
+    @Environment(\.moshiPalette) private var palette
+
+    var body: some View {
+        Rectangle()
+            .fill(palette.subtleLine)
+            .frame(height: 0.5)
+            .accessibilityHidden(true)
+    }
+}
+
+extension View {
+    func knowledgeCardSurface(radius: CGFloat = 16) -> some View {
+        modifier(KnowledgeCardSurface(radius: radius))
+    }
+
+    /// Inset hairline under a grouped row; the last row of a card has none.
+    func knowledgeRowDivider(isLast: Bool) -> some View {
+        overlay(alignment: .bottom) {
+            if !isLast {
+                KnowledgeHairline()
+                    .padding(.horizontal, 14)
+            }
+        }
+    }
+}
+
+/// Settings-row press feedback: the row washes to the soft backdrop instead of dimming its text.
+private struct KnowledgeRowButtonStyle: ButtonStyle {
+    @Environment(\.moshiPalette) private var palette
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? palette.bgSoft : Color.clear)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+// MARK: - Pending Entry Row
 
 struct KnowledgePendingCard: View {
     let entry: MobileKnowledgeEntry
     let isLoading: Bool
     let onOpen: () -> Void
 
+    var body: some View {
+        Button(action: onOpen) {
+            KnowledgeEntryRow(entry: entry, showsStatus: false, showsSource: true, isLoading: isLoading)
+        }
+        .buttonStyle(KnowledgeRowButtonStyle())
+        .disabled(isLoading)
+    }
+}
+
+// MARK: - Search Result Row
+
+struct KnowledgeSearchResultCard: View {
+    let entry: MobileKnowledgeEntry
+    let onOpen: () -> Void
+
+    var body: some View {
+        Button(action: onOpen) {
+            KnowledgeEntryRow(entry: entry, showsStatus: true, showsSource: false, isLoading: false)
+        }
+        .buttonStyle(KnowledgeRowButtonStyle())
+    }
+}
+
+/// One anatomy for pending drafts and search hits so both lists scan identically:
+/// badges and date, a 14pt title, a two-line excerpt, tags, then an optional source path.
+private struct KnowledgeEntryRow: View {
+    let entry: MobileKnowledgeEntry
+    let showsStatus: Bool
+    let showsSource: Bool
+    let isLoading: Bool
+
     @Environment(\.moshiPalette) private var palette
     @Environment(\.eloLanguage) private var lang
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    KnowledgeKindBadge(kind: entry.kind)
 
-        VStack(alignment: .leading, spacing: 0) {
-            Button(action: onOpen) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        KnowledgeKindBadge(kind: entry.kind)
-
-                        if let updatedAt = entry.updatedAt, !updatedAt.isEmpty {
-                            Text(FeatureDateFormatter.format(updatedAt, lang: lang))
-                                .font(.caption2)
-                                .foregroundStyle(palette.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Spacer(minLength: 6)
-
-                        if isLoading {
-                            ProgressView().controlSize(.mini).tint(palette.secondary)
-                        } else {
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.faint)
-                                .accessibilityHidden(true)
-                        }
+                    if showsStatus {
+                        KnowledgeStatusBadge(status: entry.status)
                     }
 
+                    if let updatedAt = entry.updatedAt, !updatedAt.isEmpty {
+                        Text(FeatureDateFormatter.format(updatedAt, lang: lang))
+                            .font(EloTypography.settingsSubtitle)
+                            .monospacedDigit()
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
                     Text(entry.title)
-                        .font(.subheadline.weight(.semibold))
+                        .font(EloTypography.settingsRow)
+                        .tracking(EloTypography.settingsRowTracking)
                         .foregroundStyle(palette.ink)
                         .multilineTextAlignment(.leading)
                         .lineLimit(2)
@@ -48,101 +136,48 @@ struct KnowledgePendingCard: View {
                     let summaryText = entry.summary.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !summaryText.isEmpty {
                         Text(summaryText)
-                            .font(.footnote)
-                            .foregroundStyle(palette.ink2)
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(3)
-                    }
-
-                    if !entry.tags.isEmpty {
-                        KnowledgeTagStrip(tags: entry.tags, maxVisible: 4)
-                    }
-
-                    if let source = entry.source?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty {
-                        HStack(spacing: 5) {
-                            Image(systemName: "link")
-                                .font(.caption2)
-                                .foregroundStyle(palette.secondary)
-                                .accessibilityHidden(true)
-                            Text(source)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(palette.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-        }
-        .disabled(isLoading)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
-    }
-}
-
-// MARK: - Search Result Card
-
-struct KnowledgeSearchResultCard: View {
-    let entry: MobileKnowledgeEntry
-    let onOpen: () -> Void
-
-    @Environment(\.moshiPalette) private var palette
-    @Environment(\.eloLanguage) private var lang
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-
-        Button(action: onOpen) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 6) {
-                    KnowledgeKindBadge(kind: entry.kind)
-                    KnowledgeStatusBadge(status: entry.status)
-
-                    Spacer(minLength: 6)
-
-                    if let updatedAt = entry.updatedAt, !updatedAt.isEmpty {
-                        Text(FeatureDateFormatter.format(updatedAt, lang: lang))
-                            .font(.caption2)
+                            .font(EloTypography.settingsBody)
+                            .lineSpacing(2.5)
                             .foregroundStyle(palette.secondary)
-                            .lineLimit(1)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
                     }
-
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.faint)
-                        .accessibilityHidden(true)
-                }
-
-                Text(entry.title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(palette.ink)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(2)
-
-                let summaryText = entry.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !summaryText.isEmpty {
-                    Text(summaryText)
-                        .font(.footnote)
-                        .foregroundStyle(palette.ink2)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(3)
                 }
 
                 if !entry.tags.isEmpty {
                     KnowledgeTagStrip(tags: entry.tags, maxVisible: 4)
                 }
+
+                if showsSource, let source = entry.source?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "link")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(palette.secondary)
+                            .accessibilityHidden(true)
+                        Text(source)
+                            .font(EloTypography.settingsMono)
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(palette.card, in: shape)
-            .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
-            .contentShape(shape)
+
+            Group {
+                if isLoading {
+                    ProgressView().controlSize(.mini).tint(palette.secondary)
+                } else {
+                    EloLineIcon(kind: .chevronRight, size: 13, lineWidth: 2.1)
+                        .foregroundStyle(palette.muted)
+                }
+            }
+            .frame(width: 14)
         }
-        .buttonStyle(.plain)
+        .padding(.leading, 14)
+        .padding(.trailing, 12)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
     }
 }
 
@@ -175,10 +210,10 @@ struct KnowledgeEntryDetailSheet: View {
                     bodyMarkdownCard
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 14)
+                .padding(.top, 10)
                 .padding(.bottom, 24)
             }
-            .background(palette.background)
+            .background(palette.bgSoft)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isReviewable {
                     reviewActionBar
@@ -198,7 +233,7 @@ struct KnowledgeEntryDetailSheet: View {
                         }
                     } label: {
                         Image(systemName: copiedBody ? "checkmark" : "doc.on.doc")
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(copiedBody ? palette.ok : palette.ink)
                     }
                     .accessibilityLabel(lang.t("Copy Content", zh: "复制正文"))
@@ -210,7 +245,7 @@ struct KnowledgeEntryDetailSheet: View {
                         dismiss()
                     } label: {
                         Text(lang.t("Done", zh: "完成"))
-                            .font(.subheadline.weight(.semibold))
+                            .font(EloTypography.settingsButton.weight(.semibold))
                             .foregroundStyle(palette.ink)
                     }
                 }
@@ -219,123 +254,111 @@ struct KnowledgeEntryDetailSheet: View {
         .tint(palette.ink)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(palette.sheet)
+        .presentationBackground(palette.bgSoft)
     }
 
     private var metadataCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 KnowledgeKindBadge(kind: entry.kind)
                 KnowledgeStatusBadge(status: entry.status)
                 Spacer(minLength: 6)
+
+                if let updatedAt = entry.updatedAt, !updatedAt.isEmpty {
+                    Text(FeatureDateFormatter.format(updatedAt, lang: lang))
+                        .font(EloTypography.settingsSubtitle)
+                        .monospacedDigit()
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                }
             }
 
             Text(entry.title)
-                .font(.title3.weight(.semibold))
+                .font(EloTypography.settingsTitle)
+                .tracking(EloTypography.settingsTitleTracking)
+                .lineSpacing(2)
                 .foregroundStyle(palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
-
-            if let updatedAt = entry.updatedAt, !updatedAt.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "clock")
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondary)
-                        .accessibilityHidden(true)
-                    Text(FeatureDateFormatter.format(updatedAt, lang: lang))
-                        .font(.caption)
-                        .foregroundStyle(palette.secondary)
-                }
-            }
-
-            if let source = entry.source?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "link")
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondary)
-                        .accessibilityHidden(true)
-                    Text(source)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(palette.secondary)
-                        .textSelection(.enabled)
-                }
-            }
 
             if !entry.tags.isEmpty {
                 FeatureBadgeLayout() {
                     ForEach(entry.tags, id: \.self) { tag in
-                        Text("#\(tag)")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(palette.ink2)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(palette.fill, in: Capsule())
-                            .overlay(Capsule().strokeBorder(palette.line, lineWidth: 0.5))
+                        KnowledgeTagChip(text: "#\(tag)")
                     }
                 }
-                .padding(.top, 2)
+            }
+
+            if let source = entry.source?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Image(systemName: "link")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(palette.secondary)
+                        .accessibilityHidden(true)
+                    Text(source)
+                        .font(EloTypography.settingsMono)
+                        .foregroundStyle(palette.secondary)
+                        .textSelection(.enabled)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
+        .knowledgeCardSurface()
     }
 
     private var summaryCalloutCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(lang.t("Summary", zh: "摘要"))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            EloSettingsSectionHeader(lang.t("Summary", zh: "摘要"))
+                .padding(.horizontal, 12)
+
             Text(entry.summary)
-                .font(.footnote)
+                .font(EloTypography.settingsBody)
+                .lineSpacing(2.5)
                 .foregroundStyle(palette.ink2)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .knowledgeCardSurface()
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(palette.fill, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
     }
 
     private var bodyMarkdownCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return VStack(alignment: .leading, spacing: 10) {
-            Text(lang.t("Content", zh: "详细内容"))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            EloSettingsSectionHeader(lang.t("Content", zh: "详细内容"))
+                .padding(.horizontal, 12)
 
-            if content.markdownBody.isEmpty {
-                Text(lang.t("No additional details.", zh: "暂无正文内容。"))
-                    .font(.footnote)
-                    .foregroundStyle(palette.secondary)
-            } else {
-                ChatMarkdownView(source: content.markdownBody)
+            Group {
+                if content.markdownBody.isEmpty {
+                    Text(lang.t("No additional details.", zh: "暂无正文内容。"))
+                        .font(EloTypography.settingsValue)
+                        .foregroundStyle(palette.secondary)
+                } else {
+                    KnowledgeMarkdownBody(source: content.markdownBody)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .knowledgeCardSurface()
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
     }
 
     private var reviewActionBar: some View {
         VStack(spacing: 10) {
             if let reviewError {
-                let errShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                let errShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(palette.bad)
                         .padding(.top, 2)
                     Text(reviewError)
-                        .font(.caption)
+                        .font(EloTypography.settingsValue)
                         .foregroundStyle(palette.bad)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                 }
-                .padding(10)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
                 .background(palette.badBackground, in: errShape)
             }
 
@@ -350,15 +373,15 @@ struct KnowledgeEntryDetailSheet: View {
                                 .tint(palette.bad)
                         } else {
                             Image(systemName: "xmark")
-                                .font(.caption.weight(.bold))
+                                .font(.system(size: 11, weight: .bold))
                         }
                         Text(lang.t("Reject", zh: "驳回"))
-                            .font(.subheadline.weight(.semibold))
+                            .font(EloTypography.settingsButton)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .frame(maxWidth: .infinity, minHeight: 42)
                     .foregroundStyle(palette.bad)
                     .background(palette.badBackground, in: Capsule())
-                    .overlay(Capsule().strokeBorder(palette.bad.opacity(0.32), lineWidth: 0.5))
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(submittingApprove != nil)
@@ -370,19 +393,18 @@ struct KnowledgeEntryDetailSheet: View {
                         if submittingApprove == true {
                             ProgressView()
                                 .controlSize(.small)
-                                .tint(palette.okDot)
+                                .tint(palette.onAccent)
                         } else {
                             Image(systemName: "checkmark")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(palette.okDot)
+                                .font(.system(size: 11, weight: .bold))
                         }
                         Text(lang.t("Approve", zh: "通过入库"))
-                            .font(.subheadline.weight(.semibold))
+                            .font(EloTypography.settingsButton)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .foregroundStyle(palette.ok)
-                    .background(palette.okBackground, in: Capsule())
-                    .overlay(Capsule().strokeBorder(palette.okDot.opacity(0.38), lineWidth: 0.5))
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .foregroundStyle(palette.onAccent)
+                    .background(palette.accent, in: Capsule())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(submittingApprove != nil)
@@ -391,11 +413,9 @@ struct KnowledgeEntryDetailSheet: View {
         .padding(.horizontal, 16)
         .padding(.top, 10)
         .padding(.bottom, 12)
-        .background(palette.background)
+        .background(palette.bgSoft)
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(palette.line)
-                .frame(height: 0.5)
+            KnowledgeHairline()
         }
     }
 
@@ -441,56 +461,56 @@ struct KnowledgeReportSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    let headerShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "doc.text")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(palette.ink)
-                                .accessibilityHidden(true)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(palette.ink)
+                            .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(resolvedTitle)
-                                .font(.headline)
+                                .font(EloTypography.settingsTitle)
+                                .tracking(EloTypography.settingsTitleTracking)
+                                .lineSpacing(2)
                                 .foregroundStyle(palette.ink)
                                 .fixedSize(horizontal: false, vertical: true)
-                        }
 
-                        if let generatedAt = report.generatedAt, !generatedAt.isEmpty {
-                            Text(lang.t(
-                                "Generated · \(FeatureDateFormatter.format(generatedAt, lang: lang))",
-                                zh: "生成于 · \(FeatureDateFormatter.format(generatedAt, lang: lang))"
-                            ))
-                            .font(.caption)
-                            .foregroundStyle(palette.secondary)
+                            if let generatedAt = report.generatedAt, !generatedAt.isEmpty {
+                                Text(lang.t(
+                                    "Generated · \(FeatureDateFormatter.format(generatedAt, lang: lang))",
+                                    zh: "生成于 · \(FeatureDateFormatter.format(generatedAt, lang: lang))"
+                                ))
+                                .font(EloTypography.settingsSubtitle)
+                                .monospacedDigit()
+                                .foregroundStyle(palette.secondary)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
-                    .background(palette.card, in: headerShape)
-                    .overlay(headerShape.strokeBorder(palette.line, lineWidth: 0.5))
+                    .knowledgeCardSurface()
 
-                    let bodyShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    VStack(alignment: .leading, spacing: 10) {
+                    Group {
                         if resolvedSummary.isEmpty {
                             Text(lang.t(
                                 "No summary text was returned for today.",
                                 zh: "今日暂无可汇总的工作内容。"
                             ))
-                            .font(.footnote)
+                            .font(EloTypography.settingsValue)
                             .foregroundStyle(palette.secondary)
                         } else {
-                            ChatMarkdownView(source: resolvedSummary)
+                            KnowledgeMarkdownBody(source: resolvedSummary)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
-                    .background(palette.card, in: bodyShape)
-                    .overlay(bodyShape.strokeBorder(palette.line, lineWidth: 0.5))
+                    .knowledgeCardSurface()
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 14)
+                .padding(.top, 10)
                 .padding(.bottom, 28)
             }
-            .background(palette.background)
+            .background(palette.bgSoft)
             .navigationTitle(lang.t("Work Summary", zh: "工作总结"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -505,7 +525,7 @@ struct KnowledgeReportSheet: View {
                         }
                     } label: {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(copied ? palette.ok : palette.ink)
                     }
                     .accessibilityLabel(lang.t("Copy Summary", zh: "复制总结"))
@@ -517,7 +537,7 @@ struct KnowledgeReportSheet: View {
                         dismiss()
                     } label: {
                         Text(lang.t("Done", zh: "完成"))
-                            .font(.subheadline.weight(.semibold))
+                            .font(EloTypography.settingsButton.weight(.semibold))
                             .foregroundStyle(palette.ink)
                     }
                 }
@@ -526,11 +546,25 @@ struct KnowledgeReportSheet: View {
         .tint(palette.ink)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(palette.sheet)
+        .presentationBackground(palette.bgSoft)
     }
 }
 
-// MARK: - Badges, Tags & Helpers
+// MARK: - Markdown Body, Badges, Tags & Helpers
+
+/// Full readable Markdown on the Settings reading scale: 13.5pt paragraphs with 2.5pt leading.
+/// The shared renderer draws headings, code, and tables in Dynamic Type text styles, so those are
+/// pinned to their compact sizes here; otherwise 17–20pt headings tower over the fixed-size body.
+private struct KnowledgeMarkdownBody: View {
+    let source: String
+
+    var body: some View {
+        ChatMarkdownView(source: source)
+            .font(EloTypography.settingsBody)
+            .lineSpacing(2.5)
+            .dynamicTypeSize(.xSmall)
+    }
+}
 
 private struct KnowledgeKindBadge: View {
     let kind: String
@@ -538,17 +572,17 @@ private struct KnowledgeKindBadge: View {
     @Environment(\.eloLanguage) private var lang
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3.5) {
             Image(systemName: KnowledgeEntryStyle.kindSymbol(kind))
-                .font(.caption2.weight(.semibold))
+                .font(.system(size: 9.5, weight: .semibold))
             Text(KnowledgeEntryStyle.kindLabel(kind, lang: lang))
-                .font(.caption2.weight(.semibold))
+                .font(EloTypography.settingsBadge)
+                .lineLimit(1)
         }
         .foregroundStyle(palette.ink)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
         .background(palette.fill, in: Capsule())
-        .overlay(Capsule().strokeBorder(palette.line, lineWidth: 0.5))
     }
 }
 
@@ -566,23 +600,22 @@ private struct KnowledgeStatusBadge: View {
                 .fill(style.dot)
                 .frame(width: 5, height: 5)
             Text(style.label)
-                .font(.caption2.weight(.semibold))
+                .font(EloTypography.settingsBadge)
                 .foregroundStyle(style.text)
+                .lineLimit(1)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
         .background(style.background, in: Capsule())
-        .overlay(Capsule().strokeBorder(style.border, lineWidth: 0.5))
     }
 
-    private func resolveStyle(_ lower: String) -> (label: String, dot: Color, text: Color, background: Color, border: Color) {
+    private func resolveStyle(_ lower: String) -> (label: String, dot: Color, text: Color, background: Color) {
         if KnowledgeEntryStyle.isPending(lower) {
             return (
                 lang.t("Pending", zh: "待审核"),
                 palette.needDot,
                 palette.need,
-                palette.needBackground,
-                palette.needLine
+                palette.needBackground
             )
         }
         switch lower {
@@ -591,26 +624,37 @@ private struct KnowledgeStatusBadge: View {
                 lang.t("Stored", zh: "已入库"),
                 palette.okDot,
                 palette.ok,
-                palette.okBackground,
-                palette.okDot.opacity(0.3)
+                palette.okBackground
             )
         case "rejected", "dismissed", "declined":
             return (
                 lang.t("Rejected", zh: "已驳回"),
                 palette.bad,
                 palette.bad,
-                palette.badBackground,
-                palette.bad.opacity(0.28)
+                palette.badBackground
             )
         default:
             return (
                 status.isEmpty ? lang.t("Stored", zh: "已入库") : status,
                 palette.faint,
                 palette.secondary,
-                palette.fill,
-                palette.line
+                palette.fill
             )
         }
+    }
+}
+
+private struct KnowledgeTagChip: View {
+    let text: String
+    @Environment(\.moshiPalette) private var palette
+
+    var body: some View {
+        Text(text)
+            .font(EloTypography.settingsBadge)
+            .foregroundStyle(palette.ink2)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(palette.fill, in: Capsule())
     }
 }
 
@@ -624,19 +668,13 @@ private struct KnowledgeTagStrip: View {
         let remaining = max(0, tags.count - shown.count)
 
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 ForEach(shown, id: \.self) { tag in
-                    Text("#\(tag)")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(palette.ink2)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(palette.fill, in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.line, lineWidth: 0.5))
+                    KnowledgeTagChip(text: "#\(tag)")
                 }
                 if remaining > 0 {
                     Text("+\(remaining)")
-                        .font(.caption2.weight(.medium))
+                        .font(EloTypography.settingsBadge)
                         .monospacedDigit()
                         .foregroundStyle(palette.secondary)
                         .padding(.horizontal, 6)

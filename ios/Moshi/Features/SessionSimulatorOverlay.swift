@@ -9,6 +9,8 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
     let deviceName: String
     let x: Double
     let y: Double
+    var kind: LiveScreenKind = .iosSimulator
+    var inspection: LiveScreenInspection? = nil
 
     var label: String { "区域 \(number)" }
 }
@@ -32,6 +34,30 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
     struct Device: Identifiable, Equatable {
         let id: String
         let name: String
+        var kind: LiveScreenKind = .iosSimulator
+        var appName: String? = nil
+        var windowTitle: String? = nil
+        var bundleID: String? = nil
+        var width: Int? = nil
+        var height: Int? = nil
+        var supportsCDP: Bool = false
+
+        static func parse(_ info: JSONValue) -> Device? {
+            guard let id = info["id"].string, !id.isEmpty else { return nil }
+            let isMac = info["kind"].string?.lowercased() == "macos" || info["platform"].string?.lowercased() == "macos"
+            if !isMac, let state = info["state"].string, state.lowercased() != "booted" { return nil }
+
+            let app = info["appName"].string
+            let title = info["windowTitle"].string
+            let fallback = [app, title].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " — ")
+            let windowName = fallback.isEmpty ? "Mac 应用窗口" : fallback
+            let name = info["name"].string ?? (isMac ? windowName : "iOS 模拟器")
+            return Device(id: id, name: name, kind: isMac ? .macWindow : .iosSimulator,
+                          appName: app, windowTitle: title, bundleID: info["bundleID"].string,
+                          width: info["width"].number.flatMap(Int.init(exactly:)),
+                          height: info["height"].number.flatMap(Int.init(exactly:)),
+                          supportsCDP: info["supportsCDP"].bool)
+        }
     }
 
     enum Connection: Equatable {
@@ -47,6 +73,14 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
     private(set) var submissionError: String?
     private(set) var screen = CGRect.zero
     private(set) var screenAspect: CGFloat = 360.0 / 760.0
+    private(set) var permissions = LiveScreenPermissions.unknown
+    private(set) var activeDevice: Device?
+    var isMacWindow: Bool { activeDevice?.kind == .macWindow }
+    var pointerMode: LiveScreenPointerMode = .direct
+    var zoomScale: CGFloat = 1.0
+    var panOffset: CGSize = .zero
+    var cursorPosition: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    private(set) var desktopInputError: String?
     var corner = Corner.topRight
 
     private var bridge = HostPreviewBridge()
@@ -69,7 +103,13 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
     @ObservationIgnored private var startup: (task: Task<Void, Never>, client: MacClient)?
     @ObservationIgnored private var closing: (task: Task<Void, Never>, client: MacClient)?
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
+    @ObservationIgnored private var desktopInputTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingDesktopInput: [[String: JSONValue]] = []
     @ObservationIgnored private var selectionTimer: Task<Void, Never>?
+    @ObservationIgnored private var inspectionTasks: [UUID: Task<Void, Never>] = [:] {
+        didSet { if inspectionTasks.isEmpty { inspectionCompletion?.finish() } }
+    }
+    @ObservationIgnored private var inspectionCompletion: AsyncStream<Void>.Continuation?
     @ObservationIgnored private var snapshotTasks: [UUID: Task<Data?, Never>] = [:]
     @ObservationIgnored private var snapshotData: [UUID: Data] = [:]
     @ObservationIgnored private var snapshotOrder: [UUID] = []
@@ -126,21 +166,21 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
                     let result = try await catalogTask.value
                     guard generation == attempt, store.macClient === client else { return }
                     listTask = nil
-                    // Current Hub lists only booted iOS devices. Newer catalogs
-                    // can also describe Mac windows or include an explicit state.
+                    permissions = LiveScreenPermissions.parse(result)
                     guard case .array(let listed) = result["devices"] else { throw MacError.invalidResponse }
-                    let devices: [Device] = listed.compactMap { info in
-                        guard let id = info["id"].string, !id.isEmpty,
-                              info["kind"].string?.lowercased() != "macos",
-                              info["platform"].string?.lowercased() != "macos",
-                              info["state"].string.map({ $0.lowercased() == "booted" }) ?? true else { return nil }
-                        return Device(id: id, name: info["name"].string ?? "iOS 模拟器")
-                    }
+                    let devices = listed.compactMap(Device.parse)
                     guard devices.count == 1, let only = devices.first else {
                         connection = devices.isEmpty ? .empty : .choose(devices)
                         return
                     }
                     device = only
+                }
+
+                activeDevice = device
+                if device.kind == .macWindow, let width = device.width, let height = device.height, width > 0, height > 0 {
+                    screenAspect = CGFloat(width) / CGFloat(height)
+                } else {
+                    screenAspect = device.kind == .macWindow ? 16.0 / 10.0 : 360.0 / 760.0
                 }
 
                 // Let the RPC return its ID even after stop. Cancelling the
@@ -207,6 +247,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         if !next.isInteractive { endPicking() }
         if next == .off {
             disconnectStream()
+            permissions = .unknown
             connection = .idle
         }
     }
@@ -238,6 +279,15 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         listTask = nil
         heartbeat?.cancel()
         heartbeat = nil
+        cancelInspections()
+        desktopInputTask?.cancel()
+        desktopInputTask = nil
+        pendingDesktopInput.removeAll()
+        desktopInputError = nil
+        activeDevice = nil
+        pointerMode = .direct
+        cursorPosition = CGPoint(x: 0.5, y: 0.5)
+        resetDesktopViewport()
         for task in snapshotTasks.values { task.cancel() }
         snapshotTasks.removeAll()
         bridge.stop()
@@ -262,6 +312,42 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         if let aspect, aspect != screenAspect, aspect > 0.1, aspect < 10 { screenAspect = aspect }
     }
 
+    func resetDesktopViewport() {
+        zoomScale = 1
+        panOffset = .zero
+    }
+
+    func sendDesktopInput(_ event: [String: JSONValue]) {
+        guard isMacWindow, let stream else { return }
+        let type = event["type"]?.string
+        // Preserve gesture order across RPCs. A newer pointer position supersedes
+        // only an unsent position of the same kind, never a press or release.
+        if (type == "hover" || type == "move"), pendingDesktopInput.last?["type"]?.string == type {
+            pendingDesktopInput[pendingDesktopInput.count - 1] = event
+        } else {
+            guard pendingDesktopInput.count < (type == "end" ? 64 : 63) else {
+                desktopInputError = "操作积压，请稍后重试。"
+                return
+            }
+            pendingDesktopInput.append(event)
+        }
+        guard desktopInputTask == nil else { return }
+        desktopInputTask = Task { [weak self, call] in
+            defer { if !Task.isCancelled { self?.desktopInputTask = nil } }
+            while !Task.isCancelled, let self, !pendingDesktopInput.isEmpty {
+                var input = pendingDesktopInput.removeFirst()
+                input["simulatorID"] = .string(stream.id)
+                input["requestId"] = .string(UUID().uuidString)
+                do {
+                    _ = try await call(stream.client, .simulatorInput, .object(input))
+                    if !Task.isCancelled { desktopInputError = nil }
+                } catch {
+                    if !Task.isCancelled { desktopInputError = "Mac 窗口操作未送达，请重试。" }
+                }
+            }
+        }
+    }
+
     func togglePicking() {
         guard layout.isInteractive, !isSubmitting else { return }
         if pickMode { endPicking() } else { pickMode = true }
@@ -278,7 +364,8 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
     func queueSelection(at point: CGPoint, deviceName: String) -> SimulatorUIAnnotation? {
         guard pickMode, layout.isInteractive, !isSubmitting,
               (0...1).contains(point.x), (0...1).contains(point.y) else { return nil }
-        let annotation = SimulatorUIAnnotation(number: nextNumber, deviceName: deviceName, x: point.x, y: point.y)
+        let annotation = SimulatorUIAnnotation(number: nextNumber, deviceName: deviceName, x: point.x, y: point.y,
+                                               kind: activeDevice?.kind ?? .iosSimulator)
         nextNumber += 1
         queuedAnnotations.append(annotation)
         selection = annotation
@@ -286,6 +373,19 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         selectionTimer = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(950)) } catch { return }
             self?.selection = nil
+        }
+        if isMacWindow, let activeStream = stream {
+            inspectionTasks[annotation.id] = Task { [weak self, call] in
+                defer { self?.inspectionTasks[annotation.id] = nil }
+                guard !Task.isCancelled,
+                      let result = try? await call(activeStream.client, .simulatorInspect, [
+                          "simulatorID": .string(activeStream.id), "x": .number(point.x), "y": .number(point.y)
+                      ]),
+                      !Task.isCancelled, let self,
+                      let index = queuedAnnotations.firstIndex(where: { $0.id == annotation.id }) else { return }
+                queuedAnnotations[index].inspection = LiveScreenInspection.parse(result)
+                if selection?.id == annotation.id { selection = queuedAnnotations[index] }
+            }
         }
         if let webView, !screen.isEmpty {
             let bounds = webView.bounds
@@ -316,12 +416,35 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
     func removeAnnotation(_ id: UUID) {
         guard !isSubmitting else { return }
         queuedAnnotations.removeAll { $0.id == id }
+        inspectionTasks.removeValue(forKey: id)?.cancel()
         snapshotTasks.removeValue(forKey: id)?.cancel()
         snapshotData.removeValue(forKey: id)
         snapshotOrder.removeAll { $0 == id }
         if uploadedSnapshot?.id == id { uploadedSnapshot = nil }
         submissionError = nil
         if selection?.id == id { selection = nil }
+    }
+
+    private func cancelInspections() {
+        for task in inspectionTasks.values { task.cancel() }
+        inspectionTasks.removeAll()
+    }
+
+    private func waitForInspections(until deadline: ContinuousClock.Instant) async {
+        guard !inspectionTasks.isEmpty, .now < deadline else { return }
+        // A task group awaiting task.value would still join a stalled RPC after
+        // cancellation. Signal the submitter independently of the RPC lifetime.
+        let (completion, signal) = AsyncStream<Void>.makeStream()
+        inspectionCompletion = signal
+        let timeout = Task {
+            try? await Task.sleep(until: deadline, tolerance: .zero, clock: .continuous)
+            signal.finish()
+        }
+        defer {
+            timeout.cancel()
+            inspectionCompletion = nil
+        }
+        for await _ in completion {}
     }
 
     private static func snapshot(_ view: WKWebView, rect: CGRect) async -> UIImage? {
@@ -357,12 +480,26 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
                        snapshot: (annotation: SimulatorUIAnnotation, path: String)? = nil) -> String {
         guard !annotations.isEmpty else { return text }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        var lines = [trimmed.isEmpty ? "请检查并优化以下模拟器 UI 区域。" : trimmed, "",
-                     "模拟器 UI 标注（坐标已归一化，原点在画面左上角）"]
+        let source: String
+        let header: String
+        if annotations.allSatisfy({ $0.kind == .iosSimulator }) {
+            source = "模拟器"
+            header = "模拟器 UI 标注（坐标已归一化，原点在画面左上角）"
+        } else if annotations.allSatisfy({ $0.kind == .macWindow }) {
+            source = "Mac 窗口"
+            header = "Mac 窗口 UI 标注（坐标已归一化，原点在窗口左上角）"
+        } else {
+            source = "实时画面"
+            header = "实时画面 UI 标注（坐标已归一化，原点在各自画面左上角）"
+        }
+        var lines = [trimmed.isEmpty ? "请检查并优化以下\(source) UI 区域。" : trimmed, "", header]
         for annotation in annotations {
             let x = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), annotation.x)
             let y = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), annotation.y)
             lines.append("- \(annotation.label) · \(annotation.deviceName) · x=\(x), y=\(y)")
+            if let inspection = annotation.inspection {
+                lines.append(contentsOf: inspection.promptDetailLines().map { "  \($0)" })
+            }
         }
         if let snapshot { lines.append("最新画面（\(snapshot.annotation.label)）：\(snapshot.path)") }
         return lines.joined(separator: "\n")
@@ -395,16 +532,17 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         submissionError = nil
         defer { isSubmitting = false }
 
-        let annotations = queuedAnnotations
+        let deadline = ContinuousClock.now + .milliseconds(1500)
         let client = store.macClient
         let snapshot: (SimulatorUIAnnotation, String)?
-        do { snapshot = try await uploadLatestSnapshot(annotations, store: store, sessionID: sessionID) }
+        do { snapshot = try await uploadLatestSnapshot(queuedAnnotations, store: store, sessionID: sessionID) }
         catch {
             if sessionScope == scope {
                 submissionError = "标注截图上传失败：\(error.localizedDescription)"
             }
             return false
         }
+        await waitForInspections(until: deadline)
         guard sessionScope == scope, store.macClient === client, store.session(sessionID) != nil else {
             if sessionScope == scope {
                 submissionError = "会话连接已更改，请检查草稿后重试。"
@@ -412,7 +550,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
             return false
         }
 
-        let text = Self.prompt(text: message, annotations: annotations, snapshot: snapshot)
+        let text = Self.prompt(text: message, annotations: queuedAnnotations, snapshot: snapshot)
         if shouldQueue(agent: agent, store: store, sessionID: sessionID) {
             guard agent.canQueue(store: store) else {
                 submissionError = "会话暂时无法排队，请稍后重试。"
@@ -442,6 +580,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
     }
 
     private func clearAnnotations() {
+        cancelInspections()
         queuedAnnotations.removeAll()
         for task in snapshotTasks.values { task.cancel() }
         snapshotTasks.removeAll()
@@ -515,6 +654,65 @@ extension SessionSimulatorController {
     var indicator: Color { isLive ? Color(hex: 0x30d158) : .orange }
 }
 
+struct LiveScreenDeviceLabel: View {
+    let device: SessionSimulatorController.Device
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: device.kind == .macWindow ? "macwindow" : "iphone")
+                .font(.title3.weight(.medium))
+                .frame(width: 26)
+                .foregroundStyle(SessionSimulatorController.blue)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(device.name).font(.subheadline.weight(.medium)).foregroundStyle(.primary).lineLimit(2)
+                HStack(spacing: 6) {
+                    if let width = device.width, let height = device.height, width > 0, height > 0 {
+                        Text(verbatim: "\(width)×\(height)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    if device.supportsCDP {
+                        Text("CDP").font(.caption2.weight(.semibold))
+                            .foregroundStyle(SessionSimulatorController.blue)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(SessionSimulatorController.blue.opacity(0.15), in: Capsule())
+                    }
+                }
+            }.multilineTextAlignment(.leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
+/// The video rectangle excludes WebKit letterboxing and stays uncut while
+/// zoomed. Picking, the annotation pin and the trackpad all use this rectangle.
+private struct SimulatorViewport {
+    let scale: CGFloat
+    let offset: CGSize
+    let video: CGRect
+
+    init(size: CGSize, screen: CGRect, zoom: CGFloat, pan: CGSize,
+         pinch: MagnifyGesture.Value? = nil, drag: CGSize = .zero) {
+        scale = min(4, max(1, zoom * (pinch?.magnification ?? 1)))
+        let ratio = scale / max(1, zoom)
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let anchor = pinch?.startLocation ?? center
+        let rect = CGRect(x: center.x + (screen.minX * size.width - center.x) * scale,
+                          y: center.y + (screen.minY * size.height - center.y) * scale,
+                          width: screen.width * size.width * scale, height: screen.height * size.height * scale)
+        // Keep the point under the pinch stationary and never pan past a video edge.
+        let dx = pan.width * ratio + (anchor.x - center.x) * (1 - ratio) + drag.width
+        let dy = pan.height * ratio + (anchor.y - center.y) * (1 - ratio) + drag.height
+        offset = CGSize(width: rect.width > size.width ? min(-rect.minX, max(size.width - rect.maxX, dx)) : 0,
+                        height: rect.height > size.height ? min(-rect.minY, max(size.height - rect.maxY, dy)) : 0)
+        video = rect.offsetBy(dx: offset.width, dy: offset.height)
+    }
+
+    func normalized(_ point: CGPoint) -> CGPoint? {
+        guard !video.isEmpty, video.contains(point) else { return nil }
+        return CGPoint(x: (point.x - video.minX) / video.width, y: (point.y - video.minY) / video.height)
+    }
+}
+
 /// The single WebKit view lives here. Layout changes move and scale it without
 /// replacing the view, loading the page again, or reopening either connection.
 struct SessionSimulatorOverlay: View {
@@ -531,8 +729,12 @@ struct SessionSimulatorOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.36, dampingFraction: 0.85)))
     private var dragging = CGSize.zero
+    @GestureState private var pinch: MagnifyGesture.Value?
+    @GestureState private var pan = CGSize.zero
     @State private var expandedBarHeight: CGFloat = 52
-    private let pipSize = SessionSimulatorController.pipSize
+    private var pipSize: CGSize {
+        simulator.isMacWindow ? fitted(in: CGSize(width: 180, height: 160)) : SessionSimulatorController.pipSize
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -558,7 +760,7 @@ struct SessionSimulatorOverlay: View {
                     if simulator.url == nil {
                         Button { simulator.setLayout(.expanded) } label: {
                             if simulator.connection == .loading { ProgressView().tint(.white) }
-                            else { Label("查看模拟器", systemImage: "iphone") }
+                            else { Label("查看实时画面", systemImage: "macwindow.on.rectangle") }
                         }.buttonStyle(.plain).foregroundStyle(.white)
                             .position(x: frame.midX, y: frame.midY)
                     }
@@ -634,12 +836,19 @@ struct SessionSimulatorOverlay: View {
 
     private func stream(_ url: URL, in frame: CGRect) -> some View {
         let interactive = simulator.layout.isInteractive
-        let radius: CGFloat = simulator.layout == .expanded ? 36 : simulator.layout == .split ? 26 : 22
+        let desktop = interactive && simulator.isMacWindow
+        let trackpad = desktop && !simulator.pickMode && simulator.pointerMode == .trackpad
+        let canPan = desktop && !trackpad && simulator.zoomScale > 1.02
+        let phoneRadius: CGFloat = simulator.layout == .expanded ? 36 : simulator.layout == .split ? 26 : 22
+        let radius: CGFloat = simulator.isMacWindow ? 16 : phoneRadius
         let shape = RoundedRectangle(cornerRadius: radius)
         let webSize = simulator.stashedSide == nil
             ? CGSize(width: max(1, frame.width), height: max(1, frame.height))
             : pipSize
         let webScale = simulator.stashedSide == nil ? 1.0 : min(frame.width / webSize.width, frame.height / webSize.height)
+        let viewport = SimulatorViewport(size: frame.size, screen: simulator.screen,
+                                         zoom: desktop ? simulator.zoomScale : 1, pan: desktop ? simulator.panOffset : .zero,
+                                         pinch: desktop ? pinch : nil, drag: canPan && pinch == nil ? pan : .zero)
         return ZStack {
             LocalPreviewWebView(url: url, cookie: simulator.cookie, onWebView: { view in
                 if simulator.url == url { simulator.setSnapshotView(view) }
@@ -651,50 +860,96 @@ struct SessionSimulatorOverlay: View {
                 }
             })
                 .frame(width: webSize.width, height: webSize.height)
-                .scaleEffect(webScale)
-                .allowsHitTesting(interactive && !simulator.pickMode)
+                .scaleEffect(webScale * viewport.scale)
+                .offset(viewport.offset)
+                .allowsHitTesting(interactive && !simulator.pickMode && !trackpad && !canPan && pinch == nil)
 
-            if interactive, simulator.pickMode, simulator.isLive, case .streaming(let device) = simulator.connection {
-                let pickRect = CGRect(x: simulator.screen.minX * frame.width,
-                                      y: simulator.screen.minY * frame.height,
-                                      width: simulator.screen.width * frame.width,
-                                      height: simulator.screen.height * frame.height)
-                Rectangle().fill(.clear)
-                    .contentShape(Rectangle())
-                    .frame(width: max(1, pickRect.width), height: max(1, pickRect.height))
-                    .position(x: pickRect.midX, y: pickRect.midY)
-                    .gesture(SpatialTapGesture().onEnded { value in
-                        guard pickRect.width > 0, pickRect.height > 0 else { return }
-                        simulator.queueSelection(at: CGPoint(x: value.location.x / pickRect.width, y: value.location.y / pickRect.height),
-                                                 deviceName: device.name)
-                    })
-                    .overlay {
-                        RoundedRectangle(cornerRadius: radius)
-                            .strokeBorder(SessionSimulatorController.blue.opacity(0.55),
-                                          style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+            if interactive, simulator.isLive {
+                if simulator.pickMode {
+                    shape.strokeBorder(SessionSimulatorController.blue.opacity(0.55),
+                                       style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                        .allowsHitTesting(false)
+                    if let pin = simulator.selection {
+                        Circle().fill(SessionSimulatorController.blue.opacity(0.22))
+                            .overlay { Circle().strokeBorder(SessionSimulatorController.blue, lineWidth: 2) }
+                            .frame(width: 24, height: 24)
+                            .position(x: viewport.video.minX + viewport.video.width * pin.x,
+                                      y: viewport.video.minY + viewport.video.height * pin.y)
                             .allowsHitTesting(false)
-                        if let pin = simulator.selection {
-                            Circle().fill(SessionSimulatorController.blue.opacity(0.22))
-                                .overlay { Circle().strokeBorder(SessionSimulatorController.blue, lineWidth: 2) }
-                                .frame(width: 24, height: 24)
-                                .position(x: pickRect.width * pin.x, y: pickRect.height * pin.y)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
+                            .accessibilityHidden(true)
                     }
+                } else if trackpad {
+                    desktopTrackpad(in: viewport.video, size: frame.size)
+                }
             }
         }
         .frame(width: frame.width, height: frame.height)
         .background(Color(hex: 0x141519))
         .clipShape(shape)
         .contentShape(shape)
+        .simultaneousGesture(SpatialTapGesture().onEnded { value in
+            guard let point = viewport.normalized(value.location), let device = simulator.activeDevice else { return }
+            if simulator.pickMode {
+                simulator.queueSelection(at: point, deviceName: device.name)
+            } else {
+                simulator.cursorPosition = point
+                // At 1x WebKit handles direct touches. Once zoomed the same drag
+                // pans locally, so forward only confirmed taps to the Mac.
+                if canPan { sendPointer("tap") }
+            }
+        }, isEnabled: interactive && simulator.isLive && (simulator.pickMode || (desktop && !trackpad)))
+        .simultaneousGesture(zoomGesture(in: frame.size), isEnabled: desktop && simulator.isLive)
+        .simultaneousGesture(panGesture(in: frame.size), isEnabled: canPan && pinch == nil)
         .overlay { shape.strokeBorder(.white.opacity(0.22), lineWidth: 1.5).allowsHitTesting(false) }
         .shadow(color: .black.opacity(0.43), radius: interactive ? 16 : 12, y: 7)
         .allowsHitTesting(interactive)
     }
 
+    private func zoomGesture(in size: CGSize) -> some Gesture {
+        MagnifyGesture()
+            .updating($pinch) { value, state, _ in state = value }
+            .onEnded { value in
+                let viewport = SimulatorViewport(size: size, screen: simulator.screen, zoom: simulator.zoomScale,
+                                                 pan: simulator.panOffset, pinch: value)
+                if viewport.scale <= 1.02 {
+                    simulator.resetDesktopViewport()
+                } else {
+                    simulator.zoomScale = viewport.scale
+                    simulator.panOffset = viewport.offset
+                }
+            }
+    }
+
+    private func panGesture(in size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 6)
+            .updating($pan) { value, state, _ in state = value.translation }
+            .onEnded { value in
+                simulator.panOffset = SimulatorViewport(size: size, screen: simulator.screen, zoom: simulator.zoomScale,
+                                                        pan: simulator.panOffset, drag: value.translation).offset
+            }
+    }
+
+    private func desktopTrackpad(in video: CGRect, size: CGSize) -> some View {
+        @Bindable var simulator = simulator
+        return LiveScreenTrackpadOverlay(cursorPosition: $simulator.cursorPosition, isEnabled: true,
+                                         onInput: simulator.sendDesktopInput)
+            .frame(width: video.width, height: video.height)
+            .position(x: video.midX, y: video.midY)
+            .onChange(of: simulator.cursorPosition, initial: true) { _, point in
+                // A one-finger trackpad drag moves the pointer, not the viewport.
+                // Follow the cursor only when it would otherwise leave the crop.
+                guard simulator.zoomScale > 1.02, pinch == nil else { return }
+                let x = video.minX + point.x * video.width
+                let y = video.minY + point.y * video.height
+                let delta = CGSize(width: min(size.width - 8, max(8, x)) - x, height: min(size.height - 8, max(8, y)) - y)
+                simulator.panOffset = SimulatorViewport(size: size, screen: simulator.screen, zoom: simulator.zoomScale,
+                                                        pan: simulator.panOffset, drag: delta).offset
+            }
+    }
+
     private func pipChrome(in size: CGSize, frame: CGRect) -> some View {
-        RoundedRectangle(cornerRadius: 22)
+        let radius: CGFloat = simulator.isMacWindow ? 16 : 22
+        return RoundedRectangle(cornerRadius: radius)
             .fill(simulator.url == nil ? Color(hex: 0x141519) : .clear)
             .frame(width: frame.width, height: frame.height)
             .overlay(alignment: .topLeading) {
@@ -702,13 +957,13 @@ struct SessionSimulatorOverlay: View {
                     .background(.black.opacity(0.42), in: Circle().inset(by: -2.5))
                     .padding(8)
             }
-            .contentShape(.rect(cornerRadius: 22))
+            .contentShape(.rect(cornerRadius: radius))
             .gesture(DragGesture(minimumDistance: 6, coordinateSpace: .global)
                 .updating($dragging) { value, state, _ in state = value.translation }
                 .onEnded { value in finishDrag(value.translation, in: size) })
             .onTapGesture { simulator.setLayout(.expanded) }
             .accessibilityAddTraits(.isButton)
-            .accessibilityLabel("放大模拟器")
+            .accessibilityLabel("放大实时画面")
             .accessibilityAction { simulator.setLayout(.expanded) }
             .accessibilityAction(named: Text("贴左边隐藏")) { simulator.setLayout(.stashed(.left)) }
             .accessibilityAction(named: Text("贴右边隐藏")) { simulator.setLayout(.stashed(.right)) }
@@ -748,7 +1003,7 @@ struct SessionSimulatorOverlay: View {
             .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("恢复悬浮模拟器")
+        .accessibilityLabel("恢复悬浮实时画面")
         .position(x: left ? 12 : size.width - 12, y: tabY(in: size))
     }
 
@@ -758,7 +1013,7 @@ struct SessionSimulatorOverlay: View {
                 HStack(spacing: 6) {
                     Circle().fill(simulator.bridgeWarning != nil ? .red : simulator.indicator).frame(width: 6, height: 6)
                     Text(simulator.bridgeWarning ?? (simulator.pickMode ? "点选画面中的区域加入草稿" :
-                            simulator.isLive ? "\(device.name) · 30fps" : "\(device.name) · 正在连接"))
+                            simulator.isLive ? device.name : "\(device.name) · 正在连接"))
                         .font(.caption2.weight(.medium)).lineLimit(1)
                 }.foregroundStyle(.white.opacity(0.65)).frame(height: 27)
             }
@@ -779,38 +1034,63 @@ struct SessionSimulatorOverlay: View {
     @ViewBuilder private var connectionState: some View {
         switch simulator.connection {
         case .loading:
-            ProgressView("正在连接模拟器…").tint(.white).font(.footnote)
+            ProgressView("正在连接实时画面…").tint(.white).font(.footnote)
         case .choose(let devices):
-            VStack(alignment: .leading, spacing: 10) {
-                Text("选择模拟器").font(.headline)
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("选择实时画面").font(.headline)
+                    Spacer()
+                    Button("刷新", systemImage: "arrow.clockwise") { simulator.refresh(store: store) }.font(.footnote)
+                }
                 ScrollView {
-                    VStack(spacing: 4) {
-                        ForEach(devices) { device in
-                            Button { simulator.open(device, store: store) } label: {
-                                HStack {
-                                    Image(systemName: "iphone")
-                                    Text(device.name)
-                                    Spacer()
-                                    Image(systemName: "chevron.right").font(.caption2)
-                                }.font(.subheadline).padding(12).background(.white.opacity(0.08), in: .rect(cornerRadius: 10))
-                            }.buttonStyle(.plain)
-                        }
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        Text("iOS 模拟器").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                        deviceRows(devices.filter { $0.kind == .iosSimulator })
+                        Text("Mac 应用窗口").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                            .padding(.top, 10)
+                        permissionsBanner
+                        deviceRows(devices.filter { $0.kind == .macWindow })
                     }
-                }.defaultScrollAnchor(.top).frame(maxHeight: 200)
-                Button("刷新", systemImage: "arrow.clockwise") { simulator.refresh(store: store) }.font(.footnote)
-            }.frame(maxWidth: 300).padding(.horizontal, 22)
+                }.frame(maxHeight: 420)
+            }
+            .frame(maxWidth: 420).padding(.horizontal, 22)
+            .environment(\.colorScheme, .dark)
         case .empty:
-            unavailable("没有已启动的模拟器", detail: "在 Mac 上启动 iOS 模拟器，然后刷新。")
+            permissionsBanner
+            unavailable("暂无可用画面", detail: "在 Mac 上启动 iOS 模拟器或打开应用窗口，然后刷新。")
         case .failed(let error):
-            unavailable("无法连接模拟器", detail: error)
+            permissionsBanner
+            unavailable("无法连接实时画面", detail: error)
         case .idle, .streaming:
             ProgressView().tint(.white)
         }
     }
 
+    @ViewBuilder private var permissionsBanner: some View {
+        if !simulator.permissions.screenRecording || !simulator.permissions.accessibility {
+            LiveScreenPermissionsBanner(permissions: simulator.permissions)
+                .environment(\.moshiPalette, Palette(dark: true))
+                .environment(\.colorScheme, .dark)
+        }
+    }
+
+    @ViewBuilder private func deviceRows(_ devices: [SessionSimulatorController.Device]) -> some View {
+        if devices.isEmpty {
+            Text("暂无可用画面").font(.caption).foregroundStyle(.secondary)
+        }
+        ForEach(devices) { device in
+            Button { simulator.open(device, store: store) } label: {
+                HStack {
+                    LiveScreenDeviceLabel(device: device)
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                }.padding(12).background(.white.opacity(0.08), in: .rect(cornerRadius: 12))
+            }.buttonStyle(.plain)
+        }
+    }
+
     private func unavailable(_ title: String, detail: String) -> some View {
         ContentUnavailableView {
-            Label(title, systemImage: "iphone.slash")
+            Label(title, systemImage: "macwindow.on.rectangle")
         } description: {
             Text(detail).foregroundStyle(.white.opacity(0.65))
         } actions: {
@@ -819,10 +1099,41 @@ struct SessionSimulatorOverlay: View {
         }.tint(SessionSimulatorController.blue)
     }
 
+    private func sendPointer(_ type: String, dx: Double = 0, dy: Double = 0) {
+        let point = simulator.cursorPosition
+        var event: [String: JSONValue] = ["type": .string(type), "x": .number(point.x), "y": .number(point.y)]
+        if type == "scroll" {
+            event["dx"] = .number(dx)
+            event["dy"] = .number(dy)
+        }
+        simulator.sendDesktopInput(event)
+    }
+
+    private var desktopKeyBar: some View {
+        @Bindable var simulator = simulator
+        return LiveScreenDesktopKeyBar(
+            pointerMode: $simulator.pointerMode, zoomScale: $simulator.zoomScale,
+            onResetZoom: simulator.resetDesktopViewport,
+            onSendText: { simulator.sendDesktopInput(["type": "text", "text": .string($0)]) },
+            onSendKey: { key, modifiers in
+                simulator.sendDesktopInput(["type": "key", "key": .string(key), "modifiers": .array(modifiers.map(JSONValue.string))])
+            },
+            onRightClick: { sendPointer("rightClick") },
+            onScroll: { sendPointer("scroll", dx: $0, dy: $1) }
+        )
+    }
+
     private var expandedComposer: some View {
         let enabled = chatAvailable && simulator.canSubmit(draft.wrappedValue, hasAttachments: !attachments.isEmpty,
                                                            agent: agent, store: store, sessionID: sessionID)
         return VStack(alignment: .leading, spacing: 5) {
+            if simulator.isMacWindow && simulator.isLive {
+                permissionsBanner
+                desktopKeyBar
+                if let error = simulator.desktopInputError {
+                    Text(error).font(.caption).foregroundStyle(Color(hex: 0xff6961))
+                }
+            }
             if chatAvailable, !simulator.queuedAnnotations.isEmpty {
                 SimulatorAnnotationChips(simulator: simulator, dark: true)
             }
@@ -861,7 +1172,7 @@ struct SessionSimulatorOverlay: View {
                         SimulatorIconButton(icon: "rectangle.split.1x2", label: "上下分屏") { simulator.setLayout(.split) }
                     }
                     SimulatorIconButton(icon: "arrow.down.right.and.arrow.up.left", label: "缩成小窗") { simulator.setLayout(.pip) }
-                    SimulatorIconButton(icon: "xmark", label: "关闭模拟器") { simulator.stop() }
+                    SimulatorIconButton(icon: "xmark", label: "关闭实时画面") { simulator.stop() }
                 }
                 .padding(.leading, 4)
                 .overlay(alignment: .leading) {
@@ -895,9 +1206,9 @@ struct SessionSimulatorSplitPane: View {
         Color(hex: 0x0d0e12)
             .overlay(alignment: .bottomTrailing) {
                 VStack(spacing: 6) {
-                    SimulatorIconButton(icon: "arrow.up.left.and.arrow.down.right", label: "放大模拟器") { simulator.setLayout(.expanded) }
+                    SimulatorIconButton(icon: "arrow.up.left.and.arrow.down.right", label: "放大实时画面") { simulator.setLayout(.expanded) }
                     SimulatorIconButton(icon: "arrow.down.right.and.arrow.up.left", label: "缩成小窗") { simulator.setLayout(.pip) }
-                    SimulatorIconButton(icon: "xmark", label: "关闭模拟器") { simulator.stop() }
+                    SimulatorIconButton(icon: "xmark", label: "关闭实时画面") { simulator.stop() }
                 }.padding(.trailing, 12).padding(.bottom, 10)
             }
     }
@@ -934,6 +1245,9 @@ struct SimulatorAnnotationChips: View {
                         HStack(spacing: 5) {
                             Image(systemName: "viewfinder")
                             Text(annotation.label)
+                            if let summary = annotation.inspection?.shortSummary {
+                                Text("· \(summary)").font(.caption2).opacity(0.8).lineLimit(1)
+                            }
                             Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).opacity(0.7)
                         }
                         .font(.caption2.monospaced().weight(.semibold))
@@ -941,7 +1255,7 @@ struct SimulatorAnnotationChips: View {
                         .padding(.horizontal, 9).frame(minHeight: 26)
                         .background(SessionSimulatorController.blue.opacity(dark ? 0.24 : 0.12), in: Capsule())
                     }.buttonStyle(.plain)
-                        .accessibilityLabel("移除\(annotation.label)")
+                        .accessibilityLabel("移除\(annotation.label)" + (annotation.inspection?.shortSummary.map { "，\($0)" } ?? ""))
                 }
             }
         }.scrollIndicators(.hidden).disabled(simulator.isSubmitting)

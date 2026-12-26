@@ -1,13 +1,48 @@
 import AVFoundation
 import AVKit
+import CoreImage
 import MoshiCore
 import SwiftUI
 import Synchronization
 import UIKit
+import VideoToolbox
+
+private extension CGPoint {
+    var normalizedVideoPoint: CGPoint {
+        CGPoint(x: min(1, max(0, x)), y: min(1, max(0, y)))
+    }
+}
 
 @Observable @MainActor
 final class NativeSimulatorPlayer: NSObject {
     let displayLayer = AVSampleBufferDisplayLayer()
+    let isDesktopMode: Bool
+    private(set) var videoAspect: CGFloat = 360.0 / 760.0
+    var pointerMode: LiveScreenPointerMode = .direct {
+        didSet {
+            if isDesktopMode { surface.pointerMode = pointerMode }
+        }
+    }
+    private var scale: CGFloat = 1.0
+    private var offset: CGSize = .zero
+    private var cursor = CGPoint(x: 0.5, y: 0.5)
+    var zoomScale: CGFloat {
+        get { scale }
+        set { setViewport(scale: newValue, offset: offset) }
+    }
+    var panOffset: CGSize {
+        get { offset }
+        set { setViewport(scale: scale, offset: newValue) }
+    }
+    var cursorPosition: CGPoint {
+        get { cursor }
+        set {
+            let point = newValue.normalizedVideoPoint
+            guard point != cursor else { return }
+            cursor = point
+            if isDesktopMode, pointerMode == .trackpad { surface.setNeedsLayout() }
+        }
+    }
     private(set) var inputError: String?
     private(set) var hasFrame = false
     private(set) var isPiPActive = false
@@ -35,10 +70,12 @@ final class NativeSimulatorPlayer: NSObject {
     @ObservationIgnored private weak var inlineHost: UIView?
     @ObservationIgnored private weak var parkingHost: UIView?
     @ObservationIgnored private lazy var surface: NativeSimulatorPlayerView.Surface = {
-        let view = NativeSimulatorPlayerView.Surface(displayLayer: displayLayer)
+        let view = NativeSimulatorPlayerView.Surface(displayLayer: displayLayer, desktopPlayer: isDesktopMode ? self : nil)
         view.onInput = { [weak self] event in self?.sendInput(event) ?? false }
         return view
     }()
+    @ObservationIgnored private lazy var snapshotContext = CIContext(options: [.cacheIntermediates: false])
+    @ObservationIgnored private var latestDesktopFrame: CVPixelBuffer?
 
     private struct PiPPlaybackState {
         var controller: ObjectIdentifier?
@@ -53,12 +90,54 @@ final class NativeSimulatorPlayer: NSObject {
     private struct RenderSample: @unchecked Sendable {
         let buffer: CMSampleBuffer
     }
+
+    // Decode desktop frames once on the stream task. The display layer and pick mode
+    // share the pixel buffer, so taking a snapshot never pauses the playback clock.
+    private final class DesktopDecoder {
+        let format: CMVideoFormatDescription
+        private let session: VTDecompressionSession
+
+        init?(format: CMVideoFormatDescription) {
+            var decoder: VTDecompressionSession?
+            guard VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: format,
+                                                decoderSpecification: nil, imageBufferAttributes: nil,
+                                                outputCallback: nil, decompressionSessionOut: &decoder) == noErr,
+                  let decoder else { return nil }
+            self.format = format
+            session = decoder
+        }
+
+        deinit { VTDecompressionSessionInvalidate(session) }
+
+        func decode(_ sample: CMSampleBuffer) throws -> RenderSample {
+            // The Mac encoder disables frame reordering. With both async and temporal
+            // processing off, VideoToolbox completes this callback before returning.
+            let output = Mutex<RenderSample?>(nil)
+            let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) {
+                status, _, image, pts, duration in
+                guard status == noErr, let image else { return }
+                var format: CMVideoFormatDescription?
+                var frame: CMSampleBuffer?
+                var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
+                guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: image,
+                                                                   formatDescriptionOut: &format) == noErr, let format,
+                      CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: image,
+                                                               formatDescription: format, sampleTiming: &timing,
+                                                               sampleBufferOut: &frame) == noErr, let frame else { return }
+                output.withLock { $0 = RenderSample(buffer: frame) }
+            }
+            guard status == noErr, let frame = output.withLock({ $0 }) else { throw MacError.invalidResponse }
+            return frame
+        }
+    }
+
     // AVKit's synchronous playback queries can read this without entering the main actor.
     private nonisolated let playback = Mutex(PiPPlaybackState())
 
-    init(client: MacClient, simulatorID: String) {
+    init(client: MacClient, simulatorID: String, isDesktopMode: Bool = false) {
         self.client = client
         self.simulatorID = simulatorID
+        self.isDesktopMode = isDesktopMode
         super.init()
         displayLayer.videoGravity = .resizeAspect
     }
@@ -96,7 +175,7 @@ final class NativeSimulatorPlayer: NSObject {
                 }
             }
         }
-        videoTask = Task.detached(priority: .userInitiated) { [weak self, client, simulatorID] in
+        videoTask = Task.detached(priority: .userInitiated) { [weak self, client, simulatorID, isDesktopMode] in
             do {
                 let stream = try await client.openSimulatorStream(simulatorID: simulatorID, codec: "h264")
                 defer { stream.cancel() }
@@ -106,6 +185,7 @@ final class NativeSimulatorPlayer: NSObject {
                 }
                 var parser = AVCCRecordParser()
                 var builder = AVCCSampleBufferBuilder()
+                var desktopDecoder: DesktopDecoder?
                 var previousRevision: Int?
                 var consecutiveErrors = 0
                 var enqueuedSample = false
@@ -132,10 +212,16 @@ final class NativeSimulatorPlayer: NSObject {
                             if record.isConfig {
                                 await self.applyConfiguration(record)
                             } else if let sample {
-                                enqueuedSample = try await self.enqueue(RenderSample(buffer: sample), revision: revision)
+                                if isDesktopMode, record.isKeyframe, let format = builder.formatDescription,
+                                   desktopDecoder?.format !== format {
+                                    desktopDecoder = DesktopDecoder(format: format)
+                                }
+                                let frame = try desktopDecoder?.decode(sample) ?? RenderSample(buffer: sample)
+                                enqueuedSample = try await self.enqueue(frame, revision: revision)
                             }
                         } catch {
                             enqueuedSample = false
+                            desktopDecoder = nil
                             builder.reset()
                             await self.flushDecoder()
                             consecutiveErrors += 1
@@ -171,6 +257,7 @@ final class NativeSimulatorPlayer: NSObject {
         displayLayer.controlTimebase = nil
         needsFlush = false
         hasFrame = false
+        latestDesktopFrame = nil
         surface.videoSize = .zero
     }
 
@@ -229,15 +316,66 @@ final class NativeSimulatorPlayer: NSObject {
         }
     }
 
+    fileprivate func setViewport(scale: CGFloat, offset: CGSize) {
+        let zoom = min(4, max(1, scale))
+        let pan = isDesktopMode ? surface.clampedOffset(offset, scale: zoom) : .zero
+        if self.scale != zoom { self.scale = zoom }
+        if self.offset != pan { self.offset = pan }
+        if isDesktopMode { surface.setNeedsLayout() }
+    }
+
+    func resetZoom() {
+        setViewport(scale: 1, offset: .zero)
+    }
+
+    func sendText(_ text: String) {
+        sendInput(["type": .string("text"), "text": .string(text)])
+    }
+
+    func sendKey(_ key: String, modifiers: [String] = []) {
+        sendInput(["type": .string("key"), "key": .string(key), "modifiers": .array(modifiers.map(JSONValue.string))])
+    }
+
+    func sendRightClick(at point: CGPoint? = nil) {
+        let position = (point ?? cursorPosition).normalizedVideoPoint
+        sendInput(["type": .string("rightClick"), "x": .number(Double(position.x)), "y": .number(Double(position.y))])
+    }
+
+    func sendScroll(at point: CGPoint? = nil, dx: Double, dy: Double) {
+        let position = (point ?? cursorPosition).normalizedVideoPoint
+        sendInput(["type": .string("scroll"), "x": .number(Double(position.x)), "y": .number(Double(position.y)),
+                   "dx": .number(dx), "dy": .number(dy)])
+    }
+
+    func captureCurrentFrameImage() -> UIImage? {
+        guard hasFrame else { return nil }
+        // Capture the full decoded window, independent of inline zoom, letterboxing and the local cursor.
+        if let buffer = latestDesktopFrame {
+            let image = CIImage(cvPixelBuffer: buffer)
+            if let frame = snapshotContext.createCGImage(image, from: image.extent) {
+                return UIImage(cgImage: frame)
+            }
+        }
+        return surface.snapshot()
+    }
+
     @discardableResult func sendInput(_ event: [String: JSONValue]) -> Bool {
         guard videoTask != nil else { return false }
-        if event["type"]?.string == "move", pendingInput.last?["type"]?.string == "move" {
+        let type = event["type"]?.string
+        if (type == "move" || type == "hover"), pendingInput.last?["type"]?.string == type {
             pendingInput[pendingInput.count - 1] = event
+        } else if type == "scroll", let last = pendingInput.last, last["type"]?.string == type,
+                  last["x"] == event["x"], last["y"] == event["y"] {
+            // Accumulate motion at the same target while a slower input request is in flight.
+            for axis in ["dx", "dy"] {
+                let delta = (last[axis]?.number ?? 0) + (event[axis]?.number ?? 0)
+                pendingInput[pendingInput.count - 1][axis] = .number(delta)
+            }
         } else {
             // Leave one slot for the end of an already queued gesture.
-            let limit = event["type"]?.string == "end" ? 64 : 63
+            let limit = type == "end" ? 64 : 63
             guard pendingInput.count < limit else {
-                inputError = "模拟器操作积压，请稍后重试。"
+                inputError = isDesktopMode ? "Mac 窗口操作积压，请稍后重试。" : "模拟器操作积压，请稍后重试。"
                 return false
             }
             pendingInput.append(event)
@@ -252,7 +390,7 @@ final class NativeSimulatorPlayer: NSObject {
                         "requestId": .string(UUID().uuidString), "events": .array(events)])
                     if !Task.isCancelled { inputError = nil }
                 } catch {
-                    if !Task.isCancelled { inputError = "模拟器操作未送达。" }
+                    if !Task.isCancelled { inputError = isDesktopMode ? "Mac 窗口操作未送达。" : "模拟器操作未送达。" }
                 }
             }
             if !Task.isCancelled { self?.inputTask = nil }
@@ -264,7 +402,12 @@ final class NativeSimulatorPlayer: NSObject {
         guard !Task.isCancelled else { return }
         // A repeated avcC also signals recovery after a Mac-side drop.
         flushDecoder()
-        surface.videoSize = CGSize(width: CGFloat(record.width), height: CGFloat(record.height))
+        if record.width > 0, record.height > 0 {
+            videoAspect = CGFloat(record.width) / CGFloat(record.height)
+        }
+        let size = CGSize(width: CGFloat(record.width), height: CGFloat(record.height))
+        if surface.videoSize != size { latestDesktopFrame = nil }
+        surface.videoSize = size
     }
 
     private func enqueue(_ sample: RenderSample, revision: Int) throws -> Bool {
@@ -272,7 +415,9 @@ final class NativeSimulatorPlayer: NSObject {
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.requiresFlushToResumeDecoding || renderer.status == .failed { throw MacError.invalidResponse }
         guard renderer.isReadyForMoreMediaData else {
-            // A dropped frame invalidates subsequent deltas until the next IDR.
+            // A decoded frame can be skipped without breaking the H.264 reference chain.
+            if isDesktopMode, CMSampleBufferGetImageBuffer(sample.buffer) != nil { return false }
+            // Dropping a compressed frame invalidates subsequent deltas until the next IDR.
             playback.withLock { $0.decodeRevision += 1 }
             needsFlush = true
             return false
@@ -283,6 +428,7 @@ final class NativeSimulatorPlayer: NSObject {
             needsFlush = false
         }
         renderer.enqueue(sample.buffer)
+        if isDesktopMode { latestDesktopFrame = CMSampleBufferGetImageBuffer(sample.buffer) }
         if !hasFrame {
             hasFrame = true
             playback.withLock { $0.hasFrame = true }
@@ -301,7 +447,7 @@ final class NativeSimulatorPlayer: NSObject {
 
     private func reportStreamFailure() {
         guard !Task.isCancelled else { return }
-        onFatalError?("模拟器画面已断开，请重新打开预览。")
+        onFatalError?(isDesktopMode ? "Mac 窗口画面已断开，请重新打开预览。" : "模拟器画面已断开，请重新打开预览。")
     }
 
     private func setPaused(_ value: Bool) {
@@ -471,33 +617,123 @@ struct NativeSimulatorPlayerView: UIViewRepresentable {
         var isInline = true
     }
 
-    final class Surface: UIView {
+    final class Surface: UIView, UIGestureRecognizerDelegate {
         let displayLayer: AVSampleBufferDisplayLayer
-        var videoSize = CGSize.zero
         var onInput: (([String: JSONValue]) -> Bool)?
+        private weak var player: NativeSimulatorPlayer?
+        private let isDesktopMode: Bool
+        var videoSize = CGSize.zero {
+            didSet { if isDesktopMode, videoSize != oldValue { setNeedsLayout() } }
+        }
         private weak var touch: UITouch?
 
-        init(displayLayer: AVSampleBufferDisplayLayer) {
+        var pointerMode: LiveScreenPointerMode = .direct {
+            didSet {
+                guard pointerMode != oldValue else { return }
+                endDrag()
+                // Drop pending taps and translations from the previous mode.
+                for gesture in gestureRecognizers ?? [] where gesture.isEnabled {
+                    gesture.isEnabled = false
+                    gesture.isEnabled = true
+                }
+                longPress.isEnabled = pointerMode == .direct
+                twoFingerTap.isEnabled = pointerMode == .trackpad
+                setNeedsLayout()
+            }
+        }
+        private lazy var cursorLayer = CAShapeLayer()
+        private lazy var pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch))
+        private lazy var twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan))
+        private lazy var longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleRightClick))
+        private lazy var twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleRightClick))
+        private var dragPoint: CGPoint?
+        private var scrollPoint: CGPoint?
+        private var lastHoverTime: CFTimeInterval = 0
+
+        init(displayLayer: AVSampleBufferDisplayLayer, desktopPlayer: NativeSimulatorPlayer? = nil) {
             self.displayLayer = displayLayer
+            player = desktopPlayer
+            isDesktopMode = desktopPlayer != nil
             super.init(frame: .zero)
             backgroundColor = .black
-            isMultipleTouchEnabled = false
+            isMultipleTouchEnabled = isDesktopMode
             layer.addSublayer(displayLayer)
+            if isDesktopMode { installDesktopControls() }
         }
 
         required init?(coder: NSCoder) { nil }
 
+        override func willMove(toSuperview newSuperview: UIView?) {
+            if isDesktopMode, newSuperview == nil { endDrag() }
+            super.willMove(toSuperview: newSuperview)
+        }
+
         override func layoutSubviews() {
             super.layoutSubviews()
-            guard displayLayer.frame != bounds else { return }
+            guard isDesktopMode || displayLayer.frame != bounds else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            displayLayer.frame = bounds
-            CATransaction.commit()
+            defer { CATransaction.commit() }
+            guard isDesktopMode, let player else {
+                displayLayer.frame = bounds
+                return
+            }
+            // The PiP parking host is 1x1. Preserve the inline viewport and cursor while parked.
+            let isInline = bounds.width > 1 && bounds.height > 1
+            if isInline, videoSize != .zero {
+                let pan = clampedOffset(player.panOffset, scale: player.zoomScale)
+                if pan != player.panOffset { player.panOffset = pan }
+            }
+            let rect = videoBounds
+            let frame = rect ?? bounds
+            if displayLayer.frame != frame { displayLayer.frame = frame }
+            cursorLayer.isHidden = !isInline || pointerMode != .trackpad || rect == nil
+            if let rect, !cursorLayer.isHidden {
+                let point = visibleCursor(player.cursorPosition, in: rect)
+                if point != player.cursorPosition { player.cursorPosition = point }
+                cursorLayer.contentsScale = traitCollection.displayScale
+                cursorLayer.position = CGPoint(x: rect.minX + point.x * rect.width, y: rect.minY + point.y * rect.height)
+            }
+        }
+
+        private var fittedBounds: CGRect? {
+            guard videoSize.width > 0, videoSize.height > 0, bounds.width > 0, bounds.height > 0 else { return nil }
+            return AVMakeRect(aspectRatio: videoSize, insideRect: bounds)
+        }
+
+        fileprivate func clampedOffset(_ offset: CGSize, scale: CGFloat) -> CGSize {
+            guard scale > 1, let rect = fittedBounds else { return .zero }
+            let x = max(0, (rect.width * scale - bounds.width) / 2)
+            let y = max(0, (rect.height * scale - bounds.height) / 2)
+            return CGSize(width: min(x, max(-x, offset.width)), height: min(y, max(-y, offset.height)))
+        }
+
+        // Rendering, hit-testing and the local cursor share the same uncut video rectangle.
+        private var videoBounds: CGRect? {
+            guard let rect = fittedBounds else { return nil }
+            guard isDesktopMode, let player else { return rect }
+            let extra = (player.zoomScale - 1) / 2
+            let pan = clampedOffset(player.panOffset, scale: player.zoomScale)
+            return rect.insetBy(dx: -rect.width * extra, dy: -rect.height * extra)
+                .offsetBy(dx: pan.width, dy: pan.height)
+        }
+
+        fileprivate func snapshot() -> UIImage? {
+            layoutIfNeeded()
+            guard window != nil, displayLayer.isReadyForDisplay, bounds.width > 1, bounds.height > 1, let rect = videoBounds,
+                  bounds.contains(rect) else { return nil }
+            let hideCursor = isDesktopMode && !cursorLayer.isHidden
+            if hideCursor { cursorLayer.isHidden = true }
+            defer { if hideCursor { cursorLayer.isHidden = false } }
+            var captured = false
+            let image = UIGraphicsImageRenderer(bounds: rect).image { _ in
+                captured = drawHierarchy(in: bounds, afterScreenUpdates: false)
+            }
+            return captured ? image : nil
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-            guard touch == nil, let first = touches.first, let rect = videoBounds,
+            guard !isDesktopMode, touch == nil, let first = touches.first, let rect = videoBounds,
                   rect.contains(first.location(in: self)) else { return }
             if send("begin", first) { touch = first }
         }
@@ -512,17 +748,166 @@ struct NativeSimulatorPlayerView: UIViewRepresentable {
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { touchesEnded(touches, with: event) }
 
-        private var videoBounds: CGRect? {
-            guard videoSize.width > 0, videoSize.height > 0, bounds.width > 0, bounds.height > 0 else { return nil }
-            return AVMakeRect(aspectRatio: videoSize, insideRect: bounds)
-        }
-
         @discardableResult private func send(_ type: String, _ touch: UITouch) -> Bool {
             guard let rect = videoBounds else { return false }
             let point = touch.location(in: self)
             let x = Double(min(1, max(0, (point.x - rect.minX) / rect.width)))
             let y = Double(min(1, max(0, (point.y - rect.minY) / rect.height)))
             return onInput?(["type": .string(type), "x": .number(x), "y": .number(y)]) ?? false
+        }
+
+        // MARK: - Desktop interaction
+
+        private func installDesktopControls() {
+            clipsToBounds = true
+            let circle = CGRect(x: 0, y: 0, width: 18, height: 18)
+            let ring = UIBezierPath(ovalIn: circle)
+            ring.append(UIBezierPath(ovalIn: circle.insetBy(dx: 3, dy: 3)))
+            ring.append(UIBezierPath(ovalIn: circle.insetBy(dx: 7, dy: 7)))
+            cursorLayer.bounds = circle
+            cursorLayer.path = ring.cgPath
+            cursorLayer.fillRule = .evenOdd
+            cursorLayer.fillColor = UIColor.white.cgColor
+            cursorLayer.strokeColor = UIColor.black.cgColor
+            cursorLayer.lineWidth = 1.25
+            cursorLayer.isHidden = true
+            layer.addSublayer(cursorLayer)
+
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+            let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+            doubleTap.numberOfTapsRequired = 2
+            tap.require(toFail: doubleTap)
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePointerPan))
+            pan.maximumNumberOfTouches = 1
+            longPress.minimumPressDuration = 0.45
+            twoFingerTap.numberOfTouchesRequired = 2
+            twoFingerTap.isEnabled = false
+            twoFingerPan.minimumNumberOfTouches = 2
+            twoFingerPan.maximumNumberOfTouches = 2
+            pinch.delegate = self
+            for gesture in [tap, doubleTap, pan, longPress, twoFingerTap, twoFingerPan, pinch] {
+                addGestureRecognizer(gesture)
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            gestureRecognizer === pinch && otherGestureRecognizer === twoFingerPan
+        }
+
+        @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            guard let player, videoBounds != nil, gesture.state == .began || gesture.state == .changed else { return }
+            scrollPoint = nil
+            let scale = min(4, max(1, player.zoomScale * gesture.scale))
+            gesture.scale = 1
+            // Keep the video point under the pinch centroid stationary as the scale changes.
+            let ratio = scale / player.zoomScale
+            let anchor = gesture.location(in: self)
+            let offset = CGSize(width: player.panOffset.width * ratio + (anchor.x - bounds.midX) * (1 - ratio),
+                                height: player.panOffset.height * ratio + (anchor.y - bounds.midY) * (1 - ratio))
+            player.setViewport(scale: scale, offset: offset)
+        }
+
+        @objc private func handleTwoFingerPan(_ gesture: UIPanGestureRecognizer) {
+            guard let player, let rect = videoBounds, gesture.state != .cancelled, gesture.state != .failed else { return }
+            let delta = gesture.translation(in: self)
+            gesture.setTranslation(.zero, in: self)
+            if player.zoomScale > 1.02 {
+                scrollPoint = nil
+                player.panOffset = CGSize(width: player.panOffset.width + delta.x, height: player.panOffset.height + delta.y)
+            } else if pinch.state != .began, pinch.state != .changed {
+                // Keep scrolling the original target even when fingers cross a pane boundary.
+                if gesture.state == .began {
+                    scrollPoint = pointerMode == .trackpad ? player.cursorPosition : normalized(gesture.location(in: self), in: rect)
+                }
+                if let scrollPoint, delta != .zero {
+                    player.sendScroll(at: scrollPoint, dx: Double(delta.x), dy: Double(delta.y))
+                }
+            }
+        }
+
+        private func normalized(_ point: CGPoint, in rect: CGRect) -> CGPoint {
+            CGPoint(x: (point.x - rect.minX) / rect.width, y: (point.y - rect.minY) / rect.height).normalizedVideoPoint
+        }
+
+        // Panning a magnified window can move the old cursor outside the viewport.
+        // Keep the visible indicator and the remote click target at the same point.
+        private func visibleCursor(_ point: CGPoint, in rect: CGRect) -> CGPoint {
+            let lower = normalized(CGPoint(x: bounds.minX, y: bounds.minY), in: rect)
+            let upper = normalized(CGPoint(x: bounds.maxX, y: bounds.maxY), in: rect)
+            return CGPoint(x: min(upper.x, max(lower.x, point.x)), y: min(upper.y, max(lower.y, point.y)))
+        }
+
+        private func clickPosition(_ gesture: UIGestureRecognizer) -> CGPoint? {
+            guard let player, let rect = videoBounds else { return nil }
+            if pointerMode == .trackpad { return player.cursorPosition }
+            let point = gesture.location(in: self)
+            guard rect.contains(point) else { return nil }
+            player.cursorPosition = normalized(point, in: rect)
+            return player.cursorPosition
+        }
+
+        @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard let point = clickPosition(gesture) else { return }
+            if gesture.numberOfTapsRequired == 2 {
+                send("doubleTap", at: point)
+            } else if pointerMode == .trackpad {
+                send("tap", at: point)
+            } else if send("begin", at: point) {
+                send("end", at: point)
+            }
+        }
+
+        @objc private func handleRightClick(_ gesture: UIGestureRecognizer) {
+            if gesture === longPress {
+                guard gesture.state == .began, gesture.numberOfTouches == 1 else { return }
+            }
+            guard let point = clickPosition(gesture) else { return }
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            player?.sendRightClick(at: point)
+        }
+
+        @objc private func handlePointerPan(_ gesture: UIPanGestureRecognizer) {
+            guard let player, let rect = videoBounds, gesture.numberOfTouches <= 1,
+                  gesture.state != .cancelled, gesture.state != .failed else {
+                endDrag()
+                return
+            }
+            let delta = gesture.translation(in: self)
+            if pointerMode == .trackpad {
+                gesture.setTranslation(.zero, in: self)
+                let next = CGPoint(x: player.cursorPosition.x + delta.x / rect.width,
+                                   y: player.cursorPosition.y + delta.y / rect.height)
+                player.cursorPosition = visibleCursor(next, in: rect)
+                let now = CACurrentMediaTime()
+                if now - lastHoverTime >= 1.0 / 30 || gesture.state == .ended {
+                    lastHoverTime = now
+                    send("hover", at: player.cursorPosition)
+                }
+                return
+            }
+
+            // Wait for a drag or a confirmed single tap before sending mouse-down. A pinch,
+            // long press or double tap must never send a stray left click.
+            let point = gesture.location(in: self)
+            if gesture.state == .began {
+                let start = CGPoint(x: point.x - delta.x, y: point.y - delta.y)
+                guard rect.contains(start), send("begin", at: normalized(start, in: rect)) else { return }
+            } else if dragPoint == nil { return }
+            player.cursorPosition = normalized(point, in: rect)
+            dragPoint = player.cursorPosition
+            if gesture.state == .ended { endDrag() }
+            else { send("move", at: player.cursorPosition) }
+        }
+
+        private func endDrag() {
+            guard let dragPoint else { return }
+            send("end", at: dragPoint)
+            self.dragPoint = nil
+        }
+
+        @discardableResult private func send(_ type: String, at point: CGPoint) -> Bool {
+            onInput?(["type": .string(type), "x": .number(Double(point.x)), "y": .number(Double(point.y))]) ?? false
         }
     }
 }

@@ -78,10 +78,7 @@ struct PluginWorkersView: View {
 
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(palette.background)
-        .tint(palette.ink)
+        .eloSettingsListChrome()
         .navigationTitle(lang.t("Plugin Workers", zh: "插件与后台程序"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -201,12 +198,12 @@ struct PluginWorkersView: View {
                 }
             }
             .padding(.vertical, 4)
-            .listRowBackground(palette.card)
+            .listRowBackground(palette.settingsCard)
         }
     }
 
     private func summaryMetric(title: String, value: Int, valueColor: Color, dotColor: Color?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
                 if let dotColor {
                     Circle()
@@ -214,13 +211,13 @@ struct PluginWorkersView: View {
                         .frame(width: 6, height: 6)
                 }
                 Text(title)
-                    .font(.caption2.weight(.medium))
+                    .font(EloTypography.settingsSubtitle)
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
             Text("\(value)")
-                .font(.title3.weight(.semibold).monospacedDigit())
+                .font(EloTypography.settingsMetric)
                 .foregroundStyle(valueColor)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -240,7 +237,7 @@ struct PluginWorkersView: View {
                 .fill(dotColor)
                 .frame(width: 6, height: 6)
             Text(text)
-                .font(.caption2.weight(.medium).monospacedDigit())
+                .font(EloTypography.settingsBadge.monospacedDigit())
                 .foregroundStyle(textColor)
         }
     }
@@ -258,11 +255,11 @@ struct PluginWorkersView: View {
                     } onRestart: {
                         Task { await restartWorker(row.plugin) }
                     }
-                    .listRowBackground(palette.card)
+                    .listRowBackground(palette.settingsCard)
                     .listRowSeparatorTint(palette.line)
                 }
             } header: {
-                ListHeader(title: title, detail: "\(rows.count)")
+                EloSettingsSectionHeader(title, detail: "\(rows.count)")
             }
         }
     }
@@ -271,14 +268,13 @@ struct PluginWorkersView: View {
 
     private func errorBannerSection(_ message: String) -> some View {
         Section {
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.footnote)
+                    .font(EloTypography.settingsValue)
                     .foregroundStyle(palette.bad)
-                    .padding(.top, 1)
 
                 Text(message)
-                    .font(.footnote)
+                    .font(EloTypography.settingsValue)
                     .foregroundStyle(palette.bad)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -290,7 +286,7 @@ struct PluginWorkersView: View {
                     }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.caption2.weight(.semibold))
+                        .font(EloTypography.settingsBadge.weight(.semibold))
                         .foregroundStyle(palette.secondary)
                         .padding(4)
                 }
@@ -301,59 +297,80 @@ struct PluginWorkersView: View {
         }
     }
 
-    private var notPairedSection: some View {
+    /// Compact placeholder card: a light glyph over a title and one line of guidance.
+    private func placeholderSection(symbol: String, title: String, message: String) -> some View {
         Section {
-            ContentUnavailableView(
-                lang.t("Not Connected to Mac", zh: "尚未连接 Mac"),
-                systemImage: "laptopcomputer.slash",
-                description: Text(lang.t(
-                    "Pair and connect ELO on your Mac to manage bundled plugins and background workers.",
-                    zh: "配对并连接 Mac 端 ELO 后，即可管理内置插件开关与后台程序。"
-                ))
-            )
-            .foregroundStyle(palette.ink)
-            .listRowBackground(palette.card)
+            VStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(palette.secondary)
+                    .padding(.bottom, 2)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(EloTypography.settingsTitle)
+                    .tracking(EloTypography.settingsTitleTracking)
+                    .foregroundStyle(palette.ink)
+                    .multilineTextAlignment(.center)
+                Text(message)
+                    .font(EloTypography.settingsValue)
+                    .foregroundStyle(palette.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(1.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 22)
+            .listRowBackground(palette.settingsCard)
         }
     }
 
-    private var upgradeMacSection: some View {
-        Section {
-            ContentUnavailableView(
-                lang.t("Mac Update Required", zh: "需要升级 Mac 端 ELO"),
-                systemImage: "puzzlepiece.extension",
-                description: Text(lang.t(
-                    "Update ELO on your Mac to inspect bundled plugins and restart background workers from iOS.",
-                    zh: "请升级 Mac 端 ELO，以在手机端管理插件启停并重启后台程序。"
-                ))
+    private var notPairedSection: some View {
+        placeholderSection(
+            symbol: "laptopcomputer.slash",
+            title: lang.t("Not Connected to Mac", zh: "尚未连接 Mac"),
+            message: lang.t(
+                "Pair and connect ELO on your Mac to manage bundled plugins and background workers.",
+                zh: "配对并连接 Mac 端 ELO 后，即可管理内置插件开关与后台程序。"
             )
-            .foregroundStyle(palette.ink)
-            .listRowBackground(palette.card)
-        }
+        )
+    }
+
+    private var upgradeMacSection: some View {
+        placeholderSection(
+            symbol: "puzzlepiece.extension",
+            title: lang.t("Mac Update Required", zh: "需要升级 Mac 端 ELO"),
+            message: lang.t(
+                "Update ELO on your Mac to inspect bundled plugins and restart background workers from iOS.",
+                zh: "请升级 Mac 端 ELO，以在手机端管理插件启停并重启后台程序。"
+            )
+        )
     }
 
     private var loadingSection: some View {
         Section {
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 ProgressView()
                     .tint(palette.secondary)
                 Text(lang.t("Loading plugins from Mac…", zh: "正在从 Mac 加载插件与后台程序状态…"))
-                    .font(.subheadline)
+                    .font(EloTypography.settingsValue)
                     .foregroundStyle(palette.secondary)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 28)
-            .listRowBackground(palette.card)
+            .padding(.vertical, 24)
+            .listRowBackground(palette.settingsCard)
         }
     }
 
     private var loadFailedEmptySection: some View {
         Section {
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 Image(systemName: "puzzlepiece.extension")
-                    .font(.system(size: 28, weight: .regular))
+                    .font(.system(size: 26, weight: .light))
                     .foregroundStyle(palette.secondary)
+                    .accessibilityHidden(true)
                 Text(lang.t("Unable to Load Plugins", zh: "未能加载插件状态"))
-                    .font(.subheadline.weight(.semibold))
+                    .font(EloTypography.settingsTitle)
+                    .tracking(EloTypography.settingsTitleTracking)
                     .foregroundStyle(palette.ink)
                 Button {
                     Haptics.tap()
@@ -366,23 +383,19 @@ struct PluginWorkersView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 20)
-            .listRowBackground(palette.card)
+            .listRowBackground(palette.settingsCard)
         }
     }
 
     private var emptyPluginsSection: some View {
-        Section {
-            ContentUnavailableView(
-                lang.t("No Bundled Plugins", zh: "暂无插件"),
-                systemImage: "puzzlepiece.extension",
-                description: Text(lang.t(
-                    "No plugins are currently registered on your paired Mac.",
-                    zh: "当前配对的 Mac 端尚未注册任何插件。"
-                ))
+        placeholderSection(
+            symbol: "puzzlepiece.extension",
+            title: lang.t("No Bundled Plugins", zh: "暂无插件"),
+            message: lang.t(
+                "No plugins are currently registered on your paired Mac.",
+                zh: "当前配对的 Mac 端尚未注册任何插件。"
             )
-            .foregroundStyle(palette.ink)
-            .listRowBackground(palette.card)
-        }
+        )
     }
 
     // MARK: - Floating Toast
@@ -390,10 +403,10 @@ struct PluginWorkersView: View {
     private func toastBanner(_ notice: ToastNotice) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "checkmark.circle.fill")
-                .font(.subheadline.weight(.semibold))
+                .font(EloTypography.settingsRow)
                 .foregroundStyle(palette.ok)
             Text(notice.message)
-                .font(.footnote.weight(.medium))
+                .font(EloTypography.settingsValue.weight(.medium))
                 .foregroundStyle(palette.ink)
                 .lineLimit(2)
             Spacer(minLength: 4)
@@ -402,7 +415,7 @@ struct PluginWorkersView: View {
                 toast = nil
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption2.weight(.semibold))
+                    .font(EloTypography.settingsBadge.weight(.semibold))
                     .foregroundStyle(palette.secondary)
                     .padding(4)
             }

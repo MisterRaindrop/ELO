@@ -240,7 +240,7 @@ struct SessionStatusMark: View {
 
 /// A plain line icon in the text color, in a fixed column so titles line up.
 struct RowGlyph: View {
-    private static let font = Font.system(size: 19, weight: .regular)
+    private static let font = Font.system(size: 16.5, weight: .regular)
     let symbol: String
     var dimmed = false
     @Environment(\.moshiPalette) private var palette
@@ -248,8 +248,8 @@ struct RowGlyph: View {
     var body: some View {
         Image(systemName: symbol)
             .font(Self.font)
-            .foregroundStyle(dimmed ? palette.secondary : palette.ink)
-            .frame(width: 28)
+            .foregroundStyle(dimmed ? palette.secondary : palette.ink.opacity(0.82))
+            .frame(width: 22)
             .accessibilityHidden(true)
     }
 }
@@ -266,7 +266,8 @@ struct ListHeader: View {
             Spacer(minLength: 8)
             if let detail { Text(detail).monospacedDigit() }
         }
-        .font(.footnote.weight(.semibold))
+        .font(EloTypography.settingsSectionHeader)
+        .tracking(EloTypography.settingsSectionHeaderTracking)
         .foregroundStyle(palette.secondary)
         .textCase(nil)
         .accessibilityElement(children: .combine)
@@ -280,8 +281,8 @@ struct PrimaryCapsuleStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.body.weight(.semibold))
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .font(Font.system(size: 14, weight: .semibold))
+            .frame(maxWidth: .infinity, minHeight: 42)
             .foregroundStyle(enabled ? palette.onAccent : palette.secondary)
             .background(enabled ? palette.accent : palette.fill, in: Capsule())
             .opacity(configuration.isPressed ? 0.7 : 1)

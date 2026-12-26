@@ -74,12 +74,51 @@ enum SimulatorDirectBridge {
     }
 
     private static func validatedInput(_ body: Data) -> [String: JSONValue]? {
-        guard case let .object(event) = try? JSONDecoder().decode(JSONValue.self, from: body) else { return nil }
-        if event.count == 1, event["button"]?.string == "home" { return event }
-        guard event.count == 3, let type = event["type"]?.string, ["tap", "begin", "move", "end"].contains(type),
-              let x = event["x"]?.number, let y = event["y"]?.number,
-              (0...1).contains(x), (0...1).contains(y) else { return nil }
-        return event
+        guard let input = try? JSONDecoder().decode(JSONValue.self, from: body),
+              case let .object(payload) = input else { return nil }
+        if let batch = payload["events"] {
+            guard payload.count == 1, case let .array(events) = batch,
+                  (1...32).contains(events.count), events.allSatisfy(isValidEvent) else { return nil }
+            return payload
+        }
+        return isValidEvent(input) ? payload : nil
+    }
+
+    private static func isValidEvent(_ input: JSONValue) -> Bool {
+        guard case let .object(event) = input else { return false }
+        if event.count == 1, input["button"].string == "home" { return true }
+        guard let type = input["type"].string else { return false }
+        switch type {
+        case "tap", "doubleTap", "rightClick", "begin", "move", "end", "hover", "scroll":
+            guard let x = input["x"].number, let y = input["y"].number,
+                  (0...1).contains(x), (0...1).contains(y) else { return false }
+            if type != "scroll" { return event.count == 3 }
+            guard event.count == 5, let dx = input["dx"].number, let dy = input["dy"].number else { return false }
+            return (-4000...4000).contains(dx) && (-4000...4000).contains(dy)
+        case "text":
+            guard event.count == 2, let text = input["text"].string else { return false }
+            // Match the host's JavaScript string lengths for non-BMP characters.
+            return (1...512).contains(text.utf16.count)
+        case "key":
+            guard event.keys.allSatisfy({ ["type", "key", "keyCode", "modifiers"].contains($0) }),
+                  event["key"] != nil || event["keyCode"] != nil else { return false }
+            if let key = event["key"] {
+                guard let name = key.string, (1...32).contains(name.utf16.count) else { return false }
+            }
+            if let keyCode = event["keyCode"] {
+                guard let code = keyCode.number, UInt8(exactly: code) != nil else { return false }
+            }
+            if let modifiers = event["modifiers"] {
+                guard case let .array(values) = modifiers else { return false }
+                var remaining: Set<String> = ["cmd", "shift", "opt", "ctrl"]
+                for value in values {
+                    guard let name = value.string, remaining.remove(name) != nil else { return false }
+                }
+            }
+            return true
+        default:
+            return false
+        }
     }
 
     private static func respond(_ status: String, to connection: NWConnection, keepAlive: Bool = false,
@@ -184,7 +223,14 @@ enum SimulatorDirectBridge {
             }
           } finally { sending = false; }
         }
-        document.querySelector('#home').onclick = () => send({button:'home'});
+        // Only defer mouse clicks. A browser delivers both pointerups before dblclick.
+        const mouseTaps = [];
+        let clickTimer;
+        function flushMouseTaps(keep = 0) {
+          clearTimeout(clickTimer);
+          while (mouseTaps.length > keep) send(mouseTaps.shift());
+        }
+        document.querySelector('#home').onclick = () => { flushMouseTaps(); send({button:'home'}); };
 
         let gesture;
         const point = (element, e) => {
@@ -196,23 +242,33 @@ enum SimulatorDirectBridge {
         function begin() {
           if (!gesture || gesture.began) return;
           clearTimeout(gesture.timer);
+          flushMouseTaps();
           gesture.began = true;
           send({type:'begin', ...gesture.start});
         }
         function cancelGesture(e) {
           if (gesture?.id !== e.pointerId) return;
           clearTimeout(gesture.timer);
+          if (gesture.mouse) flushMouseTaps();
           if (gesture.began) send({type:'end', ...gesture.last});
           gesture = undefined;
         }
         for (const el of [canvas, image]) {
+          let lastPointerWasTouch = false;
+          const fromTouch = e => e.pointerType ? e.pointerType === 'touch' : lastPointerWasTouch;
           el.onpointerdown = e => {
+            lastPointerWasTouch = e.pointerType === 'touch';
+            if (e.pointerType === 'mouse' && e.ctrlKey) return;
             if (gesture || !e.isPrimary || e.button !== 0) return;
             e.preventDefault();
+            const mouse = e.pointerType === 'mouse';
+            // Keep at most one preceding tap while a potential second click is held.
+            flushMouseTaps(mouse ? 1 : 0);
             const start = point(el, e);
-            gesture = {id:e.pointerId, x:e.clientX, y:e.clientY, time:performance.now(), start, last:start, began:false};
+            gesture = {id:e.pointerId, x:e.clientX, y:e.clientY, time:performance.now(), start, last:start,
+                       mouse, hold:mouse ? 350 : 75, began:false};
             el.setPointerCapture(e.pointerId);
-            gesture.timer = setTimeout(begin, 75);
+            gesture.timer = setTimeout(begin, gesture.hold);
           };
           el.onpointermove = e => {
             if (gesture?.id !== e.pointerId) return;
@@ -223,13 +279,37 @@ enum SimulatorDirectBridge {
           el.onpointerup = e => {
             if (gesture?.id !== e.pointerId) return;
             const end = point(el, e);
-            if (moved(e) || performance.now() - gesture.time >= 75) begin();
+            if (moved(e) || performance.now() - gesture.time >= gesture.hold) begin();
             clearTimeout(gesture.timer);
-            send({type:gesture.began ? 'end' : 'tap', ...end});
+            if (gesture.mouse && !gesture.began) {
+              mouseTaps.push({type:'tap', ...end});
+              clickTimer = setTimeout(flushMouseTaps, 450);
+            } else send({type:gesture.began ? 'end' : 'tap', ...end});
             gesture = undefined;
           };
           el.onpointercancel = el.onlostpointercapture = cancelGesture;
-          el.oncontextmenu = e => e.preventDefault();
+          el.oncontextmenu = e => {
+            e.preventDefault();
+            if (fromTouch(e)) return;
+            flushMouseTaps();
+            send({type:'rightClick', ...point(el, e)});
+          };
+          el.ondblclick = e => {
+            e.preventDefault();
+            if (fromTouch(e)) return;
+            // A slow system double-click can arrive after the first tap was delivered.
+            if (mouseTaps.length === 1) return flushMouseTaps();
+            clearTimeout(clickTimer);
+            mouseTaps.length = 0;
+            send({type:'doubleTap', ...point(el, e)});
+          };
+          el.addEventListener('wheel', e => {
+            e.preventDefault();
+            flushMouseTaps();
+            const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1;
+            const delta = n => Math.max(-4000, Math.min(4000, -n * unit));
+            send({type:'scroll', ...point(el, e), dx:delta(e.deltaX), dy:delta(e.deltaY)});
+          }, {passive:false});
         }
 
         // Read each byte once. Frames spanning network chunks are copied once

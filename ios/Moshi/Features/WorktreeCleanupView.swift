@@ -4,6 +4,8 @@ import MoshiCore
 /// Settings view (#3): Scan and clean up Git worktrees and orphan worktrees across paired hosts.
 struct WorktreeCleanupView: View {
     private static let batchLimit = CleanupInventory.batchLimit
+    /// Compact in-card control text (filter segments, select-safe capsule): 12pt Medium.
+    private static let compactControl = Font.system(size: 12, weight: .medium)
     var hostID: String? = nil
 
     @Environment(WorkspaceStore.self) private var store
@@ -63,12 +65,14 @@ struct WorktreeCleanupView: View {
 
             if let error {
                 Section {
-                    HStack(alignment: .top, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
+                            .font(EloTypography.settingsValue)
                             .foregroundStyle(palette.bad)
                         Text(error)
-                            .font(.footnote)
+                            .font(EloTypography.settingsValue)
                             .foregroundStyle(palette.bad)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .listRowBackground(palette.badBackground)
                 }
@@ -76,51 +80,47 @@ struct WorktreeCleanupView: View {
 
             if !store.isRemote && inventory.scannedAt == nil {
                 Section {
-                    ContentUnavailableView(
-                        lang.t("Not Connected to Mac", zh: "尚未连接 Mac"),
-                        systemImage: "laptopcomputer.slash",
-                        description: Text(lang.t(
+                    placeholder(
+                        symbol: "laptopcomputer.slash",
+                        title: lang.t("Not Connected to Mac", zh: "尚未连接 Mac"),
+                        message: lang.t(
                             "Pair and connect ELO on your Mac to scan and clean up Git worktrees.",
                             zh: "配对并连接 Mac 端 ELO 后，即可扫描并清理多余的 Git Worktree。"
-                        ))
+                        )
                     )
-                    .listRowBackground(palette.card)
+                    .listRowBackground(palette.settingsCard)
                 }
             } else if scanning && inventory.scannedAt == nil {
                 Section {
-                    VStack(spacing: 12) {
+                    VStack(spacing: 10) {
                         ProgressView()
                             .tint(palette.secondary)
                         Text(lang.t("Scanning worktrees & disk usage…", zh: "正在扫描各主机 Worktree 与磁盘占用…"))
-                            .font(.subheadline)
+                            .font(EloTypography.settingsValue)
                             .foregroundStyle(palette.secondary)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 28)
-                    .listRowBackground(palette.card)
+                    .padding(.vertical, 24)
+                    .listRowBackground(palette.settingsCard)
                 }
             } else {
                 filterAndSummarySection
 
                 if bucket(filter).groups.isEmpty {
                     Section {
-                        ContentUnavailableView(
-                            emptyTitle,
-                            systemImage: "checkmark.seal",
-                            description: Text(emptyDescription)
-                        )
-                        .listRowBackground(palette.card)
+                        placeholder(symbol: "checkmark.seal", title: emptyTitle, message: emptyDescription)
+                            .listRowBackground(palette.settingsCard)
                     }
                 } else {
                     ForEach(bucket(filter).groups) { group in
                         Section {
                             ForEach(group.items) { item in
                                 worktreeRow(item)
-                                    .listRowBackground(palette.card)
+                                    .listRowBackground(palette.settingsCard)
                             }
                         } header: {
-                            ListHeader(
-                                title: group.hostName,
+                            EloSettingsSectionHeader(
+                                group.hostName,
                                 detail: hostGroupDetail(group)
                             )
                         }
@@ -128,10 +128,7 @@ struct WorktreeCleanupView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(palette.background)
-        .tint(palette.ink)
+        .eloSettingsListChrome()
         .navigationTitle(lang.t("Worktree Cleanup", zh: "Worktree 清理"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -143,7 +140,7 @@ struct WorktreeCleanupView: View {
                         Text(selection.allSafeSelected
                              ? lang.t("Clear", zh: "取消安全项")
                              : lang.t("Select Safe", zh: "选安全项"))
-                            .font(.subheadline.weight(.medium))
+                            .font(EloTypography.settingsButton)
                             .foregroundStyle(palette.ink)
                     }
                     .disabled(scanning || deleting)
@@ -220,14 +217,15 @@ struct WorktreeCleanupView: View {
                             HStack(spacing: 4) {
                                 Text(option.title(in: lang))
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                                 Text("\(count)")
                                     .monospacedDigit()
                                     .foregroundStyle(active ? palette.onAccent.opacity(0.8) : palette.secondary)
                             }
-                            .font(.caption.weight(active ? .semibold : .medium))
+                            .font(Self.compactControl.weight(active ? .semibold : .medium))
                             .foregroundStyle(active ? palette.onAccent : palette.ink2)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 7.5)
                             .padding(.horizontal, 6)
                             .background(active ? palette.accent : Color.clear, in: Capsule())
                             .contentShape(Capsule())
@@ -238,54 +236,53 @@ struct WorktreeCleanupView: View {
                 .padding(3)
                 .background(palette.fill, in: Capsule())
 
-                // Reclaimable summary card
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
+                // Reclaimable summary card: the counts get the full width so they stay on one line.
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .center, spacing: 12) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(bucket(filter).reclaimableBytes > 0 ? Self.formatBytes(bucket(filter).reclaimableBytes) : lang.t("0 B", zh: "0 B"))
-                                .font(.title3.weight(.semibold).monospacedDigit())
+                                .font(EloTypography.settingsMetric)
                                 .foregroundStyle(palette.ink)
                             Text(lang.t("reclaimable", zh: "预计可释放"))
-                                .font(.caption)
+                                .font(EloTypography.settingsSubtitle)
                                 .foregroundStyle(palette.secondary)
                         }
 
-                        Text(lang.t(
-                            "\(inventory.safe.count) safe · \(inventory.orphan.count) orphan · \(inventory.all.count) total",
-                            zh: "可安全清理 \(inventory.safe.count) 项 · 孤立 \(inventory.orphan.count) 项 · 共 \(inventory.all.count) 项"
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(palette.secondary)
+                        Spacer(minLength: 8)
 
-                        if let scannedAt = inventory.scannedAt, let formatted = Self.formatScanTimestamp(scannedAt) {
-                            Text(lang.t("Scanned \(formatted)", zh: "上次扫描 \(formatted)"))
-                                .font(.caption2)
-                                .foregroundStyle(palette.faint)
+                        if !inventory.safeIDs.isEmpty {
+                            Button {
+                                toggleSelectSafeItems()
+                            } label: {
+                                Text(selection.allSafeSelected
+                                     ? lang.t("Deselect Safe", zh: "取消安全项")
+                                     : lang.t("Select Safe", zh: "一键选中可安全项"))
+                                    .font(Self.compactControl)
+                                    .foregroundStyle(selection.allSafeSelected ? palette.ink : palette.onAccent)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(selection.allSafeSelected ? palette.fill : palette.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(scanning || deleting)
                         }
                     }
 
-                    Spacer(minLength: 8)
-
-                    if !inventory.safeIDs.isEmpty {
-                        Button {
-                            toggleSelectSafeItems()
-                        } label: {
-                            Text(selection.allSafeSelected
-                                 ? lang.t("Deselect Safe", zh: "取消安全项")
-                                 : lang.t("Select Safe", zh: "一键选中可安全项"))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(selection.allSafeSelected ? palette.ink : palette.onAccent)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 8)
-                                .background(selection.allSafeSelected ? palette.fill : palette.accent, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(scanning || deleting)
-                    }
+                    Text(lang.t(
+                        "\(inventory.safe.count) safe · \(inventory.orphan.count) orphan · \(inventory.all.count) total",
+                        zh: "可安全清理 \(inventory.safe.count) 项 · 孤立 \(inventory.orphan.count) 项 · 共 \(inventory.all.count) 项"
+                    ))
+                    .font(EloTypography.settingsSubtitle.monospacedDigit())
+                    .foregroundStyle(palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(.vertical, 4)
-            .listRowBackground(palette.card)
+            .listRowBackground(palette.settingsCard)
+        } footer: {
+            if let scannedAt = inventory.scannedAt, let formatted = Self.formatScanTimestamp(scannedAt) {
+                EloSettingsSectionFooter(lang.t("Scanned \(formatted)", zh: "上次扫描 \(formatted)"))
+            }
         }
     }
 
@@ -296,9 +293,11 @@ struct WorktreeCleanupView: View {
         let hasFailures = !result.failed.isEmpty
         Section {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: hasFailures ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(EloTypography.settingsRow)
                         .foregroundStyle(hasFailures ? palette.need : palette.ok)
+                        .frame(width: 16)
 
                     VStack(alignment: .leading, spacing: 3) {
                         if !result.deleted.isEmpty {
@@ -306,7 +305,8 @@ struct WorktreeCleanupView: View {
                                 "Cleaned \(result.deleted.count) worktree(s)",
                                 zh: "已清理 \(result.deleted.count) 个 Worktree"
                             ))
-                            .font(.subheadline.weight(.semibold))
+                            .font(EloTypography.settingsRow)
+                            .tracking(EloTypography.settingsRowTracking)
                             .foregroundStyle(palette.ok)
                         }
                         if hasFailures {
@@ -314,7 +314,8 @@ struct WorktreeCleanupView: View {
                                 "\(result.failed.count) item(s) could not be removed",
                                 zh: "\(result.failed.count) 项清理失败"
                             ))
-                            .font(.subheadline.weight(.semibold))
+                            .font(EloTypography.settingsRow)
+                            .tracking(EloTypography.settingsRowTracking)
                             .foregroundStyle(palette.bad)
                         }
                     }
@@ -325,26 +326,27 @@ struct WorktreeCleanupView: View {
                         withAnimation(.easeOut(duration: 0.15)) { lastResult = nil }
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
+                            .font(EloTypography.settingsBadge.weight(.semibold))
                             .foregroundStyle(palette.secondary)
                     }
                     .buttonStyle(.plain)
                 }
 
                 if hasFailures {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 5) {
                         ForEach(result.failed.indices, id: \.self) { index in
                             let failure = result.failed[index]
-                            VStack(alignment: .leading, spacing: 1) {
+                            VStack(alignment: .leading, spacing: 1.5) {
                                 Text(Self.shortPath(failure.path))
-                                    .font(.caption2.monospaced().weight(.medium))
+                                    .font(EloTypography.settingsMono)
                                     .foregroundStyle(palette.ink2)
                                 Text(failure.error)
-                                    .font(.caption2)
+                                    .font(EloTypography.settingsSubtitle)
                                     .foregroundStyle(palette.bad)
                             }
                         }
                     }
+                    // Lines up under the titles: 16pt glyph column plus the 8pt gap.
                     .padding(.leading, 24)
                 }
             }
@@ -382,15 +384,16 @@ struct WorktreeCleanupView: View {
                             .foregroundStyle(selected ? palette.accent : palette.faint)
                     }
                 }
-                .frame(width: 24, height: 24)
-                .padding(.top, 1)
+                // As tall as the title line, so the mark centers on the repo name; the glyph may overhang.
+                .frame(width: 24, height: 18)
                 .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 5) {
                     // Repo name + size
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(row.repo)
-                            .font(.subheadline.weight(.semibold))
+                            .font(EloTypography.settingsRow)
+                            .tracking(EloTypography.settingsRowTracking)
                             .foregroundStyle(palette.ink)
                             .lineLimit(1)
 
@@ -398,7 +401,7 @@ struct WorktreeCleanupView: View {
 
                         if let bytes = item.sizeBytes {
                             Text(Self.formatBytes(bytes))
-                                .font(.caption.weight(.medium).monospacedDigit())
+                                .font(EloTypography.settingsValue.monospacedDigit())
                                 .foregroundStyle(palette.secondary)
                         }
                     }
@@ -410,17 +413,19 @@ struct WorktreeCleanupView: View {
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(palette.secondary)
                             Text(item.branch.isEmpty ? "detached" : item.branch)
-                                .font(.caption.monospaced())
+                                .font(EloTypography.settingsMono)
                                 .foregroundStyle(palette.ink2)
                                 .lineLimit(1)
                         }
+                        // The branch keeps its width; the path gives way first.
+                        .layoutPriority(1)
 
                         Text("·")
-                            .font(.caption)
-                            .foregroundStyle(palette.faint)
+                            .font(EloTypography.settingsMono)
+                            .foregroundStyle(palette.muted)
 
                         Text(Self.shortPath(item.path))
-                            .font(.caption2.monospaced())
+                            .font(EloTypography.settingsMono)
                             .foregroundStyle(palette.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -474,11 +479,12 @@ struct WorktreeCleanupView: View {
 
                     if let reason = item.reason, !reason.isEmpty, !item.safeToDelete {
                         Text(reason)
-                            .font(.caption2)
+                            .font(EloTypography.settingsSubtitle)
                             .foregroundStyle(
                                 (item.dirtyCount > 0 || item.unpushedCount > 0) ? palette.need : palette.secondary
                             )
                             .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -492,11 +498,35 @@ struct WorktreeCleanupView: View {
 
     private func badge(_ text: String, foreground: Color, background: Color) -> some View {
         Text(text)
-            .font(.caption2.weight(.medium))
+            .font(EloTypography.settingsBadge)
             .foregroundStyle(foreground)
             .padding(.horizontal, 7)
             .padding(.vertical, 2.5)
             .background(background, in: Capsule())
+    }
+
+    /// Compact placeholder: a light glyph over a title and one line of guidance.
+    private func placeholder(symbol: String, title: String, message: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(palette.secondary)
+                .padding(.bottom, 2)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(EloTypography.settingsTitle)
+                .tracking(EloTypography.settingsTitleTracking)
+                .foregroundStyle(palette.ink)
+                .multilineTextAlignment(.center)
+            Text(message)
+                .font(EloTypography.settingsValue)
+                .foregroundStyle(palette.secondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(1.5)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 22)
     }
 
     // MARK: - Bottom Sticky Action Bar
@@ -508,12 +538,12 @@ struct WorktreeCleanupView: View {
                     "\(selection.items.count) selected",
                     zh: "已选 \(selection.items.count) 项"
                 ))
-                .font(.footnote.weight(.semibold))
+                .font(EloTypography.settingsValue.weight(.semibold))
                 .foregroundStyle(palette.ink)
 
                 if selection.bytes > 0 {
                     Text("· \(Self.formatBytes(selection.bytes))")
-                        .font(.footnote.monospacedDigit())
+                        .font(EloTypography.settingsValue.monospacedDigit())
                         .foregroundStyle(palette.secondary)
                 }
 
@@ -522,12 +552,12 @@ struct WorktreeCleanupView: View {
                 if !selection.risky.isEmpty {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption2)
+                            .font(EloTypography.settingsBadge)
                         Text(lang.t(
                             "\(selection.risky.count) need force",
                             zh: "\(selection.risky.count) 项需强制清理"
                         ))
-                        .font(.caption2.weight(.semibold))
+                        .font(EloTypography.settingsSubtitle.weight(.medium))
                     }
                     .foregroundStyle(palette.need)
                 }
@@ -544,11 +574,13 @@ struct WorktreeCleanupView: View {
                         selection = .init()
                     }
                 } label: {
+                    // An explicit font overrides the 17pt label that `SecondaryCapsuleStyle` sets.
                     Text(
                         selection.allSafeSelected || inventory.safeIDs.isEmpty
                             ? lang.t("Clear", zh: "清空选择")
                             : lang.t("Select Safe", zh: "一键选中可安全项")
                     )
+                    .font(EloTypography.settingsButton)
                 }
                 .buttonStyle(SecondaryCapsuleStyle())
                 .disabled(scanning || deleting)
@@ -568,7 +600,7 @@ struct WorktreeCleanupView: View {
                             ))
                         }
                     }
-                    .font(.body.weight(.semibold))
+                    .font(EloTypography.settingsButton)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(Color.white)
                     .background(palette.bad, in: Capsule())
@@ -581,7 +613,7 @@ struct WorktreeCleanupView: View {
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 10)
-        .background(palette.sheet)
+        .background(palette.settingsCard)
         .overlay(alignment: .top) {
             Divider().overlay(palette.line)
         }

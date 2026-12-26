@@ -564,82 +564,105 @@ struct SessionChatView: View {
     private var composer: some View {
         let queueing = isQueueing
         let canSend = !sendDisabled(queueing: queueing)
-        let card = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let prefs = MinimalComposerPreferences.shared
+        let liveBrand = MinimalComposerModelCatalog.brandKey(for: model.transcriptAgent)
+        let resolvedModels: [MinimalAgentOption] = {
+            if !liveBrand.isEmpty,
+               let match = MinimalAgentOption.defaults.first(where: { $0.brand == liveBrand }) {
+                var reordered = MinimalAgentOption.defaults.filter { $0.id != match.id }
+                let label = shortModelLabel.isEmpty ? match.shortLabel : shortModelLabel
+                let custom = MinimalAgentOption(
+                    id: match.id, brand: match.brand, provider: match.provider,
+                    model: modelName.isEmpty ? match.model : modelName,
+                    shortLabel: label, isClaude: match.isClaude,
+                    agentCLI: match.agentCLI, dailyChatModelID: nil
+                )
+                reordered.insert(custom, at: 0)
+                return reordered
+            }
+            return MinimalAgentOption.defaults
+        }()
+        let modelSelection = Binding<String>(
+            get: {
+                if !liveBrand.isEmpty, let match = resolvedModels.first(where: { $0.brand == liveBrand }) {
+                    return match.id
+                }
+                return prefs.selectedAgentID
+            },
+            set: { nextID in
+                prefs.selectedAgentID = nextID
+                if let picked = resolvedModels.first(where: { $0.id == nextID }), picked.brand != liveBrand {
+                    draft = "/model "
+                    focusDraft()
+                }
+            }
+        )
+        let effortSelection = Binding<MinimalEffortLevel>(
+            get: { prefs.effort },
+            set: { prefs.effort = $0 }
+        )
+
         return VStack(alignment: .trailing, spacing: 4) {
             if queueing {
                 Text("发送的消息会在本轮结束后送达")
                     .font(.caption2).foregroundStyle(palette.secondary).padding(.horizontal, 14)
             }
-            VStack(alignment: .leading, spacing: 8) {
-                if talkBar {
+            if talkBar {
+                HStack(spacing: 8) {
+                    Button {
+                        focusDraft()
+                    } label: {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(palette.ink)
+                            .frame(width: 36, height: 36)
+                            .background(palette.fill, in: Circle())
+                    }
+                    .buttonStyle(.plain)
                     voiceComposerInput(background: palette.dark ? palette.fill : palette.card,
                                        foreground: palette.ink, secondary: palette.secondary)
-                } else {
-                    TextField("说点什么，/ 看命令", text: composerDraft,
-                              prompt: Text("说点什么，/ 看命令").foregroundStyle(palette.secondary), axis: .vertical)
-                        .lineLimit(1...6).focused($focused).padding(.vertical, 2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityIdentifier("sessionChat.draft")
                 }
-                HStack(spacing: 8) {
-                    if store.capabilities.contains("mobile:session-upload-directory") {
-                        Button { focused = false; showAttachments = true } label: {
-                            Image(systemName: "plus").font(.system(size: 19, weight: .regular))
-                                .frame(width: 34, height: 34).foregroundStyle(palette.ink).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityLabel("添加文件或照片")
-                    }
-                    Button {
-                        MoshiHaptics.play(.selection)
-                        if draft.isEmpty || draft.hasSuffix(" ") || draft.hasSuffix("\n") {
-                            draft += "@"
-                        } else {
-                            draft += " @"
-                        }
-                        focusDraft()
-                    } label: {
-                        Image(systemName: "at").font(.system(size: 16, weight: .medium))
-                            .frame(width: 30, height: 34).foregroundStyle(palette.secondary).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("引用文件")
-                    Button {
-                        MoshiHaptics.play(.selection)
-                        if draft.isEmpty || draft.hasSuffix(" ") || draft.hasSuffix("\n") {
-                            draft += "#"
-                        } else {
-                            draft += " #"
-                        }
-                        focusDraft()
-                    } label: {
-                        Group {
-                            if loadingThreadLinkID != nil {
-                                ProgressView().controlSize(.mini)
+                .padding(.horizontal, 6)
+            } else {
+                MinimalCapsuleComposer(
+                    text: composerDraft,
+                    placeholder: "继续发消息…",
+                    context: .work,
+                    models: resolvedModels,
+                    selectedModelID: modelSelection,
+                    effort: effortSelection,
+                    permissionLabel: prefs.permission,
+                    canSend: canSend,
+                    isSendingOrRunning: model.sending || simulator?.isSubmitting == true,
+                    onStop: interrupt,
+                    callbacks: MinimalCapsuleComposerCallbacks(
+                        onCamera: store.capabilities.contains("mobile:session-upload-directory") ? { focused = false; showAttachments = true } : nil,
+                        onPhotos: store.capabilities.contains("mobile:session-upload-directory") ? { focused = false; showAttachments = true } : nil,
+                        onFiles: store.capabilities.contains("mobile:session-upload-directory") ? { focused = false; showAttachments = true } : nil,
+                        onVoice: {
+                            talkBar = true
+                            VoiceSettings.shared.preferences.talkBar = true
+                        },
+                        onPermission: {
+                            draft = "/status"
+                            focusDraft()
+                        },
+                        onReferenceRepoFile: {
+                            MoshiHaptics.play(.selection)
+                            if draft.isEmpty || draft.hasSuffix(" ") || draft.hasSuffix("\n") {
+                                draft += "@"
                             } else {
-                                Image(systemName: "number").font(.system(size: 15, weight: .medium))
+                                draft += " @"
                             }
-                        }
-                        .frame(width: 28, height: 34).foregroundStyle(palette.secondary).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("引用其他会话").disabled(loadingThreadLinkID != nil)
-                    PromptStashButton(sessionKey: stashSessionKey, draft: composerDraft)
-                    if let simulator, simulator.layout == .split { SimulatorPickButton(simulator: simulator) }
-                    Spacer(minLength: 6)
-                    modelMenu
-                    ComposerVoiceModeButton(
-                        talk: $talkBar,
-                        tint: palette.ink,
-                        size: 34,
-                        continuousVoiceActive: continuousVoice.isActive,
-                        onToggleContinuousVoice: toggleContinuousVoice
-                    )
-                    if canSend || model.sending || simulator?.isSubmitting == true {
-                        sendButton(queueing: queueing, disabled: !canSend)
-                    } else {
-                        HoldToTalkCircleButton(background: palette.claude, foreground: .white, size: 34, canEdit: true,
-                                               releaseTitle: voiceReleaseTitle, context: { voiceContext }, finished: voiceFinished)
-                    }
-                }
+                            focusDraft()
+                        },
+                        onOpenTerminal: returnToTerminal
+                    ),
+                    onSend: { submit(queueing: queueing) }
+                )
+                .padding(.horizontal, 6)
+                .focused($focused)
             }
-            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
-            .background(palette.dark ? palette.card : palette.fill, in: card)
-            .overlay(card.strokeBorder(palette.dark ? palette.line : palette.line.opacity(0.6), lineWidth: 0.5))
         }
     }
 

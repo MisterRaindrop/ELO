@@ -6,7 +6,7 @@ struct PreviewHubView: View {
     var body: some View {
         List {
             NavigationLink { HostPreviewView(initialHostID: initialHostID) } label: { Label("网页预览", systemImage: "globe") }
-            NavigationLink { SimulatorPreviewView() } label: { Label("应用模拟器", systemImage: "iphone") }
+            NavigationLink { SimulatorPreviewView() } label: { Label("实时画面", systemImage: "macwindow.on.rectangle") }
         }.navigationTitle("预览").navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -15,56 +15,55 @@ struct SimulatorPreviewView: View {
     private enum Target: Hashable {
         case ios, macOS
 
-        func matches(_ device: JSONValue) -> Bool {
-            let isMac = device["kind"].string?.lowercased() == "macos" || device["platform"].string?.lowercased() == "macos"
-            return self == .macOS ? isMac : !isMac
-        }
+        var kind: LiveScreenKind { self == .macOS ? .macWindow : .iosSimulator }
     }
 
     @Environment(WorkspaceStore.self) private var store
     @Environment(SimulatorPreviewSession.self) private var session
+    @Environment(\.moshiPalette) private var palette
     @Environment(\.scenePhase) private var scenePhase
     @State private var viewID = UUID()
     @State private var target = Target.ios
-    @State private var devices: [JSONValue] = []
+    @State private var devices: [SessionSimulatorController.Device] = []
+    @State private var permissions = LiveScreenPermissions.unknown
     @State private var refreshing = false
     @State private var refreshID = 0
     @State private var listError: String?
 
     private var loading: Bool { refreshing || session.opening }
+    private var supportsDirect: Bool { store.capabilities.contains("mobile:simulator-direct") }
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("应用类型", selection: $target) {
+            Picker("画面来源", selection: $target) {
                 Text("iOS 模拟器").tag(Target.ios)
-                Text("macOS 应用").tag(Target.macOS)
+                Text("Mac 应用窗口").tag(Target.macOS)
             }.pickerStyle(.segmented).padding(.horizontal, 16).padding(.vertical, 8)
 
+            if target == .macOS, !permissions.screenRecording || !permissions.accessibility {
+                LiveScreenPermissionsBanner(permissions: permissions)
+                    .padding(.horizontal, 16).padding(.bottom, 8)
+            }
             if let player = session.nativePlayer {
                 NativeSimulatorPlayerView(player: player)
                     .id(ObjectIdentifier(player))
                     .overlay {
                         if !player.hasFrame { ProgressView("正在连接画面…").tint(.white).foregroundStyle(.white) }
                     }
-                HStack {
-                    Button("主屏幕", systemImage: "house") { player.sendInput(["button": .string("home")]) }
-                    if let error = player.inputError { ErrorText(text: error) }
-                    Spacer()
-                }.padding()
+                nativeControls(player)
             } else if let url = session.bridge.url {
                 LocalPreviewWebView(url: url, cookie: session.bridge.cookieValue)
             } else {
-                let targets = devices.filter { target.matches($0) }
+                let targets = devices.filter { $0.kind == target.kind }
                 List {
-                    ForEach(Array(targets.enumerated()), id: \.offset) { _, device in
+                    ForEach(targets) { device in
                         Button {
-                            if let client = store.macClient, let id = device["id"].string {
-                                session.open(deviceID: id, client: client, useNative: target == .ios,
-                                             supportsDirect: store.capabilities.contains("mobile:simulator-direct"))
+                            if let client = store.macClient {
+                                session.open(deviceID: device.id, client: client, useNative: true,
+                                             supportsDirect: supportsDirect, isDesktopMode: target == .macOS)
                             }
                         } label: {
-                            Label(device["name"].string ?? (target == .ios ? "模拟器" : "应用窗口"),
-                                  systemImage: target == .ios ? "iphone" : "macwindow")
+                            LiveScreenDeviceLabel(device: device)
                         }.disabled(loading)
                     }
                     if targets.isEmpty && !loading {
@@ -72,7 +71,7 @@ struct SimulatorPreviewView: View {
                             ContentUnavailableView {
                                 Label("没有可预览的应用窗口", systemImage: "macwindow")
                             } description: {
-                                Text("在支持窗口串流的 ELO 中启用 macOS 应用窗口串流，授予屏幕录制权限并打开目标窗口。")
+                                Text("在 Mac 上允许 ELO 录制屏幕，打开要查看的应用窗口后刷新。")
                             } actions: {
                                 Button("刷新列表", systemImage: "arrow.clockwise") { refreshID += 1 }
                                     .buttonStyle(.bordered)
@@ -84,14 +83,11 @@ struct SimulatorPreviewView: View {
                     if loading { ProgressView() }
                     if let error = session.error ?? listError ?? session.bridge.error { ErrorText(text: error) }
                     if target == .ios || !targets.isEmpty {
-                        Text(target == .ios
-                             ? "画面来自 Mac 上正在运行的模拟器，可点击和滑动。开启画中画后，可在其他页面继续观看。"
-                             : "画面来自 Mac 上正在运行的应用窗口。退出页面后停止传输。")
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text(previewHint).font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
-        }.navigationTitle("应用模拟器").navigationBarTitleDisplayMode(.inline)
+        }.navigationTitle("实时画面").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if session.hasActiveStream {
                     if let player = session.nativePlayer {
@@ -105,27 +101,58 @@ struct SimulatorPreviewView: View {
                     Button("关闭预览") { session.stop() }
                 } else { Button("刷新", systemImage: "arrow.clockwise") { refreshID += 1 }.disabled(loading) }
             }
-            .task(id: scenePhase == .background ? nil : refreshID) {
+            .task(id: scenePhase == .background || session.hasActiveStream ? nil : refreshID) {
                 guard scenePhase != .background, !session.hasActiveStream else { return }
                 await refresh()
             }
             .onChange(of: store.macClient.map(ObjectIdentifier.init)) { _, _ in
                 devices = []
+                permissions = .unknown
                 listError = nil
                 refreshID += 1
             }
             .onChange(of: target) { _, _ in
+                // Restoring a Mac PiP into a new view also restores its selected segment.
+                if session.nativePlayer?.isDesktopMode == (target == .macOS) { return }
                 session.stop()
                 session.clearError()
                 refreshID += 1
             }
-            .onAppear { session.appear(viewID) }
+            .onAppear {
+                if let player = session.nativePlayer { target = player.isDesktopMode ? .macOS : .ios }
+                session.appear(viewID)
+            }
             .onDisappear { session.disappear(viewID) }
             .onChange(of: session.bridge.url) { previous, current in
                 if previous != nil, current == nil, session.hasActiveStream {
                     session.stop(error: session.bridge.error)
                 }
             }
+    }
+
+    private var previewHint: String {
+        guard supportsDirect else { return "画面来自已连接的 Mac，退出页面后停止传输。" }
+        let controls = target == .ios ? "可点击和滑动模拟器画面。" : "双指缩放窗口，可用直触或触控板操作。"
+        return controls + "开启画中画后，可在其他页面继续观看。"
+    }
+
+    @ViewBuilder private func nativeControls(_ player: NativeSimulatorPlayer) -> some View {
+        if player.isDesktopMode {
+            @Bindable var player = player
+            LiveScreenDesktopKeyBar(
+                pointerMode: $player.pointerMode, zoomScale: $player.zoomScale,
+                onResetZoom: player.resetZoom, onSendText: player.sendText,
+                onSendKey: player.sendKey, onRightClick: { player.sendRightClick() },
+                onScroll: { player.sendScroll(dx: $0, dy: $1) }, dark: palette.dark
+            )
+            if let error = player.inputError { ErrorText(text: error) }
+        } else {
+            HStack {
+                Button("主屏幕", systemImage: "house") { player.sendInput(["button": .string("home")]) }
+                if let error = player.inputError { ErrorText(text: error) }
+                Spacer()
+            }.padding()
+        }
     }
 
     private func refresh() async {
@@ -138,7 +165,8 @@ struct SimulatorPreviewView: View {
             let result = try await client.mobileFeature(.simulatorList)
             try Task.checkCancellation()
             guard request == refreshID, store.macClient === client else { return }
-            devices = result["devices"].array
+            permissions = LiveScreenPermissions.parse(result)
+            devices = result["devices"].array.compactMap(SessionSimulatorController.Device.parse)
         } catch {
             if !Task.isCancelled && request == refreshID && store.macClient === client {
                 listError = "无法读取预览列表：\(error.localizedDescription)"
@@ -256,7 +284,7 @@ final class SimulatorPreviewSession {
         }
     }
 
-    func open(deviceID: String, client: MacClient, useNative: Bool, supportsDirect: Bool) {
+    func open(deviceID: String, client: MacClient, useNative: Bool, supportsDirect: Bool, isDesktopMode: Bool = false) {
         guard !opening, activeStream == nil, isViewVisible, scenePhase != .background else { return }
         updateClient(client)
         clearError()
@@ -284,7 +312,7 @@ final class SimulatorPreviewSession {
                 }
                 activeStream = ActiveStream(id: id, client: client)
                 if useNative && supportsDirect {
-                    let player = NativeSimulatorPlayer(client: client, simulatorID: id)
+                    let player = NativeSimulatorPlayer(client: client, simulatorID: id, isDesktopMode: isDesktopMode)
                     player.onFatalError = { [weak self] in self?.stop(error: $0) }
                     player.onPiPLifecycleChange = { [weak self] in self?.reconcileLifecycle() }
                     player.onPiPRestore = { [weak self] completion in

@@ -7,6 +7,7 @@ struct MCPServersView: View {
 
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
+    @Environment(\.eloLanguage) private var lang
 
     @State private var servers: [RemoteMCPServer] = []
     @State private var loading = false
@@ -17,81 +18,66 @@ struct MCPServersView: View {
     var body: some View {
         List {
             if let notice {
-                Label(notice, systemImage: "checkmark.circle.fill")
-                    .font(.footnote)
-                    .foregroundStyle(.green)
-                    .listRowBackground(palette.background)
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(EloTypography.settingsRow)
+                            .accessibilityHidden(true)
+                        Text(notice)
+                            .font(EloTypography.settingsValue.weight(.medium))
+                        Spacer(minLength: 8)
+                    }
+                    .foregroundStyle(palette.ok)
+                    .listRowBackground(palette.okBackground)
+                }
             }
             if let error {
-                ErrorText(text: error)
-                    .listRowBackground(palette.background)
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(EloTypography.settingsRow)
+                            .accessibilityHidden(true)
+                        Text(error)
+                            .font(EloTypography.settingsValue)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(palette.bad)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("错误：\(error)")
+                    .listRowBackground(palette.badBackground)
+                }
             }
 
             if loading && servers.isEmpty {
-                HStack {
-                    Spacer()
+                Section {
                     ProgressView()
-                    Spacer()
+                        .controlSize(.small)
+                        .tint(palette.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .listRowBackground(palette.settingsCard)
                 }
-                .listRowBackground(palette.background)
             } else if servers.isEmpty {
-                ContentUnavailableView(
-                    "未检测到 MCP Server",
-                    systemImage: "puzzlepiece.extension",
-                    description: Text("请确认已连接 Mac 端 ELO，且 Claude / Codex / 项目目录中配置了 MCP。")
-                )
-                .listRowBackground(palette.background)
+                Section {
+                    emptyState
+                        .listRowBackground(palette.settingsCard)
+                }
             } else {
                 let grouped = Dictionary(grouping: servers, by: \.source)
                 ForEach(grouped.keys.sorted(), id: \.self) { source in
                     Section {
                         ForEach(grouped[source] ?? []) { server in
-                            HStack(spacing: 12) {
-                                Circle()
-                                    .fill(server.enabled ? Color.green : palette.faint)
-                                    .frame(width: 8, height: 8)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(server.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(palette.ink)
-                                        Text(server.transport.uppercased())
-                                            .font(.caption2.monospaced())
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(palette.fill, in: Capsule())
-                                            .foregroundStyle(palette.secondary)
-                                    }
-                                    Text(server.commandOrUrl)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(palette.secondary)
-                                        .lineLimit(2)
-                                }
-                                Spacer()
-                                if togglingID == server.id {
-                                    ProgressView().controlSize(.small)
-                                } else if projectPath != nil && server.source != "codex"
-                                    && store.capabilities.contains("remote-mcp:toggle") {
-                                    Toggle("", isOn: Binding(
-                                        get: { server.enabled },
-                                        set: { next in Task { await toggle(server, enabled: next) } }
-                                    ))
-                                    .labelsHidden()
-                                    .tint(palette.ok)
-                                }
-                            }
-                            .padding(.vertical, 2)
-                            .listRowBackground(palette.background)
+                            serverRow(server)
+                                .listRowBackground(palette.settingsCard)
                         }
                     } header: {
-                        ListHeader(title: sourceTitle(source))
+                        EloSettingsSectionHeader(sourceTitle(source))
                     }
                 }
             }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(palette.background)
+        .eloSettingsListChrome()
         .navigationTitle("MCP 服务")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -106,6 +92,78 @@ struct MCPServersView: View {
         }
         .refreshable { await load() }
         .task { await load() }
+    }
+
+    // MARK: - Rows
+
+    private func serverRow(_ server: RemoteMCPServer) -> some View {
+        HStack(spacing: 11) {
+            Circle()
+                .fill(server.enabled ? palette.dotOk : palette.dotOff)
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(server.name)
+                        .font(EloTypography.settingsRow)
+                        .tracking(EloTypography.settingsRowTracking)
+                        .foregroundStyle(palette.ink)
+                    Text(server.transport.uppercased())
+                        .font(EloTypography.settingsBadge)
+                        .foregroundStyle(palette.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(palette.fill, in: Capsule())
+                        .fixedSize()
+                }
+                Text(server.commandOrUrl)
+                    .font(EloTypography.settingsMono)
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if togglingID == server.id {
+                ProgressView().controlSize(.small).tint(palette.secondary)
+            } else if projectPath != nil && server.source != "codex"
+                && store.capabilities.contains("remote-mcp:toggle") {
+                Toggle("", isOn: Binding(
+                    get: { server.enabled },
+                    set: { next in Task { await toggle(server, enabled: next) } }
+                ))
+                .labelsHidden()
+                .tint(palette.switchOn)
+            } else {
+                // Read-only rows: spell the state out, since the dot alone is easy to miss.
+                Text(server.enabled ? lang.t("Enabled", zh: "已启用") : lang.t("Disabled", zh: "已停用"))
+                    .font(EloTypography.settingsValue)
+                    .foregroundStyle(palette.secondary)
+                    .fixedSize()
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "puzzlepiece.extension")
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(palette.secondary)
+                .padding(.bottom, 2)
+                .accessibilityHidden(true)
+            Text("未检测到 MCP Server")
+                .font(EloTypography.settingsTitle)
+                .tracking(EloTypography.settingsTitleTracking)
+                .foregroundStyle(palette.ink)
+                .multilineTextAlignment(.center)
+            Text("请确认已连接 Mac 端 ELO，且 Claude / Codex / 项目目录中配置了 MCP。")
+                .font(EloTypography.settingsValue)
+                .foregroundStyle(palette.secondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(1.5)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 22)
     }
 
     private func sourceTitle(_ source: String) -> String {

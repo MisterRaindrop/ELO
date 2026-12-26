@@ -437,7 +437,7 @@ struct DailyChatImagePreviewThumbnail: View {
     private struct Request: Equatable { let data: String; let pixels: Int }
 }
 
-private struct DailyChatComposerThumbnail: View {
+struct DailyChatComposerThumbnail: View {
     let image: DailyChatImage
     let onRemove: () -> Void
 
