@@ -28,11 +28,17 @@ public final class CaptureEngine: NSObject, CaptureTargetProvider, @unchecked Se
     private var expectedSize: EncodedSize? {
         didSet {
             pendingJPEG = nil
+            latestBuffer = nil
+            cancelSettleFlush()
             nextEncoderAttempt = .now()
         }
     }
     private var encoder: H264Encoder?
     private var nextEncoderAttempt = DispatchTime.now()
+    private var latestBuffer: CVPixelBuffer?
+    private var latestTime: CMTime = .invalid
+    private var settleWorkItem: DispatchWorkItem?
+    private var lastKeyframeRequest = DispatchTime(uptimeNanoseconds: 0)
 
     private let jpegQueue = DispatchQueue(label: "elo.capture.jpeg", qos: .utility)
     private let context = CIContext(options: [.cacheIntermediates: false])
@@ -50,6 +56,67 @@ public final class CaptureEngine: NSObject, CaptureTargetProvider, @unchecked Se
 
     public func currentTarget() -> TargetWindowSnapshot? {
         lock.withLock { target }
+    }
+
+    /// Forces an immediate fresh IDR keyframe (re-encoding the latest captured frame
+    /// if the window is currently idle) so newly connected or recovering viewers paint
+    /// live pixels immediately without waiting for the next UI animation or periodic GOP.
+    public func requestImmediateKeyframe() {
+        frameQueue.async { [weak self] in
+            guard let self, self.streamID != nil, let size = self.expectedSize else { return }
+            let now = DispatchTime.now()
+            guard now >= self.lastKeyframeRequest + .milliseconds(80) else { return }
+            self.lastKeyframeRequest = now
+            if let buffer = self.latestBuffer, size.matches(buffer) {
+                if self.encoder == nil {
+                    self.encoder = try? H264Encoder(size: size, profile: self.profile, queue: self.frameQueue, sink: self.sink)
+                }
+                let pts = self.nextPresentationTime()
+                self.encoder?.encode(buffer, at: pts, forceKeyframe: true)
+                self.encoder?.flush()
+                self.scheduleSettleFlush()
+                if self.sink.hasMJPEGClients {
+                    self.pendingJPEG = buffer
+                    self.scheduleJPEG()
+                }
+            } else {
+                self.encoder?.markNextKeyframe()
+            }
+        }
+    }
+
+    private func nextPresentationTime() -> CMTime {
+        let host = CMClockGetTime(CMClockGetHostTimeClock())
+        if latestTime.isValid, CMTimeCompare(host, latestTime) <= 0 {
+            let bumped = CMTimeAdd(latestTime, CMTime(value: 1, timescale: 1000))
+            latestTime = bumped
+            return bumped
+        }
+        latestTime = host
+        return host
+    }
+
+    private func cancelSettleFlush() {
+        settleWorkItem?.cancel()
+        settleWorkItem = nil
+    }
+
+    /// ScreenCaptureKit stops emitting frames the instant a window becomes static.
+    /// Flush the encoder and push one lightweight trailing frame 55ms after activity
+    /// settles so neither VideoToolbox nor downstream WebKit/AV decoders hold the
+    /// final UI state behind a 1-frame lookahead stall.
+    private func scheduleSettleFlush() {
+        cancelSettleFlush()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.streamID != nil, let size = self.expectedSize,
+                  let buffer = self.latestBuffer, size.matches(buffer) else { return }
+            self.settleWorkItem = nil
+            let pts = self.nextPresentationTime()
+            self.encoder?.encode(buffer, at: pts, forceKeyframe: false)
+            self.encoder?.flush()
+        }
+        settleWorkItem = item
+        frameQueue.asyncAfter(deadline: .now() + .milliseconds(55), execute: item)
     }
 
     public func start() async throws {
@@ -159,7 +226,7 @@ public final class CaptureEngine: NSObject, CaptureTargetProvider, @unchecked Se
         config.scalesToFit = true
         config.preservesAspectRatio = true
         config.ignoreShadowsSingleWindow = true
-        config.queueDepth = 3
+        config.queueDepth = 2
         config.capturesAudio = false
         return config
     }
@@ -254,9 +321,20 @@ extension CaptureEngine: SCStreamOutput, SCStreamDelegate {
                 nextEncoderAttempt = .now() + .milliseconds(500)
             }
         }
-        encoder?.encode(image, at: sampleBuffer.presentationTimeStamp)
-        pendingJPEG = image
-        scheduleJPEG()
+        latestBuffer = image
+        let pts = sampleBuffer.presentationTimeStamp.isValid ? sampleBuffer.presentationTimeStamp : nextPresentationTime()
+        if latestTime.isValid, CMTimeCompare(pts, latestTime) <= 0 {
+            let bumped = nextPresentationTime()
+            encoder?.encode(image, at: bumped, forceKeyframe: false)
+        } else {
+            latestTime = pts
+            encoder?.encode(image, at: pts, forceKeyframe: false)
+        }
+        scheduleSettleFlush()
+        if sink.hasMJPEGClients {
+            pendingJPEG = image
+            scheduleJPEG()
+        }
     }
 
     // Retain only the latest input while a JPEG is encoding or rate limited.
@@ -349,27 +427,45 @@ private final class H264Encoder: @unchecked Sendable {
         self.size = size
         self.queue = queue
         self.sink = sink
-        let specification = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true]
+        let lowLatencySpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true
+        ]
+        let fallbackSpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
+        ]
         var created: VTCompressionSession?
-        let status = VTCompressionSessionCreate(
+        var status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault, width: Int32(size.width), height: Int32(size.height),
-            codecType: kCMVideoCodecType_H264, encoderSpecification: specification as CFDictionary,
+            codecType: kCMVideoCodecType_H264, encoderSpecification: lowLatencySpec as CFDictionary,
             imageBufferAttributes: nil, compressedDataAllocator: nil,
             outputCallback: nil, refcon: nil, compressionSessionOut: &created
         )
+        if status != noErr || created == nil {
+            created = nil
+            status = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault, width: Int32(size.width), height: Int32(size.height),
+                codecType: kCMVideoCodecType_H264, encoderSpecification: fallbackSpec as CFDictionary,
+                imageBufferAttributes: nil, compressedDataAllocator: nil,
+                outputCallback: nil, refcon: nil, compressionSessionOut: &created
+            )
+        }
         guard status == noErr, let created else { throw CaptureError.encoder(status) }
         session = created
         let properties: [CFString: Any] = [
             kVTCompressionPropertyKey_RealTime: true,
             kVTCompressionPropertyKey_AllowFrameReordering: false,
+            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: true,
             kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_H264_Baseline_AutoLevel,
             kVTCompressionPropertyKey_AverageBitRate: profile.bitrate,
-            kVTCompressionPropertyKey_MaxKeyFrameInterval: profile.targetFPS * 2,
-            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 2.0,
+            kVTCompressionPropertyKey_DataRateLimits: [max(100_000, profile.bitrate / 8), 1.0] as CFArray,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: profile.targetFPS,
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 1.0,
             kVTCompressionPropertyKey_ExpectedFrameRate: profile.targetFPS
         ]
         let configured = VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary)
         guard configured == noErr else { throw CaptureError.encoder(configured) }
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         let prepared = VTCompressionSessionPrepareToEncodeFrames(session)
         guard prepared == noErr else { throw CaptureError.encoder(prepared) }
     }
@@ -378,8 +474,17 @@ private final class H264Encoder: @unchecked Sendable {
         VTCompressionSessionInvalidate(session)
     }
 
-    func encode(_ image: CVPixelBuffer, at time: CMTime) {
-        let options = forceKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+    func markNextKeyframe() {
+        forceKeyframe = true
+    }
+
+    func flush() {
+        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+    }
+
+    func encode(_ image: CVPixelBuffer, at time: CMTime, forceKeyframe explicitKey: Bool = false) {
+        let shouldForce = forceKeyframe || explicitKey
+        let options = shouldForce ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let status = VTCompressionSessionEncodeFrame(
             session, imageBuffer: image, presentationTimeStamp: time, duration: .invalid,
             frameProperties: options, infoFlagsOut: nil

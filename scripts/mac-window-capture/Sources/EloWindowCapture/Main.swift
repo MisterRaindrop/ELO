@@ -7,21 +7,34 @@ import Security
 // The server starts first. Once bound, follow the engine through window replacements
 // without retaining it through the engine -> server -> provider chain.
 private final class TargetProviderBox: CaptureTargetProvider {
-    private let reader: OSAllocatedUnfairLock<@Sendable () -> TargetWindowSnapshot?>
+    private struct Callbacks: Sendable {
+        var read: @Sendable () -> TargetWindowSnapshot?
+        var requestKeyframe: @Sendable () -> Void
+    }
+    private let callbacks: OSAllocatedUnfairLock<Callbacks>
 
     init(initial: TargetWindowSnapshot) {
-        reader = OSAllocatedUnfairLock(initialState: { initial })
+        callbacks = OSAllocatedUnfairLock(initialState: Callbacks(
+            read: { initial },
+            requestKeyframe: {}
+        ))
     }
 
     func bind(_ provider: any CaptureTargetProvider) {
-        reader.withLock { read in
-            read = { [weak provider] in provider?.currentTarget() }
+        callbacks.withLock { state in
+            state.read = { [weak provider] in provider?.currentTarget() }
+            state.requestKeyframe = { [weak provider] in provider?.requestImmediateKeyframe() }
         }
     }
 
     func currentTarget() -> TargetWindowSnapshot? {
-        let read = reader.withLock { $0 }
+        let read = callbacks.withLock { $0.read }
         return read()
+    }
+
+    func requestImmediateKeyframe() {
+        let request = callbacks.withLock { $0.requestKeyframe }
+        request()
     }
 }
 

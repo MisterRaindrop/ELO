@@ -110,29 +110,29 @@ public enum CaptureProfile: String, Sendable {
 
     public var maxDimension: Int {
         switch self {
-        case .default: return 1920
-        case .relay: return 1280
+        case .default: return 1440
+        case .relay: return 1080
         }
     }
 
     public var targetFPS: Int {
         switch self {
         case .default: return 30
-        case .relay: return 15
+        case .relay: return 20
         }
     }
 
     public var bitrate: Int {
         switch self {
-        case .default: return 3_500_000
-        case .relay: return 1_000_000
+        case .default: return 2_400_000
+        case .relay: return 950_000
         }
     }
 
     public var jpegQuality: Double {
         switch self {
-        case .default: return 0.65
-        case .relay: return 0.50
+        case .default: return 0.60
+        case .relay: return 0.45
         }
     }
 }
@@ -377,12 +377,22 @@ public struct InspectionResult: Codable, Sendable, Equatable {
 // MARK: - Shared Engine Protocols (Clean Decoupling Between Parallel Workers)
 
 public protocol CaptureStreamSink: AnyObject, Sendable {
+    var hasMJPEGClients: Bool { get }
     func didReceiveAVCCRecord(_ record: Data, isDescription: Bool, isKeyframe: Bool)
     func didReceiveJPEGFrame(_ jpeg: Data)
 }
 
+public extension CaptureStreamSink {
+    var hasMJPEGClients: Bool { true }
+}
+
 public protocol CaptureTargetProvider: AnyObject, Sendable {
     func currentTarget() -> TargetWindowSnapshot?
+    func requestImmediateKeyframe()
+}
+
+public extension CaptureTargetProvider {
+    func requestImmediateKeyframe() {}
 }
 
 public protocol InputHandling: AnyObject, Sendable {

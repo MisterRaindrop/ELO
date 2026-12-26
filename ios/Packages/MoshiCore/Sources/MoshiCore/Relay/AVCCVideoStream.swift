@@ -169,6 +169,8 @@ public struct AVCCSampleBufferBuilder {
             let sync = record.isKeyframe ? kCFBooleanFalse! : kCFBooleanTrue!
             CFDictionarySetValue(values, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
                                  Unmanaged.passUnretained(sync).toOpaque())
+            CFDictionarySetValue(values, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue!).toOpaque())
         }
         lastPTS = pts
         awaitingKeyframe = false

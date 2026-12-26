@@ -1,6 +1,7 @@
 import Darwin
 import Dispatch
 import Foundation
+import os
 
 public final class LocalHTTPServer: CaptureStreamSink, @unchecked Sendable {
     private let token: String
@@ -16,9 +17,14 @@ public final class LocalHTTPServer: CaptureStreamSink, @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var port = 0
     private var clients: [Int32: Client] = [:]
+    private let mjpegClientCount = OSAllocatedUnfairLock(initialState: 0)
     private var descriptionRecord: Data?
     private var keyframeRecord: Data?
     private var jpegFrame: Data?
+
+    public var hasMJPEGClients: Bool {
+        mjpegClientCount.withLock { $0 > 0 }
+    }
 
     public init(token: String, targetProvider: any CaptureTargetProvider,
                 inputHandler: any InputHandling, inspector: any ElementInspecting) {
@@ -122,6 +128,7 @@ public final class LocalHTTPServer: CaptureStreamSink, @unchecked Sendable {
         var lastWrite = DispatchTime.now()
         var incoming = Data()
         var outgoing = Data()
+        var pendingJPEG: Data?
         var closing = false
         var operation: Task<Void, Never>?
         var stream: Stream?
@@ -168,6 +175,9 @@ public final class LocalHTTPServer: CaptureStreamSink, @unchecked Sendable {
 
     private func disconnect(_ client: Client) {
         guard clients[client.fd] === client else { return }
+        if client.stream == .mjpeg {
+            mjpegClientCount.withLock { $0 = max(0, $0 - 1) }
+        }
         clients.removeValue(forKey: client.fd)
         shutdown(client.fd, SHUT_RDWR)
         client.reader.cancel()
@@ -194,7 +204,18 @@ public final class LocalHTTPServer: CaptureStreamSink, @unchecked Sendable {
         guard clients[client.fd] === client, !client.closing else { return }
         client.closing = close
         if client.monitoringWrites {
-            // Never drop an arbitrary delta from an H.264 dependency chain.
+            if client.stream == .mjpeg {
+                // Always keep only the latest JPEG frame so slow links never build lag.
+                client.pendingJPEG = data
+                return
+            }
+            // Keep video queue tight (~512KB) so stalled links don't accumulate seconds of lag,
+            // while never dropping small avcC configuration headers.
+            if client.stream == .video && data.count > 1024 && client.outgoing.count + data.count > 512_000 {
+                client.waitingForKeyframe = true
+                targetProvider.requestImmediateKeyframe()
+                return
+            }
             guard client.outgoing.count + data.count <= 2_000_000 else { disconnect(client); return }
             client.outgoing.append(data)
         } else {
@@ -225,20 +246,26 @@ public final class LocalHTTPServer: CaptureStreamSink, @unchecked Sendable {
             client.monitoringWrites = false
             client.writer.suspend()
         }
+        if let latestJPEG = client.pendingJPEG, !client.closing {
+            client.pendingJPEG = nil
+            send(latestJPEG, to: client)
+            return
+        }
         if client.closing { disconnect(client) }
     }
 
     // MARK: - Streaming
 
     public func didReceiveAVCCRecord(_ record: Data, isDescription: Bool, isKeyframe: Bool) {
-        queue.sync {
+        queue.async { [weak self] in
+            guard let self else { return }
             if isDescription {
-                if descriptionRecord != record { keyframeRecord = nil }
-                descriptionRecord = record
+                if self.descriptionRecord != record { self.keyframeRecord = nil }
+                self.descriptionRecord = record
             } else if isKeyframe {
-                keyframeRecord = record
+                self.keyframeRecord = record
             }
-            for client in clients.values where client.stream == .video {
+            for client in self.clients.values where client.stream == .video {
                 if isDescription {
                     client.waitingForKeyframe = true
                 } else if isKeyframe {
@@ -246,7 +273,7 @@ public final class LocalHTTPServer: CaptureStreamSink, @unchecked Sendable {
                 } else if client.waitingForKeyframe {
                     continue
                 }
-                send(record, to: client)
+                self.send(record, to: client)
             }
         }
     }
@@ -255,9 +282,11 @@ public final class LocalHTTPServer: CaptureStreamSink, @unchecked Sendable {
         var frame = Data("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\n\r\n".utf8)
         frame.append(jpeg)
         frame.append(contentsOf: [13, 10])
-        queue.sync {
-            jpegFrame = frame
-            for client in clients.values where client.stream == .mjpeg { send(frame, to: client) }
+        let immutableFrame = frame
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.jpegFrame = immutableFrame
+            for client in self.clients.values where client.stream == .mjpeg { self.send(immutableFrame, to: client) }
         }
     }
 
@@ -268,16 +297,24 @@ public final class LocalHTTPServer: CaptureStreamSink, @unchecked Sendable {
         }
         client.incoming = Data()
         client.stream = stream
+        if stream == .mjpeg {
+            mjpegClientCount.withLock { $0 += 1 }
+        }
         let type = stream == .video ? "application/octet-stream" : "multipart/x-mixed-replace; boundary=frame"
         send(Data(("HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\n" +
                    "Cache-Control: no-store\r\nConnection: close\r\n\r\n").utf8), to: client)
         if stream == .video {
             if let descriptionRecord { send(descriptionRecord, to: client) }
-            // The cached IDR gives an immediate still. Intervening deltas may
-            // be missing, so resume live deltas only after the next live IDR.
+            // Send cached IDR for instant first paint, then IMMEDIATELY request a fresh
+            // live IDR keyframe so live delta frames begin flowing within ~15ms instead
+            // of waiting seconds for the next periodic GOP keyframe.
             if let keyframeRecord { send(keyframeRecord, to: client) }
-        } else if let jpegFrame {
-            send(jpegFrame, to: client)
+            targetProvider.requestImmediateKeyframe()
+        } else {
+            if let jpegFrame {
+                send(jpegFrame, to: client)
+            }
+            targetProvider.requestImmediateKeyframe()
         }
     }
 

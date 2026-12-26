@@ -154,7 +154,7 @@ public final class InputInjector: InputHandling, @unchecked Sendable {
         }
         guard activating else { return }
         raiseWindow(target, bounds: bounds)
-        Thread.sleep(forTimeInterval: 0.025)
+        Thread.sleep(forTimeInterval: 0.012)
         guard DispatchQueue.main.sync(execute: {
             NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
         }) else { throw DesktopInputError.unavailable("The selected application did not receive focus.") }
@@ -215,11 +215,11 @@ public final class InputInjector: InputHandling, @unchecked Sendable {
             let right = event.type == "rightClick"
             let button: CGMouseButton = right ? .right : .left
             for count in 1...(event.type == "doubleTap" ? 2 : 1) {
-                if count == 2 { Thread.sleep(forTimeInterval: 0.030) }
+                if count == 2 { Thread.sleep(forTimeInterval: 0.020) }
                 let down = try mouse(right ? .rightMouseDown : .leftMouseDown, button, clicks: Int64(count))
                 let up = try mouse(right ? .rightMouseUp : .leftMouseUp, button, clicks: Int64(count))
                 down.post(tap: .cghidEventTap)
-                Thread.sleep(forTimeInterval: 0.025)
+                Thread.sleep(forTimeInterval: 0.008)
                 up.post(tap: .cghidEventTap)
             }
         case "begin":

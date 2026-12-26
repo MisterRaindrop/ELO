@@ -103,6 +103,7 @@ final class NativeSimulatorPlayer: NSObject {
                                                 decoderSpecification: nil, imageBufferAttributes: nil,
                                                 outputCallback: nil, decompressionSessionOut: &decoder) == noErr,
                   let decoder else { return nil }
+            VTSessionSetProperty(decoder, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
             self.format = format
             session = decoder
         }
@@ -124,6 +125,11 @@ final class NativeSimulatorPlayer: NSObject {
                       CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: image,
                                                                formatDescription: format, sampleTiming: &timing,
                                                                sampleBufferOut: &frame) == noErr, let frame else { return }
+                if let attachments = CMSampleBufferGetSampleAttachmentsArray(frame, createIfNecessary: true) {
+                    let values = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+                    CFDictionarySetValue(values, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                         Unmanaged.passUnretained(kCFBooleanTrue!).toOpaque())
+                }
                 output.withLock { $0 = RenderSample(buffer: frame) }
             }
             guard status == noErr, let frame = output.withLock({ $0 }) else { throw MacError.invalidResponse }

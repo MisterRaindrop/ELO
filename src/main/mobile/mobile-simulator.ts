@@ -260,6 +260,9 @@ export class MobileSimulator {
     const dropper = codec === "h264" ? new AvccFrameDropper(
       () => res.writableLength + (relaySocket?.unacknowledgedWriteBytes ?? 0),
       (record) => { res.write(record); },
+      !relaySocket && session.kind === "macos"
+        ? { highWaterBytes: 384 * 1024, lowWaterBytes: 96 * 1024 }
+        : undefined,
     ) : undefined;
     const upstream = request({ host: "127.0.0.1", port: direct.port, path: codec === "mjpeg" ? "/mjpeg" : "/video",
       headers: { Cookie: `MoshiSimulator=${direct.token}` }, agent: false,

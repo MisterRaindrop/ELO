@@ -266,7 +266,7 @@ enum SimulatorDirectBridge {
             flushMouseTaps(mouse ? 1 : 0);
             const start = point(el, e);
             gesture = {id:e.pointerId, x:e.clientX, y:e.clientY, time:performance.now(), start, last:start,
-                       mouse, hold:mouse ? 350 : 75, began:false};
+                       mouse, hold:mouse ? 350 : 45, began:false};
             el.setPointerCapture(e.pointerId);
             gesture.timer = setTimeout(begin, gesture.hold);
           };
@@ -359,7 +359,7 @@ enum SimulatorDirectBridge {
         async function h264() {
           const abort = new AbortController();
           const timeout = setTimeout(() => abort.abort(), 5000);
-          let decoder;
+          let decoder, flushTimer;
           try {
             if (!window.VideoDecoder) return;
             const context = canvas.getContext('2d');
@@ -383,6 +383,14 @@ enum SimulatorDirectBridge {
             if (!response.ok || !response.body) return;
             const bytes = new Bytes(response.body.getReader());
             let needsKey = true, timestamp = 0;
+            const scheduleFlush = () => {
+              clearTimeout(flushTimer);
+              flushTimer = setTimeout(() => {
+                if (!abort.signal.aborted && decoder && decoder.state === 'configured' && decoder.decodeQueueSize > 0) {
+                  decoder.flush().catch(() => {});
+                }
+              }, 40);
+            };
             while (!abort.signal.aborted) {
               const header = await bytes.read(16);
               const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
@@ -395,19 +403,26 @@ enum SimulatorDirectBridge {
                 const config = {codec, description:data, optimizeForLatency:true, hardwareAcceleration:'prefer-hardware'};
                 if (!(await VideoDecoder.isConfigSupported(config)).supported) return;
                 if (abort.signal.aborted) return;
+                clearTimeout(flushTimer);
                 decoder.configure(config);
                 needsKey = true;
               } else if (decoder.state === 'configured') {
                 const key = Boolean(flags & 2);
                 timestamp += 33333;
                 if (needsKey && !key) continue;
-                if (decoder.decodeQueueSize > 8) throw Error('画面延迟');
+                if (!key && decoder.decodeQueueSize >= 3) {
+                  // Drop stale delta backlog without aborting H.264 to slow MJPEG.
+                  needsKey = true;
+                  continue;
+                }
                 decoder.decode(new EncodedVideoChunk({type:key ? 'key' : 'delta', timestamp, data}));
                 needsKey = false;
+                scheduleFlush();
               }
             }
           } finally {
             clearTimeout(timeout);
+            clearTimeout(flushTimer);
             abort.abort();
             if (decoder && decoder.state !== 'closed') decoder.close();
           }
