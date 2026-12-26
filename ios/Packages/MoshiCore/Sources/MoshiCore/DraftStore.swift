@@ -1,6 +1,9 @@
 import Foundation
 
 public enum DraftKey: Codable, Hashable, Sendable {
+    public enum Surface: String, Codable, Sendable { case terminal, chat, daily }
+    case scoped(Surface, ConversationScope)
+    // Keep the original enum cases decodable. Unattributed content requires explicit recovery.
     case sessionTerminal(sessionID: String)
     case sessionChat(sessionID: String)
     case dailyChat(chatID: String)
@@ -11,7 +14,13 @@ public struct DraftRecord: Codable, Equatable, Sendable {
     public let text: String
     public let updatedAt: Date
 
-    public init(text: String, updatedAt: Date = .now) {
+    // Optional fields preserve the original text-only on-disk format.
+    public let images: [DailyChatImage]?
+    public let importedShareIDs: [String]?
+
+    public init(text: String, updatedAt: Date = .now, images: [DailyChatImage] = [], importedShareIDs: [String]? = nil) {
+        self.images = images.isEmpty ? nil : images
+        self.importedShareIDs = importedShareIDs
         self.text = text
         self.updatedAt = updatedAt
     }
@@ -118,15 +127,33 @@ public actor DraftStore {
         return record
     }
 
-    /// Whitespace-only text clears the draft. Other text is saved as entered.
-    public func setText(_ text: String, for key: DraftKey) {
-        guard !Self.isBlank(text) else {
+    public func setText(_ text: String, for key: DraftKey, images: [DailyChatImage] = []) {
+        guard !Self.isBlank(text) || !images.isEmpty else {
             remove(key)
             return
         }
-        guard record(for: key)?.text != text else { return }
-        records[key] = DraftRecord(text: text)
+        let current = record(for: key)
+        guard current?.text != text || (current?.images ?? []) != images else { return }
+        records[key] = DraftRecord(text: text, images: images, importedShareIDs: current?.importedShareIDs)
         scheduleSave()
+    }
+
+    /// Publish text, thumbnails and the replay marker together. Failure leaves
+    /// the original draft and inbox untouched, including pending local edits.
+    public func importShare(id: String, text: String, images: [DailyChatImage], for key: DraftKey) throws {
+        let previous = record(for: key)
+        if previous?.importedShareIDs?.contains(id) == true { return }
+        let joined = [previous?.text ?? "", text].filter { !Self.isBlank($0) }.joined(separator: "\n\n")
+        let merged = (previous?.images ?? []) + images
+        guard !Self.isBlank(text) || !images.isEmpty, !joined.contains("\0"),
+              joined.utf16.count <= 100_000, merged.count <= 8 else {
+            throw MacError.server("分享内容为空或超过草稿限制（10 万字、8 张图片），请分批导入。")
+        }
+        var next = records
+        next[key] = DraftRecord(text: joined, images: merged, importedShareIDs: (previous?.importedShareIDs ?? []) + [id])
+        try Self.write(next, to: fileURL)
+        records = next
+        needsSave = false
     }
 
     public func remove(_ key: DraftKey) {
@@ -182,7 +209,7 @@ public actor DraftStore {
     }
 
     private static func activeRecords(_ records: [DraftKey: DraftRecord], cutoff: Date) -> [DraftKey: DraftRecord] {
-        records.filter { $0.value.updatedAt > cutoff && !isBlank($0.value.text) }
+        records.filter { $0.value.updatedAt > cutoff && (!isBlank($0.value.text) || $0.value.images?.isEmpty == false) }
     }
 
     private static func isBlank(_ text: String) -> Bool {

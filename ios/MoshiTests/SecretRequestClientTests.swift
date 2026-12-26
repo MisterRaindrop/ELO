@@ -23,7 +23,7 @@ import XCTest
             }
         }
         let credentials = PairedMac(baseURL: url, fingerprint: fingerprint, token: "fixture", name: "Mac", deviceID: "phone")
-        try workspace.connect(to: MacClient(credentials: credentials, requestTimeout: 1, transport: transport),
+        try await workspace.connect(to: MacClient(credentials: credentials, requestTimeout: 1, transport: transport),
                               persistence: SecretRequestTestPersistence())
         let store = SecretRequestStore(workspace: workspace)
 
@@ -326,6 +326,6 @@ import XCTest
 }
 
 @MainActor private final class SecretRequestTestPersistence: WorkspacePersistence {
-    func load() throws -> WorkspaceDocument? { nil }
-    func save(_ document: WorkspaceDocument) throws {}
+    func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { nil }
+    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {}
 }

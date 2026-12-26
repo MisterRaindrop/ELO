@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 
 /// Strictly passive centered header for Chat Home and Chat Sessions.
 /// Enforces HANDOVER-SPEC §2.8 & §5 redlines:
-/// - Unified Work typography (`16pt Semibold`, `-0.25` tracking + `11pt Regular` subtitle)
+/// - Shared Dynamic Type title and subtitle styles.
 /// - ZERO chevron, ZERO button chrome, NOT tappable (`allowsHitTesting(false)`).
 struct MinimalPassiveChatNavHeader: View {
     let title: String
@@ -24,6 +24,8 @@ struct MinimalPassiveChatNavHeader: View {
         self.compactTitle = compactTitle
     }
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     private var trimmedSubtitle: String {
         modelSubtitle.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -31,17 +33,17 @@ struct MinimalPassiveChatNavHeader: View {
     var body: some View {
         VStack(spacing: 1) {
             Text(title)
-                .font(compactTitle ? .system(size: 15, weight: .semibold) : EloTypography.navTitle)
+                .font(compactTitle ? .subheadline.weight(.semibold) : EloTypography.navTitle)
                 .tracking(EloTypography.navTitleTracking)
                 .foregroundStyle(palette.ink)
-                .lineLimit(1)
+                .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                 .truncationMode(.tail)
 
             if !trimmedSubtitle.isEmpty {
                 Text(trimmedSubtitle)
                     .font(EloTypography.navSubtitle)
                     .foregroundStyle(palette.secondary)
-                    .lineLimit(1)
+                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                     .truncationMode(.tail)
             }
         }
@@ -69,8 +71,12 @@ struct MinimalChatHomeView: View {
     private let preferences = MinimalComposerPreferences.shared
 
     @State private var draftText = ""
-    @State private var draftID = UUID().uuidString.lowercased()
-    @State private var retryMessage: (id: String, input: JSONValue)?
+    @State private var draftRevision = 0
+    @State private var retryMessage: DailyChatSubmission?
+    @State private var pendingMessage: DailyPendingMessage?
+    @State private var boundScope: ConversationScope?
+    private var draftScope: ConversationScope { store.dailyScope(nil) }
+    private var draftKey: DraftKey { .scoped(.daily, draftScope) }
 
     @State private var rawModels: [DailyChatModelOption] = []
     @State private var isLoadingModels = false
@@ -83,6 +89,7 @@ struct MinimalChatHomeView: View {
     @State private var showPhotoPicker = false
     @State private var showCameraPicker = false
     @State private var showFileImporter = false
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showVoiceSheet = false
 
     private let imageAttachmentLimit = 8
@@ -145,7 +152,8 @@ struct MinimalChatHomeView: View {
     }
 
     private var canSubmit: Bool {
-        isChatSupported
+        isChatSupported && boundScope == draftScope
+            && !isLoadingModels
             && !isSubmitting
             && !isImportingImages
             && (pendingImages.isEmpty || activeModelSupportsImages)
@@ -173,8 +181,9 @@ struct MinimalChatHomeView: View {
     }
 
     private var composerCallbacks: MinimalCapsuleComposerCallbacks {
-        MinimalCapsuleComposerCallbacks(
-            onCamera: handleCameraAction,
+        let camera: (() -> Void)? = UIImagePickerController.isSourceTypeAvailable(.camera) ? { handleCameraAction() } : nil
+        return MinimalCapsuleComposerCallbacks(
+            onCamera: camera,
             onPhotos: handlePhotosAction,
             onFiles: handleFilesAction,
             onVoice: handleVoiceAction,
@@ -201,15 +210,16 @@ struct MinimalChatHomeView: View {
         .background(palette.background.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
-        .task {
+        .task(id: draftScope) {
             await restoreSavedDraftIfNeeded()
+            if !Task.isCancelled { consumeComposerIntent() }
         }
+        .onChange(of: coordinator.composerRequestID) { _, _ in consumeComposerIntent() }
         .task(id: modelLoadKey) {
             await loadModels()
         }
-        .onChange(of: draftText) { _, newValue in
-            DraftPersistenceHelper.shared.save(newValue, for: .dailyChat(chatID: "new"))
-        }
+        .onChange(of: draftText) { persistEdit() }
+        .onChange(of: pendingImages) { persistEdit() }
         .onChange(of: pickedPhotos) { _, items in
             guard !items.isEmpty else { return }
             isImportingImages = true
@@ -322,6 +332,10 @@ struct MinimalChatHomeView: View {
 
     private var bottomDock: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let pendingMessage, pendingMessage.matches(scope: draftScope, connection: store.connectionGeneration,
+                                                         instance: store.remoteInstanceID) {
+                DailyPendingBubble(message: pendingMessage).id(pendingMessage.id)
+            }
             if let errorMessage, !errorMessage.isEmpty {
                 errorLine(errorMessage)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -340,6 +354,7 @@ struct MinimalChatHomeView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
+            LegacyDraftRecovery(keys: [.dailyChat(chatID: "new")], destination: draftKey, text: $draftText, images: pendingImages)
             MinimalCapsuleComposer(
                 text: $draftText,
                 placeholder: "询问 ELO",
@@ -371,7 +386,7 @@ struct MinimalChatHomeView: View {
     private func errorLine(_ message: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(message)
-                .font(.system(size: 12, weight: .regular))
+                .font(.system(.caption, weight: .regular))
                 .foregroundStyle(palette.bad)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityLabel("错误：\(message)")
@@ -383,7 +398,7 @@ struct MinimalChatHomeView: View {
                 errorMessage = nil
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(.caption2, weight: .semibold))
                     .foregroundStyle(palette.secondary)
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
@@ -445,7 +460,7 @@ struct MinimalChatHomeView: View {
                     EloLineIcon(kind: .close, size: 16, lineWidth: 2)
                         .foregroundStyle(palette.secondary)
                         .frame(width: 30, height: 30)
-                        .contentShape(Circle())
+                        .controlHitTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭语音输入")
@@ -485,7 +500,7 @@ struct MinimalChatHomeView: View {
         .padding(.bottom, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.background)
-        .presentationDetents([.height(236)])
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(280), .large])
         .presentationDragIndicator(.visible)
     }
 
@@ -499,16 +514,26 @@ struct MinimalChatHomeView: View {
         pickedPhotos = []
         errorMessage = nil
         retryMessage = nil
-        draftID = UUID().uuidString.lowercased()
-        DraftPersistenceHelper.shared.clear(for: .dailyChat(chatID: "new"))
+        pendingMessage = nil
+        draftRevision &+= 1
+        DraftPersistenceHelper.shared.clear(for: draftKey)
+    }
+
+    private func persistEdit() {
+        guard boundScope == draftScope else { return }
+        draftRevision &+= 1
+        DraftPersistenceHelper.shared.save(draftText, for: draftKey, images: pendingImages)
     }
 
     private func restoreSavedDraftIfNeeded() async {
-        guard draftText.isEmpty else { return }
-        guard let saved = await DraftPersistenceHelper.shared.load(for: .dailyChat(chatID: "new")),
-              !Task.isCancelled,
-              draftText.isEmpty else { return }
-        draftText = saved
+        let target = draftScope
+        if let saved = await DraftPersistenceHelper.shared.loadRecord(for: draftKey),
+           !Task.isCancelled, target == draftScope, draftText.isEmpty, pendingImages.isEmpty {
+            draftText = saved.text
+            pendingImages = saved.images ?? []
+        }
+        guard !Task.isCancelled, target == draftScope else { return }
+        boundScope = target
     }
 
     private func loadModels(refresh: Bool = false) async {
@@ -533,75 +558,66 @@ struct MinimalChatHomeView: View {
         }
     }
 
-    private func submitChat() async {
-        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, canSubmit else { return }
-
-        if rawModels.isEmpty && isChatSupported {
-            await loadModels(refresh: false)
-        }
-
-        let submittedDraft = draftText
-        let submittedImages = pendingImages
-        var input: [String: JSONValue] = [
-            "text": .string(submittedDraft),
-            "draftId": .string(draftID),
-        ]
-
-        if !submittedImages.isEmpty {
-            input["images"] = .array(submittedImages.map(\.payload))
-        }
-
+    private var submissionPayload: [String: JSONValue] {
+        var input: [String: JSONValue] = ["text": .string(draftText)]
+        if !pendingImages.isEmpty { input["images"] = .array(pendingImages.map(\.payload)) }
         if let model = selectedRawModel {
             input["binding"] = model.binding(effort: preferences.effort.rawValue)
-            if ["codex", "claude"].contains(model.driver) {
-                input["permission"] = .string("read-only")
-            }
+            if ["codex", "claude"].contains(model.driver) { input["permission"] = .string("read-only") }
         }
+        return input
+    }
 
-        let basePayload = JSONValue.object(input)
-        let messageID = retryMessage?.input == basePayload
-            ? (retryMessage?.id ?? UUID().uuidString)
-            : UUID().uuidString
-        retryMessage = (messageID, basePayload)
-        input["clientMessageId"] = .string(messageID)
-
-        let request = JSONValue.object(input)
-        guard let encoded = try? JSONEncoder().encode(request), encoded.count < 980_000 else {
-            errorMessage = "消息与图片合计过大，请减少附件或缩短内容。"
-            return
-        }
-
+    private func submitChat() async {
+        guard canSubmit, !pendingImages.isEmpty || draftText.contains(where: { !$0.isWhitespace }) else { return }
+        let connection = store.connectionGeneration
+        let submission = DailyChatSubmission(scope: draftScope, revision: draftRevision,
+                                             payload: submissionPayload, retry: retryMessage)
+        let drafts = DraftPersistenceHelper.shared
+        drafts.beginSubmission(submission)
+        defer { drafts.endSubmission(submission) }
+        retryMessage = submission
+        let pending = DailyPendingMessage(submission, connection: connection, instance: store.remoteInstanceID)
+        pendingMessage = pending
+        defer { if pendingMessage?.id == pending.id { pendingMessage = nil } }
+        var dispatched = false
         isSubmitting = true
         errorMessage = nil
         defer { isSubmitting = false }
-
         do {
-            let result = try await store.command(
-                "daily-chat:create-and-send",
-                input: request,
-                as: DailyChatStore.MutationPayload.self
-            )
+            let request = submission.request
+            let size = try await Task.detached { try JSONEncoder().encode(request).count }.value
+            guard size < 980_000 else { throw MacError.server("消息与图片合计过大，请减少附件或缩短内容。") }
+            guard !Task.isCancelled, retryMessage == submission,
+                  pending.matches(scope: draftScope, connection: store.connectionGeneration,
+                                  instance: store.remoteInstanceID) else { return }
+            dispatched = true
+            let result = try await store.command("daily-chat:create-and-send", input: request,
+                                                 as: DailyChatStore.MutationPayload.self)
+            guard pending.matches(scope: draftScope, connection: store.connectionGeneration,
+                                  instance: store.remoteInstanceID) else { return }
+            guard let returnedChat = result.chat,
+                  pending.accepts(chatID: returnedChat.id, echo: result.clientMessageId)
+            else { throw MacError.invalidResponse }
+            if pendingMessage?.id == pending.id { pendingMessage = nil }
             dailyChats.apply(result, store: store)
-            guard let returnedChat = result.chat else {
-                throw MacError.invalidResponse
-            }
-
-            DraftPersistenceHelper.shared.clear(for: .dailyChat(chatID: "new"))
-            if draftText.hasPrefix(submittedDraft) {
-                draftText = draftText.dropFirst(submittedDraft.count).trimmingCharacters(in: .whitespaces)
-            } else {
-                draftText = ""
-            }
-            pendingImages.removeAll { submittedImages.contains($0) }
+            guard retryMessage == submission else { return }
             retryMessage = nil
-            draftID = UUID().uuidString.lowercased()
+            guard submission.canClear(scope: draftScope, revision: draftRevision, payload: submissionPayload,
+                                      echoedMessageID: result.clientMessageId),
+                  drafts.clearSubmittedDraft(submission) else {
+                errorMessage = "上一条消息已发送，已保留当前编辑的草稿。"
+                return
+            }
+            draftText = ""
+            pendingImages = []
             dismissKeyboard()
             coordinator.openDailyChat(returnedChat.id)
         } catch {
-            if !Task.isCancelled {
-                errorMessage = error.localizedDescription
-            }
+            guard retryMessage == submission,
+                  pending.matches(scope: draftScope, connection: store.connectionGeneration,
+                                  instance: store.remoteInstanceID) else { return }
+            errorMessage = DailyPendingMessage.failureMessage(error, dispatched: dispatched)
         }
     }
 
@@ -640,6 +656,14 @@ struct MinimalChatHomeView: View {
     private func handleFilesAction() {
         errorMessage = nil
         showFileImporter = true
+    }
+
+    private func consumeComposerIntent() {
+        guard boundScope == draftScope, let intent = coordinator.takeComposerIntent(for: draftScope, store: store) else { return }
+        switch intent {
+        case .beginVoice: handleVoiceAction()
+        case .text: draftText = intent.appending(to: draftText)
+        }
     }
 
     private func handleVoiceAction() {
@@ -825,7 +849,7 @@ private struct MinimalChatPendingThumbnail: View {
             .overlay(alignment: .topTrailing) {
                 Button(action: onRemove) {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(.callout, weight: .semibold))
                         .foregroundStyle(palette.ink)
                         .background(palette.card, in: Circle())
                         .frame(width: 24, height: 24)
@@ -879,13 +903,16 @@ private struct MinimalChatCameraPicker: UIViewControllerRepresentable {
 
 // MARK: - Private JPEG Compressor
 
-private enum MinimalChatPhotoCompressor {
+enum MinimalChatPhotoCompressor {
     nonisolated static func jpegBase64(from data: Data) -> String? {
         jpegData(from: data)?.base64EncodedString()
     }
 
     nonisolated static func jpegData(from data: Data) -> Data? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        // The share inbox also accepts text and other file types. ImageIO can
+        // create an untyped source for those, but it cannot make a thumbnail.
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) != nil, CGImageSourceGetCount(source) > 0 else { return nil }
         for size in [1600, 1100, 800, 500, 320] {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,

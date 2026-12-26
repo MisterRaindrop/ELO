@@ -117,17 +117,56 @@ final class ChatMarkdownCache: @unchecked Sendable {
     // All cache and prewarm bookkeeping access is locked. Rendering and decoding
     // run outside the lock, so a worker cannot block a visible row's cache hit.
     private let lock = NSLock()
-    private let documents = ChatLRUCache<String, ChatMarkdownDocument>(capacity: 512)
-    private let fileCitations = ChatLRUCache<String, [FileCitation]>(capacity: 512)
-    private let media = ChatLRUCache<String, [CachedMediaLink]>(capacity: 512)
-    private let tokens = ChatLRUCache<CodeKey, [[CodeToken]]>(capacity: 512)
-    private let linkifiedText = ChatLRUCache<String, AttributedString>(capacity: 2048)
-    private let parsedUsers = ChatLRUCache<String, ParsedUserMessage>(capacity: 512)
-    private let userPreviews = ChatLRUCache<UserPreviewKey, CollapsedUserPreview>(capacity: 512)
-    private let renderedDocuments = ChatLRUCache<RenderKey, ChatRenderedDocument>(capacity: 1024)
-    private let highlightedCode = ChatLRUCache<HighlightKey, AttributedString>(capacity: 512)
-    private let prose = ChatLRUCache<ProseKey, NSAttributedString?>(capacity: 1024)
-    private let decodedImages = ChatLRUCache<ImageKey, UIImage?>(capacity: 64)
+    // Charge retained source keys as well as the payload. Text estimates include
+    // backing storage and run metadata; shared String buffers may be counted twice.
+    private let documents = ChatLRUCache<String, ChatMarkdownDocument>(capacity: 512, byteLimit: 3 << 20) { key, doc in
+        key.utf8.count * 2 + doc.blocks.reduce(128) { sum, block in
+            switch block {
+            case .table(let headers, let rows): sum + 96 + headers.count * 24 + rows.reduce(0) { $0 + 32 + $1.count * 24 }
+            case .list(let items): sum + 96 + items.count * 64
+            default: sum + 96
+            }
+        }
+    }
+    private let fileCitations = ChatLRUCache<String, [FileCitation]>(capacity: 512, byteLimit: 1 << 20) {
+        128 + $0.utf8.count * 2 + $1.count * 160
+    }
+    private let media = ChatLRUCache<String, [CachedMediaLink]>(capacity: 512, byteLimit: 1 << 20) {
+        128 + $0.utf8.count * 2 + $1.count * 256
+    }
+    private let tokens = ChatLRUCache<CodeKey, [[CodeToken]]>(capacity: 512, byteLimit: 2 << 20) { key, lines in
+        128 + key.language.utf8.count + key.code.utf8.count * 2 + lines.reduce(0) { $0 + 32 + $1.count * 48 }
+    }
+    private let linkifiedText = ChatLRUCache<String, AttributedString>(capacity: 2048, byteLimit: 4 << 20) {
+        256 + $0.utf8.count * 3 + $1.runs.count * 112
+    }
+    private let parsedUsers = ChatLRUCache<String, ParsedUserMessage>(capacity: 512, byteLimit: 1 << 20) {
+        128 + $0.utf8.count * 2 + $1.attachments.count * 96
+    }
+    private let userPreviews = ChatLRUCache<UserPreviewKey, CollapsedUserPreview>(capacity: 512, byteLimit: 1 << 20) {
+        128 + $0.text.utf8.count + $1.preview.utf8.count
+    }
+    private let renderedDocuments = ChatLRUCache<RenderKey, ChatRenderedDocument>(capacity: 1024, byteLimit: 6 << 20) { key, doc in
+        key.source.utf8.count * 3 + doc.segments.reduce(256) { sum, segment in
+            switch segment {
+            case .prose(let prose): sum + 128 + prose.runs.count * 112
+            case .table(let headers, let rows): sum + 96 + headers.count * 24 + rows.reduce(0) { $0 + 32 + $1.count * 24 }
+            case .code: sum + 96
+            }
+        }
+    }
+    private let highlightedCode = ChatLRUCache<HighlightKey, AttributedString>(capacity: 512, byteLimit: 2 << 20) {
+        256 + $0.code.code.utf8.count * 3 + $0.code.language.utf8.count + $1.runs.count * 112
+    }
+    private let prose = ChatLRUCache<ProseKey, NSAttributedString?>(capacity: 1024, byteLimit: 4 << 20) {
+        256 + $0.render.source.utf8.count + ($1?.length ?? 0) * 8
+    }
+    private let decodedImages = ChatLRUCache<ImageKey, UIImage?>(capacity: 64, byteLimit: 16 << 20) { key, image in
+        switch key {
+        case .base64(let text), .provided(let text):
+            return 128 + text.utf8.count + (image?.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
+        }
+    }
     private let linkify: @Sendable (String) -> AttributedString
     private var prewarming: Set<ProseKey> = []
     private var prewarmGeneration = 0
@@ -171,6 +210,26 @@ final class ChatMarkdownCache: @unchecked Sendable {
         }
     }
 
+    func cachedDocument(for source: String, dark: Bool) -> ChatRenderedDocument? {
+        lock.withLock { renderedDocuments.cachedValue(for: RenderKey(source: source, dark: dark)) }
+    }
+
+    @concurrent func prepareDocument(for source: String, dark: Bool) async -> ChatRenderedDocument? {
+        var cells = ChatRenderBudget.tableCells
+        return prewarmMarkdown(for: source, dark: dark, cells: &cells)
+    }
+
+    func prewarmMarkdown(for source: String, dark: Bool, cells: inout Int) -> ChatRenderedDocument? {
+        guard !Task.isCancelled else { return nil }
+        let key = RenderKey(source: source, dark: dark)
+        let generation = lock.withLock { prewarmGeneration }
+        let document = renderedDocument(for: key, generation: generation)
+        // A memory warning may invalidate warming, but the visible card still
+        // needs this result. Its SwiftUI task will only restart if the key changes.
+        _ = prepareSegments(document, dark: dark, generation: generation, cells: &cells)
+        return Task.isCancelled ? nil : document
+    }
+
     func renderedDocument(for source: String, dark: Bool) -> ChatRenderedDocument {
         renderedDocument(for: RenderKey(source: source, dark: dark), generation: nil)
     }
@@ -200,15 +259,20 @@ final class ChatMarkdownCache: @unchecked Sendable {
         prewarmWindow(sources: sources, dark: dark, priority: .userInitiated)
     }
 
+    enum PrewarmMode: Sendable { case markdownOnly, nativeProseLayout }
+
     /// Supply the nearest rows first. The returned task can cancel this window.
     @MainActor @discardableResult
-    func prewarmWindow(sources: [String], dark: Bool, priority: TaskPriority) -> Task<Void, Never> {
+    func prewarmWindow(sources: [String], dark: Bool, priority: TaskPriority,
+                       mode: PrewarmMode = .nativeProseLayout) -> Task<Void, Never> {
         let category = UIApplication.shared.preferredContentSizeCategory
         let (generation, pending) = lock.withLock {
             var pending: [ProseKey] = []
             for source in sources {
                 let key = ProseKey(render: RenderKey(source: source, dark: dark), category: category)
-                guard prose.cachedValue(for: key) == nil else { continue }
+                if mode == .markdownOnly {
+                    guard renderedDocuments.cachedValue(for: key.render) == nil else { continue }
+                } else if prose.cachedValue(for: key) != nil { continue }
                 if prewarming.insert(key).inserted { pending.append(key) }
                 if pending.count == 60 { break }
             }
@@ -222,19 +286,25 @@ final class ChatMarkdownCache: @unchecked Sendable {
                     if self.prewarmGeneration == generation { self.prewarming.subtract(pending) }
                 }
             }
+            var cells = ChatRenderBudget.tableCellsPerWindow
             for key in pending {
                 guard !Task.isCancelled,
                       self.lock.withLock({ self.prewarmGeneration == generation }) else { return }
-                _ = self.prewarmSource(for: key, generation: generation)
+                if mode == .markdownOnly {
+                    let rendered = self.renderedDocument(for: key.render, generation: generation)
+                    _ = self.prepareSegments(rendered, dark: key.render.dark, generation: generation, cells: &cells)
+                } else {
+                    _ = self.prewarmSource(for: key, generation: generation, cells: &cells)
+                }
             }
         }
     }
 
     /// Width-independent work shared by the chat window and the layout prefetcher.
-    func prewarmSource(for source: String, dark: Bool, category: UIContentSizeCategory) -> NSAttributedString? {
+    func prewarmSource(for source: String, dark: Bool, category: UIContentSizeCategory, cells: inout Int) -> NSAttributedString? {
         let key = ProseKey(render: RenderKey(source: source, dark: dark), category: category)
         let generation = lock.withLock { prewarmGeneration }
-        return prewarmSource(for: key, generation: generation)
+        return prewarmSource(for: key, generation: generation, cells: &cells)
     }
 
     func clear() {
@@ -261,9 +331,12 @@ final class ChatMarkdownCache: @unchecked Sendable {
         let (current, cached) = lock.withLock { (prewarmGeneration, cache.cachedValue(for: key)) }
         if let cached { return cached }
         let built = makeValue()
+        let bytes = cache.estimate(key, built)
         return lock.withLock {
             guard prewarmGeneration == (generation ?? current), !Task.isCancelled else { return built }
-            return cache.value(for: key) { built }
+            if let existing = cache.cachedValue(for: key) { return existing }
+            cache.store(built, for: key, bytes: bytes)
+            return built
         }
     }
 
@@ -331,29 +404,41 @@ final class ChatMarkdownCache: @unchecked Sendable {
         }
     }
 
-    private func prewarmSource(for key: ProseKey, generation: Int) -> NSAttributedString? {
+    private func prewarmSource(for key: ProseKey, generation: Int, cells: inout Int) -> NSAttributedString? {
         let rendered = renderedDocument(for: key.render, generation: generation)
-        guard lock.withLock({ prewarmGeneration == generation }) else { return nil }
+        guard prepareSegments(rendered, dark: key.render.dark, generation: generation, cells: &cells) else { return nil }
+        return proseAttributedString(for: key, generation: generation, rendered: rendered)
+    }
+
+    private func prepareSegments(_ rendered: ChatRenderedDocument, dark: Bool, generation: Int, cells: inout Int) -> Bool {
+        guard lock.withLock({ prewarmGeneration == generation }) else { return false }
+        let allocation = min(cells, ChatRenderBudget.tableCells)
+        var remainingCells = allocation
+        defer { cells -= allocation - remainingCells }
         for segment in rendered.segments {
-            guard !Task.isCancelled else { return nil }
+            guard !Task.isCancelled else { return false }
             switch segment {
             case .code(let language, let code):
                 // Warm the same collapsed source that HighlightedCodeCard paints.
                 let preview = codePreview(for: code)
-                let highlight = HighlightKey(code: CodeKey(code: preview.preview, language: language), dark: key.render.dark)
+                let highlight = HighlightKey(code: CodeKey(code: preview.preview, language: language), dark: dark)
                 _ = highlightedCode(for: highlight, generation: generation)
             case .table(let headers, let rows):
-                for header in headers { _ = linkified(for: header, generation: generation) }
-                for row in rows {
-                    guard !Task.isCancelled else { return nil }
-                    for cell in row { _ = linkified(for: cell, generation: generation) }
+                guard remainingCells > 0 else { continue }
+                for row in [headers] + rows.prefix(ChatRenderBudget.tableRows) {
+                    guard !Task.isCancelled, lock.withLock({ prewarmGeneration == generation }) else { return false }
+                    for cell in row.prefix(min(ChatRenderBudget.tableColumns, remainingCells)) {
+                        _ = linkified(for: cell, generation: generation)
+                        remainingCells -= 1
+                    }
+                    if remainingCells == 0 { break }
                 }
             case .prose:
                 break
             }
         }
-        guard !Task.isCancelled else { return nil }
-        return proseAttributedString(for: key, generation: generation, rendered: rendered)
+        guard !Task.isCancelled else { return false }
+        return true
     }
 
     nonisolated private static func extractMediaLinks(from source: String) -> [CachedMediaLink] {
@@ -451,23 +536,30 @@ final class ChatMarkdownCache: @unchecked Sendable {
 final class ChatLRUCache<Key: Hashable, Value> {
     private final class Entry {
         let key: Key
-        var value: Value
+        let value: Value
+        let bytes: Int
         weak var previous: Entry?
         var next: Entry?
 
-        init(key: Key, value: Value) {
+        init(key: Key, value: Value, bytes: Int) {
+            self.bytes = bytes
             self.key = key
             self.value = value
         }
     }
 
     private let capacity: Int
+    private let byteLimit: Int
+    let estimate: @Sendable (Key, Value) -> Int
+    private(set) var totalBytes = 0
     private var entries: [Key: Entry] = [:]
     private var leastRecent: Entry?
     private var mostRecent: Entry?
 
-    init(capacity: Int) {
+    init(capacity: Int, byteLimit: Int, estimate: @escaping @Sendable (Key, Value) -> Int) {
         self.capacity = capacity
+        self.byteLimit = byteLimit
+        self.estimate = estimate
     }
 
     func cachedValue(for key: Key) -> Value? {
@@ -486,22 +578,27 @@ final class ChatLRUCache<Key: Hashable, Value> {
         return value
     }
 
-    func store(_ value: Value, for key: Key) {
-        if let entry = entries[key] {
-            entry.value = value
-            _ = cachedValue(for: key)
-            return
+    func store(_ value: Value, for key: Key, bytes: Int? = nil) {
+        let cost = max(0, bytes ?? estimate(key, value))
+        if let entry = entries.removeValue(forKey: key) {
+            unlink(entry)
+            totalBytes -= entry.bytes
         }
-        if entries.count == capacity, let oldest = leastRecent {
+        // A single oversized artifact may render once without evicting every hot row.
+        guard capacity > 0, cost <= byteLimit else { return }
+        while entries.count >= capacity || totalBytes > byteLimit - cost, let oldest = leastRecent {
             unlink(oldest)
             entries.removeValue(forKey: oldest.key)
+            totalBytes -= oldest.bytes
         }
-        let entry = Entry(key: key, value: value)
+        let entry = Entry(key: key, value: value, bytes: cost)
         entries[key] = entry
+        totalBytes += cost
         append(entry)
     }
 
     func removeAll() {
+        totalBytes = 0
         leastRecent = nil
         mostRecent = nil
         entries.removeAll()
@@ -529,5 +626,15 @@ final class ChatLRUCache<Key: Hashable, Value> {
             leastRecent = entry
         }
         mostRecent = entry
+    }
+}
+
+
+@MainActor enum ChatMemoryPressure {
+    static func clearCaches() {
+        ChatTextLayoutEngine.shared.clear()
+        ChatMarkdownCache.shared.clear()
+        ChatImageDecoder.shared.clearThumbnails()
+        BotImageCache.shared.clearOriginals()
     }
 }

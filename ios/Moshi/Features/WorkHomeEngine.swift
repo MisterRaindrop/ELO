@@ -1,20 +1,25 @@
 import Foundation
 import MoshiCore
+import Observation
 
 struct WorkHomeProjection: Equatable, Sendable {
     let active: [MinimalWorkHomeItem]
     let idle: [MinimalWorkHomeItem]
+    let exceptions: [MinimalWorkHomeItem]
+    let offlineHosts: [String]
+    let botCount: Int
+    var hasContent: Bool { !active.isEmpty || !idle.isEmpty || !exceptions.isEmpty || !offlineHosts.isEmpty }
 
     var waitingCount: Int { active.count { $0.status == .waiting } }
 }
 
 enum WorkHomeEngine {
-    @MainActor
     static func build(
         topology: WorkspaceTopology,
         isRemote: Bool,
         macName: String,
         botSnapshot: JSONValue,
+        botStatuses: [String: BotMonitor.Status],
         localBots: [Bot],
         localMessages: [ChatMessage],
         archivedSessionIDs: Set<String> = [],
@@ -22,11 +27,14 @@ enum WorkHomeEngine {
     ) -> WorkHomeProjection {
         var active: [MinimalWorkHomeItem] = []
         var idle: [MinimalWorkHomeItem] = []
+        var exceptions: [MinimalWorkHomeItem] = []
+        var botCount = 0
 
         func append(_ item: MinimalWorkHomeItem) {
             switch item.status {
             case .waiting, .running: active.append(item)
-            case .idle: idle.append(item)
+            case .idle, .done: idle.append(item)
+            case .failed, .unavailable: exceptions.append(item)
             }
         }
 
@@ -35,22 +43,26 @@ enum WorkHomeEngine {
             let status: MinimalWorkHomeStatus = switch item.column {
             case .waiting: .waiting
             case .running: .running
-            case .paused, .done, .failed, .unavailable: .idle
+            case .paused: .idle
+            case .done: .done
+            case .failed: .failed
+            case .unavailable: .unavailable
             }
             let host = item.host?.name ?? session.hostID
             let isLocal = ["mac", "local", "localhost"].contains(session.hostID.lowercased())
                 || (!macName.isEmpty && host.caseInsensitiveCompare(macName) == .orderedSame)
             let date = session.activityDate ?? item.task?.updatedAt
             append(MinimalWorkHomeItem(
-                id: "session:\(item.id)", target: .session(id: item.id), isBot: false,
+                id: "session:\(item.id)", target: .session(id: item.id), hostID: session.hostID, isBot: false,
                 title: session.name, projectLabel: projectLabel(for: item), hostLabel: isLocal ? "本机" : host,
                 status: status, timeText: relativeTimeLabel(from: date, now: now), sortDate: date ?? .distantPast
             ))
         }
 
         func appendBot(id: String, title: String, status: MinimalWorkHomeStatus, date: Date?) {
+            botCount += 1
             append(MinimalWorkHomeItem(
-                id: "bot:\(id)", target: .botConversation(id: id), isBot: true,
+                id: "bot:\(id)", target: .botConversation(id: id), hostID: nil, isBot: true,
                 title: title, projectLabel: "Bot", hostLabel: "本机",
                 status: status, timeText: relativeTimeLabel(from: date, now: now), sortDate: date ?? .distantPast
             ))
@@ -69,17 +81,19 @@ enum WorkHomeEngine {
                 let title = kind == "group"
                     ? (conversation["name"].string ?? "群聊")
                     : (member.flatMap { botNames[$0] } ?? conversation["name"].string ?? "Bot")
-                let status: MinimalWorkHomeStatus = switch BotMonitor.status(botSnapshot, id) {
+                let status: MinimalWorkHomeStatus = switch botStatuses[id] ?? .idle {
                 case .needsYou: .waiting
                 case .running: .running
                 case .idle: .idle
                 }
-                let date = conversation["updatedAt"].string.flatMap(BotListTime.date)
+                let date = conversation["updatedAt"].string.flatMap(botDate)
                 appendBot(id: id, title: title, status: status, date: date)
             }
         } else {
             var lastMessageDates: [String: Date] = [:]
-            for message in localMessages { lastMessageDates[message.botID] = message.createdAt }
+            for message in localMessages {
+                lastMessageDates[message.botID] = max(lastMessageDates[message.botID] ?? .distantPast, message.createdAt)
+            }
             for bot in localBots {
                 appendBot(id: bot.id, title: bot.name, status: .idle, date: lastMessageDates[bot.id])
             }
@@ -90,7 +104,15 @@ enum WorkHomeEngine {
             return recentFirst(left, right)
         }
         idle.sort(by: recentFirst)
-        return WorkHomeProjection(active: active, idle: idle)
+        exceptions.sort(by: recentFirst)
+        if isRemote, botCount == 0 { botCount = botSnapshot["bots"].array.count }
+        return WorkHomeProjection(active: active, idle: idle, exceptions: exceptions,
+                                  offlineHosts: topology.hosts.filter { !$0.online }.map(\.name), botCount: botCount)
+    }
+
+    private static func botDate(_ stamp: String) -> Date? {
+        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(stamp))
+            ?? (try? Date.ISO8601FormatStyle().parse(stamp))
     }
 
     static func relativeTimeLabel(from date: Date?, now: Date = .now) -> String {
@@ -113,7 +135,180 @@ enum WorkHomeEngine {
 
     private static func recentFirst(_ left: MinimalWorkHomeItem, _ right: MinimalWorkHomeItem) -> Bool {
         if left.sortDate != right.sortDate { return left.sortDate > right.sortDate }
-        return left.title < right.title
+        if left.title != right.title { return left.title < right.title }
+        return left.id < right.id
+    }
+}
+
+enum WorkHomePhase: Equatable {
+    case disconnected, connecting, syncingCache, active, empty, partial, failed
+
+    static func resolve(projection: WorkHomeProjection?, synced: Bool, failed: Bool, disconnected: Bool = false) -> Self {
+        resolve(loaded: projection != nil, hasContent: projection?.hasContent == true,
+                partial: projection?.offlineHosts.isEmpty == false || projection?.exceptions.isEmpty == false,
+                empty: projection?.active.isEmpty == true, synced: synced, failed: failed, disconnected: disconnected)
+    }
+
+    static func resolve(loaded: Bool, hasContent: Bool, partial: Bool, empty: Bool,
+                        synced: Bool, failed: Bool, disconnected: Bool) -> Self {
+        if failed { return .failed }
+        if disconnected { return .disconnected }
+        guard loaded else { return .connecting }
+        if !synced { return hasContent ? .syncingCache : .connecting }
+        if partial { return .partial }
+        return empty ? .empty : .active
+    }
+}
+
+/// A single cache per compact window, independent of the drawer transition
+/// and navigation stack lifetimes. Only the last result of each kind is retained.
+@MainActor @Observable final class WorkProjectionCache {
+    struct WorkspaceKey: Equatable, Sendable {
+        let connection: UUID
+        let topologyRevision: UInt64
+        let macName: String
+        let archiveRevision: UInt64
+    }
+    struct HomeKey: Equatable, Sendable {
+        let workspace: WorkspaceKey
+        let isRemote: Bool
+        let botRevision: UInt64?
+    }
+    struct DrawerKey: Equatable, Sendable {
+        let workspace: WorkspaceKey
+        let groupBy: SidebarGroupBy
+        let sortBy: SidebarSortBy
+        let hideIdle: Bool
+    }
+    struct ChatsKey: Equatable, Sendable {
+        let connection: UUID
+        let instance: String?
+        let revision: UInt64?
+    }
+    let preferences: SidebarPreferencesStore
+    let inbox = WorkInboxProjectionCache()
+    @ObservationIgnored private var archivedIDs: Set<String>
+    private(set) var archiveRevision: UInt64 = 0
+    private(set) var home: (key: HomeKey, value: WorkHomeProjection)?
+    private(set) var board: (key: WorkspaceKey, value: WorkBoardProjection)?
+    private var botCount: (connection: UUID, value: Int)?
+    private(set) var drawer: (key: DrawerKey, groups: [SidebarGroupModel], waitingCount: Int)?
+    private(set) var chats: (key: ChatsKey, pinned: [DailyChatSummary], recent: [DailyChatSummary])?
+
+    init(defaults: UserDefaults = .standard) {
+        preferences = SidebarPreferencesStore(defaults: defaults)
+        archivedIDs = SessionArchiveStore.archivedIDs(defaults: defaults)
+    }
+
+    func updateArchive(_ ids: Set<String>) {
+        guard ids != archivedIDs else { return }
+        archivedIDs = ids
+        archiveRevision &+= 1
+    }
+
+    func workspaceKey(_ store: WorkspaceStore) -> WorkspaceKey {
+        WorkspaceKey(connection: store.connectionGeneration, topologyRevision: store.topologyRevision,
+                     macName: store.macName, archiveRevision: archiveRevision)
+    }
+
+    func homeKey(_ store: WorkspaceStore) -> HomeKey {
+        let monitor = BotMonitor.shared
+        // The monitor's client identity is deliberately Observation-ignored.
+        // Always observe its revision while remote, including before the first poll.
+        let revision: UInt64?
+        if store.isRemote {
+            let version = monitor.botRevision
+            revision = monitor.matches(store) ? version : nil
+        } else {
+            revision = store.localBotRevision
+        }
+        return HomeKey(workspace: workspaceKey(store), isRemote: store.isRemote, botRevision: revision)
+    }
+
+    func drawerKey(_ store: WorkspaceStore) -> DrawerKey {
+        DrawerKey(workspace: workspaceKey(store), groupBy: preferences.groupBy,
+                  sortBy: preferences.sortBy, hideIdle: preferences.hideIdle)
+    }
+
+    func chatsKey(_ store: WorkspaceStore, _ daily: DailyChatStore) -> ChatsKey {
+        ChatsKey(connection: store.connectionGeneration, instance: store.remoteInstanceID,
+                 revision: daily.matches(store) ? daily.chatsRevision : nil)
+    }
+
+    // Keep cached rows visible during a refresh, but never across connections.
+    func visibleHome(_ store: WorkspaceStore) -> WorkHomeProjection? {
+        guard home?.key.workspace.connection == store.connectionGeneration else { return nil }
+        return home?.value
+    }
+
+    func visibleBotCount(_ store: WorkspaceStore) -> Int {
+        guard let botCount, botCount.connection == store.connectionGeneration else { return 0 }
+        return botCount.value
+    }
+
+    func visibleDrawer(_ store: WorkspaceStore) -> (groups: [SidebarGroupModel], waitingCount: Int)? {
+        guard let drawer, drawer.key.workspace.connection == store.connectionGeneration else { return nil }
+        return (drawer.groups, drawer.waitingCount)
+    }
+
+    func prepareHome(_ key: HomeKey, store: WorkspaceStore) async {
+        guard home?.key != key, key == homeKey(store),
+              let topology = await store.topology(for: key.workspace.topologyRevision),
+              key == homeKey(store) else { return }
+        let useMonitor = key.isRemote && key.botRevision != nil
+        let snapshot: JSONValue = useMonitor ? BotMonitor.shared.snapshot : [:]
+        let statuses = useMonitor ? BotMonitor.shared.statuses : [:]
+        let bots = key.isRemote ? [] : store.bots
+        let messages = key.isRemote ? [] : store.messages
+        let projection = await Self.prepare { [archivedIDs] in
+            WorkHomeEngine.build(topology: topology, isRemote: key.isRemote, macName: key.workspace.macName,
+                                 botSnapshot: snapshot, botStatuses: statuses, localBots: bots, localMessages: messages,
+                                 archivedSessionIDs: archivedIDs)
+        }
+        guard !Task.isCancelled, key == homeKey(store) else { return }
+        home = (key, projection)
+        if botCount?.connection != key.workspace.connection || botCount?.value != projection.botCount {
+            botCount = (key.workspace.connection, projection.botCount)
+        }
+    }
+
+    func prepareBoard(_ key: WorkspaceKey, store: WorkspaceStore) async {
+        guard board?.key != key, key == workspaceKey(store),
+              let topology = await store.topology(for: key.topologyRevision),
+              key == workspaceKey(store) else { return }
+        let result = await Self.prepare { [archivedIDs] in
+            WorkBoardProjection(sessions: topology.sessions, archivedIDs: archivedIDs)
+        }
+        guard !Task.isCancelled, key == workspaceKey(store) else { return }
+        board = (key, result)
+    }
+
+    func prepareDrawer(_ key: DrawerKey, store: WorkspaceStore) async {
+        guard drawer?.key != key, key == drawerKey(store),
+              let topology = await store.topology(for: key.workspace.topologyRevision),
+              key == drawerKey(store) else { return }
+        let result = await Self.prepare { [archivedIDs] in
+            let groups = SidebarGroupingEngine.buildGroups(
+                topology: topology, macName: key.workspace.macName, groupBy: key.groupBy,
+                sortBy: key.sortBy, hideIdle: key.hideIdle, archivedIDs: archivedIDs
+            )
+            let waiting = groups.reduce(0) { $0 + $1.items.count { $0.column == .waiting } }
+            return (groups, waiting)
+        }
+        guard !Task.isCancelled, key == drawerKey(store) else { return }
+        drawer = (key, result.0, result.1)
+    }
+
+    func prepareChats(_ key: ChatsKey, store: WorkspaceStore, daily: DailyChatStore) async {
+        guard chats?.key != key, key == chatsKey(store, daily) else { return }
+        let rows = key.revision == nil ? [] : daily.chats
+        let result = await Self.prepare { SidebarGroupingEngine.partitionDailyChats(rows) }
+        guard !Task.isCancelled, key == chatsKey(store, daily) else { return }
+        chats = (key, result.pinned, result.recent)
+    }
+
+    @concurrent private static func prepare<Result: Sendable>(_ build: @Sendable () -> Result) async -> Result {
+        build()
     }
 }
 
@@ -149,6 +344,7 @@ struct WorkInboxRowItem: Identifiable, Equatable, Sendable {
     let canUnarchive: Bool
     let sessionID: String?
     let inboxItem: MobileInboxItem?
+    var hostID: String? = nil
 
     var metaMonoText: String {
         "\(projectLabel) · \(hostLabel)"
@@ -205,13 +401,13 @@ struct WorkInboxLocalArchiveStore: Sendable {
 }
 
 extension WorkHomeEngine {
-    @MainActor
     static func buildInbox(
         inboxSnapshot: MobileInboxSnapshot?,
         topology: WorkspaceTopology,
         isRemote: Bool,
         macName: String,
         botSnapshot: JSONValue,
+        botStatuses: [String: BotMonitor.Status],
         localBots: [Bot],
         localMessages: [ChatMessage],
         archivedSessionIDs: Set<String> = [],
@@ -278,7 +474,8 @@ extension WorkHomeEngine {
                     canArchive: resolvedBucket == .inbox,
                     canUnarchive: resolvedBucket == .settled && (item.actions.contains(.unarchive) || isLocallyArchived),
                     sessionID: item.sessionId,
-                    inboxItem: item
+                    inboxItem: item,
+                    hostID: item.hostId ?? resolvedSession?.session.hostID
                 )
 
                 switch resolvedBucket {
@@ -319,7 +516,8 @@ extension WorkHomeEngine {
                     canArchive: false,
                     canUnarchive: false,
                     sessionID: item.id,
-                    inboxItem: nil
+                    inboxItem: nil,
+                    hostID: session.hostID
                 ))
                 continue
             }
@@ -327,9 +525,9 @@ extension WorkHomeEngine {
             // When live Mac inbox is active, uncovered sessions are typically plain idle terminals
             // or already-settled sessions, except active waiting/failed states.
             let defaultInInbox: Bool = switch item.column {
-            case .waiting, .failed: true
+            case .waiting, .failed, .unavailable: true
             case .done: !hasLiveInbox
-            case .paused, .unavailable, .running: false
+            case .paused, .running: false
             }
 
             let inInbox: Bool = {
@@ -353,7 +551,9 @@ extension WorkHomeEngine {
                     return (.failed, inInbox ? "失败" : "已归档", 2)
                 case .done:
                     return (.completed, inInbox ? "已完成" : "已归档", 4)
-                case .paused, .unavailable, .running:
+                case .unavailable:
+                    return (.failed, inInbox ? "不可用" : "已归档", 2)
+                case .paused, .running:
                     return (.idle, isLocallyArchived ? "已归档" : "空闲", 6)
                 }
             }()
@@ -373,7 +573,8 @@ extension WorkHomeEngine {
                 canArchive: inInbox,
                 canUnarchive: !inInbox && (isLocallyArchived || defaultInInbox),
                 sessionID: item.id,
-                inboxItem: nil
+                inboxItem: nil,
+                hostID: session.hostID
             )
             if inInbox { inbox.append(row) } else { archived.append(row) }
         }
@@ -393,13 +594,13 @@ extension WorkHomeEngine {
                 let title = kind == "group"
                     ? (conversation["name"].string ?? "群聊")
                     : (member.flatMap { botNames[$0] } ?? conversation["name"].string ?? "Bot")
-                let date = conversation["updatedAt"].string.flatMap(BotListTime.date)
+                let date = conversation["updatedAt"].string.flatMap(botDate)
                 let key = "bot:\(id)"
                 let eventID = "bot:\(Int(date?.timeIntervalSince1970 ?? 0))"
                 let isLocallyArchived = localArchivedEvents[key] == eventID
                 let isOptimisticallyArchived = optimisticallyArchivedIDs.contains(key)
                 let isOptimisticallyUnarchived = optimisticallyUnarchivedIDs.contains(key)
-                let status = BotMonitor.status(botSnapshot, id)
+                let status = botStatuses[id] ?? .idle
                 let time = relativeTimeLabel(from: date, now: now)
 
                 switch status {
@@ -433,7 +634,9 @@ extension WorkHomeEngine {
             }
         } else if !hasLiveInbox {
             var lastMessageDates: [String: Date] = [:]
-            for message in localMessages { lastMessageDates[message.botID] = message.createdAt }
+            for message in localMessages {
+                lastMessageDates[message.botID] = max(lastMessageDates[message.botID] ?? .distantPast, message.createdAt)
+            }
             for bot in localBots where !coveredBotConvIDs.contains(bot.id) {
                 let date = lastMessageDates[bot.id]
                 archived.append(WorkInboxRowItem(
@@ -557,22 +760,41 @@ extension WorkHomeEngine {
 final class WorkInboxStore {
     static let shared = WorkInboxStore()
 
-    private(set) var inboxSnapshot: MobileInboxSnapshot?
+    // Timestamp-only polls do not invalidate the shared inbox and archive projection.
+    private(set) var revision: UInt64 = 0
+    private var connection: UUID?
+    private(set) var inboxSnapshot: MobileInboxSnapshot? {
+        didSet {
+            if oldValue?.isFallback != inboxSnapshot?.isFallback || oldValue?.items != inboxSnapshot?.items {
+                revision &+= 1
+            }
+        }
+    }
     private(set) var inboxClient: MacClient?
-    private(set) var archivedSessionIDs: Set<String> = SessionArchiveStore.archivedIDs()
-    private(set) var localArchivedEvents: [String: String] = WorkInboxLocalArchiveStore.load()
-    private(set) var optimisticallyArchivedIDs: Set<String> = []
-    private(set) var optimisticallyUnarchivedIDs: Set<String> = []
+    private(set) var archivedSessionIDs: Set<String> = SessionArchiveStore.archivedIDs() {
+        didSet { if oldValue != archivedSessionIDs { revision &+= 1 } }
+    }
+    private(set) var localArchivedEvents: [String: String] = WorkInboxLocalArchiveStore.load() {
+        didSet { if oldValue != localArchivedEvents { revision &+= 1 } }
+    }
+    private(set) var optimisticallyArchivedIDs: Set<String> = [] {
+        didSet { if oldValue != optimisticallyArchivedIDs { revision &+= 1 } }
+    }
+    private(set) var optimisticallyUnarchivedIDs: Set<String> = [] {
+        didSet { if oldValue != optimisticallyUnarchivedIDs { revision &+= 1 } }
+    }
     private(set) var loading = false
     private(set) var errorMessage: String?
 
     func activeSnapshot(for store: WorkspaceStore) -> MobileInboxSnapshot? {
-        guard store.isRemote, inboxClient === store.macClient else { return nil }
+        guard store.isRemote, connection == store.connectionGeneration, inboxClient === store.macClient else { return nil }
         return inboxSnapshot
     }
 
     func syncClientIfNeeded(_ store: WorkspaceStore) {
-        if inboxClient !== store.macClient {
+        if connection != store.connectionGeneration || inboxClient !== store.macClient {
+            connection = store.connectionGeneration
+            loading = false
             inboxClient = store.macClient
             inboxSnapshot = nil
             errorMessage = nil
@@ -590,21 +812,24 @@ final class WorkInboxStore {
     func refresh(store: WorkspaceStore, silent: Bool) async {
         syncClientIfNeeded(store)
         guard store.isRemote, let client = store.macClient else { return }
+        let generation = store.connectionGeneration
         if !silent { loading = true }
-        defer { if !silent { loading = false } }
+        defer { if !silent, connection == generation { loading = false } }
         do {
             let next = try await store.mobileInbox()
-            guard store.macClient === client, !Task.isCancelled else { return }
+            guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !Task.isCancelled else { return }
             inboxClient = client
             inboxSnapshot = next
             errorMessage = nil
         } catch {
-            guard store.macClient === client, !Task.isCancelled else { return }
+            guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     func markReadIfNeeded(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+        let generation = store.connectionGeneration
+        guard connection == generation else { return }
         guard let inboxItem = item.inboxItem,
               inboxSnapshot?.isFallback == false,
               inboxItem.unread,
@@ -612,7 +837,7 @@ final class WorkInboxStore {
               let client = store.macClient else { return }
         do {
             let next = try await store.performInboxAction(.markRead, event: inboxItem.event)
-            guard store.macClient === client else { return }
+            guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
             inboxClient = client
             inboxSnapshot = next
         } catch {
@@ -621,9 +846,11 @@ final class WorkInboxStore {
     }
 
     func archive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+        let generation = store.connectionGeneration
+        guard connection == generation else { return }
         optimisticallyUnarchivedIDs.remove(item.id)
         optimisticallyArchivedIDs.insert(item.id)
-        defer { optimisticallyArchivedIDs.remove(item.id) }
+        defer { if connection == generation { optimisticallyArchivedIDs.remove(item.id) } }
 
         if let inboxItem = item.inboxItem,
            inboxSnapshot?.isFallback == false,
@@ -631,12 +858,13 @@ final class WorkInboxStore {
            let client = store.macClient {
             do {
                 let next = try await store.performInboxAction(.archive, event: inboxItem.event)
-                guard store.macClient === client else { return }
+                guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
                 inboxClient = client
                 inboxSnapshot = next
                 errorMessage = nil
                 return
             } catch {
+                guard store.connectionGeneration == generation, connection == generation else { return }
                 errorMessage = error.localizedDescription
             }
         }
@@ -659,9 +887,11 @@ final class WorkInboxStore {
     }
 
     func unarchive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+        let generation = store.connectionGeneration
+        guard connection == generation else { return }
         optimisticallyArchivedIDs.remove(item.id)
         optimisticallyUnarchivedIDs.insert(item.id)
-        defer { optimisticallyUnarchivedIDs.remove(item.id) }
+        defer { if connection == generation { optimisticallyUnarchivedIDs.remove(item.id) } }
 
         // Always clear any local archive marks first.
         if let sid = item.sessionID, !sid.isEmpty, archivedSessionIDs.contains(sid) {
@@ -677,11 +907,12 @@ final class WorkInboxStore {
            let client = store.macClient {
             do {
                 let next = try await store.performInboxAction(.unarchive, event: inboxItem.event)
-                guard store.macClient === client else { return }
+                guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
                 inboxClient = client
                 inboxSnapshot = next
                 errorMessage = nil
             } catch {
+                guard store.connectionGeneration == generation, connection == generation else { return }
                 errorMessage = error.localizedDescription
             }
         }

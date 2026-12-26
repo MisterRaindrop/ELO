@@ -19,7 +19,7 @@ struct VoiceBarToggle: View {
                 .font(.system(size: size * 0.44, weight: .semibold))
                 .frame(width: size, height: size)
                 .overlay(Circle().stroke(tint, lineWidth: 1.6))
-                .contentShape(Circle())
+                .controlHitTarget()
         }.buttonStyle(.plain).foregroundStyle(tint)
             .accessibilityLabel(talk ? "切换到键盘" : "切换到按住说话").accessibilityIdentifier("voice.toggle")
     }
@@ -40,9 +40,9 @@ struct ComposerVoiceModeButton: View {
             VoiceSettings.shared.preferences.talkBar = talk
         } label: {
             Image(systemName: talk ? "keyboard" : "mic")
-                .font(.system(size: 17, weight: .medium))
+                .font(.system(.callout, weight: .medium))
                 .frame(width: size, height: size)
-                .contentShape(Rectangle())
+                .controlHitTarget()
         }
         .buttonStyle(.plain)
         .foregroundStyle(continuousVoiceActive ? .orange : tint)
@@ -80,12 +80,12 @@ struct HoldToTalkCircleButton: View {
 
     var body: some View {
         Image(systemName: "waveform")
-            .font(.system(size: 15, weight: .bold))
+            .font(.system(.subheadline, weight: .bold))
             .foregroundStyle(foreground)
             .frame(width: size, height: size)
             .background(pressed ? background.opacity(0.75) : background, in: Circle())
             .scaleEffect(pressed ? 0.94 : 1)
-            .contentShape(Circle())
+            .controlHitTarget()
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .updating($pressed) { _, state, _ in state = true }
@@ -98,7 +98,7 @@ struct HoldToTalkCircleButton: View {
                         }
                         let screen = HoldToTalkButton.screenSize
                         let zone = VoiceZone.at(x: value.location.x, y: value.location.y, width: screen.width, height: screen.height, canEdit: canEdit)
-                        if zone != voice.zone { voice.zone = zone; UISelectionFeedbackGenerator().selectionChanged() }
+                        if zone != voice.zone { voice.zone = zone; Haptics.select() }
                     }
                     .onEnded { value in
                         gestureLog.debug("circle hold ended zone=\(String(describing: VoiceInput.shared.zone), privacy: .public) y=\(Int(value.location.y))")
@@ -328,11 +328,11 @@ struct HoldToTalkButton: View {
 
     var body: some View {
         Text(pressed ? "松开 结束" : title)
-            .font(.system(size: 16, weight: .bold))
+            .font(.system(.callout, weight: .bold))
             .frame(maxWidth: .infinity, minHeight: height)
             .foregroundStyle(foreground)
             .background(pressed ? background.opacity(0.6) : background, in: Capsule())
-            .contentShape(Capsule())
+            .controlHitTarget()
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .updating($pressed) { _, state, _ in state = true }
@@ -345,7 +345,7 @@ struct HoldToTalkButton: View {
                         }
                         let screen = Self.screenSize
                         let zone = VoiceZone.at(x: value.location.x, y: value.location.y, width: screen.width, height: screen.height, canEdit: canEdit)
-                        if zone != voice.zone { voice.zone = zone; UISelectionFeedbackGenerator().selectionChanged() }
+                        if zone != voice.zone { voice.zone = zone; Haptics.select() }
                     }
                     .onEnded { value in
                         gestureLog.debug("hold ended zone=\(String(describing: VoiceInput.shared.zone), privacy: .public) y=\(Int(value.location.y))")
@@ -525,7 +525,7 @@ struct VoiceOverlay: View {
     }
 
     private func zonePill(_ title: String, on: Bool, angle: Double) -> some View {
-        Text(title).font(.system(size: 16, weight: .semibold))
+        Text(title).font(.system(.callout, weight: .semibold))
             .foregroundStyle(on ? Color(hex: 0x141821) : .white)
             .frame(width: angle < 0 ? 150 : 190, height: 62)
             .background(on ? Color.white : Color.white.opacity(0.16), in: .rect(cornerRadius: 31))

@@ -310,7 +310,7 @@ import XCTest
             FixtureConnection(reply: fixture.reply)
         }
         let persistence = FileWorkspacePersistence(url: directory.appending(path: "workspace.json"))
-        try store.connect(to: MacClient(credentials: credentials, requestTimeout: 1, transport: transport), persistence: persistence)
+        try await store.connect(to: MacClient(credentials: credentials, requestTimeout: 1, transport: transport), persistence: persistence)
         await store.refreshRemote(using: {
             MacSnapshotResponse(workspace: workspace, name: "Fixture", version: "test", protocol: 1,
                                 capabilities: results.keys.sorted())
@@ -342,7 +342,7 @@ private struct CockpitWidthFixtureView: View {
         AdaptiveSplitSessionView(
             session: nil, transcriptEntries: [], split: split, chatVisible: true, terminalVisible: split,
             rightPaneVisible: .constant(true), selectedPane: .constant(.terminal), splitRatio: .constant(0.5),
-            onUploadPreviewScreenshot: { _, _ in nil }, onJumpToMessage: { _ in },
+            onResizeEnded: {}, onUploadPreviewScreenshot: { _, _ in nil }, onJumpToMessage: { _ in },
             chatPane: { PaneProbe { fixture.chat = $0 } },
             terminalPane: { PaneProbe { fixture.terminal = $0 } }
         )

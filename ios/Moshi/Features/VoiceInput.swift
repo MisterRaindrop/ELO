@@ -1,4 +1,6 @@
 @preconcurrency import AVFoundation
+import Accelerate
+import Synchronization
 import Network
 import Observation
 import Speech
@@ -86,6 +88,99 @@ enum VoiceKey {
 
 // MARK: - Recognizers
 
+/// An audio producer may only enqueue. The consumer serializes recognition
+/// and socket writes and is drained before endAudio / the final packet.
+typealias VoiceSampleSink = @Sendable ([Float]) -> Bool
+
+final class VoiceSampleWriter: Sendable {
+    private let input: AsyncStream<[Float]>.Continuation
+    private let worker: Task<Void, Never>
+
+    init(capacity: Int = 24, write: @escaping @Sendable ([Float]) async -> Void) {
+        let channel = AsyncStream<[Float]>.makeStream(bufferingPolicy: .bufferingOldest(capacity))
+        input = channel.continuation
+        worker = Task.detached(priority: .userInitiated) {
+            for await samples in channel.stream {
+                guard !Task.isCancelled else { break }
+                await write(samples)
+            }
+        }
+    }
+
+    func enqueue(_ samples: [Float]) -> Bool {
+        if case .enqueued = input.yield(samples) { return true }
+        return false
+    }
+
+    func drain() async { input.finish(); await worker.value }
+    func cancel() { input.finish(); worker.cancel() }
+    deinit { cancel() }
+}
+
+/// One per press, shared by the tap and startup/handoff. The sink only
+/// enqueues immutable buffers. No framework calls while holding the lock.
+final class VoiceSampleBuffer: Sendable {
+    private struct State {
+        var replay: [Float]? = []
+        var sink: VoiceSampleSink?
+        var level: Float?
+        var failed = false
+        var closed = false
+    }
+    private let state: Mutex<State>
+    init() {
+        var initial = State()
+        initial.replay?.reserveCapacity(VoiceInput.replaySampleLimit)
+        state = Mutex(initial)
+    }
+
+    var count: Int { state.withLock { $0.replay?.count ?? 0 } }
+    var failed: Bool { state.withLock { $0.failed } }
+    func takeLevel() -> Float? {
+        state.withLock { value in
+            defer { value.level = nil }
+            return value.level
+        }
+    }
+
+    @discardableResult func push(_ samples: [Float], level: Float) -> Bool {
+        guard !samples.isEmpty else { return true }
+        return state.withLock { value in
+            guard !value.closed, !value.failed else { return false }
+            value.level = level
+            if let count = value.replay?.count {
+                if samples.count > VoiceInput.replaySampleLimit - count {
+                    value.replay = nil
+                    if value.sink == nil { value.failed = true; return false }
+                } else { value.replay?.append(contentsOf: samples) }
+            }
+            if let sink = value.sink, !sink(samples) { value.failed = true }
+            return !value.failed
+        }
+    }
+
+    func activate(_ sink: @escaping VoiceSampleSink, keepReplay: Bool) -> Bool {
+        state.withLock { value in
+            guard !value.closed, !value.failed, let replay = value.replay else { return false }
+            if !replay.isEmpty, !sink(replay) { value.failed = true; return false }
+            if !keepReplay { value.replay = nil }
+            value.sink = sink
+            return true
+        }
+    }
+
+    func pauseForReplay() -> Bool {
+        state.withLock { value in
+            value.sink = nil
+            return value.replay != nil && !value.failed && !value.closed
+        }
+    }
+
+    func close() {
+        state.withLock { $0.closed = true; $0.replay = nil; $0.sink = nil }
+    }
+}
+
 /// One press's recognition: audio goes in as it is recorded, text comes out as it is heard.
 @MainActor protocol SpeechRecognizing: AnyObject {
     var onText: ((VolcanoFrame.Response) -> Void)? { get set }
@@ -93,10 +188,18 @@ enum VoiceKey {
     /// Whether the service has answered anything yet; online hands over when it stays silent.
     var heardBack: Bool { get }
     func start(plan: HotwordPlan) async throws
-    func append(_ samples: [Float])
+    var audioSink: VoiceSampleSink { get }
     /// Ends the audio and waits for the last word.
     func finish() async -> String
     func cancel()
+}
+
+extension SpeechRecognizing {
+    func dispose() {
+        onText = nil
+        onFailure = nil
+        cancel()
+    }
 }
 
 enum VoiceFailure: LocalizedError {
@@ -125,7 +228,25 @@ enum VoiceFailure: LocalizedError {
     private var latest = ""
     private var transcript = SegmentedTranscript()
     private var finalWaiter: CheckedContinuation<String, Never>?
-    private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+    private var timeout: Task<Void, Never>?
+    private var closed = false
+    private var writer: VoiceSampleWriter?
+    var audioSink: VoiceSampleSink { { [writer] in writer?.enqueue($0) == true } }
+
+    /// Configured before use, written by a single consumer. endAudio runs
+    /// only after drain(), and cancellation invalidates the recognition task.
+    private final class AudioRequest: @unchecked Sendable {
+        let request: SFSpeechAudioBufferRecognitionRequest
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        init(_ request: SFSpeechAudioBufferRecognitionRequest) { self.request = request }
+        func append(_ samples: [Float]) {
+            guard !samples.isEmpty,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)) else { return }
+            buffer.frameLength = AVAudioFrameCount(samples.count)
+            samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
+            request.append(buffer)
+        }
+    }
     private let punctuation: Bool
 
     init(punctuation: Bool) { self.punctuation = punctuation }
@@ -141,6 +262,7 @@ enum VoiceFailure: LocalizedError {
 
     func start(plan: HotwordPlan) async throws {
         guard await Self.authorize() else { throw VoiceFailure.notAllowed(EloL10n.t("Speech Recognition", zh: "语音识别")) }
+        guard !closed, !Task.isCancelled else { throw CancellationError() }
         guard let recognizer, recognizer.isAvailable else { throw VoiceFailure.unavailable }
         guard recognizer.supportsOnDeviceRecognition else { throw VoiceFailure.offlineUnsupported }
         let request = SFSpeechAudioBufferRecognitionRequest()
@@ -151,6 +273,8 @@ enum VoiceFailure: LocalizedError {
         // Apple's own hint list: the same words Volcano gets as hotwords.
         request.contextualStrings = Array(plan.words.map(\.text).prefix(100))
         self.request = request
+        let audio = AudioRequest(request)
+        writer = VoiceSampleWriter { audio.append($0) }
         task = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
             let text = result?.bestTranscription.formattedString
             let isFinal = result?.isFinal ?? false
@@ -160,6 +284,7 @@ enum VoiceFailure: LocalizedError {
     }
 
     private func handle(text: String?, isFinal: Bool, error: NSError?) {
+        guard !closed else { return }
         if let text {
             heardBack = true
             latest = transcript.update(text)
@@ -172,30 +297,71 @@ enum VoiceFailure: LocalizedError {
         }
     }
 
-    func append(_ samples: [Float]) {
-        guard let request, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)) else { return }
-        buffer.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
-        request.append(buffer)
-    }
-
     func finish() async -> String {
-        guard let request else { return latest }
+        await writer?.drain()
+        guard !closed, let request else { return latest }
         request.endAudio()
-        let text = await withCheckedContinuation { (done: CheckedContinuation<String, Never>) in
+        return await withCheckedContinuation { (done: CheckedContinuation<String, Never>) in
             finalWaiter = done
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(3))
+            timeout = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
                 self?.finalWaiter?.resume(returning: self?.latest ?? ""); self?.finalWaiter = nil
             }
         }
-        self.request = nil; task = nil
-        return text
     }
 
     func cancel() {
+        closed = true
+        timeout?.cancel(); timeout = nil
+        writer?.cancel(); writer = nil
         task?.cancel(); task = nil; request = nil
         finalWaiter?.resume(returning: latest); finalWaiter = nil
+    }
+}
+
+/// Mono Int16 packets for Volcano. Apple platforms are little endian.
+struct VoicePCMPackets {
+    private var pending = Data()
+    private(set) var sentBytes = 0
+    static let packetBytes = 6_400
+
+    mutating func append(_ samples: [Float]) -> [Data] {
+        guard !samples.isEmpty else { return [] }
+        let clipped = vDSP.clip(samples, to: -1 ... 1)
+        let scaled = vDSP.multiply(Float(Int16.max), clipped)
+        let pcm = vDSP.floatingPointToInteger(scaled, integerType: Int16.self, rounding: .towardZero)
+        pcm.withUnsafeBytes { pending.append(contentsOf: $0) }
+        var packets: [Data] = []
+        while pending.count >= Self.packetBytes {
+            packets.append(Data(pending.prefix(Self.packetBytes)))
+            pending.removeFirst(Self.packetBytes)
+            sentBytes += Self.packetBytes
+        }
+        return packets
+    }
+
+    mutating func finish() -> Data {
+        defer { sentBytes += pending.count; pending = Data() }
+        return pending
+    }
+}
+
+private actor VolcanoAudio {
+    private var packets = VoicePCMPackets()
+    private var failed = false
+    func append(_ samples: [Float], to socket: URLSessionWebSocketTask) async throws {
+        guard !failed else { return }
+        do {
+            for packet in packets.append(samples) {
+                try Task.checkCancellation()
+                try await socket.send(.data(VolcanoFrame.audio(packet, last: false)))
+            }
+        } catch { failed = true; throw error }
+    }
+
+    func finalPacket() -> (Data, Double) {
+        let final = packets.finish()
+        return (final, Double(packets.sentBytes) / 32_000)
     }
 }
 
@@ -208,14 +374,15 @@ enum VoiceFailure: LocalizedError {
     private let preferences: VoicePreferences
     private var socket: URLSessionWebSocketTask?
     private var session: URLSession?
-    private var pending = Data()
+    private let audio = VolcanoAudio()
+    private var writer: VoiceSampleWriter?
+    var audioSink: VoiceSampleSink { { [writer] in writer?.enqueue($0) == true } }
     private var latest = VolcanoFrame.Response(text: "", settled: "", isFinal: false)
     private var finalWaiter: CheckedContinuation<String, Never>?
+    private var timeout: Task<Void, Never>?
     private var closed = false
     private(set) var sentSeconds: Double = 0
     static let endpoint = URL(string: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async")!
-    /// 200 ms of 16 kHz mono 16-bit audio, the packet size Volcano's samples use.
-    private static let packetBytes = 6_400
 
     init(key: String, preferences: VoicePreferences) { self.key = key; self.preferences = preferences }
 
@@ -234,6 +401,11 @@ enum VoiceFailure: LocalizedError {
         let payload = VolcanoFrame.requestPayload(uid: uid, preferences: preferences, plan: plan)
         log.info("volcano start model=\(self.preferences.resourceID, privacy: .public) words=\(plan.sent.count) context=\(plan.context != nil)")
         try await socket.send(.data(VolcanoFrame.request(payload)))
+        guard !closed, !Task.isCancelled else { throw CancellationError() }
+        writer = VoiceSampleWriter { [weak self, audio] samples in
+            do { try await audio.append(samples, to: socket) }
+            catch { if !Task.isCancelled { await self?.fail(error) } }
+        }
         receive()
     }
 
@@ -266,6 +438,7 @@ enum VoiceFailure: LocalizedError {
     }
 
     private func fail(_ error: Error) {
+        guard !closed else { return }
         if let finalWaiter { finalWaiter.resume(returning: latest.text); self.finalWaiter = nil; close(); return }
         close()
         onFailure?(error)
@@ -276,38 +449,24 @@ enum VoiceFailure: LocalizedError {
         close()
     }
 
-    func append(_ samples: [Float]) {
-        for sample in samples {
-            let value = Int16(max(-1, min(1, sample)) * Float(Int16.max))
-            withUnsafeBytes(of: value.littleEndian) { pending.append(contentsOf: $0) }
-        }
-        while pending.count >= Self.packetBytes {
-            send(pending.prefix(Self.packetBytes), last: false)
-            pending.removeFirst(Self.packetBytes)
-        }
-    }
-
-    private func send(_ pcm: Data, last: Bool) {
-        guard let socket, !closed else { return }
-        sentSeconds += Double(pcm.count) / 32_000
-        socket.send(.data(VolcanoFrame.audio(Data(pcm), last: last))) { @Sendable [weak self] error in
-            guard let error else { return }
-            Task { @MainActor in self?.fail(error) }
-        }
-    }
-
     func finish() async -> String {
-        guard socket != nil, !closed else { return latest.text }
-        send(pending, last: true); pending.removeAll()
-        // Two-pass recognition re-reads the whole thing after the last packet; give it a moment.
-        return await withCheckedContinuation { (done: CheckedContinuation<String, Never>) in
+        guard !closed, let socket else { return latest.text }
+        // The same deadline covers the queued audio writes and the final reply.
+        // A stalled WebSocket must not leave the press stuck in .finishing.
+        return await withCheckedContinuation { done in
             finalWaiter = done
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(4))
-                if let self, let waiter = self.finalWaiter {
-                    log.info("volcano final timed out; using the last partial")
-                    waiter.resume(returning: self.latest.text); self.finalWaiter = nil; self.close()
-                }
+            timeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                log.info("volcano final timed out; using the last partial")
+                self?.complete()
+            }
+            Task { [weak self, writer, audio] in
+                await writer?.drain()
+                let (last, seconds) = await audio.finalPacket()
+                guard let self, !self.closed else { return }
+                self.sentSeconds = seconds
+                do { try await socket.send(.data(VolcanoFrame.audio(last, last: true))) }
+                catch { self.fail(error) }
             }
         }
     }
@@ -320,6 +479,8 @@ enum VoiceFailure: LocalizedError {
     private func close() {
         guard !closed else { return }
         closed = true
+        timeout?.cancel(); timeout = nil
+        writer?.cancel(); writer = nil
         socket?.cancel(with: .normalClosure, reason: nil); socket = nil
         session?.invalidateAndCancel(); session = nil
     }
@@ -332,10 +493,10 @@ enum VoiceFailure: LocalizedError {
         recognizer.onFailure = { failure = $0 }
         do {
             try await recognizer.start(plan: HotwordPlan(preferences: preferences, context: VoiceContext()))
-            recognizer.append([Float](repeating: 0, count: 3_200))
+            _ = recognizer.audioSink([Float](repeating: 0, count: 3_200))
             for _ in 0..<25 where failure == nil && !recognizer.heardBack { try? await Task.sleep(for: .milliseconds(100)) }
         } catch { failure = error }
-        recognizer.cancel()
+        recognizer.dispose()
         if let failure { return .failure(failure) }
         return recognizer.heardBack ? .success(clock.now - started) : .failure(VoiceFailure.unavailable)
     }
@@ -346,7 +507,8 @@ enum VoiceFailure: LocalizedError {
 /// The microphone, as 16 kHz mono samples and a level for the waveform.
 @MainActor final class VoiceRecorder {
     private let engine = AVAudioEngine()
-    var onSamples: (([Float], Float) -> Void)?
+    let samples: VoiceSampleBuffer
+    init(samples: VoiceSampleBuffer) { self.samples = samples }
 
     static func authorize() async -> Bool {
         switch AVAudioApplication.shared.recordPermission {
@@ -357,6 +519,7 @@ enum VoiceFailure: LocalizedError {
     }
 
     private var feeder: Task<Void, Never>?
+    private var tapInstalled = false
 
     func start() throws {
         #if DEBUG
@@ -371,20 +534,19 @@ enum VoiceFailure: LocalizedError {
         let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
         guard let converter = AVAudioConverter(from: source, to: target) else { throw VoiceFailure.unavailable }
         let box = ConverterBox(converter: converter, target: target)
-        let deliver: @Sendable ([Float], Float) -> Void = { [weak self] samples, level in
-            Task { @MainActor in self?.onSamples?(samples, level) }
-        }
+        let feed = samples
         input.installTap(onBus: 0, bufferSize: 1_600, format: source) { @Sendable buffer, _ in
             guard let (samples, level) = box.convert(buffer) else { return }
-            deliver(samples, level)
+            feed.push(samples, level: level)
         }
+        tapInstalled = true
         engine.prepare()
         try engine.start()
     }
 
     func stop() {
         if let feeder { feeder.cancel(); self.feeder = nil; return }
-        engine.inputNode.removeTap(onBus: 0)
+        if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -406,7 +568,7 @@ extension VoiceRecorder {
                 let chunk = at < samples.count ? Array(samples[at..<min(samples.count, at + 1_600)]) : [Float](repeating: 0, count: 1_600)
                 at += 1_600
                 let rms = sqrt(chunk.reduce(0) { $0 + $1 * $1 } / Float(chunk.count))
-                self?.onSamples?(chunk, min(1, rms * 12))
+                self?.samples.push(chunk, level: min(1, rms * 12))
                 try? await Task.sleep(for: .milliseconds(100))
             }
         }
@@ -440,7 +602,7 @@ private final class ConverterBox: @unchecked Sendable {
         converter.convert(to: out, error: &error) { _, status in input.next(status) }
         guard error == nil, let channel = out.floatChannelData?[0], out.frameLength > 0 else { return nil }
         let samples = Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
-        let rms = sqrt(samples.reduce(0) { $0 + $1 * $1 } / Float(samples.count))
+        let rms = vDSP.rootMeanSquare(samples)
         return (samples, min(1, rms * 12))
     }
 }
@@ -473,14 +635,25 @@ private final class ConverterBox: @unchecked Sendable {
     private(set) var releaseTitle = "松手 发送"
     private(set) var lastError: String?
 
-    private var recorder: VoiceRecorder?
-    private var recognizer: SpeechRecognizing?
-    private var audio: [Float] = []
-    /// False while the recognizer connects; audio piles up in `audio` and goes in once it is ready.
-    private var ready = false
-    private var watchdog: Task<Void, Never>?
-    private var releasedEarly = false
-    private var cancelledEarly = false
+    /// At most 10 seconds of mono Float32 audio (640 KB). A nil buffer means
+    /// replay is disabled, or the press outgrew the complete replay window.
+    nonisolated static let replaySampleLimit = 10 * 16_000
+    @ObservationIgnored private var samples: VoiceSampleBuffer?
+    @ObservationIgnored private var meter: Task<Void, Never>?
+    var bufferedSampleCount: Int { samples?.count ?? 0 }
+    @ObservationIgnored private var recorder: VoiceRecorder?
+    @ObservationIgnored private var recognizer: SpeechRecognizing?
+    @ObservationIgnored private var ready = false
+    @ObservationIgnored private var startup: Task<Void, Never>?
+    @ObservationIgnored private var watchdog: Task<Void, Never>?
+    private let offlineRecognizer: () -> SpeechRecognizing?
+
+    init(offlineRecognizer: @escaping () -> SpeechRecognizing? = {
+        guard AppleRecognizer.supportsOffline else { return nil }
+        return AppleRecognizer(punctuation: VoiceSettings.shared.preferences.punctuation)
+    }) {
+        self.offlineRecognizer = offlineRecognizer
+    }
 
     var active: Bool { phase != .idle }
 
@@ -504,127 +677,160 @@ private final class ConverterBox: @unchecked Sendable {
         phase = .starting; self.interactionMode = interactionMode
         text = ""; settled = ""; note = nil; lastError = nil; zone = .send
         self.canEdit = canEdit; self.releaseTitle = releaseTitle
-        audio = []; ready = false; releasedEarly = false; cancelledEarly = false; startedAt = Date()
+        startedAt = Date()
         levels = Array(repeating: 0, count: levels.count)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        Task { await start(context: context) }
+        Haptics.tap()
+        startup = Task { await start(context: context) }
     }
 
     private func start(context: VoiceContext) async {
-        guard await VoiceRecorder.authorize() else { stop(error: VoiceFailure.notAllowed("麦克风").localizedDescription); return }
+        guard !Task.isCancelled else { return }
+        let authorized = await VoiceRecorder.authorize()
+        guard !Task.isCancelled else { return }
+        guard authorized else { stop(error: VoiceFailure.notAllowed("麦克风").localizedDescription); return }
         let settings = VoiceSettings.shared
         let p = settings.preferences
         // Ask for speech recognition now, not when online stalls mid-press: the prompt would end the press.
         if p.mode != .online { _ = await AppleRecognizer.authorize() }
+        guard !Task.isCancelled else { return }
         let plan = HotwordPlan(preferences: p, context: context)
         let key = VoiceKey.load()
         let pick = Self.choice(p, hasKey: key != nil, online: VoiceNetwork.shared.online)
         guard let first = pick.engine else { stop(error: pick.why ?? VoiceFailure.unavailable.localizedDescription); return }
         note = pick.why
-        let recorder = VoiceRecorder()
-        recorder.onSamples = { [weak self] samples, level in self?.take(samples, level: level) }
-        do { try recorder.start() } catch { stop(error: "麦克风打不开：\(error.localizedDescription)"); return }
+        let feed = VoiceSampleBuffer()
+        samples = feed
+        let recorder = VoiceRecorder(samples: feed)
         self.recorder = recorder
-        if cancelledEarly { stop(error: nil); return }
-        if releasedEarly { stop(error: "说话时间太短"); return }
-        phase = .listening
+        meter = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                guard let self, self.samples === feed else { return }
+                if feed.failed { self.stop(error: "音频处理超时，请重新录音"); return }
+                if let level = feed.takeLevel() { self.levels.removeFirst(); self.levels.append(level) }
+            }
+        }
+        do { try recorder.start() } catch { stop(error: "麦克风打不开：\(error.localizedDescription)"); return }
         log.info("voice press engine=\(first == .volcano ? "volcano" : "apple", privacy: .public) mode=\(p.mode.rawValue, privacy: .public)")
         if first == .volcano, let key {
-            await use(VolcanoRecognizer(key: key, preferences: p), engine: .volcano, plan: plan, fallback: p.mode == .auto)
+            use(VolcanoRecognizer(key: key, preferences: p), engine: .volcano, plan: plan,
+                fallback: p.mode == .auto, quickSwitch: p.quickSwitch)
         } else {
-            await use(AppleRecognizer(punctuation: p.punctuation), engine: .apple, plan: plan, fallback: false)
+            use(AppleRecognizer(punctuation: p.punctuation), engine: .apple, plan: plan, fallback: false)
         }
     }
 
-    private func use(_ next: SpeechRecognizing, engine: Engine, plan: HotwordPlan, fallback: Bool) async {
+    func use(_ next: SpeechRecognizing, engine: Engine, plan: HotwordPlan, fallback: Bool,
+             quickSwitch: Bool = false) {
+        phase = .listening
         self.engine = engine
+        if samples == nil { samples = VoiceSampleBuffer() }
         recognizer = next; ready = false
-        next.onText = { [weak self] response in
-            guard let self, self.recognizer === next else { return }
-            self.text = response.text
-            self.settled = response.settled
+        next.onText = { [weak self, weak next] response in
+            guard let self, let next, self.recognizer === next else { return }
+            if self.text != response.text { self.text = response.text }
+            if self.settled != response.settled { self.settled = response.settled }
         }
-        next.onFailure = { [weak self] error in
-            guard let self, self.recognizer === next else { return }
+        next.onFailure = { [weak self, weak next] error in
+            guard let self, let next, self.recognizer === next else { return }
             log.error("voice \(engine == .volcano ? "volcano" : "apple", privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
-            if fallback { Task { await self.handOver(plan: plan, why: "在线识别出错，后面改用离线识别") } }
-            else { self.lastError = error.localizedDescription }
+            if fallback, self.phase == .listening { self.handOver(plan: plan, why: "在线识别出错，后面改用离线识别") }
+            else { self.stop(error: error.localizedDescription) }
         }
-        do {
-            try await next.start(plan: plan)
-            guard recognizer === next, phase != .idle else { next.cancel(); return }
-            // Everything recorded while connecting goes in first, then the live audio.
-            // (A release while connecting has already handed it everything.)
-            if !ready { next.append(audio); ready = true }
-        } catch {
-            log.error("voice start failed: \(error.localizedDescription, privacy: .public)")
-            if fallback { await handOver(plan: plan, why: "火山连不上，这次用离线识别"); return }
-            stop(error: error.localizedDescription); return
-        }
-        watchdog?.cancel()
-        if fallback, VoiceSettings.shared.preferences.quickSwitch {
-            // Volcano answers every packet; silence for a moment after audio started means a bad line.
-            watchdog = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(1.5))
-                guard let self, !Task.isCancelled, self.recognizer === next, !next.heardBack, self.phase == .listening else { return }
-                await self.handOver(plan: plan, why: "在线没响应，改用离线识别，录好的音不丢")
+        startup = Task { [weak self, weak next] in
+            guard !Task.isCancelled, let next else { return }
+            do {
+                try await next.start(plan: plan)
+            } catch {
+                guard let self, self.recognizer === next else { return }
+                if fallback, self.phase == .listening { self.handOver(plan: plan, why: "火山连不上，这次用离线识别") }
+                else { self.stop(error: error.localizedDescription) }
+                return
+            }
+            guard let self, self.recognizer === next else { return }
+            guard self.samples?.activate(next.audioSink, keepReplay: fallback && self.phase != .finishing) == true else {
+                self.stop(error: "音频处理超时，请重新录音")
+                return
+            }
+            self.ready = true
+            guard fallback, quickSwitch, self.phase == .listening else { return }
+            self.watchdog = Task { [weak self, weak next] in
+                do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+                guard let self, let next, self.recognizer === next, !next.heardBack, self.phase == .listening else { return }
+                self.handOver(plan: plan, why: "在线没响应，改用离线识别，录好的音不丢")
             }
         }
     }
 
-    /// Online stalled or failed: the phone's recognizer takes over and hears the whole press again.
-    private func handOver(plan: HotwordPlan, why: String) async {
-        guard engine == .volcano, phase == .listening || phase == .starting else { return }
-        recognizer?.cancel()
-        guard AppleRecognizer.supportsOffline else { lastError = VoiceFailure.offlineUnsupported.localizedDescription; return }
+    func waitForStartup() async { await startup?.value }
+
+    private func handOver(plan: HotwordPlan, why: String) {
+        guard samples?.pauseForReplay() == true else {
+            stop(error: "录音已超过 10 秒，无法完整离线重认，请重试")
+            return
+        }
+        guard let offline = offlineRecognizer() else { stop(error: VoiceFailure.offlineUnsupported.localizedDescription); return }
+        disposeRecognizer()
         note = why
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
-        await use(AppleRecognizer(punctuation: VoiceSettings.shared.preferences.punctuation), engine: .apple, plan: plan, fallback: false)
+        Haptics.warning()
+        use(offline, engine: .apple, plan: plan, fallback: false)
     }
 
-    private func take(_ samples: [Float], level: Float) {
-        guard phase == .listening || phase == .starting else { return }
-        audio += samples
-        if ready { recognizer?.append(samples) }
-        levels.removeFirst(); levels.append(level)
+    #if DEBUG
+    func take(_ samples: [Float], level: Float) {
+        guard phase == .listening else { return }
+        if self.samples?.push(samples, level: level) == false { stop(error: "音频处理超时，请重新录音") }
     }
+    #endif
 
     /// The finger lifted. Returns the text to use, or nil when cancelled or nothing was heard.
     @discardableResult func release(as zone: VoiceZone) async -> String? {
-        if phase == .starting {
-            if zone == .cancel { cancelledEarly = true } else { releasedEarly = true }
+        // The tap-mode pill still offers cancellation while awaiting the final transcript.
+        if zone == .cancel {
+            if active { dispose() }
             return nil
         }
-        guard phase == .listening else { return nil }
-        // Still connecting: what was recorded has not reached the recognizer yet.
-        if !ready, let recognizer { ready = true; recognizer.append(audio) }
-        watchdog?.cancel()
-        recorder?.stop(); recorder = nil
-        guard zone != .cancel else {
-            recognizer?.cancel(); recognizer = nil
-            phase = .idle
-            return nil
-        }
+        guard phase == .starting || phase == .listening else { return nil }
+        guard let current = recognizer else { stop(error: "说话时间太短"); return nil }
         phase = .finishing
-        let final = await recognizer?.finish() ?? text
-        if let volcano = recognizer as? VolcanoRecognizer { VoiceSettings.shared.addOnline(seconds: volcano.sentSeconds) }
-        recognizer = nil
-        phase = .idle
+        recorder?.stop(); recorder = nil
+        watchdog?.cancel(); watchdog = nil
+        // A short press may end while connecting. Flush it only once the
+        // recognizer can accept samples, then drop PCM before the final wait.
+        if !ready { await waitForStartup() }
+        guard recognizer === current else { return nil }
+        meter?.cancel(); meter = nil
+        samples?.close()
+        guard samples?.failed != true else { stop(error: "音频处理超时，请重新录音"); return nil }
+        let final = await current.finish()
+        guard recognizer === current else { return nil }
+        if let volcano = current as? VolcanoRecognizer { VoiceSettings.shared.addOnline(seconds: volcano.sentSeconds) }
+        dispose()
         let trimmed = final.trimmingCharacters(in: .whitespacesAndNewlines)
         log.info("voice done chars=\(trimmed.count) zone=\(String(describing: zone), privacy: .public)")
         if trimmed.isEmpty { lastError = lastError ?? "没听清，再说一次" }
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private func stop(error: String?) {
-        watchdog?.cancel()
+    private func disposeRecognizer() {
+        startup?.cancel(); startup = nil
+        watchdog?.cancel(); watchdog = nil
+        ready = false
+        recognizer?.dispose(); recognizer = nil
+    }
+
+    private func dispose() {
+        meter?.cancel(); meter = nil
         recorder?.stop(); recorder = nil
-        recognizer?.cancel(); recognizer = nil
-        if let error {
-            lastError = error
-            log.error("voice stopped: \(error, privacy: .public)")
-        }
+        samples?.close(); samples = nil
+        disposeRecognizer()
         phase = .idle
+    }
+
+    private func stop(error: String) {
+        dispose()
+        lastError = error
+        log.error("voice stopped: \(error, privacy: .public)")
     }
 
     func clearError() { lastError = nil }

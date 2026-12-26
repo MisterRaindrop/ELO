@@ -187,7 +187,7 @@ struct DailyChatComposerSurface: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 0) {
             if supportsImages {
                 attachmentPicker
             }
@@ -214,7 +214,7 @@ struct DailyChatComposerSurface: View {
                 )
             }
         }
-        .frame(height: 36)
+        .frame(minHeight: 44)
     }
 
     private var attachmentPicker: some View {
@@ -231,7 +231,7 @@ struct DailyChatComposerSurface: View {
                 .foregroundStyle(iconColor)
                 .frame(width: 34, height: 34)
                 .background(backgroundColor, in: .circle)
-                .contentShape(Rectangle())
+                .controlHitTarget()
         }
         .buttonStyle(DailyChatPressStyle())
         .disabled(disabled)
@@ -261,8 +261,7 @@ struct DailyChatComposerSurface: View {
             }
             .lineLimit(1)
             .padding(.horizontal, 4)
-            .frame(minHeight: 34)
-            .contentShape(Rectangle())
+            .controlHitTarget()
         }
         .buttonStyle(DailyChatPressStyle())
         .accessibilityLabel("选择模型")
@@ -278,8 +277,7 @@ struct DailyChatComposerSurface: View {
                 .frame(width: 32, height: 32)
                 .background(running ? palette.bad : (sendEnabled ? palette.accent : palette.fill), in: .circle)
                 .opacity(running && acting ? 0.55 : 1)
-                .frame(width: 38, height: 38)
-                .contentShape(Rectangle())
+                .controlHitTarget()
         }
         .buttonStyle(DailyChatPressStyle())
         .disabled(running ? acting : !sendEnabled)
@@ -314,7 +312,7 @@ struct DailyChatFloatingControls: View {
                         .foregroundStyle(palette.ink)
                         .frame(width: 36, height: 36)
                         .background { glassBackground }
-                        .contentShape(Circle())
+                        .controlHitTarget()
                 }
                 .buttonStyle(DailyChatPressStyle())
                 .accessibilityLabel("滚动到底部")
@@ -351,7 +349,7 @@ struct DailyChatFloatingControls: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
                         .background(palette.bad.opacity(0.12), in: .capsule)
-                        .contentShape(Capsule())
+                        .controlHitTarget()
                 }
                 .buttonStyle(DailyChatPressStyle())
                 .fixedSize()

@@ -131,24 +131,25 @@ import MoshiCore
             var flushes = 0
             var largestBatch = 0
             for _ in 0..<4_096 {
-                if buffer.append("frame") {
+                var packet = Data("frame".utf8)
+                if buffer.fill(from: &packet) {
                     let batch = buffer.take()
-                    largestBatch = max(largestBatch, batch.utf8.count)
+                    largestBatch = max(largestBatch, batch.count)
                     flushes += 1
                 }
             }
             if !buffer.isEmpty {
-                largestBatch = max(largestBatch, buffer.take().utf8.count)
+                largestBatch = max(largestBatch, buffer.take().count)
                 flushes += 1
             }
             XCTAssertGreaterThan(flushes, 0)
             XCTAssertLessThan(flushes, 4_096, "Frame buffer failed to coalesce transport packets")
-            XCTAssertLessThanOrEqual(largestBatch, TerminalFrameBuffer.byteLimit + 5,
+            XCTAssertLessThanOrEqual(largestBatch, TerminalFrameBuffer.byteLimit,
                                      "A drained frame exceeded the bounded transport batch")
         }
     }
 
-    func testRestoreWorkspaceAndResolve1000Sessions() throws {
+    func testRestoreWorkspaceAndResolve1000Sessions() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let disk = FileWorkspacePersistence(url: directory.appending(path: "workspace.json"))
@@ -168,12 +169,20 @@ import MoshiCore
             item.sessionID = session.id
             return item
         }
-        try disk.save(WorkspaceDocument(snapshot: snapshot))
+        try await disk.save(WorkspaceDocument(snapshot: snapshot))
         measure {
-            let store = WorkspaceStore(persistence: disk)
-            XCTAssertNil(store.persistenceError)
-            XCTAssertEqual(store.topology.sessionsByID.count, 1000)
-            XCTAssertEqual(store.topology.sessionsByID["session-999"]?.task?.id, "task-session-999")
+            let restored = XCTestExpectation(description: "Workspace restored and indexed")
+            Task.detached {
+                defer { restored.fulfill() }
+                do {
+                    let document = try await disk.load()
+                    let loaded = try XCTUnwrap(document)
+                    let topology = WorkspaceTopology(snapshot: loaded.snapshot, preferences: loaded.preferences)
+                    XCTAssertEqual(topology.sessionsByID.count, 1000)
+                    XCTAssertEqual(topology.sessionsByID["session-999"]?.task?.id, "task-session-999")
+                } catch { XCTFail("Workspace restore failed: \(error)") }
+            }
+            XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 10), .completed)
         }
     }
 
@@ -192,7 +201,8 @@ import MoshiCore
             cache.storeTerminal(String(repeating: "output \(key.sessionID)\r\n", count: 3000), for: key)
         }
         await cache.waitForWrites()
-        let snapshots = keys.map(cache.read)
+        let snapshots = keys.compactMap(cache.peekMemory)
+        XCTAssertEqual(snapshots.count, keys.count)
         XCTAssertTrue(snapshots.allSatisfy { $0.chat?.entries.count == 40 && $0.terminalText != nil })
         // Time the on-disk Codable format synchronously. Timing flush() alone only measures enqueue.
         measure {

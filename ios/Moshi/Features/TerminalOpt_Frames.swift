@@ -1,21 +1,29 @@
 import UIKit
+import MoshiCore
 
 /// The transport cursor advances independently of vsync. Drain before changing
 /// connections, accepting input, or recording a resumable grid.
 struct TerminalFrameBuffer {
     static let byteLimit = 128 * 1024
-    private var text = ""
-    var isEmpty: Bool { text.isEmpty }
+    private var bytes = Data()
+    var isEmpty: Bool { bytes.isEmpty }
+    var count: Int { bytes.count }
 
-    /// A single large packet can exceed the limit. Hand it straight through.
-    mutating func append(_ packet: String) -> Bool {
-        if text.isEmpty { text = packet } else { text.append(packet) }
-        return text.utf8.count >= Self.byteLimit
+    /// Consume at most one frame, leaving the rest with the producer. Never
+    /// split a UTF-8 scalar. The parser retains partial control sequences.
+    mutating func fill(from packet: inout Data, budget: Int = Self.byteLimit) -> Bool {
+        let available = min(budget, Self.byteLimit - bytes.count)
+        var end = packet.startIndex + min(available, packet.count)
+        while end > packet.startIndex, end < packet.endIndex, packet[end] & 0xc0 == 0x80 { end -= 1 }
+        let part = packet[..<end]
+        if bytes.isEmpty { bytes = part } else { bytes.append(part) }
+        packet = packet[end...]
+        return bytes.count == Self.byteLimit || !packet.isEmpty
     }
 
-    mutating func take() -> String {
-        defer { text = "" }
-        return text
+    mutating func take() -> Data {
+        defer { bytes = Data() }
+        return bytes
     }
 
     /// Keep the copy sheet bounded, even for a multi-megabyte reset. Never
@@ -29,6 +37,55 @@ struct TerminalFrameBuffer {
         var start = bytes.index(bytes.endIndex, offsetBy: -36_000)
         while bytes[start] & 0xc0 == 0x80 { bytes.formIndex(after: &start) }
         history = String(decoding: bytes[start...], as: UTF8.self)
+    }
+}
+
+/// Shared by every packet delivered during the same display interval. Only
+/// host work is timed, excluding suspension on the parser and disk/network IO.
+struct TerminalFrameBudget {
+    static let timeLimit: Duration = .milliseconds(2)
+    private(set) var remaining = TerminalFrameBuffer.byteLimit
+    private(set) var spent: Duration = .zero
+    var exhausted: Bool { remaining < 4 || spent >= Self.timeLimit }
+
+    mutating func charge(bytes: Int, time: Duration) {
+        remaining -= bytes
+        spent += time
+    }
+}
+
+/// One worker per terminal. The transport awaits each preparation and drain
+/// before requesting the next packet, including the cursor commit on RESET.
+actor TerminalOutputProcessor {
+    struct Result: Sendable {
+        var bytes: Data
+        let modes: TerminalModeTracker
+        let history: String
+        let echo: TerminalEchoPredictor
+    }
+
+    func prepare(_ decoded: String, rawBytes: Data? = nil, modes: TerminalModeTracker, history: String,
+                 echo: TerminalEchoPredictor, predict: Bool) -> Result {
+        let text: String, bytes: Data
+        if let rawBytes, let valid = String(validating: rawBytes, as: UTF8.self) {
+            text = valid
+            bytes = rawBytes
+        } else {
+            // Match polling's Unicode replacement behavior for malformed PTY
+            // bytes. Only that case and text transports need a fresh encoding.
+            text = rawBytes.map { String(decoding: $0, as: UTF8.self) } ?? decoded
+            bytes = Data(text.utf8)
+        }
+        var modes = modes, history = history, echo = echo
+        modes.feed(text)
+        TerminalFrameBuffer.appendHistory(text, to: &history)
+        echo.setAlternateScreen(modes.alternateScreen)
+        if predict {
+            _ = echo.observeServerOutput(text)
+        } else {
+            echo.observePromptWhileDisabled(text)
+        }
+        return Result(bytes: bytes, modes: modes, history: history, echo: echo)
     }
 }
 

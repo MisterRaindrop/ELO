@@ -54,15 +54,15 @@ final class W05ConnectionViewsTests: XCTestCase {
         XCTAssertFalse(local.contains("private.example"))
     }
 
-    @MainActor func testPendingSyncReportDoesNotLeakPairingOrEndpoint() throws {
+    @MainActor func testPendingSyncReportDoesNotLeakPairingOrEndpoint() async throws {
         final class EmptyDisk: WorkspacePersistence {
-            func load() throws -> WorkspaceDocument? { nil }
-            func save(_ document: WorkspaceDocument) throws {}
+            func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { nil }
+            func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {}
         }
         let store = WorkspaceStore()
         let mac = PairedMac(baseURL: URL(string: "https://private.ts.net")!, fingerprint: String(repeating: "f", count: 64),
                             token: "test-bearer", name: "private-name", deviceID: "private-device")
-        try store.connect(to: MacClient(credentials: mac), persistence: EmptyDisk())
+        try await store.connect(to: MacClient(credentials: mac), persistence: EmptyDisk())
         store.preferences.preferredConnectionPath = "LAN"
         let report = MacConnectionView.diagnosticsReport(store: store, language: .en, localFailure: false)
         XCTAssertTrue(report.contains("Pending Sync"))

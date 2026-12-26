@@ -14,12 +14,6 @@ final class OfflineIO: Sendable {
             queue.async { continuation.resume(returning: work()) }
         }
     }
-
-    /// A few older callers need an immediate cold snapshot or a durable receipt.
-    /// DispatchQueue.sync can execute the closure on the calling thread.
-    nonisolated func immediate<T: Sendable>(_ work: @escaping @Sendable () -> T) -> T {
-        queue.sync(execute: work)
-    }
 }
 
 /// Keep short, already-requested local writes alive through scene suspension.

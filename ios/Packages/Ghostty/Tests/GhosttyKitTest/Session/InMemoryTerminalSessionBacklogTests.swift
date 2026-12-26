@@ -9,6 +9,41 @@ import Testing
 /// now that one drain block hands over a batch.
 struct InMemoryTerminalSessionBacklogTests {
     @Test
+    func `blocked C write stays pending and requires a subsequent draw on the same surface`() {
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let session = InMemoryTerminalSession(
+            write: { _ in },
+            resize: { _ in },
+            surfaceWrite: { _, _ in
+                entered.signal()
+                release.wait()
+            },
+        )
+        session.setSurface(backlogSurface)
+        session.receive(Data(repeating: 0x61, count: 8192))
+        #expect(entered.wait(timeout: .now() + 3) == .success)
+        let during = session.outputProgress
+        #expect(session.pendingOutputByteCount == 8192)
+        #expect(during.submittedSequence == 1)
+        #expect(during.parsedSequence == 0)
+        release.signal()
+        #expect(session.waitForPendingOutput())
+        #expect(session.pendingOutputByteCount == 0)
+        session.didDraw(during)
+        let parsed = session.outputProgress
+        #expect(parsed.parsedSequence == 1)
+        #expect(parsed.presentedSequence == 0)
+        #expect(!parsed.isPresented)
+        session.didDraw(parsed)
+        #expect(session.outputProgress.isPresented)
+        session.clearSurface(ifMatches: backlogSurface)
+        session.setSurface(backlogSurface)
+        session.didDraw(parsed)
+        #expect(!session.outputProgress.isPresented)
+    }
+
+    @Test
     func `the backlog handler reports high water then low water once each`() {
         let gate = DispatchSemaphore(value: 0)
         let events = BacklogEvents()

@@ -140,11 +140,11 @@ public enum ChatOutline {
     }
 
     /// Preserve absolute entry indices when only an appended suffix needs indexing.
-    public static func jumpAnchors(in entries: [AgentTranscriptEntry], startingAt index: Int) -> [ChatJumpAnchor] {
+    public static func jumpAnchors(in entries: [AgentTranscriptEntry], startingAt index: Int, offset: Int = 0) -> [ChatJumpAnchor] {
         entries.indices.dropFirst(max(0, index)).compactMap { index in
             let entry = entries[index]
             guard entry.kind == "user" else { return nil }
-            return ChatJumpAnchor(entryID: entry.id, index: index, preview: preview(entry.text))
+            return ChatJumpAnchor(entryID: entry.id, index: offset + index, preview: preview(entry.text))
         }
     }
 

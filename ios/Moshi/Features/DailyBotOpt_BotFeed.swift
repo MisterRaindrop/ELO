@@ -27,10 +27,10 @@ extension JSONValue {
     /// Only a real Mac id may be sent as `beforeId`. Legacy rows still use a
     /// deterministic local id for SwiftUI diffing, but that value is not a
     /// server pagination cursor.
-    var firstID: String? { messages.compactMap { $0["id"].string }.first(where: { !$0.isEmpty }) }
+    var firstID: String? { serverID(in: messages) }
 
     private func serverID(in page: [JSONValue]) -> String? {
-        page.compactMap { $0["id"].string }.first(where: { !$0.isEmpty })
+        page.lazy.compactMap { $0["id"].string }.first(where: { !$0.isEmpty })
     }
 
     /// Preserve the rows that scroll out of the Mac's rolling window. If two windows
@@ -42,11 +42,12 @@ extension JSONValue {
         if page.count >= pageSize, let overlap = latest.firstIndex(where: { ids.contains($0.botMessageID) }) {
             let prefix = messages.dropLast(latest.count - overlap)
             messages = prefix.filter { !ids.contains($0.botMessageID) } + incoming
-            canLoadEarlier = page.count >= pageSize && serverID(in: page) != nil
+            if prefix.isEmpty { canLoadEarlier = serverID(in: incoming) != nil }
         } else {
-            let existing = Set(messages.lazy.map(\.botMessageID))
-            messages = messages + incoming.filter { !existing.contains($0.botMessageID) }
-            canLoadEarlier = page.count >= pageSize && serverID(in: page) != nil
+            // The server returns the most recent window, never a delta.
+            // A short page is authoritative, including edits and deletions.
+            messages = incoming
+            canLoadEarlier = page.count >= pageSize && serverID(in: incoming) != nil
         }
         latest = incoming
         return true
@@ -56,7 +57,7 @@ extension JSONValue {
         guard firstID == id else { return false }
         var ids = Set(messages.lazy.map(\.botMessageID))
         let older = page.filter { ids.insert($0.botMessageID).inserted }
-        canLoadEarlier = page.count >= pageSize && !older.isEmpty && serverID(in: page) != nil
+        canLoadEarlier = page.count >= pageSize && serverID(in: older) != nil
         guard !older.isEmpty else { return false }
         messages = older + messages
         return true
@@ -94,6 +95,23 @@ extension JSONValue {
 
 }
 
+extension ChatFeedRowItem {
+    static func botMessage(_ message: JSONValue, sender: String, context: Int, busy: Bool) -> Self {
+        var hasher = Hasher()
+        hasher.combine(message)
+        hasher.combine(context)
+        hasher.combine(busy)
+        hasher.combine(sender)
+        let kind = message["meta"]["kind"].string ?? ""
+        let decided = kind == "approval" && message["meta"]["decision"].string != nil
+        let markdown = message["sender"].string == "bot" && !decided ? message["text"].string : nil
+        let native = (kind.isEmpty || kind == "reply") && markdown?.isEmpty == false
+        return .init(id: message.botMessageID, contentSignature: hasher.finalize(),
+                     proseText: native ? markdown : nil, accessory: native ? .sender(sender) : nil,
+                     prefetchText: markdown)
+    }
+}
+
 /// UIKit-backed rows keep message identity and preserve the viewport while a
 /// rolling Mac page is extended above it. The SwiftUI card is still the row
 /// content, so card actions and accessibility remain unchanged.
@@ -111,6 +129,8 @@ struct BotMessageCollectionView: View {
     let onLoadEarlier: () -> Void
     let scrollCommand: ChatFeedScrollCommand?
     let onScrollCommandConsumed: () -> Void
+    @Environment(WorkspaceStore.self) private var store
+    @Environment(\.eloLanguage) private var language
     @Environment(\.moshiPalette) private var palette
     @Environment(\.openURL) private var openURL
 
@@ -124,12 +144,7 @@ struct BotMessageCollectionView: View {
             result.append(.init(id: "bot.earlier", contentSignature: loadingEarlier ? 1 : 0))
         }
         result.append(contentsOf: messages.map { message in
-            var hasher = Hasher()
-            hasher.combine(message)
-            hasher.combine(contextSignature)
-            hasher.combine(busy)
-            return ChatFeedRowItem(id: message.botMessageID, contentSignature: hasher.finalize(),
-                                   prefetchText: message["text"].string)
+            ChatFeedRowItem.botMessage(message, sender: senderName(message), context: contextSignature, busy: busy)
         })
         if isReplying { result.append(.init(id: "bot.replying", contentSignature: contextSignature)) }
         return result
@@ -151,6 +166,8 @@ struct BotMessageCollectionView: View {
             onSpeakText: { VoiceSummarySpeaker.shared.speakSummary(of: $0) }
         ) { id in
             row(id, messagesByID: lookup)
+                .environment(store)
+                .environment(\.eloLanguage, language)
                 .environment(\.moshiPalette, palette)
                 .environment(\.openURL, openURL)
                 .tint(palette.link)

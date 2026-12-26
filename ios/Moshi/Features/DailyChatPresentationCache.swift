@@ -10,7 +10,7 @@ import Observation
     @ObservationIgnored private var indexByID: [String: Int] = [:]
     @ObservationIgnored private(set) var images: [String: [DailyChatImage]] = [:]
     @ObservationIgnored private(set) var modelFallback: String?
-    @ObservationIgnored private let warmed = ChatLRUCache<WarmKey, Bool>(capacity: 180)
+    @ObservationIgnored private let warmed = ChatLRUCache<WarmKey, Bool>(capacity: 180, byteLimit: 24 * 1024) { _, _ in 96 }
 
     func block(for id: String) -> DailyChatFeedBlock? { indexByID[id].map { blocks[$0] } }
 
@@ -100,11 +100,17 @@ import Observation
                 hash.combine(image.mimeType)
                 hash.combine(image.data)
             }
-            text = event.text
+            text = event.collapsesInDailyFeed ? nil : event.text
         case .assistant(let event):
             hash.combine(modelFallback)
+            if event.turnActivity == nil, !event.text.isEmpty {
+                let label = AgentTranscript.shortModelName(event.model ?? "")
+                let model = label.isEmpty ? AgentTranscript.shortModelName(modelFallback ?? "") : label
+                return .init(id: block.id, contentSignature: hash.finalize(), proseText: event.text,
+                             accessory: .dailyFooter(model))
+            }
             text = event.text
-        case .notice(let event): text = event.text
+        case .notice(let event): text = event.failed == true ? nil : event.text
         case .workGroup:
             hash.combine(block.id == activeBlockID)
             text = nil
@@ -116,9 +122,11 @@ import Observation
     // cache still owns the actual rendered documents and can evict them independently.
     private struct WarmKey: Hashable { let signature: Int; let dark: Bool }
 
-    func prewarmSources(dark: Bool) -> [String] {
+    func prewarmSources(dark: Bool, hybridOnly: Bool = false) -> [String] {
         var sources: [String] = []
         for row in rows.suffix(60).reversed() {
+            // The collection already warms native rows at its actual width.
+            if hybridOnly && row.proseText != nil { continue }
             guard let text = row.prefetchText, !text.isEmpty else { continue }
             let key = WarmKey(signature: row.contentSignature, dark: dark)
             guard warmed.cachedValue(for: key) == nil else { continue }
@@ -140,5 +148,11 @@ private extension DailyChatFeedBlock {
         case .workGroup(_, let events): events.elementsEqual(slice)
         case .user(let event), .assistant(let event), .notice(let event): slice.first == event
         }
+    }
+}
+
+extension DailyChatEvent {
+    var collapsesInDailyFeed: Bool {
+        text.prefix(421).count > 420 || text.split(separator: "\n", maxSplits: 8).count > 8
     }
 }

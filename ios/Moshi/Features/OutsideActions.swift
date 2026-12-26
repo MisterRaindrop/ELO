@@ -8,16 +8,19 @@ import os
 /// iOS runs these in the app, in the background, so each goes straight to the Mac.
 @MainActor enum OutsideActions {
     private(set) static weak var store: WorkspaceStore?
+    private static var restoration: Task<Void, Never>?
     private static var deciding: Set<ActivityApproval> = []
     private static let log = Logger(subsystem: "com.misterraindrop.moshi", category: "outside-actions")
 
-    static func install(_ store: WorkspaceStore) {
+    static func install(_ store: WorkspaceStore, restoration: Task<Void, Never>? = nil) {
+        self.restoration = restoration
         self.store = store
         ActivityDecisions.handler = { activityID, approve in await decide(activityID: activityID, approve: approve) }
     }
 
     /// Answers the request on a card, then shows on the card what happened.
     static func decide(activityID: String, approve: Bool) async {
+        await restoration?.value
         log.info("card decision \(approve ? "approve" : "deny", privacy: .public) store=\(store != nil) cards=\(Activity<MoshiActivityAttributes>.activities.count)")
         guard let store, let activity = Activity<MoshiActivityAttributes>.activities.first(where: { $0.id == activityID }) else { return }
         await decide(state: activity.content.state, approve: approve, store: store) { content in
@@ -55,6 +58,7 @@ import os
 
     /// 批准 / 拒绝 on a Bot notification.
     static func answer(executionID: String, approvalID: String, approve: Bool) async {
+        await restoration?.value
         guard let store else { return }
         let approval = ActivityApproval.bot(executionID: executionID, approvalID: approvalID)
         guard deciding.insert(approval).inserted else { return }
@@ -67,6 +71,7 @@ import os
 
     /// 回复 on a Bot notification: the text goes to that chat as if typed there.
     static func reply(conversationID: String, text: String) async {
+        await restoration?.value
         guard !BiometricSecurityManager.shared.appLockEnabled, let store,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         _ = try? await store.command("mobile:bot-send", input: ["conversationId": .string(conversationID),

@@ -7,18 +7,80 @@ import UIKit
     func testFrameCombinesFragmentsAndBoundsHistoryAtScalarBoundary() {
         var batch = TerminalFrameBuffer()
         let packets = (0..<1_000).map { "第\($0)行🙂\r\n" }
-        for packet in packets { XCTAssertFalse(batch.append(packet)) }
-        XCTAssertEqual(batch.take(), packets.joined())
+        for packet in packets {
+            var bytes = Data(packet.utf8)
+            XCTAssertFalse(batch.fill(from: &bytes))
+            XCTAssertTrue(bytes.isEmpty)
+        }
+        XCTAssertEqual(batch.take(), Data(packets.joined().utf8))
         XCTAssertTrue(batch.isEmpty)
-        XCTAssertEqual(batch.take(), "")
+        XCTAssertEqual(batch.take(), Data())
         let large = String(repeating: "🙂", count: TerminalFrameBuffer.byteLimit / 4) + "z"
-        XCTAssertTrue(batch.append(large))
+        var bytes = Data(large.utf8)
+        XCTAssertTrue(batch.fill(from: &bytes))
+        XCTAssertEqual(batch.take().count, TerminalFrameBuffer.byteLimit)
+        XCTAssertEqual(bytes, Data("z".utf8))
         var history = "history"
-        TerminalFrameBuffer.appendHistory(batch.take(), to: &history)
+        TerminalFrameBuffer.appendHistory(large, to: &history)
         XCTAssertEqual(history, String(repeating: "🙂", count: 8_999) + "z")
         TerminalFrameBuffer.appendHistory(String(repeating: "x", count: 14_000), to: &history)
         XCTAssertFalse(history.contains("�"))
         XCTAssertLessThanOrEqual(history.utf8.count, 36_000)
+    }
+
+    func testTinyPacketsShareBothFrameBudgets() {
+        var bytes = TerminalFrameBudget()
+        for _ in 0..<128 { bytes.charge(bytes: 1024, time: .nanoseconds(1)) }
+        XCTAssertTrue(bytes.exhausted)
+        XCTAssertEqual(bytes.remaining, 0)
+        var cpu = TerminalFrameBudget()
+        for _ in 0..<20 { cpu.charge(bytes: 1, time: .microseconds(100)) }
+        XCTAssertTrue(cpu.exhausted)
+        XCTAssertGreaterThan(cpu.remaining, 0)
+    }
+
+    func testBinaryResetNeedsMultipleDisplayIntervalsAndOnlyCommitsFinalCursor() async throws {
+        let model = LiveTerminalModel()
+        let stream = W01OutputStream()
+        let target = try XCTUnwrap(WorkspaceStore().snapshot.sessions.first)
+        var deliveries = 0, cursors: [Int] = []
+        model.outputObserver = { deliveries += 1 }
+        model.saveTerminalResume = { cursors.append($0.lastCursor) }
+        let run = Task { await model.run(client: stream, session: target) }
+        defer { run.cancel(); stream.finish() }
+        try await waitFor { stream.opened }
+        let reset = Data((String(repeating: "界🙂", count: 260_000) + "end").utf8)
+        let started = ContinuousClock.now
+        stream.emit(.bytes(cursor: 42, data: reset, reset: true, truncated: true))
+        stream.emit(.exit(cursor: 42, exitCode: 0))
+        await run.value
+        XCTAssertGreaterThanOrEqual(deliveries, (reset.count + TerminalFrameBuffer.byteLimit - 1) / TerminalFrameBuffer.byteLimit)
+        XCTAssertGreaterThan(started.duration(to: .now), .milliseconds(100))
+        XCTAssertEqual(cursors.last, 42)
+        XCTAssertTrue(model.recentOutput.hasSuffix("end"))
+        XCTAssertFalse(model.recentOutput.contains("�"))
+    }
+
+    func testLargeResetIsBoundedAndPreservesUTF8AndModeState() async throws {
+        let text = String(repeating: "中文🙂", count: 199_990) + "\u{1b}[?2004hPassword:"
+        let worker = TerminalOutputProcessor()
+        var batch = TerminalFrameBuffer()
+        var output = await worker.prepare(text, modes: TerminalModeTracker(), history: "old",
+                                          echo: TerminalEchoPredictor(), predict: false)
+        var rebuilt = Data()
+        while !output.bytes.isEmpty {
+            let more = batch.fill(from: &output.bytes)
+            let piece = batch.take()
+            XCTAssertLessThanOrEqual(piece.count, TerminalFrameBuffer.byteLimit)
+            XCTAssertNotNil(String(data: piece, encoding: .utf8))
+            rebuilt.append(piece)
+            if !more { XCTAssertTrue(output.bytes.isEmpty) }
+        }
+        XCTAssertEqual(rebuilt, Data(text.utf8))
+        XCTAssertTrue(output.modes.bracketedPaste)
+        XCTAssertLessThanOrEqual(output.history.utf8.count, 36_000)
+        var echo = output.echo
+        XCTAssertFalse(echo.predictInput("secret").isActive)
     }
 
     func testClockCoalescesAndDoesNotRetainIdleOwner() async throws {

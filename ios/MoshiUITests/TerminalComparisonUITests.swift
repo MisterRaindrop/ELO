@@ -14,6 +14,12 @@ import XCTest
         screenshot("comparison-empty-dim-prompt")
         draft.tap(); waitUntil { keyboard.exists }
         draft.typeText("草稿测试")
+        for identifier in ["terminal.inputMode", "terminal.keyboard", "terminal.send"] {
+            let button = app.buttons[identifier]
+            XCTAssertTrue(button.isHittable, identifier)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44, identifier)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44, identifier)
+        }
         app.buttons["terminal.send"].tap()
         waitUntil { draft.value as? String == "" }
         app.buttons["terminal.inputMode"].tap()

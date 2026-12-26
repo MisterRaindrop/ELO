@@ -6,7 +6,19 @@ import XCTest
 @testable import Moshi
 
 @MainActor final class ChatTextLayoutEngineTests: XCTestCase {
-    func testStreamingResizesProseAndReplacesCellWhenContentChangesKind() throws {
+    private func settle(_ view: UICollectionView, until condition: () -> Bool,
+                        file: StaticString = #filePath, line: UInt = #line) async throws {
+        let limit = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < limit {
+            view.layoutIfNeeded()
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Timed out waiting for a prepared row", file: file, line: line)
+        throw CancellationError()
+    }
+
+    func testStreamingResizesProseAndReplacesCellWhenContentChangesKind() async throws {
         let host = UIViewController()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
         window.rootViewController = host
@@ -25,6 +37,9 @@ import XCTest
 
         coordinator.apply(parent: initial, to: view)
         view.layoutIfNeeded()
+        try await settle(view) {
+            view.cellForItem(at: reply)?.contentView.subviews.contains { ($0 as? UITextView)?.text == "A short reply." } == true
+        }
         let initialCell = try XCTUnwrap(view.cellForItem(at: reply))
         let initialHeight = initialCell.frame.height
         XCTAssertTrue(initialCell.contentView.subviews.contains { $0 is UITextView })
@@ -32,6 +47,7 @@ import XCTest
         let longer = String(repeating: "The assistant is still streaming a reply. ", count: 28)
         coordinator.apply(parent: feed(longer), to: view)
         view.layoutIfNeeded()
+        try await settle(view) { (view.cellForItem(at: reply)?.frame.height ?? 0) > initialHeight + 100 }
         let grownCell = try XCTUnwrap(view.cellForItem(at: reply))
         XCTAssertTrue(grownCell === initialCell)
         XCTAssertGreaterThan(grownCell.frame.height, initialHeight + 100)
@@ -39,6 +55,7 @@ import XCTest
         for mixed in ["Before\n\n```swift\nlet answer = 42", "See `src/Agent.swift:12`."] {
             coordinator.apply(parent: feed(mixed), to: view)
             view.layoutIfNeeded()
+            try await settle(view) { view.cellForItem(at: reply)?.contentConfiguration != nil }
             let hybrid = try XCTUnwrap(view.cellForItem(at: reply))
             XCTAssertFalse(hybrid.contentView.subviews.contains { $0 is UITextView })
             XCTAssertNotNil(hybrid.contentConfiguration)
@@ -46,6 +63,83 @@ import XCTest
             view.layoutIfNeeded()
             XCTAssertTrue(try XCTUnwrap(view.cellForItem(at: reply)).contentView.subviews.contains { $0 is UITextView })
         }
+    }
+
+    func testWindowBuildsOnlyEditedGroupAndTailInEightThousandRows() {
+        var window = ChatFeedWindow()
+        window.update(keeping: nil, count: 8_001) { i in
+            .init(id: i == 8_000 ? "working" : String(i), contentSignature: i)
+        }
+        let previous = window
+        var touched: [Int] = []
+        window.update(keeping: 8_000, edits: [5], count: 8_002) { i in
+            touched.append(i)
+            return .init(id: i == 8_001 ? "working" : String(i), contentSignature: i + 1)
+        }
+        XCTAssertEqual(touched, [5, 8_000, 8_001])
+        XCTAssertEqual(window.base, previous.version)
+        XCTAssertEqual(previous[5].contentSignature, 5)
+        XCTAssertEqual(window[5].contentSignature, 6)
+        XCTAssertEqual(previous[8_000].id, "working")
+        XCTAssertEqual(window[8_000].id, "8000")
+        XCTAssertEqual(window[8_001].id, "working")
+        window.update(keeping: 8_001, count: 8_001) { _ in XCTFail("rebuilt prefix"); return .init(id: "unexpected", contentSignature: 0) }
+        XCTAssertEqual(window.count, 8_001)
+        XCTAssertEqual(window[8_000].id, "8000")
+    }
+
+    func testWindowKeepsExistingCellsWhenAppendingBeforeWorkingFooterAndRecoversSkippedVersion() throws {
+        var rows = ChatFeedWindow()
+        func update(_ n: Int, keeping: Int?) -> ChatFeedCollectionView<Text> {
+            rows.update(keeping: keeping, count: n + 1) { i in
+                .init(id: i < n ? String(i) : "working", contentSignature: i)
+            }
+            var feed = makeFeed([]) { Text($0) }
+            feed.window = rows
+            return feed
+        }
+        let host = UIViewController()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let initial = update(3, keeping: nil)
+        let coordinator = initial.makeCoordinator()
+        let view = ChatFeedView(frame: window.bounds, collectionViewLayout: coordinator.makeLayout())
+        host.view.addSubview(view)
+        coordinator.attach(to: view)
+        coordinator.apply(parent: initial, to: view)
+        view.layoutIfNeeded()
+        let index = IndexPath(item: 0, section: 0)
+        let first = try XCTUnwrap(view.cellForItem(at: index))
+        coordinator.apply(parent: update(4, keeping: 3), to: view)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.numberOfItems(inSection: 0), 5)
+        XCTAssertTrue(first === view.cellForItem(at: index))
+        _ = update(5, keeping: 4)
+        coordinator.apply(parent: update(6, keeping: 5), to: view)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.numberOfItems(inSection: 0), 7)
+    }
+
+    func testColdProseAndHybridPreparationRunOffMainAndKeepNegativeCache() async throws {
+        let calls = Mutex<[Bool]>([])
+        let cache = ChatMarkdownCache { source in
+            calls.withLock { $0.append(Thread.isMainThread) }
+            return AttributedString(source)
+        }
+        let engine = ChatTextLayoutEngine(markdown: cache)
+        let mixed = "Body\n\n```swift\nlet value = 1\n```"
+        XCTAssertNil(cache.cachedDocument(for: mixed, dark: false))
+        XCTAssertFalse(engine.requiresHybridCell(for: mixed, width: 320, dark: false, category: .large))
+        await engine.prepareForDisplay(for: mixed, width: 320, dark: false, category: .large)
+        XCTAssertTrue(engine.requiresHybridCell(for: mixed, width: 320, dark: false, category: .large))
+        XCTAssertNotNil(cache.cachedDocument(for: mixed, dark: false))
+        await engine.prepareForDisplay(for: "Normal", width: 320, dark: false, category: .large)
+        XCTAssertNotNil(engine.cachedProseLayout(for: "Normal", width: 320, dark: false, category: .large))
+        let rendered = await cache.prepareDocument(for: "Card body", dark: true)
+        XCTAssertNotNil(rendered)
+        XCTAssertEqual(calls.withLock { $0 }, [false, false, false])
     }
 
     func testPrependPreservesVisibleRowOffsetAndBottomCommandPinsAfterHeightChange() async throws {
@@ -314,5 +408,42 @@ import XCTest
         engine.storeMeasuredHeight(60, forKey: key(width))
         XCTAssertEqual(engine.measuredHeight(forKey: key(width, expanded: true)), 110)
         XCTAssertEqual(engine.measuredHeight(forKey: key(width)), 60)
+    }
+}
+
+extension ChatTextLayoutEngineTests {
+    func testNativeMetadataResizesWithAccessibilityCategoryAndLongModelName() async throws {
+        let host = UIViewController()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 800))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let text = "Chat · 中文消息"
+        let model = "Development Agent · 长模型名称 · Mac Studio /数据库项目"
+        let feed = makeFeed([.init(id: "reply", contentSignature: text.hashValue, proseText: text,
+                                   accessory: .dailyFooter(model))]) { _ in Text(text) }
+        let coordinator = feed.makeCoordinator()
+        let view = ChatFeedView(frame: window.bounds, collectionViewLayout: coordinator.makeLayout())
+        host.view.addSubview(view)
+        view.traitOverrides.preferredContentSizeCategory = .large
+        coordinator.attach(to: view)
+        coordinator.apply(parent: feed, to: view)
+        let path = IndexPath(item: 0, section: 0)
+        func textView() -> UITextView? {
+            view.cellForItem(at: path)?.contentView.subviews.compactMap { $0 as? UITextView }.first
+        }
+        try await settle(view) { textView()?.text == text }
+        let initial = try XCTUnwrap(view.cellForItem(at: path)?.frame.height)
+        view.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraLarge
+        coordinator.apply(parent: feed, to: view)
+        try await settle(view) {
+            textView()?.text == text && (view.cellForItem(at: path)?.frame.height ?? 0) > initial + 24
+        }
+        let cell = try XCTUnwrap(view.cellForItem(at: path))
+        let body = try XCTUnwrap(textView())
+        let footer = try XCTUnwrap(cell.contentView.subviews.first { $0 !== body })
+        XCTAssertGreaterThanOrEqual(footer.frame.minY, body.frame.maxY)
+        XCTAssertGreaterThan(footer.bounds.height, 44)
+        XCTAssertLessThanOrEqual(footer.frame.maxY, cell.bounds.maxY + 1)
     }
 }

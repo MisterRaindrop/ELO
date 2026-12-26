@@ -65,7 +65,7 @@ struct EloL10nTests {
     }
 
     @Test @MainActor func workspaceStoreLocalizedConnectionStatusAndDiagnosis() {
-        let store = WorkspaceStore(persistence: nil)
+        let store = WorkspaceStore()
         #expect(store.localizedConnectionStatus(in: .en) == "Local Preview")
         #expect(store.localizedConnectionStatus(in: .zhHans) == "本地预览")
 

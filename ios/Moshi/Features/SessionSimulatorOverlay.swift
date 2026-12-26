@@ -525,7 +525,8 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
 
     @discardableResult
     func submit(message: String, agent: AgentSessionModel, store: WorkspaceStore, sessionID: String) async -> Bool {
-        guard canSubmit(message, agent: agent, store: store, sessionID: sessionID) else { return false }
+        guard canSubmit(message, agent: agent, store: store, sessionID: sessionID),
+              let destination = agent.scope(store: store, sessionID: sessionID), destination.isAgent else { return false }
         let scope = sessionScope
         let initialLayout = layout
         isSubmitting = true
@@ -535,7 +536,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         let deadline = ContinuousClock.now + .milliseconds(1500)
         let client = store.macClient
         let snapshot: (SimulatorUIAnnotation, String)?
-        do { snapshot = try await uploadLatestSnapshot(queuedAnnotations, store: store, sessionID: sessionID) }
+        do { snapshot = try await uploadLatestSnapshot(queuedAnnotations, store: store, agent: agent, destination: destination) }
         catch {
             if sessionScope == scope {
                 submissionError = "标注截图上传失败：\(error.localizedDescription)"
@@ -543,7 +544,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
             return false
         }
         await waitForInspections(until: deadline)
-        guard sessionScope == scope, store.macClient === client, store.session(sessionID) != nil else {
+        guard sessionScope == scope, store.macClient === client, agent.scope(store: store, sessionID: sessionID) == destination else {
             if sessionScope == scope {
                 submissionError = "会话连接已更改，请检查草稿后重试。"
             }
@@ -558,7 +559,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
             }
             var enqueued = false
             agent.updateQueue(store: store, sessionID: sessionID) {
-                $0.enqueue(text)
+                $0.enqueue(text, in: destination)
                 enqueued = true
             }
             guard enqueued else {
@@ -566,7 +567,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
                 return false
             }
         } else {
-            guard await agent.send(text, store: store, sessionID: sessionID) else {
+            guard await agent.send(text, store: store, sessionID: sessionID, transcriptIdentity: destination.transcriptIdentity) else {
                 if sessionScope == scope { submissionError = agent.error }
                 return false
             }
@@ -601,7 +602,7 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
     }
 
     private func uploadLatestSnapshot(_ annotations: [SimulatorUIAnnotation], store: WorkspaceStore,
-                                      sessionID: String) async throws -> (SimulatorUIAnnotation, String)? {
+                                      agent: AgentSessionModel, destination: ConversationScope) async throws -> (SimulatorUIAnnotation, String)? {
         guard store.isRemote, store.capabilities.contains("mobile:session-upload-directory"),
               let latest = annotations.last else { return nil }
         let client = store.macClient
@@ -636,7 +637,9 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
         defer { try? FileManager.default.removeItem(at: file) }
         try Task.checkCancellation()
         guard store.macClient === client else { throw MacError.disconnected }
-        let path = try await store.uploadToSessionHost(file, sessionID: sessionID)
+        let path = try await store.uploadToSessionHost(file, scope: destination) {
+            agent.scope(store: store, sessionID: destination.sessionID) == destination
+        }
         guard store.macClient === client else { throw MacError.disconnected }
         uploadedSnapshot = (latest.id, path)
         return (latest, path)
@@ -1187,7 +1190,9 @@ struct SessionSimulatorOverlay: View {
     }
 
     private func submit() {
+        guard let target = agent.scope(store: store, sessionID: sessionID) else { return }
         Task {
+            guard target == agent.scope(store: store, sessionID: sessionID) else { return }
             let outgoing = attachments
             if await simulator.submit(draft: draft, quotedPaths: outgoing.map(\.quotedPath),
                                       agent: agent, store: store, sessionID: sessionID) {

@@ -195,7 +195,7 @@ struct UplinkPhase2Tests {
         #expect(await relay.enrollments == 1)
     }
 
-    @Test @MainActor func detachUplinkPreservesMacPairing() throws {
+    @Test @MainActor func detachUplinkPreservesMacPairing() async throws {
         let linux = host()
         let node = try PairedNode(spaceID: "space", host: linux)
         let pub = try #require(Data(base64Encoded: linux.noisePubKey))
@@ -204,7 +204,7 @@ struct UplinkPhase2Tests {
         }
         let store = WorkspaceStore()
         let cache = FileWorkspacePersistence(url: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
-        try store.connect(to: client, persistence: cache)
+        try await store.connect(to: client, persistence: cache)
         let generation = store.connectionGeneration
         #expect(store.macClient?.isUplink == true)
         store.detach()
@@ -212,12 +212,12 @@ struct UplinkPhase2Tests {
         #expect(store.connectionGeneration != generation)
         #expect(store.activeRoute.kind == .direct)
 
-        try store.connect(to: client, persistence: cache)
+        try await store.connect(to: client, persistence: cache)
         var removed = false
-        try store.disconnect(removingCredentials: { removed = true })
+        try await store.disconnect(removingCredentials: { removed = true })
         #expect(!removed)
-        try store.connect(to: MacClient(credentials: legacyMac), persistence: cache)
-        try store.disconnect(removingCredentials: { removed = true })
+        try await store.connect(to: MacClient(credentials: legacyMac), persistence: cache)
+        try await store.disconnect(removingCredentials: { removed = true })
         #expect(removed)
     }
 
@@ -355,6 +355,8 @@ struct UplinkPushWakeTests {
         #expect(requests.withLock { $0.isEmpty })
         await relay.publish(1)
         try await store.enroll(UplinkPairingURI(uri))
+        try await store.syncPushToken(deviceToken, topic: topic, pushClient: client)
+        // The delegate and the scene can both submit the same token.
         try await store.syncPushToken(deviceToken, topic: topic, pushClient: client)
         let rotated = String(repeating: "9", count: 256)
         let longTopic = String(repeating: "a", count: 256)

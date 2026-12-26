@@ -15,17 +15,22 @@ struct HomeNavigationShell: View {
     @State private var chatCount = 0
     @State private var botUpdateCount = 0
     @State private var quotaModel = DualQuotaRingModel()
+    @State private var workCache = WorkProjectionCache()
 
     var body: some View {
         adaptiveShell.background {
-            WaitingBadge(coordinator: coordinator, count: $waitingCount)
-            ChatBadge(chats: dailyChats, count: $chatCount)
-            BotBadge(count: $botUpdateCount)
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                WaitingBadge(coordinator: coordinator, count: $waitingCount)
+                ChatBadge(chats: dailyChats, count: $chatCount)
+                BotBadge(count: $botUpdateCount)
+            } else {
+                WorkProjectionLoader(cache: workCache, dailyChats: dailyChats)
+            }
         }
     }
 
     private func content(_ tab: AppTab) -> some View {
-        HomeTabContent(tab: tab, coordinator: coordinator, dailyChats: dailyChats,
+        HomeTabContent(tab: tab, coordinator: coordinator, dailyChats: dailyChats, workCache: workCache,
                        routeToken: routeToken(for: tab)).equatable()
     }
 
@@ -54,37 +59,19 @@ struct HomeNavigationShell: View {
     /// - Full-screen native overlays for Search, Settings, New Work, and New Bot.
     private var compactDualWorldShell: some View {
         @Bindable var coordinator = coordinator
-        let canSwipeOpenDrawer = !coordinator.drawerOpen && isCompactRootScreen
 
-        return ZStack(alignment: .leading) {
+        return MinimalSidebarDrawerView(
+            coordinator: coordinator, dailyChats: dailyChats, quotaModel: quotaModel,
+            cache: workCache, canOpenFromEdge: isCompactRootScreen
+        ) {
             Group {
                 switch coordinator.world {
-                case .work:
-                    compactWorkWorld
-                case .chat:
-                    compactChatWorld
+                case .work: compactWorkWorld
+                case .chat: compactChatWorld
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.background.ignoresSafeArea())
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 16)
-                    .onEnded { drag in
-                        guard canSwipeOpenDrawer else { return }
-                        let horizontal = drag.translation.width
-                        guard drag.startLocation.x < 32,
-                              horizontal > 48,
-                              horizontal > abs(drag.translation.height) * 1.4 else { return }
-                        coordinator.openDrawer()
-                    }
-            )
-
-            MinimalSidebarDrawerView(
-                coordinator: coordinator,
-                dailyChats: dailyChats,
-                quotaModel: quotaModel
-            )
-            .zIndex(20)
         }
         .task(id: store.macClient.map(ObjectIdentifier.init)) {
             await quotaModel.refreshIfNeeded(store: store)
@@ -173,8 +160,9 @@ struct HomeNavigationShell: View {
                     switch coordinator.workRootPage {
                     case .board:
                         MinimalWorkBoardView(coordinator: coordinator)
+                            .environment(workCache)
                     case .home, .bots:
-                        MinimalWorkHomeView(coordinator: coordinator)
+                        MinimalWorkHomeView(coordinator: coordinator, cache: workCache)
                     }
                 }
                 .navigationDestination(for: PrimaryRoute.self) { route in
@@ -196,9 +184,11 @@ struct HomeNavigationShell: View {
                         coordinator: coordinator,
                         showDrawerButton: true
                     )
-                    .id(chatID)
+                    .id(store.dailyScope(chatID))
                 } else {
                     MinimalChatHomeView(coordinator: coordinator, dailyChats: dailyChats)
+                        .id(store.dailyScope(nil))
+                        .id(coordinator.shareImportGeneration)
                 }
             }
             .navigationDestination(for: PrimaryRoute.self) { route in
@@ -231,8 +221,10 @@ struct HomeNavigationShell: View {
             AppDestination(route: .chat(id))
         case .dailyChat(let id):
             DailyChatConversationView(chatID: id, chats: dailyChats, coordinator: coordinator)
+                .id(store.dailyScope(id))
+                .id(coordinator.shareImportGeneration)
         case .workArchived:
-            WorkArchivedListView(coordinator: coordinator)
+            WorkArchivedListView(coordinator: coordinator, cache: workCache)
         case .workbench(let tool):
             switch tool {
             case .reviews: WorkbenchPRMRView()
@@ -339,12 +331,13 @@ private struct HomeTabContent: View, Equatable {
     let tab: AppTab
     let coordinator: NavigationCoordinator
     let dailyChats: DailyChatStore
+    let workCache: WorkProjectionCache
     let routeToken: Int
     @Environment(WorkspaceStore.self) private var store
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.tab == rhs.tab && lhs.routeToken == rhs.routeToken
-            && lhs.coordinator === rhs.coordinator && lhs.dailyChats === rhs.dailyChats
+            && lhs.coordinator === rhs.coordinator && lhs.dailyChats === rhs.dailyChats && lhs.workCache === rhs.workCache
     }
 
     var body: some View {
@@ -390,8 +383,10 @@ private struct HomeTabContent: View, Equatable {
             AppDestination(route: .chat(id))
         case .dailyChat(let id):
             DailyChatConversationView(chatID: id, chats: dailyChats, coordinator: coordinator)
+                .id(store.dailyScope(id))
+                .id(coordinator.shareImportGeneration)
         case .workArchived:
-            WorkArchivedListView(coordinator: coordinator)
+            WorkArchivedListView(coordinator: coordinator, cache: workCache)
         case .workbench(let tool):
             workbenchDestination(tool)
         }
@@ -487,5 +482,27 @@ enum HomeBadgeCounts {
         return other || snapshot["needsYou"].array.contains {
             $0["kind"].string != "session" && ($0["conversationId"].string != nil || $0["botId"].string != nil)
         } ? 1 : 0
+    }
+}
+
+/// Isolate projection invalidation from navigation and interactive dragging.
+/// Neither opening the drawer nor collapsing a folder schedules any rebuild.
+private struct WorkProjectionLoader: View {
+    let cache: WorkProjectionCache
+    let dailyChats: DailyChatStore
+    @Environment(WorkspaceStore.self) private var store
+
+    var body: some View {
+        let home = cache.homeKey(store)
+        let drawer = cache.drawerKey(store)
+        let chats = cache.chatsKey(store, dailyChats)
+        Color.clear
+            .task(id: home) { await cache.prepareHome(home, store: store) }
+            .task(id: drawer) { await cache.prepareDrawer(drawer, store: store) }
+            .task(id: chats) { await cache.prepareChats(chats, store: store, daily: dailyChats) }
+            .onReceive(NotificationCenter.default.publisher(for: SessionArchiveStore.didChange)
+                .receive(on: RunLoop.main)) { _ in
+                cache.updateArchive(SessionArchiveStore.archivedIDs())
+            }
     }
 }

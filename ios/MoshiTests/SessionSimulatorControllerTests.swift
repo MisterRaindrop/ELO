@@ -54,7 +54,7 @@ import Observation
     }
 
     func testStoppingDuringOpenClosesLateStreamOnOriginalMac() async throws {
-        let store = try connectedStore()
+        let store = try await connectedStore()
         let client = try XCTUnwrap(store.macClient)
         let opening = expectation(description: "simulator open request")
         let closed = expectation(description: "late simulator ID closed")
@@ -95,7 +95,7 @@ import Observation
     }
 
     func testBusyAgentGetsOneQueuedMessageForAllSelections() async throws {
-        let store = try connectedStore()
+        let store = try await connectedStore()
         let sessionID = try XCTUnwrap(store.snapshot.sessions.first?.id)
         let agent = AgentSessionModel()
         try agent.transcript.apply(["available": true, "identity": "test-agent", "cursor": "0", "state": "working"])
@@ -140,7 +140,7 @@ import Observation
     }
 
     func testAttachmentOnlyMessageCanSendAndQueuesTheQuotedPath() async throws {
-        let store = try connectedStore()
+        let store = try await connectedStore()
         let sessionID = try XCTUnwrap(store.snapshot.sessions.first?.id)
         let agent = AgentSessionModel()
         try agent.transcript.apply(["available": true, "identity": "test-agent", "cursor": "0", "state": "working"])
@@ -161,7 +161,7 @@ import Observation
     }
 
     func testMacChangeClearsAnnotationsAndAllowsImmediateReopenAcrossMacs() async throws {
-        let store = try connectedStore(fingerprint: "mac-a")
+        let store = try await connectedStore(fingerprint: "mac-a")
         let firstClient = try XCTUnwrap(store.macClient)
         let listStarted = expectation(description: "first mac list started")
         let secondListDone = expectation(description: "second mac list completed")
@@ -190,7 +190,7 @@ import Observation
         // Switch paired Mac while the previous list RPC is stalled.
         let secondCredentials = try JSONDecoder().decode(PairedMac.self, from: Data(
             #"{ "baseURL": "https://127.0.0.1:2", "fingerprint": "mac-b", "token": "", "name": "Second Mac", "deviceID": "test-2" }"#.utf8))
-        try store.connect(to: MacClient(credentials: secondCredentials), persistence: SimulatorTestPersistence())
+        try await store.connect(to: MacClient(credentials: secondCredentials), persistence: SimulatorTestPersistence())
         simulator.macChanged()
         XCTAssertTrue(simulator.queuedAnnotations.isEmpty)
         XCTAssertEqual(simulator.layout, .off)
@@ -222,18 +222,47 @@ import Observation
         simulator.stop()
     }
 
-    private func connectedStore(fingerprint: String = "test") throws -> WorkspaceStore {
+    func testAgentQueueStopsWhenReceiptCannotBeSavedOrTranscriptChanges() async throws {
+        let store = try await connectedStore(persistence: SimulatorTestPersistence(failWrites: true))
+        let id = try XCTUnwrap(store.snapshot.sessions.first?.id)
+        let agent = AgentSessionModel()
+        try agent.transcript.apply(["available": true, "identity": "first", "cursor": "live", "state": "idle"])
+        let target = try XCTUnwrap(agent.scope(store: store, sessionID: id))
+        agent.updateQueue(store: store, sessionID: id) { $0.enqueue("original", in: target) }
+        await agent.deliverQueued(store: store, sessionID: id)
+        let paused = try XCTUnwrap(agent.queue(store: store, sessionID: id)?.messages.first)
+        XCTAssertNotNil(store.persistenceError)
+        XCTAssertTrue(paused.failure?.contains("未发送") == true)
+        XCTAssertNil(agent.error)
+        XCTAssertNil(agent.inFlightID)
+
+        try agent.transcript.apply(["available": true, "identity": "restart", "cursor": "new", "state": "idle"])
+        agent.updateQueue(store: store, sessionID: id) { $0.retry(paused.id) }
+        await agent.deliverQueued(store: store, sessionID: id)
+        let stopped = try XCTUnwrap(agent.queue(store: store, sessionID: id)?.messages.first)
+        XCTAssertTrue(stopped.failure?.contains("已暂停") == true)
+        XCTAssertEqual(stopped.scope, target)
+        XCTAssertEqual(stopped.text, "original")
+        XCTAssertNil(agent.error)
+    }
+
+    private func connectedStore(fingerprint: String = "test",
+                                persistence: SimulatorTestPersistence = SimulatorTestPersistence()) async throws -> WorkspaceStore {
         let credentials = try JSONDecoder().decode(PairedMac.self, from: Data(
             #"{ "baseURL": "https://127.0.0.1:1", "fingerprint": "\#(fingerprint)", "token": "", "name": "Test Mac", "deviceID": "test" }"#.utf8))
         let store = WorkspaceStore()
-        try store.connect(to: MacClient(credentials: credentials), persistence: SimulatorTestPersistence())
+        try await store.connect(to: MacClient(credentials: credentials), persistence: persistence)
         return store
     }
 }
 
 private final class SimulatorTestPersistence: WorkspacePersistence {
-    func load() throws -> WorkspaceDocument? { WorkspaceDocument(snapshot: PreviewData.workspace()) }
-    func save(_ document: WorkspaceDocument) throws {}
+    let failWrites: Bool
+    init(failWrites: Bool = false) { self.failWrites = failWrites }
+    func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { WorkspaceDocument(snapshot: PreviewData.workspace()) }
+    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {
+        if failWrites { throw CocoaError(.fileWriteOutOfSpace) }
+    }
 }
 
 extension SessionSimulatorControllerTests {
@@ -286,7 +315,7 @@ extension SessionSimulatorControllerTests {
     }
 
     func testLiveScreenCatalogOffersBootedSimulatorsAndMacWindowsTogether() async throws {
-        let store = try connectedStore()
+        let store = try await connectedStore()
         let simulator = SessionSimulatorController { _, feature, _ in
             XCTAssertEqual(feature, .simulatorList)
             return [
@@ -316,7 +345,7 @@ extension SessionSimulatorControllerTests {
     }
 
     func testMacWindowStreamUsesWindowAspectAndSendsScopedDesktopInputs() async throws {
-        let store = try connectedStore()
+        let store = try await connectedStore()
         let received = expectation(description: "desktop inputs delivered")
         received.expectedFulfillmentCount = 2
         var inputs: [JSONValue] = []
@@ -346,7 +375,7 @@ extension SessionSimulatorControllerTests {
     }
 
     func testPickingMacWindowAttachesInspectionToTheQueuedAnnotationAndPrompt() async throws {
-        let store = try connectedStore()
+        let store = try await connectedStore()
         var inspections: [JSONValue] = []
         let simulator = await streamingMacWindow(store: store) { feature, input in
             XCTAssertEqual(feature, .simulatorInspect)

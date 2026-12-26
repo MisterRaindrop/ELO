@@ -276,7 +276,12 @@ struct MacConnectionView: View {
         }.listRowBackground(palette.card) }.scrollContentBackground(.hidden).background(palette.background).navigationTitle(lang.t("Connect Mac", zh: "连接 Mac")).navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(lang.t("Done", zh: "完成")) { dismiss() }.disabled(working) } }
             .confirmationDialog(lang.t("Unpair Mac?", zh: "解除连接？"), isPresented: $forget, titleVisibility: .visible) {
-                Button(lang.t("Unpair", zh: "解除连接"), role: .destructive) { do { try store.disconnect(); invitation = "" } catch { self.error = error.localizedDescription } }
+                Button(lang.t("Unpair", zh: "解除连接"), role: .destructive) {
+                    Task {
+                        do { try await store.disconnect(); invitation = "" }
+                        catch { self.error = error.localizedDescription }
+                    }
+                }
             } message: { Text(lang.t("Removes saved authorization on this iPhone. Hosts, tasks, and tmux sessions on your Mac are not affected.", zh: "删除本机保存的授权。Mac 上的主机、任务和 tmux 会话不受影响。")) }
             .confirmationDialog(lang.t("Leave Uplink Space?", zh: "退出 Uplink 空间？"), isPresented: $forgetSpace, titleVisibility: .visible) {
                 Button(lang.t("Leave Space", zh: "退出空间"), role: .destructive) {
@@ -292,7 +297,7 @@ struct MacConnectionView: View {
                             catalog = updated
                             await discovery.reloadCatalog()
                             if let active = updated.activeNode, let client = try? updated.makeClient(for: active.id) {
-                                try store.connect(to: client)
+                                try await store.connect(to: client)
                             } else {
                                 store.detach()
                             }
@@ -300,7 +305,8 @@ struct MacConnectionView: View {
                     }
                 }
             } message: { Text(lang.t("Removes this iPhone's Space Uplink key and Linux node list locally. Your Linux hosts keep running.", zh: "仅清除本台 iPhone 的 Space 密钥与 Linux 节点列表，不影响远端主机运行。")) }
-            .task(id: store.connectionGeneration) {
+            .task(id: store.isRestoringCache ? nil : store.connectionGeneration) {
+                guard !store.isRestoringCache else { return }
                 await reloadCatalogAndCompatibility()
             }
             .task(id: copyID) {
@@ -524,9 +530,9 @@ struct MacConnectionView: View {
                 return
             }
             let client = try await MacClient.pair(PairingInvitation(trimmed), deviceName: UIDevice.current.name)
-            try MacCredentials.save(client.credentials)
+            try await MacCredentials.shared.save(client.credentials)
             _ = try? await NodeCatalogStore.shared.activate(PairedNode(mac: client.credentials).id)
-            try store.connect(to: client)
+            try await store.connect(to: client)
             await discovery.reloadCatalog()
             await store.refreshRemote()
             await discovery.refreshMacSpaceStatus(store: store, force: true)

@@ -3,6 +3,24 @@ import Testing
 import MoshiCore
 
 struct AgentTranscriptTests {
+    @Test func separateHistoryWindowKeepsTargetAndCursorWithoutChangingLiveEntries() throws {
+        var live = AgentTranscript()
+        let events: [JSONValue] = (1...10).map {
+            ["id": .string(String($0)), "kind": "user", "offset": .number(Double($0 * 10))]
+        }
+        try live.apply(["available": true, "identity": "log", "mode": "tail", "cursor": "now",
+                        "beforeOffset": 10, "events": .array(events)])
+        var history = live.historyWindow(limit: 3, including: "8")
+        #expect(history.entries.map(\.id) == ["7", "8", "9"])
+        #expect(history.beforeOffset == 70)
+        try history.apply(["available": true, "identity": "log", "mode": "older", "beforeOffset": 60,
+                           "events": [["id": "6", "kind": "user"], ["id": "7", "kind": "user"]]])
+        #expect(history.entries.map(\.id) == ["6", "7", "8", "9"])
+        #expect(live.beforeOffset == 10)
+        #expect(live.entries.count == 10)
+        #expect(live.cursor == "now")
+    }
+
     @Test(arguments: ["Read", "Read_File", "EDIT", "MultiEdit", "Write", "Write_File", "Replace", "NotebookEdit"])
     func previewPathSupportsTheSameFileTools(name: String) {
         let entry = AgentTranscriptEntry(["name": .string(name), "text": #"{"file_path":"/tmp/笔记 文件.md","path":"/tmp/other.swift"}"#])
@@ -40,6 +58,77 @@ struct AgentTranscriptTests {
     private func page(_ events: [JSONValue], identity: String = "a") -> JSONValue {
         ["available": true, "identity": .string(identity), "cursor": "c", "state": "idle", "agent": "codex", "sequence": 2, "events": .array(events)]
     }
+    @Test func preparedForwardOnlyPublishesNewRowsAndChangedCalls() throws {
+        var log = AgentTranscript()
+        let first: JSONValue = ["id": "old", "kind": "tool", "callID": "call"]
+        try log.apply(page([first]))
+        let forward = page([
+            first, ["id": "result", "kind": "result", "callID": "call", "text": "first"],
+            ["id": "new", "kind": "tool", "callID": "call"],
+            ["id": "result-2", "kind": "result", "callID": "call", "text": "second"],
+            ["id": "meta", "kind": "metadata", "model": "gpt-test"],
+            ["id": "reply", "kind": "assistant", "text": "done"],
+        ])
+        let change = try #require(log.prepareForward(forward, preservingHistory: false))
+        #expect(change.appended.map(\.id) == ["new", "reply"])
+        #expect(change.updates[0]?.result == "first")
+        #expect(change.appended.first?.result == "second")
+        #expect(change.appended.last?.model == "gpt-test")
+        #expect(log.entries[0].result == nil)
+        var full = log
+        try full.apply(forward)
+        try log.applyForward(change)
+        #expect(log == full)
+        #expect(throws: MacError.self) { try log.applyForward(change) }
+        let next = try #require(log.prepareForward(page([
+            ["id": "r", "kind": "result", "callID": "call", "text": "third"]
+        ]), preservingHistory: false))
+        #expect(next.updates[1]?.result == "third")
+        #expect(log.prepareForward(page([], identity: "rotated"), preservingHistory: false) == nil)
+    }
+
+    @Test func rollingReserveEvictsOnlySeekableWholeRecordsAndKeepsFollowingPagesIncremental() throws {
+        var log = AgentTranscript()
+        let events: [JSONValue] = (0..<2_000).map { i in
+            ["id": .string(String(i)), "kind": "assistant", "offset": .number(Double(i / 3 * 10))]
+        }
+        try log.apply(["available": true, "identity": "a", "cursor": "tail", "mode": "tail", "beforeOffset": 0,
+                       "events": .array(events)])
+        try log.apply(page([["id": "new", "kind": "user", "offset": 7000]]),
+                      preservingHistory: false, reserveForwardSpace: true)
+        #expect(log.entries.first?.id == "63")
+        #expect(log.beforeOffset == 210)
+        let next = try #require(log.prepareForward(page([["id": "later", "kind": "user", "offset": 7020]]),
+                                                  preservingHistory: false))
+        try log.applyForward(next)
+        #expect(log.entries.last?.id == "later")
+        var old = AgentTranscript()
+        try old.apply(page(events))
+        try old.apply(page([["id": "new", "kind": "user"]]), preservingHistory: false, reserveForwardSpace: true)
+        #expect(old.entries.count == 2_000)
+    }
+
+    @Test func indexedAppendDropsEvictedIDsAndReindexesAfterHistory() throws {
+        var log = AgentTranscript()
+        let events: [JSONValue] = (0..<2_000).map { ["id": .string(String($0)), "kind": "assistant"] }
+        try log.apply(page(events))
+        let overflow = page([["id": "new", "kind": "user"]])
+        #expect(log.prepareForward(overflow, preservingHistory: false) == nil)
+        try log.apply(overflow)
+        try log.apply(page([events[0]]))
+        #expect(log.entries.count == 2_000)
+        #expect(log.entries.last?.id == "0")
+        try log.apply(["available": true, "identity": "b", "cursor": "tail", "mode": "tail", "beforeOffset": 3,
+                       "events": [["id": "call", "kind": "tool", "callID": "c"]]])
+        try log.apply(["available": true, "identity": "b", "mode": "older", "beforeOffset": 0,
+                       "events": [["id": "q", "kind": "user"]]])
+        let completion = page([["id": "r", "kind": "result", "callID": "c", "text": "done"]], identity: "b")
+        let update = try #require(log.prepareForward(completion, preservingHistory: true))
+        #expect(update.updates[1]?.id == "call")
+        try log.applyForward(update)
+        #expect(log.entries[1].result == "done")
+    }
+
     @Test func replayAndToolCompletionAreStableAndAnotherSessionResets() throws {
         var transcript = AgentTranscript()
         let tool: JSONValue = ["id": "tool", "kind": "tool", "callID": "call", "name": "Read", "text": "input"]

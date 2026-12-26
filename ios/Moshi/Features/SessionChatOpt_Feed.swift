@@ -9,12 +9,13 @@ import MoshiCore
         var revision: Int
         let connected, working, unavailable, truncated, hasOlder, loading: Bool
         let historyError, error: String?
-        let claude: Bool
+        let claude, historyWindow: Bool
         let expanded: Set<String>
         let banner: [String]
     }
     var key: Key?
-    var items: [ChatFeedRowItem] = []
+    var window = ChatFeedWindow()
+    var blockCount = 0
 }
 
 struct SessionChatFeed: View {
@@ -43,98 +44,99 @@ struct SessionChatFeed: View {
     private var claude: Bool { store.claudeStyle }
     private var isConnectedTranscript: Bool { !model.transcriptUnavailable && !model.transcriptIdentity.isEmpty }
 
-    private var feedRows: [ChatFeedRowItem] {
+    private var feedRows: ChatFeedWindow {
         let key = SessionRowCache.Key(
             model: ObjectIdentifier(model), revision: model.transcriptEntriesRevision,
             connected: isConnectedTranscript, working: model.transcriptState == "working",
             unavailable: model.transcriptUnavailable, truncated: model.transcriptTruncated,
             hasOlder: model.hasOlder, loading: model.loadingOlder, historyError: model.historyError,
-            error: model.error, claude: claude, expanded: expandedUserEntryIDs,
+            error: model.error, claude: claude, historyWindow: model.showingHistoryWindow, expanded: expandedUserEntryIDs,
             banner: claude ? [agentDisplayName, modelName, store.session(sessionID)?.directory ?? ""] : []
         )
-        if cache.key == key { return cache.items }
-        var items: [ChatFeedRowItem] = []
-        if !isConnectedTranscript, model.cachedBlocks.isEmpty, let error = model.error {
-            items.append(ChatFeedRowItem(id: "sessionChat.unavailable", contentSignature: error.hashValue))
+        if cache.key == key { return cache.window }
+        var headers: [ChatFeedRowItem] = []
+        var footers: [ChatFeedRowItem] = []
+        let blocks = model.cachedBlocks
+        let signatures = model.cachedBlockSignatures
+        if !key.connected, blocks.isEmpty, let error = key.error {
+            headers.append(.init(id: "sessionChat.unavailable", contentSignature: error.hashValue))
         } else {
-            var first = 0
-            var previousKey = key
-            previousKey.revision -= 1
-            if let start = model.appendedBlockStart, previousKey == cache.key {
-                // Keep the unchanged prefix, dropping only transient footer rows.
-                first = start
-                let headers = (claude ? 1 : 0) + (key.hasOlder || key.truncated ? 1 : 0)
-                items = Array(cache.items.prefix(headers + start))
-            } else {
-                if claude {
-                    var hasher = Hasher()
-                    hasher.combine(agentDisplayName)
-                    hasher.combine(modelName)
-                    hasher.combine(store.session(sessionID)?.directory ?? "")
-                    items.append(ChatFeedRowItem(id: "sessionChat.claudeBanner", contentSignature: hasher.finalize(), anchorsViewport: false))
-                }
-                if model.hasOlder {
-                    var hasher = Hasher()
-                    hasher.combine(key.loading)
-                    hasher.combine(key.historyError)
-                    hasher.combine(key.unavailable)
-                    items.append(ChatFeedRowItem(id: "sessionChat.history", contentSignature: hasher.finalize(), anchorsViewport: false))
-                } else if model.transcriptTruncated {
-                    items.append(ChatFeedRowItem(id: "sessionChat.truncated", contentSignature: 1))
-                }
+            if key.claude {
+                headers.append(.init(id: "sessionChat.claudeBanner", contentSignature: key.banner.hashValue, anchorsViewport: false))
             }
-            let allBlocks = model.cachedBlocks
-            items.reserveCapacity(items.count + allBlocks.count - first + 2)
-            let signatures = model.cachedBlockSignatures
-            let isWorking = model.transcriptState == "working"
-            for index in first..<allBlocks.count {
-                let block = allBlocks[index]
-                var hasher = Hasher()
-                hasher.combine(signatures[index])
-                hasher.combine(claude)
-                switch block {
-                case .entry(let entry):
-                    let expanded = entry.kind == "user" && expandedUserEntryIDs.contains(entry.id)
-                    hasher.combine(expanded)
-                    let isAssistantProse = !claude && entry.kind == "assistant"
-                    items.append(ChatFeedRowItem(
-                        id: block.id,
-                        contentSignature: hasher.finalize(),
-                        proseText: isAssistantProse ? entry.text : nil,
-                        copyText: entry.kind == "assistant" ? entry.text : nil,
-                        prefetchText: entry.kind == "assistant" ? entry.text : nil,
-                        expanded: expanded,
-                        stableHeight: !claude && entry.kind != "assistant"
-                    ))
-                case .tools:
-                    hasher.combine("tools")
-                    hasher.combine(isWorking)
-                    items.append(ChatFeedRowItem(id: block.id, contentSignature: hasher.finalize()))
-                case .plan:
-                    hasher.combine("plan")
-                    items.append(ChatFeedRowItem(id: block.id, contentSignature: hasher.finalize(), stableHeight: !claude))
-                }
+            if key.hasOlder {
+                var hash = Hasher()
+                hash.combine(key.loading)
+                hash.combine(key.historyError)
+                hash.combine(key.unavailable)
+                headers.append(.init(id: "sessionChat.history", contentSignature: hash.finalize(), anchorsViewport: false))
+            } else if key.truncated {
+                headers.append(.init(id: "sessionChat.truncated", contentSignature: 1))
             }
-            if isConnectedTranscript, isWorking {
-                items.append(ChatFeedRowItem(id: "sessionChat.working", contentSignature: claude ? 2 : 1))
+            if key.connected && key.working && !key.historyWindow {
+                footers.append(.init(id: "sessionChat.working", contentSignature: key.claude ? 2 : 1))
             }
-            if let error = model.error {
-                var hasher = Hasher()
-                hasher.combine(error)
-                hasher.combine(model.transcriptUnavailable)
-                items.append(ChatFeedRowItem(id: "sessionChat.error", contentSignature: hasher.finalize()))
+            if let error = key.error {
+                var hash = Hasher()
+                hash.combine(error)
+                hash.combine(key.unavailable)
+                footers.append(.init(id: "sessionChat.error", contentSignature: hash.finalize()))
+            }
+        }
+        let start = headers.count
+        let end = start + blocks.count
+        var keep: Int?
+        var edits = Set<Int>()
+        if let old = cache.key, old.model == key.model, old.claude == key.claude, old.historyWindow == key.historyWindow,
+           old.connected == key.connected, old.hasOlder == key.hasOlder, old.truncated == key.truncated,
+           key.connected, old.revision == key.revision ||
+                (old.revision + 1 == key.revision && model.appendedBlockStart == cache.blockCount) {
+            keep = start + cache.blockCount
+            edits.formUnion(headers.indices)
+            if old.revision != key.revision {
+                for i in model.changedBlockIndices { edits.insert(start + i) }
+            }
+            if old.working != key.working {
+                for i in model.toolBlockIndices { edits.insert(start + i) }
+            }
+            for id in old.expanded.symmetricDifference(key.expanded) {
+                if let i = model.cachedBlockIndexByID[id] { edits.insert(start + i) }
+            }
+        }
+        cache.window.update(keeping: keep, edits: edits, count: end + footers.count) { index in
+            if index < start { return headers[index] }
+            if index >= end { return footers[index - end] }
+            let block = blocks[index - start]
+            var hash = Hasher()
+            hash.combine(signatures[index - start])
+            hash.combine(key.claude)
+            switch block {
+            case .entry(let entry):
+                let expanded = entry.kind == "user" && key.expanded.contains(entry.id)
+                hash.combine(expanded)
+                let text = entry.kind == "assistant" ? entry.text : nil
+                return .init(id: block.id, contentSignature: hash.finalize(),
+                             proseText: key.claude ? nil : text, copyText: text, prefetchText: text,
+                             expanded: expanded, stableHeight: !key.claude && text == nil)
+            case .tools:
+                hash.combine("tools")
+                hash.combine(key.working)
+                return .init(id: block.id, contentSignature: hash.finalize())
+            case .plan:
+                hash.combine("plan")
+                return .init(id: block.id, contentSignature: hash.finalize(), stableHeight: !key.claude)
             }
         }
         cache.key = key
-        cache.items = items
-        return items
+        cache.blockCount = blocks.count
+        return cache.window
     }
 
     var body: some View {
         let prepared = feedRows
         return OpenURLForwardingView { openURL in
             ChatFeedCollectionView(
-                items: prepared,
+                window: prepared,
                 dark: claude ? palette.terminalDark : palette.dark,
                 spacing: claude ? 8 : 14,
                 horizontalInset: claude ? 12 : 14,
@@ -159,12 +161,15 @@ struct SessionChatFeed: View {
                 onUserScrollingChanged: { isScrolling in
                     scrollHUD.updateScrollPhase(isScrolling: isScrolling)
                 },
-                followsBottom: { visible && scrollHUD.following },
+                followsBottom: { visible && scrollHUD.following && !model.showingHistoryWindow },
                 onApproachTop: {
-                    guard visible, model.historyError == nil else { return }
+                    guard visible, !model.showingHistoryWindow, model.historyError == nil else { return }
                     requestHistory()
                 },
-                onViewportChange: { model.viewport = $0 },
+                onViewportChange: { viewport in
+                    model.viewport = .init(width: viewport.width, dark: viewport.dark, category: viewport.category,
+                                           mode: claude ? .markdownOnly : .nativeProseLayout)
+                },
                 remapAnchor: { oldID in
                     // Prepending a tool can change the ID of the leading run.
                     guard oldID.hasPrefix("tools-"),
@@ -187,7 +192,7 @@ struct SessionChatFeed: View {
     }
 
     private func requestHistory() {
-        guard model.hasOlder, !model.loadingOlder, !model.transcriptUnavailable else { return }
+        guard model.hasOlder, !model.loadingOlder, !model.searchingHistory, !model.transcriptUnavailable else { return }
         scrollHUD.following = false
         model.requestOlder()
     }
@@ -365,7 +370,7 @@ struct SessionChatJumpOverlay: View {
                 .background(palette.card.opacity(0.95), in: Capsule())
                 .overlay(Capsule().strokeBorder(palette.line, lineWidth: 0.75))
             }
-            if !scrollHUD.atBottom {
+            if !scrollHUD.atBottom || model.showingHistoryWindow {
                 Button {
                     scrollHUD.resetForScrollToBottom()
                     onScrollToBottom()

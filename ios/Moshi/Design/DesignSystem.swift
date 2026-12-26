@@ -6,9 +6,9 @@ import MoshiCore
 /// you, green = online or done, red = denied or failed; a running turn is a
 /// neutral spinner. Light is pure white, dark is pure black, in every screen.
 struct Palette: Sendable, Equatable {
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.dark == rhs.dark && lhs.terminalDark == rhs.terminalDark }
     let dark: Bool
     var terminalDark: Bool
+    var increasedContrast = false
     init(dark: Bool, terminalDark: Bool? = nil) { self.dark = dark; self.terminalDark = terminalDark ?? dark }
 
     private var ui: Colors { dark ? .dark : .light }
@@ -19,8 +19,12 @@ struct Palette: Sendable, Equatable {
     var sheet: Color { ui.sheet }
     var ink: Color { ui.ink }
     var ink2: Color { ui.ink2 }
-    var secondary: Color { ui.secondary }
-    var faint: Color { ui.faint }
+    var secondaryText: Color { increasedContrast ? ui.ink2 : ui.secondary }
+    var secondary: Color { secondaryText }
+    var placeholder: Color { increasedContrast ? ui.ink2 : ui.placeholder }
+    var decorative: Color { increasedContrast ? ui.secondary : ui.decorative }
+    // Existing views also use faint for captions and status text.
+    var faint: Color { placeholder }
     var line: Color { ui.line }
     var line2: Color { ui.line2 }
     var fill: Color { ui.fill }
@@ -47,13 +51,13 @@ struct Palette: Sendable, Equatable {
 
     var terminalBackground: Color { terminal.background }
     var terminalText: Color { terminal.terminalText }
-    var terminalSecondary: Color { terminal.terminalSecondary }
+    var terminalSecondary: Color { increasedContrast ? terminal.ink2 : terminal.placeholder }
     var terminalRule: Color { terminal.line }
     var toolbarBackground: Color { terminal.background }
     var toolbarIcon: Color { terminal.ink2 }
     var floatingLine: Color { terminal.floatingLine }
     var floatingText: Color { terminal.ink }
-    var floatingSecondary: Color { terminal.floatingSecondary }
+    var floatingSecondary: Color { increasedContrast ? terminal.ink2 : terminal.secondary }
     var floatingButton: Color { terminal.floatingButton }
     var floatingCard: Color { terminal.floatingCard }
     var shadow: Color { ui.shadow }
@@ -75,7 +79,8 @@ struct Palette: Sendable, Equatable {
         let ink: Color
         let ink2: Color
         let secondary: Color
-        let faint: Color
+        let placeholder: Color
+        let decorative: Color
         let line: Color
         let line2: Color
         let fill: Color
@@ -93,9 +98,7 @@ struct Palette: Sendable, Equatable {
         let bad: Color
         let badBackground: Color
         let terminalText: Color
-        let terminalSecondary: Color
         let floatingLine: Color
-        let floatingSecondary: Color
         let floatingButton: Color
         let floatingCard: Color
         let shadow: Color
@@ -105,8 +108,9 @@ struct Palette: Sendable, Equatable {
             sheet = Color(hex: dark ? 0x1c1c1e : 0xffffff)
             ink = Color(hex: dark ? 0xffffff : 0x0b0b0c)
             ink2 = Color(hex: dark ? 0xd1d1d6 : 0x3c3c43)
-            secondary = Color(hex: dark ? 0x98989f : 0x8a8a8e)
-            faint = Color(hex: dark ? 0x48484a : 0xc4c4c7)
+            secondary = Color(hex: dark ? 0xababb2 : 0x5b5b61)
+            placeholder = Color(hex: dark ? 0x98989f : 0x636369)
+            decorative = Color(hex: dark ? 0x58585e : 0xa1a1a6)
             line = Color(hex: dark ? 0x2c2c2e : 0xe3e3e6)
             line2 = Color(hex: dark ? 0x1c1c1e : 0xededf0)
             fill = Color(hex: dark ? 0x1c1c1f : 0xf1f1f3)
@@ -124,9 +128,7 @@ struct Palette: Sendable, Equatable {
             bad = Color(hex: dark ? 0xff453a : 0xff3b30)
             badBackground = Color(hex: dark ? 0x2c1210 : 0xfff0ef)
             terminalText = Color(hex: dark ? 0xdcdce0 : 0x1f2328)
-            terminalSecondary = Color(hex: dark ? 0x8e8e93 : 0x6e6e73)
             floatingLine = Color(hex: dark ? 0x38383a : 0xe3e3e6)
-            floatingSecondary = Color(hex: dark ? 0x98989f : 0x6e6e73)
             floatingButton = Color(hex: dark ? 0x2c2c2e : 0xf1f1f3)
             floatingCard = (dark ? sheet : Color.white).opacity(0.98)
             shadow = dark ? .clear : Color.black.opacity(0.06)
@@ -138,7 +140,14 @@ private struct PaletteKey: EnvironmentKey {
     static let defaultValue = Palette(dark: false)
 }
 extension EnvironmentValues {
-    var moshiPalette: Palette { get { self[PaletteKey.self] } set { self[PaletteKey.self] = newValue } }
+    var moshiPalette: Palette {
+        get {
+            var palette = self[PaletteKey.self]
+            palette.increasedContrast = colorSchemeContrast == .increased
+            return palette
+        }
+        set { self[PaletteKey.self] = newValue }
+    }
 }
 extension Color {
     init(hex: UInt32) {
@@ -164,6 +173,12 @@ private struct GlassSurface: ViewModifier {
 }
 extension View {
     func glassSurface(radius: CGFloat = 24) -> some View { modifier(GlassSurface(radius: radius)) }
+
+    /// Apply inside the label, after the visual background. The layout reserves
+    /// the entire hit area so adjacent controls cannot overlap.
+    nonisolated func controlHitTarget() -> some View {
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+    }
 }
 
 struct PreviewNotice: View {
@@ -195,10 +210,10 @@ extension TerminalFont {
 
 /// A tap you can feel, for the few moments that deserve one.
 @MainActor enum Haptics {
-    static func tap() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-    static func select() { UISelectionFeedbackGenerator().selectionChanged() }
-    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
-    static func warning() { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+    static func tap() { MoshiHaptics.play(.tap) }
+    static func select() { MoshiHaptics.play(.selection) }
+    static func success() { MoshiHaptics.play(.buildSucceeded) }
+    static func warning() { MoshiHaptics.play(.warning) }
 }
 
 extension SessionBoardColumn {

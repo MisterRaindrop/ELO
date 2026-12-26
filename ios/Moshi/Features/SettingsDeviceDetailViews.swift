@@ -372,15 +372,15 @@ struct SettingsNodeDetailView: View {
     private func unpair(_ node: PairedNode) async throws {
         switch node.endpoint {
         case .mac:
-            if let saved = try MacCredentials.load(), PairedNode(mac: saved).id != nodeID {
+            if let saved = try await MacCredentials.shared.load(), PairedNode(mac: saved).id != nodeID {
                 throw UplinkSpaceError.unknownNode
             }
             if let client = store.macClient, !client.isUplink, PairedNode(mac: client.credentials).id == nodeID {
-                try store.disconnect()
+                try await store.disconnect()
                 await discovery.refreshMacSpaceStatus(store: store)
             } else {
                 // disconnect() would detach the active Uplink and leave the Mac credential intact.
-                try MacCredentials.remove()
+                try await MacCredentials.shared.remove()
             }
         case .uplink:
             // removeSpace clears the entire signed roster. Recheck the target after confirmation.
@@ -399,7 +399,7 @@ struct SettingsNodeDetailView: View {
             if discovery.isNodeActive(node, in: store) {
                 store.detach()
                 if let mac = updated.macNode, let client = try? updated.makeClient(for: mac.id) {
-                    try? store.connect(to: client)
+                    try? await store.connect(to: client)
                 }
             }
         }
@@ -761,11 +761,11 @@ struct SettingsAddDeviceView: View {
         } else if let pairing = try? PairingInvitation(trimmed) {
             invitation = trimmed
             let client = try await MacClient.pair(pairing, deviceName: UIDevice.current.name)
-            try MacCredentials.save(client.credentials)
+            try await MacCredentials.shared.save(client.credentials)
             invitation = ""
             pendingUplinkClientID = nil
             _ = try? await NodeCatalogStore.shared.activate(PairedNode(mac: client.credentials).id)
-            try store.connect(to: client)
+            try await store.connect(to: client)
             await discovery.reloadCatalog()
             await store.refreshRemote()
             await discovery.refreshMacSpaceStatus(store: store, force: true)

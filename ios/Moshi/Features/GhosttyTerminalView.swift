@@ -111,11 +111,13 @@ final class TerminalHolder: UIView {
     }
     private var appearance: Appearance?
     private var scrollbar: TerminalScrollbar?
+    private(set) var cellWidth: CGFloat = 0
     private(set) var cellHeight: CGFloat = 20
     private weak var model: LiveTerminalModel?
     private var pinchResize: (Int, Int)?
     var canDisplayOutput: Bool { renderingVisible && window != nil }
     var pendingOutputByteCount: Int { session?.pendingOutputByteCount ?? 0 }
+    var outputPresented: Bool { session?.outputProgress.isPresented == true }
     var isAtBottom: Bool { scrollbar.map { $0.offset + $0.len >= $0.total } ?? true }
     var bracketedPasteEnabled: Bool { modeTracker.bracketedPaste }
     var alternateScreenEnabled: Bool { modeTracker.alternateScreen }
@@ -217,6 +219,12 @@ final class TerminalHolder: UIView {
                 switch event {
                 case .input(let data):
                     let text = String(decoding: data, as: UTF8.self)
+                    // SGR and classic X10 mouse coordinates belong to a
+                    // specific grid. They must not stall the host event loop.
+                    if text.hasPrefix("\u{1b}[<") || (text.hasPrefix("\u{1b}[M") && data.count >= 6) {
+                        Task { [weak model = self.model] in await model?.sendMouseReport(text) }
+                        continue
+                    }
                     // Ghostty also sends escape-prefixed protocol replies on this callback.
                     let startsWithText = text.unicodeScalars.first.map { $0.properties.generalCategory != .control } ?? false
                     let editingKey = text == "\u{7f}" || text == "\u{08}" || text == "\r" || text == "\n"
@@ -278,10 +286,19 @@ final class TerminalHolder: UIView {
         accessibilityValue = "普通终端"
     }
 
+    #if DEBUG
+    // Renderer fixtures also feed raw terminal strings without a transport.
     func receiveOutput(_ text: String) {
+        var modes = modeTracker
+        modes.feed(text)
+        receiveOutput(Data(text.utf8), modes: modes)
+    }
+    #endif
+
+    func receiveOutput(_ bytes: Data, modes: TerminalModeTracker) {
         let wasAlternate = alternateScreenEnabled
-        modeTracker.feed(text)
-        session?.receive(text)
+        modeTracker = modes
+        session?.receive(bytes)
         if wasAlternate != alternateScreenEnabled || accessibilityValue == nil {
             accessibilityValue = alternateScreenEnabled ? "全屏终端" : "普通终端"
         }
@@ -298,11 +315,13 @@ final class TerminalHolder: UIView {
 
     func returnToLive() { _ = surface?.performBindingAction("scroll_to_bottom") }
 
-    /// The lower of the cursor and the last nonblank line, in points from the top.
-    func contentBottom() -> CGFloat {
-        let rows = session?.readViewportText()?.split(separator: "\n", omittingEmptySubsequences: false) ?? []
-        let lastRow = rows.lastIndex { !$0.allSatisfy(\.isWhitespace) }.map { CGFloat($0 + 1) * cellHeight } ?? 0
-        return max(lastRow, cursorBottom ?? 0)
+    /// Only rows below both the clip edge and the cursor can add to the lift.
+    func contentBottom(visibleHeight: CGFloat) -> CGFloat {
+        let cursor = cursorBottom ?? 0
+        guard cellHeight > 0, visibleHeight > 0, visibleHeight < bounds.height else { return cursor }
+        let firstRow = Int(max(visibleHeight, cursor) / cellHeight)
+        guard let last = surface?.lastNonBlankViewportRow(startingAt: firstRow) else { return cursor }
+        return max(cursor, CGFloat(last + 1) * cellHeight)
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -394,6 +413,7 @@ final class TerminalHolder: UIView {
         // UI metrics are for layout only. Only the in-memory IO callback above
         // changes the remote PTY size, after Ghostty has applied the grid resize.
         let scale = window?.screen.scale ?? UIScreen.main.scale
+        cellWidth = CGFloat(size.cellWidthPixels) / scale
         cellHeight = CGFloat(size.cellHeightPixels) / scale
     }
     func terminalDidRequestClipboardConfirmation(_ request: TerminalClipboardConfirmationRequest) {
@@ -414,9 +434,11 @@ final class TerminalHolder: UIView {
     /// Ghostty keeps the surface alive for this thread-safe, row-by-row read.
     /// Discard a late capture if the session or grid changed during the read.
     func previewText() async -> String? {
-        guard let session, let surface, isAtBottom, pendingOutputByteCount == 0 else { return nil }
+        guard let session, let surface, isAtBottom else { return nil }
+        let progress = session.outputProgress
+        guard progress.isPresented else { return nil }
         let text = await Self.readPreview(session)
-        guard self.session === session, self.surface === surface, isAtBottom else { return nil }
+        guard self.session === session, self.surface === surface, isAtBottom, session.outputProgress == progress else { return nil }
         return text
     }
 
@@ -461,7 +483,7 @@ private extension UIColor {
 /// Only observes DEC modes needed by the host's draft submission. Rendering
 /// remains entirely in Ghostty. State survives split transport chunks; OSC/DCS
 /// payloads cannot masquerade as mode changes.
-struct TerminalModeTracker {
+struct TerminalModeTracker: Sendable {
     private enum State { case text, escape, csi, string, stringEscape }
     private var state = State.text
     private var parameters: [UInt8] = []

@@ -28,6 +28,11 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
     /// to be dropped, leaving the restored session showing only whatever the
     /// shell printed afterwards.
     private var operations = InMemoryTerminalPendingOperations()
+    // drainOne is serial, but viewport reads and the draw pass may overlap it.
+    private var inFlightBytes = 0
+    private var parsedSequence = 0
+    private var presentedSequence = 0
+    private var surfaceGeneration = 0
     /// Bound on the bytes kept while no surface is attached: oldest bytes go
     /// first, matching what a terminal scrollback would have forgotten anyway.
     /// The next surface sees exactly this many; meanwhile up to twice as many
@@ -75,6 +80,7 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         let previous = self.surface
         self.surface = nil
         waitForActiveOperations(ticking: previous)
+        if previous != surface { resetPresentation() }
         self.surface = surface
         // Drains scheduled while detached ran without consuming anything, so
         // give every waiting operation a drain of its own.
@@ -100,6 +106,7 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
 
         surface = nil
         waitForActiveOperations(ticking: expectedSurface)
+        resetPresentation()
         condition.unlock()
         return true
     }
@@ -129,11 +136,37 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         backlogChange?()
     }
 
-    /// Bytes received and not yet handed to a surface.
+    private func resetPresentation() {
+        surfaceGeneration &+= 1
+        presentedSequence = 0
+        parsedSequence = 0
+    }
+
+    var progress: TerminalOutputProgress {
+        condition.lock()
+        defer { condition.unlock() }
+        return TerminalOutputProgress(
+            submittedSequence: operations.appendedSequence,
+            parsedSequence: parsedSequence,
+            presentedSequence: presentedSequence,
+            generation: surfaceGeneration,
+        )
+    }
+
+    /// Credit only bytes parsed *before* the draw, even if another write
+    /// completes during refresh or draw. Ignore tickets from an old surface.
+    func didDraw(_ ticket: TerminalOutputProgress) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard surface != nil, surfaceGeneration == ticket.generation else { return }
+        presentedSequence = max(presentedSequence, ticket.parsedSequence)
+    }
+
+    /// Includes the active C write until the parser has returned.
     var pendingByteCount: Int {
         condition.lock()
         defer { condition.unlock() }
-        return operations.writeByteCount
+        return operations.writeByteCount + inFlightBytes
     }
 
     func setBacklogObserver(_ observer: BacklogObserver?) {
@@ -259,9 +292,11 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
             return false
         }
         activeOperations += 1
+        let sequence = operations.retiredSequence
+        if case let .write(data) = operation { inFlightBytes = data.count }
         condition.unlock()
 
-        defer { finishOperation() }
+        defer { finishOperation(parsed: sequence) }
         switch operation {
         case let .write(data):
             write(surface, data)
@@ -275,7 +310,7 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
     /// so a handler may call back into the session.
     private func takeBacklogChange() -> (() -> Void)? {
         guard let backlogObserver else { return nil }
-        let bytes = operations.writeByteCount
+        let bytes = operations.writeByteCount + inFlightBytes
         let backlogged: Bool = if isBacklogged {
             bytes > backlogObserver.lowWater
         } else {
@@ -287,8 +322,12 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         return { handler(backlogged) }
     }
 
-    private func finishOperation() {
+    private func finishOperation(parsed sequence: Int? = nil) {
         condition.lock()
+        if let sequence {
+            parsedSequence = sequence
+            inFlightBytes = 0
+        }
         activeOperations -= 1
         if activeOperations == 0 {
             condition.broadcast()

@@ -153,7 +153,16 @@ struct NewRemoteBotView: View {
 
 struct RemoteBotConversationView: View {
     let conversationID: String
-    var body: some View { RemoteBotChat(conversationID: conversationID).id(conversationID) }
+    @Environment(WorkspaceStore.self) private var store
+    var body: some View {
+        RemoteBotChat(conversationID: conversationID)
+            .id(ChatIdentity(conversation: conversationID, connection: store.connectionGeneration, instance: store.remoteInstanceID))
+    }
+    private struct ChatIdentity: Hashable {
+        let conversation: String
+        let connection: UUID
+        let instance: String?
+    }
 
     /// "Claude Opus 4.7" → "Opus 4.7", "GPT-5.6 Codex" → "5.6", "Mac 默认模型" → "默认".
     static func shortModelName(_ name: String) -> String {
@@ -185,7 +194,12 @@ private struct RemoteBotChat: View {
     @State private var error: String?
     @State private var refreshError: String?
     @State private var refreshDiagnosticError: String?
-    @State private var refreshSerial = 0
+    @State private var refreshQueue = ChatRefreshQueue()
+    private struct PollKey: Equatable {
+        let phase: ScenePhase
+        let events: Bool
+        let supported: Bool
+    }
     @State private var agentSessionID: String?
     @State private var showAgentTerminal = false
     @State private var agentTerminalScript: String?
@@ -249,11 +263,23 @@ private struct RemoteBotChat: View {
         }
         .safeAreaInset(edge: .bottom) { composer }
         .chatLinkPreviews(workingDirectory: linkDirectory)
-        .task(id: scenePhase) {
-            guard scenePhase == .active else { return }
+        .task(id: PollKey(phase: scenePhase, events: store.isEventStreamConnected,
+                          supported: store.capabilities.contains("mobile:bot-snapshot"))) {
+            guard scenePhase == .active, store.capabilities.contains("mobile:bot-snapshot") else { return }
             while !Task.isCancelled {
-                await refresh()
-                try? await Task.sleep(for: .seconds(2))
+                await refresh(pollSnapshot: false)
+                let seconds = store.isEventStreamConnected ? 30 : (isReplying || !activeExecutions.isEmpty ? 2 : 6)
+                try? await Task.sleep(for: .seconds(seconds))
+            }
+        }
+        .onChange(of: store.botEventVersion) { _, _ in
+            guard scenePhase == .active else { return }
+            Task { await refresh(pollSnapshot: false) }
+        }
+        .onChange(of: BotMonitor.shared.botRevision, initial: true) { _, _ in
+            if BotMonitor.shared.matches(store) {
+                snapshot = BotMonitor.shared.snapshot
+                updateCards()
             }
         }
         .task {
@@ -383,7 +409,9 @@ private struct RemoteBotChat: View {
         context = BotCardContext(snapshot: snapshot, messages: timeline.messages, capabilities: store.capabilities)
     }
 
-    private var canPage: Bool { store.capabilities.contains("mobile:bot-answer-question") }
+    // Older Macs may ignore beforeId and return the current window. The
+    // timeline stops paging on zero progress without inventing a cursor.
+    private var canPage: Bool { store.capabilities.contains("mobile:bot-messages") }
     private var isGroup: Bool { conversation["kind"].string == "group" }
     private var senderNames: [String: String] {
         Dictionary(uniqueKeysWithValues: snapshot["bots"].array.compactMap { bot in
@@ -589,7 +617,7 @@ private struct RemoteBotChat: View {
                             if sending {
                                 ProgressView().tint(palette.onAccent)
                             } else {
-                                Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
+                                Image(systemName: "arrow.up").font(.system(.subheadline, weight: .bold))
                             }
                         }
                         .frame(width: 34, height: 34)
@@ -670,12 +698,12 @@ private struct RemoteBotChat: View {
         } label: {
             HStack(spacing: 4) {
                 Text(RemoteBotConversationView.shortModelName(modelName))
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(.footnote, weight: .semibold))
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                 if reasoningEffort != "auto" && !effortName.isEmpty {
                     Text(effortName)
-                        .font(.system(size: 13, weight: .regular))
+                        .font(.system(.footnote, weight: .regular))
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
@@ -746,21 +774,23 @@ private struct RemoteBotChat: View {
         picker = nil
     }
 
-    private func refresh() async {
-        guard store.capabilities.contains("mobile:bot-snapshot") else { return }
-        refreshSerial += 1
-        let serial = refreshSerial
+    private func refresh(pollSnapshot: Bool = true) async {
+        guard !Task.isCancelled, store.capabilities.contains("mobile:bot-snapshot") else { return }
         let generation = store.connectionGeneration
-        await BotMonitor.shared.poll(store)
-        guard !Task.isCancelled, serial == refreshSerial, store.connectionGeneration == generation else { return }
-        let monitorSnapshot = BotMonitor.shared.snapshot
-        if monitorSnapshot != snapshot, !monitorSnapshot["conversations"].array.isEmpty || !monitorSnapshot["bots"].array.isEmpty {
-            snapshot = monitorSnapshot
-            updateCards()
+        // The application monitor owns snapshot polls and event invalidation.
+        // Only mutations and explicit retries require an extra snapshot.
+        if pollSnapshot { await BotMonitor.shared.poll(store) }
+        guard !Task.isCancelled, store.connectionGeneration == generation else { return }
+        await refreshQueue.run {
+            guard store.connectionGeneration == generation else { return }
+            await fetchMessages(generation: generation)
         }
+    }
+
+    private func fetchMessages(generation: UUID) async {
         do {
             let page = try await store.command("mobile:bot-messages", input: ["conversationId": .string(conversationID)])
-            guard !Task.isCancelled, serial == refreshSerial, store.connectionGeneration == generation else { return }
+            guard !Task.isCancelled, store.connectionGeneration == generation else { return }
             let previousTail = timeline.messages.last?.botMessageID
             if timeline.update(page.array) {
                 _ = scroll.tailChanged(from: previousTail, to: timeline.messages.last?.botMessageID)
@@ -773,7 +803,7 @@ private struct RemoteBotChat: View {
                 _ = try? await store.command("mobile:bot-thread-review", input: ["threadId": .string(conversationID), "action": "read"])
             }
         } catch {
-            if !Task.isCancelled, serial == refreshSerial, store.connectionGeneration == generation {
+            if !Task.isCancelled, store.connectionGeneration == generation {
                 refreshError = error.localizedDescription
                 refreshDiagnosticError = (error as? MacTransportError)?.diagnosticDescription ?? error.localizedDescription
             }

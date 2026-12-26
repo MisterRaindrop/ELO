@@ -207,14 +207,18 @@ enum PairingKeychainItem {
     }
 }
 
-public enum MacCredentials {
-    public static func load() throws -> PairedMac? {
+public actor MacCredentials {
+    public static let shared = MacCredentials()
+
+    // The catalog reads this on its own actor while resolving a selection.
+    static func readMac() throws -> PairedMac? {
         try PairingKeychainItem.mac.read().map { try JSONDecoder().decode(PairedMac.self, from: $0) }
     }
-    public static func save(_ value: PairedMac) throws {
+    public func load() throws -> PairedMac? { try Self.readMac() }
+    public func save(_ value: PairedMac) throws {
         try PairingKeychainItem.mac.write(JSONEncoder().encode(value))
     }
-    public static func remove() throws { try PairingKeychainItem.mac.remove() }
+    public func remove() throws { try PairingKeychainItem.mac.remove() }
 }
 
 public struct MacWorkspaceStamp: Decodable, Equatable, Sendable {
@@ -393,6 +397,7 @@ public enum MobileFeature: String, Sendable {
 
 public final class MacClient: Sendable {
     public let credentials: PairedMac
+    public let pairingCacheKey: String
     private let session: PinnedHTTPTransport
     private let requestTimeout: TimeInterval
     private let dualPath: DualPathController?
@@ -439,6 +444,7 @@ public final class MacClient: Sendable {
         dualPath: DualPathController? = nil
     ) {
         self.credentials = credentials
+        self.pairingCacheKey = credentials.pairingCacheKey
         self.requestTimeout = requestTimeout
         session = transport
         initialRouteStatus = transport.relay?.isUplink == true ? .init(kind: .relay) : TransportRouteStatus(credentials: credentials)
@@ -699,7 +705,8 @@ public final class MacClient: Sendable {
     public func openTerminalStream(
         _ connectionID: String,
         cursor: Int,
-        resync: Bool = true
+        resync: Bool = true,
+        preserveBytes: Bool = false
     ) async throws -> AsyncThrowingStream<TerminalStreamEvent, any Error> {
         guard isUplink || !credentials.token.isEmpty else { throw MacError.disconnected }
         guard !connectionID.isEmpty, cursor >= 0,
@@ -725,7 +732,7 @@ public final class MacClient: Sendable {
             stream.cancel()
             throw MacError.invalidResponse
         }
-        let reader = TerminalStreamReader(stream: stream)
+        let reader = TerminalStreamReader(stream: stream, preserveBytes: preserveBytes)
         return AsyncThrowingStream(unfolding: { try await reader.next() })
     }
 
@@ -744,11 +751,14 @@ public final class MacClient: Sendable {
     public func closeTerminal(_ connectionID: String) async {
         let _: Acknowledgement? = try? await request("/v1/terminal/close", body: ["connectionID": .string(connectionID)], replaySafe: true)
     }
-    public func uploadFile(_ file: URL, hostID: String, directory: String) async throws {
+    public func uploadFile(_ file: URL, hostID: String, directory: String, remoteName: String? = nil) async throws {
         try Task.checkCancellation()
         let size = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard size.isRegularFile == true, let bytes = size.fileSize, bytes <= 64 * 1024 * 1024 else { throw MacError.server("请选择 64 MB 以内的单个文件。") }
-        var request = URLRequest(url: try transferURL("upload", items: ["hostId": hostID, "directory": directory, "name": file.lastPathComponent]))
+        let name = remoteName ?? file.lastPathComponent
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"), !name.contains("\0")
+        else { throw MacError.invalidResponse }
+        var request = URLRequest(url: try transferURL("upload", items: ["hostId": hostID, "directory": directory, "name": name]))
         request.httpMethod = "POST"; request.timeoutInterval = 900
         authorizeMac(&request)
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -933,12 +943,13 @@ public final class MacClient: Sendable {
 /// Pulls frames from the socket only when the consumer is ready for more events.
 private actor TerminalStreamReader {
     private let stream: PinnedHTTPStream
-    private var decoder = TerminalStreamDecoder()
+    private var decoder: TerminalStreamDecoder
     private var events = [TerminalStreamEvent]().makeIterator()
     private var finished = false
 
-    init(stream: PinnedHTTPStream) {
+    init(stream: PinnedHTTPStream, preserveBytes: Bool) {
         self.stream = stream
+        decoder = TerminalStreamDecoder(preserveBytes: preserveBytes)
     }
 
     deinit { stream.cancel() }

@@ -217,7 +217,7 @@ final class W08FeatureBOptTests: XCTestCase {
     @MainActor
     func testSettingsCoalesceRefreshAndDiscardStaleResponse() async throws {
         let page = SettingsPageState()
-        let store = try connectedStore()
+        let store = try await connectedStore()
         let scope = { @MainActor in SettingsConnection(store, capability: "mobile:ai-settings-get") }
         let started = expectation(description: "loading")
         var release: CheckedContinuation<Int, Never>?
@@ -279,7 +279,7 @@ final class W08FeatureBOptTests: XCTestCase {
     func testSimulatorStopCancelsActualCatalogRequest() async throws {
         let started = expectation(description: "listing")
         let cancelled = expectation(description: "cancelled")
-        let store = try connectedStore()
+        let store = try await connectedStore()
         let controller = SessionSimulatorController { _, feature, _ in
             XCTAssertEqual(feature, .simulatorList)
             started.fulfill()
@@ -352,16 +352,16 @@ final class W08FeatureBOptTests: XCTestCase {
         }
     }
 
-    @MainActor private func connectedStore() throws -> WorkspaceStore {
+    @MainActor private func connectedStore() async throws -> WorkspaceStore {
         let mac = PairedMac(baseURL: try XCTUnwrap(URL(string: "https://example.invalid")),
                             fingerprint: "w08", token: "", name: "Test Mac", deviceID: "test")
         let store = WorkspaceStore()
-        try store.connect(to: MacClient(credentials: mac), persistence: PreviewPersistence())
+        try await store.connect(to: MacClient(credentials: mac), persistence: PreviewPersistence())
         return store
     }
 }
 
 private final class PreviewPersistence: WorkspacePersistence {
-    func load() throws -> WorkspaceDocument? { nil }
-    func save(_ document: WorkspaceDocument) throws {}
+    func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { nil }
+    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {}
 }

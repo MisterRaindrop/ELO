@@ -122,7 +122,8 @@ enum SidebarGroupingEngine {
                 if leftRank != rightRank { return leftRank < rightRank }
                 if left.lastActiveAt != right.lastActiveAt { return left.lastActiveAt > right.lastActiveAt }
             }
-            return left.worktreeLabel.localizedCaseInsensitiveCompare(right.worktreeLabel) == .orderedAscending
+            let order = left.worktreeLabel.localizedCaseInsensitiveCompare(right.worktreeLabel)
+            return order == .orderedSame ? left.id < right.id : order == .orderedAscending
         }
 
         // The first sorted row in each group determines its position in the drawer.
@@ -132,7 +133,12 @@ enum SidebarGroupingEngine {
             let header: (id: String, title: String) = switch groupBy {
             case .project: ("\(item.projectName)@\(item.hostID)", item.projectName)
             case .host: ("host:\(item.hostID)", item.hostKind == .local ? "此计算机" : item.hostLabel)
-            case .status: isActive(item.column) ? ("status:active", "进行中") : ("status:idle", "已暂停 / 空闲")
+            case .status:
+                switch item.column {
+                case .waiting, .running: ("status:active", "进行中")
+                case .failed, .unavailable: ("status:exceptions", "异常")
+                case .paused, .done: ("status:idle", "已暂停 / 空闲 / 已完成")
+                }
             }
             if groups[header.id] == nil { headers.append(header) }
             groups[header.id, default: []].append(item)
@@ -150,7 +156,13 @@ enum SidebarGroupingEngine {
     }
 
     static func partitionDailyChats(_ chats: [DailyChatSummary]) -> (pinned: [DailyChatSummary], recent: [DailyChatSummary]) {
-        (chats.filter(\.pinned), chats.filter { !$0.pinned })
+        var pinned: [DailyChatSummary] = []
+        var recent: [DailyChatSummary] = []
+        for chat in chats {
+            if chat.pinned { pinned.append(chat) }
+            else { recent.append(chat) }
+        }
+        return (pinned, recent)
     }
 
     private static func row(for resolved: ResolvedSession, macName: String) -> SidebarSessionRowItem {
@@ -178,7 +190,8 @@ enum SidebarGroupingEngine {
         switch column {
         case .waiting: 0
         case .running: 1
-        default: 2
+        case .failed, .unavailable: 2
+        case .paused, .done: 3
         }
     }
 }

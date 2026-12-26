@@ -545,8 +545,21 @@ final class TerminalSurfaceCoordinator {
         pendingImmediateTick = false
         TerminalDebugLog.log(.render, "tick")
         controller?.tick()
-        surface?.refresh()
-        surface?.draw()
+        let session = surfaceSession
+        let ticket = session?.outputProgress
+        let drawing = surface
+        drawing?.refresh()
+        drawing?.draw()
+        if let session, let ticket, let raw = drawing?.rawValue, drawing === surface,
+           surfaceSession === session, session.currentSurface == raw {
+            session.didDraw(ticket)
+            // A write may have triggered this tick before the C call returned.
+            // A rebuilt surface with no queued replay must remain idle.
+            if ticket.parsedSequence < ticket.submittedSequence,
+               session.pendingOutputByteCount != 0 || session.outputProgress.parsedSequence > ticket.parsedSequence {
+                requestImmediateTick()
+            }
+        }
         onPostRender?()
     }
 

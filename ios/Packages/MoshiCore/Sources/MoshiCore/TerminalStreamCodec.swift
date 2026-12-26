@@ -3,6 +3,9 @@ import Foundation
 
 public enum TerminalStreamEvent: Equatable, Sendable {
     case data(cursor: Int, text: String, truncated: Bool)
+    /// Opt-in native renderer path. The decoder retains an incomplete UTF-8
+    /// suffix across DATA frames, exactly as it does for the text API.
+    case bytes(cursor: Int, data: Data, reset: Bool, truncated: Bool)
     case reset(cursor: Int, text: String, truncated: Bool)
     case exit(cursor: Int, exitCode: Int)
     case heartbeat(cursor: Int)
@@ -51,7 +54,11 @@ public struct TerminalStreamDecoder: Sendable {
     private var buffer = Data()
     private var utf8Tail = Data()
 
-    public init() {}
+    private let preserveBytes: Bool
+
+    public init(preserveBytes: Bool = false) {
+        self.preserveBytes = preserveBytes
+    }
 
     var hasIncompleteFrame: Bool { frame != nil || !buffer.isEmpty }
 
@@ -89,12 +96,15 @@ public struct TerminalStreamDecoder: Sendable {
 
     private mutating func decode(_ frame: Frame, payload: Data) throws -> TerminalStreamEvent {
         switch frame.type {
-        case .data:
-            if frame.truncated { utf8Tail.removeAll() }
-            return .data(cursor: frame.cursor, text: decodeText(payload), truncated: frame.truncated)
-        case .reset:
-            utf8Tail.removeAll()
-            return .reset(cursor: frame.cursor, text: decodeText(payload), truncated: frame.truncated)
+        case .data, .reset:
+            if frame.type == .reset || frame.truncated { utf8Tail.removeAll() }
+            let bytes = completeUTF8(payload)
+            if preserveBytes {
+                return .bytes(cursor: frame.cursor, data: bytes, reset: frame.type == .reset, truncated: frame.truncated)
+            }
+            let text = String(decoding: bytes, as: UTF8.self)
+            return frame.type == .reset ? .reset(cursor: frame.cursor, text: text, truncated: frame.truncated)
+                                        : .data(cursor: frame.cursor, text: text, truncated: frame.truncated)
         case .exit:
             guard payload.count == 4 else { throw MacError.invalidResponse }
             let code = payload.withUnsafeBytes { Int32(bigEndian: $0.loadUnaligned(as: Int32.self)) }
@@ -110,7 +120,7 @@ public struct TerminalStreamDecoder: Sendable {
         }
     }
 
-    private mutating func decodeText(_ payload: Data) -> String {
+    private mutating func completeUTF8(_ payload: Data) -> Data {
         let bytes = utf8Tail.isEmpty ? payload : utf8Tail + payload
         return bytes.withUnsafeBytes { raw in
             let tailCount = Self.incompleteUTF8SuffixLength(raw)
@@ -119,7 +129,7 @@ public struct TerminalStreamDecoder: Sendable {
             } else if !utf8Tail.isEmpty {
                 utf8Tail.removeAll()
             }
-            return String(decoding: raw.bindMemory(to: UInt8.self).dropLast(tailCount), as: UTF8.self)
+            return bytes.dropLast(tailCount)
         }
     }
 

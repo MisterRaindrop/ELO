@@ -73,7 +73,7 @@ import Synchronization
         let persistence = FileWorkspacePersistence(url: directory.appending(path: "workspace.json"))
         let workspace = MacSnapshotResponse(workspace: store.snapshot, name: "Fixture", version: "test",
                                             protocol: 1, capabilities: ["mobile:bot-snapshot"])
-        try store.connect(to: client, persistence: persistence)
+        try await store.connect(to: client, persistence: persistence)
         await store.refreshRemote(using: { workspace })
 
         let monitor = BotMonitor()
@@ -103,7 +103,7 @@ import Synchronization
         await monitor.poll(store)
         XCTAssertEqual(monitor.snapshot, updated)
 
-        try store.connect(to: client, persistence: persistence)
+        try await store.connect(to: client, persistence: persistence)
         await store.refreshRemote(using: { workspace })
         await monitor.poll(store)
         XCTAssertEqual(monitor.snapshot, initial)

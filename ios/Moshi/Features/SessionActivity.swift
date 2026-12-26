@@ -28,7 +28,9 @@ import MoshiCore
         guard let id = sessionID, let mac = fingerprint else { return }
         // A Bot task's card opens its chat, only for the Mac it came from.
         if c.host == "bot" {
-            if (try? MacCredentials.load())?.fingerprint == mac { BotMonitor.shared.requestedConversationID = id }
+            Task {
+                if (try? await MacCredentials.shared.load())?.fingerprint == mac { BotMonitor.shared.requestedConversationID = id }
+            }
             return
         }
         SessionActivity.expectedHostID = nil
@@ -132,7 +134,7 @@ import MoshiCore
             return
         }
         guard let id = info["sessionID"], let hostID = info["hostID"], let mac = info["macFingerprint"],
-              let credentials = try? MacCredentials.load(), credentials.fingerprint == mac else { return }
+              let credentials = try? await MacCredentials.shared.load(), credentials.fingerprint == mac else { return }
         // The registration only targets this Mac; routing still validates the
         // selected host/session against its current snapshot before opening.
         SessionNavigation.shared.requestedUplinkNodeID = nil
@@ -212,7 +214,7 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
     private var needsUpdate = false
     private var enabled = false
     @ObservationIgnored private var waitingApprovalSessionIDs: Set<String> = []
-    @ObservationIgnored private var lastSpotlightRequest: (fingerprint: Int, at: ContinuousClock.Instant)?
+    @ObservationIgnored private var pushSupport: (generation: UUID, configured: Bool, expires: ContinuousClock.Instant)?
     @ObservationIgnored private var completion = SessionActivityCompletion()
     @ObservationIgnored private var completionTask: Task<Void, Never>?
     /// The Agent's closing words per finished turn, read once from its record.
@@ -222,6 +224,7 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
     private var liveWords: [String: (text: String, at: Date)] = [:]
     func disable() async {
         enabled = false
+        pushSupport = nil
         resetCompletion()
         resetRegistrations()
         currentSession = nil; requestedAPNsToken = false
@@ -257,16 +260,15 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
                 Task { await update(store) }
             }
         }
-        let snapshot = store.snapshot
-        let topology = store.topology
-        let sessions = snapshot.sessions
+        let generation = store.connectionGeneration
+        let sessions = store.sessions
         let waiting = Set(sessions.lazy.filter { AgentActivity($0.state) == .waiting }.map(\.id))
         if !waiting.isSubset(of: waitingApprovalSessionIDs) {
             MoshiHaptics.play(.approvalArrived)
         }
         waitingApprovalSessionIDs = waiting
-        indexForSpotlight(sessions, topology: topology)
         await NotificationDismissalLedger.shared.reconcileWithSystem(sessions: sessions)
+        guard generation == store.connectionGeneration else { return }
         guard enabled, let client = store.macClient else {
             await disable()
             return
@@ -328,7 +330,10 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
             }
             detail = liveWords[id].flatMap { $0.text.isEmpty ? nil : $0.text }
         }
-        let task = store.snapshot.tasks.first { $0.sessionID == id }
+        guard generation == store.connectionGeneration, enabled, currentSession == id,
+              let topology = await store.topology(for: store.topologyRevision),
+              generation == store.connectionGeneration else { return }
+        let task = store.workTasks.first { $0.sessionID == id }
         let hostName = store.host(session.hostID)?.name
         let dirName = (session.directory as NSString).lastPathComponent
         let worktreeBranch = topology.sessionsByID[id]?.worktree?.branch
@@ -354,9 +359,15 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
                 configured = false
                 status = "已连接 Linux 直连节点（实时状态更新由中继推送唤醒提供）"
             } else {
-                let support = try await client.mobileFeature(.notificationStatus)
-                guard !needsUpdate, enabled, store.macClient?.credentials.fingerprint == client.credentials.fingerprint else { return }
-                configured = support["configured"].bool
+                if let cache = pushSupport, cache.generation == generation, cache.expires > system.now() {
+                    configured = cache.configured
+                } else {
+                    let support = try await client.mobileFeature(.notificationStatus)
+                    guard enabled, generation == store.connectionGeneration else { return }
+                    configured = support["configured"].bool
+                    pushSupport = (generation, configured, system.now().advanced(by: .seconds(60)))
+                }
+                guard !needsUpdate, enabled, generation == store.connectionGeneration else { return }
                 status = configured ? "锁屏由 Mac 更新" : "前台更新已开启；Mac 尚未配置 APNs，后台状态会标记过期"
             }
             let cards = system.cards()
@@ -404,26 +415,6 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
             }
             if configured, let token = system.alertToken() { try await register(token, kind: "alert", session: session, client: client) }
         } catch { status = error.localizedDescription }
-    }
-    private func indexForSpotlight(_ sessions: [TerminalSession], topology: WorkspaceTopology) {
-        let workspaces = topology.worktreesByID.values.sorted { $0.id < $1.id }
-        let sessions = sessions.sorted { $0.id < $1.id }
-        var hasher = Hasher()
-        for session in sessions {
-            hasher.combine(session.id)
-            hasher.combine(session.hostID)
-            hasher.combine(session.name)
-            hasher.combine(session.directory)
-            hasher.combine(session.agentType)
-        }
-        hasher.combine(workspaces)
-        let fingerprint = hasher.finalize()
-        let now = ContinuousClock.now
-        // Let the indexer retry failed system writes even when the snapshot stays the same.
-        if let lastSpotlightRequest, lastSpotlightRequest.fingerprint == fingerprint,
-           lastSpotlightRequest.at.duration(to: now) < .seconds(60) { return }
-        lastSpotlightRequest = (fingerprint, now)
-        MoshiSpotlightIndexer.index(sessions: sessions, workspaces: workspaces)
     }
     /// The permission the Agent waits for, as the home page's attention card words it,
     /// and the request itself when the Mac can answer it by pressing a verified key.

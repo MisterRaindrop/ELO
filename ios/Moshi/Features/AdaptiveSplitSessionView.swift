@@ -13,6 +13,7 @@ struct AdaptiveSplitSessionView<ChatContent: View, TerminalContent: View>: View 
     @Binding var rightPaneVisible: Bool
     @Binding var selectedPane: SplitWorkspacePane
     @Binding var splitRatio: Double
+    let onResizeEnded: () -> Void
     let onUploadPreviewScreenshot: (Data, String) async -> String?
     let onJumpToMessage: (String) -> Void
     @ViewBuilder let chatPane: () -> ChatContent
@@ -24,7 +25,7 @@ struct AdaptiveSplitSessionView<ChatContent: View, TerminalContent: View>: View 
         let showDrawer = split && rightPaneVisible
         SplitSessionLayout(split: split, showDrawer: showDrawer,
                            chatVisible: chatVisible, terminalVisible: terminalVisible,
-                           splitRatio: $splitRatio, chat: chatPane(), terminal: terminalPane()) {
+                           splitRatio: $splitRatio, onResizeEnded: onResizeEnded, chat: chatPane(), terminal: terminalPane()) {
             if showDrawer { paneSelector }
         } tool: {
             if showDrawer, let session { drawerTool(session) }
@@ -133,6 +134,7 @@ private struct SplitSessionLayout<Chat: View, Terminal: View, Selector: View, To
     let chatVisible: Bool
     let terminalVisible: Bool
     @Binding var splitRatio: Double
+    let onResizeEnded: () -> Void
     let chat: Chat
     let terminal: Terminal
     @ViewBuilder let selector: Selector
@@ -204,6 +206,7 @@ private struct SplitSessionLayout<Chat: View, Terminal: View, Selector: View, To
                 }
                 .onEnded { value in
                     let next = SplitDivider.ratio(start: splitRatio, translation: value.translation.width, available: totalWidth)
+                    defer { onResizeEnded() }
                     guard next != splitRatio else { return }
                     splitRatio = next
                     SplitWorkspaceLayoutPrefs.saveRatio(next)

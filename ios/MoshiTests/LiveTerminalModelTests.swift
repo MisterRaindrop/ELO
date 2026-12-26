@@ -442,6 +442,26 @@ private actor TerminalFixture: LiveTerminalTransport {
         XCTAssertEqual(model.draft, ""); XCTAssertFalse(model.isSendingDraft)
         run.cancel(); await fixture.finishAll(); await run.value
     }
+    func testReplacingAgentCancelsDraftBehindInFlightWrite() async throws {
+        let model = LiveTerminalModel(); let fixture = TerminalFixture(); let target = try session()
+        let run = Task { await model.run(client: fixture, session: target) }
+        await waitUntil { model.connected }
+        model.send("first")
+        await waitUntil { await fixture.writeCount() == 1 }
+        let previous = model.scratch
+        previous.text = "original"
+        let submit = Task { await model.submitDraft() }
+        await waitUntil { model.isSendingDraft }
+        model.scratch = SessionScratch()
+        await fixture.completeWrite("connection-1")
+        await submit.value
+        let text = await fixture.sentText()
+        XCTAssertEqual(text, ["first"])
+        XCTAssertEqual(previous.text, "original")
+        XCTAssertEqual(model.draft, "")
+        run.cancel(); await fixture.finishAll(); await run.value
+    }
+
     func testFastInputCoalescesQueuedKeystrokesInOrder() async throws {
         let model = LiveTerminalModel(); let fixture = TerminalFixture(); let target = try session()
         let run = Task { await model.run(client: fixture, session: target) }
@@ -541,27 +561,65 @@ private actor TerminalFixture: LiveTerminalTransport {
         XCTAssertTrue(model.connected)
         run.cancel(); await fixture.finishAll(); await run.value
     }
-    func testResizesNeverOverlapAndTypingWaitsForLatestDimensions() async throws {
-        let model = LiveTerminalModel(); let fixture = TerminalFixture(); let target = try session()
+    func testBlockedResizeAllowsTypingAndCollapsesDragToLatestGrid() async throws {
+        let model = LiveTerminalModel(), fixture = TerminalFixture(), target = try session()
+        let run = Task { await model.run(client: fixture, session: target) }
+        await waitUntil { model.connected }
+        await fixture.holdResizes()
+        model.resize(columns: 90, rows: 35)
+        model.send("文")
+        await waitUntil { await fixture.sizeCount() == 1 }
+        await waitUntil { await fixture.writeCount() == 1 }
+        await fixture.completeWrite("connection-1")
+        for col in 91...140 { model.resize(columns: col, rows: 35) }
+        model.send("字")
+        await waitUntil { await fixture.writeCount() == 2 }
+        let text = await fixture.sentText()
+        XCTAssertEqual(text, ["文", "字"])
+        let before = await fixture.sizeCount()
+        XCTAssertEqual(before, 1, "Do not overlap two HTTP resizes")
+        await fixture.completeWrite("connection-1")
+        await fixture.completeResize()
+        await waitUntil { await fixture.lastSize() == [140, 35] }
+        let total = await fixture.sizeCount()
+        XCTAssertEqual(total, 2)
+        await fixture.completeResize()
+        let cancelled = await fixture.cancelledResizeCount()
+        XCTAssertEqual(cancelled, 0)
+        run.cancel()
+        await fixture.finishAll()
+        await run.value
+    }
+
+    func testOnlyMouseCoordinatesWaitForTheirGridAndStaleGridIsDropped() async throws {
+        let model = LiveTerminalModel(), fixture = TerminalFixture(), target = try session()
         let run = Task { await model.run(client: fixture, session: target) }
         await waitUntil { model.connected }
         await fixture.holdResizes()
         model.resize(columns: 100, rows: 40)
+        let stale = Task { await model.sendMouseReport("\u{1b}[<0;3;4M") }
         await waitUntil { await fixture.sizeCount() == 1 }
-        model.send("文")
-        for _ in 0..<5 { await Task.yield() }
         model.resize(columns: 80, rows: 20)
-        try? await Task.sleep(for: .milliseconds(60))
-        let before = await fixture.sizeCount(); XCTAssertEqual(before, 1, "Do not race two HTTP sizes")
-        let noInput = await fixture.writeCount(); XCTAssertEqual(noInput, 0)
+        let current = Task { await model.sendMouseReport("\u{1b}[<0;2;5M") }
+        model.send("a")
+        await waitUntil { await fixture.writeCount() == 1 }
+        let during = await fixture.sentText()
+        XCTAssertEqual(during, ["a"])
+        await fixture.completeWrite("connection-1")
         await fixture.completeResize()
         await waitUntil { await fixture.lastSize() == [80, 20] }
-        let waiting = await fixture.writeCount(); XCTAssertEqual(waiting, 0)
+        await stale.value
+        let stillWaiting = await fixture.writeCount()
+        XCTAssertEqual(stillWaiting, 1)
         await fixture.completeResize()
-        await waitUntil { await fixture.writeCount() == 1 }
-        let cancelled = await fixture.cancelledResizeCount(); XCTAssertEqual(cancelled, 0, "Do not cancel a resize whose bytes may already have reached the server")
+        await current.value
+        await waitUntil { await fixture.writeCount() == 2 }
+        let final = await fixture.sentText()
+        XCTAssertEqual(final, ["a", "\u{1b}[<0;2;5M"])
         await fixture.completeWrite("connection-1")
-        run.cancel(); await fixture.finishAll(); await run.value
+        run.cancel()
+        await fixture.finishAll()
+        await run.value
     }
 
     func testDetachedSurfaceParsesLiveBytesAndKeepsItsGridWhenRebound() async throws {

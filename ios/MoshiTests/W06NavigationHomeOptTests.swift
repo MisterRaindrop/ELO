@@ -8,7 +8,7 @@ import XCTest
 
 @MainActor final class W06NavigationHomeOptTests: XCTestCase {
     func testIndependentTabPathsAndBoardReset() {
-        let nav = NavigationCoordinator()
+        let nav = NavigationCoordinator(compact: false)
         nav.openServer("a")
         nav.openProject("p", hostID: "a")
         nav.openWorkspaces()

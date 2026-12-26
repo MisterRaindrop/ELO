@@ -13,87 +13,87 @@ import MoshiCore
 /// - Chat sidebar is 100% isolated (`搜索 / 新对话`, `置顶`, `最近` — zero hosts, bots, or worktrees).
 /// - Minimalist dual-anchor footer (`54pt`): far-left mechanical gear -> full-screen Settings,
 ///   far-right concentric dual quota ring -> lightweight Quota Sheet (no host status pill).
-struct MinimalSidebarDrawerView: View {
+struct MinimalSidebarDrawerView<Content: View>: View {
     let coordinator: NavigationCoordinator
     let dailyChats: DailyChatStore
     let quotaModel: DualQuotaRingModel
+    let cache: WorkProjectionCache
+    let canOpenFromEdge: Bool
+    @ViewBuilder let content: Content
 
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @State private var prefs = SidebarPreferencesStore()
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showPrefsPopover = false
+    @State private var interactiveProgress: CGFloat?
 
-    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.26, dampingFraction: 0.90)))
-    private var dragOffset: CGFloat = 0
+    private var transition: Animation {
+        reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.28, dampingFraction: 0.90)
+    }
 
     var body: some View {
         GeometryReader { geometry in
-            let panelWidth = min(geometry.size.width * 0.84, 326)
-            let clampedOffset = min(0, dragOffset)
-            let dragProgress = panelWidth > 0 ? max(0, min(1, 1 + clampedOffset / panelWidth)) : 1
-
+            let width = typeSize.isAccessibilitySize
+                ? geometry.size.width * 0.94 : min(geometry.size.width * 0.84, 326)
+            let open = coordinator.drawerOpen
+            let progress = interactiveProgress ?? (open ? 1 : 0)
             ZStack(alignment: .leading) {
-                if coordinator.drawerOpen {
-                    Color.black.opacity(0.28 * dragProgress)
+                content
+                    .accessibilityHidden(open)
+                if open || interactiveProgress != nil {
+                    Color.black.opacity(0.28 * progress)
                         .ignoresSafeArea()
-                        .onTapGesture {
-                            showPrefsPopover = false
-                            coordinator.closeDrawer()
-                        }
+                        .onTapGesture { coordinator.closeDrawer() }
+                        .allowsHitTesting(open)
                         .accessibilityHidden(true)
                         .transition(.opacity)
-
-                    MinimalSidebarDrawerPanel(
-                        coordinator: coordinator,
-                        dailyChats: dailyChats,
-                        quotaModel: quotaModel,
-                        prefs: prefs,
-                        showPrefsPopover: $showPrefsPopover
-                    )
-                    .frame(width: panelWidth)
-                    .frame(maxHeight: .infinity)
-                    .background {
-                        palette.drawerBackground
-                            .ignoresSafeArea(.container, edges: [.top, .leading, .bottom])
-                            .shadow(
-                                color: Color.black.opacity(palette.dark ? 0.34 : 0.12),
-                                radius: 20,
-                                x: 6,
-                                y: 0
-                            )
-                    }
-                    .overlay(alignment: .trailing) {
-                        Rectangle()
-                            .fill(palette.subtleLine)
-                            .frame(width: 0.5)
-                            .ignoresSafeArea(.container, edges: [.top, .bottom])
-                            .accessibilityHidden(true)
-                    }
-                    .contentShape(Rectangle())
-                    .offset(x: clampedOffset)
-                    .simultaneousGesture(closeDragGesture)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityAddTraits(.isModal)
-                    .accessibilityAction(.escape) {
-                        showPrefsPopover = false
-                        coordinator.closeDrawer()
-                    }
-                    .transition(reduceMotion ? .opacity : .move(edge: .leading))
-                    .zIndex(1)
                 }
+
+                // Keep the scroll view mounted and its content independent of
+                // progress. Only the shade and this simple panel move.
+                MinimalSidebarDrawerPanel(
+                    coordinator: coordinator, dailyChats: dailyChats, quotaModel: quotaModel,
+                    cache: cache, showPrefsPopover: $showPrefsPopover
+                )
+                .frame(width: width)
+                .frame(maxHeight: .infinity)
+                .background {
+                    palette.drawerBackground
+                        .ignoresSafeArea(.container, edges: [.top, .leading, .bottom])
+                        .shadow(color: Color.black.opacity((palette.dark ? 0.34 : 0.12) * progress),
+                                radius: 12, x: 4)
+                }
+                .overlay(alignment: .trailing) {
+                    Rectangle().fill(palette.subtleLine).frame(width: 0.5)
+                        .ignoresSafeArea(.container, edges: [.top, .bottom])
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+                .offset(x: reduceMotion ? 0 : width * (progress - 1))
+                .opacity(reduceMotion ? progress : 1)
+                .allowsHitTesting(open)
+                .accessibilityElement(children: open ? .contain : .ignore)
+                .accessibilityAddTraits(open ? .isModal : [])
+                .accessibilityAction(.escape) { coordinator.closeDrawer() }
+                .accessibilityHidden(!open)
             }
+            .animation(transition, value: open)
+            .gesture(DrawerPan(open: open, canOpen: canOpenFromEdge, width: width) { progress in
+                interactiveProgress = progress
+            } finish: { target in
+                withAnimation(transition) {
+                    interactiveProgress = nil
+                    if let target { coordinator.drawerOpen = target }
+                }
+            })
         }
-        .allowsHitTesting(coordinator.drawerOpen)
-        .animation(
-            reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.30, dampingFraction: 0.88),
-            value: coordinator.drawerOpen
-        )
         .onChange(of: coordinator.drawerOpen) { _, isOpen in
-            if !isOpen {
-                showPrefsPopover = false
-            }
+            interactiveProgress = nil
+            if !isOpen { showPrefsPopover = false }
+        }
+        .onChange(of: canOpenFromEdge) { _, allowed in
+            if !allowed && !coordinator.drawerOpen { interactiveProgress = nil }
         }
         .task(id: DrawerRefreshKey(isOpen: coordinator.drawerOpen, world: coordinator.world)) {
             guard coordinator.drawerOpen else { return }
@@ -108,22 +108,100 @@ struct MinimalSidebarDrawerView: View {
         let isOpen: Bool
         let world: AppWorld
     }
+}
 
-    private var closeDragGesture: some Gesture {
-        DragGesture(minimumDistance: 12)
-            .updating($dragOffset) { drag, offset, _ in
-                let horizontal = drag.translation.width
-                let isLeftSwipe = !reduceMotion && horizontal < 0 && -horizontal > abs(drag.translation.height)
-                offset = isLeftSwipe ? horizontal : 0
-            }
-            .onEnded { drag in
-                let horizontal = drag.translation.width
-                guard horizontal < 0, -horizontal > abs(drag.translation.height) else { return }
-                if horizontal <= -64 || drag.predictedEndTranslation.width <= -110 {
-                    showPrefsPopover = false
-                    coordinator.closeDrawer()
+enum DrawerInteraction {
+    static func accepts(open: Bool, root: Bool, startX: CGFloat, velocity: CGPoint) -> Bool {
+        guard open || (root && startX >= 0 && startX < 32) else { return false }
+        let towardTarget = open ? -velocity.x : velocity.x
+        return towardTarget > abs(velocity.y) * 1.4
+    }
+
+    static func progress(open: Bool, translation: CGFloat, width: CGFloat) -> CGFloat {
+        min(1, max(0, (open ? 1 : 0) + translation / max(1, width)))
+    }
+
+    static func target(open: Bool, translation: CGFloat, velocity: CGFloat, width: CGFloat) -> Bool {
+        let projected = translation + velocity * 0.16
+        return progress(open: open, translation: projected, width: width) >= 0.5
+    }
+}
+
+/// Negotiate with UIKit before recognition so horizontal code, tables and
+/// interactive back navigation keep their own pan gestures.
+private struct DrawerPan: UIGestureRecognizerRepresentable {
+    let open: Bool
+    let canOpen: Bool
+    let width: CGFloat
+    let update: (CGFloat) -> Void
+    let finish: (Bool?) -> Void
+
+    @MainActor final class Delegate: NSObject, UIGestureRecognizerDelegate {
+        var open = false
+        var canOpen = false
+        private var startX: CGFloat = 0
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            startX = touch.location(in: gestureRecognizer.view).x
+            guard open || (canOpen && startX < 32) else { return false }
+            var view = touch.view
+            while let candidate = view {
+                if let scroll = candidate as? UIScrollView, scroll.isScrollEnabled,
+                   scroll.alwaysBounceHorizontal || scroll.contentSize.width > scroll.bounds.width + 1 {
+                    return false
                 }
+                if candidate === gestureRecognizer.view { break }
+                view = candidate.superview
             }
+            return true
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+            return DrawerInteraction.accepts(open: open, root: canOpen, startX: startX,
+                                             velocity: pan.velocity(in: pan.view))
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
+            other is UIScreenEdgePanGestureRecognizer
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            other === (other.view as? UIScrollView)?.panGestureRecognizer
+        }
+    }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Delegate { Delegate() }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        updateUIGestureRecognizer(pan, context: context)
+        return pan
+    }
+
+    func updateUIGestureRecognizer(_ pan: UIPanGestureRecognizer, context: Context) {
+        context.coordinator.open = open
+        context.coordinator.canOpen = canOpen
+        pan.isEnabled = open || canOpen
+    }
+
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
+        let translation = pan.translation(in: pan.view).x
+        switch pan.state {
+        case .began, .changed:
+            update(DrawerInteraction.progress(open: open, translation: translation, width: width))
+        case .ended:
+            finish(DrawerInteraction.target(open: open, translation: translation,
+                                            velocity: pan.velocity(in: pan.view).x, width: width))
+        case .cancelled, .failed:
+            finish(nil)
+        default:
+            break
+        }
     }
 }
 
@@ -133,12 +211,15 @@ private struct MinimalSidebarDrawerPanel: View {
     let coordinator: NavigationCoordinator
     let dailyChats: DailyChatStore
     let quotaModel: DualQuotaRingModel
-    let prefs: SidebarPreferencesStore
+    let cache: WorkProjectionCache
+    private var prefs: SidebarPreferencesStore { cache.preferences }
     @Binding var showPrefsPopover: Bool
 
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var largeText: Bool { typeSize >= .xxLarge }
     @Namespace private var worldSegmentNamespace
 
     var body: some View {
@@ -149,7 +230,7 @@ private struct MinimalSidebarDrawerPanel: View {
                 .padding(.bottom, 12)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     switch coordinator.world {
                     case .work:
                         workSidebarContent
@@ -181,11 +262,11 @@ private struct MinimalSidebarDrawerPanel: View {
                     }
                 } label: {
                     Text(candidate.title)
-                        .font(.system(size: 13, weight: isActive ? .semibold : .medium))
+                        .font(.footnote.weight(isActive ? .semibold : .medium))
                         .tracking(-0.15)
                         .foregroundStyle(isActive ? palette.ink : palette.secondary)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 31)
+                        .frame(minHeight: 44)
                         .background {
                             if isActive {
                                 RoundedRectangle(cornerRadius: 8.5, style: .continuous)
@@ -234,32 +315,12 @@ private struct MinimalSidebarDrawerPanel: View {
         return nil
     }
 
-    private var botCount: Int {
-        if store.isRemote {
-            let snapshot = BotMonitor.shared.snapshot
-            let conversationCount = snapshot["conversations"].array.count { conversation in
-                let kind = conversation["kind"].string
-                let id = conversation["id"].string ?? ""
-                return (kind == "direct" || kind == "group") && !id.isEmpty
-            }
-            return conversationCount > 0 ? conversationCount : snapshot["bots"].array.count
-        }
-        return store.snapshot.bots.count
-    }
-
     @ViewBuilder
     private var workSidebarContent: some View {
-        let topology = store.topology
-        let archivedIDs = SessionArchiveStore.archivedIDs()
-        let waitingCount = topology.sessions.count { !archivedIDs.contains($0.id) && $0.column == .waiting }
-        let groups = SidebarGroupingEngine.buildGroups(
-            topology: topology,
-            macName: store.macName,
-            groupBy: prefs.groupBy,
-            sortBy: prefs.sortBy,
-            hideIdle: prefs.hideIdle,
-            archivedIDs: archivedIDs
-        )
+        let drawer = cache.visibleDrawer(store)
+        let groups = drawer?.groups ?? []
+        let waitingCount = drawer?.waitingCount ?? 0
+        let botCount = cache.visibleBotCount(store)
         let isHomeActive = coordinator.workRootPage == .home && coordinator.feedPath.isEmpty
         let isBoardActive = coordinator.workRootPage == .board && coordinator.feedPath.isEmpty
         let isBotsActive = coordinator.workRootPage == .bots && coordinator.botPath.isEmpty && coordinator.feedPath.isEmpty
@@ -309,7 +370,7 @@ private struct MinimalSidebarDrawerPanel: View {
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
                     Text("\(waitingCount)")
-                        .font(.system(size: 12, weight: .regular))
+                        .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(palette.muted)
                 }
@@ -331,7 +392,7 @@ private struct MinimalSidebarDrawerPanel: View {
         } trailing: {
             HStack(spacing: 4) {
                 Text("\(botCount)")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(palette.muted)
                 EloLineIcon(kind: .chevronRight, size: 13, lineWidth: 2.1)
@@ -346,10 +407,10 @@ private struct MinimalSidebarDrawerPanel: View {
         // Project / Host / Status Section Header Bar
         HStack(spacing: 8) {
             Text(prefs.hideIdle ? "\(prefs.groupBy.sectionTitle) · 仅活跃" : prefs.groupBy.sectionTitle)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.caption.weight(.semibold))
                 .tracking(-0.1)
                 .foregroundStyle(palette.muted)
-                .lineLimit(1)
+                .lineLimit(largeText ? nil : 1)
                 .accessibilityAddTraits(.isHeader)
 
             Spacer(minLength: 4)
@@ -365,18 +426,25 @@ private struct MinimalSidebarDrawerPanel: View {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .fill(showPrefsPopover ? palette.fill : Color.clear)
                     )
-                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .controlHitTarget()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("分组与显示设置")
             .accessibilityIdentifier("drawer.work.prefsButton")
             .popover(isPresented: $showPrefsPopover, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
-                SidebarGroupingPrefsPopover(
+                let controls = SidebarGroupingPrefsPopover(
                     prefs: prefs,
                     groups: groups,
                     onDismiss: { showPrefsPopover = false }
                 )
-                .presentationCompactAdaptation(.popover)
+                Group {
+                    if largeText {
+                        ScrollView { controls.padding(.vertical) }
+                    } else {
+                        controls
+                    }
+                }
+                .presentationCompactAdaptation(largeText ? .sheet : .popover)
                 .presentationBackground(palette.popoverSurface)
             }
         }
@@ -386,10 +454,12 @@ private struct MinimalSidebarDrawerPanel: View {
         .padding(.trailing, 8)
 
         // Collapsible Folder Tree
-        if groups.isEmpty {
+        if drawer == nil {
+            ProgressView().padding()
+        } else if groups.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text(prefs.hideIdle ? "暂无活跃会话" : "暂无项目会话")
-                    .font(.system(size: 12.5, weight: .regular))
+                    .font(.footnote)
                     .foregroundStyle(palette.muted)
 
                 if prefs.hideIdle {
@@ -399,7 +469,7 @@ private struct MinimalSidebarDrawerPanel: View {
                         }
                     } label: {
                         Text("显示空闲会话")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(palette.secondary)
                     }
                     .buttonStyle(.plain)
@@ -409,7 +479,7 @@ private struct MinimalSidebarDrawerPanel: View {
             .padding(.vertical, 10)
         } else {
             ForEach(groups) { group in
-                folderGroupView(group, topology: topology, currentSessionID: currentSessionID)
+                folderGroupView(group, currentSessionID: currentSessionID)
             }
         }
     }
@@ -417,10 +487,11 @@ private struct MinimalSidebarDrawerPanel: View {
     @ViewBuilder
     private func folderGroupView(
         _ group: SidebarGroupModel,
-        topology: WorkspaceTopology,
         currentSessionID: String?
     ) -> some View {
         let isCollapsed = prefs.isCollapsed(group.id)
+        let layout = largeText ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 8))
 
         Button {
             MoshiHaptics.play(.selection)
@@ -428,7 +499,7 @@ private struct MinimalSidebarDrawerPanel: View {
                 prefs.toggleCollapsed(group.id)
             }
         } label: {
-            HStack(spacing: 8) {
+            layout {
                 HStack(spacing: 6) {
                     EloLineIcon(kind: .chevronRight, size: 10.5, lineWidth: 2.3)
                         .foregroundStyle(palette.muted)
@@ -439,13 +510,13 @@ private struct MinimalSidebarDrawerPanel: View {
                         .foregroundStyle(palette.secondary)
 
                     Text(group.title)
-                        .font(EloTypography.sidebarFolder)
+                        .font(.footnote.weight(.semibold))
                         .tracking(-0.15)
                         .foregroundStyle(palette.ink)
-                        .lineLimit(1)
+                        .lineLimit(largeText ? nil : 1)
 
                     if isCollapsed && (group.hasWaiting || group.hasRunning) {
-                        EloStatusDot(tone: group.hasWaiting ? .waiting : .running, size: 5.5)
+                        EloStatusDot(tone: group.hasWaiting ? .waiting : .running, size: 5.5, canPulse: coordinator.drawerOpen)
                             .padding(.leading, 2)
                     }
                 }
@@ -459,7 +530,7 @@ private struct MinimalSidebarDrawerPanel: View {
                     )
                 } else {
                     Text("\(group.items.count)")
-                        .font(.system(size: 11, weight: .regular))
+                        .font(.caption2)
                         .monospacedDigit()
                         .foregroundStyle(palette.muted)
                 }
@@ -469,12 +540,12 @@ private struct MinimalSidebarDrawerPanel: View {
         }
         .buttonStyle(DrawerRowButtonStyle(isActive: false, cornerRadius: 9, fill: palette.fill))
         .padding(.top, 2)
-        .accessibilityLabel(group.title)
+        .accessibilityLabel(group.hostLabel.isEmpty || prefs.groupBy == .host ? group.title : "\(group.title)，\(group.hostLabel)")
         .accessibilityValue(isCollapsed ? "已收起" : "已展开")
 
         if !isCollapsed {
             ForEach(group.items) { item in
-                sessionSubRow(item, isActive: currentSessionID == item.id, topology: topology)
+                sessionSubRow(item, isActive: currentSessionID == item.id)
             }
         }
     }
@@ -491,37 +562,33 @@ private struct MinimalSidebarDrawerPanel: View {
             EloLineIcon(kind: iconKind, size: 10.5, lineWidth: 2.0)
             if showLabel {
                 Text(resolvedText)
-                    .font(.system(size: 11, weight: .medium))
-                    .lineLimit(1)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(largeText ? nil : 1)
             }
         }
         .foregroundStyle(palette.muted)
-        .frame(maxWidth: 92, alignment: .trailing)
+        .frame(maxWidth: largeText ? .infinity : 92, alignment: largeText ? .leading : .trailing)
         .accessibilityLabel(resolvedText)
     }
 
     private func sessionSubRow(
         _ item: SidebarSessionRowItem,
-        isActive: Bool,
-        topology: WorkspaceTopology
+        isActive: Bool
     ) -> some View {
-        Button {
+        let connection = store.connectionGeneration
+        return Button {
             MoshiHaptics.play(.selection)
-            if let resolved = topology.sessionsByID[item.id] {
-                coordinator.openSession(resolved, topology: topology)
-            } else {
-                coordinator.openTerminal(item.id, siblings: topology.siblings(for: item.id).map(\.id))
-            }
+            coordinator.openProjectedSession(item.id, hostID: item.hostID, connection: connection, store: store)
         } label: {
             HStack(spacing: 8) {
                 HStack(spacing: 9) {
-                    EloStatusDot(column: item.column, size: 7.5)
+                    EloStatusDot(column: item.column, size: 7.5, canPulse: coordinator.drawerOpen)
 
                     Text(item.worktreeLabel)
-                        .font(.system(size: 13.5, weight: isActive ? .semibold : .medium))
+                        .font(.subheadline.weight(isActive ? .semibold : .medium))
                         .tracking(-0.2)
                         .foregroundStyle(palette.ink)
-                        .lineLimit(1)
+                        .lineLimit(largeText ? nil : 1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -545,7 +612,7 @@ private struct MinimalSidebarDrawerPanel: View {
 
     @ViewBuilder
     private var chatSidebarContent: some View {
-        let partitioned = SidebarGroupingEngine.partitionDailyChats(dailyChats.chats)
+        let partitioned = cache.chats
         let isNewChatActive = coordinator.world == .chat && coordinator.activeDailyChatID == nil
 
         // Row 1: 搜索
@@ -578,9 +645,8 @@ private struct MinimalSidebarDrawerPanel: View {
 
         hairlineDivider
 
-        if partitioned.pinned.isEmpty && partitioned.recent.isEmpty {
-            chatEmptyState
-        } else {
+        if let partitioned, partitioned.key == cache.chatsKey(store, dailyChats) {
+            if partitioned.pinned.isEmpty && partitioned.recent.isEmpty { chatEmptyState }
             if !partitioned.pinned.isEmpty {
                 chatSectionHeader("置顶")
                 ForEach(partitioned.pinned) { chat in
@@ -594,12 +660,14 @@ private struct MinimalSidebarDrawerPanel: View {
                     dailyChatRow(chat)
                 }
             }
+        } else {
+            ProgressView().padding()
         }
     }
 
     private func chatSectionHeader(_ title: String) -> some View {
         Text(title)
-            .font(EloTypography.sectionKicker)
+            .font(.caption.weight(.semibold))
             .tracking(-0.1)
             .foregroundStyle(palette.muted)
             .padding(.top, 10)
@@ -610,15 +678,17 @@ private struct MinimalSidebarDrawerPanel: View {
 
     private func dailyChatRow(_ chat: DailyChatSummary) -> some View {
         let isActive = coordinator.activeDailyChatID == chat.id
+        let key = cache.chatsKey(store, dailyChats)
         return Button {
+            guard key == cache.chatsKey(store, dailyChats) else { return }
             MoshiHaptics.play(.selection)
             coordinator.openDailyChat(chat.id)
         } label: {
             Text(chat.title)
-                .font(.system(size: 14, weight: isActive ? .semibold : .medium))
+                .font(.subheadline.weight(isActive ? .semibold : .medium))
                 .tracking(EloTypography.sidebarItemTracking)
                 .foregroundStyle(palette.ink)
-                .lineLimit(1)
+                .lineLimit(largeText ? nil : 1)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 9.5)
                 .padding(.horizontal, 10)
@@ -632,24 +702,30 @@ private struct MinimalSidebarDrawerPanel: View {
     private var chatEmptyState: some View {
         if !DailyChatStore.supported(store) {
             Text("连接 Mac 后同步日常对话")
-                .font(.system(size: 12.5, weight: .regular))
+                .font(.footnote)
                 .foregroundStyle(palette.muted)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 12)
-        } else if !dailyChats.loaded && dailyChats.error == nil {
+        } else if let error = dailyChats.error {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(error).font(.footnote).foregroundStyle(palette.secondary)
+                Button("重试") { Task { await dailyChats.refresh(store, force: true) } }
+            }
+            .padding(10)
+        } else if !dailyChats.loaded {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.mini)
                     .tint(palette.muted)
                 Text("同步对话中…")
-                    .font(.system(size: 12.5, weight: .regular))
+                    .font(.footnote)
                     .foregroundStyle(palette.muted)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 12)
         } else {
             Text("暂无历史对话")
-                .font(.system(size: 12.5, weight: .regular))
+                .font(.footnote)
                 .foregroundStyle(palette.muted)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 12)
@@ -727,10 +803,10 @@ private struct MinimalSidebarDrawerPanel: View {
                     leading()
                         .frame(width: 18, alignment: .center)
                     Text(title)
-                        .font(.system(size: 14, weight: isActive ? .semibold : .medium))
+                        .font(.subheadline.weight(isActive ? .semibold : .medium))
                         .tracking(EloTypography.sidebarItemTracking)
                         .foregroundStyle(palette.ink)
-                        .lineLimit(1)
+                        .lineLimit(largeText ? nil : 1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -754,6 +830,9 @@ private struct SidebarGroupingPrefsPopover: View {
 
     @Environment(\.moshiPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var largeText: Bool { typeSize >= .xxLarge }
 
     private var allCollapsed: Bool {
         !groups.isEmpty && prefs.areAllCollapsed(in: groups)
@@ -797,7 +876,7 @@ private struct SidebarGroupingPrefsPopover: View {
             } label: {
                 HStack(spacing: 10) {
                     Text("隐藏空闲会话")
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .tracking(-0.15)
                         .foregroundStyle(palette.ink)
                     Spacer(minLength: 8)
@@ -807,7 +886,7 @@ private struct SidebarGroupingPrefsPopover: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .frame(height: 42)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(PopoverActionRowButtonStyle(fill: palette.fill))
@@ -825,13 +904,13 @@ private struct SidebarGroupingPrefsPopover: View {
             } label: {
                 HStack {
                     Text(allCollapsed ? "展开全部文件夹" : "折叠全部文件夹")
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .tracking(-0.15)
                         .foregroundStyle(groups.isEmpty ? palette.muted : palette.ink)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 14)
-                .frame(height: 42)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(PopoverActionRowButtonStyle(fill: palette.fill))
@@ -843,7 +922,7 @@ private struct SidebarGroupingPrefsPopover: View {
 
     private func sectionHeading(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 11, weight: .semibold))
+            .font(.caption2.weight(.semibold))
             .foregroundStyle(palette.secondary)
             .padding(.top, 10)
             .padding(.horizontal, 14)
@@ -856,18 +935,19 @@ private struct SidebarGroupingPrefsPopover: View {
         label: KeyPath<Option, String>,
         onSelect: @escaping (Option) -> Void
     ) -> some View {
-        HStack(spacing: 2) {
+        let layout = largeText ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 2))
+        return layout {
             ForEach(options) { option in
                 let isSelected = option == selected
                 Button {
                     onSelect(option)
                 } label: {
                     Text(option[keyPath: label])
-                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        .font(.caption.weight(isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? palette.ink : palette.secondary)
-                        .lineLimit(1)
+                        .lineLimit(largeText ? nil : 1)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 26)
+                        .frame(minHeight: 44)
                         .background {
                             if isSelected {
                                 RoundedRectangle(cornerRadius: 7.5, style: .continuous)
@@ -917,6 +997,8 @@ struct MinimalQuotaDetailSheet: View {
     @Environment(\.moshiPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var largeText: Bool { typeSize >= .xxLarge }
 
     var body: some View {
         let data = quotaModel.data
@@ -958,13 +1040,13 @@ struct MinimalQuotaDetailSheet: View {
                     } label: {
                         HStack(spacing: 4) {
                             Text("查看完整用量与账号")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.footnote.weight(.medium))
                                 .tracking(-0.15)
                             EloLineIcon(kind: .chevronRight, size: 12, lineWidth: 2.0)
                         }
                         .foregroundStyle(palette.secondary)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 36)
+                        .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -978,7 +1060,7 @@ struct MinimalQuotaDetailSheet: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)
-        .presentationDetents([.height(230)])
+        .presentationDetents(largeText ? [.large] : [.height(260), .large])
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(28)
         .presentationBackground(palette.background)
@@ -990,7 +1072,7 @@ struct MinimalQuotaDetailSheet: View {
     private var header: some View {
         HStack {
             Text("额度与配额")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .tracking(-0.2)
                 .foregroundStyle(palette.ink)
                 .accessibilityAddTraits(.isHeader)
@@ -1026,17 +1108,19 @@ struct MinimalQuotaDetailSheet: View {
     ) -> some View {
         let clamped = CGFloat(max(0, min(1, fraction ?? 0)))
 
+        let layout = largeText ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
         return VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            layout {
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(palette.ink)
-                    .lineLimit(1)
+                    .lineLimit(largeText ? nil : 1)
 
-                Spacer(minLength: 8)
+                if !largeText { Spacer(minLength: 8) }
 
                 Text(percentText)
-                    .font(.system(size: 13, weight: .regular, design: .monospaced))
+                    .font(.system(.footnote, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(palette.secondary)
             }
@@ -1057,9 +1141,9 @@ struct MinimalQuotaDetailSheet: View {
 
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
-                    .font(.system(size: 11.5, weight: .regular))
+                    .font(.caption)
                     .foregroundStyle(palette.muted)
-                    .lineLimit(1)
+                    .lineLimit(largeText ? nil : 1)
             }
         }
         .accessibilityElement(children: .combine)
@@ -1077,6 +1161,9 @@ private struct DrawerRowButtonStyle: ButtonStyle {
         let highlighted = isActive || configuration.isPressed
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         configuration.label
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: 44)
             .background(highlighted ? fill : Color.clear, in: shape)
             .contentShape(shape)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)

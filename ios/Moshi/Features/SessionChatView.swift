@@ -34,9 +34,10 @@ struct SessionChatView: View {
     @State private var scrollHUD = ChatScrollHUDState()
     @State private var scrollCommand: ChatFeedScrollCommand?
     @State private var showAttachments = false
+    @State private var attachmentPicker: TerminalAttachmentView.Picker?
     @State private var talkBar = VoiceSettings.shared.preferences.talkBar
     @State private var openedFile: RemoteFilePreview.Request?
-    @State private var loadedPersistedDraft = false
+    @State private var draftScope: ConversationScope?
     @State private var continuousVoice = ContinuousVoiceController()
     @State private var contextAttachments: [ComposerContextAttachment] = []
     @State private var ownPendingAttachments: [SessionPendingAttachment] = []
@@ -53,6 +54,7 @@ struct SessionChatView: View {
     @State private var selectedProjectCommand: String?
     @State private var loadingThreadLinkID: String?
     @State private var openedInitialMessage = false
+    @State private var lookupFailed = false
     @State private var lastSpokenEntryID: String?
     @FocusState private var focused: Bool
     private var model: AgentSessionModel { agent ?? ownAgent }
@@ -62,12 +64,18 @@ struct SessionChatView: View {
     private var isQueueing: Bool {
         isConnectedTranscript && (["working", "waiting", "waiting_permission"].contains(model.transcriptState) || !queued.isEmpty)
     }
-    private var stashSessionKey: String {
-        let workspace = store.macClient?.credentials.pairingCacheKey ?? "local"
-        return "\(workspace):\(sessionID)"
-    }
+    private var conversationScope: ConversationScope? { model.scope(store: store, sessionID: sessionID) }
+    private var stashSessionKey: String { conversationScope?.storageKey ?? "unavailable" }
 
-    private var composerDraft: Binding<String> { draftBinding ?? $ownDraft }
+    private var composerDraft: Binding<String> {
+        if let draftBinding { return draftBinding }
+        let original = conversationScope
+        return Binding(get: { original == draftScope ? ownDraft : "" }, set: { value in
+            guard let original, original == conversationScope, original == draftScope else { return }
+            ownDraft = value
+            DraftPersistenceHelper.shared.save(value, for: .scoped(.chat, original))
+        })
+    }
     private var draft: String {
         get { composerDraft.wrappedValue }
         nonmutating set { composerDraft.wrappedValue = newValue }
@@ -173,9 +181,13 @@ struct SessionChatView: View {
                 )
             }
             SessionPendingAttachmentChips(attachments: attachmentBinding ?? $ownPendingAttachments)
+            if let scope = conversationScope, scope.isAgent {
+                LegacyDraftRecovery(keys: [.scoped(.chat, scope.session), .sessionChat(sessionID: sessionID)],
+                                    destination: .scoped(.chat, scope), text: composerDraft)
+            }
             ComposerContextChipsBar(
                 attachments: $contextAttachments,
-                sessionID: sessionID
+                scope: conversationScope
             ) { item in
                 Task { await retryQueuedAttachment(item) }
             }
@@ -194,7 +206,10 @@ struct SessionChatView: View {
                 onClearAll: { citationState.clear() }
             )
             PromptStashBar(sessionKey: stashSessionKey, draft: composerDraft)
-            if claude { tuiComposer } else { composer }
+            Group {
+                if claude { tuiComposer } else { composer }
+            }
+            .id(conversationScope)
         }
         .padding(.horizontal, 10)
         .padding(.top, 6)
@@ -208,27 +223,23 @@ struct SessionChatView: View {
     private var chatBodyWithScrollEvents: some View {
         messageScrollView
             .onChange(of: model.transcriptEntriesRevision) { _, _ in
-                openSearchMessageIfLoaded()
-                openExternalMessageIfLoaded()
-                if visible, VoiceSummarySpeaker.shared.autoSpeakEnabled,
+                if visible, !model.showingHistoryWindow, VoiceSummarySpeaker.shared.autoSpeakEnabled,
                    let latest = transcript.entries.last(where: { $0.kind == "assistant" && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
                    latest.id != lastSpokenEntryID {
                     lastSpokenEntryID = latest.id
                     VoiceSummarySpeaker.shared.speakSummary(of: latest.text)
                 }
             }
-            .onChange(of: model.beforeOffset) { _, _ in
-                openSearchMessageIfLoaded()
-                openExternalMessageIfLoaded()
+            .task(id: lookupRequest) {
+                if let request = lookupRequest { await locateMessage(request) }
             }
+            .safeAreaInset(edge: .top, spacing: 0) { historyStatus }
             .onChange(of: model.transcriptIdentity) { old, new in
                 if !old.isEmpty, old != new {
+                    cancelLookup()
                     scrollHUD.resetForScrollToBottom()
                     scrollToBottom(animated: false)
                 }
-            }
-            .onChange(of: externalMessageID?.wrappedValue, initial: true) { _, _ in
-                openExternalMessageIfLoaded()
             }
             .onChange(of: focused) { _, value in
                 if value {
@@ -241,11 +252,9 @@ struct SessionChatView: View {
                 if value {
                     NotificationDismissalLedger.shared.activeSessionID = sessionID
                     talkBar = VoiceSettings.shared.preferences.talkBar
-                    model.prewarmRecentMarkdown(dark: palette.dark)
-                    if scrollHUD.following { scrollToBottom(animated: false) }
+                    prewarmRecentRows()
+                    if scrollHUD.following && lookupRequest == nil { scrollToBottom(animated: false) }
                     model.wake()
-                    openSearchMessageIfLoaded()
-                    openExternalMessageIfLoaded()
                 } else {
                     if NotificationDismissalLedger.shared.activeSessionID == sessionID {
                         NotificationDismissalLedger.shared.activeSessionID = nil
@@ -267,192 +276,215 @@ struct SessionChatView: View {
             }
     }
 
-    var body: some View {
+    private var chatWithLifecycle: some View {
         chatBodyWithScrollEvents
-        .onAppear {
-            talkBar = VoiceSettings.shared.preferences.talkBar
-            model.prewarmRecentMarkdown(dark: palette.dark)
-            if visible {
-                NotificationDismissalLedger.shared.activeSessionID = sessionID
-                if scrollHUD.following { scrollToBottom(animated: false) }
-                openSearchMessageIfLoaded()
+            .onAppear {
+                talkBar = VoiceSettings.shared.preferences.talkBar
+                prewarmRecentRows()
+                if visible {
+                    NotificationDismissalLedger.shared.activeSessionID = sessionID
+                    if scrollHUD.following && lookupRequest == nil { scrollToBottom(animated: false) }
+                }
             }
-        }
-        .onChange(of: stashSessionKey) { _, _ in
-            citationState = CitationComposerState()
-        }
-        .onChange(of: palette.dark) { _, dark in
-            model.prewarmRecentMarkdown(dark: dark)
-        }
-        .onDisappear {
-            continuousVoice.stop()
-            if NotificationDismissalLedger.shared.activeSessionID == sessionID {
-                NotificationDismissalLedger.shared.activeSessionID = nil
+            .onChange(of: stashSessionKey) { _, _ in
+                citationState = CitationComposerState()
             }
-        }
-        .task(id: sessionID) {
-            guard !loadedPersistedDraft, draft.isEmpty else { return }
-            loadedPersistedDraft = true
-            if let saved = await DraftPersistenceHelper.shared.load(for: .sessionChat(sessionID: sessionID)),
-               draft.isEmpty {
+            .onChange(of: palette.dark) { _, _ in prewarmRecentRows() }
+            .onChange(of: claude) { _, _ in prewarmRecentRows() }
+            .onDisappear {
+                model.closeHistoryWindow()
+                continuousVoice.stop()
+                if NotificationDismissalLedger.shared.activeSessionID == sessionID {
+                    NotificationDismissalLedger.shared.activeSessionID = nil
+                }
+            }
+            .task(id: conversationScope) {
+                let scope = conversationScope
+                if draftScope != scope {
+                    continuousVoice.stop()
+                    contextAttachments = []
+                    ownPendingAttachments = []
+                    ownDraft = ""
+                    showAttachments = false
+                    draftScope = scope
+                }
+                guard let scope, scope.isAgent, draft.isEmpty,
+                      let saved = await DraftPersistenceHelper.shared.load(for: .scoped(.chat, scope)),
+                      !Task.isCancelled, conversationScope == scope, draft.isEmpty else { return }
                 draft = saved
             }
-        }
-        .onChange(of: draft) { _, newValue in
-            DraftPersistenceHelper.shared.save(newValue, for: .sessionChat(sessionID: sessionID))
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active { DraftPersistenceHelper.shared.flush() }
-            if phase == .background { continuousVoice.stop() }
-        }
-        .task(id: visible ? continuousVoiceToggleSignal : nil) {
-            guard !Task.isCancelled, visible, let handledContinuousVoiceSignal,
-                  continuousVoiceToggleSignal != handledContinuousVoiceSignal.wrappedValue else { return }
-            handledContinuousVoiceSignal.wrappedValue = continuousVoiceToggleSignal
-            toggleContinuousVoice()
-        }
-        .onChange(of: talkBar) { _, talk in
-            if visible { focused = !talk }
-        }
-        .foregroundStyle(claude ? palette.terminalText : palette.ink).background(claude ? palette.terminalBackground : palette.background)
-        .navigationTitle(embedded ? "" : store.session(sessionID)?.name ?? "会话聊天").navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            // Embedded, the terminal screen owns the header and the polling.
-            if !embedded {
-                ToolbarItem(placement: .topBarLeading) { Button("终端", systemImage: "terminal", action: returnToTerminal) }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Menu("工作流", systemImage: "bolt.badge.clock") {
-                        if onRunProjectScript != nil {
-                            Button("工作流与项目脚本") { showProjectScriptsSheet = true }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active { DraftPersistenceHelper.shared.flush() }
+                if phase == .background { continuousVoice.stop() }
+            }
+            .task(id: visible ? continuousVoiceToggleSignal : nil) {
+                guard !Task.isCancelled, visible, let handledContinuousVoiceSignal,
+                      continuousVoiceToggleSignal != handledContinuousVoiceSignal.wrappedValue else { return }
+                handledContinuousVoiceSignal.wrappedValue = continuousVoiceToggleSignal
+                toggleContinuousVoice()
+            }
+            .onChange(of: talkBar) { _, talk in
+                if visible { focused = !talk }
+            }
+    }
+
+    private var chatWithToolbar: some View {
+        chatWithLifecycle
+            .foregroundStyle(claude ? palette.terminalText : palette.ink).background(claude ? palette.terminalBackground : palette.background)
+            .navigationTitle(embedded ? "" : store.session(sessionID)?.name ?? "会话聊天").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                // Embedded, the terminal screen owns the header and the polling.
+                if !embedded {
+                    ToolbarItem(placement: .topBarLeading) { Button("终端", systemImage: "terminal", action: returnToTerminal) }
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Menu("工作流", systemImage: "bolt.badge.clock") {
+                            if onRunProjectScript != nil {
+                                Button("工作流与项目脚本") { showProjectScriptsSheet = true }
+                            }
+                            if SessionHandoffClient.supportsHandoff(store) {
+                                Button("压缩交接新会话") { showHandoffSheet = true }
+                            }
                         }
-                        if SessionHandoffClient.supportsHandoff(store) {
-                            Button("压缩交接新会话") { showHandoffSheet = true }
+                        .disabled(store.session(sessionID) == nil || (onRunProjectScript == nil && !SessionHandoffClient.supportsHandoff(store)))
+                        if SessionCheckpointClient.isSupported(store) {
+                            Button("快照与回滚", systemImage: "clock.arrow.circlepath") { showCheckpoints = true }
                         }
-                    }
-                    .disabled(store.session(sessionID) == nil || (onRunProjectScript == nil && !SessionHandoffClient.supportsHandoff(store)))
-                    if SessionCheckpointClient.isSupported(store) {
-                        Button("快照与回滚", systemImage: "clock.arrow.circlepath") { showCheckpoints = true }
-                    }
-                    if store.isRemote {
-                        Button("访客分享链接", systemImage: "person.2.badge.plus") {
-                            guestLinksStore.configure(threadId: sessionID, macClient: store.macClient)
-                            showGuestShareSheet = true
+                        if store.isRemote {
+                            Button("访客分享链接", systemImage: "person.2.badge.plus") {
+                                guestLinksStore.configure(threadId: sessionID, macClient: store.macClient)
+                                showGuestShareSheet = true
+                            }
+                            .accessibilityIdentifier("sessionChat.guestShare")
                         }
-                        .accessibilityIdentifier("sessionChat.guestShare")
+                        Button("会话时间线", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90") { showTimelineSheet = true }
+                        Button("刷新", systemImage: "arrow.clockwise") { model.refresh += 1 }
                     }
-                    Button("会话时间线", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90") { showTimelineSheet = true }
-                    Button("刷新", systemImage: "arrow.clockwise") { model.refresh += 1 }
                 }
             }
-        }
-        .sheet(isPresented: $showAttachments) {
-            NavigationStack {
-                TerminalAttachmentView(sessionID: sessionID) { attachment in
-                    pendingAttachments.append(attachment)
-                    showAttachments = false
-                    if visible && !talkBar { focused = true }
+    }
+
+    private var chatWithAttachments: some View {
+        chatWithToolbar
+            .sheet(isPresented: $showAttachments) {
+                NavigationStack {
+                    TerminalAttachmentView(sessionID: sessionID, scope: conversationScope, isCurrent: { $0 == conversationScope }, initialPicker: attachmentPicker) { attachment in
+                        pendingAttachments.append(attachment)
+                        showAttachments = false
+                        if visible && !talkBar { focused = true }
+                    }
                 }
             }
-        }
-        .sheet(item: $openedFile) { RemoteFilePreview(file: $0) }
-        .sheet(isPresented: $showSnippetManager) {
-            PromptSnippetManagerSheet()
-                .environment(\.moshiPalette, palette)
-                .tint(palette.link)
-        }
-        .sheet(isPresented: $showTimelineSheet) {
-            SessionTimelineSheet(
-                transcript: transcript,
-                hostID: store.session(sessionID)?.hostID ?? "local",
-                sessionDirectory: store.session(sessionID)?.directory ?? "",
-                onJumpToMessage: { messageID in
-                    scrollHUD.following = false
-                    scrollToTarget(id: messageID)
-                },
-                onOpenFile: { resolvedPath in
-                    openFile(resolvedPath)
-                }
-            )
-            .environment(\.moshiPalette, palette)
-            .tint(palette.link)
-        }
-        .sheet(isPresented: $showCheckpoints) {
-            if let session = store.session(sessionID) {
-                SessionCheckpointSheet(sessionID: session.id, hostID: session.hostID, directory: session.directory)
+            .sheet(item: $openedFile) { RemoteFilePreview(file: $0) }
+            .sheet(isPresented: $showSnippetManager) {
+                PromptSnippetManagerSheet()
                     .environment(\.moshiPalette, palette)
                     .tint(palette.link)
             }
-        }
-        .sheet(isPresented: $showHandoffSheet) {
-            SessionHandoffSheet(sessionID: sessionID, onOpenThread: onOpenLaunchedThread)
-            .environment(\.moshiPalette, palette)
-            .tint(palette.link)
-        }
-        .sheet(isPresented: $showGuestShareSheet) {
-            GuestShareSheet(
-                store: guestLinksStore,
-                threadTitle: store.session(sessionID)?.name ?? "会话"
-            )
-            .environment(\.moshiPalette, palette)
-            .tint(palette.link)
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showProjectScriptsSheet, onDismiss: {
-            if let command = selectedProjectCommand {
-                selectedProjectCommand = nil
-                onRunProjectScript?(command)
-            }
-        }) {
-            if let session = store.session(sessionID) {
-                ProjectScriptsSheet(
-                    hostID: session.hostID,
-                    directory: session.directory,
-                    sessionName: session.name,
-                    lastError: model.error ?? "",
-                    onRunInTerminal: { selectedProjectCommand = $0 },
-                    onInsertPrompt: { prompt in
-                        draft += draft.isEmpty ? prompt : "\n\n" + prompt
-                        focusDraft()
+            .sheet(isPresented: $showTimelineSheet) {
+                SessionTimelineSheet(
+                    transcript: transcript,
+                    hostID: store.session(sessionID)?.hostID ?? "local",
+                    sessionDirectory: store.session(sessionID)?.directory ?? "",
+                    onJumpToMessage: { messageID in
+                        model.closeHistoryWindow()
+                        scrollHUD.following = false
+                        scrollToTarget(id: messageID)
+                    },
+                    onOpenFile: { resolvedPath in
+                        openFile(resolvedPath)
                     }
                 )
                 .environment(\.moshiPalette, palette)
                 .tint(palette.link)
             }
-        }
-        .chatLinkPreviews(hostID: store.session(sessionID)?.hostID, workingDirectory: store.session(sessionID)?.directory)
-        .task(id: "\(stashSessionKey)-\(store.connectionGeneration)-\(scenePhase)-\(agent == nil ? model.refresh : -1)") {
-            guard agent == nil, scenePhase == .active else { return }
-            await model.run(store: store, sessionID: sessionID) { true }
-        }
-        .task(id: "\(sessionID)-\(visible)-\(scenePhase == .active)-\(store.connectionGeneration)") {
-            guestLinksStore.configure(threadId: sessionID, macClient: store.macClient)
-            guard visible, scenePhase == .active, store.isRemote, store.macClient != nil else { return }
-            while !Task.isCancelled {
-                await guestLinksStore.refresh(silent: true)
-                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+    }
+
+    private var chatWithWorkflowSheets: some View {
+        chatWithAttachments
+            .sheet(isPresented: $showCheckpoints) {
+                if let session = store.session(sessionID) {
+                    SessionCheckpointSheet(sessionID: session.id, hostID: session.hostID, directory: session.directory)
+                        .environment(\.moshiPalette, palette)
+                        .tint(palette.link)
+                }
             }
-        }
+            .sheet(isPresented: $showHandoffSheet) {
+                SessionHandoffSheet(sessionID: sessionID, onOpenThread: onOpenLaunchedThread)
+                .environment(\.moshiPalette, palette)
+                .tint(palette.link)
+            }
+            .sheet(isPresented: $showGuestShareSheet) {
+                GuestShareSheet(
+                    store: guestLinksStore,
+                    threadTitle: store.session(sessionID)?.name ?? "会话"
+                )
+                .environment(\.moshiPalette, palette)
+                .tint(palette.link)
+                .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: $showProjectScriptsSheet, onDismiss: {
+                if let command = selectedProjectCommand {
+                    selectedProjectCommand = nil
+                    onRunProjectScript?(command)
+                }
+            }) {
+                if let session = store.session(sessionID) {
+                    ProjectScriptsSheet(
+                        hostID: session.hostID,
+                        directory: session.directory,
+                        sessionName: session.name,
+                        lastError: model.error ?? "",
+                        onRunInTerminal: { selectedProjectCommand = $0 },
+                        onInsertPrompt: { prompt in
+                            draft += draft.isEmpty ? prompt : "\n\n" + prompt
+                            focusDraft()
+                        }
+                    )
+                    .environment(\.moshiPalette, palette)
+                    .tint(palette.link)
+                }
+            }
+    }
+
+    var body: some View {
+        chatWithWorkflowSheets
+            .chatLinkPreviews(hostID: store.session(sessionID)?.hostID, workingDirectory: store.session(sessionID)?.directory)
+            .task(id: "\(stashSessionKey)-\(store.connectionGeneration)-\(scenePhase)-\(agent == nil ? model.refresh : -1)") {
+                guard agent == nil, scenePhase == .active else { return }
+                await model.run(store: store, sessionID: sessionID) { true }
+            }
+            .task(id: "\(sessionID)-\(visible)-\(scenePhase == .active)-\(store.connectionGeneration)") {
+                guestLinksStore.configure(threadId: sessionID, macClient: store.macClient)
+                guard visible, scenePhase == .active, store.isRemote, store.macClient != nil else { return }
+                while !Task.isCancelled {
+                    await guestLinksStore.refresh(silent: true)
+                    do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                }
+            }
     }
 
     private func approveAndSendGuestMessage(_ message: PendingGuestMessage) {
         let connection = store.connectionGeneration
+        guard let scope = conversationScope, scope.isAgent else { return }
         Task {
             guard let approved = await guestLinksStore.approveMessage(id: message.id) else {
                 MoshiHaptics.play(.errorOrAbort)
                 return
             }
-            guard connection == store.connectionGeneration, approved.threadId == sessionID else { return }
+            guard connection == store.connectionGeneration, approved.threadId == sessionID,
+                  conversationScope == scope, approved.transcriptIdentity == nil || approved.transcriptIdentity == scope.transcriptIdentity
+            else { return }
             let composed = GuestLinkFormatting.formatApprovedPrompt(for: approved)
             let identity = approved.transcriptIdentity
             if (identity != nil || isQueueing), model.canQueue(store: store) {
-                updateQueue { $0.enqueue(composed, transcriptIdentity: identity) }
+                updateQueue { $0.enqueue(composed, in: scope) }
                 model.wake()
                 MoshiHaptics.play(.send)
                 scrollHUD.following = true
             } else if await model.send(composed, store: store, sessionID: sessionID, transcriptIdentity: identity) {
                 MoshiHaptics.play(.send)
                 scrollHUD.following = true
-            } else if connection == store.connectionGeneration {
+            } else if connection == store.connectionGeneration, scope == conversationScope {
                 draft = draft.isEmpty ? composed : draft + "\n\n" + composed
                 MoshiHaptics.play(.errorOrAbort)
             }
@@ -534,11 +566,24 @@ struct SessionChatView: View {
         VoiceSettings.shared.preferences.afterRelease.title(terminal: false)
     }
 
-    private func voiceFinished(_ text: String, _ zone: VoiceZone) {
-        draft = SegmentedTranscript.join(draft, text)
-        guard zone == .send, VoiceSettings.shared.preferences.afterRelease == .send else { return }
-        let queueing = isQueueing
-        if !sendDisabled(queueing: queueing) { submit(queueing: queueing) }
+    // Recognition can finish after the pane has switched to another Agent.
+    private var voiceFinished: (String, VoiceZone) -> Void {
+        let scope = conversationScope
+        let connection = store.connectionGeneration
+        return { text, zone in
+            guard let scope, scope == conversationScope, scope == draftScope,
+                  connection == store.connectionGeneration else { return }
+            draft = SegmentedTranscript.join(draft, text)
+            guard zone == .send, VoiceSettings.shared.preferences.afterRelease == .send else { return }
+            let queueing = isQueueing
+            if !sendDisabled(queueing: queueing) { submit(queueing: queueing) }
+        }
+    }
+
+    private func switchToTalkBar() {
+        focused = false
+        talkBar = true
+        VoiceSettings.shared.preferences.talkBar = true
     }
 
     private func focusDraft() {
@@ -624,10 +669,11 @@ struct SessionChatView: View {
                             focusDraft()
                         } label: {
                             Image(systemName: "keyboard")
-                                .font(.system(size: 16, weight: .medium))
+                                .font(.callout.weight(.medium))
                                 .foregroundStyle(palette.ink)
                                 .frame(width: 38, height: 38)
                                 .background(palette.fill, in: Circle())
+                                .controlHitTarget()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("切换到键盘")
@@ -646,14 +692,14 @@ struct SessionChatView: View {
 
                         if !draft.isEmpty, canSend, !(model.sending || simulator?.isSubmitting == true) {
                             Button {
-                                Haptics.tap()
                                 submit(queueing: queueing)
                             } label: {
                                 Image(systemName: "arrow.up")
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(palette.invertedFg)
                                     .frame(width: 38, height: 38)
                                     .background(palette.invertedBg, in: Circle())
+                                    .controlHitTarget()
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(queueing ? "本轮结束后发送" : "发送")
@@ -671,7 +717,9 @@ struct SessionChatView: View {
                     selectedModelID: modelSelection,
                     effort: effortSelection,
                     permissionLabel: prefs.permission,
-                    hasAttachments: !contextAttachments.isEmpty || !pendingAttachments.isEmpty,
+                    hasAttachments: !pendingAttachments.isEmpty || !contextAttachments.isEmpty
+                        || !citationState.citations.isEmpty || simulator?.queuedAnnotations.isEmpty == false,
+                    playsSendHaptic: false,
                     canSend: canSend,
                     isSendingOrRunning: model.sending || simulator?.isSubmitting == true,
                     onStop: interrupt,
@@ -680,21 +728,12 @@ struct SessionChatView: View {
                         releaseTitle: { voiceReleaseTitle },
                         context: { voiceContext },
                         onFinished: voiceFinished,
-                        onSwitchToTalkBar: {
-                            focused = false
-                            talkBar = true
-                            VoiceSettings.shared.preferences.talkBar = true
-                        }
+                        onSwitchToTalkBar: switchToTalkBar
                     ),
                     callbacks: MinimalCapsuleComposerCallbacks(
-                        onCamera: store.capabilities.contains("mobile:session-upload-directory") ? { focused = false; showAttachments = true } : nil,
-                        onPhotos: store.capabilities.contains("mobile:session-upload-directory") ? { focused = false; showAttachments = true } : nil,
-                        onFiles: store.capabilities.contains("mobile:session-upload-directory") ? { focused = false; showAttachments = true } : nil,
-                        onVoice: {
-                            focused = false
-                            talkBar = true
-                            VoiceSettings.shared.preferences.talkBar = true
-                        },
+                        onPhotos: canUpload ? { openAttachments(.photos) } : nil,
+                        onFiles: canUpload ? { openAttachments(.files) } : nil,
+                        onVoice: switchToTalkBar,
                         onPermission: {
                             draft = "/status"
                             focusDraft()
@@ -726,7 +765,11 @@ struct SessionChatView: View {
             continuousVoice.stop()
         } else {
             focused = false
+            let scope = conversationScope
+            let connection = store.connectionGeneration
             continuousVoice.start(contextualStrings: voiceContext.names) { spoken in
+                guard let scope, scope == conversationScope, scope == draftScope,
+                      connection == store.connectionGeneration else { return }
                 draft = SegmentedTranscript.join(draft, spoken)
                 if !sendDisabled(queueing: isQueueing) {
                     submit(queueing: isQueueing)
@@ -753,8 +796,8 @@ struct SessionChatView: View {
             HStack(spacing: 5) {
                 Circle().fill(stateColor).frame(width: 6, height: 6)
                 Text(shortModelLabel.isEmpty ? stateLabel : shortModelLabel)
-                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(palette.ink).lineLimit(1)
-            }.frame(minHeight: 34).contentShape(Rectangle())
+                    .font(.footnote.weight(.semibold)).foregroundStyle(palette.ink).lineLimit(2)
+            }.frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel(detail).accessibilityIdentifier("sessionChat.model")
     }
 
@@ -772,7 +815,7 @@ struct SessionChatView: View {
                     Text(">").foregroundStyle(c.secondary).padding(.bottom, 6)
                 }
                 if store.capabilities.contains("mobile:session-upload-directory") {
-                    Button { focused = false; showAttachments = true } label: { Text("[+]").foregroundStyle(c.blue) }
+                    Button { openAttachments(nil) } label: { Text("[+]").foregroundStyle(c.blue).frame(width: 44, height: 44).contentShape(Rectangle()) }
                         .buttonStyle(.plain).padding(.bottom, 6).accessibilityLabel("添加文件或照片")
                 }
                 if talkBar {
@@ -783,7 +826,7 @@ struct SessionChatView: View {
                         .accessibilityIdentifier("sessionChat.draft")
                 }
                 ComposerVoiceModeButton(
-                    talk: $talkBar, tint: c.secondary, size: 30,
+                    talk: $talkBar, tint: c.secondary, size: 44,
                     continuousVoiceActive: continuousVoice.isActive,
                     onToggleContinuousVoice: toggleContinuousVoice
                 )
@@ -796,12 +839,12 @@ struct SessionChatView: View {
                             } else {
                                 Text("⏎").fontWeight(.bold)
                             }
-                        }.foregroundStyle(disabled ? c.rule : c.orange).frame(minWidth: 28, minHeight: 32)
+                        }.foregroundStyle(disabled ? c.rule : c.orange).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(disabled)
                         .accessibilityLabel(queueing ? "本轮结束后发送" : "发送").accessibilityIdentifier(queueing ? "sessionChat.queue" : "sessionChat.send")
                         .keyboardShortcut(.return, modifiers: .command)
                 } else if !talkBar {
-                    HoldToTalkCircleButton(background: c.orange, foreground: palette.terminalBackground, size: 28,
+                    HoldToTalkCircleButton(background: c.orange, foreground: palette.terminalBackground, size: 44,
                                            releaseTitle: voiceReleaseTitle, context: { voiceContext }, finished: voiceFinished)
                         .padding(.bottom, 2)
                 }
@@ -812,7 +855,7 @@ struct SessionChatView: View {
                 if queueing { Text("(发送的消息会在本轮结束后送达)").foregroundStyle(c.secondary) }
                 Spacer(minLength: 4)
                 if !modelName.isEmpty { Text(modelName).foregroundStyle(c.secondary) }
-            }.font(.system(size: 10.5, design: .monospaced)).lineLimit(1)
+            }.font(.caption2.monospaced()).lineLimit(2)
         }.font(TUIColors.font)
     }
 
@@ -836,6 +879,7 @@ struct SessionChatView: View {
 
     private func attachThreadReference(_ picked: TerminalSession) async {
         guard loadingThreadLinkID == nil else { return }
+        let scope = conversationScope
         draft = ThreadLinkHelper.removeTrailingThreadToken(from: draft)
         let attachmentID = "thread:\(picked.id)"
         guard !contextAttachments.contains(where: { $0.id == attachmentID }) else { return }
@@ -857,6 +901,7 @@ struct SessionChatView: View {
                 path: picked.directory
             )
         }
+        guard scope == conversationScope else { return }
         contextAttachments.append(chip)
         focusDraft()
     }
@@ -892,26 +937,30 @@ struct SessionChatView: View {
         clipboardOffer = ClipboardContextDetector.makeAttachment(from: clip)
     }
 
+    private var canUpload: Bool {
+        conversationScope != nil && store.capabilities.contains("mobile:session-upload-directory")
+    }
+
+    private func openAttachments(_ picker: TerminalAttachmentView.Picker?) {
+        focused = false
+        attachmentPicker = picker
+        showAttachments = true
+    }
+
     private func retryQueuedAttachment(_ item: QueuedAttachmentItem) async {
-        await AttachmentUploadQueue.shared.retry(id: item.id) { queued, data in
-            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(queued.fileName)
-            try data.write(to: temp, options: .atomic)
-            defer { try? FileManager.default.removeItem(at: temp) }
-            let remotePath = try await store.uploadToSessionHost(temp, sessionID: sessionID)
-            await MainActor.run {
-                let chip = ComposerContextAttachment(
-                    kind: .file,
-                    title: queued.fileName,
-                    content: remotePath,
-                    path: remotePath
-                )
-                contextAttachments.append(chip)
-            }
+        guard let scope = item.scope, scope == conversationScope else { return }
+        let connection = store.connectionGeneration
+        func current() -> Bool { connection == store.connectionGeneration && conversationScope == scope }
+        await AttachmentUploadQueue.shared.retry(id: item.id, in: scope, isCurrent: current) { queued, file in
+            let remotePath = try await store.uploadQueuedFile(file, item: queued, scope: scope, isCurrent: current)
+            guard current(), AttachmentUploadQueue.shared.items.contains(where: { $0.id == queued.id }) else { throw CancellationError() }
+            contextAttachments.append(ComposerContextAttachment(kind: .file, title: queued.fileName,
+                                                                 content: remotePath, path: remotePath))
         }
     }
 
     private func sendDisabled(queueing: Bool) -> Bool {
-        guard isConnectedTranscript, loadingThreadLinkID == nil else { return true }
+        guard isConnectedTranscript, !model.showingCachedPreview, draftScope == conversationScope, loadingThreadLinkID == nil else { return true }
         if let simulator {
             return !simulator.canSubmit(draft, hasAttachments: !contextAttachments.isEmpty || !pendingAttachments.isEmpty,
                                         agent: model, store: store, sessionID: sessionID)
@@ -929,6 +978,7 @@ struct SessionChatView: View {
                 }
             }.frame(width: 34, height: 34).foregroundStyle(palette.onAccent)
                 .background(disabled ? palette.disabled : palette.accent, in: Circle())
+                .frame(width: 44, height: 44).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(disabled)
             .accessibilityLabel(queueing ? "本轮结束后发送" : "发送")
             .accessibilityIdentifier(queueing ? "sessionChat.queue" : "sessionChat.send")
@@ -970,6 +1020,7 @@ struct SessionChatView: View {
     }
 
     private func submit(queueing: Bool) {
+        guard let scope = conversationScope, scope.isAgent, draftScope == scope else { return }
         let originalDraft = draft
         let origin = stashSessionKey
         let connection = store.connectionGeneration
@@ -996,17 +1047,19 @@ struct SessionChatView: View {
 
         if let simulator {
             Task {
+                guard connection == store.connectionGeneration, conversationScope == scope else { return }
                 if await simulator.submit(message: composed, agent: model, store: store, sessionID: sessionID) {
                     didSend()
                 }
             }
         } else if queueing {
             guard !composed.isEmpty, model.canQueue(store: store) else { return }
-            updateQueue { $0.enqueue(composed) }
+            updateQueue { $0.enqueue(composed, in: scope) }
             didSend()
         } else {
             Task {
-                if await model.send(composed, store: store, sessionID: sessionID) {
+                guard connection == store.connectionGeneration, conversationScope == scope else { return }
+                if await model.send(composed, store: store, sessionID: sessionID, transcriptIdentity: scope.transcriptIdentity) {
                     didSend()
                 } else {
                     MoshiHaptics.play(.errorOrAbort)
@@ -1042,7 +1095,7 @@ struct SessionChatView: View {
                     // The message being sent cannot be taken back: it may already have reached the Agent.
                     if message.id == model.inFlightID { ProgressView().frame(width: 32, height: 32).accessibilityLabel("正在发送") } else {
                     Menu {
-                        if message.failure != nil { Button("重试", systemImage: "arrow.clockwise") { updateQueue { $0.retry(message.id) } } }
+                        if message.failure != nil, let scope = conversationScope, message.matches(scope) { Button("重试", systemImage: "arrow.clockwise") { updateQueue { $0.retry(message.id) } } }
                         Button("插队纠偏 (Steer)", systemImage: "arrow.up.to.line") {
                             updateQueue { $0.markSteer(id: message.id, inFlightID: model.inFlightID) }
                             Haptics.select()
@@ -1072,31 +1125,96 @@ struct SessionChatView: View {
         return model.cachedChoicePrompt
     }
 
+    private func prewarmRecentRows() {
+        let mode: ChatMarkdownCache.PrewarmMode = claude ? .markdownOnly : .nativeProseLayout
+        model.viewport?.mode = mode
+        model.prewarmRecentMarkdown(dark: claude ? palette.terminalDark : palette.dark, mode: mode)
+    }
+
     private func scrollToBottom(animated: Bool) {
+        model.closeHistoryWindow()
         model.readingHistory = false
         scrollCommand = .bottom(animated: animated)
     }
 
-    private func openSearchMessageIfLoaded() {
-        guard visible, !openedInitialMessage, let initialMessageID else { return }
-        guard model.cachedBlockIndexByID[initialMessageID] != nil else {
-            if model.historyError == nil { model.requestOlder() }
-            return
-        }
-        openedInitialMessage = true
-        scrollHUD.following = false
-        scrollToTarget(id: initialMessageID)
+    private struct LookupRequest: Equatable {
+        let id: String
+        let identity: String
+        let connection: UUID
+        let external: Bool
     }
 
-    private func openExternalMessageIfLoaded() {
-        guard visible, let externalMessageID, let id = externalMessageID.wrappedValue else { return }
-        guard model.cachedBlockIndexByID[id] != nil else {
-            if model.historyError == nil { model.requestOlder() }
+    private var lookupRequest: LookupRequest? {
+        let external = externalMessageID?.wrappedValue
+        guard visible, let id = external ?? (openedInitialMessage ? nil : initialMessageID),
+              model.canLocateMessage || model.transcriptUnavailable || model.error != nil else { return nil }
+        return LookupRequest(id: id, identity: model.transcriptIdentity,
+                             connection: store.connectionGeneration, external: external != nil)
+    }
+
+    private func locateMessage(_ request: LookupRequest) async {
+        lookupFailed = false
+        let host = store.session(sessionID)?.hostID
+        let cursor = model.transcript.cursor
+        let found: Bool
+        do {
+            found = try await model.locateMessage(request.id) { offset in
+                guard let host, store.session(sessionID)?.hostID == host,
+                      store.connectionGeneration == request.connection,
+                      model.transcriptIdentity == request.identity else { throw CancellationError() }
+                let page = try await store.command("mobile:session-chat", input: [
+                    "hostId": .string(host), "sessionId": .string(sessionID), "cursor": .string(cursor),
+                    "identity": .string(request.identity), "beforeOffset": .number(Double(offset))
+                ])
+                guard request == lookupRequest, store.session(sessionID)?.hostID == host else { throw CancellationError() }
+                return page
+            }
+        } catch is CancellationError {
             return
+        } catch {
+            found = false
         }
-        externalMessageID.wrappedValue = nil
-        scrollHUD.following = false
-        scrollToTarget(id: id)
+        guard !Task.isCancelled, request == lookupRequest else { return }
+        openedInitialMessage = true
+        if request.external { externalMessageID?.wrappedValue = nil }
+        if found {
+            scrollHUD.following = false
+            scrollToTarget(id: request.id)
+        } else {
+            lookupFailed = true
+        }
+    }
+
+    private func cancelLookup() {
+        lookupFailed = false
+        openedInitialMessage = true
+        externalMessageID?.wrappedValue = nil
+    }
+
+    @ViewBuilder private var historyStatus: some View {
+        if lookupFailed || model.showingHistoryWindow || model.searchingHistory {
+            HStack {
+                if model.searchingHistory {
+                    ProgressView().controlSize(.small)
+                    Text("正在查找历史消息")
+                    Button("取消", action: cancelLookup)
+                } else if lookupFailed {
+                    Text("历史消息暂不可用")
+                    Button("关闭") { lookupFailed = false }
+                } else {
+                    Text("正在查看历史片段")
+                    Button("回到最新") {
+                        scrollHUD.resetForScrollToBottom()
+                        scrollToBottom(animated: false)
+                    }
+                }
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(.regularMaterial, in: .rect(cornerRadius: 16))
+            .accessibilityIdentifier("sessionChat.historyStatus")
+        }
     }
 
     private func scrollToTarget(id targetID: String) {

@@ -34,6 +34,36 @@ import XCTest
         XCTAssertEqual(request()["cursor"].string, "next")
     }
 
+    func testForwardPagesEditOnlyTheAffectedRunAndExtendTheTail() async throws {
+        let model = AgentSessionModel()
+        func apply(_ events: [JSONValue]) async throws {
+            try await model.applyTranscriptPage(["available": true, "identity": "log", "cursor": "live",
+                                                 "events": .array(events)])
+        }
+        try await apply([["id": "q", "kind": "user"], ["id": "t", "kind": "tool", "callID": "a"],
+                         ["id": "reply", "kind": "assistant"], ["id": "last", "kind": "tool", "callID": "b"]])
+        try await apply([["id": "result", "kind": "result", "callID": "a", "text": "first"],
+                         ["id": "more", "kind": "tool", "callID": "c"], ["id": "next", "kind": "user"]])
+        XCTAssertEqual(model.appendedBlockStart, 4)
+        XCTAssertEqual(model.changedBlockIndices, [1, 3])
+        XCTAssertEqual(model.cachedBlocks.map(\.id), ["q", "tools-t", "reply", "tools-last", "next"])
+        XCTAssertEqual(model.cachedJumpAnchors.map(\.index), [0, 5])
+        XCTAssertEqual(model.cachedAnchorInsertionIndexByBlockID["next"], 1)
+        XCTAssertEqual(model.cachedBlockIndexByID["more"], 3)
+        guard case let .tools(first) = model.cachedBlocks[1] else { return XCTFail("missing group") }
+        XCTAssertEqual(first.first?.result, "first")
+        try await apply([["id": "r", "kind": "result", "callID": "c", "text": "complete"]])
+        XCTAssertEqual(model.changedBlockIndices, [3])
+        XCTAssertEqual(model.appendedBlockStart, 5)
+        let revision = model.transcriptEntriesRevision
+        try await apply([["id": "r", "kind": "result", "callID": "c", "text": "complete"]])
+        XCTAssertEqual(model.transcriptEntriesRevision, revision)
+        try await apply([["id": "p", "kind": "tool", "name": "TodoWrite",
+                          "text": #"{"todos":[{"content":"Inspect","status":"in_progress"}]}"#]])
+        XCTAssertNil(model.appendedBlockStart)
+        XCTAssertEqual(model.cachedBlocks.last?.id, "p")
+    }
+
     func testLegacyCatchupPublishesOnlyTheLastPageAndWarmTailSupersedesPreview() async throws {
         let model = AgentSessionModel()
         try await model.applyTranscriptPage(["available": true, "identity": "log", "cursor": "one", "hasMore": true,
@@ -181,5 +211,92 @@ import XCTest
         XCTAssertEqual(try y(181), oldY, accuracy: 1)
         XCTAssertTrue(view.cellForItem(at: .init(item: 181, section: 0)) === visible)
         XCTAssertGreaterThan(bottomDistance(), 1000)
+    }
+}
+
+extension W02SessionChatOptTests {
+    func testHistoryLookupStopsOnRepeatedCursorTwoEmptyPagesAndPageLimit() async throws {
+        let model = AgentSessionModel()
+        try await model.applyTranscriptPage(page(["current"]))
+        var offsets: [Int] = []
+        let stalled = try await model.locateMessage("missing") { offset in
+            offsets.append(offset)
+            return self.page([], mode: "older", before: offset)
+        }
+        XCTAssertFalse(stalled)
+        XCTAssertEqual(offsets, [40])
+        offsets.removeAll()
+        let empty = try await model.locateMessage("missing") { offset in
+            offsets.append(offset)
+            return self.page(["current"], mode: "older", before: offset - 1)
+        }
+        XCTAssertFalse(empty)
+        XCTAssertEqual(offsets, [40, 39])
+        offsets.removeAll()
+        let limited = try await HistorySearchOperation(targetID: "missing", maxPages: 3).find(in: model.transcript) { offset in
+            offsets.append(offset)
+            return self.page([String(offset)], mode: "older", before: offset - 1)
+        }
+        XCTAssertNil(limited)
+        XCTAssertEqual(offsets, [40, 39, 38])
+        XCTAssertFalse(model.showingHistoryWindow)
+        XCTAssertFalse(model.searchingHistory)
+        XCTAssertEqual(model.beforeOffset, 40)
+    }
+
+    func testHistoryLookupSurvivesLiveTrimAndReturnsToNewestCursor() async throws {
+        let model = AgentSessionModel()
+        try await model.applyTranscriptPage(page(["current"], before: 10_000))
+        var offsets: [Int] = []
+        let found = try await model.locateMessage("wanted") { offset in
+            offsets.append(offset)
+            if offsets.count == 9 { return self.page(["wanted"], mode: "older", before: 1_000) }
+            let ids = ((offset - 1_000)..<offset).map { String($0) }
+            return self.page(ids, mode: "older", before: offset - 1_000)
+        }
+        XCTAssertTrue(found)
+        XCTAssertEqual(offsets.count, 9)
+        XCTAssertEqual(Set(offsets).count, 9)
+        XCTAssertLessThanOrEqual(model.cachedBlocks.count, 2_000)
+        XCTAssertTrue(model.showingHistoryWindow)
+        XCTAssertEqual(model.beforeOffset, 1_000)
+        try await model.applyTranscriptPage(page(["next"], mode: "forward", cursor: "new"))
+        XCTAssertNotNil(model.cachedBlockIndexByID["wanted"])
+        XCTAssertNil(model.cachedBlockIndexByID["next"])
+        model.requestOlder()
+        XCTAssertEqual(model.transcriptRequest(hostID: "m", sessionID: "s")["beforeOffset"].number, 1_000)
+        try await model.applyTranscriptPage(page(["earlier"], mode: "older", before: 0))
+        XCTAssertNotNil(model.cachedBlockIndexByID["earlier"])
+        model.closeHistoryWindow()
+        XCTAssertEqual(model.cachedBlocks.map(\.id), ["current", "next"])
+        XCTAssertEqual(model.transcript.cursor, "new")
+        XCTAssertEqual(model.beforeOffset, 10_000)
+    }
+
+    func testRotatedHistoryReadCannotPublishIntoReplacementSession() async throws {
+        let model = AgentSessionModel()
+        try await model.applyTranscriptPage(page(["current"]))
+        do {
+            _ = try await model.locateMessage("old") { _ in
+                try await model.applyTranscriptPage(self.page(["new"], identity: "replacement"))
+                return self.page(["old"], mode: "older", before: 0)
+            }
+            XCTFail("A retired search must be cancelled")
+        } catch is CancellationError {}
+        XCTAssertEqual(model.cachedBlocks.map(\.id), ["new"])
+        XCTAssertFalse(model.showingHistoryWindow)
+        XCTAssertFalse(model.searchingHistory)
+    }
+
+    func testClaudeViewportOnlyWarmsMarkdown() async throws {
+        let model = AgentSessionModel()
+        let text = "A **Card** \(UUID().uuidString)"
+        model.viewport = .init(width: 312, dark: true, category: .large, mode: .markdownOnly)
+        try await model.applyTranscriptPage([
+            "available": true, "identity": "agent", "mode": "tail", "cursor": "live", "beforeOffset": 0,
+            "events": [["kind": "assistant", "text": .string(text), "id": "reply"]]
+        ])
+        XCTAssertNotNil(ChatMarkdownCache.shared.cachedDocument(for: text, dark: true))
+        XCTAssertNil(ChatTextLayoutEngine.shared.cachedProseLayout(for: text, width: 312, dark: true, category: .large))
     }
 }

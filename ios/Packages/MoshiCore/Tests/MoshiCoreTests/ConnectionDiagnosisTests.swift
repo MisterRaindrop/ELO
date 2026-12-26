@@ -33,7 +33,7 @@ import Testing
             deviceID: "test-device"
         )
         let store = WorkspaceStore()
-        try store.connect(to: MacClient(credentials: credentials), persistence: disk)
+        try await store.connect(to: MacClient(credentials: credentials), persistence: disk)
         await store.refreshRemote(using: {
             throw MacError.server("Unexpected response with Bearer \(credentials.token)")
         })

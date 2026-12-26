@@ -1280,11 +1280,13 @@ struct EloStatusDot: View {
 
     let tone: Tone
     var size: CGFloat = 7.5
+    private var canPulse = true
 
     @Environment(\.moshiPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(tone: Tone, size: CGFloat = 7.5) {
+    init(tone: Tone, size: CGFloat = 7.5, canPulse: Bool = true) {
+        self.canPulse = canPulse
         self.tone = tone
         self.size = size
     }
@@ -1294,11 +1296,14 @@ struct EloStatusDot: View {
         switch status {
         case .waiting: self.tone = .waiting
         case .running: self.tone = .running
-        case .idle: self.tone = .off
+        case .failed: self.tone = .failed
+        case .done: self.tone = .ok
+        case .idle, .unavailable: self.tone = .off
         }
     }
 
-    init(column: SessionBoardColumn, size: CGFloat = 7.5) {
+    init(column: SessionBoardColumn, size: CGFloat = 7.5, canPulse: Bool = true) {
+        self.canPulse = canPulse
         self.size = size
         switch column {
         case .waiting: self.tone = .waiting
@@ -1320,7 +1325,7 @@ struct EloStatusDot: View {
     }
 
     private var shouldPulse: Bool {
-        tone == .running && !reduceMotion
+        tone == .running && canPulse && !reduceMotion
     }
 
     var body: some View {
@@ -1373,7 +1378,7 @@ struct EloNavTitle: View {
     }
 }
 
-/// Unified 48pt minimalist top navigation bar with 14pt horizontal padding,
+/// Top navigation bar with a 48pt minimum height with 14pt horizontal padding,
 /// optional 0.5pt hairline bottom border, and symmetrically inset center slot so
 /// centered titles stay mathematically dead-center regardless of side-slot width.
 struct EloTopNavBar<Leading: View, Center: View, Trailing: View>: View {
@@ -1429,7 +1434,7 @@ struct EloTopNavBar<Leading: View, Center: View, Trailing: View>: View {
                     }
             }
         }
-        .frame(height: 48)
+        .frame(minHeight: 48)
         .padding(.horizontal, 14)
         .background(background ?? Color.clear)
         .overlay(alignment: .bottom) {
@@ -1470,7 +1475,8 @@ private struct EloCircularNavButtonStyle: ButtonStyle {
                 Circle()
                     .fill(configuration.isPressed ? fill : Color.clear)
             )
-            .contentShape(Circle())
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
             .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }

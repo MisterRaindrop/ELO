@@ -1,41 +1,42 @@
 import SwiftUI
 import MoshiCore
 
-/// Full-screen minimalist Session Kanban Board faithfully aligned with `SessionKanbanView.swift`
-/// and the finalized dual-world visual spec.
+struct WorkBoardProjection: Sendable {
+    let columns: [SessionBoardColumn]
+    let sessionsByColumn: [SessionBoardColumn: [ResolvedSession]]
+
+    init(sessions: [ResolvedSession], archivedIDs: Set<String>) {
+        var grouped: [SessionBoardColumn: [ResolvedSession]] = [:]
+        for item in sessions where !archivedIDs.contains(item.id) {
+            grouped[item.column, default: []].append(item)
+        }
+        sessionsByColumn = grouped
+        let optional: [SessionBoardColumn] = [.failed, .unavailable]
+        columns = [.waiting, .running, .paused, .done] + optional.filter { grouped[$0] != nil }
+    }
+}
+
+/// Selecting a column only looks up a prepared array.
 struct MinimalWorkBoardView: View {
     let coordinator: NavigationCoordinator
 
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
 
-    @State private var archivedIDs: Set<String> = SessionArchiveStore.archivedIDs()
-
-    private static let columnDisplayOrder: [SessionBoardColumn] = [
-        .waiting,
-        .running,
-        .paused,
-        .done,
-        .failed,
-        .unavailable,
-    ]
+    @Environment(WorkProjectionCache.self) private var cache
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var largeText: Bool { typeSize >= .xxLarge }
 
     init(coordinator: NavigationCoordinator) {
         self.coordinator = coordinator
     }
 
     var body: some View {
-        let topology = store.topology
-        let sessions = topology.sessions.filter { !archivedIDs.contains($0.id) }
-        let sessionsByColumn = Dictionary(grouping: sessions, by: \.column)
-        let columns = Self.columnDisplayOrder.filter { column in
-            switch column {
-            case .waiting, .running, .paused, .done:
-                true
-            case .failed, .unavailable:
-                !(sessionsByColumn[column] ?? []).isEmpty
-            }
-        }
+        let key = cache.workspaceKey(store)
+        let board = cache.board?.key.connection == key.connection ? cache.board?.value : nil
+        let columns = board?.columns ?? []
+        let sessionsByColumn = board?.sessionsByColumn ?? [:]
         let activeColumn: SessionBoardColumn = columns.contains(coordinator.boardColumn)
             ? coordinator.boardColumn
             : .waiting
@@ -73,12 +74,14 @@ struct MinimalWorkBoardView: View {
             )
 
             ScrollView(.vertical) {
-                if visibleSessions.isEmpty {
+                if board == nil {
+                    ProgressView().padding()
+                } else if visibleSessions.isEmpty {
                     emptyColumnState(activeColumn)
                 } else {
                     LazyVStack(spacing: 10) {
                         ForEach(visibleSessions) { item in
-                            boardCard(item, topology: topology)
+                            boardCard(item, connection: key.connection)
                         }
                     }
                     .padding(.horizontal, 18)
@@ -89,16 +92,14 @@ struct MinimalWorkBoardView: View {
             .scrollIndicators(.hidden)
             .refreshable {
                 await store.refreshRemote()
-                archivedIDs = SessionArchiveStore.archivedIDs()
+                cache.updateArchive(SessionArchiveStore.archivedIDs())
             }
         }
         .background(palette.background.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear {
-            archivedIDs = SessionArchiveStore.archivedIDs()
-        }
+        .task(id: key) { await cache.prepareBoard(key, store: store) }
         .onChange(of: columns, initial: true) { _, available in
-            if !available.contains(coordinator.boardColumn) {
+            if !available.isEmpty, !available.contains(coordinator.boardColumn) {
                 coordinator.boardColumn = .waiting
             }
         }
@@ -127,7 +128,7 @@ struct MinimalWorkBoardView: View {
             }
             .scrollIndicators(.hidden)
             .onChange(of: activeColumn, initial: true) { _, column in
-                withAnimation(.easeOut(duration: 0.18)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                     proxy.scrollTo(column, anchor: .center)
                 }
             }
@@ -141,16 +142,16 @@ struct MinimalWorkBoardView: View {
         } label: {
             HStack(spacing: 5) {
                 Text(column.statusLabel)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.footnote.weight(.semibold))
                     .tracking(-0.1)
                 Text("\(count)")
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .font(.caption.weight(.semibold).monospacedDigit())
                     .opacity(0.72)
             }
             .foregroundStyle(selected ? palette.invertedFg : palette.secondary)
             .fixedSize()
             .padding(.horizontal, 12)
-            .frame(height: 31)
+            .frame(minHeight: 44)
             .background(selected ? palette.invertedBg : palette.fill, in: Capsule())
             .contentShape(Capsule())
         }
@@ -163,42 +164,43 @@ struct MinimalWorkBoardView: View {
 
     // MARK: - Board Cards
 
-    private func boardCard(_ item: ResolvedSession, topology: WorkspaceTopology) -> some View {
-        let opensTerminal = item.isOpenable && item.worktree != nil
-
+    private func boardCard(_ item: ResolvedSession, connection: UUID) -> some View {
+        let opensTerminal = item.isOpenable && item.worktree != nil && item.column != .failed
+        let layout = largeText ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
         return Button {
-            coordinator.openSession(item, topology: topology)
+            coordinator.openProjectedSession(item.id, hostID: item.session.hostID, connection: connection, store: store)
         } label: {
             VStack(alignment: .leading, spacing: 7) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                layout {
                     Text(item.session.name)
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .tracking(-0.2)
                         .foregroundStyle(palette.ink)
-                        .lineLimit(2)
+                        .lineLimit(largeText ? nil : 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     statusBadge(for: item)
                 }
 
                 Text(item.locationLabel)
-                    .font(.system(size: 12, weight: .regular))
+                    .font(.caption)
                     .foregroundStyle(palette.secondary)
-                    .lineLimit(1)
+                    .lineLimit(largeText ? nil : 1)
 
                 Text(item.summaryText)
-                    .font(.system(size: 12.5, weight: .regular))
+                    .font(.footnote)
                     .foregroundStyle(palette.secondary)
                     .lineSpacing(3)
-                    .lineLimit(2)
+                    .lineLimit(largeText ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 8) {
+                layout {
                     if let branch = branchLabel(for: item) {
                         Text(branch)
-                            .font(.system(size: 11, weight: .regular, design: .monospaced))
+                            .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(palette.secondary)
-                            .lineLimit(1)
+                            .lineLimit(largeText ? nil : 1)
                             .truncationMode(.middle)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2.5)
@@ -208,11 +210,11 @@ struct MinimalWorkBoardView: View {
                             )
                     }
 
-                    Spacer(minLength: 4)
+                    if !largeText { Spacer(minLength: 4) }
 
                     HStack(spacing: 2) {
                         Text(opensTerminal ? "进入终端" : "查看归属")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.caption.weight(.semibold))
                         EloLineIcon(kind: .chevronRight, size: 11, lineWidth: 2.1)
                     }
                     .foregroundStyle(palette.secondary)
@@ -238,7 +240,7 @@ struct MinimalWorkBoardView: View {
         return HStack(spacing: 5) {
             EloStatusDot(column: item.column, size: 7)
             Text(title)
-                .font(.system(size: 12, weight: .medium))
+                .font(.caption.weight(.medium))
                 .foregroundStyle(statusColor(for: item.column))
         }
         .fixedSize()
@@ -264,7 +266,7 @@ struct MinimalWorkBoardView: View {
 
     private func emptyColumnState(_ column: SessionBoardColumn) -> some View {
         Text("没有「\(column.statusLabel)」的会话")
-            .font(.system(size: 13, weight: .regular))
+            .font(.footnote)
             .foregroundStyle(palette.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 24)

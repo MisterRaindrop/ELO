@@ -33,6 +33,11 @@ extension LiveTerminalTransport {
 }
 extension MacClient: LiveTerminalTransport {
     var supportsBinaryTerminalStream: Bool { true }
+
+    func openTerminalStream(_ connectionID: String, cursor: Int, resync: Bool) async throws
+        -> AsyncThrowingStream<TerminalStreamEvent, any Error> {
+        try await openTerminalStream(connectionID, cursor: cursor, resync: resync, preserveBytes: true)
+    }
 }
 
 @Observable @MainActor final class LiveTerminalModel {
@@ -75,6 +80,15 @@ extension MacClient: LiveTerminalTransport {
     @ObservationIgnored private var viewportTask: Task<Void, Never>?
     @ObservationIgnored private var snapshot: TerminalSnapshotGate?
     @ObservationIgnored private var frame = TerminalFrameBuffer()
+    @ObservationIgnored private let output = TerminalOutputProcessor()
+    @ObservationIgnored private var outputModes = TerminalModeTracker()
+    @ObservationIgnored private var outputHistory = ""
+    @ObservationIgnored private var processingPacket = false
+    @ObservationIgnored private var replayInProgress = false
+    @ObservationIgnored private var preparingModes = false
+    @ObservationIgnored private var budget = TerminalFrameBudget()
+    @ObservationIgnored private var frameWaiter: (id: UUID, continuation: CheckedContinuation<Void, Never>)?
+    @ObservationIgnored private var inputWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private lazy var clock = TerminalFrameClock { [weak self] in self?.displayFrame() }
     @ObservationIgnored private var receivedLiveBytes = false
     @ObservationIgnored var onOpenDetectedFile: (@MainActor (String, Int?) -> Void)?
@@ -88,10 +102,19 @@ extension MacClient: LiveTerminalTransport {
     private final class InputBatch {
         var text: String
         var sealed = false
-        init(_ text: String) { self.text = text }
+        let scratch: SessionScratch
+        init(_ text: String, scratch: SessionScratch) {
+            self.text = text
+            self.scratch = scratch
+        }
     }
     @ObservationIgnored private var resizeTask: Task<Void, Never>?
-    @ObservationIgnored private var resizeDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var resizeDebounce: Task<Void, Never>?
+    @ObservationIgnored private var resizeBurstStart: ContinuousClock.Instant?
+    @ObservationIgnored private var sizePending = false
+    @ObservationIgnored private var urgentResize = false
+    @ObservationIgnored private var gridGeneration = 0
+    @ObservationIgnored private var synchronizedGrid = 0
     @ObservationIgnored private var runID = UUID()
     @ObservationIgnored private var recoveryID = UUID()
     @ObservationIgnored var outputObserver: (@MainActor () -> Void)?
@@ -130,7 +153,7 @@ extension MacClient: LiveTerminalTransport {
     func terminalSurfaceDidRender() {
         guard let view, view.canDisplayOutput else { return }
         onRendered?()
-        guard snapshot != nil, view.pendingOutputByteCount == 0 else { return }
+        guard snapshot != nil, view.outputPresented else { return }
         snapshot?.didRender()
         clock.request(visible: true)
     }
@@ -138,7 +161,7 @@ extension MacClient: LiveTerminalTransport {
     func surfaceVisibilityChanged() {
         let visible = view?.canDisplayOutput == true
         if !visible { snapshot?.detached() }
-        if !frame.isEmpty { clock.request(visible: visible) }
+        if !frame.isEmpty || frameWaiter != nil { clock.request(visible: visible) }
     }
 
     private func confirmSnapshot() {
@@ -159,8 +182,8 @@ extension MacClient: LiveTerminalTransport {
         // the next batch once the burst budget is exhausted.
         let now = ContinuousClock.now
         if let view, view.canDisplayOutput, snapshot != nil {
-            let staged = !frame.isEmpty && snapshot?.isContinuous(at: now) != true
-            let pending = staged || view.pendingOutputByteCount != 0
+            let staged = (processingPacket || !frame.isEmpty) && snapshot?.isContinuous(at: now) != true
+            let pending = replayInProgress || staged || !view.outputPresented
             switch snapshot?.action(at: now, pending: pending, atBottom: view.isAtBottom) {
             case .scrollToBottom: view.returnToLive()
             case .checkNextFrame: clock.request(visible: true)
@@ -171,21 +194,50 @@ extension MacClient: LiveTerminalTransport {
             case .waitForRender, nil: break
             }
         }
+        // The draw tick may itself deliver a partially filled frame. Count
+        // that delivery against the new interval before waking the producer.
+        let delivered = frame.count
         flushFrame()
+        budget = TerminalFrameBudget()
+        budget.charge(bytes: delivered, time: now.duration(to: .now))
+        if budget.exhausted, frameWaiter != nil {
+            clock.request(visible: view?.canDisplayOutput == true)
+        } else {
+            resumeOutput()
+        }
+    }
+
+    private func resumeOutput() {
+        let waiting = frameWaiter
+        frameWaiter = nil
+        waiting?.continuation.resume()
+    }
+
+    private func waitForFrameBudget(run: UUID) async throws {
+        guard budget.exhausted else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                frameWaiter = (id, continuation)
+                clock.request(visible: view?.canDisplayOutput == true)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                if self?.frameWaiter?.id == id { self?.resumeOutput() }
+            }
+        }
+        guard runID == run, !Task.isCancelled else { throw CancellationError() }
     }
 
     private func flushFrame() {
         guard !frame.isEmpty else { return }
-        let text = frame.take()
+        let bytes = frame.take()
         snapshot?.received()
         if !receivedLiveBytes { liveGridSurface = view?.surface }
         else if !canResumeGrid { liveGridSurface = nil }
         receivedLiveBytes = true
-        view?.receiveOutput(text)
-        echoPredictor.setAlternateScreen(view?.alternateScreenEnabled ?? false)
-        let prediction = echoPredictor.observeServerOutput(text)
-        if prediction.isActive || !predictedEchoText.isEmpty { updatePredictedEcho(prediction.text) }
-        TerminalFrameBuffer.appendHistory(text, to: &recentOutput)
+        view?.receiveOutput(bytes, modes: outputModes)
+        recentOutput = outputHistory
         scheduleViewportCapture()
         outputObserver?()
     }
@@ -193,8 +245,8 @@ extension MacClient: LiveTerminalTransport {
     /// Both transports pull the next response only after this returns. Apply
     /// backpressure to the source instead of growing Ghostty's serial queue.
     private func waitForParser(run: UUID) async throws {
-        guard frame.isEmpty, let view, view.surface != nil, view.pendingOutputByteCount >= 512 * 1024 else { return }
-        while runID == run, self.view === view, view.surface != nil, view.pendingOutputByteCount > 128 * 1024 {
+        guard let view, view.pendingOutputByteCount >= 512 * 1024 else { return }
+        while runID == run, self.view === view, view.pendingOutputByteCount > 128 * 1024 {
             try await Task.sleep(for: .milliseconds(4))
         }
     }
@@ -206,7 +258,7 @@ extension MacClient: LiveTerminalTransport {
             do { try await Task.sleep(for: delay) } catch { return }
             guard let self else { return }
             defer { if !Task.isCancelled { viewportTask = nil } }
-            guard let view, snapshot == nil || !view.canDisplayOutput,
+            guard let view, !processingPacket, frame.isEmpty, snapshot == nil,
                   let text = await view.previewText(), !Task.isCancelled, self.view === view,
                   text != lastViewportText else { return }
             lastViewportText = text
@@ -297,7 +349,12 @@ extension MacClient: LiveTerminalTransport {
         pendingBatch = nil
         resizeTask?.cancel()
         resizeTask = nil
-        resizeDeadline = nil
+        resizeDebounce?.cancel()
+        resizeDebounce = nil
+        resizeBurstStart = nil
+        sizePending = false
+        urgentResize = false
+        synchronizedGrid = gridGeneration
     }
 
     private func connect(client: any LiveTerminalTransport, session: TerminalSession,
@@ -309,6 +366,8 @@ extension MacClient: LiveTerminalTransport {
         waitingForWorkspaceSnapshot = false
         lastResyncedAt = nil
         let run = UUID(); runID = run
+        resumeOutput()
+        finishPacket()
         viewportTask?.cancel()
         viewportTask = nil
         acceptsClipboardWrites = false
@@ -357,7 +416,7 @@ extension MacClient: LiveTerminalTransport {
             if !resumedGrid, opened.initialOutput?.reset != true { resetGrid() }
             var cursor = resumedGrid ? resume?.lastCursor ?? 0 : 0
             if let initial = opened.initialOutput {
-                applyOutput(initial)
+                try await applyOutput(initial, run: run)
                 cursor = initial.cursor
             }
             persistResume(generation: opened.generation, cursor: cursor)
@@ -367,9 +426,9 @@ extension MacClient: LiveTerminalTransport {
                 if lastFailureMessage != nil { lastFailureMessage = nil }
                 onLivePollSucceeded?()
             }
-            func consume(_ output: TerminalOutput) {
+            func consume(_ output: TerminalOutput, bytes: Data? = nil) async throws {
                 cursor = output.cursor
-                applyOutput(output, confirmedTransport: opened.transport)
+                try await applyOutput(output, run: run, bytes: bytes, confirmedTransport: opened.transport)
                 persistResume(generation: opened.generation, cursor: cursor)
             }
             if prefersBinaryStream, client.supportsBinaryTerminalStream {
@@ -391,14 +450,17 @@ extension MacClient: LiveTerminalTransport {
                             acceptsClipboardWrites = true
                             confirmSnapshot()
                             confirmLive()
+                        case let .bytes(cursor, data, reset, truncated):
+                            try await consume(TerminalOutput(cursor: cursor, data: "", reset: reset, truncated: truncated), bytes: data)
+                            confirmLive()
                         case let .data(cursor, text, truncated):
-                            consume(TerminalOutput(cursor: cursor, data: text, truncated: truncated))
+                            try await consume(TerminalOutput(cursor: cursor, data: text, truncated: truncated))
                             confirmLive()
                         case let .reset(cursor, text, truncated):
-                            consume(TerminalOutput(cursor: cursor, data: text, reset: true, truncated: truncated))
+                            try await consume(TerminalOutput(cursor: cursor, data: text, reset: true, truncated: truncated))
                             confirmLive()
                         case let .exit(cursor, exitCode):
-                            consume(TerminalOutput(cursor: cursor, data: "", exitCode: exitCode))
+                            try await consume(TerminalOutput(cursor: cursor, data: "", exitCode: exitCode))
                             return nil
                         case .gapError:
                             throw MacError.http(statusCode: 409, code: "terminal_output_gap", message: "终端输出已更新，请重新连接")
@@ -419,7 +481,7 @@ extension MacClient: LiveTerminalTransport {
                 let output = try await client.pollTerminal(opened.connectionId, cursor: cursor, immediate: immediate)
                 try Task.checkCancellation()
                 guard runID == run, connectionID == opened.connectionId else { return false }
-                consume(output)
+                try await consume(output)
                 if output.data.isEmpty { confirmSnapshot() }
                 confirmLive()
                 try await waitForParser(run: run)
@@ -464,31 +526,85 @@ extension MacClient: LiveTerminalTransport {
         viewportTask?.cancel()
         viewportTask = nil
         resetPredictiveEcho()
-        let liveText = (view?.canDisplayOutput == true && cachedPreviewText == nil && (receivedLiveBytes || snapshot != nil))
+        let liveText = (view?.canDisplayOutput == true && view?.outputPresented == true &&
+                        cachedPreviewText == nil && (receivedLiveBytes || snapshot != nil))
             ? view?.assistantScreen().text : nil
         cachedPreviewText = liveText ?? lastViewportText ?? ""
         snapshot = TerminalSnapshotGate()
         receivedLiveBytes = false
+        outputModes = TerminalModeTracker()
+        outputHistory = ""
         liveGridSurface = nil
         // CAN terminates a split escape string before RIS resets the engine.
         view?.resetOutput()
         if !recentOutput.isEmpty { recentOutput = "" }
     }
 
-    private func applyOutput(_ output: TerminalOutput, confirmedTransport: String? = nil) {
+    private func finishPacket() {
+        replayInProgress = false
+        processingPacket = false
+        finishModes()
+    }
+
+    private func finishModes() {
+        preparingModes = false
+        let waiters = inputWaiters
+        inputWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func stagePacket(_ text: String, bytes: Data?, run: UUID) async throws {
+        processingPacket = true
+        replayInProgress = snapshot != nil && !receivedLiveBytes
+        preparingModes = true
+        var committed = false
+        defer {
+            if runID == run {
+                // A partial wire frame must never resume from the prior cursor.
+                if !committed { liveGridSurface = nil }
+                finishPacket()
+            }
+        }
+        let predict = predictiveEchoEnabled
+        var prepared = await output.prepare(text, rawBytes: bytes, modes: outputModes, history: outputHistory,
+                                            echo: echoPredictor, predict: predict)
+        guard runID == run, !Task.isCancelled else { throw CancellationError() }
+        let start = ContinuousClock.now
+        outputModes = prepared.modes
+        echoPredictor = prepared.echo
+        if predict && predictiveEchoEnabled {
+            updatePredictedEcho(echoPredictor.expireStale().text)
+        } else if predict {
+            resetPredictiveEcho()
+        }
+        finishModes()
+        budget.charge(bytes: 0, time: start.duration(to: .now))
+        while !prepared.bytes.isEmpty {
+            try await waitForParser(run: run)
+            try await waitForFrameBudget(run: run)
+            guard runID == run, !Task.isCancelled else { throw CancellationError() }
+            let start = ContinuousClock.now
+            let before = prepared.bytes.count
+            let full = frame.fill(from: &prepared.bytes, budget: budget.remaining)
+            if prepared.bytes.isEmpty {
+                outputHistory = prepared.history
+                processingPacket = false
+            }
+            if full || view == nil { flushFrame() }
+            budget.charge(bytes: before - prepared.bytes.count, time: start.duration(to: .now))
+        }
+        clock.request(visible: view?.canDisplayOutput == true)
+        committed = true
+    }
+
+    private func applyOutput(_ output: TerminalOutput, run: UUID, bytes: Data? = nil, confirmedTransport: String? = nil) async throws {
+        let isEmpty = bytes?.isEmpty ?? output.data.isEmpty
         if output.reset {
             lastResyncedAt = Date()
             resetGrid()
-            if output.data.isEmpty { snapshot?.received() }
+            if isEmpty { snapshot?.received() }
         }
-        if !output.data.isEmpty {
-            let needsClock = frame.isEmpty
-            if frame.append(output.data) || view == nil {
-                flushFrame()
-            } else if needsClock {
-                clock.request(visible: view?.canDisplayOutput == true)
-            }
-        }
+        if !isEmpty { try await stagePacket(output.data, bytes: bytes, run: run) }
         acceptsClipboardWrites = true
         if let code = output.exitCode {
             flushFrame()
@@ -572,7 +688,7 @@ extension MacClient: LiveTerminalTransport {
             inputNotice = nil
             prepareForInput()
         }
-        if userInitiated, predictiveEchoEnabled, !(view?.alternateScreenEnabled ?? false) {
+        if userInitiated, !processingPacket, predictiveEchoEnabled, !(view?.alternateScreenEnabled ?? false) {
             echoPredictor.setAlternateScreen(false)
             _ = echoPredictor.expireStale()
             let prediction = echoPredictor.predictInput(text)
@@ -592,11 +708,17 @@ extension MacClient: LiveTerminalTransport {
 
     func submitDraft() async {
         guard !isSendingDraft, hasDraft else { return }
+        if preparingModes {
+            let target = scratch, version = scratch.version, run = runID
+            await withCheckedContinuation { inputWaiters.append($0) }
+            guard runID == run, scratch === target, version == target.version,
+                  !Task.isCancelled, !isSendingDraft, hasDraft else { return }
+        }
         prepareForInput()
         let original = draft, sentImages = images
         let text = (sentImages.map(\.path) + [original]).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: " ")
         let payload: String
-        do { payload = try TerminalSubmission.encode(text, bracketedPaste: view?.bracketedPasteEnabled == true) }
+        do { payload = try TerminalSubmission.encode(text, bracketedPaste: outputModes.bracketedPaste) }
         catch { draftError = error.localizedDescription; return }
         guard let write = enqueue(payload) else {
             draftError = "终端未连接，草稿已保留。请在重连后手动发送。"
@@ -641,24 +763,23 @@ extension MacClient: LiveTerminalTransport {
 
     private func enqueue(_ text: String) -> Task<Bool, Never>? {
         guard connected, let client, let connectionID, !text.isEmpty else { return nil }
+        // Dispatch the latest dimensions without putting a network round
+        // trip on the keyboard, IME, paste or protocol-reply path.
+        commitPendingSize()
         // While a request is in flight, collect subsequent keystrokes in one
         // ordered batch. An uncertain receipt must never trigger a retry.
-        if let batch = pendingBatch, !batch.sealed, batch.text.utf8.count + text.utf8.count <= 32_768 {
+        if let batch = pendingBatch, batch.scratch === scratch, !batch.sealed, batch.text.utf8.count + text.utf8.count <= 32_768 {
             batch.text += text
             return writes
         }
-        let batch = InputBatch(text); pendingBatch = batch
+        let batch = InputBatch(text, scratch: scratch); pendingBatch = batch
         let run = runID
         let previous = writes
         let write = Task { @MainActor in
             _ = await previous?.value
             guard !Task.isCancelled, runID == run, self.connectionID == connectionID, connected else { return false }
             do {
-                // Let the latest grid size reach the PTY before typing.
-                while let resizeTask {
-                    await resizeTask.value
-                    guard !Task.isCancelled, runID == run, self.connectionID == connectionID, connected else { return false }
-                }
+                guard scratch === batch.scratch else { return false }
                 batch.sealed = true
                 try await client.writeTerminal(connectionID, data: batch.text)
                 // A successful receipt belongs to this batch even if the view
@@ -681,6 +802,19 @@ extension MacClient: LiveTerminalTransport {
         writes = write
         return write
     }
+    /// A mouse report describes cells in one particular grid. Drop stale
+    /// coordinates rather than stalling later keystrokes behind a drag.
+    func sendMouseReport(_ text: String) async {
+        guard connected else { return }
+        let run = runID, grid = gridGeneration, target = scratch
+        commitPendingSize()
+        while synchronizedGrid != grid, let request = resizeTask {
+            await request.value
+            guard runID == run, gridGeneration == grid, scratch === target, connected, !Task.isCancelled else { return }
+        }
+        if synchronizedGrid == grid { send(text, userInitiated: false) }
+    }
+
     func resize(columns: Int, rows: Int) {
         let columns = min(500, max(2, columns)), rows = min(500, max(2, rows))
         guard columns != self.columns || rows != self.rows else { return }
@@ -700,24 +834,54 @@ extension MacClient: LiveTerminalTransport {
             self.columns = columns
             self.rows = rows
         }
-        guard let client, let connectionID, connected, changed || resizeTask == nil else { return }
-        resizeDeadline = .now + .milliseconds(40)
-        guard resizeTask == nil else { return }
+        guard connected, changed || resizeTask == nil else { return }
+        gridGeneration &+= 1
+        sizePending = true
+        scheduleSize()
+    }
+
+    private func scheduleSize() {
+        guard sizePending, resizeTask == nil else { return }
+        let now = ContinuousClock.now
+        let start = resizeBurstStart ?? now
+        resizeBurstStart = start
+        let deadline = min(now + .milliseconds(40), start + .milliseconds(120))
+        resizeDebounce?.cancel()
+        if deadline <= now { commitPendingSize(); return }
+        resizeDebounce = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.commitPendingSize()
+        }
+    }
+
+    private func commitPendingSize() {
+        guard sizePending, let client, let connectionID, connected else { return }
+        guard resizeTask == nil else { urgentResize = true; return }
+        urgentResize = false
+        resizeDebounce?.cancel()
+        resizeDebounce = nil
+        resizeBurstStart = nil
+        sizePending = false
         let run = runID
+        let columns = columns, rows = rows, grid = gridGeneration
         resizeTask = Task {
-            defer { if runID == run { resizeTask = nil } }
-            // One worker per burst. Let an in-flight HTTP resize finish,
-            // then send only the last grid, honoring time already debounced.
-            while let deadline = resizeDeadline {
-                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-                guard !Task.isCancelled, runID == run, self.connectionID == connectionID, connected else { return }
-                guard resizeDeadline == deadline else { continue }
-                resizeDeadline = nil
-                do { try await client.resizeTerminal(connectionID, columns: self.columns, rows: self.rows) }
-                catch {
-                    if !Task.isCancelled, runID == run, self.connectionID == connectionID {
-                        self.error = "终端尺寸同步失败：\(error.localizedDescription)"
+            defer {
+                if runID == run {
+                    resizeTask = nil
+                    if connected {
+                        if urgentResize { commitPendingSize() }
+                        else { scheduleSize() }
                     }
+                }
+            }
+            guard !Task.isCancelled, runID == run, self.connectionID == connectionID, connected else { return }
+            do {
+                try await client.resizeTerminal(connectionID, columns: columns, rows: rows)
+                if runID == run { synchronizedGrid = grid }
+            } catch {
+                if !Task.isCancelled, runID == run, self.connectionID == connectionID {
+                    self.error = "终端尺寸同步失败：\(error.localizedDescription)"
                 }
             }
         }

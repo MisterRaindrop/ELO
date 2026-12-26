@@ -6,11 +6,17 @@ import MoshiCore
 struct TerminalAttachmentView: View {
     let sessionID: String
     var insertsPathInTerminal = false
+    let scope: ConversationScope?
+    let isCurrent: @MainActor (ConversationScope) -> Bool
+    enum Picker { case photos, files }
+    var initialPicker: Picker? = nil
     var attached: (SessionPendingAttachment) -> Void
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var filePicker = false
     @State private var photo: PhotosPickerItem?
+    @State private var photoPicker = false
+    @State private var startedPicker = false
     @State private var transfer: Task<Void, Never>?
     @State private var busy = false
     @State private var error: String?
@@ -26,70 +32,127 @@ struct TerminalAttachmentView: View {
             }
             Section {
                 Button("选择文件", systemImage: "doc") { filePicker = true }.disabled(busy)
-                PhotosPicker(selection: $photo, matching: .images) { Label("选择照片", systemImage: "photo") }.disabled(busy)
+                Button("选择照片", systemImage: "photo") { photoPicker = true }.disabled(busy)
                 if busy { ProgressView("正在上传…") }
                 if let error { ErrorText(text: error) }
             }
         }.navigationTitle(insertsPathInTerminal ? "终端附件" : "会话附件").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("取消") { transfer?.cancel(); dismiss() } }
             .onDisappear { transfer?.cancel() }
-            .fileImporter(isPresented: $filePicker, allowedContentTypes: [.item]) { result in
+            .task {
+                guard !startedPicker, let initialPicker else { return }
+                startedPicker = true
+                if initialPicker == .files { filePicker = true }
+                else { photoPicker = true }
+            }
+            .photosPicker(isPresented: $photoPicker, selection: $photo, matching: .images)
+            .onChange(of: photoPicker) { _, showing in
+                if !showing, initialPicker == .photos, photo == nil, !busy { dismiss() }
+            }
+            .fileImporter(isPresented: $filePicker, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
                 do {
-                    let file = try result.get()
+                    guard let file = try result.get().first else { return }
                     let name = file.lastPathComponent
                     begin {
                         let path = try await upload(file)
                         return SessionPendingAttachment(fileName: name, quotedPath: path, isImage: SessionAttachmentParser.isImageFile(name))
                     }
                 } catch { self.error = error.localizedDescription }
+            } onCancellation: {
+                if initialPicker == .files { dismiss() }
             }
             .onChange(of: photo) { _, item in
                 guard let item else { return }
                 begin {
                     guard let data = try await item.loadTransferable(type: Data.self), data.count <= 64 * 1024 * 1024 else { throw MacError.server("请选择 64 MB 以内的图片") }
                     let ext = item.supportedContentTypes.first(where: { $0.conforms(to: .image) })?.preferredFilenameExtension ?? "jpg"
-                    let file = FileManager.default.temporaryDirectory.appending(path: "moshi-photo-\(UUID().uuidString).\(ext)")
-                    try data.write(to: file); defer { try? FileManager.default.removeItem(at: file) }
+                    let file = try await TerminalAttachmentIO.shared.photo(data, ext: ext)
+                    defer { Task { await TerminalAttachmentIO.shared.remove(file) } }
                     let path = try await upload(file)
-                    let thumb = insertsPathInTerminal ? nil : UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 156, height: 156))
+                    let thumb = insertsPathInTerminal ? nil : await TerminalAttachmentIO.shared.thumbnail(file, pixels: 156)
                     return SessionPendingAttachment(thumbnail: thumb, fileName: "照片.\(ext.lowercased())", quotedPath: path, isImage: true)
                 }
             }
     }
     private func begin(_ work: @escaping @MainActor () async throws -> SessionPendingAttachment) {
-        guard !busy else { return }
+        guard !busy, let scope, isCurrent(scope) else { return }
         busy = true; error = nil
         transfer = Task { @MainActor in
             defer { busy = false }
             do {
                 let attachment = try await work()
                 try Task.checkCancellation()
+                guard isCurrent(scope) else { throw MacError.disconnected }
                 attached(attachment)
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
-    private func upload(_ file: URL) async throws -> String { try await store.uploadToSessionHost(file, sessionID: sessionID) }
+    private func upload(_ file: URL) async throws -> String {
+        guard let scope else { throw MacError.disconnected }
+        return try await store.uploadToSessionHost(file, scope: scope) { isCurrent(scope) }
+    }
+}
+
+actor TerminalAttachmentIO {
+    static let shared = TerminalAttachmentIO()
+
+    func photo(_ data: Data, ext: String) throws -> URL {
+        let file = URL.temporaryDirectory.appending(path: "moshi-photo-\(UUID()).\(ext)")
+        try data.write(to: file, options: .atomic)
+        return file
+    }
+
+    func thumbnail(_ file: URL, pixels: Int) -> UIImage? {
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size <= AttachmentFiles.fileLimit, let data = try? Data(contentsOf: file, options: .mappedIfSafe)
+        else { return nil }
+        return ChatImageDecoder.decode(data, pixels: pixels)
+    }
+
+    func remove(_ file: URL) { try? FileManager.default.removeItem(at: file) }
+
+    func validate(_ file: URL) throws {
+        let info = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true,
+              let size = info.fileSize, size <= AttachmentFiles.fileLimit else { throw MacError.server("请选择 64 MB 以内的文件") }
+    }
 }
 
 extension WorkspaceStore {
     /// Uploads into the host's Moshi attachment folder and returns the quoted
     /// remote path, ready to type into the terminal.
-    func uploadToSessionHost(_ file: URL, sessionID: String) async throws -> String {
-        guard let session = session(sessionID), let client = macClient else { throw MacError.disconnected }
+    func uploadToSessionHost(_ file: URL, scope: ConversationScope, isCurrent: @MainActor () -> Bool) async throws -> String {
+        try await uploadAttachment(file, remoteName: "\(UUID())-\(file.lastPathComponent)", scope: scope, isCurrent: isCurrent)
+    }
+
+    func uploadQueuedFile(_ file: URL, item: QueuedAttachmentItem, scope: ConversationScope,
+                          isCurrent: @MainActor () -> Bool) async throws -> String {
+        guard item.scope == scope, item.sessionID == scope.sessionID, file.lastPathComponent == item.id.uuidString
+        else { throw MacError.disconnected }
+        return try await uploadAttachment(file, remoteName: "\(item.id)-\(item.fileName)", scope: scope, isCurrent: isCurrent)
+    }
+
+    private func uploadAttachment(_ file: URL, remoteName: String, scope: ConversationScope,
+                                  isCurrent: @MainActor () -> Bool) async throws -> String {
+        let sessionID = scope.sessionID
+        let generation = connectionGeneration
+        func validate() throws {
+            try Task.checkCancellation()
+            guard generation == connectionGeneration, conversationScope(sessionID) == scope.session, isCurrent()
+            else { throw MacError.disconnected }
+        }
+        try validate()
+        guard let client = macClient else { throw MacError.disconnected }
         let scoped = file.startAccessingSecurityScopedResource()
         defer { if scoped { file.stopAccessingSecurityScopedResource() } }
-        let attributes = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard attributes.isRegularFile == true, let size = attributes.fileSize, size <= 64 * 1024 * 1024 else { throw MacError.server("请选择 64 MB 以内的文件") }
-        let directory = try await command("mobile:session-upload-directory", input: ["hostId": .string(session.hostID), "sessionId": .string(sessionID)])
+        try await TerminalAttachmentIO.shared.validate(file)
+        try validate()
+        let directory = try await command("mobile:session-upload-directory", input: ["hostId": .string(scope.hostID), "sessionId": .string(sessionID)])
+        try validate()
         guard let destination = directory["path"].string else { throw MacError.invalidResponse }
-        let temporary = FileManager.default.temporaryDirectory.appending(path: "attachment-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let copy = temporary.appending(path: "\(UUID().uuidString)-\(file.lastPathComponent)")
-        try FileManager.default.copyItem(at: file, to: copy)
-        let quoted = try TerminalShortcut.quotedPath(destination + "/" + copy.lastPathComponent)
-        try await client.uploadFile(copy, hostID: session.hostID, directory: destination)
-        try Task.checkCancellation()
+        let quoted = try TerminalShortcut.quotedPath(destination + "/" + remoteName)
+        try await client.uploadFile(file, hostID: scope.hostID, directory: destination, remoteName: remoteName)
+        try validate()
         return quoted
     }
 }

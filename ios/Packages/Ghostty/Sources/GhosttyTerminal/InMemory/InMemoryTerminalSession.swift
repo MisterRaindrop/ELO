@@ -204,6 +204,11 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
         )
     }
 
+    /// A single coherent observation of input, parse and draw progress.
+    public var outputProgress: TerminalOutputProgress { surfaceAccess.progress }
+
+    func didDraw(_ ticket: TerminalOutputProgress) { surfaceAccess.didDraw(ticket) }
+
     /// Bytes passed to ``receive(_:)`` that the terminal has not parsed yet.
     ///
     /// `receive(_:)` never blocks, so a transport faster than the parser
@@ -405,5 +410,19 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
 
     private static func tickApp(_ surface: ghostty_surface_t) {
         ghostty_app_tick(ghostty_surface_app(surface))
+    }
+}
+
+
+/// The presentation boundary is the return of the surface draw call, not a
+/// Metal completion fence. A replacement surface needs a fresh parse and draw.
+public struct TerminalOutputProgress: Sendable, Equatable {
+    public let submittedSequence: Int
+    public let parsedSequence: Int
+    public let presentedSequence: Int
+    let generation: Int
+
+    public var isPresented: Bool {
+        submittedSequence == presentedSequence
     }
 }

@@ -83,6 +83,26 @@ public struct TerminalEchoPredictor: Sendable {
         return prediction
     }
 
+    /// Keep the password gate current if the user enables predictions at an
+    /// existing prompt. In plain output a linefeed discards all earlier hints.
+    /// Escape strings can contain linefeeds, so use the full state machine there.
+    public mutating func observePromptWhileDisabled(_ output: String) {
+        if escapeState == .text, !output.utf8.contains(0x1b), !output.utf8.contains(0xc2) {
+            var line = output.utf8[...]
+            if let lf = line.lastIndex(of: 10) {
+                inspectPrompt("\n")
+                line = line[line.index(after: lf)...]
+            }
+            if suffixCount == 0, !carriageReturnWhileLocked, !passwordSuspected,
+               !line.contains(0x70), !line.contains(0x50), !line.contains(0xe5) { return }
+            for scalar in String(decoding: line, as: UTF8.self).unicodeScalars { inspectPrompt(scalar) }
+        } else {
+            for scalar in output.unicodeScalars {
+                if let plain = stripEscape(scalar) { inspectPrompt(plain) }
+            }
+        }
+    }
+
     public mutating func observeServerOutput(_ output: String) -> TerminalEchoPrediction {
         for scalar in output.unicodeScalars {
             guard let plain = stripEscape(scalar) else { continue }

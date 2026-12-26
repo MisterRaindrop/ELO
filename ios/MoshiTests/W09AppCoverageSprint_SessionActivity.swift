@@ -79,6 +79,7 @@ import XCTest
         XCTAssertEqual(system.registrations, 1)
         await activity.update(store)
         XCTAssertEqual(card.content.state.startedAt, started)
+        XCTAssertEqual(bridge.bodies(for: "/v1/notifications/status").count, 1)
         XCTAssertEqual(bridge.commands.map { $0["command"] }, ["mobile:session-chat"])
         let registrations = bridge.bodies(for: "/v1/notifications/register")
         XCTAssertEqual(registrations.map { $0["kind"] }, ["activity", "alert"])

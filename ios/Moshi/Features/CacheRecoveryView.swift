@@ -170,7 +170,7 @@ struct CacheRecoveryView: View {
         if uploads.storageError != nil { await uploads.retrySaving() }
         guard generation == store.connectionGeneration else { return }
         do {
-            if !store.cacheNeedsRepair && store.persistenceError != nil { try store.retrySavingRemoteCache() }
+            if !store.cacheNeedsRepair && store.persistenceError != nil { try await store.retrySavingRemoteCache() }
             if !hasLocalIssue && !store.cacheNeedsRepair { result = "修改已保存到这台 iPhone。" }
         } catch { self.error = error.localizedDescription }
     }

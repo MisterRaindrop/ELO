@@ -6,15 +6,18 @@ import MoshiCore
 /// folded clipboard snippets, and pending weak-network attachment uploads.
 struct ComposerContextChipsBar: View {
     @Binding var attachments: [ComposerContextAttachment]
-    let sessionID: String
+    let scope: ConversationScope?
     var onRetryUpload: ((QueuedAttachmentItem) -> Void)? = nil
 
     @Environment(\.moshiPalette) private var palette
     private let uploadQueue = AttachmentUploadQueue.shared
 
     var body: some View {
-        let queued = uploadQueue.items(for: sessionID).filter { $0.status != .uploaded }
-        if !attachments.isEmpty || !queued.isEmpty {
+        let queued = scope.map { target in
+            uploadQueue.items(for: target).filter { $0.status != .uploaded }
+        } ?? []
+        let legacy = uploadQueue.items.filter { $0.scope == nil && $0.sessionID == scope?.sessionID && $0.status != .uploaded }
+        if !attachments.isEmpty || !queued.isEmpty || !legacy.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(attachments) { item in
@@ -41,6 +44,16 @@ struct ComposerContextChipsBar: View {
                         .foregroundStyle(palette.ink)
                     }
 
+                    if let scope {
+                        ForEach(legacy) { item in
+                            Menu("来源不明 · \(item.fileName)") {
+                                Button("移入当前会话，等待手动上传") {
+                                    Task { await uploadQueue.adoptLegacy(id: item.id, into: scope) }
+                                }
+                                Button("删除", role: .destructive) { Task { await uploadQueue.remove(id: item.id) } }
+                            }
+                        }
+                    }
                     ForEach(queued) { item in
                         Button {
                             if item.status == .failed || item.status == .queued {
@@ -68,7 +81,7 @@ struct ComposerContextChipsBar: View {
                                     .font(.caption2.weight(.medium))
                                     .lineLimit(1)
                                 Button {
-                                    uploadQueue.remove(id: item.id)
+                                    Task { await uploadQueue.remove(id: item.id) }
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.system(size: 9, weight: .bold))

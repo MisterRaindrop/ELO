@@ -272,7 +272,7 @@ import Testing
     }
 
     func connect(_ store: WorkspaceStore) async throws {
-        try store.connect(to: scriptedMacClient(using: connection), persistence: TestPersistence())
+        try await store.connect(to: scriptedMacClient(using: connection), persistence: TestPersistence())
         await store.refreshRemote()
         #expect(store.lastSyncedAt != nil)
     }
@@ -289,7 +289,7 @@ import Testing
     }
 
     private final class TestPersistence: WorkspacePersistence {
-        func load() throws -> WorkspaceDocument? { nil }
-        func save(_ document: WorkspaceDocument) throws {}
+        func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { nil }
+        func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {}
     }
 }

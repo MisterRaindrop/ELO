@@ -429,6 +429,7 @@ enum PromptLinkParser {
 /// Top overlay banner rendered in `AppRoot` when an incoming `elo://` prompt link
 /// populates a reviewable draft (or is rejected). Strictly prefill-only; never auto-sends.
 struct PendingPromptLinkBanner: View {
+    @Environment(WorkspaceStore.self) private var workspace
     var inbox: PromptLinkInbox = .shared
 
     @Environment(\.moshiPalette) private var palette
@@ -601,8 +602,8 @@ struct PendingPromptLinkBanner: View {
             MoshiDeepLinkRouter.shared.enqueue(.newTask(hostID: nil, worktreePath: nil, prompt: prefill))
         case .thread:
             if let threadId = draft.threadId, !threadId.isEmpty {
-                if !prefill.isEmpty {
-                    DraftPersistenceHelper.shared.save(prefill, for: .sessionChat(sessionID: threadId))
+                if !prefill.isEmpty, let scope = workspace.conversationScope(threadId) {
+                    DraftPersistenceHelper.shared.save(prefill, for: .scoped(.chat, scope))
                 }
                 MoshiDeepLinkRouter.shared.enqueue(.session(id: threadId))
             }

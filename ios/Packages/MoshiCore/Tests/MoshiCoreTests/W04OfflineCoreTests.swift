@@ -3,6 +3,7 @@ import Testing
 @testable import MoshiCore
 
 struct W04OfflineCoreTests {
+    private let queueScope = ConversationScope(pairingKey: "pair", hostID: "host", sessionID: "s", transcriptIdentity: "guest")
     private let key = DraftKey.sessionChat(sessionID: "s")
     private let file = URL.temporaryDirectory.appending(path: "W04-\(UUID())/drafts.json")
 
@@ -116,9 +117,9 @@ struct W04OfflineCoreTests {
 
     @Test func queueReplayUsesIDsAndLateReceiptsCannotMoveTheTurn() throws {
         var queue = AgentMessageQueue(macFingerprint: "mac")
-        queue.enqueue(" \n")
-        queue.enqueue("same", transcriptIdentity: "guest")
-        queue.enqueue("same", transcriptIdentity: "guest")
+        queue.enqueue(" \n", in: queueScope)
+        queue.enqueue("same", in: queueScope)
+        queue.enqueue("same", in: queueScope)
         #expect(queue.messages.count == 2)
         let first = queue.messages[0], second = queue.messages[1]
         queue.messages.append(first)
@@ -130,11 +131,11 @@ struct W04OfflineCoreTests {
         queue.markSteer(id: first.id)
         queue.promoteToNext(id: first.id)
         queue.delivered(first.id, atSequence: 51)
-        #expect(queue.next(state: "idle", sequence: 50) == nil)
-        #expect(queue.next(state: "idle", sequence: 51) == second)
+        #expect(queue.next(state: "idle", sequence: 50, in: queueScope) == nil)
+        #expect(queue.next(state: "idle", sequence: 51, in: queueScope) == second)
         queue.failed(second.id, reason: "uncertain")
         let restored = try JSONDecoder().decode(AgentMessageQueue.self, from: JSONEncoder().encode(queue))
-        #expect(restored.next(state: "idle", sequence: 52) == nil)
+        #expect(restored.next(state: "idle", sequence: 52, in: queueScope) == nil)
         #expect(restored.messages.first?.transcriptIdentity == "guest")
     }
 
@@ -145,7 +146,7 @@ struct W04OfflineCoreTests {
         #expect(restored.messages.map(\.text) == ["first", "second"])
         #expect(Set(restored.messages.map(\.id)).count == 2)
         #expect(restored.messages.allSatisfy { $0.failure != nil })
-        #expect(restored.next(state: "idle", sequence: 2) == nil)
+        #expect(restored.next(state: "idle", sequence: 2, in: queueScope) == nil)
     }
 
     @Test func archivesIgnoreEmptyIDsAndAvoidRewritingUnchangedData() throws {

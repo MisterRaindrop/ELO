@@ -254,8 +254,8 @@ struct W05RelaySocketTests {
     var document: WorkspaceDocument?
     var saves = 0
     var failing = false
-    func load() throws -> WorkspaceDocument? { document }
-    func save(_ document: WorkspaceDocument) throws {
+    func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { document }
+    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {
         if failing { throw CocoaError(.fileWriteNoPermission) }
         self.document = document
         saves += 1
@@ -266,7 +266,7 @@ struct W05RelaySocketTests {
     @Test func equivalentPollAndPreferenceEditsDoNotRepublishOrPersist() async throws {
         let store = WorkspaceStore()
         let disk = W05Disk()
-        try store.connect(to: phase2Client { _, _, _ in TestPinnedConnection(.failed) }, persistence: disk)
+        try await store.connect(to: phase2Client { _, _, _ in TestPinnedConnection(.failed) }, persistence: disk)
         let initial = MacSnapshotResponse(workspace: PreviewData.workspace(), name: "Mac", version: "1",
                                           protocol: 1, capabilities: ["mobile:events"])
         await store.refreshRemote(using: { initial })
@@ -287,6 +287,7 @@ struct W05RelaySocketTests {
             await store.refreshRemote(using: { initial })
         }
         #expect(!changed.withLock { $0 })
+        await store.flushPersistence()
         #expect(disk.saves == 1)
         #expect(try #require(store.lastSyncedAt) > before)
 
@@ -302,30 +303,35 @@ struct W05RelaySocketTests {
         }
         store.preferences.lastTerminalSessionID = try #require(store.snapshot.sessions.first?.id)
         #expect(topologyChanged.withLock { $0 })
-        #expect(disk.saves == 5)
+        await store.flushPersistence()
+        #expect(disk.saves == 3) // initial snapshot, new message, one merged preference update
     }
 
-    @Test func hostAndTaskMutationsSaveOnceAndKeepIndicesAligned() throws {
+    @Test func hostAndTaskMutationsSaveChangedPartsAndKeepIndicesAligned() async throws {
         let disk = W05Disk()
-        let store = WorkspaceStore(persistence: disk)
+        let store = await WorkspaceStore(persistence: disk)
         let task = try #require(store.focusedTasks.first)
         let session = try store.requireSession(for: task)
         #expect(store.hostForTask(task)?.id == session.hostID)
         store.preferences.selectedHostID = session.hostID
+        await store.flushPersistence()
         let start = disk.saves
         store.removeHost(session.hostID)
         #expect(store.hostForTask(task) == nil)
         #expect(store.session(session.id) == session)
-        #expect(disk.saves == start + 1)
+        await store.flushPersistence()
+        #expect(disk.saves == start + 2)
         #expect(disk.document?.preferences.selectedHostID == nil)
         store.deleteTask(task.id)
         #expect(!store.isFocused(task.id))
-        #expect(disk.saves == start + 2)
+        await store.flushPersistence()
+        #expect(disk.saves == start + 4)
         store.removeHost("absent")
         store.deleteTask("absent")
         let retained = try #require(store.focusedTasks.first)
         try store.renameTask(retained.id, title: retained.title)
-        #expect(disk.saves == start + 2)
+        await store.flushPersistence()
+        #expect(disk.saves == start + 4)
         for host in store.snapshot.hosts { #expect(store.host(host.id) == host) }
         for session in store.snapshot.sessions { #expect(store.session(session.id) == session) }
         #expect(store.host(nil) == nil && store.session(nil) == nil)
@@ -334,16 +340,18 @@ struct W05RelaySocketTests {
     @Test func refreshedIndicesTrackReorderingAndSelectionRepair() async throws {
         let disk = W05Disk()
         let store = WorkspaceStore()
-        try store.connect(to: phase2Client { _, _, _ in TestPinnedConnection(.failed) }, persistence: disk)
+        try await store.connect(to: phase2Client { _, _, _ in TestPinnedConnection(.failed) }, persistence: disk)
         var workspace = PreviewData.workspace()
         for _ in 0..<2 {
             store.preferences.selectedHostID = "absent"
             store.preferences.selectedStageID = "gone"
             store.preferences.focusedTaskIDs = ["gone", "dev1", "v1"]
+            await store.flushPersistence()
             let before = disk.saves
             let response = MacCommandResponse(result: [:], workspace: workspace)
             try await store.performRemoteCommand(using: { response })
-            #expect(disk.saves == before + 1)
+            await store.flushPersistence()
+            #expect(disk.saves == before + 2)
             #expect(store.preferences.selectedHostID == nil)
             #expect(store.preferences.selectedStageID == workspace.stages.first?.id)
             #expect(store.focusedTasks.map(\.id) == ["dev1", "v1"])
@@ -357,7 +365,7 @@ struct W05RelaySocketTests {
 
     @Test func repeatedOutageProducesOneEventAndRecoveryResetsIt() async throws {
         let store = WorkspaceStore()
-        try store.connect(to: phase2Client { _, _, _ in TestPinnedConnection(.failed) }, persistence: W05Disk())
+        try await store.connect(to: phase2Client { _, _, _ in TestPinnedConnection(.failed) }, persistence: W05Disk())
         for _ in 0..<5 { await store.refreshRemote(using: { throw NWError.posix(.ENETDOWN) }) }
         #expect(store.connectionLog.lines.count == 1)
         #expect(store.localizedConnectionDiagnosis(in: .en)?.cause.contains("Cannot reach") == true)
@@ -370,7 +378,7 @@ struct W05RelaySocketTests {
     @Test func burstOfWorkspaceInvalidationsUsesOneConditionalFetch() async throws {
         let burst = String(repeating: "{\"type\":\"workspace\"}\n", count: 100)
         let stream = TestPinnedConnection(.scripted([Data(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n{\"type\":\"hello\"}\n\(burst)".utf8)]))
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n{\"type\":\"hello\"}\n\(burst){\"type\":\"bot\"}\n".utf8)]))
         let poll = TestPinnedConnection(.scripted([scriptedHTTPResponse(status: 304)]))
         let count = OSAllocatedUnfairLock(initialState: 0)
         let client = phase2Client { _, _, _ in
@@ -378,16 +386,25 @@ struct W05RelaySocketTests {
             return index == 1 ? stream : poll
         }
         let store = WorkspaceStore()
-        try store.connect(to: client, persistence: W05Disk())
+        try await store.connect(to: client, persistence: W05Disk())
         await store.refreshRemoteConditional(using: {
             .updated(.init(workspace: PreviewData.workspace(), name: "M", version: "1", protocol: 1,
                            capabilities: ["mobile:events"]), etag: "initial")
         })
         let sync = store.lastSyncedAt
-        let worker = Task { await store.runEventStream() }
+        // Advance the 30 ms window only once the consumer reaches the trailing
+        // bot frame. A socket read alone does not mean all 100 events were handled.
+        var windows: [Duration] = []
+        let worker = Task {
+            await store.runEventStream(reconnectSleep: { try await Task.sleep(for: $0) }, workspaceBatchSleep: { duration in
+                windows.append(duration)
+                try await waitForPhase2 { store.botEventVersion == 2 }
+            })
+        }
         defer { worker.cancel() }
         try await waitForPhase2 { stream.receiveCount >= 2 && poll.receiveCount >= 1 && !store.isRefreshing }
-        try await Task.sleep(for: .milliseconds(80))
+        #expect(store.botEventVersion == 2)
+        #expect(windows == [.milliseconds(30)])
         #expect(poll.sent.count == 1)
         #expect(String(decoding: try #require(poll.sent.first), as: UTF8.self).lowercased().contains("if-none-match: initial"))
         #expect(store.lastSyncedAt == sync)
@@ -409,12 +426,13 @@ struct W05RelaySocketTests {
         let connection = TestPinnedConnection(.scripted(packets))
         let store = WorkspaceStore()
         let disk = W05Disk()
-        try store.connect(to: phase2Client { _, _, _ in connection }, persistence: disk)
+        try await store.connect(to: phase2Client { _, _, _ in connection }, persistence: disk)
         await store.refreshRemote(using: {
             .init(workspace: workspace, name: "Mac", version: "1", protocol: 1, capabilities: ["mobile:task-create"])
         })
         let draft = TaskCreationDraft(deviceID: "phone", title: "Task", note: "", stageID: "verify", priority: "1",
                                       repo: "repo", completed: false, checklist: [], sessionID: "session")
+        await store.flushPersistence()
         disk.failing = true
         await #expect(throws: CocoaError.self) { try await store.createRemoteTask(draft) }
         #expect(connection.sent.isEmpty)
@@ -425,7 +443,7 @@ struct W05RelaySocketTests {
         #expect(disk.document?.preferences.pendingTaskCreation == nil)
         #expect(connection.sent.count == 2)
         #expect(connection.sent.allSatisfy { String(decoding: $0, as: UTF8.self).contains(draft.operationID) })
-        try store.discardPendingTaskCreation()
+        try await store.discardPendingTaskCreation()
     }
 }
 

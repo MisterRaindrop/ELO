@@ -432,9 +432,6 @@ struct MinimalSearchView: View {
 
         switch item.kind {
         case .workSession(let sessionID, let messageID, _):
-            if coordinator.workRootPage == .bots {
-                coordinator.workRootPage = .home
-            }
             let topology = store.topology
             if let resolved = topology.sessionsByID[sessionID] {
                 if messageID != nil || resolved.isOpenable {
@@ -458,9 +455,6 @@ struct MinimalSearchView: View {
             coordinator.openDailyChat(chatID)
 
         case .project(let projectID, let hostID):
-            if coordinator.workRootPage == .bots {
-                coordinator.workRootPage = .home
-            }
             coordinator.world = .work
             coordinator.openProject(projectID, hostID: hostID)
         }

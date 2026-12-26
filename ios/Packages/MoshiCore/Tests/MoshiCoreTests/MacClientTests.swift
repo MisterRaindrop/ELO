@@ -206,36 +206,38 @@ struct MacClientTests {
         let directory = FileManager.default.temporaryDirectory.appending(path: "Moshi-task-test-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let disk = TaskTestPersistence(url: directory.appending(path: "cache.json"))
-        var store = WorkspaceStore(); try store.connect(to: client, persistence: disk); await store.refreshRemote()
+        var store = WorkspaceStore(); try await store.connect(to: client, persistence: disk); await store.refreshRemote()
         let draft = TaskCreationDraft(deviceID: client.credentials.deviceID, title: "  Swift retry  ", note: "note", stageID: "plan", priority: "high", repo: "/temporary/repository", completed: true, checklist: [], sessionID: "")
+        await store.flushPersistence()
         disk.failAll = true
         await #expect(throws: (any Error).self) { try await store.createRemoteTask(draft) }
         #expect(store.preferences.pendingTaskCreation == nil)
         disk.failAll = false
         // The fixture commits the first request and then fails its response.
         await #expect(throws: (any Error).self) { try await store.createRemoteTask(draft) }
-        #expect(try disk.load()?.preferences.pendingTaskCreation == draft)
+        #expect(try await disk.load()?.preferences.pendingTaskCreation == draft)
         let changed = TaskCreationDraft(deviceID: client.credentials.deviceID, title: "Changed", note: "", stageID: "plan", priority: "medium", repo: "", completed: false, checklist: [], sessionID: "")
         await #expect(throws: (any Error).self) { try await store.createRemoteTask(changed) }
         // Re-pairing changes the device scope: never replay the old draft as a
         // new device, even when its endpoint and certificate are unchanged.
         let repaired = MacClient(credentials: PairedMac(baseURL: client.credentials.baseURL, fingerprint: client.credentials.fingerprint, token: client.credentials.token, name: "Same temporary Mac", deviceID: "new-device"))
-        try store.connect(to: repaired, persistence: disk); await store.refreshRemote()
+        try await store.connect(to: repaired, persistence: disk); await store.refreshRemote()
         await #expect(throws: (any Error).self) { try await store.createRemoteTask(draft) }
         // Actual JSON reload, then a failure clearing the receipt after success.
-        store = WorkspaceStore(); try store.connect(to: client, persistence: disk); await store.refreshRemote()
+        store = WorkspaceStore(); try await store.connect(to: client, persistence: disk); await store.refreshRemote()
         #expect(store.preferences.pendingTaskCreation == draft)
+        await store.flushPersistence()
         disk.failClear = true
         await #expect(throws: (any Error).self) { try await store.createRemoteTask(draft) }
-        #expect(try disk.load()?.preferences.pendingTaskCreation == draft)
+        #expect(try await disk.load()?.preferences.pendingTaskCreation == draft)
         disk.failClear = false
         let id = try await store.createRemoteTask(draft)
         #expect(store.snapshot.tasks.count == 1)
         #expect(store.snapshot.tasks.first?.id == id)
         #expect(store.snapshot.tasks.first?.repo == "/temporary/repository")
-        #expect(try disk.load()?.preferences.pendingTaskCreation == nil)
+        #expect(try await disk.load()?.preferences.pendingTaskCreation == nil)
         let broken = directory.appending(path: "broken.json"); try Data("not JSON".utf8).write(to: broken)
-        #expect(throws: (any Error).self) { try store.connect(to: client, persistence: FileWorkspacePersistence(url: broken)) }
+        await #expect(throws: (any Error).self) { try await store.connect(to: client, persistence: FileWorkspacePersistence(url: broken)) }
         await store.refreshRemote()
         await #expect(throws: (any Error).self) { try await store.createRemoteTask(changed) }
         #expect(try String(contentsOf: broken, encoding: .utf8) == "not JSON")
@@ -245,14 +247,14 @@ struct MacClientTests {
         // confirmed request must still return its original task, never a copy.
         #expect(try await store.createRemoteTask(draft) == id)
         #expect(store.snapshot.tasks.count == 1)
-        #expect(try FileWorkspacePersistence(url: broken).load()?.preferences.pendingTaskCreation == nil)
-        try store.connect(to: client, persistence: disk)
+        #expect(try await FileWorkspacePersistence(url: broken).load()?.preferences.pendingTaskCreation == nil)
+        try await store.connect(to: client, persistence: disk)
         store.preferences.pendingTaskCreation = changed
         let second = MacClient(credentials: PairedMac(baseURL: client.credentials.baseURL, fingerprint: String(repeating: "e", count: 64), token: "unused", name: "Other Mac", deviceID: "other"))
-        try store.connect(to: second, persistence: MemoryPersistence())
+        try await store.connect(to: second, persistence: MemoryPersistence())
         #expect(store.preferences.pendingTaskCreation == nil)
         #expect(store.snapshot.tasks.isEmpty)
-        try store.connect(to: client, persistence: disk)
+        try await store.connect(to: client, persistence: disk)
         #expect(store.preferences.pendingTaskCreation == changed)
     }
     private func invitation(url: String = "https://100.100.1.2:48847", fingerprint: String = String(repeating: "a", count: 64)) -> String {
@@ -282,20 +284,23 @@ struct MacClientTests {
         #expect(snapshot.workspace.hosts.first?.name == "临时 Mac")
         #expect(snapshot.workspace.tasks.first?.title == "跨语言测试")
         let preview = MemoryPersistence(); let live = MemoryPersistence()
-        let store = WorkspaceStore(persistence: preview)
+        let store = await WorkspaceStore(persistence: preview)
         store.preferences.appearance = .beige
+        await store.flushPersistence()
         let before = preview.document
-        try store.connect(to: client, persistence: live)
+        try await store.connect(to: client, persistence: live)
         #expect(store.snapshot.tasks.isEmpty)
         await store.refreshRemote()
         #expect(store.snapshot.tasks.first?.id == "t")
         store.toggleFocus("t")
         await store.refreshRemote()
         #expect(store.preferences.focusedTaskIDs == ["t"])
+        await store.flushPersistence()
         #expect(live.document?.preferences.focusedTaskIDs == ["t"])
         #expect(preview.document == before)
         #expect(snapshot.workspace.hosts.first?.preferredTransport == "mosh")
         try await store.saveHost(name: "临时 Mac", address: "127.0.0.1", username: "test", port: "22", hostID: "h", authKind: "private-key", privateKeyPassphrase: "temporary-test-passphrase")
+        await store.flushPersistence()
         #expect(live.document?.snapshot.hosts.first?.preferredTransport == "mosh")
         let changed = try await client.command("task:create", input: ["title": "Swift operation"], requestID: "swift-once")
         #expect(changed.sync?.instanceID == stamp.instanceID)
@@ -343,13 +348,13 @@ struct MacClientTests {
         defer { try? FileManager.default.removeItem(at: cacheDirectory) }
         let cache = FileWorkspacePersistence(url: cacheDirectory.appending(path: "broken.json"))
         let bytes = Data("bad cache over real TLS".utf8); try bytes.write(to: cache.url)
-        #expect(throws: (any Error).self) { try store.connect(to: wrongToken, persistence: cache) }
+        await #expect(throws: (any Error).self) { try await store.connect(to: wrongToken, persistence: cache) }
         await #expect(throws: (any Error).self) { try await store.repairRemoteCache() }
         #expect(try Data(contentsOf: cache.url) == bytes)
-        #expect(try cache.recoveryBackups().isEmpty)
-        #expect(throws: (any Error).self) { try store.connect(to: client, persistence: cache) }
+        #expect(try await cache.recoveryBackups().isEmpty)
+        await #expect(throws: (any Error).self) { try await store.connect(to: client, persistence: cache) }
         try await store.repairRemoteCache()
-        #expect(try cache.load()?.snapshot.tasks.first?.id == "t")
+        #expect(try await cache.load()?.snapshot.tasks.first?.id == "t")
         #expect(try Data(contentsOf: #require(store.cacheBackups.first)) == bytes)
         #expect(!store.cacheNeedsRepair && store.persistenceError == nil)
     }
@@ -382,15 +387,15 @@ func scriptedSnapshotResponse(
     var failAll = false
     var failClear = false
     init(url: URL) { disk = FileWorkspacePersistence(url: url) }
-    func load() throws -> WorkspaceDocument? { try disk.load() }
-    func save(_ document: WorkspaceDocument) throws {
+    func load(defaultSnapshot: WorkspaceSnapshot) async throws -> WorkspaceDocument? { try await disk.load(defaultSnapshot: defaultSnapshot) }
+    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) async throws {
         if failAll || (failClear && document.preferences.pendingTaskCreation == nil) { throw CocoaError(.fileWriteUnknown) }
-        try disk.save(document)
+        try await disk.save(document, changes: changes)
     }
 }
 
 @MainActor private final class MemoryPersistence: WorkspacePersistence {
     var document: WorkspaceDocument?
-    func load() throws -> WorkspaceDocument? { document }
-    func save(_ document: WorkspaceDocument) throws { self.document = document }
+    func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { document }
+    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws { self.document = document }
 }

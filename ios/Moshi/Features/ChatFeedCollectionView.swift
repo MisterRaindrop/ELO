@@ -26,13 +26,18 @@ struct ChatFeedScrollCommand: Equatable {
     }
 }
 
-/// Lightweight row descriptor diffed in O(N) by `ChatFeedCollectionView`.
+/// Lightweight descriptor. A session window publishes only the indices touched by a page.
 struct ChatFeedRowItem: Identifiable {
     let id: String
     /// Stable content hash; unchanged rows skip cell reconfiguration completely.
     let contentSignature: Int
     /// Non-nil for assistant pure-prose candidates eligible for zero-HostingController UIKit cells.
     let proseText: String?
+    enum Accessory: Equatable {
+        case sender(String)
+        case dailyFooter(String)
+    }
+    let accessory: Accessory?
     /// Text used by native copy / voice summary context menus on prose cells.
     let copyText: String?
     /// Optional text to warm in `ChatTextLayoutEngine` / `ChatMarkdownCache` ahead of scroll.
@@ -48,6 +53,7 @@ struct ChatFeedRowItem: Identifiable {
         id: String,
         contentSignature: Int,
         proseText: String? = nil,
+        accessory: Accessory? = nil,
         copyText: String? = nil,
         prefetchText: String? = nil,
         expanded: Bool = false,
@@ -56,20 +62,58 @@ struct ChatFeedRowItem: Identifiable {
     ) {
         self.id = id
         self.contentSignature = contentSignature
-        self.proseText = proseText
+        self.proseText = proseText.flatMap { $0.utf8.count <= ChatTextLayoutEngine.maxNativeBytes ? $0 : nil }
+        self.accessory = accessory
         self.copyText = copyText
-        self.prefetchText = prefetchText ?? proseText
+        self.prefetchText = (prefetchText ?? proseText).flatMap {
+            $0.utf8.count <= ChatTextLayoutEngine.maxNativeBytes ? $0 : nil
+        }
         self.expanded = expanded
         self.stableHeight = stableHeight
         self.anchorsViewport = anchorsViewport
     }
 }
 
-/// High-frequency 120Hz ProMotion chat list built on `UICollectionView`,
-/// `UICollectionViewDiffableDataSource`, `UICollectionViewDataSourcePrefetching`,
-/// native UIKit prose cells with exact CoreText heights, and recycled `UIHostingConfiguration` hybrid cells.
+/// Value snapshots let SwiftUI coalesce revisions safely. Copy-on-write only
+/// touches the index of pages and the 64-row pages that actually changed.
+struct ChatFeedWindow {
+    private static let size = 64
+    private var pages: [[ChatFeedRowItem]] = []
+    private(set) var count = 0
+    private(set) var version = UUID()
+    private(set) var base: UUID?
+    private(set) var unchangedPrefix = 0
+    private(set) var edits: [Int] = []
+
+    subscript(index: Int) -> ChatFeedRowItem {
+        pages[index / Self.size][index % Self.size]
+    }
+
+    mutating func update(keeping prefix: Int?, edits: Set<Int> = [], count: Int, row: (Int) -> ChatFeedRowItem) {
+        base = prefix == nil ? nil : version
+        version = UUID()
+        unchangedPrefix = prefix ?? 0
+        self.edits = edits.filter { $0 >= 0 && $0 < unchangedPrefix }.sorted()
+        for index in self.edits { pages[index / Self.size][index % Self.size] = row(index) }
+        if self.count > unchangedPrefix {
+            let n = (unchangedPrefix + Self.size - 1) / Self.size
+            pages.removeLast(pages.count - n)
+            let partial = unchangedPrefix % Self.size
+            if partial > 0 { pages[n - 1].removeLast(pages[n - 1].count - partial) }
+        }
+        for index in unchangedPrefix..<count {
+            if index.isMultiple(of: Self.size) { pages.append([]) }
+            pages[index / Self.size].append(row(index))
+        }
+        self.count = count
+    }
+}
+
+/// UIKit owns the visible cells. The data source keeps a stable ID index and
+/// applies inserts and edits directly without recreating a diffable snapshot.
 struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
-    let items: [ChatFeedRowItem]
+    var items: [ChatFeedRowItem] = []
+    var window: ChatFeedWindow?
     let dark: Bool
     let spacing: CGFloat
     let horizontalInset: CGFloat
@@ -128,11 +172,16 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         context.coordinator.apply(parent: self, to: collectionView)
     }
 
-    @MainActor final class Coordinator: NSObject, UICollectionViewDelegate, UICollectionViewDataSourcePrefetching,
+    @MainActor final class Coordinator: NSObject, UICollectionViewDelegate, UICollectionViewDataSource, UICollectionViewDataSourcePrefetching,
                                         UIGestureRecognizerDelegate {
         private var parent: ChatFeedCollectionView
         private weak var collectionView: UICollectionView?
-        private var dataSource: UICollectionViewDiffableDataSource<Int, String>?
+        private var makeCell: ((UICollectionView, IndexPath, String) -> UICollectionViewCell)!
+        private var indexByID: [String: Int] = [:]
+        private var appliedVersion: UUID?
+        private var readyIDs = Set<String>()
+        private var reconfiguring = Set<String>()
+        private var refreshScheduled = false
         private var itemsByID: [String: ChatFeedRowItem] = [:]
         private var orderedIDs: [String] = []
         private var isProseByID: [String: Bool] = [:]
@@ -206,13 +255,25 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 let width = self.currentContentWidth(in: collectionView)
                 let category = collectionView.traitCollection.preferredContentSizeCategory
                 let layout = item.proseText.flatMap {
-                    ChatTextLayoutEngine.shared.proseLayout(
+                    ChatTextLayoutEngine.shared.cachedProseLayout(
                         for: $0, width: width, dark: self.parent.dark, category: category
                     )
                 }
+                cell.layoutTask?.cancel()
+                if layout == nil, let source = item.proseText {
+                    let dark = self.parent.dark
+                    cell.layoutTask = Task { [weak self] in
+                        await ChatTextLayoutEngine.shared.prepareForDisplay(for: source, width: width, dark: dark, category: category)
+                        guard !Task.isCancelled, let self, self.parent.dark == dark,
+                              let view = self.collectionView, view.traitCollection.preferredContentSizeCategory == category,
+                              !self.widthChanged(width), self.itemsByID[itemID]?.proseText == source else { return }
+                        self.scheduleRefresh(itemID)
+                    }
+                }
                 cell.configure(
                     attributed: layout?.attributed,
-                    exactHeight: layout?.height,
+                    exactHeight: layout?.height ?? 66,
+                    accessory: item.accessory, dark: self.parent.dark, width: width,
                     copyText: item.copyText ?? item.proseText,
                     onOpenURL: self.parent.onOpenURL,
                     onOpenFile: self.parent.onOpenFile,
@@ -244,12 +305,15 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 .margins(.all, 0)
             }
 
-            dataSource = UICollectionViewDiffableDataSource<Int, String>(collectionView: collectionView) {
+            makeCell = {
                 [weak self] collectionView, indexPath, itemID in
                 guard let self, let item = self.itemsByID[itemID] else {
                     return collectionView.dequeueConfiguredReusableCell(using: hybridRegistration, for: indexPath, item: itemID)
                 }
-                let isProse = self.usesProseCell(item, in: collectionView)
+                // A cache worker can finish between scheduling and dequeuing.
+                // Reconfiguration must always return the same registration.
+                let isProse = self.reconfiguring.contains(itemID) ? self.isProseByID[itemID] == true
+                    : self.usesProseCell(item, in: collectionView)
                 self.isProseByID[itemID] = isProse
                 if isProse {
                     return collectionView.dequeueConfiguredReusableCell(using: proseRegistration, for: indexPath, item: itemID)
@@ -257,18 +321,77 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 return collectionView.dequeueConfiguredReusableCell(using: hybridRegistration, for: indexPath, item: itemID)
             }
 
+            collectionView.dataSource = self
             (collectionView as? ChatFeedView)?.onLayout = { [weak self] in self?.scheduleGeometryUpdate() }
             collectionView.registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) {
                 [weak self] (_: UICollectionView, _: UITraitCollection) in self?.scheduleGeometryUpdate()
             }
         }
 
+        func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+            orderedIDs.count
+        }
+
+        func collectionView(_ view: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+            makeCell(view, indexPath, orderedIDs[indexPath.item])
+        }
+
+        private func indexPath(for id: String) -> IndexPath? {
+            indexByID[id].map { IndexPath(item: $0, section: 0) }
+        }
+
+        private func itemIdentifier(for path: IndexPath) -> String? {
+            orderedIDs.indices.contains(path.item) ? orderedIDs[path.item] : nil
+        }
+
         private func usesProseCell(_ item: ChatFeedRowItem, in collectionView: UICollectionView) -> Bool {
             guard let text = item.proseText, !text.isEmpty else { return false }
-            return ChatTextLayoutEngine.shared.proseLayout(
+            return !ChatTextLayoutEngine.shared.requiresHybridCell(
                 for: text, width: currentContentWidth(in: collectionView), dark: parent.dark,
                 category: collectionView.traitCollection.preferredContentSizeCategory
-            ) != nil
+            )
+        }
+
+        private func scheduleRefresh(_ id: String) {
+            readyIDs.insert(id)
+            guard !refreshScheduled else { return }
+            refreshScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let view = self.collectionView else { return }
+                self.refreshScheduled = false
+                let ids = self.readyIDs
+                self.readyIDs.removeAll()
+                // UIKit can move before SwiftUI receives scroll metrics. A
+                // completed layout must not pull an already scrolled reader back.
+                let pinned = self.shouldPinBottom && self.isNearBottom(view, contentHeight: view.contentSize.height,
+                                                                      height: view.bounds.height, insets: view.adjustedContentInset)
+                let anchor = pinned ? nil : self.viewportAnchor(for: nil, in: view)
+                self.applyingUpdate = true
+                self.refresh(ids, in: view)
+                if let anchor { self.restore(anchor, in: view) }
+                else if pinned { self.pinBottomIfNeeded(in: view) }
+                self.applyingUpdate = false
+                self.scheduleScrollMetrics()
+            }
+        }
+
+        private func refresh(_ ids: Set<String>, in view: UICollectionView) {
+            var reload: [IndexPath] = []
+            var configure: [IndexPath] = []
+            for id in ids {
+                guard let item = itemsByID[id], let path = indexPath(for: id) else { continue }
+                if let wasProse = isProseByID[id], wasProse != usesProseCell(item, in: view) {
+                    reload.append(path)
+                } else {
+                    if isProseByID[id] != nil { reconfiguring.insert(id) }
+                    configure.append(path)
+                }
+            }
+            UIView.performWithoutAnimation {
+                if !reload.isEmpty { view.reloadItems(at: reload) }
+                if !configure.isEmpty { view.reconfigureItems(at: configure) }
+            }
+            reconfiguring.removeAll(keepingCapacity: true)
         }
 
         func apply(parent: ChatFeedCollectionView, to collectionView: UICollectionView) {
@@ -280,8 +403,14 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 || lastTrailingMargin != parent.trailingMargin
             let darkChanged = lastDark != parent.dark
 
-            let sameBuffer = orderedIDs.count == parent.items.count && self.parent.items.withUnsafeBufferPointer { old in
-                parent.items.withUnsafeBufferPointer { old.baseAddress == $0.baseAddress && old.count == $0.count }
+            let sameBuffer: Bool
+            if let window = parent.window {
+                sameBuffer = window.version == appliedVersion
+            } else {
+                sameBuffer = appliedVersion == nil && orderedIDs.count == parent.items.count
+                    && self.parent.items.withUnsafeBufferPointer { old in
+                        parent.items.withUnsafeBufferPointer { old.baseAddress == $0.baseAddress && old.count == $0.count }
+                    }
             }
             self.parent = parent
             lastDark = parent.dark
@@ -305,7 +434,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 parent.onViewportChange?(.init(width: width, dark: parent.dark, category: category))
             }
             if sameBuffer, !sizingChanged, !darkChanged, let command {
-                let anchor = viewportAnchor(for: command, nextItems: itemsByID, in: collectionView)
+                let anchor = viewportAnchor(for: command, in: collectionView)
                 if collectionView.bounds.height > 0, execute(command, preserved: anchor, in: collectionView) {
                     lastScrollCommandToken = command.token
                     didInitialBottomAnchor = true
@@ -314,58 +443,116 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 return
             }
 
-            var nextByID: [String: ChatFeedRowItem] = Dictionary(minimumCapacity: parent.items.count)
-            var nextOrderedIDs: [String] = []
-            nextOrderedIDs.reserveCapacity(parent.items.count)
-            var changedIDs: [String] = []
-            var reloadedIDs: [String] = []
-
-            for item in parent.items {
-                guard nextByID[item.id] == nil else { continue }
-                nextByID[item.id] = item
-                nextOrderedIDs.append(item.id)
-                guard let previous = itemsByID[item.id],
-                      previous.contentSignature != item.contentSignature || previous.proseText != item.proseText
-                        || darkChanged || sizingChanged else { continue }
-                // Reconfiguration requires the same reuse registration. This includes cells UIKit has prefetched.
-                if previous.proseText != item.proseText, let wasProse = isProseByID[item.id],
-                   wasProse != usesProseCell(item, in: collectionView) {
-                    reloadedIDs.append(item.id)
-                } else {
-                    changedIDs.append(item.id)
+            var changed = Set<String>()
+            var orderChanged = false
+            var preserve: ViewportAnchor?
+            let preservePosition = command != nil || isUserScrolling || !parent.followsBottom()
+            func differs(_ a: ChatFeedRowItem, _ b: ChatFeedRowItem) -> Bool {
+                a.contentSignature != b.contentSignature || a.proseText != b.proseText || a.accessory != b.accessory
+            }
+            if !sameBuffer, let window = parent.window, let base = window.base,
+               base == appliedVersion, window.unchangedPrefix <= orderedIDs.count,
+               window.edits.allSatisfy({ orderedIDs[$0] == window[$0].id }),
+               validSuffix(window) {
+                if preservePosition { preserve = viewportAnchor(for: command, in: collectionView) }
+                let first = window.unchangedPrefix
+                let oldCount = orderedIDs.count
+                for i in window.edits {
+                    let row = window[i]
+                    if let old = itemsByID[row.id], differs(old, row) { changed.insert(row.id) }
+                    itemsByID[row.id] = row
                 }
+                // Leave unchanged footer IDs in place when just an earlier tool completed.
+                var start = first
+                while start < min(oldCount, window.count), orderedIDs[start] == window[start].id {
+                    let row = window[start]
+                    if let old = itemsByID[row.id], differs(old, row) { changed.insert(row.id) }
+                    itemsByID[row.id] = row
+                    start += 1
+                }
+                if start != oldCount || start != window.count {
+                    orderChanged = true
+                    UIView.performWithoutAnimation {
+                        collectionView.performBatchUpdates { [self] in
+                            for i in start..<oldCount {
+                                let id = orderedIDs[i]
+                                itemsByID.removeValue(forKey: id)
+                                indexByID.removeValue(forKey: id)
+                                isProseByID.removeValue(forKey: id)
+                            }
+                            orderedIDs.removeLast(oldCount - start)
+                            for i in start..<window.count {
+                                let row = window[i]
+                                itemsByID[row.id] = row
+                                indexByID[row.id] = i
+                                orderedIDs.append(row.id)
+                            }
+                            collectionView.deleteItems(at: (start..<oldCount).map { IndexPath(item: $0, section: 0) })
+                            collectionView.insertItems(at: (start..<window.count).map { IndexPath(item: $0, section: 0) })
+                        }
+                    }
+                }
+            } else if !sameBuffer {
+                // Rebuild only on initial load, discontinuous revisions, history or regrouping.
+                let count = parent.window?.count ?? parent.items.count
+                var lookup = [String: ChatFeedRowItem](minimumCapacity: count)
+                var ids: [String] = []
+                ids.reserveCapacity(count)
+                for i in 0..<count {
+                    let row = parent.window?[i] ?? parent.items[i]
+                    guard lookup[row.id] == nil else { continue }
+                    lookup[row.id] = row
+                    ids.append(row.id)
+                    if let old = itemsByID[row.id], differs(old, row) { changed.insert(row.id) }
+                }
+                if preservePosition { preserve = viewportAnchor(for: command, nextItems: lookup, in: collectionView) }
+                orderChanged = ids != orderedIDs
+                if !orderChanged {
+                    itemsByID = lookup
+                } else {
+                    // Retain visible cells on a prepend, including feeds without
+                    // an explicit delta (Daily and Bot use full descriptors).
+                    let common = min(orderedIDs.count, ids.count)
+                    var head = 0
+                    var tail = 0
+                    while head < common, orderedIDs[head] == ids[head] { head += 1 }
+                    while head + tail < common, orderedIDs[orderedIDs.count - 1 - tail] == ids[ids.count - 1 - tail] {
+                        tail += 1
+                    }
+                    let removed = head..<(orderedIDs.count - tail)
+                    let inserted = head..<(ids.count - tail)
+                    let indices = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, $0.offset) })
+                    UIView.performWithoutAnimation {
+                        if head == 0 && tail == 0 {
+                            itemsByID = lookup
+                            orderedIDs = ids
+                            indexByID = indices
+                            isProseByID.removeAll()
+                            changed.removeAll()
+                            collectionView.reloadData()
+                        } else {
+                            for i in removed { isProseByID.removeValue(forKey: orderedIDs[i]) }
+                            for i in inserted { changed.remove(ids[i]) }
+                            collectionView.performBatchUpdates { [self] in
+                                itemsByID = lookup
+                                orderedIDs = ids
+                                indexByID = indices
+                                collectionView.deleteItems(at: removed.map { IndexPath(item: $0, section: 0) })
+                                collectionView.insertItems(at: inserted.map { IndexPath(item: $0, section: 0) })
+                            }
+                        }
+                    }
+                }
+            } else if preservePosition {
+                preserve = viewportAnchor(for: command, in: collectionView)
             }
-
-            let orderChanged = nextOrderedIDs != orderedIDs
-            let snapshotChanged = orderChanged || !changedIDs.isEmpty || !reloadedIDs.isEmpty
-            let preserve: ViewportAnchor?
-            if let command {
-                preserve = viewportAnchor(for: command, nextItems: nextByID, in: collectionView)
-            } else if snapshotChanged || sizingChanged, isUserScrolling || !parent.followsBottom() {
-                preserve = viewportAnchor(for: nil, nextItems: nextByID, in: collectionView)
-            } else {
-                preserve = nil
+            appliedVersion = parent.window?.count == orderedIDs.count ? parent.window?.version : nil
+            if sizingChanged || darkChanged {
+                changed.formUnion(isProseByID.keys)
             }
-            itemsByID = nextByID
-            orderedIDs = nextOrderedIDs
+            let snapshotChanged = orderChanged || !changed.isEmpty || darkChanged
+            if !changed.isEmpty { refresh(changed, in: collectionView) }
             prewarmTailIfNeeded(in: collectionView)
-
-            if let dataSource, snapshotChanged {
-                var snapshot: NSDiffableDataSourceSnapshot<Int, String>
-                if orderChanged {
-                    isProseByID = isProseByID.filter { nextByID[$0.key] != nil }
-                    snapshot = NSDiffableDataSourceSnapshot()
-                    snapshot.appendSections([0])
-                    snapshot.appendItems(nextOrderedIDs, toSection: 0)
-                } else {
-                    snapshot = dataSource.snapshot()
-                }
-                snapshot.reloadItems(reloadedIDs)
-                snapshot.reconfigureItems(changedIDs)
-                UIView.performWithoutAnimation {
-                    dataSource.apply(snapshot, animatingDifferences: false)
-                }
-            }
             // Reconfigure already invalidates the affected self-sizing cells.
             // Invalidating the section here discards every other measured height.
             if sizingChanged { collectionView.collectionViewLayout.invalidateLayout() }
@@ -381,6 +568,16 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             centerShortContent(in: collectionView)
             if orderChanged { lastReportedVisibleIDs = [] }
             scheduleScrollMetrics()
+        }
+
+        private func validSuffix(_ window: ChatFeedWindow) -> Bool {
+            var seen = Set<String>()
+            for i in window.unchangedPrefix..<window.count {
+                let id = window[i].id
+                if let old = indexByID[id], old < window.unchangedPrefix { return false }
+                if !seen.insert(id).inserted { return false }
+            }
+            return true
         }
 
         private func widthChanged(_ width: CGFloat) -> Bool {
@@ -402,6 +599,10 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             let category = collectionView.traitCollection.preferredContentSizeCategory
             guard size != lastViewportSize || contentHeight != lastContentHeight || insets != lastInsets
                     || category != lastCategory else { return }
+            // Compare against the previous bottom before storing new heights.
+            // Following is a preference, not proof the user is still there.
+            let wasPinned = !didInitialBottomAnchor || lastViewportSize.height == 0 ||
+                isNearBottom(collectionView, contentHeight: lastContentHeight, height: lastViewportSize.height, insets: lastInsets)
             lastViewportSize = size
             lastContentHeight = contentHeight
             lastInsets = insets
@@ -409,7 +610,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             if !applyingUpdate, !pendingCommand, size.height > 0 {
                 // Self-sizing, keyboard and safe-area changes settle in this
                 // layout pass. Never enqueue a stale bottom correction.
-                if shouldPinBottom {
+                if shouldPinBottom && wasPinned {
                     didInitialBottomAnchor = true
                     setOffset(.greatestFiniteMagnitude, in: collectionView, animated: false)
                 }
@@ -444,16 +645,24 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             guard signature != lastPrefetchWindowSignature else { return }
             lastPrefetchWindowSignature = signature
 
-            let width = currentContentWidth(in: collectionView)
-            let category = collectionView.traitCollection.preferredContentSizeCategory
-            let prefetchItems: [(id: String, text: String)] = tailIDs.reversed().compactMap { id in
-                guard let text = itemsByID[id]?.prefetchText, !text.isEmpty else { return nil }
-                return (id: id, text: text)
+            prefetch(tailIDs.reversed(), in: collectionView)
+        }
+
+        private func prefetch(_ ids: some Sequence<String>, in view: UICollectionView) {
+            var native: [(id: String, text: String)] = []
+            var markdown: [String] = []
+            for id in ids {
+                guard let item = itemsByID[id], let text = item.prefetchText, !text.isEmpty else { continue }
+                if item.proseText != nil { native.append((id, text)) }
+                else { markdown.append(text) }
             }
-            if !prefetchItems.isEmpty {
-                ChatTextLayoutEngine.shared.prefetch(
-                    items: prefetchItems, width: width, dark: parent.dark, category: category
-                )
+            if !native.isEmpty {
+                ChatTextLayoutEngine.shared.prefetch(items: native, width: currentContentWidth(in: view),
+                                                     dark: parent.dark, category: view.traitCollection.preferredContentSizeCategory)
+            }
+            if !markdown.isEmpty {
+                ChatMarkdownCache.shared.prewarmWindow(sources: markdown, dark: parent.dark, priority: .utility,
+                                                       mode: .markdownOnly)
             }
         }
 
@@ -463,7 +672,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         }
 
         private func viewportAnchor(
-            for command: ChatFeedScrollCommand?, nextItems: [String: ChatFeedRowItem], in collectionView: UICollectionView
+            for command: ChatFeedScrollCommand?, nextItems: [String: ChatFeedRowItem]? = nil, in collectionView: UICollectionView
         ) -> ViewportAnchor? {
             var previousID: String?
             var replacementID: String?
@@ -473,17 +682,17 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 replacementID = id
             }
             let top = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
-            let firstMessage = previousID.flatMap { dataSource?.indexPath(for: $0)?.item } ?? 0
+            let firstMessage = previousID.flatMap { indexPath(for: $0)?.item } ?? 0
             for indexPath in collectionView.indexPathsForVisibleItems.sorted() where indexPath.item >= firstMessage {
-                guard let oldID = dataSource?.itemIdentifier(for: indexPath),
+                guard let oldID = itemIdentifier(for: indexPath),
                       let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame,
                       frame.maxY > top else { continue }
                 guard itemsByID[oldID]?.anchorsViewport != false else { continue }
                 let newID = oldID == previousID ? replacementID ?? oldID : oldID
-                if nextItems[newID] != nil {
+                if (nextItems ?? itemsByID)[newID] != nil {
                     return ViewportAnchor(id: newID, distanceFromTop: frame.minY - top)
                 }
-                if let remapped = parent.remapAnchor?(oldID), nextItems[remapped] != nil {
+                if let remapped = parent.remapAnchor?(oldID), (nextItems ?? itemsByID)[remapped] != nil {
                     return ViewportAnchor(id: remapped, distanceFromTop: frame.minY - top)
                 }
             }
@@ -491,7 +700,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
         }
 
         private func restore(_ anchor: ViewportAnchor, in view: UICollectionView) {
-            guard let indexPath = dataSource?.indexPath(for: anchor.id) else { return }
+            guard let indexPath = indexPath(for: anchor.id) else { return }
             // Resolve the destination directly. No intermediate scroll-to-top.
             // A newly visible estimated cell may self-size once during the move.
             for _ in 0..<2 {
@@ -512,13 +721,13 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 guard !orderedIDs.isEmpty else { return false }
                 scrollToBottom(in: collectionView, animated: animated)
             case .item(let id, let position, let animated):
-                guard let indexPath = dataSource?.indexPath(for: id) else { return false }
+                guard let indexPath = indexPath(for: id) else { return false }
                 collectionView.layoutIfNeeded()
                 isProgrammaticScroll = false
                 collectionView.scrollToItem(at: indexPath, at: position, animated: animated)
             case .preserve(_, let id):
                 let anchor = preserved ?? ViewportAnchor(id: id, distanceFromTop: 0)
-                guard dataSource?.indexPath(for: anchor.id) != nil else { return false }
+                guard indexPath(for: anchor.id) != nil else { return false }
                 isProgrammaticScroll = false
                 restore(anchor, in: collectionView)
             }
@@ -538,7 +747,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
 
         private func scrollToBottom(in collectionView: UICollectionView, animated: Bool) {
             collectionView.layoutIfNeeded()
-            if !animated, let last = orderedIDs.last, let indexPath = dataSource?.indexPath(for: last),
+            if !animated, let last = orderedIDs.last, let indexPath = indexPath(for: last),
                collectionView.cellForItem(at: indexPath) == nil {
                 // Materialize the final rows so estimated heights cannot overshoot the end.
                 collectionView.scrollToItem(at: indexPath, at: .bottom, animated: false)
@@ -573,8 +782,6 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
 
         func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
             guard !indexPaths.isEmpty else { return }
-            let width = currentContentWidth(in: collectionView)
-            let category = collectionView.traitCollection.preferredContentSizeCategory
             var indices = Set(indexPaths.map(\.item))
             if let minIndex = indices.min(), let maxIndex = indices.max() {
                 let extraStart = max(0, minIndex - 10)
@@ -583,14 +790,8 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                     for idx in extraStart...extraEnd { indices.insert(idx) }
                 }
             }
-            let pairs: [(id: String, text: String)] = indices.sorted().compactMap { idx in
-                guard orderedIDs.indices.contains(idx) else { return nil }
-                let id = orderedIDs[idx]
-                guard let text = itemsByID[id]?.prefetchText, !text.isEmpty else { return nil }
-                return (id: id, text: text)
-            }
-            guard !pairs.isEmpty else { return }
-            ChatTextLayoutEngine.shared.prefetch(items: pairs, width: width, dark: parent.dark, category: category)
+            prefetch(indices.sorted().compactMap { orderedIDs.indices.contains($0) ? orderedIDs[$0] : nil },
+                     in: collectionView)
         }
 
         func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
@@ -652,13 +853,17 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             }
         }
 
+        private func isNearBottom(_ view: UICollectionView, contentHeight: CGFloat, height: CGFloat, insets: UIEdgeInsets) -> Bool {
+            let bottom = max(-insets.top, contentHeight + insets.bottom - height)
+            let tolerance: CGFloat = parent.onApproachTop == nil ? 65 : 2
+            return view.contentOffset.y >= bottom - tolerance
+        }
+
         private func reportScrollMetrics(in collectionView: UICollectionView) {
             let height = collectionView.bounds.height
             if height > 0 {
-                let insets = collectionView.adjustedContentInset
-                let bottom = max(-insets.top, collectionView.contentSize.height + insets.bottom - height)
-                let tolerance: CGFloat = parent.onApproachTop == nil ? 65 : 2
-                let atBottom = collectionView.contentOffset.y >= bottom - tolerance
+                let atBottom = isNearBottom(collectionView, contentHeight: collectionView.contentSize.height, height: height,
+                                            insets: collectionView.adjustedContentInset)
                 if lastReportedAtBottom != atBottom {
                     lastReportedAtBottom = atBottom
                     parent.onAtBottomChanged?(atBottom)
@@ -674,7 +879,7 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
             if parent.onVisibleIDsChanged != nil {
                 let visibleIDs = collectionView.indexPathsForVisibleItems
                     .sorted()
-                    .compactMap { dataSource?.itemIdentifier(for: $0) }
+                    .compactMap { itemIdentifier(for: $0) }
                 if visibleIDs != lastReportedVisibleIDs {
                     lastReportedVisibleIDs = visibleIDs
                     parent.onVisibleIDsChanged?(visibleIDs)
@@ -704,11 +909,16 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
     }
 }
 
-/// Zero-HostingController native UIKit cell for pure-prose Markdown messages.
+/// Native text cell with optional small metadata views for Daily and Bot.
 /// Uses exact CoreText pre-measured heights so scrolling skips Auto Layout entirely.
 @MainActor private final class ChatProseCollectionViewCell: UICollectionViewCell, UITextViewDelegate, UIContextMenuInteractionDelegate {
     private let textView = UITextView()
+    var layoutTask: Task<Void, Never>?
+    isolated deinit { layoutTask?.cancel() }
     private var cachedHeight: CGFloat?
+    private var metadataView: UIView?
+    private var headerHeight: CGFloat = 0
+    private var footerHeight: CGFloat = 0
     private var copyText: String?
     private var onOpenURL: ((URL) -> Void)?
     private var onOpenFile: ((String) -> Void)?
@@ -738,6 +948,8 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        layoutTask?.cancel()
+        layoutTask = nil
         cachedHeight = nil
         copyText = nil
         onOpenURL = nil
@@ -748,22 +960,55 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if textView.frame != contentView.bounds {
-            textView.frame = contentView.bounds
+        let frame = contentView.bounds.inset(by: .init(top: headerHeight, left: 0, bottom: footerHeight, right: 0))
+        if textView.frame != frame { textView.frame = frame }
+        if let metadataView {
+            metadataView.frame = CGRect(x: 0, y: headerHeight > 0 ? 0 : frame.maxY + 8,
+                                        width: frame.width, height: max(headerHeight - 8, footerHeight - 16))
         }
     }
 
     func configure(
         attributed: NSAttributedString?,
         exactHeight: CGFloat?,
+        accessory: ChatFeedRowItem.Accessory?, dark: Bool, width: CGFloat,
         copyText: String?,
         onOpenURL: ((URL) -> Void)?,
         onOpenFile: ((String) -> Void)?,
         onCopyText: ((String) -> Void)?,
         onSpeakText: ((String) -> Void)?
     ) {
-        if self.cachedHeight != exactHeight {
-            self.cachedHeight = exactHeight
+        metadataView?.removeFromSuperview()
+        metadataView = nil
+        headerHeight = 0
+        footerHeight = 0
+        let palette = Palette(dark: dark)
+        switch accessory {
+        case .sender(let name):
+            headerHeight = ceil(UIFont.preferredFont(forTextStyle: .caption1, compatibleWith: traitCollection).lineHeight) + 8
+            metadataView = UIHostingConfiguration {
+                Text(name).font(.caption.weight(.semibold)).foregroundStyle(palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+            }.margins(.all, 0).makeContentView()
+        case .dailyFooter(let model):
+            footerHeight = max(32, ceil(UIFont.preferredFont(forTextStyle: .caption2, compatibleWith: traitCollection).lineHeight)) + 16
+            metadataView = UIHostingConfiguration {
+                DailyChatAssistantFooter(text: copyText ?? "", model: model)
+                    .frame(maxWidth: .infinity, alignment: .leading).environment(\.moshiPalette, palette)
+            }.margins(.all, 0).makeContentView()
+        case nil: break
+        }
+        if let metadataView {
+            metadataView.backgroundColor = .clear
+            contentView.addSubview(metadataView)
+            // Sender and model names may wrap to several lines at accessibility sizes.
+            let height = ceil(metadataView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+            if headerHeight > 0 { headerHeight = max(headerHeight, height + 8) }
+            else { footerHeight = max(footerHeight, height + 16) }
+        }
+        let measured = exactHeight.map { $0 + headerHeight + footerHeight }
+        if self.cachedHeight != measured {
+            self.cachedHeight = measured
             contentView.invalidateIntrinsicContentSize()
         }
         self.copyText = copyText

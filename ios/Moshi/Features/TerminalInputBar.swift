@@ -46,11 +46,12 @@ struct TerminalInputBar: View {
         VStack(spacing: 0) {
             if !hidesKeys || directInput || keyboardShown {
             HStack(spacing: 2) {
-                Button { directInput.toggle() } label: {
-                    if store.claudeStyle { Text(directInput ? "直连" : "编辑").modifier(TUIKeycap(on: directInput)) }
+                Button { Haptics.select(); directInput.toggle() } label: {
+                    if store.claudeStyle { Text(directInput ? "直连" : "编辑").modifier(TUIKeycap(on: directInput)).controlHitTarget() }
                     else {
                         Text(directInput ? "直连" : "编辑").font(.caption.weight(.bold)).padding(.horizontal, 9).frame(height: 28)
                             .background(palette.floatingButton, in: Capsule())
+                            .controlHitTarget()
                     }
                 }.buttonStyle(.plain).accessibilityLabel(directInput ? "直接输入" : "输入框")
                     .accessibilityHint("切换：写好再发，或每个按键直接发到终端").accessibilityIdentifier("terminal.inputMode")
@@ -64,8 +65,8 @@ struct TerminalInputBar: View {
                     if let attach { Button("添加附件", systemImage: "paperclip", action: attach) }
                     Button("粘贴", systemImage: "doc.on.clipboard") { model.view?.paste(nil) }
                 } label: {
-                    if store.claudeStyle { Text("⋯").modifier(TUIKeycap(on: false)) }
-                    else { Text("⋯").font(.system(size: 19, weight: .bold)).frame(width: 34, height: 34) }
+                    if store.claudeStyle { Text("⋯").modifier(TUIKeycap(on: false)).controlHitTarget() }
+                    else { Text("⋯").font(.system(size: 19, weight: .bold)).controlHitTarget() }
                 }
                     .accessibilityLabel("更多按键操作").accessibilityIdentifier("terminal.toolbar.more")
                 Button {
@@ -73,8 +74,8 @@ struct TerminalInputBar: View {
                     else if directInput { _ = model.view?.becomeFirstResponder() }
                     else { model.draftFocused = true }
                 } label: {
-                    if store.claudeStyle { Text(keyboardShown ? "收起" : "键盘").modifier(TUIKeycap(on: keyboardShown)) }
-                    else { keyboardLabel }
+                    if store.claudeStyle { Text(keyboardShown ? "收起" : "键盘").modifier(TUIKeycap(on: keyboardShown)).controlHitTarget() }
+                    else { keyboardLabel.controlHitTarget() }
                 }.buttonStyle(.plain).accessibilityLabel("显示或收起键盘").accessibilityIdentifier("terminal.keyboard")
             }
             .modifier(ToolbarStrip(claudeStyle: store.claudeStyle, directInput: directInput, palette: palette))
@@ -148,13 +149,14 @@ struct TerminalInputBar: View {
         if store.claudeStyle {
             Group {
                 if isDirectionPad { DirectionPadIcon(size: size) } else { Text(text) }
-            }.modifier(TUIKeycap(on: on))
+            }.modifier(TUIKeycap(on: on)).controlHitTarget()
         } else {
             TerminalKeyGlyph(glyph: text, isDirectionPad: isDirectionPad, size: size)
                 .lineLimit(1)
                 .padding(.horizontal, 6).frame(minWidth: 36, minHeight: 32)
                 .foregroundStyle(on ? palette.terminalBackground : palette.toolbarIcon)
                 .background(on ? palette.terminalText : .clear, in: Capsule())
+                .controlHitTarget()
         }
     }
     /// A symbol key types into the draft while composing, else straight to the terminal.
@@ -216,7 +218,7 @@ struct TerminalInputBar: View {
     }
     private func key(_ label: String, _ value: TerminalKey, modifiers: TerminalInputModifiers = []) -> some View {
         Button(label) { model.sendKey(value, modifiers: modifiers) }.font(.system(size: 12, weight: .medium, design: .monospaced))
-            .frame(minWidth: label == "Ctrl-C" ? 54 : 40, minHeight: 44).disabled(!model.connected || model.isSendingDraft)
+            .frame(minWidth: label == "Ctrl-C" ? 54 : 44, minHeight: 44).disabled(!model.connected || model.isSendingDraft)
             .accessibilityIdentifier("terminal.key.\(label)")
     }
 }
@@ -241,7 +243,7 @@ private struct TerminalDraftRow: View {
                                   background: palette.toolbarBackground) { editDraft() }.padding(.horizontal, 12)
             }
             HStack(alignment: .bottom, spacing: 6) {
-                VoiceBarToggle(talk: $talk, tint: c.secondary).padding(.bottom, 4)
+                VoiceBarToggle(talk: $talk, tint: c.secondary)
                 if talk {
                     holdButton(background: palette.toolbarBackground, foreground: palette.terminalText).padding(.vertical, 4)
                 } else {
@@ -254,9 +256,9 @@ private struct TerminalDraftRow: View {
                         editor
                     }
                 }
-                Button { Task { await model.submitDraft() } } label: {
+                Button { MoshiHaptics.play(.send); submitCurrentDraft() } label: {
                     Group { if model.isSendingDraft { ProgressView().controlSize(.small) } else { Text("⏎").font(.system(size: 15, weight: .bold, design: .monospaced)) } }
-                        .foregroundStyle(canSend ? c.orange : c.rule).frame(minWidth: 30, minHeight: 36)
+                        .foregroundStyle(canSend ? c.orange : c.rule).controlHitTarget()
                 }.buttonStyle(.plain).disabled(!canSend).accessibilityLabel("发送到终端").accessibilityIdentifier("terminal.send")
             }.padding(.horizontal, 8)
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(c.rule))
@@ -280,8 +282,8 @@ private struct TerminalDraftRow: View {
                 VoiceDraftPreview(text: model.draft, foreground: palette.terminalText, secondary: palette.terminalSecondary,
                                   background: palette.floatingButton) { editDraft() }
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                VoiceBarToggle(talk: $talk, tint: palette.terminalSecondary, size: 30).padding(.bottom, 5)
+            HStack(alignment: .bottom, spacing: 2) {
+                VoiceBarToggle(talk: $talk, tint: palette.terminalSecondary, size: 30)
                 if talk {
                     holdButton(background: palette.floatingButton, foreground: palette.terminalText)
                 } else {
@@ -298,13 +300,13 @@ private struct TerminalDraftRow: View {
                         .background(palette.floatingButton, in: .rect(cornerRadius: 20))
                         .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(palette.terminalRule, lineWidth: 0.5))
                 }
-                Button { Haptics.tap(); Task { await model.submitDraft() } } label: {
+                Button { MoshiHaptics.play(.send); submitCurrentDraft() } label: {
                     Group {
                         if model.isSendingDraft { ProgressView().controlSize(.small).tint(palette.terminalBackground) }
                         else { Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold)) }
                     }.frame(width: 32, height: 32).foregroundStyle(canSend ? palette.terminalBackground : palette.terminalSecondary)
                         .background(canSend ? palette.terminalText : palette.terminalRule, in: .circle)
-                        .frame(width: 36, height: 40).contentShape(Rectangle())
+                        .controlHitTarget()
                 }.buttonStyle(.plain).disabled(!canSend).accessibilityLabel("发送到终端").accessibilityIdentifier("terminal.send")
             }
             if let error = model.draftError {
@@ -312,6 +314,14 @@ private struct TerminalDraftRow: View {
             }
         }.padding(.horizontal, 10).padding(.vertical, 7)
     }
+    private func submitCurrentDraft() {
+        let target = model.scratch
+        Task {
+            guard model.scratch === target else { return }
+            await model.submitDraft()
+        }
+    }
+
     private var canSend: Bool { model.connected && !model.isSendingDraft && !composing && model.hasDraft }
     private func editDraft() { talk = false; model.draftFocused = true }
     /// What was said joins the draft. Enter is pressed only when the user chose "直接发出"
@@ -326,7 +336,7 @@ private struct TerminalDraftRow: View {
                          },
                          finished: { text, zone in
                              model.draft = SegmentedTranscript.join(model.draft, text)
-                             if zone == .send && VoiceSettings.shared.preferences.afterRelease == .send { Task { await model.submitDraft() } }
+                             if zone == .send && VoiceSettings.shared.preferences.afterRelease == .send { submitCurrentDraft() }
                          })
     }
     /// Attached images, small inside the field; each path is typed only when the draft is sent.
@@ -404,7 +414,7 @@ struct DirectionPadIcon: View {
     }
 }
 
-/// The shortcut keys: a flat 38 pt strip in the app style, the bordered keycaps in the Claude TUI style.
+/// The shortcut keys: a flat strip in the app style, bordered keycaps in the Claude TUI style.
 private struct ToolbarStrip: ViewModifier {
     let claudeStyle: Bool
     let directInput: Bool
@@ -414,7 +424,7 @@ private struct ToolbarStrip: ViewModifier {
             content.padding(.horizontal, 6).frame(height: 48).foregroundStyle(palette.toolbarIcon)
                 .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, directInput ? 6 : 2)
         } else {
-            content.padding(.horizontal, 6).frame(height: 38).foregroundStyle(palette.toolbarIcon)
+            content.padding(.horizontal, 6).frame(height: 44).foregroundStyle(palette.toolbarIcon)
                 .overlay(alignment: .bottom) { if !directInput { Rectangle().fill(palette.terminalRule).frame(height: 0.5) } }
         }
     }

@@ -3,13 +3,123 @@ import PhotosUI
 import ImageIO
 import MoshiCore
 
+/// Keep the submitted bubble independent of subsequent composer edits and other mutations.
+struct DailyPendingMessage {
+    let scope: ConversationScope
+    let connection: UUID
+    let instance: String?
+    let id: String
+    let chatID: String?
+    let text: String
+    let imageCount: Int
+    let thumbnail: DailyChatImage?
+
+    init(_ submission: DailyChatSubmission, connection: UUID, instance: String?) {
+        scope = submission.scope
+        self.connection = connection
+        self.instance = instance
+        id = submission.messageID
+        chatID = submission.payload["chatId"]?.string
+        text = String((submission.payload["text"]?.string ?? "").prefix(120))
+        let images = submission.payload["images"]?.array ?? []
+        imageCount = images.count
+        thumbnail = images.first.flatMap { item in
+            guard let data = item["data"].string else { return nil }
+            return DailyChatImage(name: item["name"].string ?? "图片",
+                                  mimeType: item["mimeType"].string ?? "image/jpeg", data: data)
+        }
+    }
+
+    func matches(scope: ConversationScope, connection: UUID, instance: String?) -> Bool {
+        // A legacy or first command may be the first response carrying an instance ID.
+        self.scope == scope && self.connection == connection && (self.instance == nil || self.instance == instance)
+    }
+
+    /// Older Mac versions omit the echo. A supplied echo must identify this exact request.
+    func accepts(chatID: String, echo: String?) -> Bool {
+        !chatID.isEmpty && (self.chatID == nil || self.chatID == chatID) && (echo == nil || echo == id)
+    }
+
+    static func failureMessage(_ error: Error, dispatched: Bool) -> String {
+        let status = (error as? MacError)?.statusCode ?? 0
+        if !dispatched || [400, 401, 403, 404, 405, 413, 415, 422, 429].contains(status) {
+            return "发送失败。\(error.localizedDescription)"
+        }
+        // A timeout, disconnect or missing/malformed acknowledgement can follow a successful write.
+        return "发送结果未知。请先核对对话记录再重试。\(error.localizedDescription)"
+    }
+}
+
+struct DailyPendingBubble: View {
+    let message: DailyPendingMessage
+    @Environment(\.moshiPalette) private var palette
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 32)
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(spacing: 8) {
+                    if let thumbnail = message.thumbnail {
+                        DailyChatImagePreviewThumbnail(image: thumbnail, side: 44, cornerRadius: 8)
+                    }
+                    if message.imageCount > 1 || (message.imageCount > 0 && message.thumbnail == nil) {
+                        Text("\(message.imageCount) 张图片").font(.caption)
+                    }
+                    if !message.text.isEmpty {
+                        Text(verbatim: message.text).font(.callout).lineLimit(2)
+                    }
+                }
+                .padding(10)
+                .background(palette.bubble, in: .rect(cornerRadius: 16))
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("发送中").font(.caption)
+                }
+                .foregroundStyle(palette.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("dailyChat.pendingMessage")
+    }
+}
+
+/// One active fetch or page load. A burst leaves only the newest request,
+/// including when the active caller is a cancelled scene task.
+@MainActor final class ChatRefreshQueue {
+    private var busy = false
+    private var pending: (@MainActor () async -> Void)?
+
+    func run(_ operation: @escaping @MainActor () async -> Void) async {
+        if busy { pending = operation; return }
+        busy = true
+        await operation()
+        while let next = pending {
+            pending = nil
+            if Task.isCancelled {
+                // A replacement foreground task may have queued the new fetch.
+                await Task { await next() }.value
+            } else {
+                await next()
+            }
+        }
+        busy = false
+    }
+}
+
 @Observable @MainActor final class DailyChatStore {
-    private(set) var chats: [DailyChatSummary] = []
+    private(set) var chatsRevision: UInt64 = 0
+    private(set) var chats: [DailyChatSummary] = [] { didSet { chatsRevision &+= 1 } }
+    private var connection: UUID?
+    func matches(_ store: WorkspaceStore) -> Bool {
+        connection == store.connectionGeneration && instanceID == store.remoteInstanceID
+    }
     private(set) var error: String?
     private(set) var loaded = false
     private var version = -1
     private var clientID: ObjectIdentifier?
     private var instanceID: String?
+    @ObservationIgnored private var listQueue = ChatRefreshQueue()
     private var refreshID: UUID?
     private var lastRefresh: Date?
 
@@ -22,7 +132,8 @@ import MoshiCore
 
     func reset(for store: WorkspaceStore) {
         let client = store.macClient.map(ObjectIdentifier.init)
-        guard client != clientID || store.remoteInstanceID != instanceID else { return }
+        guard client != clientID || !matches(store) else { return }
+        connection = store.connectionGeneration
         clientID = client
         instanceID = store.remoteInstanceID
         chats = []
@@ -30,6 +141,7 @@ import MoshiCore
         loaded = false
         version = -1
         refreshID = nil
+        listQueue = ChatRefreshQueue()
         lastRefresh = nil
     }
 
@@ -41,18 +153,28 @@ import MoshiCore
     struct MutationPayload: Decodable, Sendable {
         let summaryVersion: Int?
         let chat: DailyChatSummary?
+        var clientMessageId: String? = nil
     }
 
     func refresh(_ store: WorkspaceStore, force: Bool = false) async {
         reset(for: store)
-        guard Self.supported(store), refreshID == nil else { return }
+        guard Self.supported(store) else { return }
+        if !force, refreshID != nil { return }
+        let generation = store.connectionGeneration
+        await listQueue.run { [weak self] in
+            guard let self, generation == store.connectionGeneration else { return }
+            await self.fetchList(store, force: force)
+        }
+    }
+
+    private func fetchList(_ store: WorkspaceStore, force: Bool) async {
         if !force, let lastRefresh, Date().timeIntervalSince(lastRefresh) < 3 { return }
         let refresh = UUID()
         refreshID = refresh
         defer { if refreshID == refresh { refreshID = nil } }
         do {
             let value = try await store.command("daily-chat:list", input: .null, as: ListPayload.self)
-            guard !Task.isCancelled, refreshID == refresh, instanceID == store.remoteInstanceID else { return }
+            guard !Task.isCancelled, refreshID == refresh, matches(store) else { return }
             let revision = value.summaryVersion ?? 0
             if revision >= version {
                 let ordered = value.chats.sorted(by: DailyChatSummary.displayOrder)
@@ -63,7 +185,7 @@ import MoshiCore
             error = nil
             lastRefresh = .now
         } catch {
-            if !Task.isCancelled, refreshID == refresh { self.error = error.localizedDescription }
+            if !Task.isCancelled, refreshID == refresh, matches(store) { self.error = error.localizedDescription }
         }
     }
 
@@ -145,10 +267,6 @@ struct DailyChatListView: View {
                 .disabled(!DailyChatStore.supported(store))
         }
         .modifier(DailyChatActionAlerts(options: options, chats: chats))
-        .onChange(of: store.dailyChatEventVersion) { _, _ in
-            guard DailyChatStore.supported(store) else { return }
-            Task { await chats.refresh(store, force: true) }
-        }
     }
 
     @ViewBuilder private func chatSection(_ title: String, chats summaries: ArraySlice<DailyChatSummary>) -> some View {
@@ -258,8 +376,12 @@ struct DailyChatConversationView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var createdID: String?
     @State private var timeline = DailyChatTimeline()
-    @State private var draftID = UUID().uuidString.lowercased()
-    @State private var retryMessage: (id: String, input: JSONValue)?
+    @State private var draftRevision = 0
+    @State private var retryMessage: DailyChatSubmission?
+    @State private var pendingMessage: DailyPendingMessage?
+    @State private var boundScope: ConversationScope?
+    private var draftScope: ConversationScope { store.dailyScope(id) }
+    private var draftKey: DraftKey { .scoped(.daily, draftScope) }
     @State private var draft = ChatComposerDraft()
     @State private var images: [DailyChatImage] = []
     @State private var picked: [PhotosPickerItem] = []
@@ -277,6 +399,7 @@ struct DailyChatConversationView: View {
     @State private var fetchError: String?
     @State private var acting = false
     @State private var loading = DailyChatPageLoading()
+    @State private var refreshQueue = ChatRefreshQueue()
     @State private var presentationCache = DailyChatPresentationCache()
     @State private var scrollHUD = DailyChatScrollHUDState()
     @State private var scrollCommand: ChatFeedScrollCommand?
@@ -321,13 +444,18 @@ struct DailyChatConversationView: View {
 
     var body: some View {
         conversation
-            .task(id: id ?? "new") {
-                let key = DraftKey.dailyChat(chatID: id ?? "new")
-                if draft.text.isEmpty, let saved = await DraftPersistenceHelper.shared.load(for: key),
-                   !Task.isCancelled, draft.text.isEmpty {
-                    draft.text = saved
+            .task(id: draftScope) {
+                let target = draftScope
+                if let saved = await DraftPersistenceHelper.shared.loadRecord(for: draftKey),
+                   !Task.isCancelled, draftScope == target, draft.text.isEmpty, images.isEmpty {
+                    draft.text = saved.text
+                    images = saved.images ?? []
                 }
+                guard !Task.isCancelled, draftScope == target else { return }
+                boundScope = target
+                consumeComposerIntent()
             }
+            .onChange(of: coordinator.composerRequestID) { _, _ in consumeComposerIntent() }
             .background(palette.background)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
@@ -471,6 +599,10 @@ struct DailyChatConversationView: View {
         )
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
+                if let pendingMessage, pendingMessage.matches(scope: draftScope, connection: store.connectionGeneration,
+                                                             instance: store.remoteInstanceID) {
+                    DailyPendingBubble(message: pendingMessage).id(pendingMessage.id)
+                }
                 DailyChatFloatingOverlay(
                     scrollHUD: scrollHUD,
                     status: status,
@@ -551,6 +683,14 @@ struct DailyChatConversationView: View {
         VoiceSettings.shared.preferences.afterRelease.title(terminal: false)
     }
 
+    private func consumeComposerIntent() {
+        guard boundScope == draftScope, let intent = coordinator.takeComposerIntent(for: draftScope, store: store) else { return }
+        switch intent {
+        case .beginVoice: talkBar = true
+        case .text: draft.text = intent.appending(to: draft.text)
+        }
+    }
+
     private func voiceFinished(_ text: String, _ zone: VoiceZone) {
         draft.text = SegmentedTranscript.join(draft.text, text)
         guard zone == .send, VoiceSettings.shared.preferences.afterRelease == .send, canSend else { return }
@@ -588,9 +728,8 @@ struct DailyChatConversationView: View {
                 modelSelection: modelSelectionBinding,
                 effortSelection: effortSelectionBinding
             )
-            .onChange(of: text.wrappedValue) { _, newValue in
-                DraftPersistenceHelper.shared.save(newValue, for: .dailyChat(chatID: id ?? "new"))
-            }
+            .onChange(of: text.wrappedValue) { persistEdit() }
+            .onChange(of: images) { persistEdit() }
         }
     }
 
@@ -602,6 +741,7 @@ struct DailyChatConversationView: View {
         effortSelection: Binding<MinimalEffortLevel>
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            LegacyDraftRecovery(keys: [.dailyChat(chatID: id ?? "new")], destination: draftKey, text: text, images: images)
             if let error, !error.isEmpty {
                 Text(error)
                     .font(.caption)
@@ -668,6 +808,7 @@ struct DailyChatConversationView: View {
                         .foregroundStyle(palette.ink)
                         .frame(width: 38, height: 38)
                         .background(palette.fill, in: Circle())
+                        .controlHitTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("切换到键盘")
@@ -708,11 +849,9 @@ struct DailyChatConversationView: View {
         effortSelection: Binding<MinimalEffortLevel>
     ) -> some View {
         let stopAction: (() -> Void)? = running ? { stop() } : nil
-        let photoAction: (() -> Void)? = supportsImages ? { showPhotoPicker = true } : nil
+        let photoAction: (() -> Void)? = supportsImages && images.count < 8 && !importing ? { showPhotoPicker = true } : nil
         let callbacks = MinimalCapsuleComposerCallbacks(
-            onCamera: photoAction,
             onPhotos: photoAction,
-            onFiles: photoAction,
             onVoice: {
                 talkBar = true
                 VoiceSettings.shared.preferences.talkBar = true
@@ -760,9 +899,15 @@ struct DailyChatConversationView: View {
         Task { await run("stop", .object(input)) }
     }
 
+    private func persistEdit() {
+        guard draftScope == boundScope else { return }
+        draftRevision &+= 1
+        DraftPersistenceHelper.shared.save(draft.text, for: draftKey, images: images)
+    }
+
     private var canSend: Bool {
         let bound = id == nil || selectedModelID != nil
-        return DailyChatStore.supported(store) && !acting && !importing && status != "waiting" && !running
+        return draftScope == boundScope && DailyChatStore.supported(store) && !acting && !importing && status != "waiting" && !running
             && page?.snapshot.cannotSend == nil && (id == nil || page != nil)
             && (draft.hasContent || !images.isEmpty)
             && (!bound || selectedModel?.isSelectable == true) && (images.isEmpty || supportsImages)
@@ -842,14 +987,22 @@ struct DailyChatConversationView: View {
     }
 
     private func prewarm() {
-        let sources = presentationCache.prewarmSources(dark: palette.dark)
+        let sources = presentationCache.prewarmSources(dark: palette.dark, hybridOnly: true)
         if !sources.isEmpty {
-            ChatMarkdownCache.shared.prewarmWindow(sources: sources, dark: palette.dark, priority: .utility)
+            ChatMarkdownCache.shared.prewarmWindow(sources: sources, dark: palette.dark, priority: .utility, mode: .markdownOnly)
         }
     }
 
     private func refresh() async {
-        guard let id, !loading.fetching, !loading.paging else { return }
+        guard let id, !Task.isCancelled else { return }
+        let generation = store.connectionGeneration
+        await refreshQueue.run {
+            guard self.id == id, store.connectionGeneration == generation else { return }
+            await fetchPage(id: id, generation: generation)
+        }
+    }
+
+    private func fetchPage(id: String, generation: UUID) async {
         loading.fetching = true
         defer { loading.fetching = false }
         let instance = store.remoteInstanceID
@@ -864,7 +1017,7 @@ struct DailyChatConversationView: View {
         }
         do {
             let poll = try await store.command("daily-chat:snapshot", input: .object(input), as: DailyChatPollResponse.self)
-            guard !Task.isCancelled, self.id == id, instance == store.remoteInstanceID else { return }
+            guard !Task.isCancelled, generation == store.connectionGeneration, self.id == id, instance == store.remoteInstanceID else { return }
             switch poll {
             case .unchanged(let chat, _, let latestReplySeq):
                 guard chat == id else { return }
@@ -884,11 +1037,16 @@ struct DailyChatConversationView: View {
                 }
                 if scrollHUD.atBottom, !updated.snapshot.events.isEmpty { await markVisibleRead() }
             }
-        } catch { if !Task.isCancelled { fetchError = error.localizedDescription } }
+        } catch { if !Task.isCancelled, self.id == id, generation == store.connectionGeneration, instance == store.remoteInstanceID { fetchError = error.localizedDescription } }
     }
 
     private func earlier() async {
         guard let id, let cursor = timeline.earlierCursor, !loading.paging, !loading.fetching else { return }
+        let generation = store.connectionGeneration
+        await refreshQueue.run { await fetchEarlier(id: id, cursor: cursor, generation: generation) }
+    }
+
+    private func fetchEarlier(id: String, cursor: String, generation: UUID) async {
         let firstEventID = timeline.history.first?.id ?? page?.snapshot.events.first?.id
         let previousAnchor = presentationCache.blocks.first?.id
         let instance = store.remoteInstanceID
@@ -904,7 +1062,7 @@ struct DailyChatConversationView: View {
         }
         do {
             let older = try await store.command("daily-chat:snapshot", input: .object(input), as: DailyChatPage.self)
-            guard !Task.isCancelled, self.id == id, store.remoteInstanceID == instance else { return }
+            guard !Task.isCancelled, generation == store.connectionGeneration, self.id == id, store.remoteInstanceID == instance else { return }
             guard timeline.prepend(older, cursor: cursor) else {
                 fetchError = "对话正在更新，请稍后再加载历史。"
                 return
@@ -919,7 +1077,7 @@ struct DailyChatConversationView: View {
                 }?.id
                 if let historyAnchor { scrollCommand = .preserve(previousID: previousAnchor, id: historyAnchor) }
             }
-        } catch { if !Task.isCancelled { fetchError = error.localizedDescription } }
+        } catch { if !Task.isCancelled, self.id == id, generation == store.connectionGeneration, instance == store.remoteInstanceID { fetchError = error.localizedDescription } }
     }
 
     private func markVisibleRead() async {
@@ -947,46 +1105,65 @@ struct DailyChatConversationView: View {
         var input: [String: JSONValue] = ["text": .string(submittedDraft)]
         if !submittedImages.isEmpty { input["images"] = .array(submittedImages.map(\.payload)) }
         if let id { input["chatId"] = .string(id) }
-        else { input["draftId"] = .string(draftID) }
         if let model = selectedModel, id == nil || selectedModelID != nil || effort != (summary?.binding["effort"].string ?? "auto") {
             input["binding"] = model.binding(effort: effort)
         }
         if supportsPermissions, id == nil || permissionOverride != nil {
             input["permission"] = .string(permission)
         }
-        let payload = JSONValue.object(input)
-        let messageID = retryMessage?.input == payload ? retryMessage?.id ?? UUID().uuidString : UUID().uuidString
-        retryMessage = (messageID, payload)
-        input["clientMessageId"] = .string(messageID)
-        let request = JSONValue.object(input)
-        guard let encoded = try? JSONEncoder().encode(request), encoded.count < 980_000 else {
-            error = "消息与图片合计过大，请减少附件或缩短内容。"
-            return
-        }
+        let connection = store.connectionGeneration
+        let submission = DailyChatSubmission(scope: draftScope, revision: draftRevision, payload: input, retry: retryMessage)
+        let drafts = DraftPersistenceHelper.shared
+        drafts.beginSubmission(submission)
+        defer { drafts.endSubmission(submission) }
+        retryMessage = submission
+        let pending = DailyPendingMessage(submission, connection: connection, instance: store.remoteInstanceID)
+        pendingMessage = pending
+        defer { if pendingMessage?.id == pending.id { pendingMessage = nil } }
+        var dispatched = false
         acting = true; error = nil
         defer { acting = false }
         do {
+            let request = submission.request
+            let size = try await Task.detached { try JSONEncoder().encode(request).count }.value
+            guard size < 980_000 else { throw MacError.server("消息与图片合计过大，请减少附件或缩短内容。") }
+            guard !Task.isCancelled, retryMessage == submission,
+                  pending.matches(scope: draftScope, connection: store.connectionGeneration,
+                                  instance: store.remoteInstanceID) else { return }
+            dispatched = true
             let result = try await store.command(
                 id == nil ? "daily-chat:create-and-send" : "daily-chat:send",
-                input: request,
-                as: DailyChatStore.MutationPayload.self
+                input: request, as: DailyChatStore.MutationPayload.self
             )
+            guard pending.matches(scope: draftScope, connection: store.connectionGeneration,
+                                  instance: store.remoteInstanceID) else { return }
+            guard let returnedChat = result.chat,
+                  pending.accepts(chatID: returnedChat.id, echo: result.clientMessageId)
+            else { throw MacError.invalidResponse }
+            if pendingMessage?.id == pending.id { pendingMessage = nil }
             chats.apply(result, store: store)
-            guard let returnedChat = result.chat else { throw MacError.invalidResponse }
-            if id == nil {
-                DraftPersistenceHelper.shared.clear(for: .dailyChat(chatID: "new"))
-                createdID = returnedChat.id
+            retryMessage = nil
+            guard submittedDraft == draft.text, submittedImages == images,
+                  submission.canClear(scope: draftScope, revision: draftRevision, payload: input,
+                                      echoedMessageID: result.clientMessageId),
+                  drafts.clearSubmittedDraft(submission) else {
+                error = "上一条消息已发送，已保留当前编辑的草稿。"
+                if id != nil { await refresh() }
+                return
             }
-            // Voice can append another utterance while the request is in flight.
-            if !submittedDraft.isEmpty, draft.text.hasPrefix(submittedDraft) {
-                draft.text = draft.text.dropFirst(submittedDraft.count).trimmingCharacters(in: .whitespaces)
-            }
-            images.removeAll { submittedImages.contains($0) }
-            retryMessage = nil; scrollHUD.following = true
+            draft.text = ""
+            images = []
+            if id == nil { createdID = returnedChat.id }
+            scrollHUD.following = true
             selectedModelID = nil; permissionOverride = nil
             effort = returnedChat.binding["effort"].string ?? "auto"
             await refresh()
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            guard retryMessage == submission,
+                  pending.matches(scope: draftScope, connection: store.connectionGeneration,
+                                  instance: store.remoteInstanceID) else { return }
+            self.error = DailyPendingMessage.failureMessage(error, dispatched: dispatched)
+        }
     }
 
     private func recover(_ id: String, _ turn: String, action: String) async {

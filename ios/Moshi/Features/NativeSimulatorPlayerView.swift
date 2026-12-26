@@ -869,7 +869,7 @@ struct NativeSimulatorPlayerView: UIViewRepresentable {
                 guard gesture.state == .began, gesture.numberOfTouches == 1 else { return }
             }
             guard let point = clickPosition(gesture) else { return }
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            Haptics.tap()
             player?.sendRightClick(at: point)
         }
 

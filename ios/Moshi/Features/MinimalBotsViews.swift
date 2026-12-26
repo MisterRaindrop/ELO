@@ -179,14 +179,14 @@ struct MinimalBotsListView: View {
 
     private func localBotRows() -> [BotListEntry] {
         var latestMessageByBot: [String: ChatMessage] = [:]
-        for message in store.snapshot.messages {
+        for message in store.messages {
             if let existing = latestMessageByBot[message.botID], existing.createdAt >= message.createdAt {
                 continue
             }
             latestMessageByBot[message.botID] = message
         }
 
-        return store.snapshot.bots.map { bot in
+        return store.bots.map { bot in
             let latest = latestMessageByBot[bot.id]
             let hostLabel = resolvedHostLabel(for: bot.runHostID)
             let rawPreview = (latest?.text ?? bot.responsibility)
@@ -222,7 +222,7 @@ struct MinimalBotsListView: View {
         switch status {
         case .waiting: 0
         case .running: 1
-        case .idle: 2
+        case .idle, .done, .failed, .unavailable: 2
         }
     }
 
@@ -233,7 +233,7 @@ struct MinimalBotsListView: View {
         let stateColor: Color = switch row.status {
         case .waiting: palette.dotWait
         case .running: palette.secondary
-        case .idle: palette.muted
+        case .idle, .done, .failed, .unavailable: palette.muted
         }
 
         return Button {

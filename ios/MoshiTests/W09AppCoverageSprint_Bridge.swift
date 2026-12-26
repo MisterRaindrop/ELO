@@ -23,7 +23,7 @@ final class W09AppBridge: Sendable {
             FixtureConnection(reply: self.reply)
         }
         let store = WorkspaceStore()
-        try store.connect(to: MacClient(credentials: mac, requestTimeout: 1, transport: transport), persistence: MemoryStore())
+        try await store.connect(to: MacClient(credentials: mac, requestTimeout: 1, transport: transport), persistence: MemoryStore())
         await refresh(store, state: state)
         return store
     }
@@ -71,8 +71,8 @@ final class W09AppBridge: Sendable {
     }
 
     @MainActor private final class MemoryStore: WorkspacePersistence {
-        func load() throws -> WorkspaceDocument? { nil }
-        func save(_ document: WorkspaceDocument) throws {}
+        func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { nil }
+        func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {}
     }
 }
 
