@@ -83,7 +83,7 @@ describe("authenticated native mobile service", () => {
   let clock = 1_800_000_000_000;
   function rawCall(path: string, body?: unknown, authorization = token, headers: OutgoingHttpHeaders = {}, url = server.url) {
     return new Promise<{ status: number; headers: IncomingMessage["headers"]; rawHeaders: string[]; data: Buffer }>((resolve, reject) => {
-      const req = request(url + path, { method: body === undefined ? "GET" : "POST", rejectUnauthorized: false,
+      const req = request(url + path, { method: body === undefined ? "GET" : "POST", ca: url === server.url ? serverOptions.certificate : serverOptions.lanCertificate,
         headers: { ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...(authorization ? { Authorization: `Bearer ${authorization}` } : {}), ...headers } }, (response) => {
         const data: Buffer[] = []; response.on("data", (chunk) => data.push(chunk));
         response.on("end", () => resolve({ status: response.statusCode!, headers: response.headers, rawHeaders: response.rawHeaders, data: Buffer.concat(data) }));
@@ -102,7 +102,7 @@ describe("authenticated native mobile service", () => {
   }
   async function binary(path: string, data?: Buffer): Promise<{ status: number; data: Buffer }> {
     return new Promise((resolve, reject) => {
-      const req = request(server.url + path, { method: data ? "POST" : "GET", rejectUnauthorized: false, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/octet-stream" } }, (response) => {
+      const req = request(server.url + path, { method: data ? "POST" : "GET", ca: serverOptions.certificate, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/octet-stream" } }, (response) => {
         const chunks: Buffer[] = []; response.on("data", (chunk) => chunks.push(chunk)); response.on("end", () => resolve({ status: response.statusCode!, data: Buffer.concat(chunks) }));
       }); req.on("error", reject); req.end(data);
     });
@@ -1322,7 +1322,7 @@ describe("authenticated native mobile service", () => {
     const upload = direction === "upload";
     const path = upload ? "/v1/files/upload?hostId=h&directory=/tmp&name=test" : "/v1/files/download?hostId=h&path=/tmp/test";
     const requests = [0, 1].map(() => {
-      const req = request(server.url + path, { method: upload ? "POST" : "GET", rejectUnauthorized: false, agent: false,
+      const req = request(server.url + path, { method: upload ? "POST" : "GET", ca: serverOptions.certificate, agent: false,
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/octet-stream" } });
       req.on("error", () => {});
       req.end(upload ? Buffer.from("test") : undefined);
@@ -1376,7 +1376,7 @@ describe("authenticated native mobile service", () => {
     let closed = false;
     const body = JSON.stringify({ command: "task:create", input: { title: "Must not dispatch" }, requestId: randomUUID() });
     const req = request(server.url + "/v1/command", {
-      method: "POST", rejectUnauthorized: false, agent: false,
+      method: "POST", ca: serverOptions.certificate, agent: false,
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), Expect: "100-continue" },
     }, (response) => { response.resume(); });
     const ready = new Promise<void>((resolve, reject) => { req.once("continue", resolve); req.once("error", reject); });
@@ -1404,7 +1404,7 @@ describe("authenticated native mobile service", () => {
     const prefix = Buffer.alloc(1024, 0xa5);
     let closed = false;
     const req = request(`${server.url}/v1/files/upload?hostId=h&directory=%2Ftemporary&name=partial${folder ? "&kind=directory" : ""}`, {
-      method: "POST", rejectUnauthorized: false, agent: false,
+      method: "POST", ca: serverOptions.certificate, agent: false,
       headers: { Authorization: `Bearer ${token}`, "Content-Length": 128 * 1024,
         "Content-Type": folder ? "application/vnd.moshi.folder" : "application/octet-stream" },
     }, (response) => { response.resume(); });
@@ -1459,7 +1459,7 @@ describe("authenticated native mobile service", () => {
     let responseError: Error | undefined;
     const finished = new Promise<void>((resolve) => {
       const req = request(`${server.url}/v1/files/download?hostId=h&path=%2Ftemporary${folder ? "&kind=directory" : ""}`, {
-        rejectUnauthorized: false, headers: { Authorization: `Bearer ${token}` },
+        ca: serverOptions.certificate, headers: { Authorization: `Bearer ${token}` },
       }, (response) => {
         declaredLength = Number(response.headers["content-length"]);
         response.on("data", (chunk: Buffer) => {

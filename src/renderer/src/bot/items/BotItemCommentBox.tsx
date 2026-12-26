@@ -39,10 +39,14 @@ function AttachmentPreview({ blob }: { blob: Blob }) {
   useEffect(() => {
     if (!URL.createObjectURL) return;
     const next = URL.createObjectURL(blob);
+    if (!next.startsWith("blob:")) {
+      URL.revokeObjectURL?.(next);
+      return;
+    }
     setUrl(next);
     return () => URL.revokeObjectURL?.(next);
   }, [blob]);
-  return url ? <img src={url} alt="" /> : <span aria-hidden="true">▣</span>;
+  return url && url.startsWith("blob:") ? <img src={url} alt="" /> : <span aria-hidden="true">▣</span>;
 }
 
 type DraftAttachment = { attachment: MessageAttachment; preview?: Blob };
@@ -89,8 +93,10 @@ export const BotItemCommentBox = forwardRef<CommentBoxHandle, {
     try {
       const fitted = await fitImageFile(file, MAX_IMAGE_BYTES);
       if (!fitted) throw new Error(t.fileNotText(file.name));
-      const saved = await client.invoke<MessageAttachment>(botChannels.saveImage, { data: await readBytes(fitted, language) });
-      add({ ...saved, label: file.name || t.image }, fitted);
+      const bytes = await readBytes(fitted, language);
+      const saved = await client.invoke<MessageAttachment>(botChannels.saveImage, { data: bytes });
+      const mime = IMAGE_TYPES.test(fitted.type) ? fitted.type : "image/png";
+      add({ ...saved, label: file.name || t.image }, new Blob([bytes], { type: mime }));
     } catch (reason) {
       setError(errorText(reason));
     }
