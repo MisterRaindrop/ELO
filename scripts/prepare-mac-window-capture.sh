@@ -37,9 +37,11 @@ if [[ "$mode" == --ensure || "$mode" == --verify ]]; then
     fi
 fi
 
-swift build -c release --package-path "$package"
+swift build -c release --package-path "$package" \
+    -Xswiftc -file-prefix-map -Xswiftc "$PWD=."
 mkdir -p "$output"
 cp "$package/.build/release/elo-window-capture" "$binary"
+strip -x "$binary"
 chmod 755 "$binary"
 printf '%s\n' "$digest" > "$manifest"
 echo "Mac window capture prepared at $binary"
