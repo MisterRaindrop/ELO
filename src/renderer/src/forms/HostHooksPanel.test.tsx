@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { HostHookStatus } from "../../../shared/hook-contracts";
 import { HostHooksPanel } from "./HostHooksPanel";
@@ -13,6 +13,23 @@ const status = (hostId: string, installed: boolean): HostHookStatus => ({
 });
 
 describe("HostHooksPanel", () => {
+  it("offers only a status retry after a failed lookup", async () => {
+    let failed = true;
+    const invoke = async () => {
+      if (failed) throw new Error("RemoteCommandError");
+      return status("a", true);
+    };
+    render(<HostHooksPanel hostId="a" invoke={invoke as never} />);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByText("状态未知")).toBeTruthy();
+    expect(screen.queryByText("未安装")).toBeNull();
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByRole("button", { name: "卸载钩子" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("ignores a late answer for the host it showed before", async () => {
     const pending = new Map<string, (value: HostHookStatus) => void>();
     const invoke = (<T,>(_channel: string, hostId?: unknown) => new Promise<T>((resolve) => {

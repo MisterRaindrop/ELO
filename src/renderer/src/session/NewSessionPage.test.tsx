@@ -283,12 +283,14 @@ describe("NewSessionPage target selection", () => {
     const ssh = within(menu).getByRole("menuitem", { name: "SSH 主机", expanded: false });
     expect(within(menu).queryByRole("menu")).toBeNull();
     fireEvent.mouseEnter(cloud);
+    fireEvent.click(cloud, { detail: 1 });
     expect(cloud).toHaveAttribute("aria-expanded", "true");
     const targets = within(within(menu).getByRole("menu", { name: "云端" })).getAllByRole("menuitemradio");
     expect(targets.map((item) => item.textContent)).toEqual(["Codex 云端即将支持", "AGY 云端即将支持"]);
     fireEvent.mouseEnter(local);
     expect(cloud).toHaveAttribute("aria-expanded", "false");
     fireEvent.mouseEnter(ssh);
+    fireEvent.click(ssh, { detail: 1 });
     expect(ssh).toHaveAttribute("aria-expanded", "true");
     const servers = within(menu).getByRole("menu", { name: "SSH 主机" });
     expect(within(servers).getByRole("menuitemradio", { name: /host-a.*dev@host-a.lab.example.*已连接/ })).toBeInTheDocument();
@@ -328,6 +330,19 @@ describe("NewSessionPage target selection", () => {
       rect.mockRestore();
       width.mockRestore();
     }
+  });
+
+  it("keeps a long SSH name available in full and the server icon at its own width", () => {
+    render(<style>{readFileSync(join(import.meta.dirname, "new-session.css"), "utf8")}</style>);
+    const displayName = "GPU 训练集群-" + "开发环境".repeat(12);
+    renderPage({ hosts: [{ ...hosts[0], host: { ...host, displayName } }, hosts[1]], context: undefined });
+    fireEvent.click(screen.getByRole("button", { name: "此计算机" }));
+    fireEvent.mouseEnter(screen.getByRole("menuitem", { name: "SSH 主机" }));
+    const name = screen.getByTitle(displayName);
+    const icon = name.parentElement!.querySelector("svg")!;
+    expect(icon).toHaveAttribute("width", "14");
+    expect(getComputedStyle(icon).flexShrink).toBe("0");
+    expect(name).toHaveTextContent(displayName);
   });
 
   it.each(["Codex", "AGY"])("keeps %s cloud launches off the previous server and restores its project when reselected", async (provider) => {
@@ -383,6 +398,9 @@ describe("NewSessionPage", () => {
     renderPage({ hosts: [], userName: "  小宇 " });
     const heading = screen.getByRole("heading", { level: 1, name: "很高兴见到你，接下来想做什么？" });
     expect(heading).toHaveClass("fast-composer__heading");
+    const page = heading.closest("section.new-session.new-session--composer")!;
+    expect(Number(getComputedStyle(page).zIndex)).toBeGreaterThan(40);
+    expect(Number(getComputedStyle(page).zIndex)).toBeLessThan(45);
     expect(getComputedStyle(heading).fontFamily).toContain("--elo-font-serif");
     const hero = heading.closest(".fast-composer__hero")!.querySelector(".fast-composer__agent-mark[aria-hidden=true]")!;
     const send = screen.getByRole("button", { name: "开始任务" });
@@ -533,6 +551,27 @@ describe("NewSessionPage", () => {
     await waitFor(() => expect(box).toHaveValue(""));
   });
 
+  it.each([host, mac])("uses the custom terminal name even on the shortcut for $id", async (target) => {
+    const directory = "/home/dev/work/example-repo";
+    const { props } = renderPage({ context: { hostId: target.id, directory } });
+    const prompt = screen.getByRole("textbox");
+    fireEvent.change(prompt, { target: { value: "Keep this task" } });
+    const menu = within(openOptions());
+    const name = "TrackA-超长会话标题测试-用于验证侧边栏与顶部标题栏文字截断及悬停操作按钮遮挡问题-2026";
+    const field = menu.getByRole("textbox");
+    const launch = menu.getByRole("menuitem", { name: "直接启动终端" });
+    fireEvent.change(field, { target: { value: "invalid.name" } });
+    fireEvent.click(launch);
+    expect(props.onStart).not.toHaveBeenCalled();
+    expect(props.onOpenShell).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: `  ${name}  ` } });
+    fireEvent.click(launch);
+    await waitFor(() => expect(props.onStart).toHaveBeenCalledExactlyOnceWith({
+      hostId: target.id, directory, agent: "shell", checkout: "current", name,
+    }));
+    expect(prompt).toHaveValue("Keep this task");
+  });
+
   it("opens a plain terminal on a tmux host without sending or clearing the task", async () => {
     const { props } = renderPage();
     const box = screen.getByRole("textbox", { name: /第一条消息/ });
@@ -659,6 +698,12 @@ describe("NewSessionPage", () => {
     fireEvent.click(agentButton);
     const menu = screen.getByRole("menu", { name: "Agent" });
     expect(menu).toHaveClass("fast-composer-popover--right", "fast-composer-popover--up");
+    const list = menu.querySelector(".new-session__agent-list")!;
+    expect(list.querySelector(".new-session__thinking")).toBeNull();
+    expect(menu.querySelector(".new-session__thinking")).toHaveTextContent("思考深度");
+    expect(within(menu).getByText("Codex").tagName).toBe("STRONG");
+    fireEvent.click(within(menu).getByRole("button", { name: "模型 · 默认模型" }));
+    expect(within(menu).getByRole("menuitemradio", { name: /^默认模型/ })).toHaveFocus();
     await within(menu).findByRole("menuitemradio", { name: "Claude Opus（最新）" });
     fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Claude Opus（最新）" }));
     fireEvent.click(within(menu).getByRole("menuitemradio", { name: "极高" }));
@@ -668,10 +713,13 @@ describe("NewSessionPage", () => {
     expect(props.onClose).not.toHaveBeenCalled();
 
     const permissions = openPermissions();
+    const icons = permissions.querySelectorAll(".new-session__permission-icon path");
+    expect(new Set(Array.from(icons, (icon) => icon.getAttribute("d"))).size).toBe(4);
     expect(permissions).toHaveClass("fast-composer-popover--up");
     expect(permissions).not.toHaveClass("fast-composer-popover--right");
     expect(screen.getByRole("menuitemradio", { name: /只读.*plan 模式/ })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("menuitemradio", { name: /只读/ }));
+    expect(screen.getByRole("button", { name: "权限 · 只读" }).querySelector("svg")).toHaveAttribute("data-permission", "read-only");
     start();
     await waitFor(() => expect(props.onStart).toHaveBeenCalledWith(expect.objectContaining({
       agent: "claude", model: "opus", effort: "xhigh", permission: "read-only",
@@ -729,6 +777,18 @@ describe("NewSessionPage", () => {
       checkout: "worktree", baseRef: "refs/heads/main", directory: "/home/dev/work/example-repo",
     })));
     expect(vi.mocked(props.onStart).mock.calls[0][0]).not.toHaveProperty("taskName");
+  });
+
+  it("constrains a long base branch to the checkout menu and preserves its full label", async () => {
+    render(<style>{readFileSync(join(import.meta.dirname, "new-session.css"), "utf8")}</style>);
+    const branch = "feature/" + "long-base-branch-".repeat(8);
+    renderPage({ onInspectGit: vi.fn().mockResolvedValue({ ...gitStatus, branch }) });
+    fireEvent.click(await screen.findByRole("button", { name: branch }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /新 worktree/ }));
+    const button = screen.getByTitle(`新分支从这里开始: ${branch}`);
+    expect(button).toHaveStyle({ maxWidth: "100%" });
+    expect(button.querySelector(".new-session__mono")).toHaveStyle({ textOverflow: "ellipsis", overflow: "hidden" });
+    expect([...button.querySelectorAll("svg")].map((icon) => getComputedStyle(icon).flexShrink)).toEqual(["0", "0"]);
   });
 
   it("hides checkout after a non-Git result, even if its menu was open while checking", async () => {

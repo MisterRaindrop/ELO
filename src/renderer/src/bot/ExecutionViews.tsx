@@ -223,13 +223,18 @@ export function RuntimeCenterDialog({
                 {onOpenConversation ? <button type="button" onClick={() => onOpenConversation(execution)}>{en ? "Open chat" : "打开对话"}</button> : null}
               </span>
             </article>) : <p className="bot-runtime-empty">{en ? "Queue is empty" : "队列为空"}</p>}</section>
-            <section><h3>{en ? "Recently finished" : "最近完成"}</h3>{recent.map((execution) => <RuntimeRow key={execution.id} execution={execution} en={en} actions={rowActions} onInspect={inspect} onExport={onExport} />)}</section>
+            <section>
+              <h3>{en ? "Recently finished" : "最近完成"}</h3>
+              {recent.length ? recent.map((execution) => (
+                <RuntimeRow key={execution.id} execution={execution} en={en} actions={rowActions} onInspect={inspect} onExport={onExport} />
+              )) : <p className="bot-runtime-empty">{en ? "No recently finished tasks" : "暂无最近完成记录"}</p>}
+            </section>
           </main>
           <aside>
-            <section><h3>{en ? "Schedules" : "自动计划"}</h3>{schedules.map((schedule) => {
+            <section><h3>{en ? "Schedules" : "自动计划"}</h3>{schedules.length ? schedules.map((schedule) => {
               const latest = runs.find((run) => run.scheduleId === schedule.id);
               return <article className="bot-runtime-schedule" key={schedule.id}><strong>{schedule.name}</strong><small>{schedule.enabled ? (en ? "Enabled" : "已启用") : (en ? "Disabled" : "已停用")} · {latest ? runStateLabel(latest.state, en) : (en ? "Never run" : "尚未运行")}</small>{schedule.enabled && schedule.nextRunAt ? <small>{en ? "Next run: " : "下次运行："}<time dateTime={schedule.nextRunAt}>{new Date(schedule.nextRunAt).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: schedule.timeZone })}</time> · {schedule.timeZone}</small> : null}{latest?.error ? <em>{latest.error}</em> : null}</article>;
-            })}</section>
+            }) : <p className="bot-runtime-empty">{en ? "No schedules yet" : "暂无自动计划"}</p>}</section>
             <section className="bot-runtime-events"><h3>{en ? "Live events" : "实时事件"}</h3>{loadingEvents ? <p>{en ? "Loading…" : "正在读取…"}</p> : selected ? events.length ? events.map((event) => <article key={event.id}><i data-source={event.source} /><span><strong>{event.title ?? event.type}</strong><small>{new Date(event.at).toLocaleTimeString(locale)} · {event.source}{event.detail ? ` · ${event.detail}` : ""}</small></span></article>) : <p>{en ? "No Agent events recorded yet" : "还没有记录到 Agent 事件"}</p> : <p>{en ? "Select a task to view tool calls, approvals, and completion events" : "选择一个任务查看工具调用、批准和结束事件"}</p>}</section>
           </aside>
         </div>
@@ -1140,7 +1145,7 @@ export function ScheduleDialog({
 
 export const leadLevelLabels: Record<LeadLevel, { label: string; detail: string }> = {
   readonly: { label: "只读", detail: "Agent 只能读取和检查；写文件、联网、安装、改 git 或容器的操作在执行前就被拦截。旧版 tmux 会话不能在只读下使用" },
-  auto: { label: "Auto", detail: "可派活、替你确认方案和回答问题；低风险操作直接放行，高风险操作由主管结合任务判断，危险的拒绝并让 Agent 换个做法，连续拒绝 3 次才问你" },
+  auto: { label: "自动", detail: "可派活、替你确认方案和回答问题；低风险操作直接放行，高风险操作由主管结合任务判断，危险的拒绝并让 Agent 换个做法，连续拒绝 3 次才问你" },
   full: { label: "完全访问", detail: "可派活、确认方案、回答问题，所有权限请求都自动放行" },
 };
 

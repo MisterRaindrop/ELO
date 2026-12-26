@@ -32,6 +32,7 @@ export interface RemoteExplorerState {
 interface RemoteExplorerProps {
   state?: RemoteExplorerState;
   initialPath?: string;
+  isLocalHost?: boolean;
   language: Language;
   onNavigate(path?: string): void;
   onReadDirectory?(path: string): Promise<RemoteDirectoryListing>;
@@ -48,6 +49,9 @@ interface RemoteExplorerProps {
 const labels = {
   "zh-CN": {
     path: "远端目录",
+    localPath: "本机目录",
+    retry: "重试",
+    localLoading: "正在读取本机目录…",
     back: "后退",
     forward: "前进",
     loading: "正在读取远端目录…",
@@ -75,6 +79,9 @@ const labels = {
   },
   en: {
     path: "Remote directory",
+    localPath: "Local directory",
+    retry: "Retry",
+    localLoading: "Reading local directory…",
     back: "Back",
     forward: "Forward",
     loading: "Reading remote directory…",
@@ -102,9 +109,26 @@ const labels = {
   },
 } as const;
 
+/** Keep host diagnostics out of the file tree and explain the next useful action. */
+export function directoryErrorMessage(reason: string, language: Language): string {
+  const zh = language === "zh-CN";
+  if (/ENOENT|ENOTDIR|not a directory/i.test(reason)) {
+    return zh ? "找不到目录，请检查路径。" : "Directory not found. Check the path.";
+  }
+  if (/EACCES|EPERM|permission denied/i.test(reason)) {
+    return zh ? "没有读取目录的权限，请检查访问权限。" : "Access denied. Check directory permissions.";
+  }
+  if (/SSH|RemoteCommandError|ETIMEDOUT|ECONNREFUSED/i.test(reason)) {
+    return zh ? "无法读取目录，请检查主机连接后重试。" : "Could not read the directory. Check the host connection and try again.";
+  }
+  if (/No active Host/i.test(reason)) return zh ? "请先选择主机。" : "Select a host first.";
+  return zh ? "无法读取目录，请检查路径和访问权限。" : "Could not read the directory. Check the path and permissions.";
+}
+
 export function RemoteExplorer({
   state,
   initialPath,
+  isLocalHost,
   language,
   onNavigate,
   onReadDirectory = async () => {
@@ -120,7 +144,10 @@ export function RemoteExplorer({
   onRefresh,
 }: RemoteExplorerProps): React.JSX.Element {
   const t = labels[language];
-  const displayedPath = state?.listing?.path ?? state?.requestedPath ?? initialPath ?? "";
+  const directoryLabel = isLocalHost ? t.localPath : t.path;
+  const loadingLabel = isLocalHost ? t.localLoading : t.loading;
+  const currentDirectory = state?.error || state?.loading ? undefined : state?.listing?.path;
+  const displayedPath = currentDirectory ?? state?.requestedPath ?? initialPath ?? "";
   const [path, setPath] = useState(displayedPath);
   const [dropActive, setDropActive] = useState(false);
   const [navigation, setNavigation] = useState(() => ({
@@ -151,6 +178,7 @@ export function RemoteExplorer({
     setPath(displayedPath);
     if (!displayedPath) return;
     const requested = pendingNavigation.current;
+    if (state?.loading || state?.error) return;
     pendingNavigation.current = undefined;
     setNavigation((current) => {
       if (current.paths[current.index] === displayedPath) return current;
@@ -168,7 +196,7 @@ export function RemoteExplorer({
         index: current.index + 1,
       };
     });
-  }, [displayedPath]);
+  }, [displayedPath, state?.loading, state?.error]);
 
   const navigateTo = (nextPath: string | undefined, record = true): void => {
     if (!nextPath) return;
@@ -252,6 +280,14 @@ export function RemoteExplorer({
 
   // Refresh visible expanded folders with at most three remote reads in flight.
   const refresh = (): void => {
+    // The parent refreshes the last successful listing. Retry the requested path explicitly
+    // when that listing is missing or belongs to a different directory.
+    if (!currentDirectory) {
+      const target = state?.error ? displayedPath : path.trim() || displayedPath;
+      if (target) navigateTo(target);
+      else onNavigate();
+      return;
+    }
     const directories: string[] = [];
     const collectVisible = (entries: RemoteDirectoryEntry[]): void => {
       for (const entry of entries) {
@@ -382,8 +418,14 @@ export function RemoteExplorer({
         </div>
         {expanded ? (
           <div className="remote-browser__children" role="group">
-            {childLoading.has(entry.path) ? <div className="remote-browser__tree-message" style={{ "--remote-entry-depth": depth + 1 } as React.CSSProperties}>{t.loading}</div> : null}
-            {childErrors[entry.path] ? <div className="remote-browser__tree-message remote-browser__tree-message--error" role="alert" style={{ "--remote-entry-depth": depth + 1 } as React.CSSProperties}>{childErrors[entry.path]}</div> : null}
+            {childLoading.has(entry.path) ? <div className="remote-browser__tree-message" style={{ "--remote-entry-depth": depth + 1 } as React.CSSProperties}>{loadingLabel}</div> : null}
+            {childErrors[entry.path] ? (
+              <div className="remote-browser__tree-message remote-browser__tree-message--error" role="alert"
+                style={{ "--remote-entry-depth": depth + 1 } as React.CSSProperties}>
+                {directoryErrorMessage(childErrors[entry.path], language)}
+                <button type="button" className="remote-browser__retry" onClick={() => void loadChildDirectory(entry.path)}>{t.retry}</button>
+              </div>
+            ) : null}
             {childListing ? renderEntries(childListing.entries, depth + 1) : null}
             {childListing && !childListing.entries.length ? <div className="remote-browser__tree-message" style={{ "--remote-entry-depth": depth + 1 } as React.CSSProperties}>{t.empty}</div> : null}
           </div>
@@ -392,7 +434,7 @@ export function RemoteExplorer({
     );
   });
 
-  const uploadFiles = (files: File[], directory = state?.listing?.path): void => {
+  const uploadFiles = (files: File[], directory = currentDirectory): void => {
     if (!directory) {
       setTransferMessage({ error: true, text: t.noDirectory });
       return;
@@ -406,7 +448,7 @@ export function RemoteExplorer({
     });
   };
 
-  const chooseUpload = (directory = state?.listing?.path): void => {
+  const chooseUpload = (directory = currentDirectory): void => {
     if (!directory) {
       setTransferMessage({ error: true, text: t.noDirectory });
       return;
@@ -491,9 +533,9 @@ export function RemoteExplorer({
           <ForwardSymbol />
         </button>
         <label>
-          <span>{t.path}</span>
+          <span>{directoryLabel}</span>
           <input
-            aria-label={t.path}
+            aria-label={directoryLabel}
             value={path}
             placeholder="/root/project"
             onChange={(event) => setPath(event.target.value)}
@@ -503,7 +545,7 @@ export function RemoteExplorer({
           type="button"
           title={t.upload}
           aria-label={t.upload}
-          disabled={!state?.listing?.path || state.loading || uploading}
+          disabled={!currentDirectory || state?.loading || uploading}
           onClick={() => chooseUpload()}
         >
           <UploadSymbol />
@@ -513,7 +555,7 @@ export function RemoteExplorer({
           title={selectedEntry ? `${t.download} ${selectedEntry.name}` : t.download}
           data-tooltip={t.download}
           aria-label={selectedEntry ? `${t.download} ${selectedEntry.name}` : t.download}
-          disabled={!selectedEntry || state?.loading}
+          disabled={!currentDirectory || !selectedEntry || state?.loading}
           onClick={() => selectedEntry && downloadEntry(selectedEntry)}
         >
           <DownloadSymbol />
@@ -522,18 +564,22 @@ export function RemoteExplorer({
           type="button"
           title={t.refresh}
           aria-label={t.refresh}
-          disabled={!state?.listing?.path || state.loading}
+          disabled={state?.loading || (!state?.error && !displayedPath && !path.trim())}
           onClick={refresh}
         >
           <RefreshSymbol />
         </button>
       </form>
 
-      {state?.error ? <div className="remote-browser__error" role="alert">{state.error}</div> : null}
-      {state?.loading && !state.listing ? (
-        <div className="remote-browser__status">{t.loading}</div>
+      {state?.error ? (
+        <div className="remote-browser__error" role="alert">
+          <span>{directoryErrorMessage(state.error, language)}</span>
+          <button type="button" className="remote-browser__retry" disabled={state.loading} onClick={refresh}>{t.retry}</button>
+        </div>
+      ) : state?.loading && (!state.listing || state.requestedPath !== state.listing.path) ? (
+        <div className="remote-browser__status">{loadingLabel}</div>
       ) : state?.listing?.entries.length ? (
-        <div className="remote-browser__entries" role="tree" aria-label={t.path}>
+        <div className="remote-browser__entries" role="tree" aria-label={directoryLabel}>
           {state.listing.truncated ? <div className="remote-browser__limit">{t.truncated}</div> : null}
           {renderEntries(state.listing.entries)}
         </div>

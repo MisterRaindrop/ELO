@@ -11,6 +11,7 @@ import {
   type VoiceActionApprovalMode,
 } from "../../../shared/voice-settings";
 import { activeLanguage } from "../locale";
+import { DISPLAY_SETTINGS_STORAGE_KEY, loadDisplaySettings, resolveColorScheme } from "../display-settings";
 import { VoiceSidebar } from "./VoiceSidebar";
 import { updateVoiceFeatureSettings, useVoiceFeatureSettings } from "./voice-plugin";
 import "./VoiceCompanionWindow.css";
@@ -57,6 +58,7 @@ export function VoiceCompanionWindow(): React.JSX.Element {
   const [decidingId, setDecidingId] = useState<string>();
   const [decisionError, setDecisionError] = useState("");
   const [draggingOrb, setDraggingOrb] = useState(false);
+  const [skin, setSkin] = useState<{ id: string; style: React.CSSProperties }>();
   const orbDragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -73,6 +75,41 @@ export function VoiceCompanionWindow(): React.JSX.Element {
   const effectiveApprovalMode: VoiceActionApprovalMode = !featureSettings.writeActionsEnabled
     ? "read-only"
     : featureSettings.actionApprovalMode;
+
+  useEffect(() => {
+    const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const channel = window.BroadcastChannel ? new BroadcastChannel("elo.voice-companion.appearance") : undefined;
+    const applyTheme = (theme: "light" | "dark"): void => {
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    };
+    const sync = (): void => {
+      applyTheme(resolveColorScheme(loadDisplaySettings().appearance, media?.matches ?? true));
+      channel?.postMessage("sync");
+    };
+    const storage = (event: StorageEvent): void => {
+      if (event.key === null || event.key === DISPLAY_SETTINGS_STORAGE_KEY) sync();
+    };
+    if (channel) channel.onmessage = ({ data }) => {
+      if (data?.theme !== "light" && data?.theme !== "dark") return;
+      applyTheme(data.theme);
+      const style = Object.fromEntries(Object.entries(data.palette ?? {})
+        .filter(([key, value]) => key.startsWith("--skin-") && typeof value === "string"));
+      setSkin(data.skin ? { id: data.skin, style } : undefined);
+    };
+    sync();
+    media?.addEventListener?.("change", sync);
+    window.addEventListener("storage", storage);
+    window.addEventListener("focus", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      media?.removeEventListener?.("change", sync);
+      window.removeEventListener("storage", storage);
+      window.removeEventListener("focus", sync);
+      document.removeEventListener("visibilitychange", sync);
+      channel?.close();
+    };
+  }, [state.open]);
 
   useEffect(() => {
     document.documentElement.classList.add("voice-companion-document");
@@ -218,6 +255,8 @@ export function VoiceCompanionWindow(): React.JSX.Element {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     if (drag.dragged) {
+      // Recheck the final native bounds, even if the last move had no delta.
+      window.moshi?.send?.(voiceCompanionChannels.moveBy, { dx: 0, dy: 0 });
       suppressOrbClickRef.current = true;
       setDraggingOrb(false);
     }
@@ -235,7 +274,7 @@ export function VoiceCompanionWindow(): React.JSX.Element {
   const isOrb = state.mode === "orb";
 
   return (
-    <div className={`voice-companion voice-companion--${state.mode}${state.callActive ? " is-live" : ""}`}>
+    <div className={`voice-companion voice-companion--${state.mode}${state.callActive ? " is-live" : ""}`} data-skin={skin?.id} style={skin?.style}>
       {/* Keep VoiceSidebar mounted across orb <-> expanded transitions so active calls stay uninterrupted. */}
       <div className="voice-companion__panel" hidden={isOrb}>
         <header className="voice-companion__titlebar">
@@ -363,6 +402,7 @@ export function VoiceCompanionWindow(): React.JSX.Element {
                 onPointerMove={handleOrbPointerMove}
                 onPointerUp={finishOrbPointerDrag}
                 onPointerCancel={finishOrbPointerDrag}
+                onLostPointerCapture={finishOrbPointerDrag}
               >
                 <span className="voice-companion__wave" aria-hidden="true"><i /><i /><i /><i /></span>
                 <span>{t("语音通话中", "Live voice")}</span>
@@ -387,6 +427,7 @@ export function VoiceCompanionWindow(): React.JSX.Element {
                 onPointerMove={handleOrbPointerMove}
                 onPointerUp={finishOrbPointerDrag}
                 onPointerCancel={finishOrbPointerDrag}
+                onLostPointerCapture={finishOrbPointerDrag}
                 onClick={handleOrbClick}
               >
                 <WaveformGlyph />

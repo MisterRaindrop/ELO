@@ -9,7 +9,7 @@ import {
 } from "../../../shared/worktrees";
 import type { SessionWhereabouts, SidebarDirectoryView, SidebarFolderView } from "./folders";
 import { directoryAncestors, formatDirectoryLabel, normalizeDirectory, projectKey, sessionDirectory } from "./projects";
-import { worktreeAgentState, worktreeLabel, type SidebarWorktreeView } from "./worktree-groups";
+import { worktreeAgentState, worktreeKey, worktreeLabel, type SidebarWorktreeView } from "./worktree-groups";
 
 type ActivityItem = {
   sessions: readonly SessionRecord[];
@@ -230,10 +230,14 @@ export function groupSidebarView(
   const resolved = new Map<string | undefined, string>();
   for (const entry of sorted) {
     const { worktree, directory } = entry;
-    const stored = worktree
-      ? worktree.workflowStatus ?? projects.worktreeStatuses?.[projectKey(worktree.hostId, worktree.entry.path)]
-      : directory.worktrees?.worktrees.find((tree) => tree.entry.main)?.workflowStatus
-        ?? projects.worktreeStatuses?.[directory.key];
+    // A single checkout may have no nested row. Resolve the board's checkout
+    // key before falling back to a legacy directory key in either layout.
+    const checkout = worktree ?? directory.worktrees?.worktrees.find((tree) => tree.entry.main);
+    const path = checkout?.entry.path ?? directory.worktrees?.path ?? directory.path;
+    const stored = checkout?.workflowStatus
+      ?? projects.worktreeStatuses?.[worktreeKey(directory.hostId, path)]
+      ?? projects.worktreeStatuses?.[projectKey(directory.hostId, path)]
+      ?? (!worktree ? projects.worktreeStatuses?.[directory.key] : undefined);
     let statusId = resolved.get(stored);
     if (!statusId) {
       statusId = resolveWorkspaceStatusId(stored, statuses);

@@ -131,11 +131,50 @@ function createHarness(initialLoops: AutopilotLoop[], initialNow: Date) {
 describe("AutopilotScheduler", () => {
   it("parses dailyTime HH:MM values", () => {
     expect(parseDailyTime("09:30")).toEqual({ hour: 9, minute: 30 });
-    expect(parseDailyTime("0:05")).toEqual({ hour: 0, minute: 5 });
+    expect(parseDailyTime("00:00")).toEqual({ hour: 0, minute: 0 });
     expect(parseDailyTime("23:59")).toEqual({ hour: 23, minute: 59 });
     expect(parseDailyTime("24:00")).toBeUndefined();
     expect(parseDailyTime("12:60")).toBeUndefined();
     expect(parseDailyTime("bad")).toBeUndefined();
+  });
+
+  it.each(["0:05", "01:2", "25:90", "24:00", "00:60", " 03:05 ", "12:30:00"])(
+    "rejects invalid daily time %j on the first tick and on demand",
+    async (dailyTime) => {
+      expect(parseDailyTime(dailyTime)).toBeUndefined();
+      const harness = createHarness([makeLoop({ dailyTime })], new Date());
+      const scheduler = new AutopilotScheduler(harness.deps);
+      expect((await scheduler.tick()).errors).toEqual([
+        { loopId: "loop-1", message: expect.stringContaining("HH:MM") },
+      ]);
+      expect(await scheduler.runNow("loop-1")).toMatchObject({ ok: false, error: expect.stringContaining("dailyTime") });
+      expect(harness.enqueued).toEqual([]);
+    },
+  );
+
+  it.each([0, -1, 1.5, NaN, Infinity])("rejects interval %s before any dispatch or probe", async (intervalMinutes) => {
+    const harness = createHarness([
+      makeLoop({ id: "schedule", intervalMinutes }),
+      makeLoop({ id: "daily", intervalMinutes, dailyTime: "00:00" }),
+      makeLoop({ id: "continuous", intervalMinutes, triggerKind: "continuous" }),
+      makeLoop({ id: "watcher", intervalMinutes, triggerKind: "watcher", watcher: { kind: "command", command: "probe" } }),
+    ], new Date());
+    const scheduler = new AutopilotScheduler(harness.deps);
+    expect((await scheduler.tick()).errors).toEqual(harness.loops.map(({ id }) => ({
+      loopId: id, message: expect.stringContaining("intervalMinutes"),
+    })));
+    expect(await scheduler.runNow("watcher")).toMatchObject({ ok: false, error: expect.stringContaining("intervalMinutes") });
+    expect(harness.runShellCheck).not.toHaveBeenCalled();
+    expect(harness.enqueued).toEqual([]);
+  });
+
+  it("checks timing again if a manual run's loop changes before dispatch", async () => {
+    const harness = createHarness([makeLoop({ enabled: false })], new Date());
+    harness.deps.listLoops = vi.fn().mockReturnValueOnce(harness.loops)
+      .mockReturnValue([makeLoop({ enabled: false, dailyTime: "25:90" })]);
+    const scheduler = new AutopilotScheduler(harness.deps);
+    expect(await scheduler.runNow("loop-1")).toMatchObject({ ok: false, error: expect.stringContaining("dailyTime") });
+    expect(harness.enqueued).toEqual([]);
   });
 
   it("handles interval-based schedule loops without overlapping active runs", async () => {

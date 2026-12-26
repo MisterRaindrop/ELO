@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { brainProviders as providerOrder, type ReasoningEffort } from "../../../shared/bot-contracts";
 import type { Language } from "../../../shared/contracts";
 import type { DailyChatModelOption, DailyChatTargetBinding } from "../../../shared/daily-chat";
@@ -132,38 +132,42 @@ export function DailyChatPopover({
     // Keep the panel above the scrolling composer while leaving it in its normal tab order.
     panel.current?.showPopover?.();
     const closeOutside = (event: PointerEvent): void => {
+      // A floating window drag keeps focus on the open picker.
+      if (event.defaultPrevented && event.target instanceof Element &&
+          event.target.closest("[data-floating-chat-handle]") && root.current?.closest(".floating-chat")?.contains(event.target)) return;
       if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false);
     };
     document.addEventListener("pointerdown", closeOutside);
     return () => document.removeEventListener("pointerdown", closeOutside);
   }, [visible]);
+  const position = useCallback(() => {
+    const button = opener.current;
+    const popup = panel.current;
+    if (kind !== "models" || !button || !popup) return;
+    const gap = 6;
+    const margin = 8;
+    const rect = button.getBoundingClientRect();
+    const below = window.innerHeight - rect.bottom - gap;
+    const above = rect.top - gap;
+    const width = popup.getBoundingClientRect().width;
+    const left = Math.max(margin, Math.min(rect.right - width, window.innerWidth - margin - width));
+    popup.style.left = `${left}px`;
+    popup.style.right = "auto";
+    popup.style.top = above > below ? "auto" : `${rect.bottom + gap}px`;
+    popup.style.bottom = above > below ? `${window.innerHeight - rect.top + gap}px` : "auto";
+    popup.style.setProperty("--daily-chat-model-picker-available-height", `${Math.max(0, above, below)}px`);
+  }, [kind]);
+  // A drag or a change of view can move the anchor without resizing it.
+  useLayoutEffect(() => { if (visible) position(); });
   useLayoutEffect(() => {
     const button = opener.current;
     const popup = panel.current;
     if (!visible || kind !== "models" || !button || !popup) return;
-
-    const groups = popup.querySelector<HTMLElement>(".daily-chat-model-picker__groups");
-    const position = (): void => {
-      const gap = 6;
-      const rect = button.getBoundingClientRect();
-      const below = window.innerHeight - rect.bottom - gap;
-      const above = rect.top - gap;
-      const height = popup.getBoundingClientRect().height + popup.scrollHeight - popup.clientHeight;
-      // The list can show its search field and several rows in 160px, with the rest scrollable.
-      const fitHeight = groups ? Math.min(height + groups.scrollHeight - groups.clientHeight, 160) : height;
-      const opensUp = below < fitHeight && below < above;
-
-      popup.style.top = opensUp ? "auto" : `${rect.bottom + gap}px`;
-      popup.style.bottom = opensUp ? `${window.innerHeight - rect.top + gap}px` : "auto";
-      popup.style.right = `${window.innerWidth - rect.right}px`;
-      popup.style.setProperty("--daily-chat-model-picker-available-height", `${Math.max(0, opensUp ? above : below)}px`);
-    };
     const trackScroll = (event: Event): void => {
       if (event.target instanceof Node && popup.contains(event.target)) return;
       position();
     };
 
-    position();
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(position);
     observer?.observe(button);
     observer?.observe(popup);
@@ -174,7 +178,7 @@ export function DailyChatPopover({
       window.removeEventListener("resize", position);
       window.removeEventListener("scroll", trackScroll, true);
     };
-  }, [visible, kind, view]);
+  }, [visible, kind, position]);
   useLayoutEffect(() => {
     if (visible) panel.current?.querySelector<HTMLElement>('[data-popover-focus], [aria-checked="true"]')
       ?.focus({ preventScroll: kind === "models" });
@@ -216,7 +220,7 @@ function codexFlagshipRank(model: DailyChatModelOption): number {
 function isAuxiliaryModel(model: DailyChatModelOption): boolean {
   const names = [model.model, model.label, model.labelEn].join(" ").replaceAll("_", "-");
   if (model.provider === "codex" && /\b(?:review|reserve|gpt[- ]5\.6)\b/i.test(names)) return true;
-  return !model.isDefault && /\b(?:review|reserve|spark|preview|legacy|mini|haiku|deprecated)\b/i.test(names);
+  return !model.isDefault && /\b(?:review|reserve|spark|preview|legacy|mini|deprecated)\b/i.test(names);
 }
 
 function partitionModels(models: readonly DailyChatModelOption[]) {
@@ -420,6 +424,10 @@ export function DailyChatModelPicker({
       </>}>
       {(close) => activeView === "effort" ? (
         <>
+          <div className="daily-chat-model-picker__caption">
+            <span>{t.effort}</span>
+            <button type="button" onClick={() => setView("models")}>{t.label}<ChevronIcon size={12} /></button>
+          </div>
           <div className="daily-chat-model-picker__effort-header">
             <button type="button" className="daily-chat-model-picker__icon daily-chat-model-picker__fast"
               aria-label={quickLabel} data-picker-tooltip={quickLabel} data-tooltip-align="start" aria-disabled={!supportsFastMode}

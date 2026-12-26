@@ -1,4 +1,9 @@
-import { posix } from "node:path";
+import { constants, type Stats } from "node:fs";
+import { lstat, open, opendir, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, posix, resolve } from "node:path";
+import { isLocalHost } from "../../shared/session-keeper";
+import { currentLocalUser } from "../local-user";
 import { REMOTE_PREVIEW_READ } from "../surface-workbench/preview-asset";
 
 import type {
@@ -114,10 +119,11 @@ fi
 `;
 
 export class RemoteFileService {
-  constructor(private readonly runner: RemoteCommandRunner) {}
+  constructor(private readonly runner: RemoteCommandRunner, private readonly localUser = currentLocalUser()) {}
 
   async list(host: HostRecord, path?: string): Promise<RemoteDirectoryListing> {
     const requestedPath = optionalRemotePath(path);
+    if (isLocalHost(host, this.localUser)) return listLocalDirectory(localPath(requestedPath));
     const result = await this.runner.run(
       host,
       ["sh", "-c", LIST_DIRECTORY_SCRIPT, "moshi-hub-list", requestedPath ?? ""],
@@ -128,6 +134,7 @@ export class RemoteFileService {
 
   async read(host: HostRecord, path: string): Promise<RemoteFileContent> {
     const safePath = requiredRemotePath(path, "file path");
+    if (isLocalHost(host, this.localUser)) return readLocalFile(localPath(safePath));
     const result = await this.runner.run(
       host,
       [
@@ -170,6 +177,16 @@ export class RemoteFileService {
       typeof path === "string" && path.length > 0 && path.length <= 4_096 && !/[\0\r\n\t]/u.test(path)).slice(0, 64);
     if (written.length === 0) return {};
     const directory = typeof cwd === "string" && cwd.startsWith("/") && !/[\0\r\n]/u.test(cwd) ? cwd : "";
+    if (isLocalHost(host, this.localUser)) {
+      const base = directory && await stat(directory).then((info) => info.isDirectory(), () => false)
+        ? directory : homedir();
+      const found: [string, string][] = [];
+      for (const path of written) {
+        const absolute = localPath(path, base);
+        if (await stat(absolute).then((info) => info.isFile(), () => false)) found.push([path, absolute]);
+      }
+      return Object.fromEntries(found);
+    }
     const result = await this.runner.run(
       host,
       ["sh", "-c", RESOLVE_FILES_SCRIPT, "moshi-hub-resolve", directory, ...written],
@@ -202,6 +219,71 @@ export class RemoteFileService {
     if (detail === "PROTECTED") throw new Error("The remote root directory cannot be deleted");
     if (detail === "PERMISSION") throw new Error("Remote entry could not be deleted; check its permissions");
     throw new Error("Remote entry could not be deleted");
+  }
+}
+
+// Use the host user's home for empty/relative paths, never Electron's launch directory.
+function localPath(path = "", base = homedir()): string {
+  if (path === "~") return homedir();
+  if (path.startsWith("~/")) return resolve(homedir(), `./${path.slice(2)}`);
+  return resolve(base, path);
+}
+
+function localKind(info?: Stats): RemoteDirectoryEntry["kind"] {
+  return info?.isDirectory() ? "directory" : info?.isFile() ? "file" : "other";
+}
+
+async function listLocalDirectory(path: string): Promise<RemoteDirectoryListing> {
+  const root = await realpath(path);
+  const names: string[] = [];
+  let truncated = false;
+  for await (const entry of await opendir(root)) {
+    if (names.length >= REMOTE_DIRECTORY_ENTRY_LIMIT) {
+      truncated = true;
+      break;
+    }
+    names.push(entry.name);
+  }
+  const entries: RemoteDirectoryEntry[] = [];
+  // Bound concurrent metadata reads. A file can disappear while its directory is being listed.
+  for (let i = 0; i < names.length; i += 32) {
+    await Promise.all(names.slice(i, i + 32).map(async (name) => {
+      const path = join(root, name);
+      const info = await lstat(path).catch(() => undefined);
+      if (!info) return;
+      const symbolicLink = info.isSymbolicLink();
+      const target = symbolicLink ? await stat(path).catch(() => undefined) : info;
+      entries.push({ name, path, kind: localKind(target), symbolicLink, size: info.size, modifiedAt: info.mtime.toISOString() });
+    }));
+  }
+  return directoryListing(root, dirname(root), entries, truncated);
+}
+
+async function readLocalFile(path: string): Promise<RemoteFileContent> {
+  // Resolve explicit symlinks, then check the open handle again in case the file was replaced.
+  const target = await realpath(path);
+  if (!(await stat(target)).isFile()) throw new Error("Not a regular file");
+  const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error("Not a regular file");
+    const { size } = info;
+    const modifiedAt = info.mtime.toISOString();
+    if (size > REMOTE_TEXT_FILE_LIMIT_BYTES) {
+      return { path, size, modifiedAt, kind: "too-large", limitBytes: REMOTE_TEXT_FILE_LIMIT_BYTES };
+    }
+    // Do not let a growing file bypass the preview limit.
+    const bytes = Buffer.alloc(size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, null);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== size) throw new Error("File changed while it was being read");
+    return fileContent(path, bytes.subarray(0, size), modifiedAt);
+  } finally {
+    await handle.close();
   }
 }
 
@@ -244,14 +326,18 @@ export function parseDirectoryListing(source: string): RemoteDirectoryListing {
       ...(modifiedAt ? { modifiedAt } : {}),
     });
   }
+  return directoryListing(resolvedPath, posix.dirname(resolvedPath), entries, truncated);
+}
+
+function directoryListing(path: string, parentPath: string, entries: RemoteDirectoryEntry[], truncated: boolean): RemoteDirectoryListing {
   entries.sort((left, right) => {
     if (left.kind === "directory" && right.kind !== "directory") return -1;
     if (left.kind !== "directory" && right.kind === "directory") return 1;
     return left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: "base" });
   });
   return {
-    path: resolvedPath,
-    ...(resolvedPath === "/" ? {} : { parentPath: posix.dirname(resolvedPath) }),
+    path,
+    ...(parentPath === path ? {} : { parentPath }),
     entries,
     ...(truncated ? { truncated: true } : {}),
   };
@@ -277,6 +363,11 @@ export function parseFileContent(path: string, source: string): RemoteFileConten
   if (status !== "OK") throw new Error("Remote file returned an invalid response");
   const bytes = decodeBase64(payload, "file content");
   if (bytes.byteLength !== size) throw new Error("Remote file changed while it was being read");
+  return fileContent(path, bytes, modifiedAt);
+}
+
+function fileContent(path: string, bytes: Buffer, modifiedAt?: string): RemoteFileContent {
+  const size = bytes.byteLength;
   if (bytes.includes(0)) {
     return {
       path,

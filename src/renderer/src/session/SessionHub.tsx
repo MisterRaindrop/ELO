@@ -1,13 +1,13 @@
 import { moveKey, sidebarItems } from "./sidebar-order";
 import { hasReportedTurnState, hasUnknownTurnState, unknownTurnCopy, withoutGuessedTurnState } from "../../../shared/session-turn-state";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import type { AppMode } from "../app/workspace-helpers";
 import type { AutopilotSidebarRun } from "../autopilot/AutopilotWorkspace";
 import { FlatProjectList } from "./FlatProjectList";
-import { buildFlatProjectGroups, sortFlatProjectItems } from "./flat-project-groups";
+import { buildFlatProjectGroups, projectSidebarRows, sortFlatProjectItems, type FlatProjectGroup, type FlatProjectItem } from "./flat-project-groups";
 import { SidebarViewSettingsPopover } from "./SidebarViewSettingsPopover";
-import { applySidebarViewSettings } from "./sidebar-view";
+import { applySidebarViewSettings, groupSidebarView } from "./sidebar-view";
 import { deleteCleanWorktree } from "./worktree-delete";
 import type { WorktreeCleanupRemoveResult } from "../../../shared/worktree-cleanup";
 import type {
@@ -29,6 +29,8 @@ import { Presence } from "../Presence";
 import {
   AutopilotIcon,
   BotCompanionIcon,
+  CalendarClockIcon,
+  ChatIcon,
   ChatModeIcon,
   ChevronIcon,
   EloBrandIcon,
@@ -42,6 +44,7 @@ import {
   PuzzleIcon,
   SearchIcon,
   ServerIcon,
+  TargetIcon,
   WorkModeIcon,
   WorktreeBoardIcon,
 } from "../shell/icons";
@@ -315,6 +318,9 @@ const copy = {
   "zh-CN": {
     sidebar: "侧栏",
     search: "搜索",
+    searchChats: "对话搜索",
+    automation: "自动化",
+    locate: "在侧栏定位当前会话",
     modeSwitch: "模式切换",
     back: "后退 (⌘[)",
     forward: "前进 (⌘])",
@@ -364,7 +370,7 @@ const copy = {
     pinDirectory: "固定在列表里",
     pinDirectoryHint: "没有会话时也留在这台机器下面；子目录里的会话也归到这里",
     unpinDirectory: "取消固定",
-    addToBoard: "加入工作区板",
+    addToBoard: "加入工作区看板",
     removeFromBoard: "移出看板",
     removeFromBoardHint: "仅从看板移出，不影响侧栏与本地文件",
     sessionMenu: "会话操作",
@@ -397,6 +403,9 @@ const copy = {
   en: {
     sidebar: "Sidebar",
     search: "Search",
+    searchChats: "Chat search",
+    automation: "Automations",
+    locate: "Locate current session in sidebar",
     modeSwitch: "Mode switch",
     back: "Back (⌘[)",
     forward: "Forward (⌘])",
@@ -566,6 +575,24 @@ function SidebarNavItem({ label, icon, shortcut, active, primary, dot, testId, o
   );
 }
 
+// Electron exposes history boundaries through the Navigation API. Unlike
+// history.length, currententrychange also tracks Back, Forward and pushState.
+type HistoryNavigation = EventTarget & { canGoBack: boolean; canGoForward: boolean };
+function historyNavigation(): HistoryNavigation | undefined {
+  return (window as Window & { navigation?: HistoryNavigation }).navigation;
+}
+function observeHistory(change: () => void): () => void {
+  const navigation = historyNavigation();
+  navigation?.addEventListener("currententrychange", change);
+  return () => navigation?.removeEventListener("currententrychange", change);
+}
+function browserCanGoBack(): boolean {
+  return historyNavigation()?.canGoBack ?? false;
+}
+function browserCanGoForward(): boolean {
+  return historyNavigation()?.canGoForward ?? false;
+}
+
 export function SessionHub({
   hosts: sourceHosts,
   localUser,
@@ -578,6 +605,7 @@ export function SessionHub({
   paneParents = noPaneParents,
   focusedPaneId,
   relatedSessionId,
+  connectedSessionIds = noSessions,
   unreadCompletedSessionIds: sourceUnreadCompleted = noSessions,
   onAcknowledgeSession = () => undefined,
   onSelectSession,
@@ -595,7 +623,10 @@ export function SessionHub({
   onAddHost,
   onCleanupWorktrees,
   onSearch,
+  searchActive,
+  onOpenSearch,
   onOpenSettings,
+  onOpenAutomation = () => onOpenSettings("automation"),
   sidebarVisible = true,
   collapseSidebarRef,
   onCollapseSidebar,
@@ -657,6 +688,8 @@ export function SessionHub({
     return unread;
   }, [sourceUnreadCompleted, hosts]);
   const t = copy[language];
+  const historyBack = useSyncExternalStore(observeHistory, browserCanGoBack, () => false);
+  const historyForward = useSyncExternalStore(observeHistory, browserCanGoForward, () => false);
   const [workSubMode, setWorkSubMode] = useState<"projects" | "bots">(botActive || autopilotActive ? "bots" : "projects");
   const [autopilotExpanded, setAutopilotExpanded] = useState(false);
   const botTitleActive = botActive && !autopilotActive;
@@ -677,7 +710,8 @@ export function SessionHub({
   const chatList = chats?.list ?? noChats;
   const where = useMemo(() => ({ notes: terminalNotes, found: foundDirectories }), [terminalNotes, foundDirectories]);
   const baseFolders = useMemo(() => deriveFolders(hosts, projects, chatList, paneParents, where), [hosts, projects, chatList, paneParents, where]);
-  // A filed session still belongs to a checkout. Keep folder membership for the menus only.
+  // Poll and resolve checkout actions for filed sessions too. File the resulting
+  // rows only after filtering, so moving a session never loses its git context.
   const pollingFolders = useMemo(
     () => (projects.folders?.length ? deriveFolders(hosts, { ...projects, folders: undefined }, chatList, paneParents, where) : baseFolders),
     [baseFolders, hosts, projects, chatList, paneParents, where],
@@ -727,15 +761,22 @@ export function SessionHub({
     return result;
   }, [containers]);
   const keysByItem = useMemo(() => {
-    const map = new Map<string, string>();
+    const map = new Map<string, string[]>();
     for (const folder of folders) {
       for (const directory of folder.directories) {
-        for (const session of directory.sessions) map.set(session.id, directory.key);
-        for (const chat of directory.chats) map.set(chatItem(chat.id), directory.key);
+        const repo = directory.worktrees?.path ?? overviews[folder.id]?.directories[directory.path]?.repo ?? directory.path;
+        const assigned = projects.worktreeGroups?.[projectKey(folder.id, repo)];
+        const parent = assigned && folderByKey.has(userFolderKey(assigned)) ? userFolderKey(assigned) : folder.key;
+        const remember = (id: string) => {
+          const home = keyByItem.get(id);
+          map.set(id, home && home !== folder.key ? [home] : [parent, directory.key]);
+        };
+        for (const session of directory.sessions) remember(session.id);
+        for (const chat of directory.chats) remember(chatItem(chat.id));
       }
     }
     return map;
-  }, [folders]);
+  }, [folders, projects.worktreeGroups, folderByKey, keyByItem, overviews]);
   /** A machine's directory folders by key, with their machine. */
   const directoryByKey = useMemo(() => new Map(folders.flatMap((folder) => folder.directories.map((directory) => [directory.key, { folder, directory }] as const))), [folders]);
   /** The worktree rows by key, with their machine and repository folder. */
@@ -840,19 +881,16 @@ export function SessionHub({
     setActivityOpen(false);
   }, [bots?.revealRequest]);
 
-  const waitingKeys = useMemo(() => {
-    const waits = (group: Pick<SidebarFolderView, "sessions" | "chats">): boolean =>
-      group.sessions.some((session) => session.runtimeState === "waiting" || subagentAggregateState(session) === "waiting") || group.chats.some((chat) => chat.status === "waiting");
-    return new Set(folders.flatMap((folder) => folder.directories).filter(waits).map((group) => group.key));
-  }, [folders]);
   const autoOpenKeys = useMemo(() => {
-    const keys = new Set(waitingKeys);
-    for (const id of [revealedSessionId, revealedRelatedId]) {
-      const key = id && keysByItem.get(id);
-      if (key) keys.add(key);
+    const keys = new Set<string>();
+    const reveal = (id: string) => keysByItem.get(id)?.forEach((key) => keys.add(key));
+    for (const session of allSessions) {
+      if (session.runtimeState === "waiting" || subagentAggregateState(session) === "waiting") reveal(session.id);
     }
+    for (const chat of chatList) if (chat.status === "waiting") reveal(chatItem(chat.id));
+    for (const id of [revealedSessionId, revealedRelatedId]) if (id) reveal(id);
     return keys;
-  }, [keysByItem, revealedRelatedId, revealedSessionId, waitingKeys]);
+  }, [keysByItem, revealedRelatedId, revealedSessionId, allSessions, chatList]);
   const autoOpenSignature = [...autoOpenKeys].sort().join("\u0001");
   useEffect(() => {
     setClosedKeys((current) => {
@@ -973,9 +1011,17 @@ export function SessionHub({
     });
   };
 
+  const revealFolder = (key: string) => {
+    window.requestAnimationFrame(() => {
+      const nodes = scrollRef.current?.querySelectorAll<HTMLElement>(".flat-folder");
+      const target = nodes && [...nodes].find((element) => element.dataset.folderKey === key);
+      target?.scrollIntoView?.({ block: "nearest" });
+    });
+  };
   const addFolder = (): void => {
     const id = newFolderId();
     commitProjects((current) => createFolder(current, id, freshFolderName(current, t.newFolder)));
+    revealFolder(userFolderKey(id));
     const panel = addMenuRef.current;
     setMenu({ kind: "folder", id: userFolderKey(id), renaming: true, x: panel?.offsetLeft ?? 8, y: panel?.offsetTop ?? 8 });
   };
@@ -1205,8 +1251,8 @@ export function SessionHub({
   const effectiveSessionTitlesById = externalSessionTitlesById ?? hookSessionTitlesById;
   const canRenameSession = typeof window !== "undefined" && typeof window.moshi?.invoke === "function";
 
-  const flatGroups = useMemo(() => {
-    if (!showProjects) return [];
+  const flatView = useMemo(() => {
+    if (!showProjects) return { groups: [], folders: [] };
     const groups = buildFlatProjectGroups({
       folders: visibleFolders,
       localUser,
@@ -1229,12 +1275,16 @@ export function SessionHub({
         if (label && label !== "~") group.repo = label;
       }
     }
-    return groups;
+    const workflow = groupSidebarView(visibleFolders, projects.sidebarViewSettings ?? {}, projects, unreadCompletedSessionIds, defaultWorkspaceStatuses);
+    return projectSidebarRows(groups, projects, workflow, {
+      selectedSessionId: selectedProjectSessionId, activeChatId: activeProjectChatId,
+    });
   }, [
     showProjects, visibleFolders, localUser, sessionNamesById, effectiveSessionTitlesById, unreadCompletedSessionIds,
-    selectedProjectSessionId, activeProjectChatId, paneParents, overviews, language, projects.sessionOrders,
+    selectedProjectSessionId, activeProjectChatId, paneParents, overviews, language, projects, defaultWorkspaceStatuses,
     viewSettings.sortBy, viewSettings.directoryPathDepth, hostById, allDirectoryPaths,
   ]);
+  const flatGroups = flatView.groups;
   const containerOrder = (scope: string): string[] => {
     if (showProjects) {
       const displayed: string[] = [];
@@ -1251,6 +1301,17 @@ export function SessionHub({
     if (!container) return [];
     return sidebarItems(container.sessions.filter((session) => !paneParents[session.id]), container.chats, projects.sessionOrders?.[scope])
       .map((item) => item.key);
+  };
+
+  const selectedItem = activeProjectChatId ? chatItem(activeProjectChatId) : selectedProjectSessionId;
+  const locateSelection = (): void => {
+    if (!selectedItem) return;
+    const keys = keysByItem.get(selectedItem) ?? [];
+    reopen([selectedItem]);
+    if (keys.some((key) => manualCollapsed.has(key))) {
+      commitProjects((current) => keys.reduce((next, key) => setCollapsed(next, key, false), current));
+    }
+    scrollToSelection();
   };
 
   const visitWorktree = (tree?: SidebarWorktreeView): void => {
@@ -1501,14 +1562,18 @@ export function SessionHub({
             repoKey,
             defaultName: freshFolderName(projectsRef.current, repoName),
           }),
-          onMoveToProjectGroup: (folderId) => commitProjects((current) => setProjectGroup(current, repoKey, folderId)),
+          onMoveToProjectGroup: (folderId) => {
+            const key = userFolderKey(folderId);
+            commitProjects((current) => setCollapsed(setProjectGroup(current, repoKey, folderId), key, false));
+            revealFolder(key);
+          },
           onRemoveFromProjectGroup: () => commitProjects((current) => setProjectGroup(current, repoKey, undefined)),
         }}
       />
     );
   };
 
-  // Flat rows have no separate machine or occupied checkout row. Keep those menus reachable here.
+  // Keep related host and checkout menus reachable from project and session rows.
   const relatedMenu = (kind: "folder" | "worktree", id: string, name: string): ReactNode => menu && (
     <button type="button" role="menuitem" key={id} onClick={() => openMenu({ kind, id, x: menu.x, y: menu.y })}>
       {kind === "folder" ? t.folderMenu : t.worktreeMenu} · {name} →
@@ -1520,9 +1585,11 @@ export function SessionHub({
   /** 移到「…」 for each folder the user made that the item is not in, and 移回 its machine's folder. */
   const moveItems = (item: string, hostId: string): ReactNode => {
     const currentKey = keyByItem.get(item);
-    const run = (next: SidebarProjectsState) => (): void => {
+    const moveTo = (folder?: SidebarFolderView) => (): void => {
       setMenu(undefined);
-      onProjectsChange(next);
+      const next = fileItem(projects, item, folder?.id);
+      onProjectsChange(folder ? setCollapsed(next, folder.key, false) : next);
+      if (folder) revealFolder(folder.key);
     };
     const targets = baseFolders.filter((folder) => folder.kind === "user" && folder.key !== currentKey);
     const home = folderByKey.get(hostFolderKey(hostId));
@@ -1532,11 +1599,11 @@ export function SessionHub({
     return (
       <>
         <hr />
-        {targets.slice(0, 12).map((folder) => (
-          <button key={folder.key} type="button" role="menuitem" onClick={run(fileItem(projects, item, folder.id))}>{t.moveTo(folder.name)}</button>
+        {targets.map((folder) => (
+          <button key={folder.key} type="button" role="menuitem" onClick={moveTo(folder)}>{t.moveTo(folder.name)}</button>
         ))}
         {filed ? relatedMenu("folder", currentFolder.key, currentFolder.name) : null}
-        {filed && home ? <button type="button" role="menuitem" onClick={run(fileItem(projects, item))}>{t.moveBack(home.name)}</button> : null}
+        {filed && home ? <button type="button" role="menuitem" onClick={moveTo()}>{t.moveBack(home.name)}</button> : null}
       </>
     );
   };
@@ -1556,10 +1623,20 @@ export function SessionHub({
     );
   };
   const itemReorderMenu = (item: string, hostId: string, session?: SessionRecord): ReactNode => {
+    const filed = projects.folders?.find((folder) => folder.items.includes(item));
+    if (filed) {
+      return reorderMenu(filed.items, item, (peer, edge) => {
+        const order = moveKey(filed.items, item, peer, edge);
+        commitProjects((current) => fileItem(current, item, filed.id, order[order.indexOf(item) + 1]));
+      });
+    }
     const scope = scopeByItem.get(item);
     const container = scope && containers.get(scope);
     if (!scope || !container) return null;
-    const keys = containerOrder(scope);
+    const keys = containerOrder(scope).filter((key) => {
+      const id = key.startsWith("session:") ? key.slice(8) : key;
+      return keyByItem.get(id) === hostFolderKey(hostId);
+    });
     return reorderMenu(keys, typedItem(item), (peer, edge) => {
       const order = moveKey(keys, typedItem(item), peer, edge);
       commitProjects((current) => ({
@@ -1579,13 +1656,16 @@ export function SessionHub({
       }
     });
   };
+  const moveHost = (id: string, peer: string, edge: "before" | "after") => {
+    const order = moveKey(hosts.map(({ host }) => host.id), id, peer, edge);
+    onMoveHost(id, order[order.indexOf(id) + 1]);
+  };
   const folderReorderMenu = (folder: SidebarFolderView): ReactNode => {
     const ids = baseFolders.filter((peer) => peer.kind === folder.kind).map((peer) => peer.id);
     return reorderMenu(ids, folder.id, (peer, edge) => {
+      if (folder.kind === "host") return moveHost(folder.id, peer, edge);
       const order = moveKey(ids, folder.id, peer, edge);
-      const before = order[order.indexOf(folder.id) + 1];
-      if (folder.kind === "user") onProjectsChange(moveFolder(projects, folder.id, before));
-      else onMoveHost(folder.id, before);
+      onProjectsChange(moveFolder(projects, folder.id, order[order.indexOf(folder.id) + 1]));
     });
   };
 
@@ -1826,8 +1906,9 @@ export function SessionHub({
               <button
                 type="button"
                 className="session-hub__history-btn"
+                aria-label={t.back}
                 title={t.back}
-                disabled={canGoBack === false}
+                disabled={!(canGoBack ?? historyBack)}
                 onClick={() => (onHistoryBack ? onHistoryBack() : window.history.back())}
               >
                 <HistoryBackIcon size={13} />
@@ -1835,8 +1916,9 @@ export function SessionHub({
               <button
                 type="button"
                 className="session-hub__history-btn"
+                aria-label={t.forward}
                 title={t.forward}
-                disabled={canGoForward === false}
+                disabled={!(canGoForward ?? historyForward)}
                 onClick={() => (onHistoryForward ? onHistoryForward() : window.history.forward())}
               >
                 <HistoryForwardIcon size={13} />
@@ -1900,7 +1982,7 @@ export function SessionHub({
           onAccessChanged={access.refresh}
         />
       ) : (
-        <div className="session-hub__list" key={activeMode === "chat" ? "chat" : workSubMode} ref={scrollRef}>
+        <div className={`session-hub__list${showProjects ? " session-hub__list--projects" : ""}`} key={activeMode === "chat" ? "chat" : workSubMode} ref={scrollRef}>
           {activeMode === "chat" ? (
             <>
               <div className="sidebar-nav-list">
@@ -2002,7 +2084,7 @@ export function SessionHub({
             </div>
           ) : (
             <>
-              <div className="sidebar-nav-list" style={{ position: "sticky", top: 0, zIndex: 1, background: "var(--elo-sidebar, var(--mac-sidebar))" }}>
+              <div className="sidebar-nav-list">
                 <SidebarBrandRow />
                 <SidebarNavItem label={t.newTask} icon={<PlusIcon size={16} />} primary active={newSessionActive}
                   testId="titlebar-new-session" onClick={() => onNewSession()} />
@@ -2018,11 +2100,25 @@ export function SessionHub({
                     }} />
                 ) : null}
               </div>
+              <div className="sidebar-workspace-links">
+                {onOpenSearch && <button type="button" aria-current={searchActive ? "page" : undefined}
+                  title={`${t.searchChats} (⇧⌘F)`} onClick={onOpenSearch}>
+                  <ChatIcon size={14} />{t.searchChats}
+                </button>}
+                <button type="button" title={t.automation} onClick={onOpenAutomation}>
+                  <CalendarClockIcon size={14} />{t.automation}
+                </button>
+              </div>
               <div className="sidebar-workspaces-head">
                 <span className="sidebar-workspaces-head__title" title={filteredHosts.join(", ") || undefined}>
                   {projectsTitle}
                 </span>
                 <div className="sidebar-workspaces-head__actions">
+                  {selectedItem && (
+                    <button type="button" className="sidebar-icon-button" title={t.locate} aria-label={t.locate} onClick={locateSelection}>
+                      <TargetIcon size={15} />
+                    </button>
+                  )}
                   {sidebarVisible ? (
                     <SidebarViewSettingsPopover
                       language={language}
@@ -2064,6 +2160,8 @@ export function SessionHub({
                         key: thread.key,
                         kind: thread.row?.kind ?? "session" as const,
                         approval: thread.approval,
+                        status: thread.status,
+                        boardCompletion: thread.row?.boardCompletion,
                         title: thread.title,
                         detail: thread.row?.detail ?? thread.detail,
                       }))} /> : null}
@@ -2086,9 +2184,14 @@ export function SessionHub({
                   </button>
                 </div>
               </div>
-              <section aria-label={t.projects}>
+              <section className="session-hub__projects" aria-label={t.projects}>
                 <FlatProjectList
-                  groups={flatGroups}
+                  {...flatView}
+                  machines={visibleFolders}
+                  onMoveHost={moveHost}
+                  onFolderMenu={(id, x, y) => openMenu({ kind: "folder", id, x, y })}
+                  hideMainCheckout={viewSettings.hideMainCheckout}
+                  sessionState={(session) => runtimeLabel(session, language, connectedSessionIds.has(session.id))}
                   language={language}
                   selectedSessionId={selectedProjectSessionId}
                   activeChatId={activeProjectChatId}
@@ -2185,6 +2288,7 @@ export function SessionHub({
           onCreate={(name) => {
             const id = newFolderId();
             commitProjects((current) => setProjectGroup(createFolder(current, id, name), worktreeDialog.repoKey, id));
+            revealFolder(userFolderKey(id));
             setWorkSubMode("projects");
           }}
           onClose={() => setWorktreeDialog(undefined)}

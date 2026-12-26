@@ -7,6 +7,7 @@ import {
   resolveTerminalFontFamily,
   resolveTerminalTheme,
   terminalFontSizeRange,
+  terminalPreviewColor,
   terminalThemeOptions,
   type TerminalColorOverrides,
   type TerminalCustomTheme,
@@ -102,6 +103,8 @@ export function TerminalAppearanceSection({
     colorOverridesLight: value.terminalColorOverridesLight,
   }), [themeSlot, value.terminalThemeDark, value.terminalThemeLight, value.terminalCustomThemes, value.terminalColorOverrides, value.terminalColorOverridesLight]);
 
+  const previewBackground = resolvedPreview.background ?? "#111113";
+  const previewColor = (color: string) => terminalPreviewColor(color, previewBackground);
   const effectiveFontFamily = resolveTerminalFontFamily(value.terminalFont, value.terminalFontFamily);
   const currentFontLabel = value.terminalFontFamily || "SF Mono";
   const hasLigatures = KNOWN_LIGATURE_FONTS.test(effectiveFontFamily);
@@ -334,8 +337,8 @@ export function TerminalAppearanceSection({
         <div
           className="appearance-terminal-preview"
           style={{
-            background: resolvedPreview.background ?? "#111113",
-            color: resolvedPreview.foreground ?? "#dcdce0",
+            background: previewBackground,
+            color: previewColor(resolvedPreview.foreground ?? "#dcdce0"),
             fontFamily: effectiveFontFamily,
             fontSize: `${value.terminalFontSize}px`,
             fontWeight: value.terminalFontWeight,
@@ -343,14 +346,14 @@ export function TerminalAppearanceSection({
           }}
         >
           <div>
-            <span style={{ color: resolvedPreview.green ?? "#30d158" }}>➜</span>{" "}
-            <span style={{ color: resolvedPreview.cyan ?? "#7dcfff" }}>~/workspace</span>{" "}
-            <span style={{ color: resolvedPreview.yellow ?? "#e0af68" }}>git:(main)</span>{" "}
+            <span style={{ color: previewColor(resolvedPreview.green ?? "#30d158") }}>➜</span>{" "}
+            <span style={{ color: previewColor(resolvedPreview.cyan ?? "#7dcfff") }}>~/workspace</span>{" "}
+            <span style={{ color: previewColor(resolvedPreview.yellow ?? "#e0af68") }}>git:(main)</span>{" "}
             <span>moshi status</span>
           </div>
           <div>
-            <span style={{ color: resolvedPreview.blue ?? "#7aa2f7" }}>ready</span>{" "}
-            <span style={{ color: resolvedPreview.magenta ?? "#bb9af7" }}>{"=>"}</span>{" "}
+            <span style={{ color: previewColor(resolvedPreview.blue ?? "#7aa2f7") }}>ready</span>{" "}
+            <span style={{ color: previewColor(resolvedPreview.magenta ?? "#bb9af7") }}>{"=>"}</span>{" "}
             <span>{zh ? "终端主题实时预览" : "Live terminal theme preview"}</span>
             <span style={{ background: resolvedPreview.cursor ?? "#30d158", color: resolvedPreview.cursorAccent ?? "#111113", marginLeft: 4 }}>{" "}</span>
           </div>

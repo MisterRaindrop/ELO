@@ -51,18 +51,18 @@ describe("ActivityRail", () => {
     const nav = screen.getByRole("navigation", { name: "主导航" });
     const buttons = within(nav).getAllByRole("button");
     expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual([
-      "主页", "工作区板", "对话搜索", "自动化", "手机端", "Autopilot", "设置", "帮助",
+      "主页", "工作区看板", "对话搜索", "自动化", "手机端", "Autopilot", "设置", "帮助",
     ]);
     for (const button of buttons) expect(button).toHaveAttribute("title");
 
     const home = within(nav).getByRole("button", { name: "主页" });
-    const board = within(nav).getByRole("button", { name: "工作区板" });
+    const board = within(nav).getByRole("button", { name: "工作区看板" });
     const search = within(nav).getByRole("button", { name: "对话搜索" });
     const autopilot = within(nav).getByRole("button", { name: "Autopilot" });
     const settings = within(nav).getByRole("button", { name: "设置" });
     expect(home).toHaveAttribute("aria-current", "page");
     expect(board).toHaveAttribute("aria-pressed", "true");
-    expect(board).toHaveAttribute("title", "工作区板 ⇧⌘B");
+    expect(board).toHaveAttribute("title", "工作区看板 ⇧⌘B");
     expect(search).toHaveAttribute("aria-current", "page");
     expect(search).toHaveAttribute("title", "对话搜索 ⇧⌘F");
     expect(autopilot).toHaveAttribute("aria-current", "page");
@@ -109,7 +109,7 @@ describe("ActivityRail", () => {
 
     const actions = [
       ["主页", props.onSelectHome],
-      ["工作区板", props.onToggleBoard],
+      ["工作区看板", props.onToggleBoard],
       ["对话搜索", props.onOpenSearch],
       ["自动化", props.onOpenAutomation],
       ["手机端", props.onOpenPhone],

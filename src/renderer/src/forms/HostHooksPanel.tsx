@@ -57,7 +57,10 @@ export function HostHooksPanel({
         setJustInstalled(kind === "install" && next.installed);
       }
     } catch (caught) {
-      if (id === request.current) setError(errorText(caught));
+      if (id === request.current) {
+        if (kind === "loading") setStatus(undefined);
+        setError(errorText(caught));
+      }
     } finally {
       if (id === request.current) setBusy(undefined);
     }
@@ -80,6 +83,7 @@ export function HostHooksPanel({
         <span className={`host-hooks__badge${installed ? " host-hooks__badge--on" : ""}`}>
           {busy === "loading" && !status
             ? (en ? "Checking…" : "检查中…")
+            : !status ? (en ? "Status unknown" : "状态未知")
             : installed
               ? (en ? "Installed" : "已安装")
               : status?.scriptVersion && !status.scriptCurrent
@@ -135,9 +139,10 @@ export function HostHooksPanel({
         </p>
       ) : null}
       {status?.notes?.map((note) => <p key={note} className="dialog-warning">{note}</p>)}
-      {error ? <p className="dialog-error" role="alert">{error}</p> : null}
+      {error ? <p className="dialog-error" role="alert" title={error}>{status ? error
+        : en ? "Could not check hooks. Check the host connection and retry." : "无法获取钩子状态，请检查主机连接后重试。"}</p> : null}
       <div className="host-hooks__actions">
-        {installed || (error && !status) ? (
+        {installed ? (
           <button
             type="button"
             className="button-secondary"
@@ -150,7 +155,7 @@ export function HostHooksPanel({
             }}
           >{busy === "uninstall" ? (en ? "Uninstalling…" : "正在卸载…") : (en ? "Uninstall hooks" : "卸载钩子")}</button>
         ) : null}
-        <button
+        {status ? <button
           type="button"
           className="button-secondary"
           disabled={Boolean(busy)}
@@ -161,7 +166,10 @@ export function HostHooksPanel({
             ? (en ? "Reinstall" : "重新安装")
             : status?.scriptVersion && !status.scriptCurrent
               ? (en ? "Update hooks" : "更新钩子")
-              : (en ? "Install hooks" : "一键安装")}</button>
+              : (en ? "Install hooks" : "一键安装")}</button> : error ? (
+          <button type="button" className="button-secondary" disabled={Boolean(busy)}
+            onClick={() => void run("loading", hookChannels.status)}>{en ? "Retry" : "重试"}</button>
+        ) : null}
       </div>
     </section>
   );

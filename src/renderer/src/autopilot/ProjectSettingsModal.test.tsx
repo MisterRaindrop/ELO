@@ -342,6 +342,79 @@ const watcherCases: Array<{ kind: WatcherSource["kind"]; change: () => void; exp
 ];
 
 describe("Autopilot loop settings", () => {
+  it("traps focus even after switching to Watcher, keeps actions outside the scroller and restores focus", async () => {
+    render(<button type="button">管理</button>);
+    const opener = button("管理");
+    opener.focus();
+    const { onClose, props, rerender } = await openModal({ initialTab: "loops" });
+    const close = button("关闭");
+    expect(close).toHaveFocus();
+    edit("触发类型", "watcher");
+    edit("Watcher 探测源", "forge_issues");
+    const labels = field(/监听 Labels/);
+    expect(labels.closest(".ap-modal__body")).not.toBeNull();
+    expect(button("删除循环").closest(".ap-modal__body")).toBeNull();
+    const save = button("保存循环");
+    expect(save.closest(".ap-modal__body")).toBeNull();
+    fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+    expect(save).toHaveFocus();
+    fireEvent.keyDown(save, { key: "Tab" });
+    expect(close).toHaveFocus();
+    labels.focus();
+    edit(/监听 Labels/, "qa,ui");
+    expect(labels).toHaveFocus();
+    fireEvent.keyDown(labels, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+    rerender(<ProjectSettingsModal {...props} open={false} />);
+    expect(opener).toHaveFocus();
+  });
+
+  it("shows both field errors and never saves an invalid disabled schedule", async () => {
+    const { client } = await openModal({ initialTab: "loops" });
+    fireEvent.click(field("启用该循环"));
+    const interval = field(/轮询\/执行间隔/);
+    const time = field(/每日固定时间/);
+    edit(/轮询\/执行间隔/, "0");
+    edit(/每日固定时间/, "25:90");
+    click("保存循环");
+    expect(interval).toHaveFocus();
+    expect(interval).toHaveValue(0);
+    expect(interval).toHaveAccessibleDescription(/至少 1 分钟/);
+    expect(time).toHaveAccessibleDescription(/HH:MM.*00:00–23:59/);
+    expect(screen.getAllByRole("alert")).toHaveLength(2);
+    expect(client.loopSave).not.toHaveBeenCalled();
+    edit(/轮询\/执行间隔/, "1");
+    for (const invalid of ["25:90", "1:05", "24:00", "11:60", " 03:05 "]) {
+      edit(/每日固定时间/, invalid);
+      click("保存循环");
+      expect(time).toHaveFocus();
+      expect(time).toHaveAttribute("aria-invalid", "true");
+    }
+    expect(client.loopSave).not.toHaveBeenCalled();
+    edit(/每日固定时间/, "00:00");
+    expect(screen.queryByRole("alert")).toBeNull();
+    click("保存循环");
+    expect(await notice()).toHaveTextContent("已保存");
+    expect(client.loopSave).toHaveBeenCalledWith(expect.objectContaining({
+      dailyTime: "00:00", intervalMinutes: 1, enabled: false,
+    }));
+  });
+
+  it("validates whole minutes in English and accepts the last minute of the day", async () => {
+    const { client } = await openModal({ language: "en", initialTab: "loops" });
+    for (const invalid of ["", "-1", "1.5"]) {
+      edit(/Polling \/ Run Interval/, invalid);
+      click("Save Loop");
+      expect(screen.getByRole("alert")).toHaveTextContent("at least 1");
+    }
+    expect(client.loopSave).not.toHaveBeenCalled();
+    edit(/Polling \/ Run Interval/, "15");
+    edit(/Daily Fixed Time/, "23:59");
+    click("Save Loop");
+    expect(await notice()).toHaveTextContent("saved");
+    expect(client.loopSave).toHaveBeenCalledWith(expect.objectContaining({ dailyTime: "23:59", intervalMinutes: 15 }));
+  });
+
   it.each(watcherCases)("serializes and reloads a $kind watcher", async ({ kind, change, expected }) => {
     const { client } = await openModal({ initialTab: "loops" });
     expect(field("循环名称")).toHaveValue(loop.name);
@@ -352,6 +425,10 @@ describe("Autopilot loop settings", () => {
     edit("循环名称", " Monitor ");
     edit(/执行指令/, " Investigate build ");
     edit(/轮询\/执行间隔/, "0");
+    click("保存循环");
+    expect(client.loopSave).not.toHaveBeenCalled();
+    expect(field(/轮询\/执行间隔/)).toHaveValue(0);
+    edit(/轮询\/执行间隔/, "1");
     click("保存循环");
     expect(await notice()).toHaveTextContent("自治循环「Monitor」已保存");
     expect(client.loopSave).toHaveBeenCalledWith(expect.objectContaining({
@@ -373,7 +450,7 @@ describe("Autopilot loop settings", () => {
     edit("循环名称", " Release audit ");
     edit(/执行指令/, " Review release ");
     edit("任务类型", "fix_ci");
-    edit(/每日固定时间/, " 03:05 ");
+    edit(/每日固定时间/, "03:05");
     fireEvent.click(field("启用该循环"));
     fireEvent.click(field(/只读巡检模式/));
     fireEvent.click(field("启用交叉复审"));

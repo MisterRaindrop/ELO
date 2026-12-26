@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, useEffect, useLayoutEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { ipcChannels, type HostSnapshot, type Language } from "../../../shared/contracts";
 import { isLocalHost } from "../../../shared/session-keeper";
 import type { PluginSummary } from "../../../shared/plugins/plugin-ipc";
@@ -305,6 +305,10 @@ export function SettingsWindow({
   const root = useRef<HTMLElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    root.current?.querySelector<HTMLElement>('.settings-screen__item[aria-current="page"]')
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [page, openRequest, searching, visibleBotEntries.length]);
   useEffect(() => {
     root.current?.focus();
   }, []);

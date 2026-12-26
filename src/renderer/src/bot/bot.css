@@ -1,26 +1,14 @@
 /* Provider catalogue additions to the Bot workspace composer. */
-.bot-composer__model-mark--codex {
-  border-color: var(--bot-fill-hover);
-  border-top-color: var(--bot-secondary);
-}
-
-.bot-composer__model-mark--antigravity { --bot-provider-color: #a17bf0; }
-.bot-composer__model-mark--gemini { --bot-provider-color: #6386e9; }
-.bot-composer__model-mark--opencode { --bot-provider-color: #8f80bd; }
 .bot-composer__model-mark--deepseek { --bot-provider-color: #4d7de2; }
 .bot-composer__model-mark--openai { --bot-provider-color: #4d9a85; }
 .bot-composer__model-mark--custom { --bot-provider-color: #b68a4f; }
 
-.bot-composer__model-mark:is(
-  .bot-composer__model-mark--antigravity,
-  .bot-composer__model-mark--gemini,
-  .bot-composer__model-mark--opencode,
-  .bot-composer__model-mark--deepseek,
-  .bot-composer__model-mark--openai,
-  .bot-composer__model-mark--custom
-) {
-  border-color: color-mix(in srgb, var(--bot-provider-color) 30%, transparent);
-  border-top-color: var(--bot-provider-color);
+.bot-composer__model-mark:empty::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--bot-provider-color, var(--bot-secondary));
 }
 
 .bot-composer__choice-menu--model {

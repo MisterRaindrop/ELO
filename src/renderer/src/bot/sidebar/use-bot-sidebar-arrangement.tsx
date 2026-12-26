@@ -132,8 +132,13 @@ export function BotSidebarMenu({ label, buttonLabel = label, buttonClassName, me
       const maxLeft = window.innerWidth - width - margin;
       const maxTop = window.innerHeight - height - margin;
       const below = rect.bottom + gap;
-      const top = below <= maxTop ? below : rect.top - height - gap;
-      panel.style.left = `${Math.max(margin, Math.min(rect.right - width, maxLeft))}px`;
+      const above = rect.top - height - gap;
+      // A short window can fit the full menu beside the toolbar without covering its buttons.
+      const beside = (button.closest(".bot-sidebar-tree__tools")?.getBoundingClientRect().right ?? rect.right) + gap;
+      const openBeside = below > maxTop && above < margin && beside <= maxLeft;
+      const left = openBeside ? beside : rect.right - width;
+      const top = openBeside ? rect.top : below <= maxTop ? below : above;
+      panel.style.left = `${Math.max(margin, Math.min(left, maxLeft))}px`;
       panel.style.top = `${Math.max(margin, Math.min(top, maxTop))}px`;
     };
     positionMenu();
@@ -285,7 +290,10 @@ export function useBotSidebarArrangement({ conversations, bots, executions, repl
   }, []);
 
   const activeFilters = countActiveBotSidebarFilters(view);
-  const tools = (collapseAll: () => void): React.JSX.Element => (
+  const tools = (
+    collapseAll: () => void,
+    createActions?: readonly { label: string; action?: () => void }[],
+  ): React.JSX.Element => (
     <>
       <button
         ref={searchButton}
@@ -306,6 +314,17 @@ export function useBotSidebarArrangement({ conversations, bots, executions, repl
         </>}>
         {(close) => (
           <>
+            {createActions && (
+              <>
+                {createActions.map(({ label, action }) => (
+                  <button key={label} type="button" role="menuitem" disabled={!action}
+                    onClick={() => { close(); action?.(); }}>
+                    {label}
+                  </button>
+                ))}
+                <div className="bot-menu-separator" role="separator" />
+              </>
+            )}
             <div className="bot-sidebar-options__label">{t.sortBy}</div>
             {BOT_SIDEBAR_SORT_CHOICES.map((choice) => (
               <button key={choice} type="button" role="menuitemradio" aria-checked={view.sortBy === choice} title={t.sortHints[choice]}

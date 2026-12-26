@@ -78,7 +78,7 @@ describe("SidebarFooter account menu", () => {
     expect(within(menu).getByText("XL")).toBeInTheDocument();
     expect(within(menu).getByText("xiaoyu liu")).toBeInTheDocument();
     expect(within(menu).getByText("2 hosts online")).toBeInTheDocument();
-    expect(within(menu).getAllByRole("menuitem")).toHaveLength(7);
+    expect(within(menu).getAllByRole("menuitem")).toHaveLength(8);
     expect(within(menu).getByText("⌥Space")).toBeInTheDocument();
     expect(within(menu).getByText("⌘,")).toBeInTheDocument();
     expect(within(menu).getByRole("menuitem", { name: "Disconnect remote hosts" })).toBeDisabled();
@@ -87,7 +87,7 @@ describe("SidebarFooter account menu", () => {
     expect(within(menu).getByText("Local ready")).toBeInTheDocument();
     rerender(footer({ language: "zh-CN", hosts: [host("vm")] }));
     expect(screen.getByRole("menu", { name: "账户与设置" })).toHaveTextContent("1 主机在线");
-    expect(screen.getByRole("button", { name: "模型额度与主机健康" })).toHaveAttribute("title", "模型额度与主机健康");
+    expect(screen.getByRole("button", { name: "模型额度与主机健康" })).toHaveAttribute("title", expect.stringContaining("暂无实时额度百分比"));
   });
 
   it("shows the photo or colored initials in both avatars and opens Profile from the menu header", () => {
@@ -119,13 +119,24 @@ describe("SidebarFooter account menu", () => {
     ["Personalization", "appearance"],
     ["Profile & accounts", "profile"],
     ["Settings", "hosts"],
-    ["Help", "shortcuts"],
+    ["Keyboard shortcuts", "shortcuts"],
+    ["Automations", "automation"],
   ])("closes and routes %s to %s", (name, page) => {
     const onOpenSettings = vi.fn();
     render(footer({ onOpenSettings }));
     fireEvent.click(accountButton());
     fireEvent.click(screen.getByRole("menuitem", { name }));
     expect(onOpenSettings).toHaveBeenCalledExactlyOnceWith(page);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("offers a direct palette action and accurately labels keyboard settings", () => {
+    const onOpenCommandPalette = vi.fn();
+    render(footer({ onOpenCommandPalette }));
+    fireEvent.click(accountButton());
+    expect(screen.getByRole("menuitem", { name: "Keyboard shortcuts" })).not.toHaveTextContent("›");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Command palette" }));
+    expect(onOpenCommandPalette).toHaveBeenCalledOnce();
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
@@ -342,7 +353,23 @@ describe("SidebarFooter quota ring", () => {
     });
   }
 
-  it("shows only an empty track until an enabled provider has a finite primary percentage", () => {
+  it("distinguishes unavailable quota from 0% and exposes host health without a provider", () => {
+    const onOpenSettings = vi.fn();
+    const hosts = [host("local"), host("dev", "offline"), host("ci", "disconnected")];
+    const { rerender } = render(footer({ hosts, onOpenSettings }));
+    expect(quotaButton().querySelector('[data-quota-ring-count="0"] path')).toBeInTheDocument();
+    expect(quotaButton()).toHaveAttribute("title", expect.stringContaining("No live quota"));
+    fireEvent.click(quotaButton());
+    expect(screen.getByText("Hosts online 1 / 3")).toBeVisible();
+    fireEvent.click(screen.getByText("Manage hosts"));
+    expect(onOpenSettings).toHaveBeenCalledExactlyOnceWith("hosts");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    rerender(footer({ hosts, rateLimits: { refreshing: false, providers: [quota("codex", 0)] } }));
+    expect(quotaButton().querySelector('[data-quota-ring-count="1"] path')).toBeNull();
+    expect(quotaButton()).toHaveAttribute("title", expect.stringContaining("Codex 0%"));
+  });
+
+  it("shows an activity track until an enabled provider has a finite primary percentage", () => {
     const { rerender } = render(footer());
     expectRings();
     rerender(footer({

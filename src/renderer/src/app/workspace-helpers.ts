@@ -385,7 +385,7 @@ export const appCopy = {
     toolPanel: "右侧工具栏",
     closeBoard: "收起看板",
     boardLabel: "看板",
-    workspaceBoard: "工作区板",
+    workspaceBoard: "工作区看板",
     openTask: "在任务看板中打开",
     remoteHost: "远程主机",
     localHost: "本机",

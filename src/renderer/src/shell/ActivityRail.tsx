@@ -37,7 +37,7 @@ export interface ActivityRailProps {
 const copy = {
   "zh-CN": {
     home: "主页",
-    board: "工作区板",
+    board: "工作区看板",
     search: "对话搜索",
     automation: "自动化",
     phone: "手机端",
@@ -47,7 +47,7 @@ const copy = {
     palette: "命令面板",
     shortcutList: [
       ["⌘K", "搜索与命令"],
-      ["⇧⌘B", "工作区板"],
+      ["⇧⌘B", "工作区看板"],
       ["⇧⌘F", "对话搜索"],
       ["⌘D", "向右分屏"],
       ["⌘⇧D", "向下分屏"],

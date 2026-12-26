@@ -497,9 +497,15 @@ export function BotSidebarTree(props: BotSidebarTreeProps): React.JSX.Element {
     searchButton.current?.focus();
   };
 
+  const createActions: MenuAction[] = [
+    { label: en ? "New Bot from template" : "从模板新建 Bot", action: props.onOpenNewFromTemplate },
+    { label: en ? "Blank Bot" : "空白 Bot", action: props.onOpenNewBlankBot },
+    { label: en ? "New group chat" : "新建群聊", action: props.onOpenNewGroup },
+    { label: en ? "Import Bot…" : "导入 Bot…", action: props.onOpenImportBot },
+  ];
   const tools = (
     <div className="bot-sidebar-tree__tools">
-      {arrangement ? arrangement.tools(collapseAll) : (
+      {arrangement ? arrangement.tools(collapseAll, props.hideCreateMenu ? createActions : undefined) : (
         <>
           <button type="button" className="bot-sidebar-tree__tool" ref={searchButton} aria-label={en ? "Search Bots" : "搜索 Bots"} title={en ? "Search Bots" : "搜索 Bots"}
             aria-expanded={sectionOpen && searchOpen} aria-controls={sectionOpen && searchOpen ? searchId : undefined}
@@ -514,12 +520,7 @@ export function BotSidebarTree(props: BotSidebarTreeProps): React.JSX.Element {
       )}
       {props.toolbarActions}
       {!props.hideCreateMenu && (
-        <ToolbarMenu label={en ? "New Bot or group chat" : "新建 Bot 或群聊"} icon="+" items={[
-          { label: en ? "New Bot from template" : "从模板新建 Bot", action: props.onOpenNewFromTemplate },
-          { label: en ? "Blank Bot" : "空白 Bot", action: props.onOpenNewBlankBot },
-          { label: en ? "New group chat" : "新建群聊", action: props.onOpenNewGroup },
-          { label: en ? "Import Bot…" : "导入 Bot…", action: props.onOpenImportBot },
-        ]} />
+        <ToolbarMenu label={en ? "New Bot or group chat" : "新建 Bot 或群聊"} icon="+" items={createActions} />
       )}
     </div>
   );

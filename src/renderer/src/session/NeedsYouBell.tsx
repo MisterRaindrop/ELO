@@ -10,6 +10,7 @@ import { createPortal } from "react-dom";
 import { boardCompletionCopy, botItemChannels } from "../../../shared/bot-items";
 import type { Language } from "../../../shared/contracts";
 import { needsYouSummary, type NeedsYouRow } from "../../../shared/needs-you";
+import type { ActivityStatus } from "../activity/activity-threads";
 import { overlayRoot } from "../overlay-root";
 import "./needs-you.css";
 
@@ -121,7 +122,7 @@ export function useBotNeedsYou(): readonly NeedsYouRow[] {
  * bell's own element (its parent) and floats outside the sidebar, which would clip it.
  */
 export function NeedsYouHoverCard({ entries, language }: {
-  entries: ReadonlyArray<Pick<NeedsYouRow, "key" | "kind" | "approval" | "title" | "detail" | "boardCompletion">>;
+  entries: ReadonlyArray<Pick<NeedsYouRow, "key" | "kind" | "approval" | "title" | "detail" | "boardCompletion"> & { status?: ActivityStatus }>;
   language: Language;
 }): React.JSX.Element | null {
   const t = copy[language];
@@ -146,16 +147,27 @@ export function NeedsYouHoverCard({ entries, language }: {
     };
   }, [count]);
   if (count === 0) return null;
+  const asks = entries.filter((entry) => !entry.status || entry.status === "waiting");
+  const completed = entries.filter((entry) => entry.status === "done").length;
+  const updates = count - asks.length - completed;
+  const zh = language === "zh-CN";
+  const summary = [
+    needsYouSummary(asks, language),
+    completed && (zh ? `${completed} 项已完成` : `${completed} completed`),
+    updates && (zh ? `${updates} 条动态` : `${updates} update${updates === 1 ? "" : "s"}`),
+  ].filter(Boolean).join(" · ");
   const shown = [...entries.filter((entry) => entry.approval), ...entries.filter((entry) => !entry.approval)].slice(0, 3);
   return (
     <span ref={marker} hidden>
       {place ? createPortal(
         <span className="needs-you-hover" role="tooltip" style={{ top: place.top, left: place.left }}>
-          <strong>{t.heading(count)}</strong>
-          <small>{needsYouSummary(entries, language)}</small>
+          <strong>{asks.length === count ? t.heading(count) : zh ? `收件箱 · ${count} 条动态` : `Inbox · ${count}`}</strong>
+          <small>{summary}</small>
           {shown.map((entry) => (
             <span key={entry.key} className="needs-you-hover__row">
-              <span className={`needs-you-glyph needs-you-glyph--${entry.approval ? "approval" : entry.kind}`} aria-hidden="true">{entry.approval ? "⛨" : entry.kind === "item" ? "▤" : "?"}</span>
+              <span className={`needs-you-glyph needs-you-glyph--${entry.status === "done" ? "done" : entry.approval ? "approval" : entry.kind}`} aria-hidden="true">
+                {entry.status === "done" ? "✓" : entry.status && entry.status !== "waiting" ? "•" : entry.approval ? "⛨" : entry.kind === "item" ? "▤" : "?"}
+              </span>
               <span className="needs-you-hover__title">{entry.title}</span>
               <span className="needs-you-hover__detail">· {entry.boardCompletion ? boardCompletionCopy[language].question(entry.boardCompletion.title) : entry.detail}</span>
             </span>

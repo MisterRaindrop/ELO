@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   type AutopilotLocation,
   type AutopilotLoop,
@@ -20,6 +20,7 @@ import {
 } from "../../../shared/execution-contracts";
 import { activeLanguage } from "../locale";
 import type { AutopilotClient, SaveLoopInput, SaveProjectInput } from "./autopilot-client";
+import { useAutopilotModalFocus } from "./AutopilotTaskDialog";
 
 export type ProjectSettingsTab = "projects" | "forges" | "loops" | "settings";
 
@@ -263,7 +264,7 @@ interface LoopDraft {
   prompt: string;
   readOnly: boolean;
   backend: string;
-  intervalMinutes: number;
+  intervalMinutes: string;
   dailyTime: string;
   watcherKind: WatcherSource["kind"];
   watcherCommand: string;
@@ -283,7 +284,7 @@ function emptyLoopDraft(projects: AutopilotProject[]): LoopDraft {
     prompt: "",
     readOnly: true,
     backend: "",
-    intervalMinutes: 60,
+    intervalMinutes: "60",
     dailyTime: "",
     watcherKind: "forge_ci_failed",
     watcherCommand: "",
@@ -306,7 +307,7 @@ function loopToDraft(loop: AutopilotLoop): LoopDraft {
     prompt: loop.prompt,
     readOnly: loop.readOnly,
     backend: loop.backend ?? "",
-    intervalMinutes: loop.intervalMinutes,
+    intervalMinutes: String(loop.intervalMinutes),
     dailyTime: loop.dailyTime ?? "",
     watcherKind: watcher?.kind ?? "command",
     watcherCommand: watcher?.kind === "command" ? watcher.command : "",
@@ -333,6 +334,11 @@ export function ProjectSettingsModal({
   const [tab, setTab] = useState<ProjectSettingsTab>(initialTab);
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const dialogRef = useAutopilotModalFocus(open, onClose);
+  const intervalRef = useRef<HTMLInputElement>(null);
+  const dailyTimeRef = useRef<HTMLInputElement>(null);
+  const intervalErrorId = useId();
+  const dailyTimeErrorId = useId();
 
   // Projects tab state
   const [projectDraft, setProjectDraft] = useState<ProjectDraft>(() =>
@@ -683,7 +689,17 @@ export function ProjectSettingsModal({
     }
   };
 
+  const intervalMinutes = Number(loopDraft.intervalMinutes);
+  const invalidInterval = !Number.isSafeInteger(intervalMinutes) || intervalMinutes < 1;
+  const dailyTime = loopDraft.triggerKind === "schedule" ? loopDraft.dailyTime || undefined : undefined;
+  const invalidTime = dailyTime !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/u.test(dailyTime);
+
   const handleSaveLoop = async (): Promise<void> => {
+    if (invalidInterval || invalidTime) {
+      setNotice(null);
+      (invalidInterval ? intervalRef : dailyTimeRef).current?.focus();
+      return;
+    }
     if (!loopDraft.projectId || !loopDraft.name.trim() || !loopDraft.prompt.trim()) {
       setNotice({
         kind: "error",
@@ -706,11 +722,8 @@ export function ProjectSettingsModal({
         prompt: loopDraft.prompt.trim(),
         readOnly: loopDraft.readOnly,
         backend: loopDraft.backend || undefined,
-        intervalMinutes: Math.max(1, Number(loopDraft.intervalMinutes) || 1),
-        dailyTime:
-          loopDraft.triggerKind === "schedule" && loopDraft.dailyTime.trim()
-            ? loopDraft.dailyTime.trim()
-            : undefined,
+        intervalMinutes,
+        dailyTime,
         watcher: buildWatcherSource(),
         crossReviewEnabled: loopDraft.crossReviewEnabled,
       };
@@ -826,8 +839,23 @@ export function ProjectSettingsModal({
     }
   };
 
+  const saveAction = {
+    projects: { label: en ? "Save Project" : "保存项目", run: handleSaveProject },
+    forges: { label: en ? "Save Forge" : "保存 Forge", run: handleSaveForge },
+    loops: { label: en ? "Save Loop" : "保存循环", run: handleSaveLoop },
+    settings: { label: en ? "Save Global Settings" : "保存全局设置", run: handleSaveSettings },
+  }[tab];
+  const deleteAction = {
+    projects: projectDraft.id && { id: projectDraft.id, label: en ? "Delete Project" : "删除项目", run: handleDeleteProject },
+    forges: forgeDraft.id && { id: forgeDraft.id, label: en ? "Delete Instance" : "删除实例", run: handleDeleteForge },
+    loops: loopDraft.id && { id: loopDraft.id, label: en ? "Delete Loop" : "删除循环", run: handleDeleteLoop },
+    settings: undefined,
+  }[tab];
+
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="ap-modal-backdrop"
       role="dialog"
       aria-modal="true"
@@ -848,8 +876,8 @@ export function ProjectSettingsModal({
                 : "管理本地/SSH 项目、GitHub / 自托管 GitLab、自治循环 Watcher 与执行预算"}
             </p>
           </div>
-          <button type="button" className="ap-btn ap-btn--ghost" onClick={onClose}>
-            {en ? "Close" : "关闭"}
+          <button type="button" className="ap-btn ap-modal__close" aria-label={en ? "Close" : "关闭"} onClick={onClose}>
+            ×
           </button>
         </div>
 
@@ -1271,27 +1299,6 @@ export function ProjectSettingsModal({
                     </>
                   )}
                 </div>
-
-                <div className="ap-form-actions">
-                  {projectDraft.id && (
-                    <button
-                      type="button"
-                      className="ap-btn ap-btn--danger"
-                      disabled={busy}
-                      onClick={() => void handleDeleteProject(projectDraft.id!)}
-                    >
-                      {en ? "Delete Project" : "删除项目"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="ap-btn ap-btn--primary"
-                    disabled={busy}
-                    onClick={() => void handleSaveProject()}
-                  >
-                    {en ? "Save Project" : "保存项目"}
-                  </button>
-                </div>
               </div>
             </div>
           )}
@@ -1452,35 +1459,6 @@ export function ProjectSettingsModal({
                     {forgeTestMsg.text}
                   </div>
                 )}
-
-                <div className="ap-form-actions">
-                  {forgeDraft.id && (
-                    <button
-                      type="button"
-                      className="ap-btn ap-btn--danger"
-                      disabled={busy}
-                      onClick={() => void handleDeleteForge(forgeDraft.id!)}
-                    >
-                      {en ? "Delete Instance" : "删除实例"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="ap-btn ap-btn--ghost"
-                    disabled={busy}
-                    onClick={() => void handleTestForge()}
-                  >
-                    {en ? "Test Connection" : "测试连接"}
-                  </button>
-                  <button
-                    type="button"
-                    className="ap-btn ap-btn--primary"
-                    disabled={busy}
-                    onClick={() => void handleSaveForge()}
-                  >
-                    {en ? "Save Forge" : "保存 Forge"}
-                  </button>
-                </div>
               </div>
             </div>
           )}
@@ -1613,17 +1591,25 @@ export function ProjectSettingsModal({
                       {en ? "Polling / Run Interval (minutes)" : "轮询/执行间隔（分钟）"}
                     </span>
                     <input
+                      ref={intervalRef}
                       type="number"
                       min={1}
+                      step={1}
+                      required
+                      aria-invalid={invalidInterval}
+                      aria-describedby={invalidInterval ? intervalErrorId : undefined}
                       className="ap-input"
                       value={loopDraft.intervalMinutes}
-                      onChange={(e) =>
-                        setLoopDraft({
-                          ...loopDraft,
-                          intervalMinutes: Number(e.target.value),
-                        })
-                      }
+                      onChange={(e) => {
+                        setNotice(null);
+                        setLoopDraft({ ...loopDraft, intervalMinutes: e.target.value });
+                      }}
                     />
+                    {invalidInterval && (
+                      <span id={intervalErrorId} className="ap-field__error" role="alert">
+                        {en ? "Enter a whole number of minutes, at least 1." : "间隔至少 1 分钟，请输入整数。"}
+                      </span>
+                    )}
                   </label>
                 </div>
 
@@ -1633,11 +1619,22 @@ export function ProjectSettingsModal({
                       {en ? "Daily Fixed Time (optional, HH:MM)" : "每日固定时间（可选，HH:MM）"}
                     </span>
                     <input
+                      ref={dailyTimeRef}
                       className="ap-input"
+                      aria-invalid={invalidTime}
+                      aria-describedby={invalidTime ? dailyTimeErrorId : undefined}
                       value={loopDraft.dailyTime}
                       placeholder={en ? "e.g. 02:30" : "例如 02:30"}
-                      onChange={(e) => setLoopDraft({ ...loopDraft, dailyTime: e.target.value })}
+                      onChange={(e) => {
+                        setNotice(null);
+                        setLoopDraft({ ...loopDraft, dailyTime: e.target.value });
+                      }}
                     />
+                    {invalidTime && (
+                      <span id={dailyTimeErrorId} className="ap-field__error" role="alert">
+                        {en ? "Use HH:MM (00:00–23:59) or leave blank." : "请按 HH:MM 格式输入时间（00:00–23:59），或留空。"}
+                      </span>
+                    )}
                   </label>
                 )}
 
@@ -1796,27 +1793,6 @@ export function ProjectSettingsModal({
                     />
                     <span>{en ? "Enable Cross-Review" : "启用交叉复审"}</span>
                   </label>
-                </div>
-
-                <div className="ap-form-actions">
-                  {loopDraft.id && (
-                    <button
-                      type="button"
-                      className="ap-btn ap-btn--danger"
-                      disabled={busy}
-                      onClick={() => void handleDeleteLoop(loopDraft.id!)}
-                    >
-                      {en ? "Delete Loop" : "删除循环"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="ap-btn ap-btn--primary"
-                    disabled={busy}
-                    onClick={() => void handleSaveLoop()}
-                  >
-                    {en ? "Save Loop" : "保存循环"}
-                  </button>
                 </div>
               </div>
             </div>
@@ -2065,20 +2041,32 @@ export function ProjectSettingsModal({
                   )}
                 </div>
               </div>
-
-              <div className="ap-form-actions">
-                <button
-                  type="button"
-                  className="ap-btn ap-btn--primary"
-                  disabled={busy}
-                  onClick={() => void handleSaveSettings()}
-                >
-                  {en ? "Save Global Settings" : "保存全局设置"}
-                </button>
-              </div>
             </div>
           )}
         </div>
+        <footer className="ap-form-actions">
+          {deleteAction && (
+            <button
+              type="button"
+              className="ap-btn ap-btn--danger"
+              disabled={busy}
+              onClick={() => void deleteAction.run(deleteAction.id)}
+            >
+              {deleteAction.label}
+            </button>
+          )}
+          <button type="button" className="ap-btn ap-btn--ghost" onClick={onClose}>
+            {en ? "Cancel" : "取消"}
+          </button>
+          {tab === "forges" && (
+            <button type="button" className="ap-btn ap-btn--ghost" disabled={busy} onClick={() => void handleTestForge()}>
+              {en ? "Test Connection" : "测试连接"}
+            </button>
+          )}
+          <button type="button" className="ap-btn ap-btn--primary" disabled={busy} onClick={() => void saveAction.run()}>
+            {saveAction.label}
+          </button>
+        </footer>
       </div>
     </div>
   );

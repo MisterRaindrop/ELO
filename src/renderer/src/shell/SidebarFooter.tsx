@@ -39,6 +39,7 @@ export interface SidebarFooterProps {
   onRefreshRateLimits?(): void;
   voiceCompanion?: SidebarFooterVoiceCompanion;
   onOpenFloatingChat(): void;
+  onOpenCommandPalette?(): void;
   onOpenSettings(page?: SettingsPage): void;
   onOpenHost?(hostId: string): void;
   onDisconnectAllRemoteHosts?(): void;
@@ -57,7 +58,7 @@ const providerColors: Partial<Record<TerminalAgentId, string>> = {
 };
 const fallbackColors = ["#3b82f6", "#30d158", "#8b5cf6"];
 
-// Indexed by provider count. The empty state keeps one track without a progress arc.
+// The empty track uses a distinct activity glyph when no percentage is available.
 const ringLayouts = [
   [{ r: 8.5, strokeWidth: 2.4 }],
   [{ r: 8.5, strokeWidth: 2.6 }],
@@ -84,6 +85,10 @@ function QuotaRing({ rings }: { rings: readonly QuotaRingData[] }): React.JSX.El
       className="sidebar-footer__quota-ring" data-quota-ring-count={rings.length}
       width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"
     >
+      {!rings.length && (
+        <path d="M2 12h5l3-5 4 10 3-5h5" transform="rotate(90 12 12)" stroke="currentColor"
+          strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+      )}
       {ringLayouts[rings.length].map(({ r, strokeWidth }, index) => {
         const ring = rings[index];
         const circumference = 2 * Math.PI * r;
@@ -106,7 +111,7 @@ function QuotaRing({ rings }: { rings: readonly QuotaRingData[] }): React.JSX.El
 
 export function SidebarFooter({
   language, userName, avatarDataUrl, avatarColor, hosts, hookStatuses, rateLimits, disabledAgents, usageDisplay, onUsageDisplayChange,
-  onRefreshRateLimits, voiceCompanion, onOpenFloatingChat, onOpenSettings, onOpenHost, onDisconnectAllRemoteHosts,
+  onRefreshRateLimits, voiceCompanion, onOpenFloatingChat, onOpenCommandPalette, onOpenSettings, onOpenHost, onDisconnectAllRemoteHosts,
 }: SidebarFooterProps): React.JSX.Element {
   const accountBtnRef = useRef<HTMLButtonElement>(null);
   const quotaBtnRef = useRef<HTMLButtonElement>(null);
@@ -127,7 +132,10 @@ export function SidebarFooter({
   const quotaSummary = activeQuotaRings.map(({ provider, usedPercent }) =>
     `${terminalAgent(provider)?.label ?? provider} ${clampPercent(usedPercent)}%`,
   ).join(" · ");
-  const quotaTitle = quotaSummary ? `${quotaLabel}\n${language === "zh-CN" ? "已用" : "Used"} · ${quotaSummary}` : quotaLabel;
+  const noQuota = rateLimits?.refreshing
+    ? (language === "zh-CN" ? "正在读取额度…" : "Loading quotas…")
+    : (language === "zh-CN" ? "暂无实时额度百分比" : "No live quota percentage available");
+  const quotaTitle = `${quotaLabel}\n${quotaSummary ? `${language === "zh-CN" ? "已用" : "Used"} · ${quotaSummary}` : noQuota}`;
   const online = accountOpen ? hosts.filter((snapshot) => snapshot.runtimeState === "online") : [];
   const hasRemote = online.some(({ host }) => !isLocalHost(host, window.moshi?.localUser));
 
@@ -214,6 +222,7 @@ export function SidebarFooter({
           onlineHostsCount={hasRemote ? online.length : 0}
           triggerRef={accountBtnRef}
           onOpenFloatingChat={onOpenFloatingChat}
+          onOpenCommandPalette={onOpenCommandPalette}
           onToggleVoiceCompanionOrb={voiceCompanion?.onToggleOrb}
           voiceOrbActive={Boolean(voiceCompanion?.open && voiceCompanion?.mode === "orb")}
           onOpenSettings={onOpenSettings}
@@ -236,6 +245,7 @@ export function SidebarFooter({
           onOpenUsageStats={() => { close(); onOpenSettings("stats"); }}
           onOpenAgentsSettings={() => { close(); onOpenSettings("providerAccounts"); }}
           onOpenHost={onOpenHost}
+          onOpenHosts={() => onOpenSettings("hosts")}
           onClose={close}
           triggerRef={quotaBtnRef}
         />,

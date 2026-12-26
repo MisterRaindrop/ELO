@@ -493,3 +493,38 @@ it("acknowledges every unsaved buffer beyond both the hidden model and persisted
   expect(screen.getAllByTitle("Unsaved")).toHaveLength(20);
   expect(write).not.toHaveBeenCalled();
 });
+
+it("recovers from a directory error and keeps footer controls outside the resizable editor", async () => {
+  vi.stubGlobal("moshi", { invoke: vi.fn().mockResolvedValue(undefined), onSurfaceWorkbench: () => () => {} });
+  const read = vi.fn().mockRejectedValueOnce(new Error("Error invoking remote method 'remote-directory:list': EACCES"))
+    .mockResolvedValue({ path: "/restricted", entries: [{ path: "/restricted/a.ts", name: "a.ts", kind: "file", size: 1 }] });
+  const view = render(<MonacoCodeSurface hostId="local" workspacePath="/restricted" language="en" colorScheme="dark"
+    onReadRemoteDirectory={read} />);
+  const retry = await screen.findByRole("button", { name: "Retry" });
+  expect(screen.getByRole("alert")).toHaveTextContent("Access denied");
+  expect(screen.queryByText(/remote-directory:list/)).toBeNull();
+  fireEvent.click(retry);
+  expect(await screen.findByText("a.ts")).toBeVisible();
+  expect(read).toHaveBeenLastCalledWith("/restricted");
+  const footer = view.container.querySelector(".monaco-code > .monaco-code__footer")!;
+  expect(footer.querySelectorAll(".monaco-code__index-status")).toHaveLength(2);
+  expect(footer.querySelectorAll("button")[1].title).toContain(footer.querySelectorAll("button")[1].textContent);
+});
+
+it("retries the failed subtree without hiding its siblings", async () => {
+  vi.stubGlobal("moshi", { invoke: vi.fn().mockResolvedValue(undefined), onSurfaceWorkbench: () => () => {} });
+  const read = vi.fn().mockResolvedValueOnce({ path: "/repo", entries: [
+    { path: "/repo/src", name: "src", kind: "directory", size: 0 },
+    { path: "/repo/root.ts", name: "root.ts", kind: "file", size: 1 },
+  ] }).mockRejectedValueOnce(new Error("RemoteCommandError: SSH"))
+    .mockResolvedValue({ path: "/repo/src", entries: [{ path: "/repo/src/test.ts", name: "test.ts", kind: "file", size: 1 }] });
+  render(<MonacoCodeSurface hostId="remote" workspacePath="/repo" language="zh-CN" colorScheme="dark"
+    onReadRemoteDirectory={read} />);
+  fireEvent.click(await screen.findByTitle("/repo/src"));
+  const retry = await screen.findByRole("button", { name: "重试" });
+  expect(screen.getByTitle("/repo/root.ts")).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("检查主机连接");
+  fireEvent.click(retry);
+  expect(await screen.findByTitle("/repo/src/test.ts")).toBeVisible();
+  expect(read).toHaveBeenLastCalledWith("/repo/src");
+});

@@ -217,6 +217,7 @@ describe("workspace board core logic", () => {
     const card = projection.itemByKey.get(key);
     expect(card).toMatchObject({ key, inBoard: false, isWorktree: true });
     expect(projection.allItems).toContain(card);
+    expect(projection.emptyBoardCandidateKeys).toContain(key);
     expect(projection.filteredItems).toEqual([]);
     expect(projection.availableRepos).toEqual([]);
     expect(projection.totalCount).toBe(0);
@@ -224,6 +225,28 @@ describe("workspace board core logic", () => {
     expect(projection.unfilteredLaneIds.get("in-progress")).toEqual([]);
     expect(projection.unfilteredDragGroups.flatMap((group) => group.worktreeIds)).toEqual([]);
     expect(projection.unfilteredOrderedIds).toEqual([]);
+  });
+
+  it("only offers eligible keys for an empty board, never when filters hide an existing member", () => {
+    const main = worktreeKey("local", REPO);
+    const feature = worktreeKey("local", WT_A);
+    const params = {
+      hosts: [hostSnapshot([makeSession("s1", WT_A)])],
+      overviews: { local: makeOverview([makeEntry(REPO, { main: true }), makeEntry(WT_A, { branch: "feature" })]) },
+      filters: { hideMainCheckout: true },
+    };
+    const empty = projectBoard(params);
+    expect(empty.emptyBoardCandidateKeys).toEqual([feature]);
+    expect(empty.availableRepos).toEqual([]);
+    expect(empty.totalCount).toBe(0);
+
+    const hidden = projectBoard({
+      ...params,
+      projects: { directories: [], expanded: [], workspaceBoardKeys: [projectKey("local", REPO)] },
+    });
+    expect(hidden.itemByKey.get(main)?.inBoard).toBe(true);
+    expect(hidden.totalCount).toBe(0);
+    expect(hidden.emptyBoardCandidateKeys).toEqual([]);
   });
 
   it("boards empty directories and worktrees by explicit key and expands scope with Show all workspaces", () => {

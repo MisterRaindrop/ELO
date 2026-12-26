@@ -199,7 +199,15 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
   const t = copy[language];
   const age = formatCompactAge(item.lastActivityAt);
   const subRowsCount = item.sessions.length + item.chats.length;
-  const hiddenSubRowsCount = Math.max(0, item.sessions.length - 4) + Math.max(0, item.chats.length - 4);
+  const visibleSessions = item.sessions.slice(0, 4);
+  const visibleChats = item.chats.slice(0, 4);
+  const hiddenSubRowsCount = subRowsCount - visibleSessions.length - visibleChats.length;
+  // Keep the original summary for search and hover, even if a visible row already shows it.
+  const summary = showSummary ? item.summary?.trim() : undefined;
+  const repeatsTitle = summary && (
+    visibleSessions.some((session) => session.displayName?.trim() === summary || boardSessionName(session, allHostSessions) === summary)
+    || visibleChats.some((chat) => chat.title.trim() === summary)
+  );
   const showRepoSubtitle = item.isWorktree && item.repoName && item.repoName !== item.label;
   const showHostBadge = Boolean((showHost || !item.isLocal) && item.hostName);
   const folderPath = directoryPathDepth > 0 ? item.directoryLabel || item.repoName : undefined;
@@ -379,8 +387,8 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
           </div>
         ) : null}
 
-        {showSummary && item.summary ? <p className="wb-card__summary">{item.summary}</p> : null}
-        {item.notes && (!showSummary || item.notes !== item.summary) ? (
+        {summary && !repeatsTitle ? <p className="wb-card__summary">{summary}</p> : null}
+        {item.notes && item.notes.trim() !== summary ? (
           <p className="wb-card__notes">{item.notes}</p>
         ) : null}
       </button>
@@ -403,7 +411,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
 
       {subRowsCount > 0 ? (
         <div className="wb-card__subrows">
-          {item.sessions.slice(0, 4).map((session) => {
+          {visibleSessions.map((session) => {
             const agent = sessionAgent(session);
             const unread = unreadCompletedSessionIds.has(session.id);
             const tone = sessionTone(session, unread);
@@ -439,7 +447,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
               </button>
             );
           })}
-          {item.chats.slice(0, 4).map((chat) => {
+          {visibleChats.map((chat) => {
             const tone = chatTone(chat);
             const stateText = t.states[chat.status] ?? "";
             const ts = Date.parse(chat.updatedAt ?? chat.createdAt ?? "");
@@ -483,7 +491,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
           <strong className="wb-hover-summary__title">
             {item.label}{item.branch && item.branch !== item.label ? ` · ${item.branch}` : ""}
           </strong>
-          <div className="wb-hover-summary__path">{item.repoPath}</div>
+          <div className="wb-hover-summary__path">{showHostBadge ? `${item.hostName} · ` : ""}{item.repoPath}</div>
           {item.dirty || item.ahead || item.behind || subRowsCount ? (
             <div className="wb-hover-summary__facts">
               {item.dirty ? <span>{t.dirty}</span> : null}

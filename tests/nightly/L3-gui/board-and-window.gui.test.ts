@@ -15,8 +15,8 @@ import { assertFirstScreen, assertHealthy, assertTaskPersisted, assertViewportCo
 
 const exec = promisify(execFile);
 const boardButton = 'button.sidebar-nav-item:has-text("工作区看板")';
-const board = 'section.workspace-board-sheet[aria-label="工作区板"]';
-const closeBoard = `${board} button[aria-label="收起工作区板"]`;
+const board = '[data-testid="workspace-board-sheet"]';
+const closeBoard = `${board} [data-testid="board-close"]`;
 const lane = (status: string) => `${board} [data-workspace-status-drop-target][data-workspace-status="${status}"]`;
 const laneAdd = (status: string) => `${lane(status)} button.wb-lane__add-btn`;
 const click = (selector: string): ActionStep => ({ type: "click", target: { selector } });

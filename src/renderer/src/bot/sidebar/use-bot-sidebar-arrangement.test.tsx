@@ -43,6 +43,19 @@ it("clamps the options menu to the viewport and follows its trigger on scroll an
   expect(menu).toHaveStyle({ left: "32px", top: "8px" });
 });
 
+it("opens a tall options menu beside the toolbar when neither vertical side fits", () => {
+  vi.stubGlobal("innerWidth", 820);
+  vi.stubGlobal("innerHeight", 620);
+  const { container } = render(<div className="bot-sidebar-tree__tools"><ArrangementTools /></div>);
+  const trigger = screen.getByRole("button", { name: "Bot options" });
+  vi.spyOn(HTMLDivElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLDivElement) {
+    return this === container.firstElementChild ? new DOMRect(160, 189, 90, 24) : new DOMRect(0, 0, 230, 437);
+  });
+  vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(new DOMRect(196, 189, 26, 24));
+  fireEvent.click(trigger);
+  expect(screen.getByRole("menu")).toHaveStyle({ left: "254px", top: "175px" });
+});
+
 it("keeps presses on the trigger and filter items inside the menu and restores focus on Escape", () => {
   render(<ArrangementTools />);
   const trigger = screen.getByRole("button", { name: "Bot options" });

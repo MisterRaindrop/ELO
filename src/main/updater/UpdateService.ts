@@ -445,7 +445,15 @@ export class UpdateService {
     if (this.disposed) return;
     if (this.releasesUrl) void this.ensurePrivateTokenLoaded();
     if (!this.isEnabled()) return;
-    if (this.unsubscribeDriver) return;
+    if (!this.ensureDriverSubscribed()) return;
+
+    const firstDelay = this.initialDelayMs > 0 ? this.initialDelayMs : this.pollIntervalMs;
+    if (firstDelay > 0 && this.preferences.updateDelayDays !== "never") this.scheduleAutoCheck(firstDelay);
+  }
+
+  private ensureDriverSubscribed(): boolean {
+    if (this.disposed || !this.isEnabled()) return false;
+    if (this.unsubscribeDriver) return false;
 
     this.options.driver.configure({
       autoDownload: this.preferences.autoDownload,
@@ -512,9 +520,7 @@ export class UpdateService {
         this.reportError(message);
       },
     });
-
-    const firstDelay = this.initialDelayMs > 0 ? this.initialDelayMs : this.pollIntervalMs;
-    if (firstDelay > 0 && this.preferences.updateDelayDays !== "never") this.scheduleAutoCheck(firstDelay);
+    return true;
   }
 
   private reportError(error: unknown): void {
@@ -606,6 +612,7 @@ export class UpdateService {
 
   async checkForUpdates({ manual = false }: { manual?: boolean } = {}): Promise<UpdateState> {
     if (this.disposed || !this.isEnabled()) return this.getState();
+    this.ensureDriverSubscribed();
     if (!manual && this.preferences.updateDelayDays === "never") return this.getState();
     if (!manual && this.now() < this.nextAllowedAutoCheckAt) return this.getState();
     if (this.state.phase === "checking" || this.checkingGeneration === this.operationGeneration) {

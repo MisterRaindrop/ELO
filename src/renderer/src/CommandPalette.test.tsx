@@ -53,6 +53,18 @@ describe("CommandPalette", () => {
     expect(opener).toHaveFocus();
   });
 
+  it("retains long labels, full paths and shortcuts together before and after filtering", () => {
+    const label = "超长中文项目".repeat(30);
+    const detail = "/src/" + "worktree/".repeat(80);
+    render(<CommandPalette open copy={copy} onClose={vi.fn()} commands={[
+      ...commandsWith(vi.fn()), { id: "long", label, detail, shortcut: "⌘N", run: vi.fn() },
+    ]} />);
+    expect(screen.getByTitle(label)).toHaveClass("command-palette__label");
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "超长中文" } });
+    expect(screen.getByRole("option")).toContainElement(screen.getByTitle(detail));
+    expect(screen.getByRole("option")).toHaveTextContent("⌘N");
+  });
+
   it("filters as you type, on the label and the detail, and says when nothing matches", () => {
     render(<Harness commands={commandsWith(() => undefined)} />);
     fireEvent.click(screen.getByRole("button", { name: "打开" }));

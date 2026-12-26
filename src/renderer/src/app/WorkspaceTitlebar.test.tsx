@@ -45,7 +45,7 @@ describe("WorkspaceTitlebar", () => {
     );
     const bar = container.querySelector("header.workspace__titlebar--v6")!;
     expect(Array.from(bar.querySelectorAll(".workspace-breadcrumb > span"), (part) => part.textContent))
-      .toEqual(["vm-2", "/", "api", "/", "⎇ feature/ui", "+84 / -19"]);
+      .toEqual(["vm-2", "/", "api", "/", "⎇ feature/ui", "/", "Build", "+84 / -19"]);
     expect(container.querySelector(".workspace__tabs, [role=tablist]")).toBeNull();
     expect(screen.getAllByRole("button")).toHaveLength(4);
 
@@ -63,14 +63,38 @@ describe("WorkspaceTitlebar", () => {
     rerender(<WorkspaceTitlebar {...props} activeChatId={chat.id} structuredChats={[{ ...chat, cwd: "" }]} />);
     expect(breadcrumb.textContent).toBe("Mac/Review");
     rerender(<WorkspaceTitlebar {...props} activeChatId="missing" />);
-    expect(breadcrumb.textContent).toBe("dev-vm/elo");
+    expect(breadcrumb.textContent).toBe("dev-vm/elo/Build");
     rerender(<WorkspaceTitlebar {...props} sessionsById={new Map([[session.id, { ...session, cwd: undefined }]])} />);
     expect(breadcrumb.textContent).toBe("dev-vm/Build");
     expect(breadcrumb.querySelector("svg.elo-brand-icon")).toBeNull();
     rerender(<WorkspaceTitlebar {...props} selectedSessionId={undefined} />);
+    expect(breadcrumb.textContent).toBe("");
+    rerender(<WorkspaceTitlebar {...props} selectedSessionId={undefined} showSidebarToggle sidebarToggle={<button>Expand</button>} />);
     expect(breadcrumb.textContent).toBe("ELO");
     const placeholder = breadcrumb.querySelector(".workspace-breadcrumb__placeholder")!;
     expect(placeholder.querySelector('svg.elo-brand-icon[width="16"] + span')?.textContent).toBe("ELO");
+  });
+
+  it("identifies same-directory terminals by name and only offers close-view on a single terminal", () => {
+    const other = { ...session, id: "second" };
+    const close = vi.fn();
+    const title = "重构开发终端".repeat(10);
+    const props = {
+      ...titlebarProps(), onCloseActiveSession: close, activeRepoName: "elo", activeBranch: "main",
+      sessionsById: new Map([[session.id, session], [other.id, other]]),
+      sessionNames: new Map([[session.id, title], [other.id, "Test"]]),
+    };
+    const { rerender } = render(<WorkspaceTitlebar {...props} sidebarVisible={false} />);
+    expect(screen.getByTitle(title).className).toBe("workspace-breadcrumb__session");
+    rerender(<WorkspaceTitlebar {...props} selectedSessionId={other.id} activeTerminalSessionId={other.id} />);
+    expect(screen.queryByTitle(title)).toBeNull();
+    expect(screen.getByText("Test")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "关闭会话视图" }));
+    expect(close).toHaveBeenCalledExactlyOnceWith(other.id);
+    rerender(<WorkspaceTitlebar {...props} splitActive />);
+    expect(screen.queryByRole("button", { name: "关闭会话视图" })).toBeNull();
+    rerender(<WorkspaceTitlebar {...props} activeChatId={chat.id} />);
+    expect(screen.queryByRole("button", { name: "关闭会话视图" })).toBeNull();
   });
 
   it("flips a single icon button in place between chat and terminal", () => {
@@ -111,10 +135,10 @@ describe("WorkspaceTitlebar", () => {
   it("routes floating Chat, vertical split and Surface actions and reflects their states", () => {
     const props = { ...titlebarProps(), onToggleFloatingChat: vi.fn() };
     const { rerender } = render(<WorkspaceTitlebar {...props} floatingChatOpen splitActive surfacePanelOpen />);
-    const floating = screen.getByRole("button", { name: "Chat", pressed: true });
+    const floating = screen.getByRole("button", { name: "浮动 Chat 窗口", pressed: true });
     const split = screen.getByRole<HTMLButtonElement>("button", { name: props.copy.splitRight });
     const drawer = screen.getByRole("button", { name: "右侧 Surface 工作台", pressed: true });
-    expect(floating.title).toBe("Chat (⌘;)");
+    expect(floating.title).toBe("浮动 Chat 窗口 (⌘;)");
     expect(split.title.match(/⌘D/g)).toHaveLength(1);
     expect(drawer.title).toBe("右侧 Surface 工作台");
     for (const button of [floating, split, drawer]) {

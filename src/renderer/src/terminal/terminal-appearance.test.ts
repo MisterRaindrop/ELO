@@ -1,3 +1,4 @@
+import { contrast } from "../skins/skin-art";
 import { describe, expect, it } from "vitest";
 import {
   isTerminalFontAvailable,
@@ -6,6 +7,7 @@ import {
   resolveTerminalTheme,
   terminalFontOptions,
   terminalThemeOptions,
+  terminalPreviewColor,
 } from "./terminal-appearance";
 
 class TestFontFace {
@@ -21,6 +23,19 @@ class TestFontFace {
 }
 
 describe("terminal appearance", () => {
+  it("keeps every built-in preview branch and ready line readable without recoloring the actual theme", () => {
+    for (const { id, mode } of terminalThemeOptions) {
+      const theme = resolveTerminalTheme(id, mode === "light" ? "light" : "dark");
+      const bg = theme.background!;
+      for (const fg of [theme.yellow ?? "#e0af68", theme.blue ?? "#7aa2f7"]) {
+        const adjusted = terminalPreviewColor(fg, bg);
+        expect(contrast(adjusted, bg), id).toBeGreaterThanOrEqual(4.5);
+        if (contrast(fg, bg) >= 4.5) expect(adjusted).toBe(fg);
+      }
+    }
+    expect(resolveTerminalTheme("github-light", "light").yellow).toBe("#dbab09");
+  });
+
   it("offers only the generic fallback and commercially redistributable font choices", () => {
     expect(terminalFontOptions.map(({ id }) => id)).toEqual([
       "system-mono",

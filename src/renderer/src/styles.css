@@ -934,6 +934,37 @@ time,
   }
 }
 
+/* Single-terminal title and location */
+.workspace__titlebar--v6 .workspace-breadcrumb {
+  container: breadcrumb / inline-size;
+  flex: 1;
+  overflow: hidden;
+}
+
+.workspace-breadcrumb .workspace-breadcrumb__host {
+  min-width: 0;
+  max-width: 24%;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.workspace-breadcrumb__session {
+  min-width: min(42%, 16em);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+@container breadcrumb (max-width: 320px) {
+  .workspace-breadcrumb:has(.workspace-breadcrumb__session) > :is(
+    .workspace-breadcrumb__host, .workspace-breadcrumb__repo, .workspace-breadcrumb__branch, .workspace-breadcrumb__sep
+  ) {
+    display: none;
+  }
+}
+
 /* ---------------------------------------------------------------- ⌘K command palette */
 
 .command-palette-backdrop {
@@ -953,6 +984,7 @@ time,
   display: grid;
   width: min(560px, calc(100vw - 40px));
   max-height: min(460px, 70vh);
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   overflow: hidden;
   border-radius: var(--mac-radius-xl);
@@ -966,6 +998,7 @@ time,
 }
 
 .command-palette__input {
+  min-width: 0;
   width: 100%;
   padding: 14px 16px;
   border: 0;
@@ -984,8 +1017,11 @@ time,
   position: relative;
   display: grid;
   align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   padding: 6px;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 /* The highlighted command: the selection fill, as rows elsewhere; the text keeps its colours. */
@@ -1003,6 +1039,7 @@ time,
 
 .command-palette__item {
   position: relative;
+  min-width: 0;
   display: flex;
   min-height: 34px;
   align-items: center;
@@ -1013,12 +1050,21 @@ time,
 }
 
 .command-palette__label {
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.command-palette__label:has(+ .command-palette__detail) {
+  max-width: 55%;
+}
+
 .command-palette__detail {
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 55%;
   overflow: hidden;
   color: var(--mac-tertiary);
   font-size: 11px;
@@ -1027,6 +1073,8 @@ time,
 }
 
 .command-palette__item kbd {
+  flex: none;
+  white-space: nowrap;
   margin-left: auto;
   padding: 3px 5px;
   border-radius: var(--mac-radius-xs);

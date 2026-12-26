@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { directoryErrorMessage } from "../RemoteExplorer";
 import {
   CODE_SHORTCUT_ACTIONS,
   CODE_SHORTCUT_LABELS,
@@ -260,7 +261,12 @@ export function MonacoCodeSurface({
   }, []);
 
   // Resizable Cursor sidebar with customizable pinned views + `⌄` popover
+  const surfaceRef = useRef<HTMLDivElement>(null);
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const revealNarrowEditor = useCallback(() => {
+    const width = surfaceRef.current?.clientWidth;
+    if (width && width < 460) setDrawerOpen(false);
+  }, []);
   const [drawerWidth, setDrawerWidth] = useState(244);
   const [sidebarView, setSidebarView] = useState<SidebarPanelView>("files");
   const sidebarViewRef = useRef<SidebarPanelView>(sidebarView);
@@ -274,7 +280,7 @@ export function MonacoCodeSurface({
     expandedDirsRef.current = expandedDirs;
   }, [expandedDirs]);
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
-  const [treeError, setTreeError] = useState<string | null>(null);
+  const [treeErrors, setTreeErrors] = useState<Record<string, string>>({});
 
   // Stable callback refs & workspace key ref (prevents directory tree auto-collapse on parent re-renders!)
   const onReadRemoteDirectoryRef = useRef(onReadRemoteDirectory);
@@ -744,17 +750,21 @@ export function MonacoCodeSurface({
     const normalized = normalizePath(dirPath);
     const scope = lastWorkspaceKeyRef.current;
     setLoadingDirs((prev) => ({ ...prev, [normalized]: true }));
-    if (!options?.silent) {
-      setTreeError(null);
-    }
     try {
       const listing = await onReadRemoteDirectoryRef.current(normalized);
       if (scope !== lastWorkspaceKeyRef.current) return;
       const sorted = sortDirectoryEntries(listing.entries ?? []);
       setDirListings((prev) => ({ ...prev, [normalized]: sorted }));
+      setTreeErrors((prev) => {
+        if (!prev[normalized]) return prev;
+        const next = { ...prev };
+        delete next[normalized];
+        return next;
+      });
     } catch (err) {
       if (scope === lastWorkspaceKeyRef.current && !options?.silent) {
-        setTreeError(err instanceof Error ? err.message : String(err));
+        const reason = err instanceof Error ? err.message : String(err);
+        setTreeErrors((prev) => ({ ...prev, [normalized]: reason || "Directory read failed" }));
       }
     } finally {
       if (scope === lastWorkspaceKeyRef.current) setLoadingDirs((prev) => ({ ...prev, [normalized]: false }));
@@ -1030,6 +1040,7 @@ export function MonacoCodeSurface({
         return [...prev, { id: GIT_GRAPH_TAB_ID, kind: "git-graph", name: "Git Graph" }];
       });
       if (activate) {
+        revealNarrowEditor();
         setActiveTabId(GIT_GRAPH_TAB_ID);
         setSymbolPicker(null);
         setSelection(null);
@@ -1039,7 +1050,7 @@ export function MonacoCodeSurface({
       }
       void refreshGitStatus(false);
     },
-    [refreshGitStatus],
+    [refreshGitStatus, revealNarrowEditor],
   );
 
   const openGitGraphTab = useCallback(() => {
@@ -1082,6 +1093,7 @@ export function MonacoCodeSurface({
         (repoPath ? getRelativePath(filePath, repoPath) : getRelativePath(filePath, workspacePath));
       const modelKey = revision ? tabId : bufferKey;
       const shouldActivate = options?.activate ?? true;
+      if (shouldActivate) revealNarrowEditor();
 
       if (options?.line && !options?.openInSecondaryOnly && shouldActivate) {
         pendingRevealRef.current = { tabId, line: options.line, column: options.column };
@@ -1522,7 +1534,7 @@ export function MonacoCodeSurface({
         );
       }
     },
-    [effectiveGitStatus?.repositoryPath, focusSecondary, getOrCreateSourceModel, hostId, revealLineInEditor, showToast, t.diffFallbackSaved, workspacePath],
+    [effectiveGitStatus?.repositoryPath, focusSecondary, getOrCreateSourceModel, hostId, revealLineInEditor, revealNarrowEditor, showToast, t.diffFallbackSaved, workspacePath],
   );
 
   // Open a commit file from CodeGitGraphTab (supports two-commit baseRevision!)
@@ -1621,7 +1633,7 @@ export function MonacoCodeSurface({
       }
     }
 
-    setDirListings({}); setLoadingDirs({}); setLocalGitSnapshot(null);
+    setDirListings({}); setLoadingDirs({}); setTreeErrors({}); setLocalGitSnapshot(null);
     setExpandedDirs(nextExpanded);
     if (workspacePath) {
       void loadDirectory(root);
@@ -5476,6 +5488,15 @@ export function MonacoCodeSurface({
   // Recursive file tree renderer with 1px indent guides & Git M/A/? indicators
   const renderTreeNodes = (dirPath: string, depth: number): React.JSX.Element[] => {
     const normalized = normalizePath(dirPath);
+    if (treeErrors[normalized]) {
+      return [
+        <div key={`${normalized}::__error`} className="monaco-code__drawer-empty" role="alert">
+          <p>{directoryErrorMessage(treeErrors[normalized], language)}</p>
+          <button type="button" className="monaco-code__btn" title={normalized} disabled={loadingDirs[normalized]}
+            onClick={() => void loadDirectory(normalized)}>{menuLabel("重试", "Retry")}</button>
+        </div>,
+      ];
+    }
     const entries = dirListings[normalized];
     if (!entries) return [];
 
@@ -5546,7 +5567,7 @@ export function MonacoCodeSurface({
 
       if (isDir && isExpanded) {
         const childEntries = dirListings[entryPath];
-        if (childEntries && childEntries.length === 0 && !isLoading) {
+        if (!treeErrors[entryPath] && childEntries && childEntries.length === 0 && !isLoading) {
           nodes.push(
             <div
               key={`${entryPath}::__empty`}
@@ -5556,7 +5577,7 @@ export function MonacoCodeSurface({
               {t.emptyDir}
             </div>,
           );
-        } else if (childEntries) {
+        } else {
           nodes.push(...renderTreeNodes(entryPath, depth + 1));
         }
       }
@@ -6065,6 +6086,7 @@ export function MonacoCodeSurface({
 
   return (
     <div
+      ref={surfaceRef}
       className="monaco-code monaco-code-surface"
       data-color-scheme={colorScheme}
       onKeyDownCapture={handleSurfaceKeyDownCapture}
@@ -6076,7 +6098,7 @@ export function MonacoCodeSurface({
         {drawerOpen ? (
           <aside
             className="monaco-code__drawer"
-            style={{ width: `${drawerWidth}px`, flexBasis: `${drawerWidth}px` }}
+            style={{ "--code-drawer-width": `${drawerWidth}px` } as React.CSSProperties}
           >
             {/* Cursor Centered Sidebar Top Icons + `⌄` Views & Mini-Plugins Popover with Pin 📌 */}
             <div ref={sidebarViewsMenuRef} className="monaco-code__sidebar-tabs-wrap">
@@ -6227,8 +6249,6 @@ export function MonacoCodeSurface({
                 <div className="monaco-code__tree" ref={treeRoot}>
                   {!rootNormalized ? (
                     <div className="monaco-code__drawer-empty">{t.noWorkspace}</div>
-                  ) : treeError ? (
-                    <div className="monaco-code__drawer-empty">{treeError}</div>
                   ) : loadingDirs[rootNormalized] && !dirListings[rootNormalized] ? (
                     <div className="monaco-code__drawer-empty">{t.loading}</div>
                   ) : (
@@ -7711,36 +7731,36 @@ export function MonacoCodeSurface({
           {problemsOpen && <CodeProblemsPanel language={language} diagnostics={allDiagnostics} activeFilePath={activeTabPath ?? undefined}
             onClose={() => setProblemsOpen(false)} onJump={item => navigateToLocation({ hostId, path: item.path, line: item.startLine, column: item.startColumn, mode: "source" })}
             onAskAgentFix={onSendToSession ? item => void dispatchToSession(`${item.path}:${item.startLine}:${item.startColumn}\n${item.message}`) : undefined} />}
-          {/* Compact Status Footer with Clickable Blame Pill */}
-          <CodeStatusFooter
-            t={t}
-            language={language}
-            problemsOpen={problemsOpen}
-            allDiagnostics={allDiagnostics}
-            activeServer={activeServer}
-            indexLabel={indexLabel}
-            currentBlame={currentBlame}
-            activeFileTab={activeFileTab}
-            quickOpenShortcutText={quickOpenShortcutText}
-            inlineAiShortcutText={inlineAiShortcutText}
-            addCtxShortcutText={addCtxShortcutText}
-            findReferencesShortcut={settings.shortcuts.findReferences}
-            cursorPos={cursorPos}
-            hostName={hostName}
-            onToggleProblems={() => setProblemsOpen((v) => !v)}
-            onOpenEditorSettings={openEditorSettings}
-            onOpenBlameCommit={(tab, commit) => {
-              void openFile(tab.path, {
-                mode: "diff",
-                revision: commit,
-                repositoryPath: tab.repositoryPath,
-                relativePath: tab.relativePath,
-                forceReloadDiff: true,
-              });
-            }}
-          />
         </div>
       </div>
+      {/* Compact Status Footer with Clickable Blame Pill */}
+      <CodeStatusFooter
+        t={t}
+        language={language}
+        problemsOpen={problemsOpen}
+        allDiagnostics={allDiagnostics}
+        activeServer={activeServer}
+        indexLabel={indexLabel}
+        currentBlame={currentBlame}
+        activeFileTab={activeFileTab}
+        quickOpenShortcutText={quickOpenShortcutText}
+        inlineAiShortcutText={inlineAiShortcutText}
+        addCtxShortcutText={addCtxShortcutText}
+        findReferencesShortcut={settings.shortcuts.findReferences}
+        cursorPos={cursorPos}
+        hostName={hostName}
+        onToggleProblems={() => { revealNarrowEditor(); setProblemsOpen((v) => !v); }}
+        onOpenEditorSettings={openEditorSettings}
+        onOpenBlameCommit={(tab, commit) => {
+          void openFile(tab.path, {
+            mode: "diff",
+            revision: commit,
+            repositoryPath: tab.repositoryPath,
+            relativePath: tab.relativePath,
+            forceReloadDiff: true,
+          });
+        }}
+      />
     </div>
   );
 }

@@ -46,7 +46,7 @@ const copy = {
     editDetails: "编辑详情…",
     pin: "固定",
     unpin: "取消固定",
-    addToBoard: "加入工作区板",
+    addToBoard: "加入工作区看板",
     removeFromBoard: "移出看板",
     removeFromBoardHint: "仅从看板移出，不影响侧栏与本地文件",
     moveToStatus: "移至状态",

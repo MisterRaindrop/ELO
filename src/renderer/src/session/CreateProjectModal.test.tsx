@@ -165,6 +165,24 @@ describe("CreateProjectModal", () => {
     expect(props.onClose).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ["zh-CN", "无法读取「Server alpha」上的目录", "重试"],
+    ["en", "Could not list folders on Server alpha", "Retry"],
+  ] as const)("explains a remote failure on the selected host and retries home (%s)", async (language, text, retry) => {
+    const onListRemoteDirectory = vi.fn()
+      .mockRejectedValueOnce(new Error("Error invoking remote method 'remote-directory:list': RemoteCommandError: The remote SSH command failed\n    at invoke (internal.js:1:2)"))
+      .mockResolvedValueOnce(listing("/home/alpha"));
+    renderModal({ language, initialTab: "remote", remoteHosts: hosts, onListRemoteDirectory });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(text);
+    expect(alert).toHaveTextContent("SSH");
+    expect(alert).not.toHaveTextContent(/Error invoking|remote-directory:list|RemoteCommandError|internal\.js/);
+    fireEvent.click(button(retry));
+    await screen.findByDisplayValue("/home/alpha");
+    expect(onListRemoteDirectory.mock.calls).toEqual([["alpha"], ["alpha"]]);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("handles Up, typed paths, overlapping reads and recovery after a failed lookup", async () => {
     const slow = deferred<RemoteDirectoryListing>();
     const onListRemoteDirectory = vi.fn()

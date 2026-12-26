@@ -162,6 +162,7 @@ export interface UsageQuotaPopoverProps {
   onOpenUsageStats?: () => void;
   onOpenAgentsSettings?: () => void;
   onOpenHost?: (hostId: string) => void;
+  onOpenHosts?: () => void;
   onClose: () => void;
   triggerRef?: React.RefObject<HTMLElement | null>;
   nowMs?: number;
@@ -180,6 +181,7 @@ export function UsageQuotaPopover({
   onOpenUsageStats,
   onOpenAgentsSettings,
   onOpenHost,
+  onOpenHosts,
   onClose,
   triggerRef,
   nowMs,
@@ -350,6 +352,8 @@ export function UsageQuotaPopover({
     ? summarizeAgent(activeProvider, hosts, hookStatuses, language)
     : undefined;
   const outdatedHosts = useMemo(() => outdatedHookHosts(hosts, hookStatuses), [hosts, hookStatuses]);
+  const online = hosts.filter((snapshot) => snapshot.runtimeState === "online").length;
+  const hookIssues = outdatedHosts.length;
   const hookActionHostId = useMemo(() => {
     if (!activeProvider || !isBuiltinAgent(activeProvider)) return undefined;
     const outdatedForAgent = outdatedHosts.find((snapshot) => {
@@ -553,6 +557,17 @@ export function UsageQuotaPopover({
           })}
         </div>
 
+        {onOpenHosts && (
+          <button type="button" className="usage-quota__host-health"
+            onClick={() => { onClose(); onOpenHosts(); }}>
+            <span>{zh ? `主机在线 ${online} / ${hosts.length}` : `Hosts online ${online} / ${hosts.length}`}</span>
+            {hookIssues > 0 && <span className="usage-quota__host-warning">
+              {zh ? `${hookIssues} 台需更新钩子` : `${hookIssues} need hook updates`}
+            </span>}
+            <span>{zh ? "管理主机" : "Manage hosts"}</span>
+            <ChevronIcon size={13} />
+          </button>
+        )}
         <footer className="usage-quota__footer">
           <button
             type="button"

@@ -135,6 +135,88 @@ afterEach(() => {
 
 describe("BotWorkspace renderer integration", () => {
   it.each([
+    ["zh-CN", "思考深度", ["自动", "低", "中", "高", "极高", "最高"], "权限模式", ["只读", "自动", "完全访问"]],
+    ["en", "Reasoning effort", ["Auto", "Low", "Medium", "High", "XHigh", "Max"], "Permission mode", ["Read-only", "Auto", "Full access"]],
+  ] as const)("uses %s for all effort and permission choices", async (language, effort, levels, permission, modes) => {
+    const client = localBotClient(undefined, {
+      [botChannels.modelOptions]: () => [{
+        provider: "codex", id: "", label: "Codex", isDefault: true,
+        supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+      }],
+    });
+    await renderWorkspace(client, { language });
+    const effortButton = screen.getByRole("button", { name: effort });
+    expect(effortButton.textContent).toBe(levels[0]);
+    fireEvent.click(effortButton);
+    const menu = await screen.findByRole("menu", { name: effort });
+    await waitFor(() => expect(within(menu).getAllByRole("menuitemradio")
+      .map((item) => item.textContent?.replace("✓", ""))).toEqual(levels));
+    fireEvent.click(screen.getByRole("button", { name: permission }));
+    expect(Array.from(document.querySelectorAll(".bot-composer__choice-menu--left strong"), (node) => node.textContent)).toEqual(modes);
+    fireEvent.click(screen.getByRole("button", { name: language === "en" ? "Bot settings" : "Bot 设置" }));
+    const editor = screen.getByRole("dialog", { name: language === "en" ? "Bot settings" : "Bot 设置" });
+    const options = within(within(editor).getByLabelText(effort)).getAllByRole("option");
+    expect(options.slice(1).map((item) => item.textContent)).toEqual(levels);
+  });
+
+  it("disables unavailable fallback backends and blocks saving a Bot with a stale selection", async () => {
+    const client = localBotClient(undefined, {
+      [botChannels.agentBackends]: () => [
+        { id: "deepseek", label: "DeepSeek (OpenCode)", availability: { ok: false, reason: "Missing CLI" } },
+      ],
+    });
+    client.repository.initialize(null);
+    const bot = client.repository.getBot("personal-assistant")!;
+    client.repository.updateBot(bot.id, { ...bot, defaultAgent: "deepseek" });
+    const update = vi.spyOn(client, "updateBot");
+    await renderWorkspace(client);
+    fireEvent.click(screen.getByRole("button", { name: "Bot 设置" }));
+    const editor = within(screen.getByRole("dialog", { name: "Bot 设置" }));
+    const select = editor.getByLabelText("模型") as HTMLSelectElement;
+    const disabled = await within(select).findByRole("option", { name: /DeepSeek.*暂不可用/ });
+    expect(disabled).toHaveProperty("disabled", true);
+    expect(select.value).toBe("deepseek|");
+    expect(editor.getByText(/当前模型或 Agent 暂不可用/)).toBeTruthy();
+    const save = editor.getByRole("button", { name: "保存" });
+    expect(save).toHaveProperty("disabled", true);
+    fireEvent.click(save);
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.change(select, { target: { value: "|" } });
+    expect(save).toHaveProperty("disabled", false);
+    fireEvent.change(select, { target: { value: "deepseek|" } });
+    expect(select.value).toBe("|");
+    fireEvent.click(save);
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(client.repository.getBot(bot.id)?.defaultAgent).toBeUndefined();
+  });
+
+  it("keeps creation and import in the embedded options menu without adding a header button", async () => {
+    const slots = render(<><div data-testid="list" /><div data-testid="actions" /></>);
+    const sidebar = { list: slots.getByTestId("list"), actions: slots.getByTestId("actions") };
+    await renderWorkspace(localBotClient(), { sidebar });
+    const actions = within(sidebar.actions);
+    expect(actions.getAllByRole("button")).toHaveLength(3);
+    fireEvent.click(actions.getByRole("button", { name: "Bot 选项" }));
+    const menu = within(screen.getByRole("menu", { name: "Bot 选项" }));
+    for (const name of ["从模板新建 Bot", "空白 Bot", "新建群聊", "导入 Bot…"]) {
+      expect(menu.getByRole("menuitem", { name })).toHaveProperty("disabled", false);
+    }
+    fireEvent.click(menu.getByRole("menuitem", { name: "导入 Bot…" }));
+    expect(screen.queryByRole("menu", { name: "Bot 选项" })).toBeNull();
+    expect(await screen.findByRole("dialog", { name: "导入 Bot" })).toBeTruthy();
+  });
+
+  it("opens import directly from the English conversation picker", async () => {
+    await renderWorkspace(localBotClient(), { language: "en" });
+    fireEvent.click(screen.getByRole("button", { name: "New chat" }));
+    const picker = within(screen.getByRole("dialog", { name: "New chat" }));
+    expect(picker.getByRole("button", { name: "Create Bot" })).toBeTruthy();
+    fireEvent.click(picker.getByRole("button", { name: "Import Bot" }));
+    expect(screen.queryByRole("dialog", { name: "New chat" })).toBeNull();
+    expect(await screen.findByRole("dialog", { name: "Import Bot" })).toBeTruthy();
+  });
+
+  it.each([
     ["允许一次", { approve: true }],
     ["总是允许", { approve: true, always: true }],
     ["拒绝", { approve: false }],
@@ -786,10 +868,10 @@ describe("BotWorkspace", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /管理成员和主管/u }));
     const dialog = screen.getByRole("dialog", { name: "管理成员" });
     fireEvent.change(within(dialog).getByLabelText("主管"), { target: { value: helper.id } });
-    expect((within(dialog).getByRole("radio", { name: /^Auto/ }) as HTMLInputElement).checked).toBe(true);
+    expect((within(dialog).getByRole("radio", { name: /^自动/ }) as HTMLInputElement).checked).toBe(true);
     fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
     await waitFor(() => expect(client.repository.getConversation(groupId)).toMatchObject({ leadBotId: helper.id, leadLevel: "auto" }));
-    expect(await screen.findByText(/主管：代码审核（Auto）/)).toBeTruthy();
+    expect(await screen.findByText(/主管：代码审核（自动）/)).toBeTruthy();
 
     expect(screen.queryByLabelText("@ 成员")).toBeNull();
   });
@@ -1034,7 +1116,7 @@ describe("BotWorkspace", () => {
     ]);
     fireEvent.click(screen.getByRole("button", { name: "思考深度" }));
     const effortMenu = document.querySelector<HTMLElement>(".bot-composer__choice-menu--effort")!;
-    expect(within(effortMenu).getAllByRole("menuitemradio").map((option) => option.textContent?.replace("✓", ""))).toEqual(provider === "deepseek" ? ["Auto", "High"] : ["Auto"]);
+    expect(within(effortMenu).getAllByRole("menuitemradio").map((option) => option.textContent?.replace("✓", ""))).toEqual(provider === "deepseek" ? ["自动", "高"] : ["自动"]);
   });
 
   it("distinguishes same-named models from OpenAI and Custom without duplicate React keys", async () => {
@@ -1170,7 +1252,7 @@ describe("BotWorkspace", () => {
     expect(within(menu).getByRole("menuitemradio", { name: "deepseek model" }).getAttribute("aria-checked")).toBe("true");
     expect(within(menu).getByRole("menuitemradio", { name: "Other DeepSeek" }).getAttribute("aria-checked")).toBe("false");
     fireEvent.click(screen.getByRole("button", { name: "思考深度" }));
-    expect(screen.getAllByRole("menuitemradio").map((option) => option.textContent)).toEqual(["Auto✓", "High"]);
+    expect(screen.getAllByRole("menuitemradio").map((option) => option.textContent)).toEqual(["自动✓", "高"]);
   });
 
   it.each(["gemini", "opencode", "deepseek", "openai", "custom"] as const)("uses a provider-specific fallback for %s before its catalogue is available", async (provider) => {
@@ -1178,7 +1260,7 @@ describe("BotWorkspace", () => {
     await renderWorkspace(client);
     expect(screen.getByRole("button", { name: "模型" }).textContent).toBe(brainProviderLabels[provider].zh);
     fireEvent.click(screen.getByRole("button", { name: "思考深度" }));
-    expect(screen.getAllByRole("menuitemradio").map((option) => option.textContent)).toEqual(["Auto✓"]);
+    expect(screen.getAllByRole("menuitemradio").map((option) => option.textContent)).toEqual(["自动✓"]);
   });
 
   it("lists all catalogue providers and account labels in Bot settings, saves the chosen model, and shows it in the composer", async () => {
@@ -1215,7 +1297,7 @@ describe("BotWorkspace", () => {
     expect(select.value).toBe("deepseek|");
     expect(select.selectedOptions[0].textContent).toBe("DeepSeek（默认）");
     expect((within(editor).getByLabelText("思考深度") as HTMLSelectElement).value).toBe("high");
-    expect(within(editor).queryByRole("option", { name: "Low" })).toBeNull();
+    expect(within(editor).queryByRole("option", { name: "低" })).toBeNull();
     fireEvent.click(within(editor).getByRole("button", { name: "保存" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Bot 设置" })).toBeNull());
     expect(client.repository.getBot(bot.id)?.model).toBeUndefined();
@@ -1237,7 +1319,7 @@ describe("BotWorkspace", () => {
     await renderWorkspace(client);
     const model = await screen.findByRole("button", { name: "模型" });
     await waitFor(() => expect(model.textContent).toContain("Opus"));
-    expect(screen.getByRole("button", { name: "思考深度" }).textContent).toContain("High");
+    expect(screen.getByRole("button", { name: "思考深度" }).textContent).toContain("高");
     fireEvent.click(model);
     const menu = await screen.findByRole("menu", { name: "模型" });
     fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Codex（默认）" }));
@@ -1246,7 +1328,7 @@ describe("BotWorkspace", () => {
     expect(client.repository.getConversation(assistant.id)?.brainProvider).toBe("codex");
     fireEvent.click(screen.getByRole("button", { name: "思考深度" }));
     const effortMenu = await screen.findByRole("menu", { name: "思考深度" });
-    fireEvent.click(within(effortMenu).getByRole("menuitemradio", { name: "Low" }));
+    fireEvent.click(within(effortMenu).getByRole("menuitemradio", { name: "低" }));
     await waitFor(() => expect(client.repository.getBot(bot.id)?.reasoningEffort).toBe("low"));
     expect(client.repository.getConversation(assistant.id)?.reasoningEffort).toBe("low");
   });

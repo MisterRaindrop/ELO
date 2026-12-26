@@ -9,11 +9,11 @@ function fixture() {
     terminal.cols = Math.floor(container.clientWidth / 10);
     terminal.rows = Math.floor(container.clientHeight / 20);
   });
-  const onResize = vi.fn(), onReady = vi.fn();
+  const onResize = vi.fn(), onReady = vi.fn(), resetViewport = vi.fn();
   const controller = new TerminalResizeController({
-    container, terminal, fit, connectionId: () => connectionId, onResize, onReady,
+    container, terminal, fit, resetViewport, connectionId: () => connectionId, onResize, onReady,
   });
-  return { container, terminal, fit, onResize, onReady, controller,
+  return { container, terminal, fit, resetViewport, onResize, onReady, controller,
     setConnection(id: string | null) { connectionId = id; } };
 }
 
@@ -40,6 +40,19 @@ describe("TerminalResizeController", () => {
     expect(test.terminal.refresh).toHaveBeenCalledExactlyOnceWith(0, 23);
   });
 
+  it("resets a shared renderer once before fitting, even if the reset reattaches it", () => {
+    const test = fixture();
+    test.resetViewport.mockImplementation(() => test.controller.rendererChanged());
+    test.controller.schedule(true);
+    test.controller.schedule(true);
+    test.controller.observe(800, 480);
+    vi.advanceTimersByTime(120);
+    expect(test.resetViewport).toHaveBeenCalledOnce();
+    expect(test.resetViewport).toHaveBeenCalledBefore(test.fit);
+    expect(test.fit).toHaveBeenCalledOnce();
+    expect(test.terminal.refresh).toHaveBeenCalledExactlyOnceWith(0, 23);
+  });
+
   it("replays at the snapshot width and applies a concurrent pane resize once, without reporting the temporary grid", () => {
     const test = fixture();
     test.controller.sync();
@@ -51,7 +64,9 @@ describe("TerminalResizeController", () => {
     vi.advanceTimersByTime(120);
     expect(test.terminal).toMatchObject({ cols: 120, rows: 40 });
     expect(test.onResize).not.toHaveBeenCalled();
+    expect(test.resetViewport).not.toHaveBeenCalled();
     finish();
+    expect(test.resetViewport).toHaveBeenCalledOnce();
     expect(resize.mock.calls).toEqual([[120, 40]]);
     expect(test.terminal).toMatchObject({ cols: 43, rows: 24 });
     expect(test.onResize).toHaveBeenCalledExactlyOnceWith("connection-1", 43, 24);

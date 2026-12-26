@@ -212,7 +212,8 @@ export interface RightSurfacePanelProps {
 
 const copy = {
   "zh-CN": {
-    openSurface: "Open a surface",
+    openSurface: "打开工作台视图",
+    launcher: "工作台",
     code: "Code",
     codeHint: "Monaco 轻量内核 · Git / Cursor 行级 AI",
     browser: "Browser",
@@ -273,6 +274,7 @@ const copy = {
   },
   en: {
     openSurface: "Open a surface",
+    launcher: "Workbench",
     code: "Code",
     codeHint: "Monaco IDE · Git & inline AI",
     browser: "Browser",
@@ -529,7 +531,15 @@ function ScopedRightSurfacePanel({
   const [lastDockedMode, setLastDockedMode] = useState<SurfaceDockEdge>(
     () => (dockMode === "floating" ? "right" : dockMode),
   );
-  const [width, setWidth] = useState(560);
+  const [desiredWidth, setDesiredWidth] = useState(560);
+  const [workbenchWidth, setWorkbenchWidth] = useState<number>();
+  // Keep the requested size across sidebar drags and temporary window resizes.
+  const effectiveWorkbenchWidth = workbenchWidth
+    ?? (typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : undefined);
+  const maxWidth = effectiveWorkbenchWidth === undefined ? 1200
+    : Math.max(0, Math.min(1200, Math.floor(Math.min(effectiveWorkbenchWidth * 0.65, effectiveWorkbenchWidth - 260))));
+  const minWidth = Math.min(240, maxWidth);
+  const width = Math.min(desiredWidth, maxWidth);
   const [height, setHeight] = useState(340);
   const [floatRect, setFloatRect] = useState<FloatingRect>(createInitialFloatRect);
   const floatRectRef = useRef<FloatingRect>(floatRect);
@@ -586,7 +596,6 @@ function ScopedRightSurfacePanel({
     if (!visible || !open) return;
     const onResize = (): void => {
       setFloatRect((prev) => clampFloatRect(prev));
-      setWidth((prev) => Math.max(340, Math.min(Math.max(420, window.innerWidth - 220), prev)));
       setHeight((prev) => Math.max(220, Math.min(Math.max(280, window.innerHeight - 160), prev)));
     };
     onResize();
@@ -1187,6 +1196,9 @@ function ScopedRightSurfacePanel({
       return;
     }
 
+    if (kind === "files" && hostId && (opts?.folderPath || (!explorerState?.listing && !explorerState?.loading && !explorerState?.error))) {
+      onBrowseDirectory(opts?.folderPath ?? workspacePath);
+    }
     const existing = tabs.find((tab) => tab.kind === kind);
     if (existing) {
       setActiveTabId(existing.id);
@@ -1196,7 +1208,7 @@ function ScopedRightSurfacePanel({
     const title = kind === "files" ? t.files : kind === "devices" ? t.devices : t.search;
     setTabs((prev) => [...prev.filter((tab) => tab.kind !== "launcher"), { id, kind, title }]);
     setActiveTabId(id);
-  }, [loadMarkdownFile, navigateBrowserTab, onOpenChange, t.code, t.devices, t.files, t.openSurface, t.search, tabs, hostId]);
+  }, [loadMarkdownFile, navigateBrowserTab, onOpenChange, t.code, t.devices, t.files, t.openSurface, t.search, tabs, hostId, explorerState, onBrowseDirectory, workspacePath]);
   openOrFocusSurfaceRef.current = openOrFocusSurface;
 
   // Handle terminal links and other external open intents.
@@ -1316,6 +1328,30 @@ function ScopedRightSurfacePanel({
   const hasCodeTab = tabs.some((tab) => tab.kind === "code");
   const keepCodeMounted = (hasCodeTab && !codePoppedOut) || !!dockTransfer;
   const isCollapsed = !open || isCodeCollapsedForPopout;
+  useLayoutEffect(() => {
+    if (isCollapsed || !ownsWebviews || (dockMode !== "right" && dockMode !== "left")) return;
+    const workbench = panelRef.current?.closest<HTMLElement>(".workspace__workbench");
+    if (!workbench) return;
+    const measure = (): void => {
+      const available = workbench.getBoundingClientRect().width;
+      if (available > 0) setWorkbenchWidth(available);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(workbench);
+    return () => observer.disconnect();
+  }, [isCollapsed, ownsWebviews, dockMode]);
+
+  useLayoutEffect(() => {
+    if (isCollapsed || !visible) return;
+    panelRef.current?.querySelector(".right-surface-tab--active")
+      ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [activeTab?.id, isCollapsed, visible, width, maximized, dockMode]);
+
   const activePoppedOut = Boolean(activeTab && poppedOutIds[activeTab.id]);
   const isFloating = dockMode === "floating";
   const popoutLabel = activeTab?.kind === "code"
@@ -1427,11 +1463,11 @@ function ScopedRightSurfacePanel({
           role="separator"
           aria-orientation={isHorizontalDock ? "horizontal" : "vertical"}
           aria-label={t.resizePanel}
-          aria-valuemin={isHorizontalDock ? 220 : 340}
+          aria-valuemin={isHorizontalDock ? 220 : minWidth}
           aria-valuemax={
             isHorizontalDock
               ? Math.max(280, typeof window !== "undefined" ? window.innerHeight - 160 : 720)
-              : Math.max(420, typeof window !== "undefined" ? window.innerWidth - 220 : 1200)
+              : maxWidth
           }
           aria-valuenow={isHorizontalDock ? height : width}
           onPointerDown={(event) => {
@@ -1457,8 +1493,8 @@ function ScopedRightSurfacePanel({
               setHeight(Math.max(220, Math.min(maxHeight, drag.startSize + delta)));
             } else {
               const delta = drag.edge === "right" ? drag.startX - event.clientX : event.clientX - drag.startX;
-              const maxWidth = Math.max(420, window.innerWidth - 220);
-              setWidth(Math.max(340, Math.min(maxWidth, drag.startSize + delta)));
+              const next = Math.max(minWidth, Math.min(maxWidth, drag.startSize + delta));
+              if (next !== width) setDesiredWidth(next);
             }
           }}
           onPointerUp={(event) => {
@@ -1498,16 +1534,18 @@ function ScopedRightSurfacePanel({
           className="right-surface-tabbar"
           onPointerDown={handleTabbarPointerDown}
         >
-          <button
-            type="button"
-            className="right-surface-icon-btn"
-            title={t.openSurface}
-            data-tooltip={language === "zh-CN" ? "新建标签页" : "New tab"}
-            aria-label={t.openSurface}
-            onClick={() => openOrFocusSurface("launcher")}
-          >
-            <PlusIcon />
-          </button>
+          {activeTab?.kind !== "launcher" ? (
+            <button
+              type="button"
+              className="right-surface-icon-btn"
+              title={t.openSurface}
+              data-tooltip={language === "zh-CN" ? "新建标签页" : "New tab"}
+              aria-label={t.openSurface}
+              onClick={() => openOrFocusSurface("launcher")}
+            >
+              <PlusIcon />
+            </button>
+          ) : null}
 
           <div className="right-surface-tabs" role="tablist">
             {tabs.map((tab) => (
@@ -1516,7 +1554,7 @@ function ScopedRightSurfacePanel({
                 data-tab-kind={tab.kind}
                 className={`right-surface-tab${tab.id === activeTab?.id ? " right-surface-tab--active" : ""}`}
                 role="tab"
-                title={tab.displayUrl ?? tab.filePath ?? tab.title}
+                title={tab.kind === "launcher" ? t.launcher : tab.displayUrl ?? tab.filePath ?? tab.title}
                 aria-selected={tab.id === activeTab?.id}
                 onClick={() => {
                   if (suppressTabClickRef.current) {
@@ -1527,14 +1565,14 @@ function ScopedRightSurfacePanel({
                 }}
               >
                 <SurfaceIcon kind={tab.kind} />
-                <span className="right-surface-tab__label" title={tab.displayUrl ?? tab.filePath ?? tab.title}>
-                  {tab.title}
+                <span className="right-surface-tab__label" title={tab.kind === "launcher" ? t.launcher : tab.displayUrl ?? tab.filePath ?? tab.title}>
+                  {tab.kind === "launcher" ? t.launcher : tab.title}
                 </span>
                 {tab.kind !== "launcher" || tabs.length > 1 ? (
                   <button
                     type="button"
                     className="right-surface-tab__close"
-                    aria-label="Close"
+                    aria-label={language === "zh-CN" ? "关闭" : "Close"}
                     title={t.closeTab}
                     onClick={(event) => {
                       event.stopPropagation();
@@ -1808,6 +1846,7 @@ function ScopedRightSurfacePanel({
               key={hostId ?? "local"}
               state={explorerState}
               initialPath={workspacePath}
+              isLocalHost={isLocalHost}
               language={language}
               onNavigate={onBrowseDirectory}
               onReadDirectory={onReadRemoteDirectory}
@@ -2132,7 +2171,7 @@ function SurfaceIcon({ kind }: { kind: WorkbenchSurfaceKind }): React.JSX.Elemen
     case "devices":
       return <svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5" /><line x1="12" y1="18" x2="12.01" y2="18" /></svg>;
     default:
-      return <PlusIcon />;
+      return <svg viewBox="0 0 24 24" aria-hidden="true">{[3, 13].flatMap(x => [3, 13].map(y => <rect key={`${x}-${y}`} x={x} y={y} width="8" height="8" rx="2" />))}</svg>;
   }
 }
 

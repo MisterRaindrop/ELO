@@ -20,7 +20,7 @@ const currentDaemon: TerminalDaemonDiagnostic = {
 function renderSection(invoke: TerminalSettingsContextValue["invoke"]) {
   const hosts = [
     { host: { id: "h", displayName: "This Mac" }, sessions: [] },
-    { host: { id: "remote", displayName: "Remote" }, sessions: [] },
+    { host: { id: "remote", displayName: "Remote", sessionKeeper: "daemon" }, sessions: [] },
   ] as unknown as HostSnapshot[];
   render(
     <TerminalSettingsContext.Provider value={{ hosts, invoke, onCloseView: vi.fn(), onOpen: vi.fn() }}>
@@ -28,6 +28,26 @@ function renderSection(invoke: TerminalSettingsContextValue["invoke"]) {
     </TerminalSettingsContext.Provider>,
   );
 }
+
+it("queries the configured keeper immediately, separates list errors from empty results and retries", async () => {
+  const hosts = [
+    { host: { id: "local", sessionKeeper: "daemon", displayName: "This Mac" } },
+    { host: { id: "remote", sessionKeeper: "tmux", displayName: "Remote" } },
+  ] as unknown as HostSnapshot[];
+  const invoke = vi.fn().mockRejectedValueOnce(new Error("RemoteCommandError")).mockResolvedValue([]);
+  render(<TerminalSettingsContext.Provider value={{ hosts, invoke, onOpen: vi.fn(), onCloseView: vi.fn() }}>
+    <TerminalSessionsSection language="en" />
+  </TerminalSettingsContext.Provider>);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load sessions");
+  expect(invoke).toHaveBeenNthCalledWith(1, channels.sessionsList, { hostId: "local", backend: "moshi" });
+  expect(screen.queryByText("No sessions")).toBeNull();
+  expect(screen.getByRole("button", { name: "Restart daemon" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("No sessions")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.change(screen.getByRole("combobox", { name: "Host" }), { target: { value: "remote" } });
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(channels.sessionsList, { hostId: "remote", backend: "tmux" }));
+});
 
 it("allows the daemon diagnostics query through the settings invoke whitelist", () => {
   expect(settingsInvokeChannels).toContain(channels.daemonDiagnostics);

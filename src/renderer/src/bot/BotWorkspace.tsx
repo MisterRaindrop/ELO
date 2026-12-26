@@ -2,6 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { botRunsOnBackends } from "./bot-runs-on";
 import { createPortal } from "react-dom";
 import { Presence } from "../Presence";
+import { AgentGlyph } from "../shell/icons";
+import { isTerminalAgentId } from "../../../shared/agent-catalog";
 import { showToast } from "../Toasts";
 import { ImageLightbox, type LightboxImage } from "../components/ImageLightbox";
 import { ipcChannels, type BoardStageRecord, type HostSnapshot, type Language, type TaskRecord } from "../../../shared/contracts";
@@ -100,8 +102,6 @@ import {
   brainModel,
   brainProviderLabel,
   chatConnectionStatus,
-  composerApprovalLabelsEn,
-  composerApprovalLabelsZh,
   defaultAvatar,
   downloadExecutionReport,
   effortLabels,
@@ -219,7 +219,6 @@ export function BotWorkspace({
   const lang = activeLanguage(language);
   const en = lang === "en";
   const attachmentLabel = en ? attachmentLabelEn : attachmentLabelZh;
-  const composerApprovalLabels = en ? composerApprovalLabelsEn : composerApprovalLabelsZh;
   const threadStatusLabels = en ? threadStatusLabelsEn : threadStatusLabelsZh;
   const leadLevelLabels = leadLevelCopy(lang);
   const handoffLabels = en ? handoffStateLabelsEn : handoffStateLabels;
@@ -961,6 +960,7 @@ export function BotWorkspace({
     ? { provider: activeBot.defaultAgent, label: (en ? botSelectedModel?.labelEn ?? botSelectedModel?.label : botSelectedModel?.label)
       ?? (activeBot.model || (en ? `${brainProviderLabel(activeBot.defaultAgent, [], true)} (default)` : `${brainProviderLabel(activeBot.defaultAgent)}（默认）`)) }
     : undefined;
+  const modelProvider = botModel?.provider ?? selectedProvider;
   const botEffort = activeBot?.reasoningEffort;
   const filteredBots = state.bots.filter((bot) => {
     const query = contactSearch.trim().toLocaleLowerCase();
@@ -2801,13 +2801,13 @@ export function BotWorkspace({
                   {activeConversation.kind === "direct" ? (
                     <div className="bot-composer__choice" data-bot-menu-anchor>
                       <button type="button" className="bot-composer__permission" title={en ? "Who approves Agent permission requests" : "Agent 请求权限时，由谁负责批准"} aria-label={en ? "Permission mode" : "权限模式"} aria-haspopup="menu" aria-expanded={composerChoiceMenu === "approval"} onClick={() => setComposerChoiceMenu((open) => open === "approval" ? undefined : "approval")}>
-                        <ApprovalIcon /><span>{composerApprovalLabels[activeConversation.approvalLevel ?? "readonly"]}</span><ChevronDownIcon />
+                        <ApprovalIcon /><span>{leadLevelLabels[activeConversation.approvalLevel ?? "readonly"].label}</span><ChevronDownIcon />
                       </button>
                       <Presence open={composerChoiceMenu === "approval"}>{composerChoiceMenu === "approval" ? (
                         <div className="bot-popover bot-composer__choice-menu bot-composer__choice-menu--left" role="menu">
                           {(["readonly", "auto", "full"] as const).map((level) => (
                             <button type="button" role="menuitemradio" aria-checked={activeConversation.approvalLevel === level} className={activeConversation.approvalLevel === level ? "selected" : ""} key={level} onClick={() => { setConversationOption({ approvalLevel: level }); setComposerChoiceMenu(undefined); }}>
-                              <span><strong>{composerApprovalLabels[level]}</strong><small>{leadLevelLabels[level].detail}</small></span><span aria-hidden="true">{activeConversation.approvalLevel === level ? "✓" : ""}</span>
+                              <span><strong>{leadLevelLabels[level].label}</strong><small>{leadLevelLabels[level].detail}</small></span><span aria-hidden="true">{activeConversation.approvalLevel === level ? "✓" : ""}</span>
                             </button>
                           ))}
                         </div>
@@ -2816,14 +2816,17 @@ export function BotWorkspace({
                   ) : (
                     <button type="button" className="bot-composer__lead" onClick={() => setLeadOpen(true)}>
                       <ApprovalIcon />
-                      <span>{activeLead ? `${activeLead.name} · ${composerApprovalLabels[activeConversation.leadLevel]}` : (en ? "Read-only" : "只读")}</span>
+                      <span>{activeLead ? `${activeLead.name} · ${leadLevelLabels[activeConversation.leadLevel].label}` : (en ? "Read-only" : "只读")}</span>
                       <ChevronDownIcon />
                     </button>
                   )}
                   <span className="bot-composer__spacer" />
                   <div className="bot-composer__choice" data-bot-menu-anchor>
                     <button type="button" className="bot-composer__model" title={en ? "Choose model for the Bot" : "选择 Bot 使用的模型"} aria-label={en ? "Model" : "模型"} aria-haspopup="menu" aria-expanded={composerChoiceMenu === "model"} onClick={() => setComposerChoiceMenu((open) => open === "model" ? undefined : "model")}>
-                      <span className={`bot-composer__model-mark bot-composer__model-mark--${botModel?.provider ?? selectedProvider}`} aria-hidden="true" /><span>{botModel?.label ?? selectedModelLabel}</span><ChevronDownIcon />
+                      <span className={`bot-composer__model-mark bot-composer__model-mark--${modelProvider}`} aria-hidden="true">
+                        {isTerminalAgentId(modelProvider) ? <AgentGlyph agent={modelProvider} showTitle={false} /> : null}
+                      </span>
+                      <span>{botModel?.label ?? selectedModelLabel}</span><ChevronDownIcon />
                     </button>
                     <Presence open={composerChoiceMenu === "model"}>{composerChoiceMenu === "model" ? (
                       <div className="bot-popover bot-composer__choice-menu bot-composer__choice-menu--model" role="menu" aria-label={en ? "Model" : "模型"}>
@@ -2834,9 +2837,8 @@ export function BotWorkspace({
                               {options[0].accountLabel ? <span className="bot-composer__model-account">{options[0].accountLabel}</span> : null}
                             </div>
                             {options.map((option) => {
-                              const activeProvider = botModel?.provider ?? selectedProvider;
                               const activeModelId = botModel ? activeBot?.model : activeConversation.brainModel;
-                              const picked = activeProvider === provider && (activeModelId ? activeModelId === option.id : Boolean(option.isDefault));
+                              const picked = modelProvider === provider && (activeModelId ? activeModelId === option.id : Boolean(option.isDefault));
                               const currentEffort = botEffort ?? activeConversation.reasoningEffort;
                               const effortReset = currentEffort !== "auto" && !option.supportedEfforts.includes(currentEffort) ? { reasoningEffort: "auto" as const } : {};
                               return (
@@ -2864,7 +2866,7 @@ export function BotWorkspace({
                   </div>
                   <div className="bot-composer__choice" data-bot-menu-anchor>
                     <button type="button" className="bot-composer__effort" title={en ? "Choose reasoning effort" : "选择思考深度"} aria-label={en ? "Reasoning effort" : "思考深度"} aria-haspopup="menu" aria-expanded={composerChoiceMenu === "effort"} onClick={() => setComposerChoiceMenu((open) => open === "effort" ? undefined : "effort")}>
-                      <span>{effortLabels[botEffort ?? activeConversation.reasoningEffort] ?? botEffort ?? activeConversation.reasoningEffort}</span><ChevronDownIcon />
+                      <span>{effortLabels[lang][botEffort ?? activeConversation.reasoningEffort]}</span><ChevronDownIcon />
                     </button>
                     <Presence open={composerChoiceMenu === "effort"}>{composerChoiceMenu === "effort" ? (
                       <div className="bot-popover bot-composer__choice-menu bot-composer__choice-menu--effort" role="menu" aria-label={en ? "Reasoning effort" : "思考深度"}>
@@ -2879,7 +2881,7 @@ export function BotWorkspace({
                               setConversationOption({ reasoningEffort: effort });
                               setComposerChoiceMenu(undefined);
                             }}>
-                              <span>{effortLabels[effort] ?? effort}</span><span aria-hidden="true">{activeEffort === effort ? "✓" : ""}</span>
+                              <span>{effortLabels[lang][effort]}</span><span aria-hidden="true">{activeEffort === effort ? "✓" : ""}</span>
                             </button>
                           );
                         })}
@@ -2955,6 +2957,7 @@ export function BotWorkspace({
           selectedContacts={selectedContacts}
           onToggleContact={toggleContact}
           onOpenNewBot={() => openNewBot()}
+          onImportBot={() => openNewBot("import")}
           onOpenBotSettings={(bot) => openBotSettings(bot)}
           groupName={groupName}
           onGroupNameChange={setGroupName}

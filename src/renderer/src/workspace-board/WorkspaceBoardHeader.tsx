@@ -25,7 +25,7 @@ import {
 
 const copy = {
   "zh-CN": {
-    title: "工作区板",
+    title: "工作区看板",
     selectedCount: (count: number) => `已选 ${count} 项`,
     searchPlaceholder: "搜索工作区",
     clearSearch: "清除搜索",
@@ -43,7 +43,7 @@ const copy = {
     selectAll: "全选",
     clear: "清除",
     resetFilters: "重置筛选",
-    boardSettings: "工作区板设置",
+    boardSettings: "工作区看板设置",
     display: "显示内容",
     directoryPath: "目录显示",
     directoryDepth: ["仅 Worktree", "1 级", "2 级", "3 级"],
@@ -56,8 +56,9 @@ const copy = {
     moveRight: "向右移动",
     removeStatus: "删除状态",
     addStatus: "添加状态",
+    addColumn: "新增状态列",
     appearance: "自定义颜色与图标",
-    close: "收起工作区板",
+    close: "收起工作区看板",
   },
   en: {
     title: "Workspace board",
@@ -91,6 +92,7 @@ const copy = {
     moveRight: "Move right",
     removeStatus: "Remove status",
     addStatus: "Add status",
+    addColumn: "Add column",
     appearance: "Customize appearance",
     close: "Close workspace board",
   },
@@ -312,6 +314,21 @@ export function WorkspaceBoardHeader({
       </div>
 
       <div className="wb-header__actions" ref={actionsRef}>
+        <button
+          type="button"
+          className="wb-header__add-column"
+          aria-label={t.addColumn}
+          title={t.addColumn}
+          disabled={statuses.length >= MAX_WORKSPACE_STATUSES}
+          onClick={() => {
+            setOpenMenu(null);
+            setAppearanceStatusId(null);
+            onAddStatus();
+          }}
+        >
+          <PlusIcon size={14} />
+          <span>{t.addColumn}</span>
+        </button>
         <div className="wb-popover-anchor">
           <button
             type="button"
@@ -400,8 +417,8 @@ export function WorkspaceBoardHeader({
                             checked={selectedRepoSet.has(repo.repoKey)}
                             onChange={() => toggleRepoFilter(repo.repoKey)}
                           />
-                          <span className="wb-repo-filter__name">{repo.repoName}</span>
-                          {!repo.isLocal ? <span className="wb-repo-filter__host">{repo.hostName}</span> : null}
+                          <span className="wb-repo-filter__name" title={repo.repoName}>{repo.repoName}</span>
+                          {!repo.isLocal ? <span className="wb-repo-filter__host" title={repo.hostName}>{repo.hostName}</span> : null}
                           <span className="wb-repo-filter__count">{repo.count}</span>
                         </label>
                       ))}
@@ -624,6 +641,7 @@ export function WorkspaceBoardHeader({
         <button
           type="button"
           className="wb-icon-btn"
+          data-testid="board-close"
           aria-label={t.close}
           title={`${t.close} (Esc)`}
           onClick={onClose}

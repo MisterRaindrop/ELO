@@ -81,6 +81,8 @@ export function useRemoteWorkbenchOps({
       },
     }));
     try {
+      // Always pass the saved host ID. The main process validates its account and port
+      // before choosing local filesystem access or SSH for both Files and Code.
       const listing = await readRemoteDirectory(hostId, path);
       if (explorerRequestSequence.current.get(hostId) !== sequence) return;
       setExplorerStates((current) => ({
@@ -100,9 +102,9 @@ export function useRemoteWorkbenchOps({
         ...current,
         [hostId]: {
           ...current[hostId],
-          requestedPath: path,
+          requestedPath: path ?? current[hostId]?.listing?.path,
           loading: false,
-          error: errorMessage(reason),
+          error: errorMessage(reason) || "Directory read failed",
         },
       }));
     }

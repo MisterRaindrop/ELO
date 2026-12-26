@@ -226,7 +226,7 @@ async function expectHomeComposer(): Promise<HTMLElement> {
   expect(within(page).queryByRole("button", { name: "关闭（Esc）" })).toBeNull();
   expect(screen.queryByText("选择一个 Session 开始工作")).toBeNull();
   expect(sidebar().getByRole("button", { name: "新建任务" }).getAttribute("aria-current")).toBe("page");
-  expect(document.querySelector(".workspace-breadcrumb")?.textContent).toBe("ELO");
+  expect(document.querySelector(".workspace-breadcrumb")?.textContent).toBe("");
   return page;
 }
 
@@ -990,7 +990,7 @@ describe("App terminal workspaces", () => {
       .map(([state]) => state)
       .find((state) => storedEntry(state)?.mode === "board");
     expect(boardState).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "收起工作区板" }));
+    fireEvent.click(screen.getByRole("button", { name: "收起工作区看板" }));
 
     fireEvent(window, new PopStateEvent("popstate", { state: graphState }));
     await waitFor(() => expect(
@@ -2810,7 +2810,7 @@ describe("App terminal workspaces", () => {
     // The board stays unmounted until opened from the Work sidebar.
     expect(document.querySelector(".board-sheet")).toBeNull();
     fireEvent.click(await sidebar().findByRole("button", { name: "工作区看板" }));
-    const boardRegion = await screen.findByRole("region", { name: "工作区板" });
+    const boardRegion = await screen.findByRole("region", { name: "工作区看板" });
     fireEvent.click(within(boardRegion).getAllByRole("button", { name: /alpha/ })[0]);
     await screen.findByText("connection-session-a");
     expect(document.querySelector(".board-sheet")).toBeNull();
@@ -2818,10 +2818,10 @@ describe("App terminal workspaces", () => {
     // Reopening and closing the Workspace Board preserves the open terminal without reopening it.
     fireEvent.click(sidebar().getByRole("button", { name: "工作区看板" }));
     expect(sidebar().getByRole("button", { name: "工作区看板", current: "page" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "收起工作区板" }));
+    fireEvent.click(screen.getByRole("button", { name: "收起工作区看板" }));
     await waitFor(() => expect(document.querySelector(".board-sheet")).toBeNull());
     fireEvent.click(sidebar().getByRole("button", { name: "工作区看板" }));
-    expect(screen.getByRole("region", { name: "工作区板" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "工作区看板" })).toBeTruthy();
 
     fireEvent(window, new PopStateEvent("popstate", {
       state: { __moshiHubWorkspace: { mode: "terminal", sessionId: "session-a" } },
@@ -2859,7 +2859,7 @@ describe("App terminal workspaces", () => {
 
     render(<App />);
     fireEvent.click(await sidebar().findByRole("button", { name: "工作区看板" }));
-    const boardRegion = await screen.findByRole("region", { name: "工作区板" });
+    const boardRegion = await screen.findByRole("region", { name: "工作区看板" });
     fireEvent.click(within(boardRegion).getAllByRole("button", { name: /alpha/ })[0]);
     await screen.findByText("connection-session-a");
     expect(sidebarSession("alpha").classList.contains("flat-project-row--active")).toBe(true);
@@ -3286,12 +3286,12 @@ describe("App daily chat workflow", () => {
     expect(workspace().hidden).toBe(false);
 
     toggleBoard();
-    const board = await screen.findByRole("region", { name: "工作区板" });
+    const board = await screen.findByRole("region", { name: "工作区看板" });
     expect(invoke).toHaveBeenCalledWith(voiceCompanionChannels.updateFocus, expect.objectContaining({ kind: "board" }));
     expect(within(board).queryByRole("button", { name: "语音聊天" })).toBeNull();
     fireEvent.click(sidebar().getByRole("button", { name: "语音聊天" }));
     expect(invoke.mock.calls.filter(([channel]) => channel === voiceCompanionChannels.toggle)).toHaveLength(2);
-    expect(screen.getByRole("region", { name: "工作区板" })).toBe(board);
+    expect(screen.getByRole("region", { name: "工作区看板" })).toBe(board);
     expect(screen.queryByRole("region", { name: "语音讨论" })).toBeNull();
     expect(invoke).not.toHaveBeenCalledWith(ipcChannels.workbenchSave, expect.anything());
   });
@@ -3330,13 +3330,13 @@ describe("App daily chat workflow", () => {
     fireEvent.click(await sidebar().findByRole("button", { name: recent.title }));
     const title = await within(workspace()).findByRole("button", { name: recent.title });
     for (const { destination, titlebar } of [
-      { destination: "工作区板" },
+      { destination: "工作区看板" },
       { destination: "对话搜索", titlebar: ".session-search-page .workspace__titlebar" },
       { destination: "插件与知识库", titlebar: ".plugin-workspace .workspace__titlebar" },
       { destination: "Autopilot" },
     ]) {
       title.focus();
-      if (destination === "工作区板") toggleBoard();
+      if (destination === "工作区看板") toggleBoard();
       if (destination === "对话搜索") openSearchPage();
       if (destination === "插件与知识库") fireEvent.click(sidebar().getByRole("button", { name: destination }));
       if (destination === "Autopilot") {
@@ -3345,8 +3345,8 @@ describe("App daily chat workflow", () => {
         fireEvent.click(sidebar().getByRole("button", { name: destination }));
       }
       expect(workspace().hidden).toBe(true);
-      if (destination === "工作区板") {
-        expect(screen.getByRole("region", { name: "工作区板" }).textContent).not.toContain(recent.title);
+      if (destination === "工作区看板") {
+        expect(screen.getByRole("region", { name: "工作区看板" }).textContent).not.toContain(recent.title);
       }
       if (titlebar) {
         await waitFor(() => expect(document.querySelector(titlebar)).toBeTruthy());
@@ -3689,9 +3689,9 @@ describe("App startup and window resizing", () => {
   it("keeps the board tree deferred until its navigation intent", async () => {
     stubMoshi();
     render(<App />);
-    expect(screen.queryByRole("region", { name: "工作区板" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "工作区看板" })).toBeNull();
     fireEvent.click(await sidebar().findByRole("button", { name: "工作区看板" }));
-    expect(await screen.findByRole("region", { name: "工作区板" })).toBeTruthy();
+    expect(await screen.findByRole("region", { name: "工作区看板" })).toBeTruthy();
   });
 
   it.each([[200, 220], [350, 350], [560, 420]])("migrates a legacy total width of %i to a panel width of %i once", (legacyWidth, panelWidth) => {
@@ -3731,7 +3731,7 @@ describe("App startup and window resizing", () => {
     vi.stubGlobal("innerWidth", 600);
     act(() => { window.dispatchEvent(new Event("resize")); });
     fireEvent.click(screen.getByRole("button", { name: "右侧 Surface 工作台" }));
-    expect(screen.getByRole("complementary", { name: "Surface Workbench Panel" }).style.width).toBe("420px");
+    expect(screen.getByRole("complementary", { name: "Surface Workbench Panel" }).style.width).toBe("340px");
   });
 });
 
@@ -4005,7 +4005,7 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     chooseAccountItem("隐藏桌面悬浮语音球");
     expect(invoke).toHaveBeenCalledWith(voiceCompanionChannels.close, undefined);
     expect(await sidebar().findByRole("button", { name: "语音聊天", pressed: false })).toBe(voice);
-    expect(screen.getByRole("button", { name: "Chat", pressed: false })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "浮动 Chat 窗口", pressed: false })).toBeTruthy();
     expect(invoke.mock.calls.some(([channel]) => channel === voiceCompanionChannels.toggle)).toBe(false);
     unmount();
     expect(offChanged).toHaveBeenCalledOnce();
@@ -4463,7 +4463,7 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     const terminal = await screen.findByRole("button", { name: "test-input-connection-session-a" });
     fireEvent.click(sidebar().getByRole("button", { name: "新建任务" }));
     const page = await screen.findByRole("region", { name: "新建会话" });
-    expect(document.querySelector(".workspace-breadcrumb")?.textContent).toBe("ELO");
+    expect(document.querySelector(".workspace-breadcrumb")?.textContent).toBe("");
     fireEvent.click(within(page).getByRole("button", { name: "关闭（Esc）" }));
     expect(screen.queryByRole("region", { name: "新建会话" })).toBeNull();
     expect(document.querySelector(".workspace-breadcrumb")?.textContent).toContain("server/alpha");
@@ -4499,11 +4499,11 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     fireEvent.click(await findSidebarSession("alpha"));
     await screen.findByText("connection-session-a");
     fireEvent.click(sidebar().getByRole("button", { name: "工作区看板" }));
-    expect(screen.getByRole("region", { name: "工作区板" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "工作区看板" })).toBeTruthy();
     // The terminals stay mounted underneath.
     expect(screen.getByText("connection-session-a")).toBeTruthy();
     fireEvent.keyDown(document.body, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("region", { name: "工作区板" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("region", { name: "工作区看板" })).toBeNull());
     expect(screen.getByText("connection-session-a").closest(".terminal-workspace")?.className).toContain("terminal-workspace--active");
   });
 
@@ -4512,7 +4512,7 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     render(<App />);
     const nav = await sidebar().findByRole("button", { name: "工作区看板" });
     fireEvent.click(nav);
-    expect(screen.getByRole("region", { name: "工作区板" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "工作区看板" })).toBeTruthy();
     expect(sidebar().getByRole("button", { name: "工作区看板", current: "page" })).toBeTruthy();
   });
 

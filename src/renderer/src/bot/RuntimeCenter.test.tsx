@@ -63,6 +63,15 @@ describe("RuntimeCenterDialog", () => {
     />);
   }
 
+  it.each([
+    ["zh-CN", "暂无最近完成记录", "暂无自动计划"],
+    ["en", "No recently finished tasks", "No schedules yet"],
+  ] as const)("explains both empty history and schedules in %s", (language, recent, schedules) => {
+    renderDialog({ language, executions: [] });
+    expect(screen.getByText(recent)).toBeVisible();
+    expect(screen.getByText(schedules)).toBeVisible();
+  });
+
   it("says where each run lives and offers open, stop and the waiting approval on its row", () => {
     const onOpenConversation = vi.fn();
     const onStop = vi.fn();

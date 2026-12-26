@@ -7,6 +7,7 @@ import { snapCellBoundary, terminalCellSize } from "./terminal-cells";
 import { terminalSettingsChannels } from "../../../shared/settings/terminal-channels";
 import { parseOsc52ClipboardWrite, resolveTerminalMinimumContrastRatio, TERMINAL_DEFAULT_WORD_SEPARATOR } from "./terminal-contrast";
 import { normalizeTerminalPreferences, type TerminalPreferences } from "./terminal-preferences";
+import { createPortal } from "react-dom";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import { Terminal, type ILink, type ILinkProvider, type IMarker } from "@xterm/xterm";
@@ -36,7 +37,7 @@ import { resolveCopiedWebLink, WrappedWebLinkProvider } from "./WrappedWebLinkPr
 import { applyTerminalSkin, type TerminalSkinAppearance } from "./terminal-skin";
 import { modernUnicodeWidths } from "../../../shared/unicode-widths";
 import { followTerminalSkinCells } from "./terminal-skin-cells";
-import { dropGpuRenderer, gpuCanvasDevicePixels, hideGpuRenderer, markGpuRendererShown, repaint, showGpuRenderer } from "./terminal-gpu";
+import { dropGpuRenderer, gpuCanvasDevicePixels, gpuRendererState, hideGpuRenderer, markGpuRendererShown, refreshGpuFontMetrics, repaint, showGpuRenderer } from "./terminal-gpu";
 import { attachInlineImages, attachLigatures, ligaturesEnabled } from "./terminal-addons";
 import { TerminalSearch } from "./TerminalSearch";
 import {
@@ -148,6 +149,55 @@ const reconnectCopy = {
     "private-key-and-tmux": "The SSH private-key configuration is invalid and the remote tmux session no longer exists. Edit the host and choose another tmux session.",
   },
 } as const;
+
+// The WebGL atlas is shared by all panes in this renderer process.
+let gpuPixelRatio = typeof window === "undefined" ? 1 : window.devicePixelRatio;
+
+function renderService(terminal: Terminal) {
+  return (terminal as Terminal & { _core?: { _renderService?: {
+    dimensions?: { device?: { canvas?: { width: number; height: number } } };
+    handleDevicePixelRatioChange?(): void;
+    handleResize?(cols: number, rows: number): void;
+  } } })._core?._renderService;
+}
+
+// Chromium can deliver device-pixel-content-box at the previous display scale after xterm
+// has fitted. WebGL then changes the backing store but keeps the original glyph projection.
+// Watch only that canvas's two size attributes, never terminal output or cursor movement.
+function watchCanvasScale(terminal: Terminal): () => void {
+  const canvas = terminal.element?.querySelector<HTMLCanvasElement>(".xterm-screen > canvas:not([class])");
+  if (!canvas) return () => {};
+  const check = (): void => {
+    if (!canvas.isConnected) return;
+    const service = renderService(terminal);
+    const expected = service?.dimensions?.device?.canvas;
+    if (!expected?.width || !expected.height) return;
+    const tolerance = Math.ceil(window.devicePixelRatio);
+    if (Math.abs(canvas.width - expected.width) <= tolerance && Math.abs(canvas.height - expected.height) <= tolerance) return;
+    service?.handleResize?.(terminal.cols, terminal.rows);
+    // Ignore synchronous writes from our own correction.
+    observer.takeRecords();
+  };
+  const observer = new MutationObserver(check);
+  observer.observe(canvas, { attributes: true, attributeFilter: ["width", "height"] });
+  check();
+  return () => observer.disconnect();
+}
+
+function resetTerminalViewport(terminal: Terminal): void {
+  // FitAddon skips resize on an unchanged grid. Revalidate the canvas on scale-only changes.
+  const service = renderService(terminal);
+  service?.handleDevicePixelRatioChange?.();
+  if (gpuRendererState(terminal) === "none") {
+    terminal.clearTextureAtlas?.();
+  } else if (gpuPixelRatio !== window.devicePixelRatio) {
+    // Clearing one WebGL terminal invalidates its siblings' glyphs without their models.
+    gpuPixelRatio = window.devicePixelRatio;
+    refreshGpuFontMetrics();
+  } else {
+    service?.handleResize?.(terminal.cols, terminal.rows);
+  }
+}
 
 /** The offset in `content` of `column` on the last line equal to `screenLine`, ignoring trailing spaces. */
 export function findHistoryLineOffset(content: string, screenLine: string, column: number): number | undefined {
@@ -377,6 +427,12 @@ export function TerminalView({
     return () => window.clearTimeout(timer);
   }, [notice]);
   const containerRef = useRef<HTMLDivElement>(null);
+  // The same slot stays mounted across single, split and expanded layouts.
+  const [historySlot, setHistorySlot] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const pane = containerRef.current?.closest(".terminal-workspace");
+    setHistorySlot(pane?.querySelector<HTMLElement>("[data-terminal-history-slot]") ?? null);
+  }, []);
   const historyTextareaRef = useRef<HTMLTextAreaElement>(null);
   const historyPreRef = useRef<HTMLPreElement>(null);
   const historyPanelRef = useRef<HTMLElement>(null);
@@ -1169,6 +1225,7 @@ export function TerminalView({
       container,
       terminal,
       fit: () => fit.fit(),
+      resetViewport: () => resetTerminalViewport(terminal),
       connectionId: () => connectionIdRef.current,
       onResize: (...args) => callbacksRef.current.onResize(...args),
       onReady: (...args) => callbacksRef.current.onReady?.(...args),
@@ -2062,10 +2119,12 @@ export function TerminalView({
     const animationFrame = requestAnimationFrame(() => resize.sync());
 
     let resolutionQuery: MediaQueryList | undefined;
+    let watchedPixelRatio = window.devicePixelRatio;
 
     const scheduleViewportRefit = (): void => {
       // Share one trailing update with ResizeObserver. Fitting xterm on every
       // frame but delaying only the PTY notification still corrupts redraws.
+      if (watchedPixelRatio !== window.devicePixelRatio) watchResolution();
       resize.schedule(true);
     };
 
@@ -2077,21 +2136,22 @@ export function TerminalView({
         writer.flush();
       }
     };
-    const handleResolutionChange = (): void => {
-      scheduleViewportRefit();
-      watchResolution();
-    };
     const watchResolution = (): void => {
-      resolutionQuery?.removeEventListener?.("change", handleResolutionChange);
+      resolutionQuery?.removeEventListener?.("change", scheduleViewportRefit);
+      watchedPixelRatio = window.devicePixelRatio;
       if (typeof window.matchMedia !== "function") {
         resolutionQuery = undefined;
         return;
       }
-      resolutionQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
-      resolutionQuery.addEventListener?.("change", handleResolutionChange);
+      resolutionQuery = window.matchMedia(`(resolution: ${watchedPixelRatio}dppx)`);
+      resolutionQuery.addEventListener?.("change", scheduleViewportRefit);
     };
 
     watchResolution();
+    // Chromium viewport emulation can change scale without firing either browser event.
+    const scaleCheck = terminal.onRender?.(() => {
+      if (watchedPixelRatio !== window.devicePixelRatio) scheduleViewportRefit();
+    });
     window.addEventListener("resize", scheduleViewportRefit);
     window.addEventListener("focus", scheduleViewportRefit);
     window.visualViewport?.addEventListener("resize", scheduleViewportRefit);
@@ -2109,7 +2169,8 @@ export function TerminalView({
       window.removeEventListener("focus", scheduleViewportRefit);
       window.visualViewport?.removeEventListener("resize", scheduleViewportRefit);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      resolutionQuery?.removeEventListener?.("change", handleResolutionChange);
+      scaleCheck?.dispose();
+      resolutionQuery?.removeEventListener?.("change", scheduleViewportRefit);
       resizeObserver.disconnect();
       clearPendingMouseDown();
       stopSelectionGesture();
@@ -2279,10 +2340,19 @@ export function TerminalView({
     if (!terminal) return;
     if (gpuMode === "drop") { dropGpuRenderer(terminal); return; }
     if (gpuMode === "keep") return;
+    let stopWatching: (() => void) | undefined;
     showGpuRenderer(terminal, () => {
-      if (activeRef.current) resizeRef.current?.rendererChanged();
+      stopWatching?.();
+      if (!activeRef.current) return;
+      resizeRef.current?.rendererChanged();
+      stopWatching = watchCanvasScale(terminal);
     }, terminalGpu === "on");
-    return () => hideGpuRenderer(terminal, gpuCanvasDevicePixels(terminal));
+    // A retained renderer can resume without an attach callback.
+    stopWatching ??= watchCanvasScale(terminal);
+    return () => {
+      stopWatching?.();
+      hideGpuRenderer(terminal, gpuCanvasDevicePixels(terminal));
+    };
   }, [gpuMode, terminalGpu, closeOnUnmount]);
 
   const ligatures = ligaturesEnabled(terminalLigatures, resolvedFontFamily);
@@ -2531,6 +2601,24 @@ export function TerminalView({
     // Only a change of focus moves the keyboard; showing the view is the effect above's.
   }, [takeFocus]);
 
+  const historyLabel = currentSnapshot
+    ? searchOpen && liveSearchQuery
+      ? (language === "zh-CN" ? "在完整历史中搜索" : "Search full history")
+      : (language === "zh-CN" ? "查看完整历史" : "View full history")
+    : (language === "zh-CN" ? "历史复制" : "Copy history");
+  const historyButton = currentSnapshot || historySource ? (
+    <button className="terminal-view__history-open" type="button" aria-label={historyLabel} title={historyLabel}
+      aria-expanded={historyOpen} onClick={() => {
+        const query = currentSnapshot && searchOpen ? liveSearchQuery ?? undefined : undefined;
+        if (query) setSearchOpen(false);
+        void openHistory(false, currentSnapshot ?? undefined, query);
+      }}>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M3 4v5h5M3 9a9 9 0 1 1 .6 7M12 7v5l3 2" />
+      </svg>
+      <span>{historyLabel}</span>
+    </button>
+  ) : null;
   const classes = [
     "terminal-view-shell",
     skinAppearance ? "terminal-view-shell--skin" : "",
@@ -2607,19 +2695,7 @@ export function TerminalView({
       ) : null}
       {pasteError ? <div className="terminal-view__paste-error" role="alert" onClick={() => setPasteError("")}>{pasteError}</div> : null}
       {notice ? <div className="terminal-view__notice" role="status">{notice}</div> : null}
-      {currentSnapshot || historySource ? (
-        <button className="terminal-view__history-open" type="button" onClick={() => {
-          const query = currentSnapshot && searchOpen ? liveSearchQuery ?? undefined : undefined;
-          if (query) setSearchOpen(false);
-          void openHistory(false, currentSnapshot ?? undefined, query);
-        }}>
-          {currentSnapshot
-            ? searchOpen && liveSearchQuery
-              ? (language === "zh-CN" ? "在完整历史中搜索" : "Search full history")
-              : (language === "zh-CN" ? "查看完整历史" : "View full history")
-            : (language === "zh-CN" ? "历史复制" : "Copy history")}
-        </button>
-      ) : null}
+      {historyButton && (historySlot ? createPortal(historyButton, historySlot) : historyButton)}
       {historyOpen && historyDragMode ? (
         <section ref={historyPanelRef} tabIndex={-1} className={`terminal-view__history terminal-view__history--selection${historyLoading ? " terminal-view__history--pending" : ""}`} role="region" aria-label={language === "zh-CN" ? "终端历史复制" : "Terminal history copy"} onKeyDown={(event) => {
           if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeHistory(); }

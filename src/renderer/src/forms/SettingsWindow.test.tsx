@@ -29,6 +29,24 @@ const base = (overrides: Partial<SettingsWindowProps> = {}): SettingsWindowProps
 const nav = () => screen.getByRole("navigation", { name: "设置页面" });
 
 describe("SettingsWindow", () => {
+  it("brings a deep-linked active page into the navigation viewport on open and page change", async () => {
+    const original = HTMLElement.prototype.scrollIntoView;
+    const scroll = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scroll;
+    try {
+      const hosts = { hosts: [], onSave: vi.fn(), onDelete: vi.fn(), onConnect: vi.fn(), onDisconnect: vi.fn() };
+      const props = base({ hosts, initialPage: "hosts" });
+      const view = render(<SettingsWindow {...props} />);
+      expect(scroll).toHaveBeenLastCalledWith({ block: "nearest" });
+      expect(scroll.mock.contexts.at(-1)).toBe(nav().querySelector('[aria-current="page"]'));
+      view.rerender(<SettingsWindow {...props} initialPage="appearance" />);
+      await waitFor(() => expect(scroll.mock.contexts.at(-1)).toBe(nav().querySelector('[aria-current="page"]')));
+      expect(scroll).toHaveBeenCalledTimes(2);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original;
+    }
+  });
+
   it.each([
     ["zh-CN", "moshi-hub-dev", "测试版 · moshi-hub-dev"],
     ["en", "moshi-hub-dev2", "Dev build · moshi-hub-dev2"],

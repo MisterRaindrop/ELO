@@ -887,13 +887,17 @@ export function CodeStatusFooter({
   onOpenEditorSettings,
   onOpenBlameCommit,
 }: CodeStatusFooterProps): React.JSX.Element {
+  const problems = language === "zh-CN" ? "问题" : "Problems";
+  const indexStatus = activeServer ? `LSP: ${activeServer.serverName}` : indexLabel;
+  const position = activeFileTab ? `Ln ${cursorPos.line}, Col ${cursorPos.col}` : hostName ?? "";
   return (
     <div className="monaco-code__footer">
       <div className="monaco-code__footer-left">
         <button
           type="button"
           className="monaco-code__index-status"
-          aria-label={language === "zh-CN" ? "问题" : "Problems"}
+          aria-label={problems}
+          title={problems}
           aria-expanded={problemsOpen}
           onClick={onToggleProblems}
         >
@@ -903,10 +907,10 @@ export function CodeStatusFooter({
         <button
           type="button"
           className="monaco-code__index-status"
-          title={t.codeSettingsMenu}
+          title={`${indexStatus} · ${t.codeSettingsMenu}`}
           onClick={onOpenEditorSettings}
         >
-          {activeServer ? "LSP: " + activeServer.serverName : indexLabel}
+          {indexStatus}
         </button>
         {currentBlame && activeFileTab ? (
           <button
@@ -934,9 +938,7 @@ export function CodeStatusFooter({
           </span>
         )}
       </div>
-      <span className="monaco-code__footer-pos">
-        {activeFileTab ? `Ln ${cursorPos.line}, Col ${cursorPos.col}` : hostName ?? ""}
-      </span>
+      <span className="monaco-code__footer-pos" title={position}>{position}</span>
     </div>
   );
 }

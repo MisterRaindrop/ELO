@@ -139,7 +139,8 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
         const paneHost = hostsById.get(session.hostId);
         const error = terminalErrors[session.id];
         const reconnectPaused = gone || (!!error && !isTransientTerminalError(error));
-        const paneDirectory = layout && sessionDirectory(session, terminalNotes, foundDirectories);
+        const paneName = sessionNames.get(session.id) ?? session.remoteSessionId;
+        const paneDirectory = sessionDirectory(session, terminalNotes, foundDirectories);
         const agent = sessionAgent(session);
         const canContinueInChat = Boolean(onContinueInChat && !gone && isKeptSession(session) && isStructuredChatAgentId(agent));
         return (
@@ -154,32 +155,40 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
             onMouseDownCapture={focusPane}
             onFocusCapture={focusPane}
           >
-            {layout ? (
-              <header className="pane-head pane-head--split">
-                <AgentGlyph agent={agent} />
-                <strong className="pane-head__name">{sessionNames.get(session.id) ?? session.remoteSessionId}</strong>
-                <span className="pane-head__host" title={paneHost ? `${paneHost.username}@${paneHost.address}` : undefined}>
-                  {paneHost && isLocalHost(paneHost, window.moshi?.localUser)
-                    ? <span role="img" aria-label={t.localHost}><HomeIcon size={11} /></span>
-                    : <span role="img" aria-label={t.remoteHost}><PlugIcon size={11} /></span>}
-                  {paneHost?.displayName ?? session.hostId}
-                </span>
+            <header className={layout ? "pane-head pane-head--split" : "terminal-workspace__tools"} title={paneName}>
+              <div className="pane-head__details">
+                {layout ? (
+                  <>
+                    <AgentGlyph agent={agent} />
+                    <strong className="pane-head__name" title={paneName}>{paneName}</strong>
+                    <span className="pane-head__host" title={paneHost ? `${paneHost.username}@${paneHost.address}` : undefined}>
+                      {paneHost && isLocalHost(paneHost, window.moshi?.localUser)
+                        ? <span role="img" aria-label={t.localHost}><HomeIcon size={11} /></span>
+                        : <span role="img" aria-label={t.remoteHost}><PlugIcon size={11} /></span>}
+                      <span>{paneHost?.displayName ?? session.hostId}</span>
+                    </span>
+                  </>
+                ) : null}
                 {paneDirectory ? <span className="pane-head__path" title={paneDirectory}>{paneDirectory}</span> : null}
-                <span className="pane-head__spacer" />
-                <div className="terminal-workspace__pane-actions">
-                  <small>{gone ? (language === "zh-CN" ? "已结束" : "Ended") : runtimeLabel(session, language, Boolean(connectionId))}</small>
-                  {canContinueInChat ? (
-                    <button
-                      type="button"
-                      title={language === "zh-CN" ? "在聊天里继续 (⇧⌘J)" : "Continue in chat (⇧⌘J)"}
-                      aria-label={language === "zh-CN" ? "在聊天里继续" : "Continue in chat"}
-                      disabled={switching}
-                      aria-busy={switching || undefined}
-                      onClick={() => void onContinueInChat?.(session)}
-                    >
-                      <ChatIcon size={14} />
-                    </button>
-                  ) : null}
+              </div>
+              {layout ? (
+                <small>{gone ? (language === "zh-CN" ? "已结束" : "Ended") : runtimeLabel(session, language, Boolean(connectionId))}</small>
+              ) : null}
+              <div className="terminal-workspace__pane-actions">
+                <span data-terminal-history-slot="" />
+                {layout && canContinueInChat ? (
+                  <button
+                    type="button"
+                    title={language === "zh-CN" ? "在聊天里继续 (⇧⌘J)" : "Continue in chat (⇧⌘J)"}
+                    aria-label={language === "zh-CN" ? "在聊天里继续" : "Continue in chat"}
+                    disabled={switching}
+                    aria-busy={switching || undefined}
+                    onClick={() => void onContinueInChat?.(session)}
+                  >
+                    <ChatIcon size={14} />
+                  </button>
+                ) : null}
+                {layout ? (
                   <button
                     type="button"
                     title={t.splitRight}
@@ -189,15 +198,17 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
                   >
                     <SplitIcon size={14} />
                   </button>
-                  <button
-                    type="button"
-                    title={t.splitDown}
-                    aria-label={language === "zh-CN" ? "向下分屏" : "Split down"}
-                    disabled={gone}
-                    onClick={() => void splitTerminalPane("horizontal", session.id)}
-                  >
-                    <SplitDownIcon size={14} />
-                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  title={t.splitDown}
+                  aria-label={language === "zh-CN" ? "向下分屏" : "Split down"}
+                  disabled={gone}
+                  onClick={() => void splitTerminalPane("horizontal", session.id)}
+                >
+                  <SplitDownIcon size={14} />
+                </button>
+                {layout ? (
                   <button
                     type="button"
                     title={t.closePane}
@@ -206,9 +217,9 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
                   >
                     <CloseIcon size={13} />
                   </button>
-                </div>
-              </header>
-            ) : null}
+                ) : null}
+              </div>
+            </header>
             {gone ? (
               <div className="terminal-error terminal-error--gone" role="status">
                 <span>{language === "zh-CN" ? "这个会话已不存在：它在别处被结束或移除了。下面是它最后的画面。" : "This session no longer exists: it was ended or removed elsewhere. Its last screen is below."}</span>

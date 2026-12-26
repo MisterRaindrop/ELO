@@ -34,6 +34,18 @@ function open(report: UsageStatsReport, language: "zh-CN" | "en" = "zh-CN") {
 }
 
 describe("设置 › 统计和使用情况", () => {
+  it("distinguishes a disconnected host with no scan from a cached scan", async () => {
+    const report = sampleReport();
+    report.sources[1].error = { code: "disconnected", at: Date.now() };
+    report.sources.push({ ...report.sources[1], key: "new", label: "new", lastScanAt: null, partial: false });
+    open(report);
+    const hosts = within(await screen.findByRole("region", { name: "主机" }));
+    expect(hosts.getByText("未连接，显示上次扫描的结果")).toBeVisible();
+    expect(hosts.getByText("未连接")).toBeVisible();
+    expect(hosts.getByText("还没扫描过")).toBeVisible();
+    expect(screen.queryByText(/数字里是它上次的结果/)).toBeNull();
+  });
+
   it("shows Moshi's counters, the overview, providers, hosts and recent sessions, and scans if the last scan is old", async () => {
     const { invoke } = open(sampleReport());
     expect(await screen.findByText("已启动 Agent")).toBeInTheDocument();

@@ -6,6 +6,7 @@
 
 .floating-chat {
   position: fixed;
+  container-type: size;
   z-index: 75;
   display: flex;
   flex-direction: column;
@@ -211,8 +212,13 @@
 
 .floating-chat__input {
   width: 100%;
+  field-sizing: content;
+  height: auto;
   min-height: 38px;
-  max-height: 132px;
+  /* Leave room for the transcript and controls even at the 270px window minimum. */
+  max-height: clamp(76px, 100cqh - 192px, 200px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0;
   border: 0;
   resize: none;
@@ -224,7 +230,7 @@
 }
 
 .floating-chat__input::placeholder {
-  color: var(--elo-muted);
+  color: var(--elo-secondary);
 }
 
 .floating-chat__input:focus {
@@ -244,6 +250,43 @@
   gap: 4px;
   min-width: 0;
   flex: 1 1 auto;
+}
+
+.floating-chat__status,
+.floating-chat__stop {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--elo-secondary);
+}
+
+.floating-chat__status .new-session__spinner {
+  width: 12px;
+  height: 12px;
+}
+
+.floating-chat__stop {
+  height: 28px;
+  padding-inline: 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--mac-danger-soft);
+  color: var(--mac-danger-text);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.floating-chat__stop:hover:not(:disabled) {
+  background: var(--mac-danger-fill);
+  color: white;
+}
+
+.floating-chat__stop:disabled { opacity: 0.65; cursor: default; }
+
+@container (max-width: 410px) {
+  .floating-chat__toolbar:has(.floating-chat__stop) .floating-chat__pickers { display: none; }
 }
 
 .floating-chat__send {

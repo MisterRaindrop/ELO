@@ -2,6 +2,16 @@
 // Theme palettes adapted from src/shared/terminal-themes (popular-dark-core.ts, popular-light.ts, terminal-color-overrides.ts).
 import type { ITheme } from "@xterm/xterm";
 import type { ColorScheme } from "../display-settings";
+import { contrast, readableAccent } from "../skins/skin-art";
+
+/** Keep the terminal's ANSI palette intact. HTML previews lack xterm's contrast adjustment. */
+export function terminalPreviewColor(color: string, background: string): string {
+  const hex = /^#[0-9a-f]{6}$/iu;
+  if (!hex.test(color) || !hex.test(background)) return color;
+  const light = contrast("#000000", background) >= contrast("#ffffff", background);
+  const adjusted = readableAccent(color, background, light);
+  return contrast(adjusted, background) >= 4.5 ? adjusted : light ? "#000000" : "#ffffff";
+}
 
 export const terminalThemeIds = [
   "follow-window",

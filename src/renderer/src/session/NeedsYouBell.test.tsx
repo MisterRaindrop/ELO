@@ -8,7 +8,7 @@ import { botItemChannels } from "../../../shared/bot-items";
 import type { HostSnapshot, SessionRecord } from "../../../shared/contracts";
 import type { NeedsYouRow } from "../../../shared/needs-you";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
-import { useBotNeedsYou } from "./NeedsYouBell";
+import { NeedsYouHoverCard, useBotNeedsYou } from "./NeedsYouBell";
 import { SessionHub } from "./SessionHub";
 
 const waiting: SessionRecord = { id: "s-ci", provider: "tmux", hostId: "h1", remoteSessionId: "ci", tmuxPane: "ci", displayName: "ci", cwd: "/work/ci", runtimeState: "waiting", attentionType: "question" };
@@ -49,6 +49,17 @@ afterEach(() => {
 });
 
 describe("the bell's Needs you, in the activity view", () => {
+  it("separates completion notifications and other updates from real questions", () => {
+    const done = { ...row({ key: "done", kind: "session", title: "pwd", detail: "已完成" }), status: "done" as const };
+    const { container, rerender } = render(<div><NeedsYouHoverCard entries={[done]} language="zh-CN" /></div>);
+    fireEvent.mouseEnter(container.firstElementChild!);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("1 项已完成");
+    expect(screen.getByRole("tooltip")).not.toHaveTextContent(/问题|\?|等你处理/);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("✓");
+    rerender(<div><NeedsYouHoverCard entries={[done, row({}), { ...row({ key: "bell" }), status: "idle" }]} language="en" /></div>);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("1 question · 1 completed · 1 update");
+  });
+
   it("opens running chats normally and focuses prompts for waiting chats", () => {
     const onSelect = vi.fn();
     const onOpenPrompt = vi.fn();

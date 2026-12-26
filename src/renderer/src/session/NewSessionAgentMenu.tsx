@@ -6,12 +6,13 @@
 // After src/renderer/src/components/agent/AgentLaunchPicker.tsx, AgentLaunchSetupPanel.tsx (an
 // agent's models, then its effort) and AgentLaunchInstallPrompt.tsx (an agent the host lacks says so
 // and offers its install), drawn with this page's own menu rows instead of Orca's command palette.
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { BrainModelOption } from "../../../shared/bot-contracts";
 import { isBuiltinAgent, terminalAgent, terminalAgents, type TerminalAgentId } from "../../../shared/agent-catalog";
 import { isAgentModelId, type AgentDetection, type AgentLaunchDefaults } from "../../../shared/agent-launch-defaults";
 import type { CustomAgentDto } from "../../../shared/custom-agents";
 import type { NewSessionAgent, NewSessionEffort } from "../../../shared/contracts";
+import { ChevronIcon } from "../shell/icons";
 import { AgentMark, MenuItem } from "./new-session-menu";
 import type { NewSessionCopy } from "./NewSessionPage";
 
@@ -72,6 +73,7 @@ export function NewSessionAgentMenu({
   const [typed, setTyped] = useState("");
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
+  const modelGroup = useRef<HTMLDivElement>(null);
   const known = detection?.result && !detection.result.error ? new Set(detection.result.installed) : undefined;
   const available = known ?? catalogProviders;
   const others = terminalAgents.filter((entry) => !isBuiltinAgent(entry.id) && launchDefaults?.agents[entry.id]?.enabled !== false);
@@ -110,6 +112,7 @@ export function NewSessionAgentMenu({
 
   const spec = terminalAgent(agent);
   const builtin = isBuiltinAgent(agent);
+  const hasModels = spec && (builtin || spec.modelFlag || builtinModels.length > 0);
   const modelChoices = new Map<string, { label: string; sub?: string }>();
   for (const { id, label } of builtinModels) modelChoices.set(id, { label });
   for (const { id, label } of spec?.models ?? []) {
@@ -122,7 +125,7 @@ export function NewSessionAgentMenu({
     setTyped("");
   };
 
-  return (
+  const catalog = (
     <>
       <div className="new-session__menu-heading new-session__menu-heading--row">
         <span>{t.launch}</span>
@@ -132,20 +135,22 @@ export function NewSessionAgentMenu({
         <MenuItem
           key={value}
           checked={agent === value}
+          icon={<AgentMark agent={value} />}
           // Still offered when the check missed it: the user's own shell may find it where the check did not.
           sub={known && !known.has(value) ? t.notInstalledSub(value) : value === "claude" ? t.claudeSub : t.codexSub}
           onSelect={() => onAgent(value)}
         >
-          <AgentMark agent={value} />{value === "claude" ? "Claude" : "Codex"}
+          <strong>{value === "claude" ? "Claude" : "Codex"}</strong>
         </MenuItem>
       ))}
       {installed.map((entry) => (
-        <MenuItem key={entry.id} checked={agent === entry.id} sub={known && !known.has(entry.id) ? t.notInstalledSub(entry.launch[0]) : t.agentSub(entry.launch.join(" "))} onSelect={() => onAgent(entry.id)}>
-          <AgentMark agent={entry.id} />{entry.label}
+        <MenuItem key={entry.id} checked={agent === entry.id} icon={<AgentMark agent={entry.id} />}
+          sub={known && !known.has(entry.id) ? t.notInstalledSub(entry.launch[0]) : t.agentSub(entry.launch.join(" "))} onSelect={() => onAgent(entry.id)}>
+          <strong>{entry.label}</strong>
         </MenuItem>
       ))}
-      <MenuItem checked={agent === "shell"} sub={t.shellSub} onSelect={() => onAgent("shell")}>
-        <AgentMark agent="shell" />{t.shell}
+      <MenuItem checked={agent === "shell"} icon={<AgentMark agent="shell" />} sub={t.shellSub} onSelect={() => onAgent("shell")}>
+        {t.shell}
       </MenuItem>
       {detection?.loading ? <div className="new-session__menu-note">{t.checkingAgents(hostName)}</div> : null}
       {detection?.result?.error ? <div className="new-session__menu-note new-session__menu-note--error">{detection.result.error}</div> : null}
@@ -191,8 +196,8 @@ export function NewSessionAgentMenu({
           })}
         </>
       ) : null}
-      {spec && (builtin || spec.modelFlag || builtinModels.length > 0) ? (
-        <>
+      {hasModels ? (
+        <div ref={modelGroup} role="group" aria-label={t.model}>
           <hr />
           <div className="new-session__menu-heading"><AgentMark agent={spec.id} /> {t.model}</div>
           <MenuItem checked={!model} sub={t.defaultModelSub} onSelect={() => onModel("")}>{t.defaultModel}</MenuItem>
@@ -211,12 +216,30 @@ export function NewSessionAgentMenu({
               />
             </form>
           ) : null}
-        </>
+        </div>
       ) : null}
+    </>
+  );
+
+  const currentModel = model ? modelChoices.get(model)?.label ?? model : t.defaultModel;
+  return (
+    <>
+      <div className="new-session__agent-list">{catalog}</div>
       {spec && efforts.length > 1 ? (
-        <>
-          <hr />
-          <div className="new-session__menu-heading">{t.effort}</div>
+        <div className="new-session__thinking">
+          <div className="new-session__thinking-head">
+            <strong>{t.effort}</strong>
+            {hasModels ? (
+              <button type="button" className="new-session__link-button" title={currentModel}
+                aria-label={`${t.model} · ${currentModel}`} onClick={() => {
+                  const selected = modelGroup.current?.querySelector<HTMLElement>('[aria-checked="true"]');
+                  selected?.focus({ preventScroll: true });
+                  selected?.scrollIntoView?.({ block: "center" });
+                }}>
+                <span>{currentModel}</span><ChevronIcon size={12} />
+              </button>
+            ) : null}
+          </div>
           <div className="new-session__efforts" role="group" aria-label={t.effort}>
             {efforts.map((value) => (
               <button
@@ -231,7 +254,7 @@ export function NewSessionAgentMenu({
               </button>
             ))}
           </div>
-        </>
+        </div>
       ) : null}
     </>
   );

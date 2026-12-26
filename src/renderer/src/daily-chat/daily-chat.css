@@ -407,6 +407,10 @@
 }
 
 .daily-chat-draft__composer {
+  --chat-canvas: var(--elo-menu, var(--mac-menu));
+  --chat-text: var(--elo-fg, var(--mac-text));
+  --chat-hover: var(--elo-hover, var(--mac-hover));
+  --chat-border: var(--elo-border, var(--mac-separator));
   position: relative;
   anchor-name: --daily-chat-composer;
 }
@@ -497,6 +501,30 @@
   justify-content: flex-end;
   gap: 4px;
   margin: 18px -8px 0 -6px;
+}
+
+.daily-chat-draft__toolbar .chat-composer__add { margin-inline-end: auto; }
+
+.daily-chat-draft__toolbar .bot-symbol {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.daily-chat-draft__toolbar .chat-composer__attachments {
+  border-radius: 16px;
+  box-shadow: var(--elo-popover-shadow, var(--mac-shadow-popover));
+  backdrop-filter: blur(22px);
+  font-size: 13px;
+}
+
+.daily-chat-draft__composer .chat-composer__snapshots {
+  max-height: 24vh;
+  overflow: auto;
+  margin-bottom: 10px;
 }
 
 .daily-chat-draft__composer > .daily-chat__error {
@@ -612,7 +640,7 @@
 .daily-chat .chat-composer__bar button:focus-visible { outline: none; }
 
 /* The dock's attach button is the Work card's icon button: a 32px circle, quiet until hovered. */
-.daily-chat .chat-composer__bar .chat-control-attach {
+.daily-chat :is(.chat-composer__bar, .daily-chat-draft__toolbar) .chat-control-attach {
   width: 32px;
   height: 32px;
   border-radius: 999px;
@@ -714,6 +742,18 @@
   opacity: 0.65;
   text-align: end;
   white-space: nowrap;
+}
+
+:root:not([data-theme="light"]) .daily-chat-draft :is(.daily-chat-draft__shortcut, .daily-chat-draft__meta, .new-session__option),
+:root:not([data-theme="light"]) .daily-chat-draft .new-session__composer.daily-chat-draft__composer > textarea::placeholder,
+:root:not([data-theme="light"]) .daily-chat-model-picker__filter input::placeholder {
+  color: var(--elo-secondary, var(--mac-secondary));
+  opacity: 1;
+}
+
+:root:not([data-theme="light"]) .daily-chat .chat-composer > textarea::placeholder {
+  color: color-mix(in srgb, var(--chat-text) 68%, var(--chat-canvas));
+  opacity: 1;
 }
 
 .daily-chat-button {
@@ -873,6 +913,30 @@
   width: min(360px, 100cqw);
   flex-direction: column;
   overflow: hidden;
+}
+
+/* Use all of the chosen side on short screens, keeping the search header above the list. */
+.daily-chat-popover .new-session__menu.daily-chat-popover__panel--models[data-view] {
+  max-width: calc(100vw - 16px);
+  max-height: min(440px, calc(var(--daily-chat-model-picker-available-height, 100dvh) - 8px));
+}
+
+.daily-chat-model-picker__caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.daily-chat-model-picker__caption > button[type="button"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 6px;
+  color: var(--mac-accent-text);
+  cursor: pointer;
 }
 
 .daily-chat-popover__panel--permission { width: min(320px, 100cqw); }

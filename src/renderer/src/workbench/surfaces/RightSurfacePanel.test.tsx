@@ -350,8 +350,8 @@ it.each([
     render(<><RightSurfacePanel {...props} language={language} intent={{ nonce: 1, kind: "browser", url: "https://example.com" }} /><HoverTooltip /></>);
   });
   for (const name of labels) expect(screen.getByRole("button", { name })).toHaveAttribute("title", name);
-  expect(within(screen.getByRole("tab")).getByRole("button", { name: "Close" })).toHaveAttribute("title", close);
-  expect(screen.getByRole("button", { name: "Open a surface" })).toHaveAttribute("data-tooltip", newTab);
+  expect(within(screen.getByRole("tab")).getByRole("button", { name: language === "zh-CN" ? "关闭" : "Close" })).toHaveAttribute("title", close);
+  expect(screen.getByRole("button", { name: language === "zh-CN" ? "打开工作台视图" : "Open a surface" })).toHaveAttribute("data-tooltip", newTab);
   const back = screen.getByRole("button", { name: labels[0] });
   expect(back).toBeDisabled();
   vi.useFakeTimers();
@@ -577,4 +577,52 @@ it("opens DevicePanel as a workbench surface tab from the launcher and via inten
   expect(await screen.findByText("iPhone 17 Pro")).toBeInTheDocument();
   expect(invoke).toHaveBeenCalledWith("devices:list", {});
   expect(invoke).toHaveBeenCalledWith("devices:agent-control-get", {});
+});
+
+it("shows one localized launcher and opens the local workspace without requiring Enter", async () => {
+  mockCodePopout();
+  const browse = vi.fn();
+  const view = render(<RightSurfacePanel {...props} isLocalHost workspacePath="/repo" onBrowseDirectory={browse} />);
+  expect(screen.queryByRole("button", { name: "Open a surface" })).toBeNull();
+  view.rerender(<RightSurfacePanel {...props} language="zh-CN" isLocalHost workspacePath="/repo" onBrowseDirectory={browse} />);
+  expect(screen.queryByText("Open a surface")).toBeNull();
+  expect(screen.getByText("打开工作台视图")).toBeVisible();
+  expect(screen.getByRole("tab", { name: "工作台" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: /^Files / }));
+  expect(browse).toHaveBeenCalledExactlyOnceWith("/repo");
+  expect(screen.getByRole("textbox", { name: "本机目录" })).toHaveValue("/repo");
+  fireEvent.click(screen.getByRole("button", { name: "打开工作台视图" }));
+  expect(screen.queryByRole("button", { name: "打开工作台视图" })).toBeNull();
+  expect(screen.getAllByText("打开工作台视图")).toHaveLength(1);
+  await act(async () => {});
+});
+
+it.each(["right", "left"] as const)("clamps the %s dock to the actual workbench and restores its desired width", async (dockMode) => {
+  mockCodePopout();
+  let available = 560;
+  const observers = new Map<Element, () => void>();
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(private readonly callback: () => void) {}
+    observe(element: Element) { observers.set(element, this.callback); }
+    disconnect() {}
+  });
+  const view = render(<div className="workspace__workbench" />);
+  const workbench = view.container.firstElementChild!;
+  vi.spyOn(workbench, "getBoundingClientRect").mockImplementation(() => new DOMRect(260, 46, available, 574));
+  view.rerender(<div className="workspace__workbench"><RightSurfacePanel {...props} dockMode={dockMode} /></div>);
+  const panel = screen.getByRole("complementary");
+  const separator = screen.getByRole("separator");
+  expect(panel.style.width).toBe("300px");
+  expect(separator).toHaveAttribute("aria-valuemax", "300");
+  pointer(separator, "pointerdown", 320);
+  pointer(separator, "pointermove", dockMode === "right" ? 0 : 800);
+  pointer(separator, "pointerup", 320);
+  expect(separator).toHaveAttribute("aria-valuenow", "300");
+  available = 800;
+  act(() => observers.get(workbench)!());
+  expect(panel.style.width).toBe("520px");
+  available = 1240;
+  act(() => observers.get(workbench)!());
+  expect(panel.style.width).toBe("560px");
+  await act(async () => {});
 });

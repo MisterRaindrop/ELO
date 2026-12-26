@@ -73,12 +73,12 @@ describe("设置 › SSH 主机", () => {
   it("lists each saved host with its status, target, keeper, transport, sessions and hook warnings", async () => {
     const { invoke } = setup();
     expect(screen.getByRole("heading", { level: 1, name: "SSH 主机" })).toBeInTheDocument();
-    expect(within(row("host-a")).getByText("dev@host-a.lab.example:22 · id_ed25519")).toBeInTheDocument();
+    expect(row("host-a")).toHaveTextContent("dev@host-a.lab.example:22 · id_ed25519");
     expect(within(row("host-a")).getByText("新会话：tmux")).toBeInTheDocument();
     expect(within(row("host-a")).getByText("mosh")).toBeInTheDocument();
     expect(within(row("host-a")).getByText("tmux 2")).toBeInTheDocument();
     expect(within(row("本机")).getByText("新会话：后台进程")).toBeInTheDocument();
-    expect(within(row("本机")).getByText("me@localhost:22")).toBeInTheDocument();
+    expect(row("本机")).toHaveTextContent("me@localhost:22");
     // Hook state is asked only of connected hosts.
     expect(await within(row("host-a")).findByText("Codex 钩子未装")).toBeInTheDocument();
     expect(invoke).toHaveBeenCalledWith(hookChannels.status, "lab");

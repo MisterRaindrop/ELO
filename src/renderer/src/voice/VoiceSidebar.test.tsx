@@ -236,7 +236,7 @@ describe("VoiceSidebar companion controls", () => {
     const { container } = view({ companion: true, approvalControl: { mode: "approve-each", onChange }, onOpenVoiceSettings });
     await screen.findByRole("button", { name: "继续语音通话" });
     const card = container.querySelector<HTMLElement>(".local-voice-composer--card")!;
-    expect(card.querySelector(".local-voice-composer__input-row input")).toHaveAttribute("placeholder", "输入消息，或开始语音通话…");
+    expect(card.querySelector(".local-voice-composer__input-row textarea")).toHaveAttribute("placeholder", "输入消息，或开始语音通话…");
     const footer = card.querySelector<HTMLElement>(".local-voice-composer__footer")!;
     expect(footer.querySelector(".local-voice-composer__actions")).toContainElement(screen.getByRole("button", { name: "切换输入方式" }));
     expect(within(footer).getAllByRole("combobox")).toEqual([select("跨会话权限模式"), select("语音引擎")]);
@@ -260,10 +260,160 @@ describe("VoiceSidebar companion controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "在插件中配置 →" }));
     expect(onOpenVoiceSettings).toHaveBeenCalledExactlyOnceWith();
     fireEvent.click(screen.getByRole("button", { name: "保存设置" }));
-    expect(saved()).toMatchObject({ voiceEngine: "local", backend: "codex", realtimeFrontend: "gemini-live" });
+    expect(saved()).toMatchObject({ voiceEngine: "local", backend: "ollama", realtimeFrontend: "gemini-live" });
     expect(invoke).not.toHaveBeenCalledWith(voiceChannels.config, expect.anything());
     expect(invoke).not.toHaveBeenCalledWith(voiceChannels.codexModels, expect.anything());
     expect(invoke).not.toHaveBeenCalledWith(voiceChannels.localSpeakerStatus);
+  });
+
+  it("sends disconnected Gemini text through its own session including retry and never opens audio", async () => {
+    localStorage.setItem(key, JSON.stringify({ realtimeFrontend: "gemini-live", backend: "codex", voiceEngine: "subscription" }));
+    const ipc = discussionIpc();
+    const fallback = invoke.getMockImplementation() as (channel: string, payload?: unknown) => Promise<unknown>;
+    let emit!: (event: GeminiLiveEvent & { sessionId: string }) => void;
+    const off = vi.fn();
+    window.moshi.onGeminiLiveEvent = (listener) => { emit = listener; return off; };
+    let attempt = 0;
+    invoke.mockImplementation(async (channel, payload) => {
+      if (channel === voiceGeminiChannels.start) {
+        const sessionId = String(++attempt);
+        if (attempt === 1) emit({ sessionId, type: "error", code: "missing-key", message: "尚未配置 Gemini API 密钥。" });
+        else emit({ sessionId, type: "started", model: "gemini-4-live", turnEpoch: 0, resumed: false });
+        return { sessionId };
+      }
+      if (channel === voiceGeminiChannels.sendText) {
+        emit({ sessionId: "other", type: "transcript", role: "assistant", text: "wrong", turnEpoch: 0, finished: true });
+        emit({ sessionId: "2", type: "transcript", role: "assistant", text: "Gemini ", turnEpoch: 0 });
+        emit({ sessionId: "2", type: "usage", usage: {
+          sentAudioBytes: 0, receivedAudioBytes: 0, elapsedMs: 100, droppedInputFrames: 0, tokens: { responseTokenCount: 5 },
+        } });
+        emit({ sessionId: "2", type: "transcript", role: "assistant", text: "answer", turnEpoch: 0 });
+        return;
+      }
+      return fallback(channel, payload);
+    });
+    view({ companion: true });
+    await screen.findByRole("button", { name: "继续语音通话" });
+    typeDraft("first");
+    expect(screen.getByText(/文字发送至 Gemini Live/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "发送文字" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("尚未配置 Gemini API 密钥");
+    fireEvent.click(screen.getByRole("button", { name: "编辑排队消息 1" }));
+    typeDraft("新草稿");
+    fireEvent.change(screen.getByRole("textbox", { name: "编辑排队消息 1" }), { target: { value: "revised" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await screen.findByText("Gemini answer", {}, { timeout: 2500 });
+    expect(invoke).toHaveBeenCalledWith(voiceGeminiChannels.sendText, { sessionId: "2", text: "revised" });
+    expect(invoke).toHaveBeenCalledWith(voiceGeminiChannels.stop, { sessionId: "2" });
+    expect(off).toHaveBeenCalledTimes(2);
+    expect(geminiAudioClients).toHaveLength(0);
+    expect(invoke.mock.calls.filter(([channel]) => channel === voiceChannels.save).every(([, payload]) => !payload.queue.length)).toBe(true);
+    expect(ipc.stored.get(work.id)?.messages.at(-1)).toMatchObject({ text: "Gemini answer", modelLabel: "Gemini Live" });
+    expect(screen.getByRole("textbox", { name: "输入文字参与讨论" })).toHaveValue("新草稿");
+    expect(invoke.mock.calls.map(([channel]) => channel)).not.toContain(voiceChannels.chat);
+    expect(invoke.mock.calls.map(([channel]) => channel)).not.toContain(voiceChannels.localAgentText);
+  });
+
+  it("stops a pending text-only Gemini session and recovers the long unsent draft on unmount", async () => {
+    const ipc = discussionIpc();
+    const fallback = invoke.getMockImplementation() as (channel: string, payload?: unknown) => Promise<unknown>;
+    const off = vi.fn();
+    window.moshi.onGeminiLiveEvent = () => off;
+    invoke.mockImplementation(async (channel, payload) =>
+      channel === voiceGeminiChannels.start ? { sessionId: "pending" } : fallback(channel, payload));
+    const { unmount } = view({ companion: true });
+    await screen.findByRole("button", { name: "继续语音通话" });
+    const unsent = "长消息".repeat(100) + "\nlast line";
+    typeDraft(unsent);
+    fireEvent.click(screen.getByRole("button", { name: "发送文字" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(voiceGeminiChannels.start, { discussionId: work.id }));
+    typeDraft("another draft");
+    unmount();
+    await waitFor(() => expect(ipc.stored.get(work.id)?.draft).toBe(unsent + "\n\nanother draft"));
+    expect(off).toHaveBeenCalledOnce();
+    expect(invoke).toHaveBeenCalledWith(voiceGeminiChannels.stop, { sessionId: "pending" });
+    expect(invoke.mock.calls.map(([channel]) => channel)).not.toContain(voiceChannels.chat);
+  });
+
+  it("keeps a failed Gemini turn with its original route and removes just its error", async () => {
+    view({ companion: true });
+    await screen.findByRole("button", { name: "继续语音通话" });
+    typeDraft("first");
+    fireEvent.click(screen.getByRole("button", { name: "发送文字" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Gemini Live");
+    change("语音引擎", "subscription");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Gemini Live");
+    fireEvent.click(screen.getByRole("button", { name: "撤销排队消息 1" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(invoke.mock.calls.map(([channel]) => channel)).not.toContain(voiceChannels.chat);
+  });
+
+  it("does not use the subscription for disconnected OpenAI API messages", async () => {
+    localStorage.setItem(key, JSON.stringify({ realtimeFrontend: "openai-api", backend: "codex" }));
+    view({ companion: true });
+    await screen.findByRole("button", { name: "继续语音通话" });
+    typeDraft("OpenAI question");
+    fireEvent.click(screen.getByRole("button", { name: "发送文字" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(voiceChannels.chat, expect.objectContaining({ provider: "api" })));
+    expect(invoke).not.toHaveBeenCalledWith(voiceChannels.chat, expect.objectContaining({ provider: "subscription" }));
+  });
+
+  it("retains multiline text, sends one complete turn beyond the shared queue limit, and explains overflow", async () => {
+    const ipc = discussionIpc();
+    view();
+    await ready(false);
+    const draft = screen.getByRole("textbox", { name: "输入文字参与讨论" });
+    const text = "前文".repeat(130) + "\nTRACK-C";
+    typeDraft(text);
+    expect(draft).toHaveValue(text);
+    expect(screen.getByText(`${text.length}/4000`)).toBeVisible();
+    fireEvent.keyDown(draft, { key: "Enter", shiftKey: true });
+    fireEvent.keyDown(draft, { key: "Enter", isComposing: true });
+    expect(invoke.mock.calls.filter(([channel]) => channel === voiceChannels.localAgentText)).toHaveLength(0);
+    fireEvent.keyDown(draft, { key: "Enter" });
+    await screen.findByText("本地回答");
+    const turns = invoke.mock.calls.filter(([channel]) => channel === voiceChannels.localAgentText);
+    expect(turns).toHaveLength(1);
+    expect(turns[0][1].messages.at(-1).text).toBe(text);
+    expect(ipc.stored.get(work.id)?.messages.at(-2)?.text).toBe(text);
+    typeDraft("x".repeat(4001));
+    expect(draft).toHaveValue("x".repeat(4001));
+    expect(screen.getByText(/消息过长/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "发送文字" })).toBeDisabled();
+  });
+
+  it("gates every Codex catalog request on freshly confirmed sign-in", async () => {
+    const fallback = invoke.getMockImplementation() as (channel: string, payload?: unknown) => Promise<unknown>;
+    let signedIn = false;
+    invoke.mockImplementation(async (channel, payload) => {
+      if (channel === voiceChannels.config && !signedIn) return { subscription: { signedIn: false } };
+      return fallback(channel, payload);
+    });
+    localStorage.setItem(key, JSON.stringify({ voiceEngine: "subscription" }));
+    view({ companion: true });
+    await screen.findByRole("button", { name: "继续语音通话" });
+    change("语音引擎", "gemini-live");
+    change("语音引擎", "subscription");
+    toggleSettings();
+    await screen.findByText("尚未登录 ChatGPT");
+    fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+    await screen.findByText("尚未登录 ChatGPT");
+    expect(screen.getByRole("button", { name: "刷新模型列表" })).toBeDisabled();
+    toggleSettings();
+    toggleSettings();
+    await screen.findByText("尚未登录 ChatGPT");
+    expect(invoke.mock.calls.map(([channel]) => channel)).not.toContain(voiceChannels.codexModels);
+    signedIn = true;
+    fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+    await screen.findByRole("option", { name: "GPT-6 Luna · gpt-6-luna" });
+    expect(invoke.mock.calls.filter(([channel]) => channel === voiceChannels.codexModels)).toHaveLength(1);
+    signedIn = false;
+    toggleSettings();
+    toggleSettings();
+    await screen.findByText("尚未登录 ChatGPT");
+    expect(invoke.mock.calls.filter(([channel]) => channel === voiceChannels.codexModels)).toHaveLength(1);
   });
 
   it("loads Codex models in live view and immediately saves, publishes and uses the quick selections", async () => {
@@ -1290,7 +1440,7 @@ describe("VoiceSidebar", () => {
     expect(screen.getByRole("textbox", { name: "输入文字参与讨论" })).toBeTruthy();
   });
 
-  it("deletes an older history item with one click while keeping the current call", async () => {
+  it("confirms deletion of an older history item while keeping the current call", async () => {
     const older = { ...structuredClone(work), id: "older", title: "旧讨论", updatedAt: "2026-09-27T00:00:00.000Z" };
     const baseInvoke = invoke.getMockImplementation() as (channel: string, payload?: unknown) => Promise<unknown>;
     invoke.mockImplementation((channel: string, payload?: any) => channel === voiceChannels.list
@@ -1301,6 +1451,10 @@ describe("VoiceSidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "历史讨论" }));
     expect(screen.getByRole("button", { name: "删除讨论：实现本地语音" }).hasAttribute("disabled")).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "删除讨论：旧讨论" }));
+    expect(invoke).not.toHaveBeenCalledWith(voiceChannels.delete, expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除讨论：旧讨论" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(voiceChannels.delete, { id: "older" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "删除讨论：旧讨论" })).toBeNull());
     expect(screen.getByRole("button", { name: "删除讨论：实现本地语音" })).toBeTruthy();
@@ -1369,6 +1523,8 @@ describe("VoiceSidebar", () => {
     await screen.findByRole("button", { name: "继续语音通话" });
     fireEvent.click(screen.getByRole("button", { name: "历史讨论" }));
     fireEvent.click(screen.getByRole("button", { name: "删除讨论：实现本地语音" }));
+    expect(invoke).not.toHaveBeenCalledWith(voiceChannels.delete, expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(voiceChannels.delete, { id: "work" }));
     await screen.findByText("还没有历史讨论。");
     fireEvent.click(screen.getByRole("button", { name: "历史讨论" }));

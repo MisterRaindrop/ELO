@@ -27,6 +27,7 @@ const copy = {
     lastChecked: "上次检查",
     neverChecked: "尚未检查",
     checkNow: "检查更新",
+    retry: "重试",
     checking: "正在检查…",
     downloadNow: "立即下载",
     pause: "暂停",
@@ -86,6 +87,7 @@ const copy = {
     lastChecked: "Last checked",
     neverChecked: "Never",
     checkNow: "Check for updates",
+    retry: "Retry",
     checking: "Checking…",
     downloadNow: "Download",
     pause: "Pause",
@@ -273,7 +275,7 @@ export function UpdateSettingsPanel({
               </button>
             ) : (
               <button type="button" className="settings-button settings-button--primary" disabled={!enabled || busy} onClick={onCheck}>
-                {phase === "checking" && busy ? t.checking : t.checkNow}
+                {phase === "checking" && busy ? t.checking : phase === "error" ? t.retry : t.checkNow}
               </button>
             )}
           </div>

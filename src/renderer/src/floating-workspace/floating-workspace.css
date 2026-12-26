@@ -39,7 +39,8 @@
 }
 .floating-workspace button:hover, .floating-workspace__menu button:hover { background: var(--floating-hover); }
 .floating-workspace button:disabled, .floating-workspace__menu button:disabled { opacity: .4; cursor: default; }
-.floating-workspace button:focus-visible, .floating-workspace-toggle:focus-visible, .floating-workspace__menu .agent-glyph, .floating-workspace__controls .agent-glyph { width: 14px; height: 14px; border-radius: 3px; }
+.floating-workspace button:focus-visible, [data-floating-toggle]:focus-visible { outline: 2px solid var(--mac-accent-strong); outline-offset: -2px; }
+.floating-workspace__menu .agent-glyph, .floating-workspace__controls .agent-glyph { width: 14px; height: 14px; border-radius: 3px; }
 .floating-workspace__menu button:not(:has(svg)) { display: flex; }
 .floating-workspace__menu button:focus-visible, .floating-workspace__dialog button:focus-visible { outline: 2px solid var(--mac-accent-strong); outline-offset: -2px; }
 .floating-workspace input, .floating-workspace textarea, .floating-workspace__dialog input:not([type="checkbox"]), .floating-workspace__dialog select {
@@ -91,6 +92,23 @@
 .floating-workspace-toggle .floating-icon { width: 16px; height: 16px; }
 .floating-workspace-toggle:hover { background: var(--mac-control-hover); }
 .floating-workspace-toggle:active { cursor: grabbing; }
+.floating-workspace-toggle--board {
+  display: grid;
+  order: -1;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-secondary);
+  background: transparent;
+  -webkit-app-region: no-drag;
+}
+.floating-workspace-toggle--board:is(:hover, :focus-visible, [aria-expanded=true]) {
+  background: var(--mac-hover);
+  color: var(--mac-text);
+}
 .floating-workspace-toggle--status { display: flex; gap: 5px; align-items: center; }
 .floating-workspace__backdrop { position: fixed; z-index: 160; inset: 0; background: #0005; display: grid; place-items: center; -webkit-app-region: no-drag; }
 .floating-workspace__dialog { width: min(520px, 90vw); max-height: 80vh; overflow: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; color: var(--mac-text, #e1e5eb); background: var(--mac-window, #202329); border: 1px solid var(--mac-separator-strong, #666); border-radius: 12px; box-shadow: 0 12px 50px #0006; }

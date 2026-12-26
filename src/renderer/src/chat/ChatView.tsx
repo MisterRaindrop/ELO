@@ -1610,7 +1610,7 @@ function PromptCard({ prompt, t, onAnswer, onOpenTerminal }: {
   );
 }
 
-function ComposerTools({
+export function ComposerTools({
   language, disabled, onAttach, onCaptured, client, invoke, dictationAdapter, onTranscript, onError,
   contextUsage, accountQuota, onOpenQuota,
 }: {
@@ -1688,6 +1688,7 @@ function ComposerTools({
           <button
             type="button"
             className="chat-control-menu__item"
+            title={language === "zh-CN" ? "也可直接粘贴图片" : "You can also paste images"}
             disabled={disabled}
             onClick={() => {
               setOpen(false);

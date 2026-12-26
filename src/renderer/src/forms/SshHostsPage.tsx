@@ -515,7 +515,7 @@ export function SshHostsPage({ language, data, view, onView, invoke = bridgeInvo
               <div className="settings-list__main">
                 <div className="settings-list__title">
                   <button type="button" className="settings-list__name" onClick={(event) => { event.stopPropagation(); onView({ kind: "edit", hostId: host.id }); }}>{host.displayName}</button>
-                  <span className="settings-list__meta">{host.username}@{host.address}:{host.sshPort}{key ? ` · ${key}` : ""}</span>
+                  <span className="settings-list__meta">{host.username}@{host.address}<span className="ssh-hosts__port">:{host.sshPort}</span>{key ? ` · ${key}` : ""}</span>
                 </div>
                 <div className="settings-list__chips">
                   <span className={`settings-chip${keeper === "daemon" ? " settings-chip--blue" : ""}`} title={t.keeperHint}>{t.newSessions(keeper === "daemon" ? t.keeperDaemon : "tmux")}</span>

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ipcChannels, type HostSnapshot, type SessionRecord, type SidebarProjectsState } from "../../../shared/contracts";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import { worktreeCleanupChannels, type WorktreeCleanupCandidate } from "../../../shared/worktree-cleanup";
-import { worktreeChannels, type WorktreeEntry, type WorktreeOverview } from "../../../shared/worktrees";
+import { DEFAULT_WORKSPACE_STATUSES, MAX_WORKSPACE_STATUSES, worktreeChannels, type WorktreeEntry, type WorktreeOverview } from "../../../shared/worktrees";
 import { projectKey } from "../session/projects";
 import { worktreeKey } from "../session/worktree-groups";
 import { endSidebarWorktreeDrag, startSidebarWorktreeDrag, WORKTREE_DRAG_MIME } from "./sidebar-drag-bridge";
@@ -158,7 +158,8 @@ describe("WorkspaceBoard", () => {
 
     const { rerender } = render(renderBoard());
 
-    expect(screen.getByText("工作区板")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "工作区看板" })).toBeVisible();
+    expect(screen.getByTestId("board-close")).toHaveAccessibleName("收起工作区看板");
     expect(screen.getByRole("region", { name: "Todo" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "In progress" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "In review" })).toBeInTheDocument();
@@ -183,7 +184,7 @@ describe("WorkspaceBoard", () => {
     expect(within(inProgress).getByText("aaa")).toBeInTheDocument();
 
     // Add a custom status via Board Settings menu, rename it, and remove it
-    fireEvent.click(screen.getByRole("button", { name: "工作区板设置" }));
+    fireEvent.click(screen.getByRole("button", { name: "工作区看板设置" }));
     fireEvent.click(screen.getByRole("button", { name: "添加状态" }));
     rerender(renderBoard());
     expect(screen.getByRole("region", { name: "状态 5" })).toBeInTheDocument();
@@ -417,7 +418,7 @@ describe("WorkspaceBoard", () => {
     expect(screen.queryByRole("menu")).toBeNull();
 
     // Clicking outside status settings commits a typed rename before dismissing
-    fireEvent.click(screen.getByRole("button", { name: "工作区板设置" }));
+    fireEvent.click(screen.getByRole("button", { name: "工作区看板设置" }));
     const todoInput = screen.getByDisplayValue("Todo");
     todoInput.focus();
     fireEvent.change(todoInput, { target: { value: "Backlog" } });
@@ -576,9 +577,48 @@ describe("WorkspaceBoard opt-in and card details", () => {
     expect(onToggle).toHaveBeenCalledOnce();
   });
 
-  it("keeps an empty opt-in board free of redundant top banners until Show all workspaces is enabled", () => {
+  it("offers existing workspaces once and adds their canonical keys without changing status or filters", () => {
+    const initial: SidebarProjectsState = {
+      directories: [], expanded: [], workspaceBoardKeys: [],
+      worktreeStatuses: { [keyB]: "in-review" },
+      workspaceBoardFilters: { hideMainCheckout: true },
+    };
+    const view = renderControlledBoard(initial, { language: "zh-CN" });
+    expect(screen.getByText("有 2 个项目工作区可加入看板")).toBeVisible();
+    expect(view.projects()).toBe(initial);
+    fireEvent.change(screen.getByTestId("board-search-input"), { target: { value: "salmon" } });
+    expect(screen.queryByRole("button", { name: "全部加入看板" })).toBeNull();
+    fireEvent.click(screen.getByTestId("board-search-clear"));
+    fireEvent.click(screen.getByRole("button", { name: "全部加入看板" }));
+    expect(view.projects()).toEqual({ ...initial, workspaceBoardKeys: expect.arrayContaining([keyA, keyB]) });
+    expect(view.projects().workspaceBoardKeys).toHaveLength(2);
+    expect(screen.getByRole("region", { name: "In review" })).toContainElement(view.card(keyB));
+    expect(screen.queryByText(/个项目工作区可加入看板/)).toBeNull();
+    expect(view.onNewSession).not.toHaveBeenCalled();
+  });
+
+  it("gives creation guidance for a truly empty library without offering to add workspaces", () => {
+    renderControlledBoard({ directories: [], expanded: [] }, { hosts: [], overviews: {} });
+    expect(screen.getByText(/Click \+ next to a column title/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Add all to board" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+  });
+
+  it("clears restrictive filters without changing membership or the Show all scope", () => {
+    const view = renderControlledBoard({
+      ...populatedBoardProjects, workspaceBoardKeys: [keyB],
+      workspaceBoardFilters: { hostIds: ["unavailable"], showAllWorkspaces: true },
+    });
+    expect(screen.queryByRole("button", { name: "Add all to board" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(view.projects().workspaceBoardFilters).toEqual({ showAllWorkspaces: true });
+    expect(view.projects().workspaceBoardKeys).toEqual([keyB]);
+    expect(view.card(keyA)).toBeVisible();
+  });
+
+  it("keeps Show all workspaces separate from adding workspaces to the board", () => {
     const view = renderControlledBoard({ directories: [], expanded: [], workspaceBoardKeys: [] });
-    expect(view.container.querySelector(".wb-empty-banner")).toBeNull();
+    expect(screen.getByRole("button", { name: "Add all to board" })).toBeVisible();
     expect(view.container.querySelector("[data-workspace-pin-drop-target]")).toBeNull();
     expect(screen.queryByRole("button", { name: "aaa" })).not.toBeInTheDocument();
 
@@ -586,6 +626,7 @@ describe("WorkspaceBoard opt-in and card details", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Show all workspaces" }));
 
     expect(view.projects().workspaceBoardFilters).toEqual({ showAllWorkspaces: true });
+    expect(screen.queryByRole("button", { name: "Add all to board" })).toBeNull();
     expect(screen.getByRole("button", { name: "aaa" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Remove from board" })).not.toBeInTheDocument();
 
@@ -709,6 +750,71 @@ describe("WorkspaceBoard opt-in and card details", () => {
     expect(view.projects().workspaceBoardDisplay).toBeUndefined();
   });
 
+  it("retains full remote host and repo names on hover alongside the filter count at minimum width", () => {
+    vi.useFakeTimers();
+    const hostName = "生产灰度环境超长主机名称测试-" + "us-west-2.ssh.example.org".repeat(4);
+    const repo = "项目名称".repeat(24);
+    const remote = {
+      ...host, host: { ...host.host, id: "ssh", displayName: hostName, address: "ssh.example.org" },
+      sessions: [makeSession("remote", `/srv/work/${repo}`, { hostId: "ssh" })],
+    };
+    const view = renderControlledBoard({
+      directories: [], expanded: [], workspaceBoardColumnWidth: 220,
+      workspaceBoardFilters: { showAllWorkspaces: true },
+      workspaceBoardDisplay: { directoryPathDepth: 3, showHost: true },
+    }, { hosts: [host, remote] });
+    const trigger = within(view.card(worktreeKey("ssh", `/srv/work/${repo}`))).getByRole("button", { name: repo });
+    expect(within(trigger).getByText(hostName)).toHaveClass("wb-card__host");
+    fireEvent.mouseEnter(trigger);
+    act(() => { vi.advanceTimersByTime(280); });
+    expect(screen.getByRole("tooltip")).toHaveTextContent(hostName);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(`/srv/work/${repo}`);
+    fireEvent.mouseLeave(trigger);
+    fireEvent.click(screen.getByRole("button", { name: "Filter workspaces" }));
+    const filters = within(screen.getByRole("dialog", { name: "Filter workspaces" }));
+    const row = filters.getByTitle(repo).closest("label")!;
+    expect(within(row).getByTitle(hostName)).toHaveClass("wb-repo-filter__host");
+    expect(within(row).getByText("1")).toHaveClass("wb-repo-filter__count");
+    fireEvent.click(within(row).getByRole("checkbox"));
+    expect(view.projects().workspaceBoardFilters?.repoKeys).toEqual([projectKey("ssh", `/srv/work/${repo}`)]);
+  });
+
+  it("omits repeated session and chat titles inline but keeps distinct notes, hover summaries and search", () => {
+    vi.useFakeTimers();
+    const chat: StructuredChatSummary = {
+      id: "chat", hostId: "local", cwd: WT_B, agent: "claude", title: "Review chat",
+      status: "idle", createdAt: "2026-11-26T10:00:00Z",
+    };
+    const view = renderControlledBoard({
+      ...populatedBoardProjects,
+      workspaceBoardDisplay: { showSummary: true },
+      worktreeDetails: { [keyA]: { initialSummary: "  Claude  ", notes: "Keep this note" } },
+    }, { chats: [chat] });
+    for (const [key, title] of [[keyA, "Claude"], [keyB, chat.title]] as const) {
+      const card = view.card(key);
+      expect(card.querySelector(".wb-card__summary")).toBeNull();
+      expect(within(card).getByTitle(title)).toHaveTextContent(title);
+    }
+    expect(within(view.card(keyA)).getByText("Keep this note")).toHaveClass("wb-card__notes");
+    fireEvent.mouseEnter(within(view.card(keyA)).getByRole("button", { name: "aaa" }));
+    act(() => { vi.advanceTimersByTime(280); });
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Claude");
+    fireEvent.change(screen.getByTestId("board-search-input"), { target: { value: chat.title } });
+    expect(view.card(keyB)).toBeVisible();
+  });
+
+  it("suppresses fallback session names but retains summaries matching only a collapsed row", () => {
+    const sessions = [1, 2, 3, 4, 5].map((n) => makeSession(`s-${n}`, WT_B, { displayName: `Task ${n}` }));
+    const view = renderControlledBoard({
+      ...populatedBoardProjects,
+      workspaceBoardDisplay: { showSummary: true },
+      worktreeDetails: { [keyB]: { initialSummary: "Task 5" } },
+    }, { hosts: [{ ...host, sessions: [host.sessions[0]!, ...sessions] }] });
+    expect(view.card(keyA).querySelector(".wb-card__summary")).toBeNull();
+    expect(within(view.card(keyA)).getByTitle("Claude")).toBeVisible();
+    expect(within(view.card(keyB)).getByText("Task 5")).toHaveClass("wb-card__summary");
+  });
+
   it("shows the delayed hover summary in a portal and cancels it on leave, pointer down, and click", () => {
     vi.useFakeTimers();
     const summary = "Move the workspace card controls";
@@ -783,6 +889,70 @@ describe("WorkspaceBoard opt-in and card details", () => {
 });
 
 describe("WorkspaceBoard interaction paths", () => {
+  it("fits default columns to the pane and starts resizing from the visible width", () => {
+    let width = 1191;
+    let measure: () => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { measure = callback; }
+      observe() {}
+      disconnect = disconnect;
+    });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.matches(".wb-lanes-scroller") ? width : 0;
+    });
+    const view = renderControlledBoard();
+    const resize = screen.getAllByRole("separator")[0]!;
+    width = 511;
+    act(() => measure());
+    expect(resize).toHaveAttribute("aria-valuenow", "220");
+    width = 1191;
+    act(() => measure());
+    expect(resize).toHaveAttribute("aria-valuenow", "288");
+    expect(view.projects().workspaceBoardColumnWidth).toBeUndefined();
+    dispatchPointer(resize, "pointerdown", { pointerId: 1, clientX: 300, clientY: 20 });
+    dispatchPointer(document, "pointerup", { pointerId: 1, clientX: 315, clientY: 20 });
+    expect(view.projects().workspaceBoardColumnWidth).toBe(303);
+    expect(disconnect).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Add column" }));
+    expect(screen.getByRole("region", { name: "Status 5" })).toBeVisible();
+    expect(resize).toHaveAttribute("aria-valuenow", "303");
+  });
+
+  it("passes each lane's stable ID and displayed title from either create button", () => {
+    const custom = { ...DEFAULT_WORKSPACE_STATUSES[0]!, id: "qa", label: "待验收" };
+    const workspaceStatuses = [...DEFAULT_WORKSPACE_STATUSES, custom];
+    const view = renderControlledBoard({ ...populatedBoardProjects, workspaceStatuses });
+    for (const status of workspaceStatuses) {
+      const lane = screen.getByRole("region", { name: status.label });
+      const add = within(lane).getByTestId(`board-lane-add-${status.id}`);
+      const footer = lane.querySelector(".wb-lane__footer-add")!;
+      for (const button of [add, footer]) {
+        fireEvent.click(button);
+        expect(view.onNewSession).toHaveBeenLastCalledWith({
+          hostId: "local", directory: REPO, forceWorktree: true,
+          initialWorktreeStatus: status.id, initialWorktreeStatusLabel: status.label,
+        });
+      }
+    }
+    expect(view.onClose).not.toHaveBeenCalled();
+  });
+
+  it("keeps the toolbar add action reachable and respects the status limit", () => {
+    const workspaceStatuses = Array.from({ length: MAX_WORKSPACE_STATUSES - 1 }, (_, i) => ({
+      ...DEFAULT_WORKSPACE_STATUSES[0]!, id: `s-${i}`, label: `Lane ${i}`,
+    }));
+    const view = renderControlledBoard({ ...populatedBoardProjects, workspaceStatuses }, { language: "zh-CN" });
+    const scroller = view.container.querySelector<HTMLElement>(".wb-lanes-scroller")!;
+    Object.defineProperty(scroller, "scrollWidth", { value: 5556 });
+    const add = screen.getByRole("button", { name: "新增状态列" });
+    fireEvent.click(add);
+    expect(view.projects().workspaceStatuses).toHaveLength(MAX_WORKSPACE_STATUSES);
+    expect(scroller.scrollLeft).toBe(scroller.scrollWidth);
+    expect(add).toBeDisabled();
+  });
+
   it("persists filtering, sort, status appearance, column order, and keyboard and pointer resizing", () => {
     const view = renderControlledBoard({ ...populatedBoardProjects, workspaceBoardColumnWidth: 300 });
     const filters = screen.getByRole("button", { name: "Filter workspaces" });

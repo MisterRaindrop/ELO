@@ -1,5 +1,5 @@
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
-// Full Orca-style Workspace Board (工作区板): customizable status lanes, pointer drag-and-drop
+// Full Orca-style Workspace Board (工作区看板): customizable status lanes, pointer drag-and-drop
 // across and within lanes, pin drop bar, multi-select + marquee area selection, live search,
 // filtering, sorting, resizable columns, and context menu actions.
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -22,6 +22,7 @@ import {
   type WorkspaceBoardSortBy,
   type WorkspaceStatus,
   type WorkspaceStatusColorId,
+  type WorkspaceStatusDefinition,
   type WorkspaceStatusIconId,
   type WorktreeOpenInTarget,
   type WorktreeOverview,
@@ -99,12 +100,19 @@ import { WorkspaceBoardCard } from "./WorkspaceBoardCard";
 import { WorkspaceBoardHeader } from "./WorkspaceBoardHeader";
 import "./WorkspaceBoard.css";
 
+const LANE_GAP = 12;
+
 const copy = {
   "zh-CN": {
     empty: "空的",
     noMatches: "无匹配项",
+    available: (count: number) => `有 ${count} 个项目工作区可加入看板`,
+    addAll: "全部加入看板",
+    createHint: "点击列标题旁的「＋」新建任务",
+    filteredOut: "当前筛选条件下没有工作区",
+    clearFilters: "清除筛选条件",
     newWorkspaceIn: (status: string) => `在「${status}」中新建工作区`,
-    resizeColumn: "调整工作区板列宽",
+    resizeColumn: "调整工作区看板列宽",
     defaultNewStatus: (n: number) => `状态 ${n}`,
     batchMoveToStatus: (count: number) => `将 ${count} 个工作区移至状态`,
     batchPin: (count: number) => `固定 ${count} 个工作区`,
@@ -124,6 +132,11 @@ const copy = {
   en: {
     empty: "Empty",
     noMatches: "No matches",
+    available: (count: number) => `${count} project ${count === 1 ? "workspace is" : "workspaces are"} available to add`,
+    addAll: "Add all to board",
+    createHint: "Click + next to a column title to create a task",
+    filteredOut: "No workspaces match your filters",
+    clearFilters: "Clear filters",
     newWorkspaceIn: (status: string) => `New workspace in ${status}`,
     resizeColumn: "Resize workspace board columns",
     defaultNewStatus: (n: number) => `Status ${n}`,
@@ -182,7 +195,7 @@ export interface WorkspaceBoardProps {
   onDeleteSession?(session: SessionRecord): void;
   onDeleteChat?(chat: StructuredChatSummary): void;
   onAcknowledgeSession?(sessionId: string): void;
-  onNewSession(context?: NewSessionContext): void;
+  onNewSession(context?: NewSessionContext & { initialWorktreeStatusLabel?: string }): void;
   onSleepWorktrees?(targets: readonly SidebarWorktreeView[]): void | Promise<void>;
   onRemoveProject?(project: {
     hostId: string;
@@ -229,6 +242,7 @@ export function WorkspaceBoard({
   const t = copy[language];
   const boardRef = useRef<HTMLDivElement>(null);
   const laneScrollerRef = useRef<HTMLDivElement>(null);
+  const addedStatusRef = useRef<WorkspaceStatus | null>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
@@ -420,8 +434,26 @@ export function WorkspaceBoard({
   const activeItemKey = activeChatId ? workspaceKeys.chats.get(activeChatId)
     : selectedSessionId ? workspaceKeys.sessions.get(selectedSessionId) : undefined;
 
+  // Measure the actual pane (including sidebar changes). Start a drag from the fitted
+  // width, but never overwrite the user's saved width when the window changes size.
+  const [laneAreaWidth, setLaneAreaWidth] = useState(0);
+  const savedWidth = projects.workspaceBoardColumnWidth;
+  useLayoutEffect(() => {
+    const scroller = laneScrollerRef.current;
+    if (!open || !scroller || savedWidth !== undefined) return;
+    const measure = () => setLaneAreaWidth(scroller.clientWidth);
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+    observer?.observe(scroller);
+    return () => observer?.disconnect();
+  }, [open, savedWidth]);
+
+  const laneCount = projection.statuses.length;
+  const fittedWidth = laneAreaWidth > 0
+    ? Math.min(WORKSPACE_BOARD_COLUMN_WIDTH_DEFAULT, Math.floor((laneAreaWidth - LANE_GAP * (laneCount - 1)) / laneCount))
+    : WORKSPACE_BOARD_COLUMN_WIDTH_DEFAULT;
   const { columnWidth, isResizingColumn, onColumnResizeStart, onColumnResizeKeyDown } = useWorkspaceBoardColumnResize(
-    projects.workspaceBoardColumnWidth ?? WORKSPACE_BOARD_COLUMN_WIDTH_DEFAULT,
+    savedWidth ?? fittedWidth,
     useCallback((width: number) => {
       commitProjects((current) => setWorkspaceBoardColumnWidth(current, width));
     }, [commitProjects]),
@@ -429,6 +461,13 @@ export function WorkspaceBoard({
   );
 
   useWorkspaceBoardShiftWheelScroll(boardRef, laneScrollerRef, open);
+
+  useLayoutEffect(() => {
+    const scroller = laneScrollerRef.current;
+    if (!scroller || addedStatusRef.current !== projection.statuses.at(-1)?.id) return;
+    addedStatusRef.current = null;
+    scroller.scrollLeft = scroller.scrollWidth;
+  }, [projection.statuses]);
 
   // Manual order & status mutation logic (adapted from Orca's useWorkspaceKanbanWorktreeActions)
   const getSourceStatusKeys = useCallback((keys: readonly string[]): WorkspaceStatus[] =>
@@ -598,6 +637,7 @@ export function WorkspaceBoard({
     if (projection.statuses.length >= MAX_WORKSPACE_STATUSES) return;
     const number = projection.statuses.length + 1;
     const id = makeWorkspaceStatusId(`Status ${number}`, projection.statuses);
+    addedStatusRef.current = id;
     const next = [
       ...projection.statuses,
       { id, label: t.defaultNewStatus(number), color: "blue" as const, icon: "circle-dot" as const },
@@ -731,11 +771,12 @@ export function WorkspaceBoard({
     setContextMenu({ kind: "chat", x: event.clientX, y: event.clientY, chat });
   }, []);
 
-  const handleCreateWorktreeForStatus = useCallback((statusId: WorkspaceStatus) => {
+  const handleCreateWorktreeForStatus = useCallback((status: WorkspaceStatusDefinition) => {
     const gitRepo = projection.allItems.find((item) => item.isWorktree);
     onNewSession({
       ...(gitRepo ? { hostId: gitRepo.hostId, directory: gitRepo.repoPath } : {}),
-      initialWorktreeStatus: statusId,
+      initialWorktreeStatus: status.id,
+      initialWorktreeStatusLabel: status.label,
       forceWorktree: true,
     });
   }, [onNewSession, projection.allItems]);
@@ -1061,6 +1102,10 @@ export function WorkspaceBoard({
     ? contextMenu.targetKeys.length > 1 ? t.batchMenu : t.itemMenu
     : contextMenu?.kind === "session" ? t.sessionMenu : t.chatMenu;
 
+  const candidates = projection.emptyBoardCandidateKeys;
+  const showEmptyGuide = projection.totalCount === 0 && !query.trim();
+  const filteredOut = projection.allItems.length > 0 && candidates.length === 0;
+
   return (
     <div className="wb-root" data-workspace-board-root="">
       <WorkspaceBoardHeader
@@ -1091,6 +1136,30 @@ export function WorkspaceBoard({
         onClose={onClose}
       />
 
+      {showEmptyGuide ? (
+        <div className="wb-empty-guide">
+          {candidates.length > 0 ? (
+            <>
+              <strong>{t.available(candidates.length)}</strong>
+              <button type="button" onClick={() => commitProjects((current) => addWorkspaceBoardKeys(current, candidates))}>
+                <PlusIcon size={13} />
+                {t.addAll}
+              </button>
+            </>
+          ) : filteredOut ? (
+            <>
+              <strong>{t.filteredOut}</strong>
+              <button type="button" onClick={() => commitProjects((current) => setWorkspaceBoardFilters(
+                current, current.workspaceBoardFilters?.showAllWorkspaces ? { showAllWorkspaces: true } : undefined,
+              ))}>
+                {t.clearFilters}
+              </button>
+            </>
+          ) : null}
+          {!filteredOut ? <span>{t.createHint}</span> : null}
+        </div>
+      ) : null}
+
       <div
         ref={boardRef}
         className="wb-body"
@@ -1115,7 +1184,7 @@ export function WorkspaceBoard({
         <div ref={overlayRef} className="wb-selection-rect" data-workspace-board-selection-rect="" />
 
         <div ref={laneScrollerRef} className="wb-lanes-scroller" data-workspace-board-lanes-scroller="">
-          <div className="wb-lanes" data-workspace-board-lane-grid="">
+          <div className="wb-lanes" style={{ gap: LANE_GAP }} data-workspace-board-lane-grid="">
             {projection.statuses.map((status, statusIndex) => {
               const visual = getWorkspaceStatusVisual(status);
               const view = projection.laneViews.get(status.id) ?? { items: [], totalCount: 0 };
@@ -1169,7 +1238,7 @@ export function WorkspaceBoard({
                       data-testid={`board-lane-add-${status.id}`}
                       aria-label={createLabel}
                       title={createLabel}
-                      onClick={() => handleCreateWorktreeForStatus(status.id)}
+                      onClick={() => handleCreateWorktreeForStatus(status)}
                     >
                       <PlusIcon size={14} />
                     </button>
@@ -1180,7 +1249,7 @@ export function WorkspaceBoard({
                       <LaneCards items={view.items} renderCard={renderCard} />
                     ) : (
                       <div className="wb-lane__empty">
-                        {isFiltered ? t.noMatches : t.empty}
+                        {isFiltered || (projection.hasQuery && projection.matchCount === 0) ? t.noMatches : t.empty}
                       </div>
                     )}
                     <button
@@ -1188,7 +1257,7 @@ export function WorkspaceBoard({
                       className="wb-lane__footer-add"
                       aria-label={createLabel}
                       title={createLabel}
-                      onClick={() => handleCreateWorktreeForStatus(status.id)}
+                      onClick={() => handleCreateWorktreeForStatus(status)}
                     >
                       <PlusIcon size={14} />
                     </button>

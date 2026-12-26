@@ -184,11 +184,17 @@ export class VoiceCompanionWindowManager {
     if (!win || !Number.isFinite(dx) || !Number.isFinite(dy)) return;
     const stepX = Math.round(dx);
     const stepY = Math.round(dy);
-    if (stepX === 0 && stepY === 0) return;
     const bounds = win.getBounds();
+    // Follow the pointer onto adjacent displays. A zero delta is the drag-end
+    // check, when the native window position may have settled asynchronously.
+    const target = { ...bounds, x: bounds.x + stepX, y: bounds.y + stepY };
+    const next = this.mode === "orb"
+      ? fitBoundsToWorkArea(target, screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea)
+      : target;
+    if (next.x === bounds.x && next.y === bounds.y) return;
     this.resizingProgrammatically = true;
     try {
-      win.setPosition(bounds.x + stepX, bounds.y + stepY, false);
+      win.setPosition(next.x, next.y, false);
       this.captureCurrentGeometry(win);
     } finally {
       this.resizingProgrammatically = false;

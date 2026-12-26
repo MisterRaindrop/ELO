@@ -95,13 +95,13 @@ function WorkspaceBoardLoading({ language, sidebarToggle, onClose }: {
   sidebarToggle?: React.ReactNode;
   onClose(): void;
 }): React.JSX.Element {
-  const close = language === "zh-CN" ? "收起工作区板" : "Close workspace board";
+  const close = language === "zh-CN" ? "收起工作区看板" : "Close workspace board";
   return (
-    <section className="board-sheet workspace-board-sheet" data-testid="workspace-board-sheet" aria-label={language === "zh-CN" ? "工作区板" : "Workspace board"}>
+    <section className="board-sheet workspace-board-sheet" data-testid="workspace-board-sheet" aria-label={language === "zh-CN" ? "工作区看板" : "Workspace board"}>
       <header className="workspace__titlebar">
         <div className="workspace__titlebar-start">{sidebarToggle}</div>
-        <span className="page-title">{language === "zh-CN" ? "工作区板" : "Workspace board"}</span>
-        <button type="button" className="workspace__titlebar-button" aria-label={close} title={close} onClick={onClose} />
+        <span className="page-title">{language === "zh-CN" ? "工作区看板" : "Workspace board"}</span>
+        <button type="button" className="workspace__titlebar-button" data-testid="board-close" aria-label={close} title={close} onClick={onClose} />
       </header>
     </section>
   );
@@ -3865,6 +3865,7 @@ const AppWorkspace = memo(function AppWorkspace({
     openNewDailyChat,
     requestRuntimeCenter,
     togglePalette,
+    onOpenSettings: () => openSettings("hosts"),
     onSwitchMode: switchAppMode,
     onToggleFloatingChat: toggleFloatingChat,
   });
@@ -4110,6 +4111,8 @@ const AppWorkspace = memo(function AppWorkspace({
           onOpenBots={activateBots}
           onBackFromBots={() => { setExperienceMode("sessions"); setMode("terminal"); }}
           onToggleBoard={toggleBoard}
+          onOpenSearch={openSearchPage}
+          searchActive={searchPage.open}
           footer={
             <SidebarFooter
               language={language}
@@ -4133,6 +4136,7 @@ const AppWorkspace = memo(function AppWorkspace({
               } : undefined}
               onRefreshRateLimits={refreshRateLimits}
               onOpenFloatingChat={() => setFloatingChatOpen(true)}
+              onOpenCommandPalette={() => setPaletteOpen(true)}
               onOpenSettings={(page) => openSettings(page)}
               onOpenHost={openHostSettings}
               onDisconnectAllRemoteHosts={() => void disconnectAllRemoteHosts()}
@@ -4334,6 +4338,8 @@ const AppWorkspace = memo(function AppWorkspace({
           copy={t}
           showSidebarToggle={!boardShown && !workspaceHidden}
           sidebarToggle={sidebarToggle}
+          sidebarVisible={sidebarShown}
+          onCloseActiveSession={closeTab}
           sessionsById={sessionsById}
           sessionNames={openedSessionNames}
           selectedSessionId={contextSession?.id}

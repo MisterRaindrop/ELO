@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ipcChannels } from "../../../shared/contracts";
+import { activeLanguage } from "../locale";
 import {
   updaterChannels,
   type InstallUpdateResult,
@@ -43,9 +44,51 @@ export function useAppUpdater(options: { settingsOpen?: boolean } = {}): AppUpda
   const settingsOpenRef = useRef(Boolean(options.settingsOpen));
   settingsOpenRef.current = Boolean(options.settingsOpen);
   const previousStateRef = useRef<UpdateState | null>(null);
+  const checkSequence = useRef(0);
+  const checkFailed = useRef(false);
+  const pendingCheck = useRef<{ timer: number; finish: () => void } | null>(null);
+  const endCheck = useCallback(() => {
+    const pending = pendingCheck.current;
+    if (!pending) return;
+    pendingCheck.current = null;
+    window.clearTimeout(pending.timer);
+    pending.finish();
+    checkSequence.current += 1;
+  }, []);
+
+  const failCheck = useCallback((timeout: boolean) => {
+    const current = previousStateRef.current;
+    endCheck();
+    if (!current || current.phase !== "checking") return;
+    checkFailed.current = true;
+    const en = activeLanguage() === "en";
+    const error = timeout
+      ? (en ? "Update check timed out. Check your connection and retry." : "检查更新超时。请检查网络连接后重试。")
+      : (en ? "Could not check for updates. Please retry." : "无法检查更新，请重试。");
+    const failed: UpdateState = { ...current, phase: "error", errorStage: "check", error };
+    previousStateRef.current = failed;
+    setState(failed);
+  }, [endCheck]);
+
+  // A successful invoke may still return "checking". Keep one deadline until
+  // the driver reports a result, including checks initiated from the app menu.
+  const watchCheck = useCallback((finish: () => void = () => undefined) => {
+    pendingCheck.current = { timer: window.setTimeout(() => failCheck(true), 15_000), finish };
+  }, [failCheck]);
 
   const handleStateUpdate = useCallback((next: UpdateState, promptOnManual = true): void => {
     const previous = previousStateRef.current;
+    // A preference change can rebroadcast a stuck driver's "checking" snapshot.
+    // Keep the new preferences, but don't hide Retry until a new check or result.
+    if (checkFailed.current && !pendingCheck.current && next.phase === "checking" && previous?.phase === "error") {
+      const failed = { ...next, phase: previous.phase, errorStage: previous.errorStage, error: previous.error };
+      previousStateRef.current = failed;
+      setState(failed);
+      return;
+    }
+    checkFailed.current = false;
+    if (next.phase !== "checking") endCheck();
+    else if (next.manualCheck && !pendingCheck.current) watchCheck();
     previousStateRef.current = next;
     setState(next);
 
@@ -62,7 +105,7 @@ export function useAppUpdater(options: { settingsOpen?: boolean } = {}): AppUpda
       setInstallError(null);
       setDialogOpen(true);
     }
-  }, []);
+  }, [endCheck, watchCheck]);
 
   useEffect(() => {
     const bridge = window.moshi;
@@ -72,7 +115,7 @@ export function useAppUpdater(options: { settingsOpen?: boolean } = {}): AppUpda
     void bridge
       .invoke<UpdateState>(updaterChannels.getState)
       .then((initial) => {
-        if (!cancelled && !receivedBroadcast && initial) handleStateUpdate(initial, false);
+        if (!cancelled && !receivedBroadcast && !previousStateRef.current && initial) handleStateUpdate(initial, false);
       })
       .catch(() => undefined);
 
@@ -83,9 +126,10 @@ export function useAppUpdater(options: { settingsOpen?: boolean } = {}): AppUpda
 
     return () => {
       cancelled = true;
+      endCheck();
       unsubscribe?.();
     };
-  }, [handleStateUpdate]);
+  }, [handleStateUpdate, endCheck]);
 
   const openDialog = useCallback((): void => {
     setInstallError(null);
@@ -120,11 +164,19 @@ export function useAppUpdater(options: { settingsOpen?: boolean } = {}): AppUpda
       setDialogOpen(true);
     }
     if (!window.moshi?.invoke) return;
-    const next = await window.moshi
-      .invoke<UpdateState>(updaterChannels.check, { manual: true })
-      .catch(() => null);
-    if (next) handleStateUpdate(next);
-  }, [handleStateUpdate]);
+    if (pendingCheck.current) return;
+    const generation = ++checkSequence.current;
+    const finished = new Promise<void>((resolve) => watchCheck(resolve));
+    const current = previousStateRef.current;
+    if (current) handleStateUpdate({ ...current, phase: "checking", manualCheck: true, error: undefined, errorStage: undefined });
+    const response = window.moshi.invoke<UpdateState>(updaterChannels.check, { manual: true })
+      .then((next) => {
+        if (generation !== checkSequence.current) return;
+        if (next) handleStateUpdate(next);
+        else failCheck(false);
+      }, () => { if (generation === checkSequence.current) failCheck(false); });
+    await Promise.race([response, finished]);
+  }, [handleStateUpdate, watchCheck, failCheck]);
 
   const downloadUpdate = useCallback(async (): Promise<void> => {
     if (!window.moshi?.invoke) return;

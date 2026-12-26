@@ -9,6 +9,7 @@ import {
   OLLAMA_DISCUSSION_MODEL,
   DEFAULT_LOCAL_MODEL_URL,
   voiceChannels,
+  redactVoiceSecrets,
   type LocalCodexModel,
   type LocalCodexModelCatalog,
   type LocalAgentTextRequest,
@@ -62,8 +63,10 @@ import { useVoiceFeatureSettings } from "./voice-plugin";
 type SidebarView = "live" | "history" | "settings" | "review";
 type ComposerMode = "voice" | "text";
 type CallEngine = "local" | "subscription" | "gemini-live" | "openai-api";
-// Keep the realtime frontend separate from the legacy engine sent with text requests.
 type SidebarVoiceSettings = LocalVoiceSettings & { realtimeFrontend?: "gemini-live" | "openai-api" };
+const MAX_MESSAGE_LENGTH = 4000;
+// The shared daemon/phone queue accepts only local backends and short messages.
+const SHARED_QUEUE_TEXT_LIMIT = 220;
 
 interface GeminiCall {
   sessionId?: string;
@@ -106,11 +109,88 @@ const EXTERNAL_VOICE_KEY = "moshi-hub.local-voice.external-voice";
 const ACTIVE_DISCUSSIONS_KEY = "moshi-hub.voice.active-discussions";
 const DEFAULT_SETTINGS: LocalVoiceSettings = { voiceEngine: "local", backend: "ollama", voice: "vivian", playback: "steady", reasoningEffort: "auto", localModelUrl: DEFAULT_LOCAL_MODEL_URL, localModel: OLLAMA_DISCUSSION_MODEL, recognitionTerms: "", autoCorrection: true };
 const DEFAULT_COMPANION_SETTINGS: SidebarVoiceSettings = {
-  ...DEFAULT_SETTINGS, voiceEngine: "local", backend: "codex", realtimeFrontend: "gemini-live",
+  ...DEFAULT_SETTINGS, realtimeFrontend: "gemini-live",
 };
 const backendNames: Record<LocalVoiceBackend, string> = { ollama: "Ollama", codex: "Codex", claude: "Claude" };
 const modelLabelForBackend = (backend: LocalVoiceBackend, localModel?: string, codexModel?: string): string => backend === "ollama"
   ? localModel?.trim() || OLLAMA_DISCUSSION_MODEL : backend === "codex" && codexModel ? `Codex · ${codexModel}` : backendNames[backend];
+const textProvider = (settings: SidebarVoiceSettings): string => settings.realtimeFrontend === "gemini-live"
+  ? "Gemini Live" : settings.realtimeFrontend === "openai-api" ? "OpenAI API"
+    : modelLabelForBackend(settings.backend, settings.localModel, settings.codexModel);
+
+// A disconnected text turn uses the same key, permissions and tools as Gemini
+// Live, but never opens the microphone, instantiates playback or starts a call UI.
+async function geminiTextTurn(discussionId: string, text: string, signal: AbortSignal, lang: Language): Promise<DiscussionReply> {
+  const bridge = window.moshi;
+  const en = lang === "en";
+  if (!bridge.onGeminiLiveEvent) throw new Error(en ? "Gemini Live is unavailable." : "当前应用无法连接 Gemini Live。");
+  const pending: Array<GeminiLiveEvent & { sessionId: string }> = [];
+  const ports = new Map<string, MessagePort>();
+  let sessionId: string | undefined;
+  let sent = false;
+  let answer = "";
+  let receivedUsage = false;
+  let settle: number | undefined;
+  let finished = false;
+  let resolve!: (reply: DiscussionReply) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<DiscussionReply>((done, failed) => { resolve = done; reject = failed; });
+  const fail = (message: string): void => reject(new Error(message));
+  const cancel = (): void => fail(en ? "Gemini Live request stopped." : "已停止 Gemini Live 请求。");
+  // Gemini can omit the final flag. The client emits usage *before* the
+  // transcription in the same frame, so allow the trailing fragments to arrive.
+  const finishAfterUsage = (): void => {
+    if (!receivedUsage || !answer) return;
+    window.clearTimeout(settle);
+    settle = window.setTimeout(() => resolve({ text: answer }), 500);
+  };
+  const receive = (event: GeminiLiveEvent): void => {
+    if (event.type === "started" && !sent && !signal.aborted) {
+      sent = true;
+      void bridge.invoke(voiceGeminiChannels.sendText, { sessionId, text }).catch(reject);
+    } else if (event.type === "error") {
+      fail(en ? event.code === "missing-key" ? "Gemini API key is not configured." : "Gemini Live request failed. Check the connection and API key." : event.message);
+    } else if (event.type === "closed" || event.type === "interrupted") {
+      fail(en ? "Gemini Live disconnected. Please retry." : "Gemini Live 连接已中断，请重试。");
+    } else if (sent && event.type === "transcript" && event.role === "assistant") {
+      answer += event.text;
+      if (event.finished) resolve({ text: answer });
+      else finishAfterUsage();
+    } else if (sent && !receivedUsage && event.type === "usage" && event.usage.tokens?.responseTokenCount) {
+      receivedUsage = true;
+      finishAfterUsage();
+    }
+  };
+  const off = bridge.onGeminiLiveEvent((event) => {
+    if (!sessionId) pending.push(event);
+    else if (event.sessionId === sessionId) receive(event);
+  });
+  const offPort = bridge.onGeminiLivePort?.(({ sessionId: id, port }) => ports.set(id, port));
+  const stop = (id: string) => bridge.invoke(voiceGeminiChannels.stop, { sessionId: id }).catch(() => undefined);
+  const timer = window.setTimeout(() => fail(en ? "Gemini Live timed out. Please retry." : "Gemini Live 响应超时，请重试。"), 90_000);
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    signal.throwIfAborted();
+    void bridge.invoke<{ sessionId: string }>(voiceGeminiChannels.start, { discussionId }).then((session) => {
+      if (finished) return stop(session.sessionId);
+      sessionId = session.sessionId;
+      for (const event of pending) if (event.sessionId === sessionId) receive(event);
+      pending.length = 0;
+    }).catch(reject);
+    return await promise;
+  } finally {
+    finished = true;
+    window.clearTimeout(timer);
+    window.clearTimeout(settle);
+    signal.removeEventListener("abort", cancel);
+    off();
+    offPort?.();
+    if (sessionId) {
+      ports.get(sessionId)?.close();
+      await stop(sessionId);
+    }
+  }
+}
 const VoiceLanguageContext = createContext<Language | undefined>(undefined);
 const effortNames: Record<Language, Record<LocalVoiceReasoningEffort, string>> = {
   "zh-CN": { auto: "自动", none: "无", minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高", ultra: "Ultra" },
@@ -344,11 +424,18 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
     void window.moshi.invoke(voiceChannels.openDocuments, { id: callId, documents: openDocuments }).catch(() => undefined);
   }, [callId, openDocuments]);
   const [deletingHistoryId, setDeletingHistoryId] = useState<string>();
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string>();
   const [clearHistoryConfirm, setClearHistoryConfirm] = useState(false);
   const [clearingHistory, setClearingHistory] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const historyMutation = useRef(false);
   const [view, setView] = useState<SidebarView>("live");
+  useEffect(() => {
+    if (!visible || view !== "history") {
+      setConfirmDeleteId(undefined);
+      setClearHistoryConfirm(false);
+    }
+  }, [visible, view]);
   const [initialized, setInitialized] = useState(false);
   const [loading, setLoading] = useState(false);
   const [talking, setTalking] = useState(false);
@@ -366,7 +453,10 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
   const [correctionProgress, setCorrectionProgress] = useState("");
   const progressRequestId = useRef<string | undefined>(undefined);
   const correctionRequestId = useRef<string | undefined>(undefined);
-  const activeModelRequest = useRef<{ id: string; backend: LocalVoiceBackend } | undefined>(undefined);
+  const activeModelRequest = useRef<{ id: string; cancel: () => Promise<unknown> } | undefined>(undefined);
+  const [windowQueues, setWindowQueues] = useState<Record<string, VoiceQueuedMessage[]>>({});
+  const windowQueuesRef = useRef(windowQueues);
+  windowQueuesRef.current = windowQueues;
   const processingQueue = useRef(false);
   const activeQueuedMessage = useRef<QueuedRun | undefined>(undefined);
   const queueProtocol = useRef<boolean | undefined>(undefined);
@@ -377,6 +467,7 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
   const [editingQueueId, setEditingQueueId] = useState<string>();
   const [editingQueueText, setEditingQueueText] = useState("");
   const [error, setError] = useState("");
+  const [queueFailure, setQueueFailure] = useState<{ id: string; message: string }>();
   const [proposals, setProposals] = useState<ActionProposal[]>([]);
   const [actionError, setActionError] = useState("");
   const [decidingActions, setDecidingActions] = useState<ReadonlySet<string>>(new Set());
@@ -764,9 +855,10 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
     return () => {
       disposed.current = true;
       const request = activeModelRequest.current;
-      if (request) void window.moshi.invoke(request.backend === "codex" ? voiceChannels.cancel : voiceChannels.localCancel, { requestId: request.id }).catch(() => undefined);
+      if (request) void request.cancel().catch(() => undefined);
       const queued = activeQueuedMessage.current;
       const pendingSaveIds = new Set(saveTimers.current.keys());
+      for (const [id, items] of Object.entries(windowQueuesRef.current)) if (items.length) pendingSaveIds.add(id);
       if (queued && queueProtocol.current === false) pendingSaveIds.add(queued.discussionId);
       for (const id of pendingSaveIds) {
         const discussion = discussionsRef.current.find((item) => item.id === id);
@@ -774,7 +866,10 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
         const queue = queued?.discussionId === id && queueProtocol.current === false
           ? discussion.queue?.map((item) => item.id === queued.messageId ? { ...item, status: "failed" as const, error: tLive("讨论窗口已关闭，请重试。", "Discussion panel closed. Try again.") } : item)
           : discussion.queue;
-        void flushSave(id, { ...discussion, queue });
+        // Recover unsent window-only text as a draft, never auto-replay it.
+        const unsent = windowQueuesRef.current[id]?.map((item) => item.text) ?? [];
+        const recovered = [...unsent, discussion.draft].filter(Boolean).join("\n\n");
+        void flushSave(id, { ...discussion, queue, draft: unsent.length && recovered.length <= 16_000 ? recovered : discussion.draft });
       }
       if (queued?.token && !queued.outcome) {
         void finishClaim(queued, { kind: "failed", error: tLive("讨论窗口已关闭，请重试。", "Discussion panel closed. Try again.") });
@@ -849,37 +944,35 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
   };
 
   useEffect(() => {
-    if (!visible || view !== "settings" || selectedEngine !== "subscription") return;
+    if (!visible || !needsCodexModels) {
+      setSubscriptionLoading(false);
+      setCodexModelsLoading(false);
+      return;
+    }
     let cancelled = false;
     setSubscriptionLoading(true);
     setCodexModelsLoading(true);
     setCodexModelsError("");
+    setSubscriptionNotice("");
+    // Always probe the account first. The previous view's cached login can
+    // be stale after signing out in a different window.
     void window.moshi.invoke<VoiceConfig>(voiceChannels.config, { provider: "subscription" }).then(async (config) => {
       if (cancelled) return;
-      if (config.subscription.signedIn) {
-        try {
-          const { models, currentModel } = await window.moshi.invoke<LocalCodexModelCatalog>(voiceChannels.codexModels, { id: callId });
-          if (cancelled) return;
-          setSubscriptionConfig(config);
-          setSubscriptionNotice("");
-          setCodexModels(models);
-          setCodexCurrentModel(currentModel);
-        } catch (reason) {
-          if (cancelled) return;
-          setSubscriptionConfig(config);
-          setSubscriptionNotice("");
-          setCodexModels([]);
-          setCodexCurrentModel("");
-          setCodexModelsError(formatError(reason));
-        }
-      } else {
-        setSubscriptionConfig(config);
-        setSubscriptionNotice("");
+      setSubscriptionConfig(config);
+      if (!config?.subscription.signedIn) {
         setCodexModels([]);
         setCodexCurrentModel("");
+        return;
       }
+      const catalog = await window.moshi.invoke<LocalCodexModelCatalog>(voiceChannels.codexModels, { id: callId });
+      if (cancelled) return;
+      setCodexModels(catalog.models);
+      setCodexCurrentModel(catalog.currentModel);
     }).catch((reason) => {
-      if (!cancelled) setSubscriptionNotice(formatError(reason));
+      if (cancelled) return;
+      setCodexModels([]);
+      setCodexCurrentModel("");
+      setCodexModelsError(formatError(reason));
     }).finally(() => {
       if (!cancelled) {
         setSubscriptionLoading(false);
@@ -887,7 +980,7 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
       }
     });
     return () => { cancelled = true; };
-  }, [visible, view, selectedEngine, callId]);
+  }, [visible, needsCodexModels, view, selectedEngine, callId, codexModelsRefresh]);
 
   useEffect(() => {
     if (visible && view === "settings" && !talking && selectedEngine === "subscription") return;
@@ -940,21 +1033,6 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
       }
     }
   };
-
-  useEffect(() => {
-    if (!visible || !needsCodexModels) return;
-    if (view === "settings" && selectedEngine === "subscription" && codexModelsRefresh === 0) return;
-    let cancelled = false;
-    setCodexModelsLoading(true);
-    setCodexModelsError("");
-    void window.moshi.invoke<LocalCodexModelCatalog>(voiceChannels.codexModels, { id: callId }).then(({ models, currentModel }) => {
-      if (cancelled) return;
-      setCodexModels(models);
-      setCodexCurrentModel(currentModel);
-    }).catch((reason) => { if (!cancelled) { setCodexModels([]); setCodexCurrentModel(""); setCodexModelsError(formatError(reason)); } })
-      .finally(() => { if (!cancelled) setCodexModelsLoading(false); });
-    return () => { cancelled = true; };
-  }, [visible, needsCodexModels, view, selectedEngine, callId, codexModelsRefresh]);
 
   useEffect(() => {
     if (!visible || view !== "settings" || selectedEngine !== "local") return;
@@ -1051,7 +1129,15 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
     };
   }, [modeMenuOpen]);
 
-  const call = discussions.find((discussion) => discussion.id === callId);
+  const currentDiscussion = discussions.find((discussion) => discussion.id === callId);
+  const localQueue = callId ? windowQueues[callId] : undefined;
+  const call = currentDiscussion && localQueue?.length
+    ? { ...currentDiscussion, queue: [...(currentDiscussion.queue ?? []), ...localQueue] } : currentDiscussion;
+  const queueError = queueFailure && call?.queue?.some((item) => item.id === queueFailure.id) ? queueFailure.message : "";
+  const editLimit = localQueue?.some((item) => item.id === editingQueueId) ? MAX_MESSAGE_LENGTH : SHARED_QUEUE_TEXT_LIMIT;
+  const updateWindowQueue = (id: string, change: (items: VoiceQueuedMessage[]) => VoiceQueuedMessage[]): void => {
+    setWindowQueues((queues) => ({ ...queues, [id]: change(queues[id] ?? []) }));
+  };
   const hasQueuedMessages = !!call?.queue?.length;
   const latestMessage = call?.messages.at(-1);
   useEffect(() => {
@@ -1083,8 +1169,8 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
     : isGeminiCall && muted ? t("麦克风已静音 · 通话仍保持", "Microphone muted · Call active")
     : isGeminiCall ? t("Gemini Live · 正在聆听", "Gemini Live · Listening")
     : status === "thinking" && composerMode === "text" ? t("正在组织回答", "Drafting reply")
+    : !talking && composerMode === "text" ? t(`语音未连接 · 文字发送至 ${textProvider(activeSettings)}`, `Voice disconnected · Text via ${textProvider(activeSettings)}`)
     : !talking && liveKitStatus === "error" ? t("连接已断开 · 点击下方按钮重新通话", "Disconnected · Click below to reconnect")
-    : !talking && composerMode === "text" ? t("语音未连接 · 可继续文字讨论", "Voice disconnected · Continue in text")
     : !talking && !call?.messages.length ? t("语音未连接 · 点击下方按钮开始", "Voice disconnected · Click below to start")
     : !talking ? t("通话已结束 · 记录已保留", "Call ended · Transcript saved")
     : status === "preparing" ? t("正在预热本地声音", "Warming up local voice")
@@ -1125,62 +1211,53 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
       if (event.requestId === id && event.speech) speechDelivery = onSpeech(event.speech).catch(() => undefined);
     }) : undefined;
     progressRequestId.current = id;
-    activeModelRequest.current = { id, backend: selected.backend };
-    setModelProgress(tLive(`正在连接 ${modelLabelForBackend(selected.backend, selected.localModel, selected.codexModel)}`, `Connecting to ${modelLabelForBackend(selected.backend, selected.localModel, selected.codexModel)}`));
+    const controller = new AbortController();
+    const cancelChannel = selected.realtimeFrontend === "openai-api" || selected.backend === "codex" ? voiceChannels.cancel : voiceChannels.localCancel;
+    activeModelRequest.current = {
+      id, cancel: async () => {
+        controller.abort();
+        if (selected.realtimeFrontend !== "gemini-live") await window.moshi.invoke(cancelChannel, { requestId: id });
+      },
+    };
+    setModelProgress(tLive(`正在连接 ${textProvider(selected)}`, `Connecting to ${textProvider(selected)}`));
     try {
-    discussion = await syncTerminalContext(discussion);
-    const requestMessages = kind === "chat" ? withEarlierSessionHistory(discussion, messages, discussionsRef.current) : messages;
-    if (selected.realtimeFrontend === "openai-api") {
-      const result = await window.moshi.invoke<VoiceChatResult>(voiceChannels.chat, {
-        id: discussion.id,
+      if (selected.realtimeFrontend === "gemini-live") {
+        if (!geminiLiveEnabled || !realtimeVoiceEnabled) throw new Error(tLive("Gemini Live 已关闭，请在语音设置中开启。", "Gemini Live is off. Enable it in Voice settings."));
+        const text = kind === "summary"
+          ? [tLive("请总结以下对话。", "Summarize the following conversation."), ...messages.map((message) => message.text)].join("\n")
+          : messages.at(-1)?.text ?? "";
+        return await geminiTextTurn(discussion.id, redactVoiceSecrets(text), controller.signal, langRef.current);
+      }
+      discussion = await syncTerminalContext(discussion);
+      controller.signal.throwIfAborted();
+      const request = {
         requestId: id,
         kind,
         delivery,
-        provider: "api",
         reasoningEffort: selected.reasoningEffort,
         openDocuments: openDocumentsRef.current,
-        messages: requestMessages,
-      });
+        messages: kind === "chat" ? withEarlierSessionHistory(discussion, messages, discussionsRef.current) : messages,
+      };
+      const api = selected.realtimeFrontend === "openai-api";
+      const result = api || selected.backend === "codex"
+        ? await window.moshi.invoke<VoiceChatResult>(voiceChannels.chat, {
+          ...request,
+          id: discussion.id,
+          ...(api ? { provider: "api" } : { provider: "subscription", codexModel: selected.codexModel }),
+        })
+        : await window.moshi.invoke<DiscussionReply & { projectPath?: string }>(voiceChannels.localAgentText, {
+          ...request,
+          discussionId: discussion.id,
+          backend: selected.backend,
+          projectPath: discussion.context.projectPath,
+          context: discussion.context,
+          localModelUrl: selected.localModelUrl,
+          localModel: selected.localModel,
+        } satisfies LocalAgentTextRequest);
       if (result.projectPath && result.projectPath !== discussion.context.projectPath) {
         updateDiscussion(discussion.id, (current) => ({ ...current, context: { ...current.context, mode: "work", projectPath: result.projectPath } }));
       }
       return result;
-    }
-    if (selected.backend === "codex") {
-      const result = await window.moshi.invoke<VoiceChatResult>(voiceChannels.chat, {
-        id: discussion.id,
-        requestId: id,
-        kind,
-        delivery,
-        provider: "subscription",
-        reasoningEffort: selected.reasoningEffort,
-        codexModel: selected.codexModel,
-        openDocuments: openDocumentsRef.current,
-        messages: requestMessages,
-      });
-      if (result.projectPath && result.projectPath !== discussion.context.projectPath) {
-        updateDiscussion(discussion.id, (current) => ({ ...current, context: { ...current.context, mode: "work", projectPath: result.projectPath } }));
-      }
-      return result;
-    }
-    const result = await window.moshi.invoke<DiscussionReply & { projectPath?: string }>(voiceChannels.localAgentText, {
-      discussionId: discussion.id,
-      requestId: id,
-      backend: selected.backend,
-      kind,
-      delivery,
-      projectPath: discussion.context.projectPath,
-      context: discussion.context,
-      messages: requestMessages,
-      localModelUrl: selected.localModelUrl,
-      localModel: selected.localModel,
-      reasoningEffort: selected.reasoningEffort,
-      openDocuments: openDocumentsRef.current,
-    } satisfies LocalAgentTextRequest);
-    if (result.projectPath && result.projectPath !== discussion.context.projectPath) {
-      updateDiscussion(discussion.id, (current) => ({ ...current, context: { ...current.context, mode: "work", projectPath: result.projectPath } }));
-    }
-    return result;
     } finally {
       stopSpeech?.();
       await speechDelivery;
@@ -1192,23 +1269,31 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
   const processNextQueuedMessage = async (): Promise<void> => {
     if (processingQueue.current || activeModelRequest.current || !initialized) return;
     let discussion = discussionsRef.current.find((item) => item.id === callIdRef.current);
-    let queued = discussion?.queue?.[0];
+    const windowOnly = !discussion?.queue?.length;
+    let queued = discussion?.queue?.[0] ?? localQueue?.[0];
     if (!discussion || !queued || queued.status !== "queued") return;
     const id = discussion.id;
     const messageId = queued.id;
     const expected = JSON.stringify(queued);
     if (blockedClaim.current?.id === id && blockedClaim.current.expected === expected) return;
-    const live = talking && callEngine.current === "subscription" ? subscriptionCall.current : undefined;
-    const gemini = talking && callEngine.current === "gemini-live" ? geminiCall.current : undefined;
+    // Older desktop queue entries have no realtimeFrontend. Snapshot the
+    // current route before awaiting a claim. A retry in this window keeps its
+    // original route, even if another engine is now taking calls.
+    const legacyRoute = !windowOnly && queued.origin !== "phone" && activeSettingsRef.current.realtimeFrontend
+      ? activeSettingsRef.current : undefined;
+    const route: SidebarVoiceSettings = legacyRoute ?? queued.settings;
+    const sameEngine = (route.realtimeFrontend ?? route.voiceEngine) === callEngine.current;
+    const live = talking && callEngine.current === "subscription" && (!windowOnly || sameEngine) ? subscriptionCall.current : undefined;
+    const gemini = talking && callEngine.current === "gemini-live" && (!windowOnly || sameEngine) ? geminiCall.current : undefined;
     if (live && (subscriptionStatus !== "listening" || subscriptionTurnActive.current || subscriptionTurnRunning)) return;
     if (gemini && (geminiStatus !== "listening" || !gemini.sessionId)) return;
     processingQueue.current = true;
     const run: QueuedRun = { discussionId: id, messageId };
     activeQueuedMessage.current = run;
     setProcessingQueueId(messageId);
-    setError("");
+    setQueueFailure(undefined);
     try {
-      if (queueProtocol.current !== false) {
+      if (!windowOnly && queueProtocol.current !== false) {
         // Persist new messages and edits before comparing the head with main's normalized queue.
         await flushSave(id);
         if (disposed.current) return;
@@ -1264,15 +1349,21 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
         await window.moshi.invoke(voiceGeminiChannels.sendText, { sessionId: gemini.sessionId, text: queued.text });
       } else {
         setStatus("thinking");
-        const answer = (await runTextBackend(discussion, [...discussion.messages, user], queued.settings)).text;
+        const selected = legacyRoute ?? queued.settings;
+        const answer = (await runTextBackend(discussion, [...discussion.messages, user], selected)).text;
         reply = {
           id: crypto.randomUUID(), role: "assistant", text: answer, origin: "text", timestamp: Date.now(),
-          modelLabel: modelLabelForBackend(queued.settings.backend, queued.settings.localModel, queued.settings.codexModel),
+          modelLabel: textProvider(selected),
         };
       }
       if (disposed.current) return;
       if (run.token) {
         await finishClaim(run, { kind: "completed", ...(reply ? { reply } : {}) });
+      } else if (windowOnly) {
+        updateWindowQueue(id, (items) => items.filter((item) => item.id !== messageId));
+        updateDiscussion(id, (current) => ({
+          ...current, messages: [...current.messages, user, ...(reply ? [reply] : [])],
+        }), true);
       } else {
         const head = discussionsRef.current.find((item) => item.id === id)?.queue?.[0];
         if (head?.id !== messageId || head.text !== user.text) return;
@@ -1287,15 +1378,17 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
       if (run.token && !run.outcome) await finishClaim(run, { kind: "failed", error: failure });
       if (disposed.current) return;
       if (live) { subscriptionTurnActive.current = false; setSubscriptionTurnRunning(false); }
-      if (queueProtocol.current === false) {
+      if (windowOnly) {
+        updateWindowQueue(id, (items) => items.map((item) => item.id === messageId ? { ...item, status: "failed", error: failure } : item));
+      } else if (queueProtocol.current === false) {
         updateDiscussion(id, (current) => ({
           ...current,
           queue: (current.queue ?? []).map((item) => item.id === messageId ? { ...item, status: "failed", error: failure } : item),
         }), true);
       } else if (!run.token) blockedClaim.current = { id, expected };
-      setError(cancelledQueuedMessageId.current === messageId
+      setQueueFailure({ id: messageId, message: cancelledQueuedMessageId.current === messageId
         ? tLive("已停止执行。消息可编辑或重试。", "Stopped. You can edit or retry the message.")
-        : tLive(`排队消息发送失败：${failure}`, `Failed to send queued message: ${failure}`));
+        : tLive(`排队消息发送失败：${failure}`, `Failed to send queued message: ${failure}`) });
     } finally {
       processingQueue.current = false;
       activeQueuedMessage.current = undefined;
@@ -1310,8 +1403,8 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
   useEffect(() => {
     if (!initialized || processingQueue.current || activeModelRequest.current) return;
     const discussion = discussions.find((item) => item.id === callId);
-    if (discussion?.queue?.[0]?.status === "queued") void processNextQueuedMessage();
-  }, [initialized, discussions, callId, processingQueueId, subscriptionStatus, subscriptionTurnRunning, geminiStatus, liveKitStatus, status, modelProgress]);
+    if ((discussion?.queue?.[0] ?? localQueue?.[0])?.status === "queued") void processNextQueuedMessage();
+  }, [initialized, discussions, callId, localQueue, processingQueueId, subscriptionStatus, subscriptionTurnRunning, geminiStatus, liveKitStatus, status, modelProgress]);
 
   // Mobile clients and other windows can change the queue while this sidebar is open.
   useEffect(() => {
@@ -1372,33 +1465,29 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
     setEditingQueueText(item.text);
   };
 
+  const updateQueued = (id: string, change: (items: VoiceQueuedMessage[]) => VoiceQueuedMessage[]): void => {
+    const discussionId = callIdRef.current;
+    if (!discussionId || id === processingQueueId) return;
+    if (localQueue?.some((item) => item.id === id)) updateWindowQueue(discussionId, change);
+    else updateDiscussion(discussionId, (current) => ({ ...current, queue: change(current.queue ?? []) }), true);
+  };
+
   const saveQueuedEdit = (id: string): void => {
     const text = editingQueueText.trim();
-    if (!text) return;
-    const discussionId = callIdRef.current;
-    if (discussionId) updateDiscussion(discussionId, (current) => ({
-      ...current,
-      queue: (current.queue ?? []).map((item) => item.id === id ? { ...item, text } : item),
-    }), true);
+    if (!text || editingQueueText.length > editLimit) return;
+    updateQueued(id, (items) => items.map((item) => item.id === id ? { ...item, text: redactVoiceSecrets(text) } : item));
     setEditingQueueId(undefined);
   };
 
   const withdrawQueuedMessage = (id: string): void => {
-    const discussionId = callIdRef.current;
-    if (discussionId) updateDiscussion(discussionId, (current) => ({
-      ...current,
-      queue: (current.queue ?? []).filter((item) => item.id !== id),
-    }), true);
+    updateQueued(id, (items) => items.filter((item) => item.id !== id));
     if (editingQueueId === id) setEditingQueueId(undefined);
+    if (queueFailure?.id === id) setQueueFailure(undefined);
   };
 
   const retryQueuedMessage = (id: string): void => {
-    const discussionId = callIdRef.current;
-    if (discussionId) updateDiscussion(discussionId, (current) => ({
-      ...current,
-      queue: (current.queue ?? []).map((item) => item.id === id ? { ...item, status: "queued", error: undefined } : item),
-    }), true);
-    setError("");
+    updateQueued(id, (items) => items.map((item) => item.id === id ? { ...item, status: "queued", error: undefined } : item));
+    if (queueFailure?.id === id) setQueueFailure(undefined);
   };
 
   const cancelRunningQueuedMessage = async (id: string): Promise<void> => {
@@ -1704,22 +1793,26 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
   const send = async (): Promise<void> => {
     const discussion = discussionsRef.current.find((item) => item.id === callIdRef.current);
     const text = draft.trim();
-    if (!discussion || !text) return;
+    if (!discussion || !text || draft.length > MAX_MESSAGE_LENGTH) return;
     if (composerMode === "text" || (talking && callEngine.current !== "local")) {
-      if ((discussion.queue?.length ?? 0) >= 20) {
+      if ((call?.queue?.length ?? 0) >= 20) {
         setError(tLive("最多排队 20 条消息，请等待或撤销一条。", "Up to 20 messages can be queued. Wait or remove one first."));
         return;
       }
       const queued: VoiceQueuedMessage = {
         id: crypto.randomUUID(),
-        text,
+        text: redactVoiceSecrets(text),
         createdAt: Date.now(),
         settings: { ...activeSettingsRef.current },
         status: "queued",
       };
+      // Sending these via voice:save would either reject the text or let the
+      // daemon run it through a different backend. Keep the tail in order here.
+      const windowOnly = !!activeSettingsRef.current.realtimeFrontend || queued.text.length > SHARED_QUEUE_TEXT_LIMIT || !!localQueue?.length;
+      if (windowOnly) updateWindowQueue(discussion.id, (items) => [...items, queued]);
       updateDiscussion(discussion.id, (current) => ({
         ...current,
-        queue: [...(current.queue ?? []), queued],
+        queue: windowOnly ? current.queue : [...(current.queue ?? []), queued],
         draft: "",
       }), true);
       setDraft("");
@@ -1853,7 +1946,7 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
 
   const removeDiscussion = async (id: string): Promise<void> => {
     const current = discussionsRef.current.find((item) => item.id === id);
-    if (!current || historyMutation.current || (id === callIdRef.current && (talking || busy || processingQueue.current || current.queue?.length))) return;
+    if (!current || historyMutation.current || (id === callIdRef.current && (talking || busy || processingQueue.current || hasQueuedMessages))) return;
     historyMutation.current = true;
     setDeletingHistoryId(id);
     setHistoryError("");
@@ -1872,6 +1965,7 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
         return next;
       });
       setAll(discussionsRef.current.filter((item) => item.id !== id));
+      updateWindowQueue(id, () => []);
       forgetDiscussion(id);
       if (callIdRef.current === id) {
         callIdRef.current = undefined;
@@ -1904,6 +1998,7 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
       saveConflicts.current.clear();
       setSaveErrors({});
       setAll([]);
+      setWindowQueues({});
       try { localStorage.removeItem(ACTIVE_DISCUSSIONS_KEY); } catch { /* History is cleared in the main process. */ }
       callIdRef.current = undefined;
       setCallId(undefined);
@@ -1943,7 +2038,7 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
     activeSettingsRef.current = next;
     setActiveSettings(next);
     publishVoiceSettings(next, sidebarId.current);
-    if (callId && hasQueuedMessages) updateDiscussion(callId, (discussion) => ({
+    if (callId && currentDiscussion?.queue?.length && !next.realtimeFrontend) updateDiscussion(callId, (discussion) => ({
       ...discussion,
       queue: (discussion.queue ?? []).map((item) => item.id === processingQueueId || item.status === "running"
         ? item : { ...item, settings: { ...next } }),
@@ -2111,7 +2206,7 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
     const request = activeModelRequest.current;
     await Promise.all([
       localBusy ? client.stop().catch(() => undefined) : Promise.resolve(),
-      request ? window.moshi.invoke(request.backend === "codex" ? voiceChannels.cancel : voiceChannels.localCancel, { requestId: request.id }).catch(() => undefined) : Promise.resolve(),
+      request?.cancel().catch(() => undefined),
       !request && (liveKitStatus === "thinking" || liveKitStatus === "speaking")
         ? liveKit.interrupt().catch(() => undefined)
         : Promise.resolve(),
@@ -2151,11 +2246,11 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
         <span>{t("Codex 模型", "Codex model")}</span>
         <button type="button" className="local-voice-settings__refresh" data-tooltip={t("刷新模型列表", "Refresh models")}
           aria-label={t("刷新模型列表", "Refresh models")} title={t("刷新模型列表", "Refresh models")}
-          disabled={codexModelsLoading} onClick={() => setCodexModelsRefresh((value) => value + 1)}>
+          disabled={codexModelsLoading || !subscriptionConfig?.subscription.signedIn} onClick={() => setCodexModelsRefresh((value) => value + 1)}>
           <RefreshIcon /><span>{t("刷新", "Refresh")}</span>
         </button>
       </div>
-      <select aria-label={t("Codex 模型", "Codex model")} value={settings.codexModel ?? ""} onChange={(event) => {
+      <select aria-label={t("Codex 模型", "Codex model")} disabled={!subscriptionConfig?.subscription.signedIn} value={settings.codexModel ?? ""} onChange={(event) => {
         setSettings({ ...settings, ...modelChange(event.target.value) });
         setSettingsNotice(t("有未保存的修改。", "Unsaved changes."));
       }}>
@@ -2163,6 +2258,8 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
         {modelOptions(false)}
       </select>
       {codexModelsLoading ? <p role="status">{t("正在读取 Codex 模型…", "Loading Codex models…")}</p> : null}
+      {selectedEngine === "local" && !codexModelsLoading && subscriptionConfig && !subscriptionConfig.subscription.signedIn
+        ? <p>{t("请先登录 ChatGPT 订阅账户。", "Sign in to your ChatGPT subscription first.")}</p> : null}
       {codexModelsError ? <p role="alert">{codexModelsError}</p> : null}
     </div>
   );
@@ -2187,7 +2284,12 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
 
   const composerCard = companion || !!approvalControl;
   const composerInput = (
-    <input value={draft} maxLength={220} disabled={!call} aria-label={t("输入文字参与讨论", "Type a message to join the discussion")} placeholder={!call ? t("先新建语音讨论…", "Start a new voice discussion first…") : talking ? t("也可以输入文字参与讨论…", "Or type a message to join in…") : t("输入消息，或开始语音通话…", "Type a message, or start a voice call…")} onChange={(event) => {
+    <textarea rows={1} value={draft} aria-invalid={draft.length > MAX_MESSAGE_LENGTH}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        if (!event.repeat) event.currentTarget.form?.requestSubmit();
+      }} disabled={!call} aria-label={t("输入文字参与讨论", "Type a message to join the discussion")} placeholder={!call ? t("先新建语音讨论…", "Start a new voice discussion first…") : talking ? t("也可以输入文字参与讨论…", "Or type a message to join in…") : t("输入消息，或开始语音通话…", "Type a message, or start a voice call…")} onChange={(event) => {
       setDraft(event.target.value);
       if (callIdRef.current) updateDiscussion(callIdRef.current, (current) => ({ ...current, draft: event.target.value }));
       if (!talking && composerMode === "voice" && event.target.value.trim()) setComposerMode("text");
@@ -2206,7 +2308,7 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
         </div> : null}
       </div>
       {composerMode === "text"
-        ? <button className="local-voice-primary" type="submit" disabled={!call || !draft.trim() || (call?.queue?.length ?? 0) >= 20} data-tooltip={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")} aria-label={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")} title={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")}><ArrowIcon /></button>
+        ? <button className="local-voice-primary" type="submit" disabled={!call || !draft.trim() || draft.length > MAX_MESSAGE_LENGTH || (call?.queue?.length ?? 0) >= 20} data-tooltip={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")} aria-label={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")} title={busy ? t("加入队列", "Queue message") : t("发送文字", "Send message")}><ArrowIcon /></button>
         : <button className="local-voice-primary" type="button" disabled={loading} data-tooltip={!call ? t("新建语音讨论", "New voice discussion") : talking ? t("结束通话", "End call") : call.messages.length ? t("继续语音通话", "Resume voice call") : t("开始语音通话", "Start voice call")} aria-label={!call ? t("新建语音讨论", "New voice discussion") : talking ? t("结束通话", "End call") : call.messages.length ? t("继续语音通话", "Resume voice call") : t("开始语音通话", "Start voice call")} title={!call ? t("新建语音讨论", "New voice discussion") : talking ? t("结束通话", "End call") : call.messages.length ? t("继续语音通话", "Resume voice call") : t("开始语音通话", "Start voice call")} onClick={() => void (talking ? endCall() : call ? resumeCall() : newDiscussion(true))}>{talking ? <EndCallIcon /> : <VoiceIcon />}</button>}
     </div>
   );
@@ -2244,7 +2346,13 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
               {call.context.projectPathStatus === "unavailable" ? t("目录未同步 · ", "Directory not synced · ") : t("项目 · ", "Project · ")}{call.context.projectPath ?? t("尚未定位", "Not located yet")}
             </small> : null}
             {contextNotice ? <small className="local-voice-context-notice" role="status">{contextNotice}</small> : null}
-            <div className="local-voice-state"><span className={`local-voice-wave${busy || modelProgress ? " active" : ""}`} aria-hidden="true"><i /><i /><i /></span>{callStatus}</div>
+            <div className="local-voice-state">
+              <span className={`local-voice-wave${busy || modelProgress ? " active" : ""}`} aria-hidden="true"><i /><i /><i /></span>
+              {callStatus}
+              {draft.length > 0 && <small className="local-voice-counter" data-over={draft.length > MAX_MESSAGE_LENGTH}>
+                {draft.length}/{MAX_MESSAGE_LENGTH}
+              </small>}
+            </div>
           </div>
 
           {Object.entries(saveErrors).map(([id, message]) => <div className="local-voice-error" role="alert" key={id}><span>{message}</span>{!saveConflicts.current.has(id) ? <button type="button" onClick={() => {
@@ -2252,9 +2360,12 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
             void flushSave(id);
           }}>{t("重试保存", "Retry save")}</button> : null}</div>)}
           {error ? <div className="local-voice-error" role="alert"><span>{error}</span><button type="button" data-tooltip={t("关闭错误提示", "Dismiss error")} aria-label={t("关闭错误", "Dismiss error")} onClick={() => setError("")}><CloseIcon /></button></div> : null}
+          {queueError ? <div className="local-voice-error" role="alert"><span>{queueError}</span>
+            <button type="button" aria-label={t("关闭队列错误", "Dismiss queue error")} onClick={() => setQueueFailure(undefined)}><CloseIcon /></button>
+          </div> : null}
           {actionError ? <div className="local-voice-error" role="alert">{actionError}</div> : null}
           <div className="local-voice-transcript" role="log" aria-live="polite" ref={transcriptRef}>
-            <TranscriptMessages language={lang} messages={geminiTranscripts.length ? [...(call?.messages ?? []), ...geminiTranscripts] : call?.messages ?? []} fallbackModelLabel={modelLabelForBackend(activeSettings.backend, activeSettings.localModel, activeSettings.codexModel)} />
+            <TranscriptMessages language={lang} messages={geminiTranscripts.length ? [...(call?.messages ?? []), ...geminiTranscripts] : call?.messages ?? []} fallbackModelLabel={textProvider(activeSettings)} />
             {activityText ? <div className="local-voice-activity" role="status" aria-label={t("模型运行状态", "Model activity")}>
               <span className="local-voice-activity__spinner" aria-hidden="true" />
               <span>{activityText}</span>
@@ -2279,17 +2390,20 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
             {(call?.queue?.length ?? 0) > 0 ? <div className="local-voice-queue" role="list" aria-label={t("待处理消息", "Queued messages")}>
               {call?.queue?.map((item, index) => {
                 const running = processingQueueId === item.id || item.status === "running";
+                const pinnedProvider = localQueue?.includes(item) && textProvider(item.settings) !== textProvider(activeSettings)
+                  ? textProvider(item.settings) : undefined;
                 const resultError = item.status === "running" && queueResultErrors[call.id];
                 return <div className="local-voice-queue__item" role="listitem" data-state={running ? "running" : item.status} key={item.id}>
                   <span className="local-voice-queue__state" title={item.error}>{resultError ? t("结果待保存", "Result pending save") : running ? t("正在执行", "Running") : item.status === "failed" ? t("发送失败", "Failed to send") : t(`排队中 · ${index + 1}`, `Queued · ${index + 1}`)}</span>
                   {!running && editingQueueId === item.id
                     ? <form className="local-voice-queue__editor" onSubmit={(event) => { event.preventDefault(); saveQueuedEdit(item.id); }}>
-                      <input aria-label={t(`编辑排队消息 ${index + 1}`, `Edit queued message ${index + 1}`)} autoFocus value={editingQueueText} maxLength={220} onChange={(event) => setEditingQueueText(event.target.value)}
+                      <textarea rows={1} aria-label={t(`编辑排队消息 ${index + 1}`, `Edit queued message ${index + 1}`)} autoFocus value={editingQueueText} aria-invalid={editingQueueText.length > editLimit} onChange={(event) => setEditingQueueText(event.target.value)}
                         onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); setEditingQueueId(undefined); } }} />
-                      <button type="submit" disabled={!editingQueueText.trim()}>{t("保存", "Save")}</button>
+                      <small>{editingQueueText.length}/{editLimit}</small>
+                      <button type="submit" disabled={!editingQueueText.trim() || editingQueueText.length > editLimit}>{t("保存", "Save")}</button>
                       <button type="button" onClick={() => setEditingQueueId(undefined)}>{t("取消", "Cancel")}</button>
                     </form>
-                    : <p title={item.text}>{item.text}</p>}
+                    : <p title={item.text}>{pinnedProvider && <strong>{pinnedProvider} · </strong>}{item.text}</p>}
                   {!running && editingQueueId !== item.id ? <div className="local-voice-queue__actions">
                     {item.status === "failed" ? <button type="button" onClick={() => retryQueuedMessage(item.id)}>{t("重试", "Retry")}</button> : null}
                     <button type="button" aria-label={t(`编辑排队消息 ${index + 1}`, `Edit queued message ${index + 1}`)} onClick={() => editQueuedMessage(item)}>{t("编辑", "Edit")}</button>
@@ -2300,6 +2414,9 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
                 </div>;
               })}
             </div> : null}
+            {draft.length > MAX_MESSAGE_LENGTH && <small role="alert" className="local-voice-counter" data-over="true">
+              {t("消息过长，请缩短后发送。", "Shorten your message to send.")}
+            </small>}
             <form
               className={composerCard ? "local-voice-composer local-voice-composer--card" : "local-voice-composer"}
               onSubmit={(event) => { event.preventDefault(); void send(); }}
@@ -2338,6 +2455,7 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
                       <label className="local-voice-composer__pill local-voice-composer__pill--model">
                         <select
                           aria-label={t("快捷切换 Codex 模型", "Quick Codex model")}
+                          disabled={!subscriptionConfig?.subscription.signedIn}
                           value={settings.codexModel ?? ""}
                           onChange={(event) => applyQuickSettings(modelChange(event.target.value))}
                         >
@@ -2366,13 +2484,24 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
 
         <section className="local-voice-history" hidden={view !== "history"}>
           {talking ? <div className="local-voice-current"><i />{t("当前通话仍在继续 · ", "Call still active · ")}{call?.title}</div> : null}
-          <div className="local-voice-history__toolbar"><span>{t(`${discussions.length} 条讨论`, `${discussions.length} discussion${discussions.length === 1 ? "" : "s"}`)}</span><button type="button" disabled={!discussions.length || !!deletingHistoryId || clearingHistory || busy} onClick={() => { setClearHistoryConfirm(true); setHistoryError(""); }}>{t("清空历史", "Clear history")}</button></div>
+          <div className="local-voice-history__toolbar"><span>{t(`${discussions.length} 条讨论`, `${discussions.length} discussion${discussions.length === 1 ? "" : "s"}`)}</span><button type="button" disabled={!discussions.length || !!deletingHistoryId || clearingHistory || busy} onClick={() => { setConfirmDeleteId(undefined); setClearHistoryConfirm(true); setHistoryError(""); }}>{t("清空历史", "Clear history")}</button></div>
           {clearHistoryConfirm ? <div className="local-voice-history__confirm" role="group" aria-label={t("确认清空历史", "Confirm clearing history")}><p>{t(`清空全部 ${discussions.length} 条讨论？当前通话也会结束，删除后无法恢复。`, `Clear all ${discussions.length} discussion${discussions.length === 1 ? "" : "s"}? Any active call will end and deleted history cannot be restored.`)}</p><div><button type="button" disabled={clearingHistory} onClick={() => setClearHistoryConfirm(false)}>{t("取消", "Cancel")}</button><button type="button" disabled={clearingHistory || busy} onClick={() => void clearHistory()}>{clearingHistory ? t("正在清空…", "Clearing…") : t("确认清空", "Clear all")}</button></div></div> : null}
           {historyError ? <div className="local-voice-error" role="alert"><span>{historyError}</span><button type="button" data-tooltip={t("关闭错误提示", "Dismiss error")} aria-label={t("关闭错误", "Dismiss error")} onClick={() => setHistoryError("")}><CloseIcon /></button></div> : null}
           <div className="local-voice-history__list">
             {!discussions.length ? <p className="local-voice-empty">{t("还没有历史讨论。", "No discussion history yet.")}</p> : discussions.map((discussion) => <div className="local-voice-history__entry" key={discussion.id}>
               <button type="button" className="local-voice-history__open" disabled={clearingHistory || loading || !!modelProgress || !!processingQueueId} aria-current={discussion.id === callId ? "true" : undefined} title={t("切换并继续此讨论", "Switch to and continue this discussion")} onClick={() => void openDiscussion(discussion.id)}><strong>{discussion.title}</strong><span>{discussion.id === callId ? t("当前", "Current") : formatDate(discussion.updatedAt, lang)}</span><small><LinkIcon />{discussion.context.source?.sessionName ?? (discussion.context.mode === "work" ? t("本地项目", "Local project") : t("日常聊天", "General chat"))} · {t(`${discussion.messages.length} 条对话`, `${discussion.messages.length} message${discussion.messages.length === 1 ? "" : "s"}`)}</small></button>
-              <button type="button" className="local-voice-history__delete" data-tooltip={discussion.id === callId && talking ? t("请先结束通话", "End the call first") : t("删除讨论", "Delete discussion")} aria-label={t(`删除讨论：${discussion.title}`, `Delete discussion: ${discussion.title}`)} title={discussion.id === callId && talking ? t("请先结束当前通话", "End the active call first") : t("删除讨论", "Delete discussion")} disabled={!!deletingHistoryId || clearingHistory || (discussion.id === callId && (talking || busy || !!discussion.queue?.length))} onClick={() => void removeDiscussion(discussion.id)}><TrashIcon /></button>
+              {confirmDeleteId === discussion.id ? (
+                <div className="local-voice-history__delete-actions">
+                  <button type="button" disabled={!!deletingHistoryId} onClick={() => {
+                    setConfirmDeleteId(undefined);
+                    void removeDiscussion(discussion.id);
+                  }}>{t("确认删除", "Confirm delete")}</button>
+                  <button type="button" onClick={() => setConfirmDeleteId(undefined)}>{t("取消", "Cancel")}</button>
+                </div>
+              ) : <button type="button" className="local-voice-history__delete" data-tooltip={discussion.id === callId && talking ? t("请先结束通话", "End the call first") : t("删除讨论", "Delete discussion")} aria-label={t(`删除讨论：${discussion.title}`, `Delete discussion: ${discussion.title}`)} title={discussion.id === callId && talking ? t("请先结束当前通话", "End the active call first") : t("删除讨论", "Delete discussion")} disabled={!!deletingHistoryId || clearingHistory || (discussion.id === callId && (talking || busy || hasQueuedMessages))} onClick={() => {
+                setClearHistoryConfirm(false);
+                setConfirmDeleteId(discussion.id);
+              }}><TrashIcon /></button>}
             </div>)}
           </div>
         </section>
@@ -2440,15 +2569,9 @@ export function VoiceSidebar({ visible, language, source, companion = false, app
                     void window.moshi.invoke(voiceChannels.login).then(() => setSubscriptionNotice(tLive("请在浏览器完成登录，然后刷新状态。", "Finish signing in via your browser, then refresh status.")))
                       .catch((reason) => setSubscriptionNotice(formatError(reason))).finally(() => setSubscriptionLoading(false));
                   }}>{t("登录", "Sign in")}</button> : null}
-                  <button type="button" disabled={subscriptionLoading} onClick={() => {
-                    setSubscriptionLoading(true);
-                    void window.moshi.invoke<VoiceConfig>(voiceChannels.config, { provider: "subscription" }).then((config) => {
-                      setSubscriptionConfig(config);
-                      setSubscriptionNotice(config.subscription.signedIn ? tLive("登录状态已更新。", "Sign-in status updated.") : tLive("尚未登录 ChatGPT。 ", "Not signed in to ChatGPT."));
-                      if (config.subscription.signedIn) setCodexModelsRefresh((value) => value + 1);
-                    })
-                      .catch((reason) => setSubscriptionNotice(formatError(reason))).finally(() => setSubscriptionLoading(false));
-                  }}>{t("刷新状态", "Refresh status")}</button>
+                  <button type="button" disabled={subscriptionLoading} onClick={() => setCodexModelsRefresh((value) => value + 1)}>
+                    {t("刷新状态", "Refresh status")}
+                  </button>
                 </div>
                 <div className="local-voice-subscription-voice">
                   <label>{t("Codex 音色", "Codex voice")}<select aria-label={t("Codex 音色", "Codex voice")} value={subscriptionConfig?.selectedVoice ?? ""}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   AutopilotProject,
   AutopilotRun,
@@ -14,6 +14,60 @@ import { activeLanguage } from "../locale";
 import type { AutopilotClient } from "./autopilot-client";
 
 export type TaskDialogMode = "create" | "dispatch";
+
+/** Both Autopilot dialogs stay mounted while closed. Only capture the opener on the open transition. */
+export function useAutopilotModalFocus(open: boolean, onClose: () => void) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const dismiss = useEffectEvent(onClose);
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) return;
+    const opener = document.activeElement;
+    const controls = () => Array.from(dialog.querySelectorAll<HTMLElement>(
+      "button, input:not([type=hidden]), select, textarea, a[href], [tabindex]",
+    )).filter((element) =>
+      element.tabIndex >= 0 && !element.matches(":disabled") && !element.closest("[hidden], [inert]"),
+    );
+    const isTopmost = () => Array.from(document.querySelectorAll(".ap-modal-backdrop"))
+      .filter((modal) => !modal.closest("[hidden], [inert]")).at(-1) === dialog;
+    const focusFirst = () => (controls()[0] ?? dialog).focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" && event.key !== "Tab") return;
+      if (event.isComposing || event.defaultPrevented || !isTopmost()) return;
+      if (event.target instanceof Element && !dialog.contains(event.target) && event.target.closest('[aria-modal="true"]')) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss();
+      } else if (event.key === "Tab") {
+        event.preventDefault();
+        event.stopPropagation();
+        // Tabs, conditional fields and disabled actions can change between keystrokes.
+        const items = controls();
+        const index = items.findIndex((item) => item === document.activeElement);
+        const next = event.shiftKey
+          ? (index <= 0 ? items.at(-1) : items[index - 1])
+          : items[index + 1] ?? items[0];
+        (next ?? dialog).focus();
+      }
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      if (!(event.target instanceof Element) || dialog.contains(event.target)) return;
+      if (!event.target.closest('[aria-modal="true"]') && isTopmost()) focusFirst();
+    };
+    focusFirst();
+    window.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, [open]);
+
+  return dialogRef;
+}
 
 export interface AutopilotTaskDialogProps {
   open: boolean;
@@ -138,6 +192,7 @@ export function AutopilotTaskDialog({
   const [title, setTitle] = useState("");
   const [goal, setGoal] = useState("");
   const [readOnly, setReadOnly] = useState(false);
+  const userTouchedReadOnly = useRef(false);
   const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>(preselectedTaskIds ?? []);
   const [taskQuery, setTaskQuery] = useState("");
   const [extraPrompt, setExtraPrompt] = useState("");
@@ -157,6 +212,9 @@ export function AutopilotTaskDialog({
   );
 
   const wasOpenRef = useRef(false);
+  const dialogRef = useAutopilotModalFocus(open, () => {
+    if (!submitting) onClose();
+  });
 
   useEffect(() => {
     const wasOpen = wasOpenRef.current;
@@ -173,6 +231,7 @@ export function AutopilotTaskDialog({
     const selectedProj = projects.find((p) => p.id === resolvedProjectId);
     setBackend(selectedProj?.defaultBackend ?? resolvePreferredBackend(backends, defaultBackend));
     setKind("general");
+    userTouchedReadOnly.current = false;
     setReadOnly(false);
     setTitle("");
     setGoal("");
@@ -201,17 +260,11 @@ export function AutopilotTaskDialog({
     }
   }, [open, projectId, projects, defaultProjectId]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape" || event.isComposing || submitting) return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, submitting, onClose]);
+  // Preserve selections across filters, but never submit a task removed by a board refresh.
+  const dispatchIds = useMemo(() => {
+    const available = new Set(tasks.map((task) => task.id));
+    return selectedTaskIds.filter((id) => available.has(id));
+  }, [selectedTaskIds, tasks]);
 
   const filteredTasks = useMemo(() => {
     const q = taskQuery.trim().toLowerCase();
@@ -234,7 +287,7 @@ export function AutopilotTaskDialog({
 
   const handleKindChange = (nextKind: AutopilotRunKind): void => {
     setKind(nextKind);
-    setReadOnly(nextKind === "audit");
+    if (!userTouchedReadOnly.current) setReadOnly(nextKind === "audit");
   };
 
   const handleProjectChange = (nextProjectId: string): void => {
@@ -292,7 +345,7 @@ export function AutopilotTaskDialog({
       return;
     }
 
-    if (selectedTaskIds.length === 0) {
+    if (dispatchIds.length === 0) {
       setError(en ? "Please select at least one board task" : "请至少勾选一个看板任务");
       return;
     }
@@ -301,7 +354,7 @@ export function AutopilotTaskDialog({
     setError(null);
     try {
       const runs = await client.taskDispatch({
-        taskIds: selectedTaskIds,
+        taskIds: dispatchIds,
         projectId,
         kind,
         backend,
@@ -319,6 +372,8 @@ export function AutopilotTaskDialog({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="ap-modal-backdrop"
       role="dialog"
       aria-modal="true"
@@ -353,8 +408,8 @@ export function AutopilotTaskDialog({
                 : "任务将在独立 Worktree / 独占锁环境中自动执行、验收并推送到 Review 收件箱"}
             </p>
           </div>
-          <button type="button" className="ap-btn ap-btn--ghost" onClick={onClose}>
-            {en ? "Cancel" : "取消"}
+          <button type="button" className="ap-btn ap-modal__close" aria-label={en ? "Close" : "关闭"} onClick={onClose}>
+            ×
           </button>
         </div>
 
@@ -522,8 +577,8 @@ export function AutopilotTaskDialog({
                     <div className="ap-field__head">
                       <span>
                         {en
-                          ? `Select board tasks to dispatch (${selectedTaskIds.length} selected)`
-                          : `选择要派发的看板任务（已选 ${selectedTaskIds.length} 项）`}
+                          ? `Select board tasks to dispatch (${dispatchIds.length} selected)`
+                          : `选择要派发的看板任务（已选 ${dispatchIds.length} 项）`}
                       </span>
                       <input
                         className="ap-input ap-input--compact"
@@ -535,7 +590,9 @@ export function AutopilotTaskDialog({
 
                     {filteredTasks.length === 0 ? (
                       <div className="ap-empty-state ap-empty-state--compact">
-                        <p>{en ? "No matching board tasks" : "没有匹配的看板任务"}</p>
+                        <p>{tasks.length === 0
+                          ? (en ? "No board tasks available to dispatch" : "暂无可派发的看板任务")
+                          : (en ? "No matching board tasks" : "没有匹配的看板任务")}</p>
                       </div>
                     ) : (
                       <div className="ap-task-picker">
@@ -571,6 +628,9 @@ export function AutopilotTaskDialog({
                         })}
                       </div>
                     )}
+                    {dispatchIds.length === 0 && filteredTasks.length > 0 && (
+                      <small>{en ? "Select at least one task to dispatch." : "请至少勾选一个看板任务后再派发。"}</small>
+                    )}
                   </div>
 
                   <label className="ap-field">
@@ -595,7 +655,10 @@ export function AutopilotTaskDialog({
                 <input
                   type="checkbox"
                   checked={readOnly}
-                  onChange={(e) => setReadOnly(e.target.checked)}
+                  onChange={(e) => {
+                    userTouchedReadOnly.current = true;
+                    setReadOnly(e.target.checked);
+                  }}
                 />
                 <span>
                   {en
@@ -603,33 +666,30 @@ export function AutopilotTaskDialog({
                     : "只读沙盒模式（禁止写入文件与执行写命令）"}
                 </span>
               </label>
-
-              <div className="ap-form-actions">
-                <button type="button" className="ap-btn ap-btn--ghost" onClick={onClose}>
-                  {en ? "Cancel" : "取消"}
-                </button>
-                <button
-                  type="button"
-                  className="ap-btn ap-btn--primary"
-                  disabled={submitting || isSelectedBackendUnavailable}
-                  onClick={() => void handleSubmit()}
-                >
-                  {submitting
-                    ? en
-                      ? "Starting..."
-                      : "正在启动..."
-                    : activeMode === "create"
-                      ? en
-                        ? "Start Autopilot Task"
-                        : "启动自治任务"
-                      : en
-                        ? `Dispatch ${selectedTaskIds.length} ${selectedTaskIds.length === 1 ? "Task" : "Tasks"} to Autopilot`
-                        : `派发 ${selectedTaskIds.length} 个任务到 Autopilot`}
-                </button>
-              </div>
             </div>
           )}
         </div>
+        <footer className="ap-form-actions">
+          <button type="button" className="ap-btn ap-btn--ghost" onClick={onClose}>
+            {en ? "Cancel" : "取消"}
+          </button>
+          {projects.length > 0 && (
+            <button
+              type="button"
+              className="ap-btn ap-btn--primary"
+              disabled={submitting || isSelectedBackendUnavailable || (activeMode === "dispatch" && !dispatchIds.length)}
+              onClick={() => void handleSubmit()}
+            >
+              {submitting
+                ? (en ? "Starting..." : "正在启动...")
+                : activeMode === "create"
+                  ? (en ? "Start Autopilot Task" : "启动自治任务")
+                  : en
+                    ? `Dispatch ${dispatchIds.length} ${dispatchIds.length === 1 ? "Task" : "Tasks"} to Autopilot`
+                    : `派发 ${dispatchIds.length} 个任务到 Autopilot`}
+            </button>
+          )}
+        </footer>
       </div>
     </div>
   );
