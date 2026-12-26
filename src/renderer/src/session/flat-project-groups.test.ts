@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { HostSnapshot, SessionRecord } from "../../../shared/contracts";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorktreeEntry, WorktreeOverview } from "../../../shared/worktrees";
-import { buildFlatProjectGroups, type FlatProjectGroupsInput } from "./flat-project-groups";
+import { buildFlatProjectGroups, sortFlatProjectItems, type FlatProjectGroupsInput } from "./flat-project-groups";
 import { deriveFolders, type SidebarDirectoryView } from "./folders";
 import { projectKey } from "./projects";
 import { applySidebarViewSettings } from "./sidebar-view";
@@ -151,5 +151,63 @@ describe("buildFlatProjectGroups", () => {
     expect(active({ selectedSessionId: "c", activeChatId: "s" })).toEqual(["live", "idle"]);
     expect(active({ selectedSessionId: "s", activeChatId: "c", unreadCompletedSessionIds: new Set(["done"]) }))
       .toEqual(["live", "idle", "ended", "stopped", "done"]);
+  });
+
+  it("prefers semantic session and chat titles while preserving the original name in tooltip", () => {
+    const [group] = project([directory(repo, {
+      sessions: [session("s1", "working"), session("s2", "idle")],
+      chats: [{ ...chat("c1", "idle"), title: "cloudberry-antigravity" }],
+    })], {
+      sessionNamesById: new Map([["s1", "ELO-25b8f153-antigravity"], ["s2", "ELO-38cd2f68-antigravity"]]),
+      sessionTitlesById: new Map([
+        ["s1", "Agy 桌面端语音调整"],
+        ["chat:c1", "iOS UI Redesign Planning"],
+      ]),
+    });
+    expect(group.items.map((item) => [item.kind, item.title, item.tooltip])).toEqual([
+      ["session", "Agy 桌面端语音调整", "Agy 桌面端语音调整\nELO-25b8f153-antigravity"],
+      ["session", "ELO-38cd2f68-antigravity", undefined],
+      ["chat", "iOS UI Redesign Planning", "iOS UI Redesign Planning\ncloudberry-antigravity"],
+    ]);
+  });
+
+  it("sorts conversations by recency descending across sessions and chats, or by name and manual order", () => {
+    const oldest = { ...session("old", "idle"), lastActivityAt: "2026-12-01T01:00:00Z" };
+    const middleChat = { ...chat("mid", "idle"), title: "Alpha chat", createdAt: "2026-12-01T02:00:00Z", updatedAt: "2026-12-01T03:00:00Z" };
+    const brandNew = { ...session("fresh", "ready"), lastActivityAt: undefined, createdAt: "2026-12-01T04:00:00Z" };
+    const [group] = project([directory(repo, {
+      sessions: [oldest, brandNew],
+      chats: [middleChat],
+    })], {
+      sessionNamesById: new Map([["old", "Oldest"], ["fresh", "Zeta weather"]]),
+    });
+
+    expect(sortFlatProjectItems(group, "recent").map((item) => item.title)).toEqual([
+      "Zeta weather",
+      "Alpha chat",
+      "Oldest",
+    ]);
+    expect(sortFlatProjectItems(group, "name").map((item) => item.title)).toEqual([
+      "Alpha chat",
+      "Oldest",
+      "Zeta weather",
+    ]);
+    expect(sortFlatProjectItems(group, "manual", {
+      [group.key]: ["session:old", "chat:mid", "session:fresh"],
+    }).map((item) => item.title)).toEqual([
+      "Oldest",
+      "Alpha chat",
+      "Zeta weather",
+    ]);
+
+    // When timestamps are tied (or missing), active rows rank ahead of idle rows.
+    const [tied] = project([directory(repo, {
+      sessions: [
+        { ...session("idle-a", "idle"), lastActivityAt: undefined },
+        { ...session("work-b", "working"), lastActivityAt: undefined },
+        { ...session("wait-c", "waiting"), lastActivityAt: undefined },
+      ],
+    })]);
+    expect(sortFlatProjectItems(tied, "recent").map((item) => item.id)).toEqual(["wait-c", "work-b", "idle-a"]);
   });
 });

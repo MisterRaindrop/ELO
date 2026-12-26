@@ -390,6 +390,11 @@ def by_agent_process(pane_pid,hint,incomplete_hook=False):
  */
 export const readAgentTranscript = String.raw`
 import os,sys,json,re,hashlib,stat,glob,subprocess,time,calendar
+try:
+    import sqlite3
+    from urllib.parse import quote as url_quote
+except Exception:
+    sqlite3=None; url_quote=None
 # key: the base name of the terminal's hook state files (tmux pane %7: pane-7), chosen by its session backend.
 key,pid,cursor=sys.argv[1:4]
 hint=sys.argv[4] if len(sys.argv)>4 else ""
@@ -456,6 +461,84 @@ if not root or not path.startswith(root+os.sep) or not path.endswith(".jsonl"): 
 extra={"byProcess":by_process}
 if CONTAINER: extra["container"]=CONTAINER["name"]
 if found is not None: extra["found"]=dict(found,path=path)
+def clean_native_title(value):
+    if not isinstance(value,str): return None
+    cleaned=" ".join(re.sub(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"," ",value).split()).strip()
+    return cleaned[:200] if cleaned else None
+def safe_regular_file(file_path):
+    try:
+        st=os.lstat(file_path)
+        return st if stat.S_ISREG(st.st_mode) else None
+    except OSError:
+        return None
+def read_antigravity_db_title(ag_home,sid):
+    if not sqlite3 or not url_quote or not ag_home: return None
+    db_path=os.path.join(ag_home,"conversation_summaries.db")
+    if not safe_regular_file(db_path): return None
+    for suffix in ("?mode=ro","?mode=ro&immutable=1"):
+        con=None
+        try:
+            con=sqlite3.connect("file:"+url_quote(db_path)+suffix,uri=True,timeout=0.5)
+            row=con.execute("SELECT title FROM conversation_summaries WHERE conversation_id = ?",(sid,)).fetchone()
+            return clean_native_title(row[0]) if row else None
+        except Exception:
+            if suffix.endswith("immutable=1"): return None
+        finally:
+            if con is not None:
+                try: con.close()
+                except Exception: pass
+    return None
+def read_codex_index_title(codex_home,sid):
+    if not codex_home: return None
+    idx_path=os.path.join(codex_home,"session_index.jsonl")
+    st=safe_regular_file(idx_path)
+    if not st or st.st_size<=0: return None
+    needle=sid.encode("utf-8","ignore")
+    limit=2*1024*1024
+    latest=None
+    try:
+        with open(idx_path,"rb") as f:
+            if st.st_size>limit:
+                f.seek(st.st_size-limit)
+                f.readline()
+            for raw_line in f:
+                if needle not in raw_line: continue
+                try: obj=json.loads(raw_line.decode("utf-8","replace"))
+                except ValueError: continue
+                if isinstance(obj,dict) and obj.get("id")==sid:
+                    candidate=clean_native_title(obj.get("thread_name") or obj.get("threadName") or obj.get("title"))
+                    if candidate: latest=candidate
+    except OSError:
+        return None
+    return latest
+def read_native_title(agent,sid,root,head_rows,rows):
+    if agent=="antigravity":
+        return read_antigravity_db_title(os.path.dirname(root),sid)
+    if agent=="claude":
+        custom_title=None; ai_title=None
+        for item in (head_rows or [])+(rows or []):
+            rec=item.get("value") if isinstance(item,dict) else None
+            if not isinstance(rec,dict) or rec.get("isSidechain") is True: continue
+            kind=rec.get("type")
+            if kind=="custom-title":
+                named=clean_native_title(rec.get("customTitle"))
+                if named: custom_title=named
+            elif kind=="ai-title":
+                named=clean_native_title(rec.get("aiTitle"))
+                if named: ai_title=named
+        return custom_title or ai_title
+    if agent=="codex":
+        indexed=read_codex_index_title(os.path.dirname(root),sid)
+        if indexed: return indexed
+        for item in (head_rows or [])+(rows or []):
+            rec=item.get("value") if isinstance(item,dict) else None
+            if not isinstance(rec,dict) or rec.get("type")!="session_meta": continue
+            p=rec.get("payload")
+            if not isinstance(p,dict): continue
+            if isinstance(p.get("id"),str) and p.get("id")!=sid: continue
+            named=clean_native_title(p.get("title") or p.get("thread_name") or p.get("threadName"))
+            if named: return named
+    return None
 try:
     with open(path,"rb") as f:
         info=os.fstat(f.fileno())
@@ -594,6 +677,8 @@ try:
                 live=(old.get("live") or forward(complete_end())) if valid else forward(at)
                 result.update(mode="older" if valid else "tail",reset=not valid,hasMore=False,cursor=live)
             if head_rows: result["headRecords"]=head_rows
+            native_title=read_native_title(agent,sid,root,head_rows,rows)
+            if native_title: result["nativeTitle"]=native_title
             out(result)
             sys.exit(0)
         offset=old.get("offset",0)
@@ -617,9 +702,12 @@ try:
                 if isinstance(value,dict): rows.append({"offset":at,"value":value})
                 at+=len(line)
         next_offset=offset+end
-        out(dict(extra,available=True,agent=agent,agentSessionID=sid,identity=identity,sampleOffsets=sample_offsets,
+        result=dict(extra,available=True,agent=agent,agentSessionID=sid,identity=identity,sampleOffsets=sample_offsets,
           reset=reset,cursor=forward(next_offset),
-          hasMore=next_offset<info.st_size and end>0,records=rows))
+          hasMore=next_offset<info.st_size and end>0,records=rows)
+        native_title=read_native_title(agent,sid,root,None,rows)
+        if native_title: result["nativeTitle"]=native_title
+        out(result)
 except OSError: fail("暂时无法读取此 Agent 会话记录")
 `.replace(/[^\x00-\x7f]/gu, (ch) => {
   const cp = ch.codePointAt(0)!;

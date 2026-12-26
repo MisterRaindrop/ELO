@@ -1,11 +1,11 @@
-import { moveKey, orderByKeys, sidebarItems } from "./sidebar-order";
+import { moveKey, sidebarItems } from "./sidebar-order";
 import { hasReportedTurnState, hasUnknownTurnState, unknownTurnCopy, withoutGuessedTurnState } from "../../../shared/session-turn-state";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import type { AppMode } from "../app/workspace-helpers";
 import type { AutopilotSidebarRun } from "../autopilot/AutopilotWorkspace";
 import { FlatProjectList } from "./FlatProjectList";
-import { buildFlatProjectGroups, type FlatProjectGroup, type FlatProjectItem } from "./flat-project-groups";
+import { buildFlatProjectGroups, sortFlatProjectItems } from "./flat-project-groups";
 import { SidebarViewSettingsPopover } from "./SidebarViewSettingsPopover";
 import { applySidebarViewSettings } from "./sidebar-view";
 import { deleteCleanWorktree } from "./worktree-delete";
@@ -64,6 +64,7 @@ import {
   type SidebarFolderView,
 } from "./folders";
 import { buildSessionDisplayNameMap, sessionDisplayName } from "./labels";
+import { useSessionTitles } from "./use-session-titles";
 import {
   formatDirectoryLabel,
   projectKey,
@@ -290,6 +291,8 @@ export interface SessionHubProps {
   worktreeDrivenMode?: boolean;
   /** Optional Cloud VM / DevContainer / hibernation badge metadata keyed by worktree key. */
   worktreeVms?: Readonly<Record<string, Omit<WorktreeVmBadgeProps, "language">>>;
+  /** Optional resolved semantic session titles keyed by session id (overrides IPC hook when supplied). */
+  sessionTitlesById?: ReadonlyMap<string, string>;
   /** Optional Cloud VM / DevContainer / hibernation badge metadata keyed by session id. */
   sessionVms?: Readonly<Record<string, Omit<WorktreeVmBadgeProps, "language">>>;
   /** Hibernates one or more worktrees by stopping their active terminals and chats. */
@@ -365,6 +368,9 @@ const copy = {
     removeFromBoard: "移出看板",
     removeFromBoardHint: "仅从看板移出，不影响侧栏与本地文件",
     sessionMenu: "会话操作",
+    sessionTitle: "会话标题",
+    renameSession: "重命名",
+    restoreAutoTitle: "恢复自动标题",
     chatMenu: "聊天操作",
     continueInTerminal: "在终端里继续",
     continueInTerminalHint: "在同一目录新建终端接续对话；成功后会停止当前聊天进程并收起标签页（记录仍可在搜索中找回）。",
@@ -444,6 +450,9 @@ const copy = {
     removeFromBoard: "Remove from Board",
     removeFromBoardHint: "Removes it from the board only. The sidebar and local files are unaffected.",
     sessionMenu: "Session actions",
+    sessionTitle: "Session title",
+    renameSession: "Rename",
+    restoreAutoTitle: "Restore auto title",
     chatMenu: "Chat actions",
     continueInTerminal: "Continue in a terminal",
     continueInTerminalHint: "Continue in a new terminal in the same directory; on success, stops this chat process and hides its tab (history stays searchable).",
@@ -509,11 +518,11 @@ const noNeeds: readonly NeedsYouRow[] = [];
 const noProjects: SidebarProjectsState = { directories: [], expanded: [] };
 
 type ContextMenu =
-  | { kind: "session"; id: string; x: number; y: number }
+  | { kind: "session"; id: string; x: number; y: number; renaming?: boolean }
   | { kind: "folder"; id: string; x: number; y: number; renaming?: boolean }
   | { kind: "directory"; id: string; x: number; y: number }
   | { kind: "worktree"; id: string; x: number; y: number }
-  | { kind: "chat"; id: string; x: number; y: number };
+  | { kind: "chat"; id: string; x: number; y: number; renaming?: boolean };
 /** Sessions tmux or the daemon may keep for the Hub (others are opened once and not kept). */
 const reorderable = (session: SessionRecord): boolean => isKeptSession(session) || session.provider === "shell";
 const newFolderId = (): string => `f-${globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`}`;
@@ -522,20 +531,6 @@ const UNATTACHED_REFRESH_MS = 60_000;
 const UNATTACHED_SHOWN = 5;
 const unattachedKey = (host: HostRecord, info: TmuxSessionInfo): string => `${hostConnectionKey(host)}\u0000${info.backend ?? "tmux"}\u0000${listedSessionTarget(info)}`;
 type ListedHost = [hostId: string, connectionKey: string];
-
-/** The flat projection emits sessions before chats. Restore mixed row order within each checkout. */
-function orderedProjectItems(group: FlatProjectGroup, orders: SidebarProjectsState["sessionOrders"]): FlatProjectItem[] {
-  if (!orders || group.items.length < 2) return group.items;
-  const byCheckout = new Map<string, FlatProjectItem[]>();
-  for (const item of group.items) {
-    const key = item.worktree ? projectKey(group.hostId, item.worktree.entry.path) : group.key;
-    const rows = byCheckout.get(key);
-    if (rows) rows.push(item);
-    else byCheckout.set(key, [item]);
-  }
-  return Array.from(byCheckout).flatMap(([key, rows]) =>
-    orders[key] ? orderByKeys(rows, (item) => `${item.kind}:${item.id}`, orders[key]) : rows);
-}
 
 function SidebarBrandRow(): React.JSX.Element {
   return (
@@ -644,6 +639,7 @@ export function SessionHub({
   onAttentionCount,
   worktrees: worktreeTools,
   worktreeDrivenMode = false,
+  sessionTitlesById: externalSessionTitlesById,
   onSleepWorktrees,
   onRemoveProject,
 }: SessionHubProps): React.JSX.Element {
@@ -1193,12 +1189,6 @@ export function SessionHub({
   };
 
   const typedItem = (item: string): string => item.startsWith("chat:") ? item : `session:${item}`;
-  const containerOrder = (scope: string): string[] => {
-    const container = containers.get(scope);
-    if (!container) return [];
-    return sidebarItems(container.sessions.filter((session) => !paneParents[session.id]), container.chats, projects.sessionOrders?.[scope])
-      .map((item) => item.key);
-  };
   const dropDirectory = (machine: SidebarFolderView, moving: string, target: string, edge: "before" | "after"): void => {
     const order = moveKey(machine.directories.map((directory) => directory.path), moving, target, edge);
     commitProjects((current) => ({ ...current, directoryOrders: { ...current.directoryOrders, [machine.id]: order } }));
@@ -1211,6 +1201,9 @@ export function SessionHub({
     }
     return map;
   }, [hosts]);
+  const { entries: sessionTitleEntries, titlesById: hookSessionTitlesById, setCustomTitle: setSessionCustomTitle } = useSessionTitles();
+  const effectiveSessionTitlesById = externalSessionTitlesById ?? hookSessionTitlesById;
+  const canRenameSession = typeof window !== "undefined" && typeof window.moshi?.invoke === "function";
 
   const flatGroups = useMemo(() => {
     if (!showProjects) return [];
@@ -1218,6 +1211,7 @@ export function SessionHub({
       folders: visibleFolders,
       localUser,
       sessionNamesById,
+      sessionTitlesById: effectiveSessionTitlesById,
       unreadCompletedSessionIds,
       selectedSessionId: selectedProjectSessionId,
       activeChatId: activeProjectChatId,
@@ -1225,9 +1219,10 @@ export function SessionHub({
       overviews,
       language,
     });
+    const itemSortBy = viewSettings.sortBy ?? "recent";
     const depth = viewSettings.directoryPathDepth;
     for (const group of groups) {
-      group.items = orderedProjectItems(group, projects.sessionOrders);
+      group.items = sortFlatProjectItems(group, itemSortBy, projects.sessionOrders);
       const host = hostById.get(group.hostId)?.host;
       if (host && depth && depth !== 1 && group.directoryPath) {
         const label = formatDirectoryLabel(group.directoryPath, host, depth, allDirectoryPaths);
@@ -1236,10 +1231,27 @@ export function SessionHub({
     }
     return groups;
   }, [
-    showProjects, visibleFolders, localUser, sessionNamesById, unreadCompletedSessionIds, selectedProjectSessionId,
-    activeProjectChatId, paneParents, overviews, language, projects.sessionOrders, viewSettings.directoryPathDepth,
-    hostById, allDirectoryPaths,
+    showProjects, visibleFolders, localUser, sessionNamesById, effectiveSessionTitlesById, unreadCompletedSessionIds,
+    selectedProjectSessionId, activeProjectChatId, paneParents, overviews, language, projects.sessionOrders,
+    viewSettings.sortBy, viewSettings.directoryPathDepth, hostById, allDirectoryPaths,
   ]);
+  const containerOrder = (scope: string): string[] => {
+    if (showProjects) {
+      const displayed: string[] = [];
+      for (const group of flatGroups) {
+        for (const item of group.items) {
+          if (item.kind === "worktree") continue;
+          const key = item.worktree ? projectKey(group.hostId, item.worktree.entry.path) : group.key;
+          if (key === scope) displayed.push(`${item.kind}:${item.id}`);
+        }
+      }
+      if (displayed.length) return displayed;
+    }
+    const container = containers.get(scope);
+    if (!container) return [];
+    return sidebarItems(container.sessions.filter((session) => !paneParents[session.id]), container.chats, projects.sessionOrders?.[scope])
+      .map((item) => item.key);
+  };
 
   const visitWorktree = (tree?: SidebarWorktreeView): void => {
     if (!tree || (!tree.sleeping && !tree.manualUnread)) return;
@@ -1557,6 +1569,9 @@ export function SessionHub({
           [hostId]: current.directoryOrders?.[hostId] ?? container.folder.directories.map((directory) => directory.path),
         },
         sessionOrders: { ...current.sessionOrders, [scope]: order },
+        ...(viewSettings.sortBy !== "manual"
+          ? { sidebarViewSettings: { ...current.sidebarViewSettings, sortBy: "manual" } }
+          : {}),
       }));
       if (session && reorderable(session)) {
         const after = order.slice(order.indexOf(typedItem(item)) + 1).find((key) => key.startsWith("session:"));
@@ -1583,9 +1598,22 @@ export function SessionHub({
     if (menu.kind === "chat") {
       const chat = chatList.find((candidate) => candidate.id === menu.id);
       if (!chat || !chats) return null;
+      const chatTitleKey = `chat:${chat.id}`;
+      const currentChatTitle = effectiveSessionTitlesById.get(chatTitleKey) ?? chat.title;
+      if (menu.renaming) {
+        return <InlineTextEdit className="sidebar-folder__rename" label={t.sessionTitle} value={currentChatTitle}
+          onSave={(title) => {
+            setMenu(undefined);
+            void setSessionCustomTitle(chatTitleKey, title).catch(() => undefined);
+          }}
+          onCancel={() => setMenu(undefined)} />;
+      }
+      const hasCustomChatTitle = sessionTitleEntries[chatTitleKey]?.source === "custom";
       const running = chat.status !== "stopped" && chat.status !== "unavailable";
       return (
         <>
+          {canRenameSession ? <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameSession}</button> : null}
+          {canRenameSession && hasCustomChatTitle ? <button type="button" role="menuitem" onClick={run(() => { void setSessionCustomTitle(chatTitleKey, "").catch(() => undefined); })}>{t.restoreAutoTitle}</button> : null}
           {chats.onForkSideChat
             ? <button type="button" role="menuitem" onClick={run(() => chats.onForkSideChat?.(chat))}>{t.sideChat}</button> : null}
           {chats.onHandoff
@@ -1607,6 +1635,18 @@ export function SessionHub({
     if (menu.kind === "session") {
       const session = allSessions.find((candidate) => candidate.id === menu.id);
       if (!session) return null;
+      const currentTitle = effectiveSessionTitlesById.get(session.id)
+        ?? sessionNamesById.get(session.id)
+        ?? sessionDisplayName(session, hostById.get(session.hostId)?.sessions ?? [session]);
+      if (menu.renaming) {
+        return <InlineTextEdit className="sidebar-folder__rename" label={t.sessionTitle} value={currentTitle}
+          onSave={(title) => {
+            setMenu(undefined);
+            void setSessionCustomTitle(session.id, title).catch(() => undefined);
+          }}
+          onCancel={() => setMenu(undefined)} />;
+      }
+      const hasCustomTitle = sessionTitleEntries[session.id]?.source === "custom";
       const unread = unreadCompletedSessionIds.has(session.id);
       const linkedTask = tasks.find((task) => task.sessionId === session.id)
         ?? (session.taskId ? tasks.find((task) => task.id === session.taskId) : undefined);
@@ -1619,9 +1659,11 @@ export function SessionHub({
       return (
         <>
           {linkedTask && onOpenTask ? <button type="button" role="menuitem" onClick={run(() => onOpenTask(linkedTask))}>{t.openTask}: {linkedTask.title}</button> : null}
+          {canRenameSession ? <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameSession}</button> : null}
+          {canRenameSession && hasCustomTitle ? <button type="button" role="menuitem" onClick={run(() => { void setSessionCustomTitle(session.id, "").catch(() => undefined); })}>{t.restoreAutoTitle}</button> : null}
           {canContinueInChat ? <button type="button" role="menuitem" title={t.continueInChatHint} onClick={run(() => onContinueSessionInChat?.(session))}>{t.continueInChat}</button> : null}
           {unread ? <button type="button" role="menuitem" onClick={run(() => onAcknowledgeSession(session.id))}>{t.markRead}</button> : null}
-          {onHandToBot ? <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: sessionNamesById.get(session.id) ?? sessionDisplayName(session, hostById.get(session.hostId)?.sessions ?? [session]), sessions: [session] }))}>{t.handToBot}</button> : null}
+          {onHandToBot ? <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: currentTitle, sessions: [session] }))}>{t.handToBot}</button> : null}
           <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteConnectionHint} onClick={run(() => onDeleteSession(session))}>{t.deleteConnection}</button>
           {worktreeTools && owningWorktree && !owningWorktree.entry.main ? (
             <button

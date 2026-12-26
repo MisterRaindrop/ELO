@@ -6,15 +6,26 @@ import type { WorktreeEntry } from "../../../shared/worktrees";
 import { chatRowState } from "../chat/structured-chats";
 import type { SidebarDirectoryView, SidebarFolderView } from "./folders";
 import { formatDirectoryLabel, projectKey } from "./projects";
+import { orderByKeys } from "./sidebar-order";
 import type { WorktreeOverviews } from "./useWorktreeOverviews";
 import { type SidebarWorktreeView, worktreeLabel } from "./worktree-groups";
 
 export type FlatItemStatus = "working" | "waiting" | "unread" | "idle";
+export type FlatProjectSortBy = "recent" | "manual" | "name";
+
+const FLAT_STATUS_RANK: Record<FlatItemStatus, number> = {
+  waiting: 3,
+  working: 2,
+  unread: 1,
+  idle: 0,
+};
 
 export interface FlatProjectItem {
   id: string;
   kind: "session" | "chat" | "worktree";
   title: string;
+  /** Optional tooltip showing both semantic title and raw session name when they differ. */
+  tooltip?: string;
   branch?: string;
   status: FlatItemStatus;
   hostId: string;
@@ -44,6 +55,8 @@ export interface FlatProjectGroupsInput {
   folders: readonly SidebarFolderView[];
   localUser?: string;
   sessionNamesById: ReadonlyMap<string, string>;
+  /** Optional concise semantic titles (native agent summary / AI summary / rule / custom) keyed by session id. */
+  sessionTitlesById?: ReadonlyMap<string, string>;
   unreadCompletedSessionIds?: ReadonlySet<string>;
   selectedSessionId?: string;
   activeChatId?: string;
@@ -96,14 +109,24 @@ function directoryItems(
           : input.unreadCompletedSessionIds?.has(session.id)
             ? "unread"
             : "idle";
+      const rawName = input.sessionNamesById.get(session.id) ?? session.remoteSessionId;
+      const semanticTitle = input.sessionTitlesById?.get(session.id)?.trim();
+      const title = semanticTitle || rawName;
+      const tooltip = semanticTitle && semanticTitle !== rawName ? `${semanticTitle}\n${rawName}` : undefined;
       items.push({
         ...context,
         kind: "session",
         id: session.id,
         session,
-        title: input.sessionNamesById.get(session.id) ?? session.remoteSessionId,
+        title,
+        ...(tooltip ? { tooltip } : {}),
         status,
-        activityMs: Date.parse(session.lastActivityAt ?? "") || 0,
+        activityMs: Math.max(
+          Date.parse(session.lastActivityAt ?? "") || 0,
+          Date.parse(session.createdAt ?? "") || 0,
+          session.worktree?.createdAt ?? 0,
+          session.programStatus?.stateSince ?? 0,
+        ),
       });
     }
     for (const chat of source.chats) {
@@ -111,14 +134,21 @@ function directoryItems(
       if (seen.has(key)) continue;
       seen.add(key);
       const { state } = chatRowState(chat.status, input.language);
+      const semanticTitle = input.sessionTitlesById?.get(`chat:${chat.id}`)?.trim();
+      const title = semanticTitle || chat.title;
+      const tooltip = semanticTitle && semanticTitle !== chat.title ? `${semanticTitle}\n${chat.title}` : undefined;
       items.push({
         ...context,
         kind: "chat",
         id: chat.id,
         chat,
-        title: chat.title,
+        title,
+        ...(tooltip ? { tooltip } : {}),
         status: state === "waiting" || state === "working" || state === "unread" ? state : "idle",
-        activityMs: Date.parse(chat.updatedAt ?? chat.createdAt) || 0,
+        activityMs: Math.max(
+          Date.parse(chat.updatedAt ?? "") || 0,
+          Date.parse(chat.createdAt ?? "") || 0,
+        ),
       });
     }
     if (!worktree || worktree.entry.main || worktree.sleeping || source.sessions.length || source.chats.length) return;
@@ -178,4 +208,37 @@ export function buildFlatProjectGroups(input: FlatProjectGroupsInput): FlatProje
     }
   }
   return groups;
+}
+
+/**
+ * Order conversations within a flat project group.
+ * Default ("recent") places newly created and most recently active conversations first across
+ * both terminal sessions and structured chats, matching Antigravity Desktop.
+ */
+export function sortFlatProjectItems(
+  group: FlatProjectGroup,
+  sortBy: FlatProjectSortBy = "recent",
+  sessionOrders?: Readonly<Record<string, readonly string[]>>,
+): FlatProjectItem[] {
+  if (group.items.length < 2) return group.items;
+  if (sortBy === "manual") {
+    if (!sessionOrders) return group.items;
+    const byCheckout = new Map<string, FlatProjectItem[]>();
+    for (const item of group.items) {
+      const key = item.worktree ? projectKey(group.hostId, item.worktree.entry.path) : group.key;
+      const rows = byCheckout.get(key);
+      if (rows) rows.push(item);
+      else byCheckout.set(key, [item]);
+    }
+    return Array.from(byCheckout).flatMap(([key, rows]) =>
+      sessionOrders[key] ? orderByKeys(rows, (item) => `${item.kind}:${item.id}`, sessionOrders[key]) : rows,
+    );
+  }
+  if (sortBy === "name") {
+    return [...group.items].sort((a, b) => a.title.localeCompare(b.title));
+  }
+  return [...group.items].sort((a, b) =>
+    b.activityMs - a.activityMs
+    || FLAT_STATUS_RANK[b.status] - FLAT_STATUS_RANK[a.status],
+  );
 }

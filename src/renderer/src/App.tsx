@@ -161,6 +161,7 @@ import { shellEscapePath } from "./terminal/terminal-paste";
 import { resolveTerminalFontFamily, resolveTerminalTheme } from "./terminal/terminal-appearance";
 import { createNewSessionDraftStore, hasNewSessionDraft } from "./session/new-session-draft";
 import { buildSessionDisplayNameMap, nextDaemonTerminalName, nextShellDisplayName, sessionDisplayName } from "./session/labels";
+import { useSessionTitles } from "./session/use-session-titles";
 import { layoutWithout, leafIds, mergeLoadedLayouts, moveSessionToPane, neighbor, splitLeaf, tabHandover, type PaneDirection } from "./terminal/split-layout";
 import { dropAllGpuRenderers, setGpuBudgetMode } from "./terminal/terminal-gpu";
 import { rearmInlineImages, rearmLigatures } from "./terminal/terminal-addons";
@@ -1135,6 +1136,7 @@ const AppWorkspace = memo(function AppWorkspace({
   );
   const hostsById = useMemo(() => new Map(existingHostRecords.map((host) => [host.id, host])), [existingHostRecords]);
   const sessionNamesById = useMemo(() => buildSessionDisplayNameMap(sessions), [sessions]);
+  const { titlesById: sessionTitlesById } = useSessionTitles();
   const openedSessionNames = useMemo(() => new Map(openedSessions.map((opened) => [
     opened.id, sessionNamesById.get(opened.id) ?? sessionDisplayName(sessionsById.get(opened.id) ?? opened, sessions),
   ])), [openedSessions, sessionNamesById, sessions, sessionsById]);
@@ -3878,6 +3880,7 @@ const AppWorkspace = memo(function AppWorkspace({
     worktreeOverviews: sharedWorktreeState.overviews,
     terminalNotes,
     foundDirectories,
+    sessionTitlesById,
     selectedSessionId,
     setExperienceMode,
     navigateWorkspace,
@@ -3903,7 +3906,7 @@ const AppWorkspace = memo(function AppWorkspace({
     label: language === "zh-CN" ? "语音聊天" : "Voice Chat",
     detail: language === "zh-CN" ? "打开语音助手" : "Open Voice Assistant",
     run: openVoiceAssistant,
-  }] : []), [activateAutopilot, activateBots, botSummary.conversations, botsEnabled, dailyChats.chats, displayHosts, foundDirectories, language, navigateWorkspace, openAddHost, openBoard, openBotConversation, openDailyChat, openNewDailyChat, openNewSession, openSearchPage, openSettings, openStructuredChat, openVoiceAssistant, requestRuntimeCenter, selectSession, selectedSessionId, setExperienceMode, setSettingsOpen, sharedWorktreeState.overviews, structuredChats.chats, t, terminalNotes, toggleSidebar, updater, voicePluginEnabled]);
+  }] : []), [activateAutopilot, activateBots, botSummary.conversations, botsEnabled, dailyChats.chats, displayHosts, foundDirectories, language, navigateWorkspace, openAddHost, openBoard, openBotConversation, openDailyChat, openNewDailyChat, openNewSession, openSearchPage, openSettings, openStructuredChat, openVoiceAssistant, requestRuntimeCenter, selectSession, selectedSessionId, sessionTitlesById, setExperienceMode, setSettingsOpen, sharedWorktreeState.overviews, structuredChats.chats, t, terminalNotes, toggleSidebar, updater, voicePluginEnabled]);
 
   const openBotDiff = useCallback((target: Parameters<typeof openBotWorkbenchTarget>[0]) => openBotWorkbenchTarget(target, true), [openBotWorkbenchTarget]);
   const openBotFile = useCallback((target: Parameters<typeof openBotWorkbenchTarget>[0]) => openBotWorkbenchTarget(target, false), [openBotWorkbenchTarget]);

@@ -110,6 +110,31 @@
   gap: 2px;
 }
 
+.flat-project-group__more {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--elo-muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+
+.flat-project-group__more:hover {
+  background: var(--elo-hover);
+  color: var(--elo-fg);
+}
+
+.flat-project-group__more:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
+}
+
 /* Spacious 36px session row — Claude Desktop 13.5px optical density, NO leading clutter icon */
 .flat-project-row {
   width: 100%;

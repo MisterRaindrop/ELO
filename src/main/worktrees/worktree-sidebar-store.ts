@@ -140,7 +140,7 @@ export function sanitizeSidebarViewSettings(value: unknown): SidebarViewSettings
   if (hostIds.length) result.hostIds = hostIds;
   if (repoKeys.length) result.repoKeys = repoKeys;
   if (value.groupBy === "status" || value.groupBy === "none") result.groupBy = value.groupBy;
-  if (value.sortBy === "recent" || value.sortBy === "name") result.sortBy = value.sortBy;
+  if (value.sortBy === "manual" || value.sortBy === "name") result.sortBy = value.sortBy;
   if (value.directoryPathDepth === "auto" || value.directoryPathDepth === 2 || value.directoryPathDepth === 3) result.directoryPathDepth = value.directoryPathDepth;
   for (const key of ["hideMainCheckout", "hideHiddenWorktreesSection", "hideSleeping", "hideDetachedHead"] as const) {
     if (value[key] === true) result[key] = true;

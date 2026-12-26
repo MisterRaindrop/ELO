@@ -15,6 +15,10 @@ export const activityChannels = {
   aiSummarySettingsGet: "activity:ai-summary-settings-get",
   /** Save inbox AI summary settings and return the updated readiness snapshot. */
   aiSummarySettingsSave: "activity:ai-summary-settings-save",
+  /** Read cached/resolved semantic sidebar titles keyed by session id. */
+  sessionTitlesGet: "activity:session-titles-get",
+  /** Set or clear a manual custom sidebar title for a session. */
+  sessionTitleSet: "activity:session-title-set",
   /** The Dock icon's badge: what the sidebar's bell counts. */
   badge: "activity:badge",
   /** The saved Agent notification switch and the sessions exposed by the unread tracking rule. */
@@ -27,6 +31,26 @@ export const activityChannels = {
 
 /** Main → window: a session notification was clicked; take its target (`focusTake`). */
 export const activityFocusChannel = "activity:focus-session";
+/** Main → window: resolved or customized sidebar session titles changed. */
+export const activitySessionTitlesChannel = "activity:session-titles-updated";
+
+export type SessionTitleSource = "custom" | "native" | "llm" | "rule";
+
+export interface SessionTitleEntry {
+  title: string;
+  source: SessionTitleSource;
+  conversationId?: string;
+  language?: Language;
+  updatedAt: number;
+}
+
+export type SessionTitlesSnapshot = Readonly<Record<string, SessionTitleEntry>>;
+
+export interface SetSessionTitleInput {
+  sessionId: string;
+  /** Empty or omitted clears the manual title and restores automatic summarization. */
+  title?: string;
+}
 
 export interface ActivityFocusTarget {
   hostId: string;

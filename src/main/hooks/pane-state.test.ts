@@ -207,3 +207,14 @@ it("preserves millisecond hook times and lets the next OSC turn supersede a dela
   const stoppedWithoutReport = applyTerminalState({ ...session, agentType: "antigravity" }, { ...stopped, programStatus: undefined });
   expect(stoppedWithoutReport.lastActivityAt).toBe(new Date(10_375).toISOString());
 });
+
+it("fills createdAt from daemon terminal createdAtMs without overwriting existing createdAt or lastActivityAt", () => {
+  const fromDaemon = applyTerminalState(session, { ...pane("zsh"), createdAtMs: 1_700_000_000_000 });
+  expect(fromDaemon.createdAt).toBe(new Date(1_700_000_000_000).toISOString());
+  expect(fromDaemon.lastActivityAt).toBeUndefined();
+  const preserved = applyTerminalState(
+    { ...session, createdAt: "2026-12-01T00:00:00.000Z" },
+    { ...pane("zsh"), createdAtMs: 1_700_000_000_000 },
+  );
+  expect(preserved.createdAt).toBe("2026-12-01T00:00:00.000Z");
+});

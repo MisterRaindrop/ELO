@@ -207,4 +207,94 @@ describe("FlatProjectList", () => {
     rerender(<FlatProjectList {...input} isGroupCollapsed={(key) => key === input.groups[0].key} onToggleGroup={onToggleGroup} />);
     expect(screen.queryByText("Build")).toBeNull();
   });
+
+  it("displays semantic title and shows the combined tooltip when tooltip metadata is provided", () => {
+    const input = props();
+    const customGroups = input.groups.map((group, index) => index === 0 ? {
+      ...group,
+      items: group.items.map((item) => item.id === "run"
+        ? { ...item, title: "Agy 桌面端语音调整", tooltip: "Agy 桌面端语音调整\nELO-25b8f153-antigravity" }
+        : item),
+    } : group);
+    render(<FlatProjectList {...input} groups={customGroups} />);
+    const titled = row("Agy 桌面端语音调整");
+    expect(titled).toHaveAttribute("title", "Agy 桌面端语音调整\nELO-25b8f153-antigravity");
+  });
+
+  it.each([
+    ["zh-CN", "▸ 展开其余 3 个会话", "⌄ 收起"],
+    ["en", "▸ Show 3 more", "⌄ Show less"],
+  ] as const)("folds overflow idle sessions past 5 per project and expands/collapses in %s", (language, moreLabel, lessLabel) => {
+    const items = Array.from({ length: 8 }, (_, index) => ({
+      id: `s-${index + 1}`,
+      kind: "session" as const,
+      title: `Conversation ${index + 1}`,
+      status: "idle" as const,
+      hostId: "mac",
+      directoryPath: repo,
+      directoryKey: "mac\0/src/cloudberry",
+      session: { ...working, hostId: "mac", id: `s-${index + 1}`, remoteSessionId: `s-${index + 1}`, runtimeState: "idle" as const },
+      activityMs: 1_000 - index,
+    }));
+    const overflowGroup: FlatProjectGroup = {
+      key: "mac\0/src/cloudberry",
+      directoryKey: "mac\0/src/cloudberry",
+      repo: "cloudberry",
+      hostId: "mac",
+      hostName: "Laptop",
+      isLocal: true,
+      directoryPath: repo,
+      active: true,
+      items,
+    };
+    render(<FlatProjectList {...props()} groups={[overflowGroup]} language={language} />);
+    expect(screen.getByText("Conversation 1")).toBeInTheDocument();
+    expect(screen.getByText("Conversation 5")).toBeInTheDocument();
+    expect(screen.queryByText("Conversation 6")).toBeNull();
+    expect(screen.queryByText("Conversation 8")).toBeNull();
+
+    const more = screen.getByRole("button", { name: moreLabel });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(more);
+    expect(screen.getByText("Conversation 6")).toBeInTheDocument();
+    expect(screen.getByText("Conversation 8")).toBeInTheDocument();
+
+    const less = screen.getByRole("button", { name: lessLabel });
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(less);
+    expect(screen.queryByText("Conversation 6")).toBeNull();
+    expect(screen.getByRole("button", { name: moreLabel })).toBeInTheDocument();
+  });
+
+  it("keeps selected and active rows visible even when positioned past the 5-item fold limit", () => {
+    const items = Array.from({ length: 8 }, (_, index) => ({
+      id: `s-${index + 1}`,
+      kind: "session" as const,
+      title: `Conversation ${index + 1}`,
+      status: index === 6 ? "working" as const : "idle" as const,
+      hostId: "mac",
+      directoryPath: repo,
+      directoryKey: "mac\0/src/cloudberry",
+      session: { ...working, hostId: "mac", id: `s-${index + 1}`, remoteSessionId: `s-${index + 1}`, runtimeState: index === 6 ? "working" as const : "idle" as const },
+      activityMs: 1_000 - index,
+    }));
+    const overflowGroup: FlatProjectGroup = {
+      key: "mac\0/src/cloudberry",
+      directoryKey: "mac\0/src/cloudberry",
+      repo: "cloudberry",
+      hostId: "mac",
+      hostName: "Laptop",
+      isLocal: true,
+      directoryPath: repo,
+      active: true,
+      items,
+    };
+    render(<FlatProjectList {...props()} groups={[overflowGroup]} selectedSessionId="s-8" language="zh-CN" />);
+    // Items 1..5 + active item 7 + selected item 8 remain visible; only idle item 6 is folded.
+    expect(screen.getByText("Conversation 5")).toBeInTheDocument();
+    expect(screen.queryByText("Conversation 6")).toBeNull();
+    expect(screen.getByText("Conversation 7")).toBeInTheDocument();
+    expect(screen.getByText("Conversation 8")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "▸ 展开其余 1 个会话" })).toBeInTheDocument();
+  });
 });

@@ -7,8 +7,8 @@ import { hasActiveSidebarViewSettings } from "./sidebar-view";
 import "./sidebar-view.css";
 
 const copy = {
-  "zh-CN": { title: "侧栏视图设置", scope: "选择范围", hosts: "主机", projects: "项目", allHosts: "所有主机", allProjects: "所有项目", group: "分组依据", groups: ["项目", "状态", "无分组"], sort: "排序方式", sorts: ["手动排序", "最近活跃", "名称"], depth: "目录路径层级", depths: ["自动", "1 级", "2 级", "3 级"], filters: "筛选条件", sleeping: "隐藏休眠项", main: "隐藏默认分支", detached: "隐藏游离 HEAD", hidden: "隐藏「隐藏的 worktree」入口", emptyWorktrees: "折叠久未用的空 worktree", inactive: "隐藏不活跃项", off: "关闭", reset: "重置筛选", days: (n: number) => `${n}天`, selected: (n: number) => `已选 ${n} 个` },
-  en: { title: "Sidebar view settings", scope: "Scope", hosts: "Hosts", projects: "Projects", allHosts: "All hosts", allProjects: "All projects", group: "Group by", groups: ["Project", "Status", "None"], sort: "Sort by", sorts: ["Manual", "Recent activity", "Name"], depth: "Folder path depth", depths: ["Auto", "1 level", "2 levels", "3 levels"], filters: "Filters", sleeping: "Hide sleeping", main: "Hide default branch", detached: "Hide detached HEAD", hidden: "Hide hidden-worktrees row", emptyWorktrees: "Fold stale empty worktrees", inactive: "Hide inactive", off: "Off", reset: "Reset", days: (n: number) => `${n}d`, selected: (n: number) => `${n} selected` },
+  "zh-CN": { title: "侧栏视图设置", scope: "选择范围", hosts: "主机", projects: "项目", allHosts: "所有主机", allProjects: "所有项目", group: "分组依据", groups: ["项目", "状态", "无分组"], sort: "排序方式", sorts: ["最近活跃", "手动排序", "名称"], depth: "目录路径层级", depths: ["自动", "1 级", "2 级", "3 级"], filters: "筛选条件", sleeping: "隐藏休眠项", main: "隐藏默认分支", detached: "隐藏游离 HEAD", hidden: "隐藏「隐藏的 worktree」入口", emptyWorktrees: "折叠久未用的空 worktree", inactive: "隐藏不活跃项", off: "关闭", reset: "重置筛选", days: (n: number) => `${n}天`, selected: (n: number) => `已选 ${n} 个` },
+  en: { title: "Sidebar view settings", scope: "Scope", hosts: "Hosts", projects: "Projects", allHosts: "All hosts", allProjects: "All projects", group: "Group by", groups: ["Project", "Status", "None"], sort: "Sort by", sorts: ["Recent activity", "Manual", "Name"], depth: "Folder path depth", depths: ["Auto", "1 level", "2 levels", "3 levels"], filters: "Filters", sleeping: "Hide sleeping", main: "Hide default branch", detached: "Hide detached HEAD", hidden: "Hide hidden-worktrees row", emptyWorktrees: "Fold stale empty worktrees", inactive: "Hide inactive", off: "Off", reset: "Reset", days: (n: number) => `${n}d`, selected: (n: number) => `${n} selected` },
 } as const;
 
 const iconProps = {
@@ -35,7 +35,7 @@ function normalizePatch(next: SidebarViewSettings): SidebarViewSettings {
   if (next.hostIds?.length) clean.hostIds = next.hostIds;
   if (next.repoKeys?.length) clean.repoKeys = next.repoKeys;
   if (next.groupBy === "status" || next.groupBy === "none") clean.groupBy = next.groupBy;
-  if (next.sortBy === "recent" || next.sortBy === "name") clean.sortBy = next.sortBy;
+  if (next.sortBy === "manual" || next.sortBy === "name") clean.sortBy = next.sortBy;
   if (next.directoryPathDepth === "auto" || next.directoryPathDepth === 2 || next.directoryPathDepth === 3) clean.directoryPathDepth = next.directoryPathDepth;
   if (next.hideSleeping) clean.hideSleeping = true;
   if (next.hideMainCheckout) clean.hideMainCheckout = true;
@@ -92,7 +92,7 @@ export function SidebarViewSettingsPopover({ language, value, hosts, projects, o
       {scope("repoKeys", projects, t.projects, t.allProjects)}
       <hr className="sidebar-view__sep" />
       <Segments label={t.group} values={["project", "status", "none"] as const} labels={t.groups} value={value.groupBy ?? "project"} onChange={(groupBy) => patch({ groupBy })} />
-      <Segments label={t.sort} values={["manual", "recent", "name"] as const} labels={t.sorts} value={value.sortBy ?? "manual"} onChange={(sortBy) => patch({ sortBy })} />
+      <Segments label={t.sort} values={["recent", "manual", "name"] as const} labels={t.sorts} value={value.sortBy ?? "recent"} onChange={(sortBy) => patch({ sortBy })} />
       <Segments label={t.depth} values={["auto", 1, 2, 3] as const} labels={t.depths} value={value.directoryPathDepth ?? 1} onChange={(directoryPathDepth) => patch({ directoryPathDepth })} />
       <hr className="sidebar-view__sep" />
       <div className="sidebar-view__heading">{t.filters}</div>

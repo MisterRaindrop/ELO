@@ -20,6 +20,7 @@ export interface BuildPaletteCommandsInput {
   worktreeOverviews: Record<string, WorktreeOverview | undefined>;
   terminalNotes: TerminalNotes;
   foundDirectories: Record<string, string>;
+  sessionTitlesById?: ReadonlyMap<string, string>;
   selectedSessionId?: string;
   setExperienceMode(mode: ExperienceMode): void;
   navigateWorkspace(route: WorkspaceRoute): void;
@@ -75,12 +76,21 @@ export function buildPaletteCommands(input: BuildPaletteCommandsInput): PaletteC
       shortcut: "⌘N",
       run: input.openNewDailyChat,
     },
-    ...input.structuredChats.map((chat) => ({
-      id: `chat:${chat.id}`,
-      label: chat.title,
-      detail: `${agentLabel(chat.agent)} Chat · ${location(chat.hostId, chat.cwd)}`,
-      run: () => input.openStructuredChat(chat),
-    })),
+    ...input.structuredChats.map((chat) => {
+      const semanticTitle = input.sessionTitlesById?.get(`chat:${chat.id}`)?.trim();
+      const label = semanticTitle || chat.title;
+      const detail = [
+        `${agentLabel(chat.agent)} Chat`,
+        semanticTitle && semanticTitle !== chat.title ? chat.title : undefined,
+        location(chat.hostId, chat.cwd),
+      ].filter(Boolean).join(" · ");
+      return {
+        id: `chat:${chat.id}`,
+        label,
+        detail,
+        run: () => input.openStructuredChat(chat),
+      };
+    }),
     ...(input.botsEnabled
       ? input.botConversations.map((conversation) => ({
         id: `bot:${conversation.id}`,
@@ -89,12 +99,22 @@ export function buildPaletteCommands(input: BuildPaletteCommandsInput): PaletteC
         run: () => input.openBotConversation(conversation.id),
       }))
       : []),
-    ...input.displayHosts.flatMap((snapshot) => snapshot.sessions.map((session) => ({
-      id: `session:${session.id}`,
-      label: sessionDisplayName(session, snapshot.sessions),
-      detail: `${t.terminal} · ${location(session.hostId, sessionDirectory(session, input.terminalNotes, input.foundDirectories))}`,
-      run: () => input.selectSession(session),
-    }))),
+    ...input.displayHosts.flatMap((snapshot) => snapshot.sessions.map((session) => {
+      const rawName = sessionDisplayName(session, snapshot.sessions);
+      const semanticTitle = input.sessionTitlesById?.get(session.id)?.trim();
+      const label = semanticTitle || rawName;
+      const detail = [
+        t.terminal,
+        semanticTitle && semanticTitle !== rawName ? rawName : undefined,
+        location(session.hostId, sessionDirectory(session, input.terminalNotes, input.foundDirectories)),
+      ].filter(Boolean).join(" · ");
+      return {
+        id: `session:${session.id}`,
+        label,
+        detail,
+        run: () => input.selectSession(session),
+      };
+    })),
     { id: "view:board", label: t.workspaceBoard, detail: t.paletteView, shortcut: "⇧⌘B", run: input.openBoard },
     { id: "view:terminal", label: t.terminal, detail: t.paletteView, run: () => view("terminal") },
     {

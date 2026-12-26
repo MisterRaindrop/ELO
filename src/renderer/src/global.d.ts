@@ -41,6 +41,8 @@ interface MoshiBridge {
   onBotSkillUpdateChanged?(listener: (snapshot: BotSkillUpdateSnapshot) => void): () => void;
   /** A notification about a session was clicked: take its target from main (`activity:focus-take`). */
   onSessionFocus?(listener: () => void): () => void;
+  /** Resolved or customized semantic titles for sidebar sessions (`activity:session-titles-updated`). */
+  onSessionTitlesChanged?(listener: (titles: import("../../shared/activity").SessionTitlesSnapshot) => void): () => void;
   /** A host's hooks were brought up to date when it connected (`hooks:updated`). */
   onHooksUpdated?(listener: (status: import("../../shared/hook-contracts").HostHookStatus) => void): () => void;
   /** Live Agent quota/rate-limit snapshot updates (`rate-limits:updated`). */

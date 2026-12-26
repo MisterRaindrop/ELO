@@ -22,7 +22,9 @@ type ActivityItem = {
 export function latestSidebarActivity(item: ActivityItem): number {
   const timestamp = (value?: string): number => value ? Date.parse(value) || 0 : 0;
   let latest = item.entry?.activityAt ?? 0;
-  for (const session of item.sessions) latest = Math.max(latest, timestamp(session.lastActivityAt));
+  for (const session of item.sessions) {
+    latest = Math.max(latest, timestamp(session.lastActivityAt), timestamp(session.createdAt), session.worktree?.createdAt ?? 0);
+  }
   for (const chat of item.chats) latest = Math.max(latest, timestamp(chat.updatedAt), timestamp(chat.createdAt));
   return latest;
 }
@@ -68,7 +70,7 @@ export function hasActiveSidebarViewSettings(settings: SidebarViewSettings = {})
   return Boolean(
     settings.hostIds?.length || settings.repoKeys?.length
     || (settings.groupBy && settings.groupBy !== "project")
-    || (settings.sortBy && settings.sortBy !== "manual")
+    || (settings.sortBy && settings.sortBy !== "recent")
     || (settings.directoryPathDepth && settings.directoryPathDepth !== 1)
     || settings.hideSleeping || settings.hideMainCheckout || settings.hideDetachedHead
     || settings.hideHiddenWorktreesSection || settings.hideInactiveDays || settings.hideEmptyWorktreesDays,

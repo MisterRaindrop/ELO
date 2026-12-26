@@ -24,6 +24,9 @@ it("applies scope, grouping, sorting, path depth, inactivity and reset independe
   fireEvent.click(screen.getByText("Projects", { selector: "summary" }));
   fireEvent.click(screen.getByRole("checkbox", { name: "Project A" }));
   fireEvent.click(within(screen.getByRole("group", { name: "Group by" })).getByRole("button", { name: "Status" }));
+  expect(within(screen.getByRole("group", { name: "Sort by" })).getByRole("button", { name: "Recent activity" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(within(screen.getByRole("group", { name: "Sort by" })).getByRole("button", { name: "Manual" }));
+  expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ sortBy: "manual" }));
   fireEvent.click(within(screen.getByRole("group", { name: "Sort by" })).getByRole("button", { name: "Name" }));
   fireEvent.click(within(screen.getByRole("group", { name: "Folder path depth" })).getByRole("button", { name: "Auto" }));
   fireEvent.click(within(screen.getByRole("group", { name: "Fold stale empty worktrees" })).getByRole("button", { name: "7d" }));

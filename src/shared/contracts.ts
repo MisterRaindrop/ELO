@@ -142,6 +142,8 @@ export interface SessionRecord {
   runtimeState: SessionRuntimeState;
   attentionType?: "permission" | "plan" | "question";
   pendingTool?: string;
+  /** ISO timestamp when this session (or its backing terminal) was created. */
+  createdAt?: string;
   lastActivityAt?: string;
   preview?: string;
   taskId?: string;

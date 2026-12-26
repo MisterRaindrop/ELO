@@ -14,6 +14,8 @@ import {
   type ActivityPreview,
   type ActivityPreviewInput,
   type AgentNotificationContext,
+  type SessionTitlesSnapshot,
+  type SetSessionTitleInput,
 } from "../../shared/activity";
 import { redactSecretLines } from "../../shared/bot-text-scan";
 import { defaultPluginModelSettings, pluginModelNameProblem, pluginModelProviders } from "../../shared/plugins/plugin-model-settings";
@@ -25,6 +27,8 @@ export interface ActivityIpcDeps {
   preview?: (input: ActivityPreviewInput) => Promise<ActivityPreview>;
   aiSummarySettingsGet?: () => Promise<ActivityAiSummarySettingsSnapshot>;
   aiSummarySettingsSave?: (input: unknown) => Promise<ActivityAiSummarySettingsSnapshot>;
+  sessionTitlesGet?: () => Promise<SessionTitlesSnapshot>;
+  sessionTitleSet?: (input: SetSessionTitleInput) => Promise<SessionTitlesSnapshot>;
   /** Sets the Dock badge text ("" clears it); absent where there is no Dock. */
   setBadge?: (text: string) => void;
   notify: (input: ActivityNotifyInput) => void;
@@ -84,6 +88,15 @@ export function activityHandlers(deps: ActivityIpcDeps): Record<string, (input: 
     [activityChannels.aiSummarySettingsSave]: async (input: unknown): Promise<ActivityAiSummarySettingsSnapshot> => {
       validateAiSummarySettings(input);
       return deps.aiSummarySettingsSave?.(input) ?? defaultAiSummarySnapshot();
+    },
+    [activityChannels.sessionTitlesGet]: async (): Promise<SessionTitlesSnapshot> =>
+      deps.sessionTitlesGet?.() ?? {},
+    [activityChannels.sessionTitleSet]: async (input: unknown): Promise<SessionTitlesSnapshot> => {
+      if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid session title request");
+      const { sessionId, title } = input as Record<string, unknown>;
+      if (typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 200) throw new Error("Invalid session ID");
+      if (title !== undefined && (typeof title !== "string" || title.length > 200)) throw new Error("Invalid session title");
+      return deps.sessionTitleSet?.({ sessionId, ...(title !== undefined ? { title } : {}) }) ?? {};
     },
     [activityChannels.badge]: (input: unknown): void => {
       const count = (input as { count?: unknown } | null)?.count;

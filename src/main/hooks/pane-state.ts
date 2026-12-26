@@ -132,7 +132,14 @@ export function applyTerminalState(session: SessionRecord, pane: PaneHookState |
   const agentType = processAgent?.id ?? session.agentType ?? pane?.agent
     ?? inferAgentFromSessionName(pane?.sessionName, pane?.currentCommand)
     ?? inferAgentFromSessionName(session.tmuxPane, pane?.currentCommand) ?? inferAgentFromSessionName(session.remoteSessionId, pane?.currentCommand);
-  const current = agentType ? { ...session, agentType } : session;
+  const createdAt = session.createdAt ?? (pane?.createdAtMs && Number.isFinite(pane.createdAtMs) && pane.createdAtMs > 0
+    ? new Date(pane.createdAtMs).toISOString()
+    : undefined);
+  const current: SessionRecord = {
+    ...session,
+    ...(agentType ? { agentType } : {}),
+    ...(createdAt ? { createdAt } : {}),
+  };
   // Retained done/error is display-only at the shell prompt. Even the same app in front
   // is a new invocation until it sends its own report; matching its name proves no continuity.
   const atShell = /^-?(?:bash|zsh|sh|fish|dash|ksh|tcsh)$/u.test(pane?.currentCommand.split("/").at(-1) ?? "");
