@@ -170,6 +170,7 @@ export interface AppOverlaysProps {
   sidebarProjectsRef: MutableRefObject<SidebarProjectsState>;
   changeSidebarProjects: (nextOrUpdater: SidebarProjectsState | ((current: SidebarProjectsState) => SidebarProjectsState)) => void;
   refreshWorktrees: (hostId: string) => void;
+  onWorktreesDeleted?: (removed: ReadonlyArray<{ hostId: string; path: string }>) => void;
   sessionDeleteRequest?: { name: string; warning: string; remove(): Promise<void> };
   setSessionDeleteRequest: Dispatch<SetStateAction<{ name: string; warning: string; remove(): Promise<void> } | undefined>>;
   closePaneRequest?: { session: SessionRecord; busy?: boolean };
@@ -244,6 +245,7 @@ export function AppOverlays({
   sidebarProjectsRef,
   changeSidebarProjects,
   refreshWorktrees,
+  onWorktreesDeleted,
   sessionDeleteRequest,
   setSessionDeleteRequest,
   closePaneRequest,
@@ -272,6 +274,7 @@ export function AppOverlays({
     for (const hostId of new Set(removed.map((entry) => entry.hostId))) {
       refreshWorktrees(hostId);
     }
+    onWorktreesDeleted?.(removed);
   };
 
   return (

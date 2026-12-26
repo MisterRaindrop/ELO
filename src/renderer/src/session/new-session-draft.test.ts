@@ -1,8 +1,31 @@
 // @vitest-environment jsdom
-import { afterEach, expect, it, vi } from "vitest";
-import { createNewSessionDraftStore, hasNewSessionDraft, NEW_SESSION_DRAFT_KEY } from "./new-session-draft";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  createNewSessionDraftStore,
+  findWorktreeRepo,
+  forgetRecentDirectories,
+  hasNewSessionDraft,
+  NEW_SESSION_DRAFT_KEY,
+  NEW_SESSION_RECENT_KEY,
+  readRecentDirectories,
+  reconcileDeletedWorktreesInComposer,
+  rememberRecentDirectory,
+  subscribeRecentDirectories,
+} from "./new-session-draft";
+import { worktreeKey } from "./worktree-groups";
 
-afterEach(() => { sessionStorage.clear(); vi.restoreAllMocks(); });
+let localStore: Map<string, string>;
+beforeEach(() => {
+  localStore = new Map();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => localStore.get(key) ?? null,
+    setItem: (key: string, value: string) => { localStore.set(key, value); },
+    removeItem: (key: string) => { localStore.delete(key); },
+    clear: () => { localStore.clear(); },
+  });
+});
+
+afterEach(() => { sessionStorage.clear(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 it.each([
   { name: "custom session" }, { checkoutChosen: true }, { taskName: "task" },
@@ -81,4 +104,133 @@ it("releases previews on app teardown while leaving saved text available", () =>
   draft.dispose();
   expect(revoke).toHaveBeenCalledWith("blob:unload");
   expect(createNewSessionDraftStore(true).getSnapshot()).toMatchObject({ prompt: "restore after reload", images: [] });
+});
+
+it("prunes deleted worktrees and their subdirectories from recent directories and notifies subscribers", () => {
+  const listener = vi.fn();
+  const unsubscribe = subscribeRecentDirectories(listener);
+  rememberRecentDirectory("local", "/Users/me/ELO");
+  rememberRecentDirectory("local", "/Users/me/.moshi/worktrees/ELO-25b8f153");
+  rememberRecentDirectory("local", "/Users/me/.moshi/worktrees/ELO-25b8f153/apps/web");
+  rememberRecentDirectory("other", "/Users/me/.moshi/worktrees/ELO-25b8f153");
+  listener.mockClear();
+
+  const updated = forgetRecentDirectories([{ hostId: "local", path: "/Users/me/.moshi/worktrees/ELO-25b8f153" }]);
+  expect(updated).toEqual({
+    local: ["/Users/me/ELO"],
+    other: ["/Users/me/.moshi/worktrees/ELO-25b8f153"],
+  });
+  expect(readRecentDirectories()).toEqual(updated);
+  expect(JSON.parse(localStorage.getItem(NEW_SESSION_RECENT_KEY)!)).toEqual(updated);
+  expect(listener).toHaveBeenCalledTimes(1);
+
+  // Calling again when nothing matches is a no-op.
+  forgetRecentDirectories([{ hostId: "local", path: "/Users/me/.moshi/worktrees/missing" }]);
+  expect(listener).toHaveBeenCalledTimes(1);
+  unsubscribe();
+});
+
+it("resolves a deleted worktree's parent repo from cached overviews", () => {
+  const overview = {
+    hostId: "local",
+    directories: { "/Users/me/.moshi/worktrees/ELO-25b8f153/sub": { repo: "/Users/me/ELO", worktree: "/Users/me/.moshi/worktrees/ELO-25b8f153" } },
+    repos: [{
+      path: "/Users/me/ELO",
+      worktrees: [
+        { path: "/Users/me/ELO", branch: "main", main: true, bare: false, locked: false, prunable: false, moshi: false },
+        { path: "/Users/me/.moshi/worktrees/ELO-25b8f153", branch: "moshi/fix", main: false, bare: false, locked: false, prunable: false, moshi: true },
+      ],
+    }],
+    checkedAt: 1,
+  };
+  expect(findWorktreeRepo(overview, "/Users/me/.moshi/worktrees/ELO-25b8f153/")).toBe("/Users/me/ELO");
+  expect(findWorktreeRepo(overview, "/Users/me/.moshi/worktrees/unknown")).toBeUndefined();
+});
+
+it("moves draft and newSessionContext from a deleted worktree back to its parent repo without losing prompt text", () => {
+  const store = createNewSessionDraftStore();
+  const wtPath = "/Users/me/.moshi/worktrees/ELO-25b8f153";
+  const repoPath = "/Users/me/ELO";
+  store.update({
+    hostId: "local",
+    directory: wtPath,
+    prompt: "keep typing",
+    checkout: "worktree",
+    checkoutChosen: true,
+    taskName: "old",
+    branchName: "moshi/old",
+    runSetup: false,
+    initialized: true,
+    context: {
+      hostId: "local",
+      directory: wtPath,
+      fromWorktree: true,
+      parentWorktreeKey: worktreeKey("local", wtPath),
+      folderId: "f1",
+    },
+  });
+
+  const result = reconcileDeletedWorktreesInComposer({
+    removed: [{ hostId: "local", path: wtPath, repo: repoPath }],
+    draft: store.getSnapshot(),
+    newSessionContext: {
+      hostId: "local",
+      directory: wtPath,
+      fromWorktree: true,
+      parentWorktreeKey: worktreeKey("local", wtPath),
+      folderId: "f1",
+    },
+  });
+
+  expect(result.draftPatch).toEqual({
+    hostId: "local",
+    directory: repoPath,
+    context: { hostId: "local", directory: repoPath, folderId: "f1" },
+    checkout: "current",
+    start: { kind: "head" },
+    taskName: "",
+    branchName: "",
+    runSetup: true,
+    checkoutChosen: false,
+    initialized: true,
+  });
+  expect(result.contextChanged).toBe(true);
+  expect(result.nextNewSessionContext).toEqual({ hostId: "local", directory: repoPath, folderId: "f1" });
+  expect(result.clearParentWorktreeRef).toBe(true);
+  store.update(result.draftPatch!);
+  expect(store.getSnapshot().prompt).toBe("keep typing");
+  expect(store.getSnapshot().directory).toBe(repoPath);
+});
+
+it("falls back to an empty initial project when a deleted worktree has no distinct parent repo", () => {
+  const store = createNewSessionDraftStore();
+  const wtPath = "/Users/me/.moshi/worktrees/ELO-25b8f153";
+  store.update({ hostId: "local", directory: wtPath, initialized: true });
+  const result = reconcileDeletedWorktreesInComposer({
+    removed: [{ hostId: "local", path: wtPath }],
+    draft: store.getSnapshot(),
+  });
+  expect(result.draftPatch).toMatchObject({ hostId: "local", directory: undefined, initialized: true });
+  expect(result.contextChanged).toBe(false);
+});
+
+it("retargets an empty draft to the parent repo when deleting the active session's worktree", () => {
+  const store = createNewSessionDraftStore();
+  store.update({ hostId: "local", directory: "/Users/me/other", initialized: true });
+  const wtEntry = { hostId: "local", path: "/Users/me/.moshi/worktrees/ELO-25b8f153", repo: "/Users/me/ELO" };
+  const emptyResult = reconcileDeletedWorktreesInComposer({
+    removed: [wtEntry],
+    draft: store.getSnapshot(),
+    activeViewRemovedEntry: wtEntry,
+  });
+  expect(emptyResult.draftPatch).toMatchObject({ hostId: "local", directory: "/Users/me/ELO", initialized: true });
+
+  // A non-empty draft for an unrelated project is left intact.
+  store.update({ prompt: "working on other" });
+  const nonEmptyResult = reconcileDeletedWorktreesInComposer({
+    removed: [wtEntry],
+    draft: store.getSnapshot(),
+    activeViewRemovedEntry: wtEntry,
+  });
+  expect(nonEmptyResult.draftPatch).toBeUndefined();
 });
