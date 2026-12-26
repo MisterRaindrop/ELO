@@ -789,7 +789,18 @@ impl MobileServer {
                 }
                 previous.result.clone()
             } else {
-                if writes.pending == MAX_PENDING || writes.receipts.len() == MAX_RECEIPTS {
+                if writes.receipts.len() >= MAX_RECEIPTS {
+                    let oldest_completed = writes
+                        .receipts
+                        .iter()
+                        .filter_map(|(k, receipt)| receipt.completed.map(|stamp| (stamp, k.clone())))
+                        .min_by_key(|(stamp, _)| *stamp)
+                        .map(|(_, k)| k);
+                    if let Some(evict_key) = oldest_completed {
+                        writes.receipts.remove(&evict_key);
+                    }
+                }
+                if writes.pending >= MAX_PENDING || writes.receipts.len() >= MAX_RECEIPTS {
                     return Err(CoreError::retryable(
                         ErrorCode::Unavailable,
                         "mobile write queue is full",

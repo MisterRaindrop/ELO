@@ -212,6 +212,7 @@ public struct SystemPreferences: Equatable, Sendable {
     public var canRepairCache: Bool { isRemote && cacheNeedsRepair && remotePersistence is any RecoverableWorkspacePersistence }
     @ObservationIgnored private var persistence: (any WorkspacePersistence)?
     @ObservationIgnored private var canSave = true
+    @ObservationIgnored private var pendingSnapshot: Task<Void, Never>?
     @ObservationIgnored private var pendingPreferences: Task<Void, Never>?
     // Writes already scheduled for a detached Mac must still see the last
     // committed queues of that pairing, even if a different one is now active.
@@ -277,9 +278,10 @@ public struct SystemPreferences: Equatable, Sendable {
         // cannot establish which grant produced an offline workspace.
         let directory = URL.applicationSupportDirectory.appending(path: "Moshi", directoryHint: .isDirectory)
         let persistence: any WorkspacePersistence = supplied ?? FileWorkspacePersistence(
-            url: directory.appending(path: "live-\(client.credentials.pairingCacheKey).json")
+            url: directory.appending(path: "live-\(client.credentials.pairingCacheKey).json"),
+            asyncWrites: true
         )
-        drainPreferences()
+        drainPendingWrites()
         detachAgentQueues()
         canSave = false
         isRestoringCache = true
@@ -364,7 +366,7 @@ public struct SystemPreferences: Equatable, Sendable {
 
     /// Leave the current workspace without removing the saved Mac pairing.
     public func detach() {
-        drainPreferences()
+        drainPendingWrites()
         detachAgentQueues()
         canSave = false
         isRestoringCache = false
@@ -765,6 +767,7 @@ public struct SystemPreferences: Equatable, Sendable {
             withMutation(keyPath: \.preferences) { storedPreferences.pendingTaskCreation = draft }
         }
     }
+
     private func applyRemote(_ value: WorkspaceSnapshot, updateSyncTime: Bool = true) {
         let snapshotChanged = replaceSnapshot(value)
         let firstSync = !hasCompletedInitialSync
@@ -1018,9 +1021,21 @@ public struct SystemPreferences: Equatable, Sendable {
         persist(.preferences)
     }
 
+    private func drainSnapshot() {
+        guard let pendingSnapshot else { return }
+        pendingSnapshot.cancel()
+        self.pendingSnapshot = nil
+        if canSave, let disk = activeDisk { enqueue(.snapshot, on: disk) }
+    }
+
+    private func drainPendingWrites() {
+        drainSnapshot()
+        drainPreferences()
+    }
+
     /// A lifecycle boundary must not leave the latest edit waiting for a timer.
     public func flushPersistence() async {
-        drainPreferences()
+        drainPendingWrites()
         _ = await writeTail?.result
     }
 
@@ -1028,7 +1043,17 @@ public struct SystemPreferences: Equatable, Sendable {
         guard canSave, let disk = activeDisk else { return }
         var parts = changes
         if creatingTask { parts.remove(.journal) }
-        if !parts.isEmpty { enqueue(parts, on: disk) }
+        // Coalesce only replaceable snapshots, before the FIFO captures the
+        // document. Journal and queue commits must still wait for durable I/O.
+        if parts == .snapshot, let file = disk as? FileWorkspacePersistence, file.asyncWrites {
+            guard pendingSnapshot == nil else { return }
+            pendingSnapshot = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                self?.drainSnapshot()
+            }
+        } else if !parts.isEmpty {
+            enqueue(parts, on: disk)
+        }
     }
 
     // A standalone Chat page and the warm pool may have different models for
@@ -1114,6 +1139,11 @@ public struct SystemPreferences: Equatable, Sendable {
         _ parts: WorkspaceChanges, on disk: any WorkspacePersistence, preferences: Preferences? = nil,
         queueEdit: (@MainActor (inout Preferences) throws -> Void)? = nil
     ) -> Task<Void, Error> {
+        if parts.contains(.snapshot) {
+            // A full save (including an explicit retry) supersedes the timer.
+            pendingSnapshot?.cancel()
+            pendingSnapshot = nil
+        }
         let captured = WorkspaceDocument(snapshot: snapshot, preferences: preferences ?? self.preferences)
         let task = Task { [weak self, previous = writeTail, generation = connectionGeneration, queueState] in
             _ = await previous?.result

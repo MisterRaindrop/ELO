@@ -701,6 +701,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
             host.sshPort === input.sshPort,
         );
     if (requestedHostId && !existing) throw new Error("Host not found");
+    if (!requestedHostId && input.createOnly === true && existing) {
+      throw new Error("Host already exists; edit the existing SSH host instead");
+    }
     const hostId = existing?.id ?? randomUUID();
     const sameSshIdentity = existing?.username === username &&
       existing.address.toLowerCase() === address.toLowerCase() && existing.sshPort === input.sshPort;

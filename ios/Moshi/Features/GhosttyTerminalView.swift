@@ -111,8 +111,8 @@ final class TerminalHolder: UIView {
     }
     private var appearance: Appearance?
     private var scrollbar: TerminalScrollbar?
-    private(set) var cellWidth: CGFloat = 0
     private(set) var cellHeight: CGFloat = 20
+    private(set) var cellWidth: CGFloat = 9
     private weak var model: LiveTerminalModel?
     private var pinchResize: (Int, Int)?
     var canDisplayOutput: Bool { renderingVisible && window != nil }
@@ -318,7 +318,10 @@ final class TerminalHolder: UIView {
     /// Only rows below both the clip edge and the cursor can add to the lift.
     func contentBottom(visibleHeight: CGFloat) -> CGFloat {
         let cursor = cursorBottom ?? 0
+        if alternateScreenEnabled { return max(cursor, bounds.height) }
         guard cellHeight > 0, visibleHeight > 0, visibleHeight < bounds.height else { return cursor }
+        // At exactly one cell from the bottom, a final occupied row can still be hidden.
+        if cursor > 0, cursor > bounds.height - cellHeight { return cursor }
         let firstRow = Int(max(visibleHeight, cursor) / cellHeight)
         guard let last = surface?.lastNonBlankViewportRow(startingAt: firstRow) else { return cursor }
         return max(cursor, CGFloat(last + 1) * cellHeight)
@@ -413,8 +416,10 @@ final class TerminalHolder: UIView {
         // UI metrics are for layout only. Only the in-memory IO callback above
         // changes the remote PTY size, after Ghostty has applied the grid resize.
         let scale = window?.screen.scale ?? UIScreen.main.scale
-        cellWidth = CGFloat(size.cellWidthPixels) / scale
         cellHeight = CGFloat(size.cellHeightPixels) / scale
+        if size.cellWidthPixels > 0 {
+            cellWidth = CGFloat(size.cellWidthPixels) / scale
+        }
     }
     func terminalDidRequestClipboardConfirmation(_ request: TerminalClipboardConfirmationRequest) {
         guard let model else {

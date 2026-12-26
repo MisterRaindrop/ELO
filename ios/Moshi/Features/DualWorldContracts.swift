@@ -186,7 +186,7 @@ struct MinimalAgentOption: Identifiable, Equatable, Hashable, Sendable {
         .init(id: "claude-sonnet", brand: "claude", provider: "Claude", model: "Sonnet 4.6", shortLabel: "Sonnet", isClaude: true, agentCLI: "claude", dailyChatModelID: nil),
         .init(id: "codex", brand: "codex", provider: "Codex", model: "GPT-5.4", shortLabel: "GPT-5.4", isClaude: false, agentCLI: "codex", dailyChatModelID: nil),
         .init(id: "gemini", brand: "gemini", provider: "Gemini", model: "3 Pro", shortLabel: "Gemini", isClaude: false, agentCLI: "gemini", dailyChatModelID: nil),
-        .init(id: "agy", brand: "antigravity", provider: "Antigravity", model: "Neon", shortLabel: "Neon", isClaude: false, agentCLI: "agy", dailyChatModelID: nil),
+        .init(id: "agy", brand: "antigravity", provider: "Antigravity", model: "Neon", shortLabel: "Neon", isClaude: false, agentCLI: "antigravity", dailyChatModelID: nil),
     ]
 }
 

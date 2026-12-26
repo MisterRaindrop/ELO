@@ -185,11 +185,14 @@ export class BotAccess {
   }
 
   /** Grants (adds them and passes what they held to the Bot) or declines a waiting request. */
-  decide(requestId: string, grant: boolean): BotAccessRequest {
+  decide(requestId: string, grant: boolean, options: { expectedHeld?: number; requireWaiting?: boolean } = {}): BotAccessRequest {
     const { store } = this.options;
     const request = store.request(requestId);
     if (!request) throw new Error("这个请求已不存在");
     const bot = this.requireBot(request.botId);
+    if (options.expectedHeld !== undefined && request.held.length !== options.expectedHeld) {
+      throw new Error("这个请求刚收到新留言，请刷新查看后再决定");
+    }
     // A granted request that still holds messages hands them on again when granted again.
     if (grant && request.state === "granted" && request.held.length) {
       const kept = this.handOn(request);
@@ -197,7 +200,10 @@ export class BotAccess {
       this.options.changed?.();
       return publicRequest(store.request(requestId)!, bot.name);
     }
-    if (request.state !== "waiting") return publicRequest(request, bot.name);
+    if (request.state !== "waiting") {
+      if (options.requireWaiting) throw new Error("这个请求已由其他设备处理，请刷新列表");
+      return publicRequest(request, bot.name);
+    }
     let kept: HeldWake[] = [];
     if (grant) {
       // Room first: a full list refuses the grant and leaves the request, and what it holds, waiting.

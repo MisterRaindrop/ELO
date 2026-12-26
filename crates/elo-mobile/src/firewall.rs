@@ -248,6 +248,7 @@ mobile_commands! {
     Git {
         "mobile:git-defaults-get" => true,
         "mobile:git-defaults-save" => false,
+        "mobile:pr-mr-list" => true,
         "mobile:pr-watch-list" => true,
         "mobile:pr-watch-remove" => false,
         "mobile:pr-watch-upsert" => false,
@@ -280,6 +281,7 @@ mobile_commands! {
     Knowledge {
         "mobile:knowledge-entry" => true,
         "mobile:knowledge-generate-report" => false,
+        "mobile:knowledge-list" => true,
         "mobile:knowledge-pending" => true,
         "mobile:knowledge-review" => false,
         "mobile:knowledge-search" => true,
@@ -363,6 +365,7 @@ mobile_commands! {
         "mobile:cloud-vm-action" => false,
         "mobile:inbox" => true,
         "mobile:inbox-action" => false,
+        "mobile:mcp-list" => true,
         "mobile:secret-cancel" => false,
         "mobile:secret-requests" => true,
         "mobile:secret-submit" => false,

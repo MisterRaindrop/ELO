@@ -17,6 +17,7 @@ import MoshiCore
         let warmAgents: Int
 
         init(capacity: Int, isUplink: Bool, route: TransportRouteStatus.Kind, constrained: Bool) {
+            // A paired Mac can move to LAN even when its credentials include a relay.
             prioritizeForeground = isUplink || route == .relay
             warmTerminals = constrained ? 0 : min(max(0, capacity - 1), prioritizeForeground ? 1 : 3)
             warmAgents = min(1, warmTerminals)

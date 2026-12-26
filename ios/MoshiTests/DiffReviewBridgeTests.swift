@@ -30,6 +30,21 @@ final class DiffReviewBridgeTests: XCTestCase {
         XCTAssertEqual(bridge.formattedPrompt(), "")
     }
 
+    @MainActor func testBindSessionIsolatesAnnotationsAcrossRepositories() {
+        let bridge = DiffReviewBridge()
+        bridge.bindSession(id: "s1", hostID: "mac", directory: "/work/repo-a")
+        bridge.addAnnotation(filePath: "A.swift", startLine: 1, endLine: 1, snippetLines: [], comment: "Fix A")
+        XCTAssertEqual(bridge.annotations.map(\.filePath), ["A.swift"])
+
+        bridge.bindSession(id: "s2", hostID: "linux", directory: "/work/repo-b")
+        XCTAssertTrue(bridge.annotations.isEmpty)
+        bridge.addAnnotation(filePath: "B.swift", startLine: 2, endLine: 2, snippetLines: [], comment: "Fix B")
+        XCTAssertEqual(bridge.annotations.map(\.filePath), ["B.swift"])
+
+        bridge.bindSession(id: "s1", hostID: "mac", directory: "/work/repo-a")
+        XCTAssertEqual(bridge.annotations.map(\.filePath), ["A.swift"])
+    }
+
     @MainActor func testFormatsRepositoryLocationsCommentsAndSnippetsInOrder() {
         let bridge = DiffReviewBridge()
         bridge.bindSession(id: "session-1", hostID: "mac", directory: "/work/moshi")
@@ -65,6 +80,12 @@ final class DiffReviewBridgeTests: XCTestCase {
         let prompt = try await bridge.sendToActiveSession(store: WorkspaceStore())
 
         XCTAssertEqual(prompt, bridge.formattedPrompt())
+        XCTAssertEqual(bridge.fallbackDraft, prompt)
+        XCTAssertEqual(bridge.annotations.count, 1)
+        bridge.bindSession(id: nil, hostID: "mac", directory: "/work/other")
+        XCTAssertNil(bridge.fallbackDraft)
+        XCTAssertTrue(bridge.annotations.isEmpty)
+        bridge.bindSession(id: nil, hostID: "mac", directory: "/work/moshi")
         XCTAssertEqual(bridge.fallbackDraft, prompt)
         XCTAssertEqual(bridge.annotations.count, 1)
         bridge.clear()

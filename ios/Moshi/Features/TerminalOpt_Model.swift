@@ -152,11 +152,15 @@ extension MacClient: LiveTerminalTransport {
     }
 
     func hydrateResumeState(_ state: SessionInstantCache.TerminalResumeState?) {
+        replaceResumeState(state)
+        attachmentID = state?.attachmentId ?? UUID().uuidString
+    }
+
+    private func replaceResumeState(_ state: SessionInstantCache.TerminalResumeState?) {
         if state != resumeState { liveGridSurface = nil }
         resumeSaveTask?.cancel()
         resumeSaveTask = nil
         resumeState = state
-        attachmentID = state?.attachmentId ?? UUID().uuidString
     }
 
     func terminalSurfaceDidRender() {
@@ -254,7 +258,9 @@ extension MacClient: LiveTerminalTransport {
     /// Both transports pull the next response only after this returns. Apply
     /// backpressure to the source instead of growing Ghostty's serial queue.
     private func waitForParser(run: UUID) async throws {
+        // Ghostty buffers output even before a surface attaches, with a 1 MiB cap.
         guard let view, view.pendingOutputByteCount >= 512 * 1024 else { return }
+        flushFrame()
         while runID == run, self.view === view, view.pendingOutputByteCount > 128 * 1024 {
             try await Task.sleep(for: .milliseconds(4))
         }
@@ -423,14 +429,18 @@ extension MacClient: LiveTerminalTransport {
             // Layout may have changed while opening, or another client (such as desktop) may have
             // resized the PTY while this stream was suspended.
             if opened.resumed || columns != openingColumns || rows != openingRows { updateSize(columns: columns, rows: rows) }
-            let resumedGrid = opened.resumed && canResumeGrid && !(opened.initialOutput?.reset ?? false)
-            if !resumedGrid, opened.initialOutput?.reset != true { resetGrid() }
+            let initialTruncated = opened.initialOutput?.truncated == true
+            let initialResetsGrid = opened.initialOutput?.reset == true || initialTruncated
+            let resumedGrid = opened.resumed && canResumeGrid && !initialResetsGrid
+            if !resumedGrid, !initialResetsGrid { resetGrid() }
             var cursor = resumedGrid ? resume?.lastCursor ?? 0 : 0
             if let initial = opened.initialOutput {
                 try await applyOutput(initial, run: run)
                 cursor = initial.cursor
             }
-            persistResume(generation: opened.generation, cursor: cursor)
+            if !initialTruncated {
+                persistResume(generation: opened.generation, cursor: cursor)
+            }
             if opened.initialOutput?.exitCode != nil { return nil }
             func confirmLive() {
                 if firstLiveReadAt == nil { firstLiveReadAt = .now }
@@ -440,7 +450,9 @@ extension MacClient: LiveTerminalTransport {
             func consume(_ output: TerminalOutput, bytes: Data? = nil) async throws {
                 cursor = output.cursor
                 try await applyOutput(output, run: run, bytes: bytes, confirmedTransport: opened.transport)
-                persistResume(generation: opened.generation, cursor: cursor)
+                if !output.truncated {
+                    persistResume(generation: opened.generation, cursor: cursor)
+                }
             }
             if prefersBinaryStream, client.supportsBinaryTerminalStream {
                 // The open reply confirms the PTY attachment. Stream frames
@@ -610,7 +622,10 @@ extension MacClient: LiveTerminalTransport {
 
     private func applyOutput(_ output: TerminalOutput, run: UUID, bytes: Data? = nil, confirmedTransport: String? = nil) async throws {
         let isEmpty = bytes?.isEmpty ?? output.data.isEmpty
-        if output.reset {
+        if output.reset || output.truncated {
+            // Invalidate the old cursor before replay can suspend. Later complete
+            // packets still belong to the attachment returned by openTerminal.
+            if output.truncated { replaceResumeState(nil) }
             lastResyncedAt = Date()
             resetGrid()
             if isEmpty { snapshot?.received() }

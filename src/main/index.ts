@@ -879,7 +879,9 @@ app.whenReady().then(async () => {
   // not over ssh: daemon sessions must work with Remote Login off. Other hosts go over ssh.
   const hostCommands = hostRoutedRunner(sshRunner, new LocalCommandRunner(processRunner),
     (host) => commandsRunHere(host, localUser, hostsWithDaemonSessions.has(host.id)));
-  const sessionChat = new MobileSessionChat(() => coordinator.getSnapshot(), sessionBackends, hostCommands);
+  const sessionChat = new MobileSessionChat(() => coordinator.getSnapshot(), sessionBackends, hostCommands, {
+    launchDefaults: () => agentLaunchDefaults.get(),
+  });
   // 设置 › 统计和使用情况: Agent usage read from this Mac and (read-only, over ssh) every host, and
   // Moshi's own counters. The working time follows the hook states each host sync brings in.
   usageCounters = new UsageCounters({ dataDirectory });
@@ -2255,6 +2257,13 @@ app.whenReady().then(async () => {
   ));
   commandRegistry.set("mobile:knowledge-status", mobileKnowledge.status);
   commandRegistry.set("mobile:knowledge-pending", mobileKnowledge.pending);
+  commandRegistry.set("mobile:knowledge-list", async () => {
+    const { entries } = await mobileKnowledge.pending();
+    const documents = entries.filter((entry) => entry.kind === "report");
+    const memories = entries.filter((entry) => entry.kind === "experience");
+    const skills = entries.filter((entry) => entry.kind === "skill");
+    return { documents, memories, skills };
+  });
   commandRegistry.set("mobile:knowledge-search", mobileKnowledge.search);
   commandRegistry.set("mobile:knowledge-entry", mobileKnowledge.entry);
   commandRegistry.set("mobile:knowledge-review", mobileKnowledge.review);
@@ -2789,6 +2798,19 @@ app.whenReady().then(async () => {
     getProviderSecrets: getMobileProviderSecrets,
   });
   commandRegistry.set("mobile:pr-watch-list", mobilePrFlywheel.listWatches);
+  commandRegistry.set("mobile:pr-mr-list", async () => {
+    const { watches } = await mobilePrFlywheel.listWatches();
+    const toRow = (watch: (typeof watches)[number]) => ({
+      id: watch.id,
+      title: watch.prNumber !== null ? `#${watch.prNumber}${watch.branch ? ` · ${watch.branch}` : ""}` : (watch.branch ?? watch.id),
+      repository: watch.repositoryPath.split(/[\\/]/u).pop() ?? watch.repositoryPath,
+      status: watch.lastStatus ?? (watch.enabled ? "watching" : "paused"),
+    });
+    return {
+      pullRequests: watches.filter((watch) => watch.forge === "github").map(toRow),
+      mergeRequests: watches.filter((watch) => watch.forge === "gitlab").map(toRow),
+    };
+  });
   commandRegistry.set("mobile:pr-watch-upsert", mobilePrFlywheel.upsertWatch);
   commandRegistry.set("mobile:pr-watch-remove", mobilePrFlywheel.removeWatch);
   commandRegistry.set("mobile:pr-distill", mobilePrFlywheel.distillPr);

@@ -14,20 +14,41 @@ public struct DiffReviewItem: Identifiable, Equatable, Sendable {
 @Observable @MainActor public final class DiffReviewBridge {
     public static let shared = DiffReviewBridge()
 
+    private struct Scope: Hashable {
+        let sessionID: String?
+        let hostID: String?
+        let repository: String?
+    }
+
     public private(set) var activeSessionID: String?
     public private(set) var activeHostID: String?
     public private(set) var activeRepository: String?
     public private(set) var annotations: [DiffReviewItem] = []
     /// A prompt ready to paste into a composer when the bound Agent cannot receive it.
     public private(set) var fallbackDraft: String?
+    // Only inactive scopes live here. Keeping a copy of the active array
+    // would force every annotation edit to copy the entire review.
+    @ObservationIgnored private var scopedAnnotations: [Scope: [DiffReviewItem]] = [:]
+    @ObservationIgnored private var scopedFallbackDrafts: [Scope: String] = [:]
     private var isSending = false
 
     public init() {}
 
+    private var currentScope: Scope {
+        Scope(sessionID: activeSessionID, hostID: activeHostID, repository: activeRepository)
+    }
+
     public func bindSession(id: String?, hostID: String?, directory: String?) {
+        let next = Scope(sessionID: id, hostID: hostID, repository: directory)
+        let previous = currentScope
+        guard next != previous else { return }
+        if !annotations.isEmpty { scopedAnnotations[previous] = annotations }
+        scopedFallbackDrafts[previous] = fallbackDraft
         activeSessionID = id
         activeHostID = hostID
         activeRepository = directory
+        annotations = scopedAnnotations.removeValue(forKey: next) ?? []
+        fallbackDraft = scopedFallbackDrafts.removeValue(forKey: next)
     }
 
     public func addAnnotation(filePath: String, startLine: Int, endLine: Int, snippetLines: [String], comment: String) {
@@ -80,22 +101,20 @@ public struct DiffReviewItem: Identifiable, Equatable, Sendable {
         isSending = true
         defer { isSending = false }
 
-        let repository = activeRepository
-        let session = activeSessionID
-        let host = activeHostID
+        let scope = currentScope
         let connection = store.connectionGeneration
-        let (prompt, sentIDs) = await Self.prepare(annotations, repository: repository)
+        let (prompt, sentIDs) = await Self.prepare(annotations, repository: scope.repository)
         func validateReview() throws {
             try Task.checkCancellation()
             guard connection == store.connectionGeneration else { throw MacError.disconnected }
-            guard activeSessionID == session, activeHostID == host, activeRepository == repository,
+            guard currentScope == scope,
                   sentIDs.isSubset(of: annotations.lazy.map(\.id)) else { throw CancellationError() }
         }
         try validateReview()
 
         let chat = "mobile:session-chat"
         let send = "mobile:session-chat-send"
-        guard let sessionID = session, let hostID = host,
+        guard let sessionID = scope.sessionID, let hostID = scope.hostID,
               store.session(sessionID)?.hostID == hostID,
               let client = store.macClient, store.capabilities.contains(chat), store.capabilities.contains(send) else {
             fallbackDraft = prompt
@@ -119,8 +138,16 @@ public struct DiffReviewItem: Identifiable, Equatable, Sendable {
             "sequence": .number(sequence), "text": .string(prompt)
         ])
         guard receipt["sent"].bool else { throw MacError.invalidResponse }
-        annotations.removeAll { sentIDs.contains($0.id) }
-        fallbackDraft = nil
+        // A successful send belongs to its original repository even if the
+        // user switched sessions while waiting for the receipt.
+        if currentScope == scope {
+            annotations.removeAll { sentIDs.contains($0.id) }
+            fallbackDraft = nil
+        } else {
+            scopedAnnotations[scope]?.removeAll { sentIDs.contains($0.id) }
+            if scopedAnnotations[scope]?.isEmpty == true { scopedAnnotations[scope] = nil }
+            scopedFallbackDrafts[scope] = nil
+        }
         return prompt
     }
 }

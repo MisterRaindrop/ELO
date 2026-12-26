@@ -315,6 +315,7 @@ async function registerMobileHostCommands(
         },
       },
       commands: runner,
+      ...(services.launchDefaults ? { launchDefaults: services.launchDefaults } : {}),
     }, hostEntry.host, start, hostEntry.sessions.flatMap(savedSessionNames));
   };
   const inspectGit = commands.get(ipcChannels.remoteGitInspect);
@@ -367,10 +368,15 @@ async function registerMobileHostCommands(
     commands.set("mobile:session-start", async (value) => {
       const input = object(value);
       const { agent, worktreeBase } = input;
+      const normalizedAgent = agent === undefined || (typeof agent === "string" && !agent.trim())
+        ? "shell"
+        : typeof agent === "string" && agent.trim().toLowerCase() === "agy"
+          ? "antigravity"
+          : agent;
       // Translate the phone's worktree options before applying desktop validation.
       const start = parseStartSessionInput({
         ...input,
-        agent: agent === undefined || (typeof agent === "string" && !agent.trim()) ? "shell" : agent,
+        agent: normalizedAgent,
         taskName: input.worktreeTask ?? input.taskName,
         branchName: input.worktreeBranch ?? input.branchName,
         baseRef: typeof worktreeBase === "string" && worktreeBase && !worktreeBase.startsWith("refs/")
@@ -642,6 +648,7 @@ export class MobileServer {
       hubVersion: this.options.version, now: this.now,
     });
     this.options.commands.set("remote-mcp:list", (value) => workspace.mcpList(value));
+    this.options.commands.set("mobile:mcp-list", (value) => workspace.mcpList(value ?? {}));
     this.options.commands.set("remote-mcp:toggle", (value) => workspace.mcpToggle(value));
     this.options.commands.set("remote-preview:ports", (value) => workspace.previewPorts(value));
     this.options.commands.set("mobile:diagnostics", (value, capabilities = this.capabilities()) => workspace.diagnostics(value, capabilities));
@@ -1379,6 +1386,25 @@ export class MobileServer {
     if (previous) {
       if (previous.fingerprint !== fingerprint) throw new RequestError(409, "操作编号已用于其他请求");
       return this.waitForWrite(previous.result);
+    }
+    if (this.requests.size >= 10_000) {
+      const now = this.now();
+      for (const [existingKey, existingRecord] of this.requests) {
+        if (existingRecord.completedAt !== undefined && now - existingRecord.completedAt > 10 * 60_000) {
+          this.requests.delete(existingKey);
+        }
+      }
+      if (this.requests.size >= 10_000) {
+        let oldestKey: string | undefined;
+        let oldestAt = Infinity;
+        for (const [existingKey, existingRecord] of this.requests) {
+          if (existingRecord.completedAt !== undefined && existingRecord.completedAt < oldestAt) {
+            oldestAt = existingRecord.completedAt;
+            oldestKey = existingKey;
+          }
+        }
+        if (oldestKey !== undefined) this.requests.delete(oldestKey);
+      }
     }
     if (this.requests.size >= 10_000 || [...this.requests.values()].filter((record) => record.completedAt === undefined).length >= MAX_PENDING_WRITES) {
       throw new RequestError(429, "操作过于频繁，请稍后重试");

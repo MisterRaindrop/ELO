@@ -225,7 +225,7 @@ private struct RemoteBotChat: View {
             messages: timeline.messages, context: context, senderNames: senderNames,
             actions: cardActions, busy: acting, isReplying: isReplying,
             canLoadEarlier: canPage && timeline.canLoadEarlier, loadingEarlier: loadingOlder,
-            state: scroll, contextSignature: snapshot.hashValue,
+            state: scroll, contextSignature: context.signature,
             onLoadEarlier: { Task { await loadOlder() } }, scrollCommand: scrollCommand,
             onScrollCommandConsumed: { scrollCommand = .bottom(animated: true) }
         )

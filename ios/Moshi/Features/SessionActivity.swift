@@ -121,14 +121,17 @@ import MoshiCore
 
     static func respond(_ info: [String: String], action: String, text: String) async {
         if let conversationID = info["botConversationID"] {
+            let mac = info["macFingerprint"]
             // A button pressed on the notification is answered in place; only a tap opens the chat.
             switch action {
             case "approve", "deny":
                 guard let executionID = info["executionID"], let approvalID = info["approvalID"] else { return }
-                await OutsideActions.answer(executionID: executionID, approvalID: approvalID, approve: action == "approve")
+                await OutsideActions.answer(executionID: executionID, approvalID: approvalID,
+                                            approve: action == "approve", macFingerprint: mac)
             case "reply":
-                await OutsideActions.reply(conversationID: conversationID, text: text)
+                await OutsideActions.reply(conversationID: conversationID, text: text, macFingerprint: mac)
             default:
+                guard await OutsideActions.notificationStore(for: mac) != nil else { return }
                 BotMonitor.shared.requestedConversationID = conversationID
             }
             return

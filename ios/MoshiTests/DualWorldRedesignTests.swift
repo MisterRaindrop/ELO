@@ -801,6 +801,8 @@ import XCTest
         let unselected = form.buildRemoteDraftPayload()
         XCTAssertNil(unselected["runHostId"])
         XCTAssertNil(unselected["hostIds"])
+        XCTAssertEqual(unselected["allowAllHosts"], false)
+        XCTAssertEqual(MinimalAgentOption.defaults.first { $0.id == "agy" }?.agentCLI, "antigravity")
         form.reset()
         XCTAssertTrue(form.allowAllHosts)
         XCTAssertFalse(form.canCreate)

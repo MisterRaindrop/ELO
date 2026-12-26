@@ -35,6 +35,35 @@ import Testing
         #expect(await disk.document?.preferences.lastTerminalMacFingerprint == "fingerprint")
     }
 
+    @Test func coalescedSnapshotsUseLatestStateAndDrainBeforeChangingPairing() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = FileWorkspacePersistence(url: root.appending(path: "first.json"), asyncWrites: true)
+        let other = FileWorkspacePersistence(url: root.appending(path: "second.json"), asyncWrites: true)
+        let store = await WorkspaceStore(persistence: disk)
+        for i in 1...50 { try store.renameTask("v1", title: "Edit \(i)") }
+        #expect(!FileManager.default.fileExists(atPath: disk.url.path))
+        for _ in 0..<100 {
+            if FileManager.default.fileExists(atPath: disk.url.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(try await disk.load()?.snapshot == store.snapshot)
+        try store.renameTask("v1", title: "Before connection")
+        let preview = store.snapshot
+        try await store.connect(to: client(), persistence: other)
+        #expect(try await disk.load()?.snapshot == preview)
+        #expect(try await other.load() == nil)
+        await store.refreshRemote(using: {
+            MacSnapshotResponse(workspace: PreviewData.workspace(), name: "Mac", version: "1", protocol: 1, capabilities: [])
+        })
+        try store.renameTask("v1", title: "Before detach")
+        let remote = store.snapshot
+        store.detach()
+        await store.flushPersistence()
+        #expect(try await other.load()?.snapshot == remote)
+        #expect(try await disk.load()?.snapshot == preview)
+    }
+
     @Test func preferenceOnlyLaunchAndEditsDoNotRewriteSnapshotOrJournal() async throws {
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -175,6 +175,26 @@ private actor TerminalFixture: LiveTerminalTransport {
         XCTAssertTrue(polls.isEmpty)
     }
 
+    func testTruncatedBytesWithoutResetDiscardHistoryAndCursorButKeepAttachment() async throws {
+        let model = LiveTerminalModel()
+        let fixture = BinaryTerminalFixture(initialOutput: TerminalOutput(cursor: 7, data: "old history"))
+        let target = try session()
+        var saved: [SessionInstantCache.TerminalResumeState] = []
+        model.saveTerminalResume = { saved.append($0) }
+        let run = Task { await model.run(client: fixture, session: target) }
+        defer { run.cancel() }
+        await waitUntil { await fixture.streamRequests.count == 1 }
+        await fixture.emit(.bytes(cursor: 8, data: Data("new".utf8), reset: false, truncated: true))
+        await waitUntil { model.lastResyncedAt != nil && model.recentOutput == "new" }
+        model.flushTerminalResume()
+        XCTAssertTrue(saved.isEmpty)
+        await fixture.emit(.data(cursor: 9, text: " tail", truncated: false))
+        await waitUntil { model.recentOutput == "new tail" }
+        model.flushTerminalResume()
+        XCTAssertEqual(saved.last?.lastCursor, 9)
+        XCTAssertEqual(saved.last?.attachmentId, "attachment")
+    }
+
     func testBinaryStream404FallsBackToPollingFromOpenCursor() async throws {
         let model = LiveTerminalModel()
         let fixture = BinaryTerminalFixture(initialOutput: TerminalOutput(cursor: 7, data: "open "),

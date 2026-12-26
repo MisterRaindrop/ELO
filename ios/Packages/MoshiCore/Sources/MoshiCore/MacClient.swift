@@ -411,12 +411,12 @@ public final class MacClient: Sendable {
         "mobile:activity-preview", "mobile:ai-settings-get", "mobile:plugin-model-catalog",
         "mobile:agent-defaults-get", "mobile:worktree-cleanup-scan", "mobile:notification-prefs-get",
         "mobile:bot-control-get", "mobile:git-defaults-get", "mobile:knowledge-status",
-        "mobile:knowledge-pending", "mobile:knowledge-search", "mobile:knowledge-entry", "mobile:plugins-list",
+        "mobile:knowledge-pending", "mobile:knowledge-search", "mobile:knowledge-entry", "mobile:knowledge-list", "mobile:plugins-list",
         "mobile:session-image-thumb", "mobile:checkpoint-list",
         "mobile:global-search", "mobile:thread-summary", "mobile:project-scripts",
         "mobile:tracker-sources", "mobile:tracker-items",
         "mobile:artifacts-list", "mobile:notes-list", "mobile:cli-status", "mobile:env-doctor",
-        "mobile:secret-requests", "mobile:pr-watch-list", "mobile:runtime-controls-get",
+        "mobile:secret-requests", "mobile:pr-watch-list", "mobile:pr-mr-list", "mobile:runtime-controls-get",
         "mobile:bot-snapshot", "mobile:bot-messages", "mobile:bot-image", "mobile:bot-model-options",
         "mobile:bot-threads", "mobile:bot-schedule-list", "mobile:bot-needs-you", "mobile:bot-items",
         "mobile:bot-item", "mobile:bot-repo-rules", "mobile:bot-soul", "mobile:bot-memory",
@@ -429,7 +429,7 @@ public final class MacClient: Sendable {
         "remote-directory:list", "remote-file:read", "remote-git:inspect", "remote-git-diff:read",
         "remote-git-commit:read", "remote-git:branches", "remote-git:pr-list", "remote-files:search",
         "remote-git:worktrees", "remote-git:issues", "remote-git:pr-comments",
-        "remote-mcp:list", "remote-preview:ports", "mobile:diagnostics", "mobile:uplink-space-status",
+        "remote-mcp:list", "mobile:mcp-list", "remote-preview:ports", "mobile:diagnostics", "mobile:uplink-space-status",
         "voice:list", "voice:config", "voice:codex-models",
     ]
     public convenience init(credentials: PairedMac, requestTimeout: TimeInterval = 30) {

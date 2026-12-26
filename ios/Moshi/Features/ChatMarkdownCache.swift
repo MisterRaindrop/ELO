@@ -62,6 +62,7 @@ final class ChatMarkdownCache: @unchecked Sendable {
         options: .caseInsensitive
     )
     nonisolated private static let trailingMediaURLPunctuation = CharacterSet(charactersIn: ".,;!?*")
+    private static let inlineMarkdownMarkers = CharacterSet(charactersIn: "*_~`[<&\\\n\r")
 
     private struct CodeKey: Hashable {
         let code: String
@@ -361,7 +362,12 @@ final class ChatMarkdownCache: @unchecked Sendable {
 
     private func linkified(for source: String, generation: Int?) -> AttributedString {
         value(in: linkifiedText, for: source, generation: generation) {
-            linkify(source)
+            // Skip parsing long plain text. ChatLink bounds its bare-path scan
+            // separately so explicit links and formatting survive in long replies.
+            if source.utf8.count > 8_000, source.rangeOfCharacter(from: Self.inlineMarkdownMarkers) == nil {
+                return AttributedString(source)
+            }
+            return linkify(source)
         }
     }
 

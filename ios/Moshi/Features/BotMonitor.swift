@@ -270,7 +270,8 @@ import MoshiCore
         content.body = String(body.prefix(180))
         content.sound = .default
         content.threadIdentifier = "bot-\(conversationID)"
-        content.userInfo = extra.merging(["botConversationID": conversationID]) { _, new in new }
+        guard let fingerprint = polledClient?.credentials.fingerprint else { return }
+        content.userInfo = extra.merging(["botConversationID": conversationID, "macFingerprint": fingerprint]) { _, new in new }
         if let category { content.categoryIdentifier = category }
         // Waiting on you may break through a Focus; the user still decides in Settings.
         if category == Self.approvalCategory { content.interruptionLevel = .timeSensitive }

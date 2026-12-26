@@ -1453,6 +1453,22 @@ describe("IPC handlers", () => {
     expect(values.keychain.setHostSecret).not.toHaveBeenCalled();
   });
 
+  it("refuses silent SSH host overwrite when createOnly is requested", async () => {
+    const existing = {
+      id: "host-1", displayName: "Existing", address: "100.64.0.10", sshPort: 22, username: "dev",
+      authKind: "password" as const, authRef: "keychain://original-secret", preferredTransport: "ssh" as const,
+      createdAt: "2026-09-08T00:00:00.000Z", updatedAt: "2026-09-08T00:00:00.000Z",
+    };
+    const values = dependencies();
+    values.hostStore = { list: vi.fn().mockResolvedValue([existing]), save: vi.fn() } as unknown as IpcDependencies["hostStore"];
+    registerIpcHandlers(values);
+    await expect(electron.handlers.get(ipcChannels.hostSave)?.({}, {
+      displayName: "Duplicate", address: "100.64.0.10", sshPort: 22, username: "dev",
+      authKind: "password", password: "secret", preferredTransport: "ssh", createOnly: true,
+    })).rejects.toThrow(/already exists/i);
+    expect(values.hostStore.save).not.toHaveBeenCalled();
+  });
+
   it("writes an explicit replacement password to a new keychain account before changing hosts", async () => {
     const existing = {
       id: "host-1", displayName: "Old", address: "100.64.0.10", sshPort: 22, username: "dev",

@@ -41,7 +41,13 @@ extension WorkspaceSnapshot {
 /// migration and replacement, or between creating backups and rebuilding.
 public actor FileWorkspacePersistence: RecoverableWorkspacePersistence {
     public nonisolated let url: URL
-    public init(url: URL) { self.url = url }
+    /// Let WorkspaceStore coalesce routine snapshots before submitting them.
+    /// A save on the actor itself always completes the requested writes.
+    public nonisolated let asyncWrites: Bool
+    public init(url: URL, asyncWrites: Bool = false) {
+        self.url = url
+        self.asyncWrites = asyncWrites
+    }
     nonisolated var preferencesURL: URL { url.appendingPathExtension("preferences.json") }
     nonisolated var journalURL: URL { url.appendingPathExtension("operations.json") }
 

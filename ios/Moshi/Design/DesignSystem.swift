@@ -209,6 +209,7 @@ extension TerminalFont {
 // MARK: Shared pieces of the black-and-white lists
 
 /// A tap you can feel, for the few moments that deserve one.
+/// Routed through `MoshiHaptics` so all call sites respect the user's haptics toggle and reuse generators.
 @MainActor enum Haptics {
     static func tap() { MoshiHaptics.play(.tap) }
     static func select() { MoshiHaptics.play(.selection) }

@@ -6,6 +6,7 @@ import {
   type AgentChoiceMenu, type AgentQuestion, type AgentTerminal,
 } from "../executions/AgentTerminal";
 import type { RemoteCommandRunner } from "../remote";
+import type { NewSessionDependencies } from "../sessions/new-session";
 import { SessionBackends } from "../sessions/SessionBackends";
 import { sessionBackendId, sessionTarget, type SessionBackendId } from "../sessions/session-backend";
 import { readAgentTranscript } from "./agent-transcript-reader";
@@ -16,6 +17,7 @@ export interface MobileHostServices {
   snapshot(): AppSnapshot;
   runner: RemoteCommandRunner;
   backends?: SessionBackends;
+  launchDefaults?: NewSessionDependencies["launchDefaults"];
   registerCheckpointCapture?(capture: CheckpointCapture): void;
   readThreadTail?(value: { hostId: string; sessionId: string }): Promise<AgentChatTail>;
 }
@@ -193,7 +195,7 @@ export class MobileSessionChat {
   /** host:pane → the turn the chat view last pressed Esc in, and when: a second Esc in Claude Code opens its rewind menu. */
   private interrupted = new Map<string, { seq: number; at: number }>();
   constructor(private snapshot: () => AppSnapshot, private terminal: AgentTerminal, private runner: RemoteCommandRunner,
-    private options: { promptGoneConfirmMs?: number; keyGapMs?: number } = {}) {}
+    private options: { promptGoneConfirmMs?: number; keyGapMs?: number; launchDefaults?: NewSessionDependencies["launchDefaults"] } = {}) {}
   /**
    * The session's pane, for a pane whose Agent Moshi Hooks recognized. Reading a record (`read`)
    * also accepts a pane without hook state that is not at a shell: the host then finds the Agent
@@ -268,6 +270,7 @@ export class MobileSessionChat {
     if (value === mobileHostServices) {
       return { snapshot: this.snapshot, runner: this.runner,
         backends: this.terminal instanceof SessionBackends ? this.terminal : undefined,
+        ...(this.options.launchDefaults ? { launchDefaults: this.options.launchDefaults } : {}),
         readThreadTail: (input) => this.tail(input),
         registerCheckpointCapture: (capture) => { this.captureCheckpoint = capture; } };
     }

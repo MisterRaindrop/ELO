@@ -825,7 +825,11 @@ private final class ConverterBox: @unchecked Sendable {
                 else { self.stop(error: error.localizedDescription) }
                 return
             }
-            guard let self, self.recognizer === next else { return }
+            guard let self, self.recognizer === next else {
+                // Startup may complete after cancellation or an offline handoff.
+                next.dispose()
+                return
+            }
             guard self.samples?.activate(next.audioSink, keepReplay: fallback && self.phase != .finishing) == true else {
                 self.stop(error: "音频处理超时，请重新录音")
                 return

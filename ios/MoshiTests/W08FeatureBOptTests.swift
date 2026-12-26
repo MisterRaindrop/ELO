@@ -10,7 +10,9 @@ final class W08FeatureBOptTests: XCTestCase {
     @MainActor
     func testActivityIntentDeliversBothDecisionsAndToleratesMissingHandler() async throws {
         let saved = ActivityDecisions.handler
-        defer { ActivityDecisions.handler = saved }
+        let savedToken = ActivityDecisions.tokenHandler
+        defer { ActivityDecisions.handler = saved; ActivityDecisions.tokenHandler = savedToken }
+        ActivityDecisions.tokenHandler = nil
         var answers: [String: Bool] = [:]
         ActivityDecisions.handler = { id, value in answers[id] = value }
         _ = DecideActivityIntent()
@@ -19,6 +21,17 @@ final class W08FeatureBOptTests: XCTestCase {
         ActivityDecisions.handler = nil
         await ActivityDecisions.decide(activityID: "expired", approve: true)
         XCTAssertEqual(answers, ["one": true, "two": false])
+
+        // Token mismatch during unlock window must abort without approving the newer request.
+        let older = ActivityApproval.session(hostID: "h", sessionID: "s", permissionSeq: 1)
+        let newer = ActivityApproval.session(hostID: "h", sessionID: "s", permissionSeq: 2)
+        XCTAssertNotEqual(older.token, ActivityApproval.session(hostID: "h", sessionID: "s", permissionSeq: 1.5).token)
+        var published = false
+        let state = MoshiActivityAttributes.ContentState(status: "waiting", state: "waiting", updatedAt: 1, approval: newer)
+        await OutsideActions.decide(state: state, approve: true, expectedApprovalToken: older.token, store: WorkspaceStore()) { _ in
+            published = true
+        }
+        XCTAssertFalse(published)
     }
 
     func testCardRoutesAndLegacyState() throws {

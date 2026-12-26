@@ -113,7 +113,7 @@ private actor WorkspaceLaunchFiles {
                 try? FileManager.default.removeItem(at: file)
             }
         }
-        return FileWorkspacePersistence(url: url)
+        return FileWorkspacePersistence(url: url, asyncWrites: !testing)
     }
 
     #if DEBUG
@@ -261,6 +261,7 @@ private struct WorkspaceSceneServices: View {
         Color.clear.frame(width: 0, height: 0)
             .task(id: foreground) {
                 guard foreground else { return }
+                // Workspace recovery runs independently of discovery and push registration.
                 async let nodes: Void = discovery.restoreOnStartup(store: store)
                 async let push: Void = discovery.syncPushTokenIfAvailable()
                 _ = await (nodes, push)

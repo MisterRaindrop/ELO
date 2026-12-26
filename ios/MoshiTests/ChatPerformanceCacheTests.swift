@@ -75,7 +75,9 @@ import XCTest
         for index in 0..<2048 { _ = cache.linkified(for: "Message \(index)") }
         _ = cache.linkified(for: "Message 0")
 
-        _ = cache.linkified(for: String(repeating: "x", count: 8_001))
+        let plain = String(repeating: "x", count: 8_001)
+        XCTAssertEqual(cache.linkified(for: plain), AttributedString(plain))
+        XCTAssertNil(renderCounts.withLock { $0[plain] })
         _ = cache.linkified(for: "Message 0")
         _ = cache.linkified(for: "Message 1")
         XCTAssertEqual(renderCounts.withLock { $0["Message 0"] }, 1)

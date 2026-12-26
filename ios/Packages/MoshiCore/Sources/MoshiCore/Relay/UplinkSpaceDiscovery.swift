@@ -71,31 +71,39 @@ public struct SpaceDiscoverySnapshot: Equatable, Sendable {
     public var connected: Bool
     public var hostsByID: [String: RelayDiscoveredHost]
     public var latestRosterVersion: UInt64?
+    public var lastSnapshotSeq: UInt64?
     public var lastError: String?
 
     public init(
         connected: Bool = false,
         hostsByID: [String: RelayDiscoveredHost] = [:],
         latestRosterVersion: UInt64? = nil,
+        lastSnapshotSeq: UInt64? = nil,
         lastError: String? = nil
     ) {
         self.connected = connected
         self.hostsByID = hostsByID
         self.latestRosterVersion = latestRosterVersion
+        self.lastSnapshotSeq = lastSnapshotSeq
         self.lastError = lastError
     }
 
     public mutating func apply(_ event: SpaceDiscoveryEvent) {
         lastError = nil
         switch event {
-        case .hostsSnapshot(let hosts, _):
+        case .hostsSnapshot(let hosts, let seq):
             connected = true
+            lastSnapshotSeq = seq
             hostsByID = Dictionary(hosts.map { ($0.hostID, $0) }, uniquingKeysWith: { _, latest in latest })
-        case .hostOnline(let host, _), .hostOffline(let host, _), .hostConflict(let host, _):
+        case .hostOnline(let host, let seq), .hostOffline(let host, let seq), .hostConflict(let host, let seq):
             connected = true
+            if let last = lastSnapshotSeq, seq < last { return }
+            lastSnapshotSeq = seq
             hostsByID[host.hostID] = host
-        case .hostRevoked(let hostID, _):
+        case .hostRevoked(let hostID, let seq):
             connected = true
+            if let last = lastSnapshotSeq, seq < last { return }
+            lastSnapshotSeq = seq
             hostsByID.removeValue(forKey: hostID)
         case .rosterUpdated(let version, _):
             connected = true
