@@ -24,6 +24,7 @@ import MoshiCore
     struct Chat: Codable, Equatable, Sendable {
         let identity: String
         let entries: [AgentTranscriptEntry]
+        var agentSessionID: String? = nil
     }
 
     struct TerminalResumeState: Codable, Equatable, Sendable {
@@ -149,7 +150,7 @@ import MoshiCore
             entry.result = entry.result.map { Self.bounded($0, bytes: Self.maxTextBytes) }
             return entry
         }
-        value.chat = Chat(identity: transcript.identity, entries: entries)
+        value.chat = Chat(identity: transcript.identity, entries: entries, agentSessionID: transcript.agentSessionID)
         save(value, for: key)
     }
 
@@ -243,7 +244,7 @@ import MoshiCore
                     // UTF-8 budget. Preserve the newest turns and resume cursor.
                     while data.count > Self.maxFileBytes, let chat = value.chat {
                         let tail = chat.entries.suffix(chat.entries.count / 2)
-                        value.chat = tail.isEmpty ? nil : Chat(identity: chat.identity, entries: Array(tail))
+                        value.chat = tail.isEmpty ? nil : Chat(identity: chat.identity, entries: Array(tail), agentSessionID: chat.agentSessionID)
                         guard let smaller = try? encoder.encode(value) else { break }
                         data = smaller
                     }

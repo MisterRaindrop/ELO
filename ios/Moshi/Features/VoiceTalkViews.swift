@@ -117,8 +117,7 @@ struct HoldToTalkCircleButton: View {
 
     private func finish(_ zone: VoiceZone) {
         Task { @MainActor in
-            let text = await VoiceInput.shared.release(as: zone)
-            if let text { finished(text, zone) }
+            if let result = await VoiceInput.shared.releaseResult(as: zone) { finished(result.text, result.zone) }
         }
     }
 }
@@ -182,9 +181,9 @@ struct CapsuleVoiceCircleButton: View {
             Haptics.tap()
             if isTapRecording {
                 Task { @MainActor in
-                    let text = await VoiceInput.shared.release(as: .send)
+                    let result = await VoiceInput.shared.releaseResult(as: .send)
                     isTapRecording = false
-                    if let text { finished(text, .send) }
+                    if let result { finished(result.text, result.zone) }
                 }
             } else {
                 isTapRecording = true
@@ -304,14 +303,14 @@ struct CapsuleVoiceCircleButton: View {
 
     private func finish(_ zone: VoiceZone) {
         Task { @MainActor in
-            let text = await VoiceInput.shared.release(as: zone)
-            if let text { finished(text, zone) }
+            if let result = await VoiceInput.shared.releaseResult(as: zone) { finished(result.text, result.zone) }
         }
     }
 }
 
 /// "按住 说话": hold to talk; let go as the settings say, slide left to cancel, slide right for text only.
 struct HoldToTalkButton: View {
+    typealias Completion = @MainActor (String?, VoiceZone) -> Void
     var background: Color
     var foreground: Color
     var height: CGFloat = 40
@@ -320,11 +319,12 @@ struct HoldToTalkButton: View {
     var canEdit: Bool
     var releaseTitle: String
     let context: () -> VoiceContext
-    let finished: (String, VoiceZone) -> Void
+    var finished: ((String, VoiceZone) -> Void)?
+    var captureCompletion: (() -> Completion)?
     /// True while a finger is down; the gesture resets it itself, even when the system cancels the touch.
     @GestureState private var pressed = false
     /// A press began a recording that has not been released yet.
-    @State private var started = false
+    @State private var press: (id: UUID, completion: Completion)?
 
     var body: some View {
         Text(pressed ? "松开 结束" : title)
@@ -338,25 +338,35 @@ struct HoldToTalkButton: View {
                     .updating($pressed) { _, state, _ in state = true }
                     .onChanged { value in
                         let voice = VoiceInput.shared
-                        if !started {
+                        if press == nil {
+                            guard !voice.active else { return }
                             gestureLog.debug("hold began")
-                            started = true
+                            let completion: Completion
+                            if let captureCompletion {
+                                completion = captureCompletion()
+                            } else {
+                                completion = { @MainActor [finished] text, zone in
+                                    if let text { finished?(text, zone) }
+                                }
+                            }
                             voice.begin(context: context(), canEdit: canEdit, releaseTitle: releaseTitle)
+                            press = (voice.pressID, completion)
                         }
+                        guard press?.id == voice.pressID else { return }
                         let screen = Self.screenSize
                         let zone = VoiceZone.at(x: value.location.x, y: value.location.y, width: screen.width, height: screen.height, canEdit: canEdit)
                         if zone != voice.zone { voice.zone = zone; Haptics.select() }
                     }
                     .onEnded { value in
                         gestureLog.debug("hold ended zone=\(String(describing: VoiceInput.shared.zone), privacy: .public) y=\(Int(value.location.y))")
-                        started = false
                         finish(VoiceInput.shared.zone)
                     }
             )
             // A touch the system took away (an alert, a call) ends without onEnded: drop what was said.
             .onChange(of: pressed) { _, down in
-                if !down && started { gestureLog.info("hold taken away"); started = false; finish(.cancel) }
+                if !down && press != nil { gestureLog.info("hold taken away"); finish(.cancel) }
             }
+            .onDisappear { finish(.cancel) }
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel("按住说话")
             .accessibilityHint("按住说话；手指滑到左边取消，滑到右边只转成文字放进输入框")
@@ -364,9 +374,13 @@ struct HoldToTalkButton: View {
     }
 
     private func finish(_ zone: VoiceZone) {
+        guard let press else { return }
+        self.press = nil
         Task { @MainActor in
-            let text = await VoiceInput.shared.release(as: zone)
-            if let text { finished(text, zone) }
+            let voice = VoiceInput.shared
+            guard press.id == voice.pressID else { press.completion(nil, .cancel); return }
+            let result = await voice.releaseResult(as: zone)
+            press.completion(result?.text, result?.zone ?? .cancel)
         }
     }
 

@@ -1021,3 +1021,18 @@ private final class AgentPollFixture: @unchecked Sendable {
         polls.removeValue(forKey: connectionID)?.resume(throwing: CancellationError())
     }
 }
+
+extension WarmSessionPoolTests {
+    func testInFlightQueueHeadSurvivesSixthCandidateAndPressure() {
+        let pool = WarmSessionPool(capacity: 5)
+        let sending = lookup("one", in: pool)
+        sending.agent.inFlightID = "reserved"
+        for index in 2...6 { _ = lookup(String(index), in: pool) }
+        XCTAssertTrue(sending.agent === lookup("one", in: pool).agent)
+        pool.handleMemoryWarning()
+        XCTAssertTrue(sending.agent === lookup("one", in: pool).agent)
+        sending.agent.inFlightID = nil
+        sending.agent.deliveryFinished?()
+        XCTAssertFalse(sending.agent === lookup("one", in: pool).agent)
+    }
+}

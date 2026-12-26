@@ -145,7 +145,10 @@ public struct SystemPreferences: Equatable, Sendable {
                 if appearancePreferences != appearance { appearancePreferences = appearance }
                 if navigationPreferences != navigation { navigationPreferences = navigation }
                 if systemPreferences != system { systemPreferences = system }
-                if old.agentMessageQueues != newValue.agentMessageQueues { queuesRevision &+= 1 }
+                if old.agentMessageQueues != newValue.agentMessageQueues {
+                    queueState.committed = newValue.agentMessageQueues
+                    queuesRevision &+= 1
+                }
                 if old.focusedTaskIDs != newValue.focusedTaskIDs || old.selectedStageID != newValue.selectedStageID ||
                     old.selectedHostID != newValue.selectedHostID { selectionNeedsValidation = true }
                 if old.hostOrder != newValue.hostOrder || old.folderOrderByHost != newValue.folderOrderByHost ||
@@ -210,6 +213,20 @@ public struct SystemPreferences: Equatable, Sendable {
     @ObservationIgnored private var persistence: (any WorkspacePersistence)?
     @ObservationIgnored private var canSave = true
     @ObservationIgnored private var pendingPreferences: Task<Void, Never>?
+    // Writes already scheduled for a detached Mac must still see the last
+    // committed queues of that pairing, even if a different one is now active.
+    private final class QueueState {
+        var committed: [String: AgentMessageQueue]?
+    }
+    @ObservationIgnored private var queueState = QueueState()
+
+    public struct AgentDelivery: Equatable, Sendable {
+        fileprivate let token = UUID()
+        fileprivate let key: String
+        fileprivate let id: String
+        fileprivate var dispatched = false
+    }
+    private var deliveries: [String: AgentDelivery] = [:]
     @ObservationIgnored private var writeTail: Task<Void, Error>?
     @ObservationIgnored private var failedWrites: WorkspaceChanges = []
     @ObservationIgnored private var creatingTask = false
@@ -263,6 +280,7 @@ public struct SystemPreferences: Equatable, Sendable {
             url: directory.appending(path: "live-\(client.credentials.pairingCacheKey).json")
         )
         drainPreferences()
+        detachAgentQueues()
         canSave = false
         isRestoringCache = true
         failedWrites = []
@@ -347,6 +365,7 @@ public struct SystemPreferences: Equatable, Sendable {
     /// Leave the current workspace without removing the saved Mac pairing.
     public func detach() {
         drainPreferences()
+        detachAgentQueues()
         canSave = false
         isRestoringCache = false
         failedWrites = []
@@ -1012,17 +1031,106 @@ public struct SystemPreferences: Equatable, Sendable {
         if !parts.isEmpty { enqueue(parts, on: disk) }
     }
 
+    // A standalone Chat page and the warm pool may have different models for
+    // the same pane. Only one of them may reserve or dispatch its queue head.
+    public func deliveringMessage(in scope: ConversationScope) -> String? {
+        deliveries[scope.session.storageKey]?.id
+    }
+
+    public func claimAgentDelivery(in scope: ConversationScope, message: QueuedAgentMessage) -> AgentDelivery? {
+        let key = scope.session.storageKey
+        guard deliveries[key] == nil, scope.session == conversationScope(scope.sessionID),
+              message.matches(scope), message.failure == nil, message.movingToDraft != true else { return nil }
+        let lease = AgentDelivery(key: key, id: message.id)
+        deliveries[key] = lease
+        return lease
+    }
+
+    public func markDispatched(_ lease: AgentDelivery) -> Bool {
+        guard deliveries[lease.key] == lease else { return false }
+        deliveries[lease.key]?.dispatched = true
+        return true
+    }
+
+    public func endAgentDelivery(_ lease: AgentDelivery) {
+        if deliveries[lease.key]?.token == lease.token { deliveries[lease.key] = nil }
+    }
+
+    private func detachAgentQueues() {
+        let unsent = deliveries.values.filter { !$0.dispatched }
+        if !unsent.isEmpty, canSave, let disk = activeDisk {
+            // Ordered behind the reservation on the original disk, even when
+            // detach races the save. Sent requests must remain uncertain.
+            enqueue(.preferences, on: disk, queueEdit: { preferences in
+                for lease in unsent {
+                    guard let head = preferences.agentMessageQueues?[lease.key]?.messages.first,
+                          head.id == lease.id, head.failure == AgentMessageQueue.unconfirmedDelivery else { continue }
+                    preferences.agentMessageQueues?[lease.key]?.retry(lease.id)
+                }
+            })
+        }
+        deliveries = [:]
+        queueState = QueueState()
+    }
+
+    /// Apply on the same FIFO as all preference snapshots. Uncommitted edits
+    /// are invisible even to a concurrent observer attempting auto-delivery.
+    public func commitAgentQueue(
+        in scope: ConversationScope, delivery: AgentDelivery? = nil,
+        _ edit: @escaping @MainActor (inout AgentMessageQueue) throws -> Void
+    ) async throws {
+        guard let client = macClient, conversationScope(scope.sessionID) == scope.session else {
+            throw MacError.disconnected
+        }
+        guard canSave, let disk = activeDisk else { throw MacError.server("无法保存队列，请先恢复手机缓存。") }
+        let fingerprint = client.credentials.fingerprint
+        let key = scope.session.storageKey
+        let active = deliveries[key]
+        if let delivery, active?.token != delivery.token { throw CancellationError() }
+        try await enqueue(.preferences, on: disk, queueEdit: { preferences in
+            var queues = preferences.agentMessageQueues ?? [:]
+            var queue = queues[key] ?? AgentMessageQueue(macFingerprint: fingerprint)
+            guard queue.macFingerprint == fingerprint else { throw MacError.disconnected }
+            if queues[key] == nil, let legacy = queues[scope.sessionID], legacy.macFingerprint == fingerprint {
+                queues.removeValue(forKey: scope.sessionID)
+                queue = legacy
+                queue.lastSentSequence = nil
+            }
+            let head = queue.messages.first
+            try edit(&queue)
+            if let active, delivery == nil, active.id == head?.id, queue.messages.first != head {
+                throw CancellationError()
+            }
+            queues[key] = queue.messages.isEmpty && queue.lastSentSequence == nil ? nil : queue
+            preferences.agentMessageQueues = queues.isEmpty ? nil : queues
+        }).value
+        // Success belongs to the captured pairing. Reporting failure after
+        // detach would leave the caller holding an already enqueued draft.
+    }
+
     /// Establish FIFO order *before* leaving MainActor. Actor mailboxes alone
     /// cannot order independently scheduled tasks, even for the same disk.
     @discardableResult private func enqueue(
-        _ parts: WorkspaceChanges, on disk: any WorkspacePersistence, preferences: Preferences? = nil
+        _ parts: WorkspaceChanges, on disk: any WorkspacePersistence, preferences: Preferences? = nil,
+        queueEdit: (@MainActor (inout Preferences) throws -> Void)? = nil
     ) -> Task<Void, Error> {
-        let document = WorkspaceDocument(snapshot: snapshot, preferences: preferences ?? self.preferences)
-        let task = Task { [weak self, previous = writeTail, generation = connectionGeneration] in
+        let captured = WorkspaceDocument(snapshot: snapshot, preferences: preferences ?? self.preferences)
+        let task = Task { [weak self, previous = writeTail, generation = connectionGeneration, queueState] in
             _ = await previous?.result
+            // Rebase snapshots captured while an earlier transaction was waiting on disk.
+            var document = captured
+            document.preferences.agentMessageQueues = queueState.committed
+            try queueEdit?(&document.preferences)
             do {
                 try await disk.save(document, changes: parts)
+                if queueEdit != nil { queueState.committed = document.preferences.agentMessageQueues }
                 guard let self, self.connectionGeneration == generation else { return }
+                if queueEdit != nil, self.storedPreferences.agentMessageQueues != queueState.committed {
+                    self.withMutation(keyPath: \.preferences) {
+                        self.storedPreferences.agentMessageQueues = queueState.committed
+                        self.queuesRevision &+= 1
+                    }
+                }
                 self.failedWrites.subtract(parts)
                 if self.failedWrites.isEmpty { self.persistenceError = nil }
             } catch {

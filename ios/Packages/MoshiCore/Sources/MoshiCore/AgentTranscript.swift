@@ -60,6 +60,7 @@ public struct AgentTranscriptEntry: Identifiable, Codable, Hashable, Sendable {
 public struct AgentTranscript: Equatable, Sendable {
     public private(set) var entries: [AgentTranscriptEntry] = []
     public private(set) var identity = ""
+    public private(set) var agentSessionID: String?
     public private(set) var cursor = ""
     public private(set) var state = "unknown"
     public private(set) var agent = ""
@@ -68,7 +69,11 @@ public struct AgentTranscript: Equatable, Sendable {
     public private(set) var truncated = false
     /// Nil for a legacy forward-only reader. Zero means the first record is loaded.
     public private(set) var beforeOffset: Int?
-    public var hasOlder: Bool { (beforeOffset ?? 0) > 0 }
+    public var hasOlder: Bool { hasEarlierInRecord || (beforeOffset ?? 0) > 0 }
+    // The bridge only accepts a byte position between complete records. A
+    // single expanded record may exceed the bubble budget, even at offset 0.
+    private var earlierInRecord: [AgentTranscriptEntry] = []
+    public var hasEarlierInRecord: Bool { !earlierInRecord.isEmpty }
     // Aligned with entries for seekable logs only. Several bubbles can share one JSONL record.
     private var recordOffsets: [Int] = []
     private var knownIDs: Set<String> = []
@@ -80,10 +85,11 @@ public struct AgentTranscript: Equatable, Sendable {
     public private(set) var currentModel = ""
     public init() {}
 
-    public init(previewEntries: [AgentTranscriptEntry], identity: String) {
+    public init(previewEntries: [AgentTranscriptEntry], identity: String, agentSessionID: String? = nil) {
         entries = previewEntries
         rebuildIndex()
         self.identity = identity
+        self.agentSessionID = agentSessionID
     }
 
     /// Compact model label for the chat composer, e.g. `claude-opus-5-5` -> `Opus 5.5`, `gpt-6.2-sol` -> `6.2 Sol`.
@@ -143,6 +149,9 @@ public struct AgentTranscript: Equatable, Sendable {
         if mode == "older" {
             guard nextIdentity == identity, !page["reset"].bool, let start = beforeOffset,
                   let before, before >= 0, before < start else { return }
+            // Search may skip directly to an earlier record. Rejoin any
+            // local prefix before changing which record is first.
+            restoreEarlierInRecord()
             prepend(page["events"].array, before: before)
             return
         }
@@ -172,11 +181,11 @@ public struct AgentTranscript: Equatable, Sendable {
             // Never discard half a multi-event record or create a gap in history.
             while cut > 0 && recordOffsets[cut - 1] == recordOffsets[cut] { cut -= 1 }
             if cut == 0 {
-                // A single unusually large JSONL record can expand into more
-                // than the hard limit. Keep the bound in that case, even if
-                // it means re-reading that record at the next older boundary.
                 guard preservingHistory else { return }
                 cut = entries.count - Self.maxPreservedHistoryRecords
+                earlierInRecord.append(contentsOf: entries.prefix(cut))
+            } else {
+                earlierInRecord = []
             }
             guard cut > 0 else { return }
             beforeOffset = recordOffsets[cut]
@@ -192,11 +201,29 @@ public struct AgentTranscript: Equatable, Sendable {
     /// Keep offsets aligned and retain the requested row even in an oversized record.
     public func historyWindow(limit: Int, including id: String? = nil) -> Self {
         let count = min(max(1, limit), Self.maxPreservedHistoryRecords)
+        if let id, earlierInRecord.contains(where: { $0.id == id }) {
+            var expanded = self
+            expanded.restoreEarlierInRecord()
+            return expanded.historyWindow(limit: count, including: id)
+        }
         guard beforeOffset != nil, entries.count > count else { return self }
         let target = id.flatMap { id in entries.firstIndex { $0.id == id } } ?? 0
-        let start = min(max(0, target - count / 2), entries.count - count)
-        let range = start..<(start + count)
+        var start = min(max(0, target - count / 2), entries.count - count)
+        while start > 0 && recordOffsets[start - 1] == recordOffsets[start] { start -= 1 }
+        // If alignment pushed the target out, drop whole preceding records
+        // before resorting to local continuation inside the target record.
+        while start + count <= target, recordOffsets[start] != recordOffsets[target] {
+            let offset = recordOffsets[start]
+            repeat { start += 1 } while recordOffsets[start] == offset
+        }
         var result = self
+        if start > 0 { result.earlierInRecord = [] }
+        if start + count <= target {
+            let cut = min(target - count / 2, entries.count - count)
+            result.earlierInRecord.append(contentsOf: entries[start..<cut])
+            start = cut
+        }
+        let range = start..<min(entries.count, start + count)
         if start > 0 { result.beforeOffset = recordOffsets[start] }
         result.entries = Array(entries[range])
         result.recordOffsets = Array(recordOffsets[range])
@@ -204,6 +231,20 @@ public struct AgentTranscript: Equatable, Sendable {
         result.latestToolByCallID = [:]
         result.indexEntries(from: 0)
         return result
+    }
+
+    /// Consume the local part of this record before requesting earlier JSONL.
+    public func earlierRecordWindow(limit: Int = Self.maxPreservedHistoryRecords) -> Self? {
+        guard let last = earlierInRecord.last else { return nil }
+        return historyWindow(limit: limit, including: last.id)
+    }
+
+    private mutating func restoreEarlierInRecord() {
+        guard hasEarlierInRecord, let offset = recordOffsets.first else { return }
+        entries = earlierInRecord + entries
+        recordOffsets = Array(repeating: offset, count: earlierInRecord.count) + recordOffsets
+        earlierInRecord = []
+        rebuildIndex()
     }
 
     /// A normal forward read has no reason to duplicate the live window.
@@ -246,6 +287,7 @@ public struct AgentTranscript: Equatable, Sendable {
 
     private mutating func updatePane(_ page: JSONValue, cursor: String) {
         self.cursor = cursor
+        if let id = page["agentSessionID"].string, !id.isEmpty { agentSessionID = id }
         state = page["state"].string ?? "unknown"
         agent = page["agent"].string ?? ""
         sequence = page["sequence"].number.flatMap { Int(exactly: $0) } ?? 0

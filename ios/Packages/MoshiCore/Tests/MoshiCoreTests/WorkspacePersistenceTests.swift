@@ -215,3 +215,79 @@ private actor GatedDisk: WorkspacePersistence {
         continuation = nil
     }
 }
+
+extension WorkspacePersistenceTests {
+    @Test func queueCommitIsInvisibleUntilDurableAndSurvivesInterleavedPreferences() async throws {
+        let disk = GatedDisk(block: .preferences, document: WorkspaceDocument(snapshot: PreviewData.workspace()))
+        let store = WorkspaceStore()
+        try await store.connect(to: client(), persistence: disk)
+        let id = try #require(store.sessions.first?.id)
+        let scope = try #require(store.conversationScope(id, transcriptIdentity: "agent"))
+        let key = scope.session.storageKey
+        let first = Task { try await store.commitAgentQueue(in: scope) { $0.enqueue("first", in: scope) } }
+        await disk.waitForBlock()
+        #expect(store.agentMessageQueues == nil)
+        store.preferences.terminalSize = 17
+        let flush = Task { await store.flushPersistence() }
+        await Task.yield()
+        let second = Task { try await store.commitAgentQueue(in: scope) { $0.enqueue("second", in: scope) } }
+        await disk.resume()
+        try await first.value
+        try await second.value
+        await flush.value
+        #expect(await disk.document?.preferences.agentMessageQueues?[key]?.messages.map(\.text) == ["first", "second"])
+        #expect(await disk.document?.preferences.terminalSize == 17)
+        let firstID = try #require(store.agentMessageQueues?[key]?.messages.first?.id)
+        try await store.commitAgentQueue(in: scope) { $0.remove(firstID) }
+        let restarted = WorkspaceStore()
+        try await restarted.connect(to: client(), persistence: disk)
+        #expect(restarted.agentMessageQueues?[key]?.messages.map(\.text) == ["second"])
+    }
+}
+
+extension WorkspacePersistenceTests {
+    @Test(arguments: [true, false])
+    func deliveryLeaseExcludesAnotherModelAndRollsBackOnlyUndispatchedReservations(dispatched: Bool) async throws {
+        let disk = GatedDisk(document: WorkspaceDocument(snapshot: PreviewData.workspace()))
+        let store = WorkspaceStore()
+        try await store.connect(to: client(), persistence: disk)
+        let id = try #require(store.sessions.first?.id)
+        let scope = try #require(store.conversationScope(id, transcriptIdentity: "live"))
+        let key = scope.session.storageKey
+        try await store.commitAgentQueue(in: scope) { $0.enqueue("deliver", in: scope) }
+        let head = try #require(store.agentMessageQueues?[key]?.messages.first)
+        let lease = try #require(store.claimAgentDelivery(in: scope, message: head))
+        #expect(store.claimAgentDelivery(in: scope, message: head) == nil)
+        try await store.commitAgentQueue(in: scope, delivery: lease) { $0.failed(head.id, reason: AgentMessageQueue.unconfirmedDelivery) }
+        #expect(store.deliveringMessage(in: scope) == head.id)
+        await #expect(throws: CancellationError.self) {
+            try await store.commitAgentQueue(in: scope) { $0.retry(head.id) }
+        }
+        await #expect(throws: CancellationError.self) {
+            try await store.commitAgentQueue(in: scope) { $0.remove(head.id) }
+        }
+        try await store.commitAgentQueue(in: scope) { $0.enqueue("next", in: scope) }
+        if dispatched { #expect(store.markDispatched(lease)) }
+        store.detach()
+        await store.flushPersistence()
+        let messages = await disk.document?.preferences.agentMessageQueues?[key]?.messages
+        #expect(messages?.map(\.text) == ["deliver", "next"])
+        #expect((messages?.first?.failure != nil) == dispatched)
+        #expect(store.agentMessageQueues == nil)
+    }
+
+    @Test func commitDuringDetachAcknowledgesOriginalDiskOnly() async throws {
+        let disk = GatedDisk(block: .preferences, document: WorkspaceDocument(snapshot: PreviewData.workspace()))
+        let store = WorkspaceStore()
+        try await store.connect(to: client(), persistence: disk)
+        let id = try #require(store.sessions.first?.id)
+        let scope = try #require(store.conversationScope(id, transcriptIdentity: "live"))
+        let commit = Task { try await store.commitAgentQueue(in: scope) { $0.enqueue("captured", in: scope) } }
+        await disk.waitForBlock()
+        store.detach()
+        await disk.resume()
+        try await commit.value
+        #expect(store.agentMessageQueues == nil)
+        #expect(await disk.document?.preferences.agentMessageQueues?[scope.session.storageKey]?.messages.first?.text == "captured")
+    }
+}

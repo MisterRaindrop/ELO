@@ -273,6 +273,10 @@ public enum WidgetSnapshotSync {
 
     private func publish(_ store: WorkspaceStore) async {
         let revision = Revision(store)
+        // Removal is independent of the live-activity switch and topology.
+        if revision.connected, last?.connected != true || last?.generation != revision.generation {
+            Task { await SessionActivity.shared.revocations.retry(using: store.macClient) }
+        }
         let now = ContinuousClock.now
         let changed = last != revision
         let index = last?.generation != revision.generation || last?.topology != revision.topology

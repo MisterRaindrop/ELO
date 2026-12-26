@@ -11,6 +11,9 @@ public struct QueuedAgentMessage: Identifiable, Codable, Equatable, Sendable {
     /// Set when delivery failed or was uncertain. A failed head stops the
     /// queue until the user retries, edits or removes it.
     public var failure: String?
+    /// A durable transfer may have written its draft before the queue entry
+    /// was removed. Only explicit completion or deletion is safe on restart.
+    public var movingToDraft: Bool?
     /// Older queues omit this value. Nil has normal priority.
     public var priority: QueuePriority?
     /// A message approved for a particular Guest Link must stay on that transcript.
@@ -31,6 +34,7 @@ public struct QueuedAgentMessage: Identifiable, Codable, Equatable, Sendable {
 /// for the sequence to move after each delivery so two queued messages are
 /// never typed into the same turn.
 public struct AgentMessageQueue: Codable, Equatable, Sendable {
+    public static let unconfirmedDelivery = "发送结果未确认，请查看原会话后决定重试或删除。"
     public var macFingerprint: String
     public var messages: [QueuedAgentMessage] = []
     public var lastSentSequence: Int?
@@ -63,7 +67,7 @@ public struct AgentMessageQueue: Codable, Equatable, Sendable {
 
     /// Never infer an original destination from the current pane.
     public func next(state: String, sequence: Int, in target: ConversationScope) -> QueuedAgentMessage? {
-        guard state == "idle", let head = messages.first, head.failure == nil, head.matches(target) else { return nil }
+        guard state == "idle", let head = messages.first, head.failure == nil, head.movingToDraft != true, head.matches(target) else { return nil }
         if let last = lastSentSequence, lastSentIdentity == nil || lastSentIdentity == target.transcriptIdentity,
            sequence <= last { return nil }
         return head
@@ -86,14 +90,21 @@ public struct AgentMessageQueue: Codable, Equatable, Sendable {
     public mutating func failed(_ id: String, reason: String) {
         if let index = messages.firstIndex(where: { $0.id == id }) { messages[index].failure = reason }
     }
+    public mutating func beginDraftTransfer(_ id: String) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        messages[index].movingToDraft = true
+        messages[index].failure = "已暂停，请核对草稿后完成转移或删除。"
+    }
+
     public mutating func retry(_ id: String) {
-        if let index = messages.firstIndex(where: { $0.id == id }) { messages[index].failure = nil }
+        guard let index = messages.firstIndex(where: { $0.id == id }), messages[index].movingToDraft != true else { return }
+        messages[index].failure = nil
     }
     /// An edited message is eligible for delivery again. Blank or unchanged edits are ignored.
     @discardableResult public mutating func edit(id: String, text: String) -> Bool {
         guard text.contains(where: { !$0.isWhitespace }),
               let index = messages.firstIndex(where: { $0.id == id }),
-              messages[index].text != text else { return false }
+              messages[index].movingToDraft != true, messages[index].text != text else { return false }
         messages[index].text = text
         messages[index].failure = nil
         return true

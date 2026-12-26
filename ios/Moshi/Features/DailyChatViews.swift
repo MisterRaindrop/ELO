@@ -376,14 +376,11 @@ struct DailyChatConversationView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var createdID: String?
     @State private var timeline = DailyChatTimeline()
-    @State private var draftRevision = 0
     @State private var retryMessage: DailyChatSubmission?
     @State private var pendingMessage: DailyPendingMessage?
-    @State private var boundScope: ConversationScope?
     private var draftScope: ConversationScope { store.dailyScope(id) }
     private var draftKey: DraftKey { .scoped(.daily, draftScope) }
-    @State private var draft = ChatComposerDraft()
-    @State private var images: [DailyChatImage] = []
+    @State private var draft = DailyComposerDraft()
     @State private var picked: [PhotosPickerItem] = []
     @State private var importing = false
     @State private var models: [DailyChatModelOption] = []
@@ -446,13 +443,11 @@ struct DailyChatConversationView: View {
         conversation
             .task(id: draftScope) {
                 let target = draftScope
-                if let saved = await DraftPersistenceHelper.shared.loadRecord(for: draftKey),
-                   !Task.isCancelled, draftScope == target, draft.text.isEmpty, images.isEmpty {
-                    draft.text = saved.text
-                    images = saved.images ?? []
+                if draft.scope != target {
+                    let saved = await DraftPersistenceHelper.shared.loadRecord(for: draftKey)
+                    guard !Task.isCancelled, draftScope == target else { return }
+                    draft.bind(target, record: saved)
                 }
-                guard !Task.isCancelled, draftScope == target else { return }
-                boundScope = target
                 consumeComposerIntent()
             }
             .onChange(of: coordinator.composerRequestID) { _, _ in consumeComposerIntent() }
@@ -510,7 +505,7 @@ struct DailyChatConversationView: View {
             .photosPicker(
                 isPresented: $showPhotoPicker,
                 selection: $picked,
-                maxSelectionCount: max(1, 8 - images.count),
+                maxSelectionCount: max(1, 8 - draft.images.count),
                 matching: .images
             )
             .chatLinkPreviews(workingDirectory: page?.workingDirectory)
@@ -662,8 +657,8 @@ struct DailyChatConversationView: View {
             continuousVoice.stop()
         } else {
             continuousVoice.start(contextualStrings: voiceContext.names) { spoken in
-                draft.text = SegmentedTranscript.join(draft.text, spoken)
-                Task { await send() }
+                guard let revision = draft.appendVoice(spoken, to: draftScope) else { return }
+                Task { await send(expectedRevision: revision) }
             }
         }
     }
@@ -684,7 +679,7 @@ struct DailyChatConversationView: View {
     }
 
     private func consumeComposerIntent() {
-        guard boundScope == draftScope, let intent = coordinator.takeComposerIntent(for: draftScope, store: store) else { return }
+        guard draft.scope == draftScope, let intent = coordinator.takeComposerIntent(for: draftScope, store: store) else { return }
         switch intent {
         case .beginVoice: talkBar = true
         case .text: draft.text = intent.appending(to: draft.text)
@@ -692,9 +687,9 @@ struct DailyChatConversationView: View {
     }
 
     private func voiceFinished(_ text: String, _ zone: VoiceZone) {
-        draft.text = SegmentedTranscript.join(draft.text, text)
-        guard zone == .send, VoiceSettings.shared.preferences.afterRelease == .send, canSend else { return }
-        Task { await send() }
+        guard let revision = draft.appendVoice(text, to: draftScope), zone == .send,
+              VoiceSettings.shared.preferences.afterRelease == .send, canSend else { return }
+        Task { await send(expectedRevision: revision) }
     }
 
     private var composer: some View {
@@ -728,8 +723,7 @@ struct DailyChatConversationView: View {
                 modelSelection: modelSelectionBinding,
                 effortSelection: effortSelectionBinding
             )
-            .onChange(of: text.wrappedValue) { persistEdit() }
-            .onChange(of: images) { persistEdit() }
+            .disabled(draft.scope != draftScope)
         }
     }
 
@@ -741,7 +735,7 @@ struct DailyChatConversationView: View {
         effortSelection: Binding<MinimalEffortLevel>
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            LegacyDraftRecovery(keys: [.dailyChat(chatID: id ?? "new")], destination: draftKey, text: text, images: images)
+            LegacyDraftRecovery(keys: [.dailyChat(chatID: id ?? "new")], destination: draftKey, text: text, images: draft.images)
             if let error, !error.isEmpty {
                 Text(error)
                     .font(.caption)
@@ -754,12 +748,12 @@ struct DailyChatConversationView: View {
                     .foregroundStyle(palette.secondary)
                     .padding(.horizontal, 16)
             }
-            if !images.isEmpty {
+            if !draft.images.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 8) {
-                        ForEach(images.indices, id: \.self) { index in
-                            DailyChatComposerThumbnail(image: images[index]) {
-                                if images.indices.contains(index) { images.remove(at: index) }
+                        ForEach(draft.images.indices, id: \.self) { index in
+                            DailyChatComposerThumbnail(image: draft.images[index]) {
+                                if draft.images.indices.contains(index) { draft.images.remove(at: index) }
                             }
                         }
                     }
@@ -822,7 +816,7 @@ struct DailyChatConversationView: View {
                     context: { voiceContext },
                     finished: voiceFinished
                 )
-                if canSend && (!text.wrappedValue.isEmpty || !images.isEmpty) {
+                if canSend && (!text.wrappedValue.isEmpty || !draft.images.isEmpty) {
                     Button {
                         Haptics.tap()
                         Task { await send() }
@@ -849,7 +843,7 @@ struct DailyChatConversationView: View {
         effortSelection: Binding<MinimalEffortLevel>
     ) -> some View {
         let stopAction: (() -> Void)? = running ? { stop() } : nil
-        let photoAction: (() -> Void)? = supportsImages && images.count < 8 && !importing ? { showPhotoPicker = true } : nil
+        let photoAction: (() -> Void)? = supportsImages && draft.images.count < 8 && !importing ? { showPhotoPicker = true } : nil
         let callbacks = MinimalCapsuleComposerCallbacks(
             onPhotos: photoAction,
             onVoice: {
@@ -868,7 +862,7 @@ struct DailyChatConversationView: View {
             selectedModelID: modelSelection,
             effort: effortSelection,
             permissionLabel: permissionLabel,
-            hasAttachments: !images.isEmpty,
+            hasAttachments: !draft.images.isEmpty,
             canSend: canSend,
             isSendingOrRunning: running || acting,
             onStop: stopAction,
@@ -899,18 +893,12 @@ struct DailyChatConversationView: View {
         Task { await run("stop", .object(input)) }
     }
 
-    private func persistEdit() {
-        guard draftScope == boundScope else { return }
-        draftRevision &+= 1
-        DraftPersistenceHelper.shared.save(draft.text, for: draftKey, images: images)
-    }
-
     private var canSend: Bool {
         let bound = id == nil || selectedModelID != nil
-        return draftScope == boundScope && DailyChatStore.supported(store) && !acting && !importing && status != "waiting" && !running
+        return draftScope == draft.scope && DailyChatStore.supported(store) && !acting && !importing && status != "waiting" && !running
             && page?.snapshot.cannotSend == nil && (id == nil || page != nil)
-            && (draft.hasContent || !images.isEmpty)
-            && (!bound || selectedModel?.isSelectable == true) && (images.isEmpty || supportsImages)
+            && (draft.hasContent || !draft.images.isEmpty)
+            && (!bound || selectedModel?.isSelectable == true) && (draft.images.isEmpty || supportsImages)
     }
 
     private var modelPicker: some View {
@@ -1098,10 +1086,12 @@ struct DailyChatConversationView: View {
         }
     }
 
-    private func send() async {
+    private func send(expectedRevision: Int? = nil) async {
+        if let expectedRevision, draft.revision != expectedRevision { return }
+        let route = coordinator.chatPathID
         guard canSend else { return }
         let submittedDraft = draft.text
-        let submittedImages = images
+        let submittedImages = draft.images
         var input: [String: JSONValue] = ["text": .string(submittedDraft)]
         if !submittedImages.isEmpty { input["images"] = .array(submittedImages.map(\.payload)) }
         if let id { input["chatId"] = .string(id) }
@@ -1112,7 +1102,7 @@ struct DailyChatConversationView: View {
             input["permission"] = .string(permission)
         }
         let connection = store.connectionGeneration
-        let submission = DailyChatSubmission(scope: draftScope, revision: draftRevision, payload: input, retry: retryMessage)
+        let submission = DailyChatSubmission(scope: draftScope, revision: draft.revision, payload: input, retry: retryMessage)
         let drafts = DraftPersistenceHelper.shared
         drafts.beginSubmission(submission)
         defer { drafts.endSubmission(submission) }
@@ -1143,17 +1133,19 @@ struct DailyChatConversationView: View {
             if pendingMessage?.id == pending.id { pendingMessage = nil }
             chats.apply(result, store: store)
             retryMessage = nil
-            guard submittedDraft == draft.text, submittedImages == images,
-                  submission.canClear(scope: draftScope, revision: draftRevision, payload: input,
+            guard submittedDraft == draft.text, submittedImages == draft.images,
+                  submission.canClear(scope: draftScope, revision: draft.revision, payload: input,
                                       echoedMessageID: result.clientMessageId),
                   drafts.clearSubmittedDraft(submission) else {
                 error = "上一条消息已发送，已保留当前编辑的草稿。"
                 if id != nil { await refresh() }
                 return
             }
-            draft.text = ""
-            images = []
-            if id == nil { createdID = returnedChat.id }
+            draft.bind(draftScope, record: nil)
+            if id == nil {
+                createdID = returnedChat.id
+                coordinator.createdDailyChat(returnedChat.id, replacing: route)
+            }
             scrollHUD.following = true
             selectedModelID = nil; permissionOverride = nil
             effort = returnedChat.binding["effort"].string ?? "auto"
@@ -1188,14 +1180,14 @@ struct DailyChatConversationView: View {
     private func importImages(_ items: [PhotosPickerItem]) async {
         defer { picked = []; importing = false }
         error = nil
-        for item in items.prefix(max(0, 8 - images.count)) {
+        for item in items.prefix(max(0, 8 - draft.images.count)) {
             do {
                 guard let data = try await item.loadTransferable(type: Data.self) else { throw MacError.invalidResponse }
                 let encoded = await Task.detached(priority: .userInitiated) {
                     DailyChatPhotos.jpeg(data)?.base64EncodedString()
                 }.value
                 guard let encoded else { throw MacError.invalidResponse }
-                images.append(.init(name: "image-\(images.count + 1).jpg", mimeType: "image/jpeg", data: encoded))
+                draft.images.append(.init(name: "image-\(draft.images.count + 1).jpg", mimeType: "image/jpeg", data: encoded))
             } catch { self.error = "有图片无法读取或压缩，请重新选择。" }
         }
     }

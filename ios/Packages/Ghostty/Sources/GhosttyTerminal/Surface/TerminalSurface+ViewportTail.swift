@@ -2,7 +2,7 @@ import Foundation
 
 extension TerminalSurface {
     /// The last nonblank physical row at or below `firstRow` (zero-based)
-    /// within the final 33 rows. A keyboard overlay only needs the tail.
+    /// within the region covered by the keyboard and input bar.
     public func lastNonBlankViewportRow(startingAt firstRow: Int) -> Int? {
         guard let grid = size(), grid.columns > 0, firstRow >= 0, firstRow < Int(grid.rows) else { return nil }
         let columns = Int(grid.columns)
@@ -19,12 +19,11 @@ extension TerminalSurface {
     static func lastNonBlankRow(in rows: Range<Int>, hasText: (Range<Int>) -> Bool) -> Int? {
         guard let last = rows.last else { return nil }
         if hasText(last ..< rows.upperBound) { return last }
-        // Even for a tall grid the entire probe takes at most eight reads:
-        // the final row, four blocks of eight, and three bisections.
-        let lowerBound = max(rows.lowerBound, last - 32)
+        // A hit in the last 33 rows still needs at most eight reads. Tall
+        // overlays can hide more, so keep probing until the first hidden row.
         var end = last
-        while end > lowerBound {
-            var start = max(lowerBound, end - 8)
+        while end > rows.lowerBound {
+            var start = max(rows.lowerBound, end - 8)
             if hasText(start ..< end) {
                 while end - start > 1 {
                     let middle = start + (end - start) / 2

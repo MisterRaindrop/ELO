@@ -6,6 +6,7 @@ import SwiftUI
 struct GuestMessageApprovalBar: View {
     let messages: [PendingGuestMessage]
     let isBusy: Bool
+    var canApprove = true
     let error: String?
     let onApproveAndSend: (PendingGuestMessage) -> Void
     let onDismiss: (PendingGuestMessage) -> Void
@@ -111,7 +112,7 @@ struct GuestMessageApprovalBar: View {
                         .background(palette.accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(isBusy)
+                    .disabled(isBusy || !canApprove)
                     .accessibilityIdentifier("guestApproval.approve")
                 }
             }
@@ -123,5 +124,44 @@ struct GuestMessageApprovalBar: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("guestApproval.bar")
         }
+    }
+}
+
+struct GuestApprovalRecovery: View {
+    @ObservedObject var journal: GuestApprovalJournal
+    let scope: ConversationScope
+    let current: () -> ConversationScope?
+    @State private var reviewing = false
+    @State private var recoveryError: String?
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if let error = recoveryError ?? journal.error { ErrorText(text: error) }
+            if let record = journal.records.first(where: {
+                $0.scope.session == scope.session && !journal.busy.contains($0.message.id)
+            }) {
+                let text = GuestLinkFormatting.formatApprovedPrompt(for: record.message)
+                Button(record.message.status == .approved ? "访客消息已批准，检查投递状态" : "访客审批结果待核对") {
+                    reviewing = true
+                }
+                .confirmationDialog("请先检查原会话和队列，避免重复发送", isPresented: $reviewing, titleVisibility: .visible) {
+                    Button("加入当前草稿") {
+                        guard current() == scope else { return }
+                        Task {
+                            do {
+                                try await SessionScratch.importChat(id: "guest/" + record.message.id, text: text, scope: scope)
+                                await journal.remove(record)
+                                recoveryError = nil
+                            } catch { recoveryError = error.localizedDescription }
+                        }
+                    }.disabled(current() != scope)
+                    Button("删除本地记录", role: .destructive) { Task { await journal.remove(record) } }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("\(record.scope.hostID) · \(record.scope.sessionID)\n\(text.prefix(240))")
+                }
+            }
+        }
+        .task(id: scope.session) { await journal.refresh() }
     }
 }

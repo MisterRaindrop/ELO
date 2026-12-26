@@ -65,12 +65,14 @@ struct CacheRecoveryView: View {
             let pending = uploads.items.filter { $0.status != .uploaded }.count
             if pending > 0 {
                 Section {
-                    HStack(spacing: 12) {
-                        RowGlyph(symbol: "arrow.up.doc")
-                        rowTitle("待上传附件 \(pending) 个")
+                    NavigationLink { PendingAttachmentManager() } label: {
+                        HStack(spacing: 12) {
+                            RowGlyph(symbol: "arrow.up.doc")
+                            rowTitle("待上传附件 \(pending) 个")
+                        }
                     }.accessibilityElement(children: .combine).accessibilityIdentifier("cache.pendingUploads")
                 } footer: {
-                    EloSettingsSectionFooter("附件保存在这台 iPhone。回到原会话可重试或删除。上传结果未确认时，请先在 Mac 核对。")
+                    EloSettingsSectionFooter("可查看原归属、删除本地文件或核对后认领。上传结果未确认时，请先在 Mac 核对。")
                 }
             }
             if let result, !needsSave {
@@ -173,5 +175,135 @@ struct CacheRecoveryView: View {
             if !store.cacheNeedsRepair && store.persistenceError != nil { try await store.retrySavingRemoteCache() }
             if !hasLocalIssue && !store.cacheNeedsRepair { result = "修改已保存到这台 iPhone。" }
         } catch { self.error = error.localizedDescription }
+    }
+}
+
+/// The settings entry lists all local bytes even when the original Mac or
+/// Agent is gone. From Chat, show only files that the user can move here.
+struct PendingAttachmentManager: View {
+    @Environment(WorkspaceStore.self) private var store
+    private let queue = AttachmentUploadQueue.shared
+    var destination: ConversationScope?
+    var currentScope: (() -> ConversationScope?)?
+
+    private struct Confirmation: Identifiable {
+        let item: QueuedAttachmentItem
+        let target: ConversationScope?
+        let generation: UUID
+        var id: UUID { item.id }
+    }
+
+    @State private var confirmation: Confirmation?
+    @State private var busy = false
+    @State private var error: String?
+
+    private var pending: [QueuedAttachmentItem] {
+        queue.items.filter { item in
+            guard let destination else { return item.status != .uploaded }
+            return item.canAdopt(into: destination)
+        }
+    }
+
+    var body: some View {
+        List {
+            if let error { Text(error).foregroundStyle(.red) }
+            if let error = queue.storageError { Text(error).foregroundStyle(.red) }
+            if pending.isEmpty { Text("没有待处理的附件") }
+            ForEach(pending) { item in
+                Section {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(item.fileName)
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(item.byteCount), countStyle: .file))
+                        Text(item.createdAt, format: .dateTime.year().month().day().hour().minute())
+                        if let scope = item.scope {
+                            Text("原配对 \(scope.pairingKey.prefix(10)) · 主机 \(scope.hostID)")
+                            Text("原 Agent \(scope.agentSessionID ?? scope.transcriptIdentity ?? "未知")")
+                        } else {
+                            Text("旧版附件，原配对和主机未知")
+                        }
+                        Text("会话 \(item.sessionID)")
+                        if item.status == .uploading { Text("上传中") }
+                        if let message = item.lastError { Text(message) }
+                    }
+                    .font(.footnote)
+                    .textSelection(.enabled)
+                    if item.status != .uploading, let session = store.conversationScope(item.sessionID),
+                       item.scope == nil || item.scope?.session == session {
+                        Button("核对并认领到当前 Agent") { Task { await prepareAdoption(item) } }
+                    }
+                    Button("删除本地附件", role: .destructive) {
+                        confirmation = Confirmation(item: item, target: nil, generation: store.connectionGeneration)
+                    }
+                }
+            }
+        }
+        .navigationTitle("待上传附件")
+        .navigationBarTitleDisplayMode(.inline)
+        .disabled(busy)
+        .overlay { if busy { ProgressView() } }
+        .alert(item: $confirmation) { action in
+            guard let scope = action.target else {
+                return Alert(title: Text("删除 \(action.item.fileName)？"),
+                             message: Text("仅删除本机队列和文件，无法撤回已传到 Mac 的副本。"),
+                             primaryButton: .destructive(Text("删除")) {
+                                 Task { await queue.remove(id: action.item.id) }
+                             }, secondaryButton: .cancel())
+            }
+            return Alert(title: Text("确认认领 \(action.item.fileName)？"),
+                         message: Text("配对 \(scope.pairingKey.prefix(10)) · 主机 \(scope.hostID) · 会话 \(scope.sessionID)\nAgent \(scope.agentSessionID ?? scope.transcriptIdentity ?? "")\n认领后仍需回到聊天手动上传。"),
+                         primaryButton: .default(Text("确认认领")) { Task { await adopt(action, into: scope) } },
+                         secondaryButton: .cancel())
+        }
+    }
+
+    private func target(for item: QueuedAttachmentItem) async throws -> ConversationScope {
+        if let currentScope {
+            guard let scope = currentScope(), scope == destination else { throw MacError.disconnected }
+            return scope
+        }
+        // Settings has no live chat model. Ask the original host directly
+        // instead of trusting cached transcript previews or a session name.
+        guard let session = store.conversationScope(item.sessionID),
+              item.scope == nil || item.scope?.session == session else { throw MacError.disconnected }
+        let page = try await store.command("mobile:session-chat", input: [
+            "hostId": .string(session.hostID), "sessionId": .string(item.sessionID), "cursor": "", "tail": true
+        ])
+        guard page["available"].bool,
+              let scope = store.conversationScope(item.sessionID, transcriptIdentity: page["identity"].string,
+                                                  agentSessionID: page["agentSessionID"].string),
+              scope.session == session, scope.isAgent else { throw MacError.disconnected }
+        return scope
+    }
+
+    private func prepareAdoption(_ item: QueuedAttachmentItem) async {
+        let generation = store.connectionGeneration
+        busy = true
+        error = nil
+        defer { busy = false }
+        do {
+            let scope = try await target(for: item)
+            guard generation == store.connectionGeneration else { throw MacError.disconnected }
+            guard item.canAdopt(into: scope) else {
+                error = "已属于当前 Agent，请回到聊天手动上传。"
+                return
+            }
+            confirmation = Confirmation(item: item, target: scope, generation: generation)
+        } catch { self.error = "无法确认当前 Agent，请重新连接原会话后再试。" }
+    }
+
+    private func adopt(_ action: Confirmation, into scope: ConversationScope) async {
+        busy = true
+        defer { busy = false }
+        guard action.generation == store.connectionGeneration,
+              (try? await target(for: action.item)) == scope,
+              await queue.adopt(action.item, into: scope, isCurrent: {
+                  action.generation == store.connectionGeneration &&
+                      store.conversationScope(scope.sessionID) == scope.session &&
+                      (currentScope == nil || currentScope?() == scope)
+              }) else {
+            error = "附件或目标会话已变化，或本地保存失败。请重新核对。"
+            return
+        }
+        error = nil
     }
 }

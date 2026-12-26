@@ -8,6 +8,11 @@ public enum DraftKey: Codable, Hashable, Sendable {
     case sessionChat(sessionID: String)
     case dailyChat(chatID: String)
     case botConversation(conversationID: String)
+
+    public var persistenceKey: Self {
+        guard case let .scoped(surface, scope) = self else { return self }
+        return .scoped(surface, scope.persistenceScope)
+    }
 }
 
 public struct DraftRecord: Codable, Equatable, Sendable {
@@ -118,7 +123,18 @@ public actor DraftStore {
         }
     }
 
+    /// Only offer old checksums from this exact pane for manual inspection.
+    public func legacyKeys(for destination: DraftKey) -> [DraftKey] {
+        guard case let .scoped(surface, scope) = destination, scope.isAgent else { return [] }
+        return records.filter { key, _ in
+            guard case let .scoped(oldSurface, old) = key else { return false }
+            return surface == oldSurface && old.session == scope.session && old.isAgent
+                && old.agentSessionID == nil && key != destination.persistenceKey
+        }.sorted { $0.value.updatedAt > $1.value.updatedAt }.map(\.key)
+    }
+
     public func record(for key: DraftKey) -> DraftRecord? {
+        let key = key.persistenceKey
         guard let record = records[key] else { return nil }
         guard record.updatedAt > Date.now.addingTimeInterval(-maxAge) else {
             remove(key)
@@ -128,6 +144,7 @@ public actor DraftStore {
     }
 
     public func setText(_ text: String, for key: DraftKey, images: [DailyChatImage] = []) {
+        let key = key.persistenceKey
         guard !Self.isBlank(text) || !images.isEmpty else {
             remove(key)
             return
@@ -141,6 +158,7 @@ public actor DraftStore {
     /// Publish text, thumbnails and the replay marker together. Failure leaves
     /// the original draft and inbox untouched, including pending local edits.
     public func importShare(id: String, text: String, images: [DailyChatImage], for key: DraftKey) throws {
+        let key = key.persistenceKey
         let previous = record(for: key)
         if previous?.importedShareIDs?.contains(id) == true { return }
         let joined = [previous?.text ?? "", text].filter { !Self.isBlank($0) }.joined(separator: "\n\n")
@@ -157,6 +175,7 @@ public actor DraftStore {
     }
 
     public func remove(_ key: DraftKey) {
+        let key = key.persistenceKey
         guard records.removeValue(forKey: key) != nil else { return }
         scheduleSave()
     }

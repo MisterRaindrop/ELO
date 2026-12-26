@@ -49,7 +49,10 @@ extension MacClient: LiveTerminalTransport {
     private(set) var lastFailureMessage: String? = nil
     var columns = 80
     var rows = 24
-    var scratch = SessionScratch()
+    var scratch = SessionScratch() {
+        didSet { if scratch !== oldValue { bindingGeneration &+= 1 } }
+    }
+    @ObservationIgnored private var bindingGeneration = 0
     var draft: String {
         get { scratch.text }
         set { scratch.text = newValue }
@@ -102,16 +105,22 @@ extension MacClient: LiveTerminalTransport {
     private final class InputBatch {
         var text: String
         var sealed = false
-        let scratch: SessionScratch
-        init(_ text: String, scratch: SessionScratch) {
+        let binding: Int
+        let mouseGrid: Int?
+        let canMerge: Bool
+        init(_ text: String, binding: Int, mouseGrid: Int?, canMerge: Bool) {
             self.text = text
-            self.scratch = scratch
+            self.binding = binding
+            self.mouseGrid = mouseGrid
+            self.canMerge = canMerge
         }
     }
     @ObservationIgnored private var resizeTask: Task<Void, Never>?
     @ObservationIgnored private var resizeDebounce: Task<Void, Never>?
     @ObservationIgnored private var resizeBurstStart: ContinuousClock.Instant?
     @ObservationIgnored private var sizePending = false
+    @ObservationIgnored private var resizeFailures = 0
+    @ObservationIgnored private var resizeError: String?
     @ObservationIgnored private var urgentResize = false
     @ObservationIgnored private var gridGeneration = 0
     @ObservationIgnored private var synchronizedGrid = 0
@@ -353,6 +362,8 @@ extension MacClient: LiveTerminalTransport {
         resizeDebounce = nil
         resizeBurstStart = nil
         sizePending = false
+        resizeFailures = 0
+        resizeError = nil
         urgentResize = false
         synchronizedGrid = gridGeneration
     }
@@ -706,12 +717,49 @@ extension MacClient: LiveTerminalTransport {
         return write
     }
 
-    func submitDraft() async {
-        guard !isSendingDraft, hasDraft else { return }
+    /// A press or confirmation may outlive its view or its connection.
+    @MainActor struct DraftTarget {
+        let scratch: SessionScratch
+        let scope: ConversationScope?
+        let connection: UUID
+        let run: UUID
+        let binding: Int
+        let revision: Int
+
+        func matches(_ model: LiveTerminalModel, scope: ConversationScope?, connection: UUID) -> Bool {
+            self.scope == scope && self.connection == connection && scratch.matches(scope)
+                && model.scratch === scratch && model.runID == run && model.bindingGeneration == binding
+                && scratch.terminalRevision == revision
+        }
+    }
+
+    func draftTarget(scope: ConversationScope?, connection: UUID) -> DraftTarget {
+        DraftTarget(scratch: scratch, scope: scope, connection: connection, run: runID,
+                    binding: bindingGeneration, revision: scratch.terminalRevision)
+    }
+
+    func replaceDraft(with command: String, target: DraftTarget, scope: ConversationScope?, connection: UUID) -> Bool {
+        guard !isSendingDraft, target.matches(self, scope: scope, connection: connection) else { return false }
+        images = []
+        draft = command
+        return true
+    }
+
+    func acceptVoice(_ text: String, target: DraftTarget, scope: ConversationScope?, connection: UUID) -> DraftTarget? {
+        guard !isSendingDraft, target.matches(self, scope: scope, connection: connection) else {
+            target.scratch.pendingVoice = SegmentedTranscript.join(target.scratch.pendingVoice, text)
+            return nil
+        }
+        draft = SegmentedTranscript.join(draft, text)
+        return draftTarget(scope: scope, connection: connection)
+    }
+
+    func submitDraft(validating isCurrent: (@MainActor () -> Bool)? = nil) async {
+        guard !isSendingDraft, hasDraft, isCurrent?() != false else { return }
         if preparingModes {
-            let target = scratch, version = scratch.version, run = runID
+            let binding = bindingGeneration, revision = scratch.terminalRevision, run = runID
             await withCheckedContinuation { inputWaiters.append($0) }
-            guard runID == run, scratch === target, version == target.version,
+            guard runID == run, bindingGeneration == binding, revision == scratch.terminalRevision, isCurrent?() != false,
                   !Task.isCancelled, !isSendingDraft, hasDraft else { return }
         }
         prepareForInput()
@@ -720,7 +768,7 @@ extension MacClient: LiveTerminalTransport {
         let payload: String
         do { payload = try TerminalSubmission.encode(text, bracketedPaste: outputModes.bracketedPaste) }
         catch { draftError = error.localizedDescription; return }
-        guard let write = enqueue(payload) else {
+        guard let write = enqueue(payload, validating: isCurrent) else {
             draftError = "终端未连接，草稿已保留。请在重连后手动发送。"
             return
         }
@@ -737,7 +785,7 @@ extension MacClient: LiveTerminalTransport {
             return
         }
         // The view may have gone away or the user may have retyped identical text.
-        if submitted.version == version { submitted.text = "" }
+        submitted.clearTerminalText(ifVersion: version)
         let sentIDs = Set(sentImages.map(\.id))
         submitted.images.removeAll { sentIDs.contains($0.id) }
     }
@@ -761,26 +809,34 @@ extension MacClient: LiveTerminalTransport {
         return true
     }
 
-    private func enqueue(_ text: String) -> Task<Bool, Never>? {
+    private func enqueue(_ text: String, mouseGrid: Int? = nil,
+                         validating isCurrent: (@MainActor () -> Bool)? = nil) -> Task<Bool, Never>? {
         guard connected, let client, let connectionID, !text.isEmpty else { return nil }
         // Dispatch the latest dimensions without putting a network round
         // trip on the keyboard, IME, paste or protocol-reply path.
         commitPendingSize()
         // While a request is in flight, collect subsequent keystrokes in one
         // ordered batch. An uncertain receipt must never trigger a retry.
-        if let batch = pendingBatch, batch.scratch === scratch, !batch.sealed, batch.text.utf8.count + text.utf8.count <= 32_768 {
+        if let batch = pendingBatch, !batch.sealed, batch.binding == bindingGeneration,
+           batch.mouseGrid == mouseGrid, batch.canMerge, isCurrent == nil, let writes, !writes.isCancelled,
+           batch.text.utf8.count + text.utf8.count <= 32_768 {
             batch.text += text
             return writes
         }
-        let batch = InputBatch(text, scratch: scratch); pendingBatch = batch
+        let batch = InputBatch(text, binding: bindingGeneration, mouseGrid: mouseGrid, canMerge: isCurrent == nil)
+        pendingBatch = batch
         let run = runID
         let previous = writes
         let write = Task { @MainActor in
             _ = await previous?.value
-            guard !Task.isCancelled, runID == run, self.connectionID == connectionID, connected else { return false }
+            // Stop accepting input before any exit, including cancellation and
+            // A -> B -> A switches that restore the original scratch object.
+            batch.sealed = true
+            if pendingBatch === batch { pendingBatch = nil }
+            guard !Task.isCancelled, runID == run, self.connectionID == connectionID, connected,
+                  batch.binding == bindingGeneration, isCurrent?() != false else { return false }
+            if let mouseGrid, mouseGrid != gridGeneration || mouseGrid != synchronizedGrid { return false }
             do {
-                guard scratch === batch.scratch else { return false }
-                batch.sealed = true
                 try await client.writeTerminal(connectionID, data: batch.text)
                 // A successful receipt belongs to this batch even if the view
                 // changed sessions during the write. Stale queued writes still
@@ -806,13 +862,13 @@ extension MacClient: LiveTerminalTransport {
     /// coordinates rather than stalling later keystrokes behind a drag.
     func sendMouseReport(_ text: String) async {
         guard connected else { return }
-        let run = runID, grid = gridGeneration, target = scratch
-        commitPendingSize()
+        let run = runID, grid = gridGeneration, binding = bindingGeneration
+        commitPendingSize(retry: resizeDebounce == nil)
         while synchronizedGrid != grid, let request = resizeTask {
             await request.value
-            guard runID == run, gridGeneration == grid, scratch === target, connected, !Task.isCancelled else { return }
+            guard runID == run, gridGeneration == grid, bindingGeneration == binding, connected, !Task.isCancelled else { return }
         }
-        if synchronizedGrid == grid { send(text, userInitiated: false) }
+        if synchronizedGrid == grid { _ = enqueue(text, mouseGrid: grid) }
     }
 
     func resize(columns: Int, rows: Int) {
@@ -836,12 +892,25 @@ extension MacClient: LiveTerminalTransport {
         }
         guard connected, changed || resizeTask == nil else { return }
         gridGeneration &+= 1
+        resizeFailures = 0
         sizePending = true
         scheduleSize()
     }
 
     private func scheduleSize() {
         guard sizePending, resizeTask == nil else { return }
+        if resizeFailures > 0 {
+            // Keep the latest grid pending after exhaustion. A later mouse
+            // event can request a fresh sync without replaying older clicks.
+            guard resizeFailures <= 3 else { return }
+            let delay = Duration.milliseconds(150 << (resizeFailures - 1))
+            resizeDebounce = Task { [weak self] in
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.commitPendingSize(retry: true)
+            }
+            return
+        }
         let now = ContinuousClock.now
         let start = resizeBurstStart ?? now
         resizeBurstStart = start
@@ -855,8 +924,9 @@ extension MacClient: LiveTerminalTransport {
         }
     }
 
-    private func commitPendingSize() {
+    private func commitPendingSize(retry: Bool = false) {
         guard sizePending, let client, let connectionID, connected else { return }
+        guard resizeFailures == 0 || retry else { return }
         guard resizeTask == nil else { urgentResize = true; return }
         urgentResize = false
         resizeDebounce?.cancel()
@@ -878,10 +948,17 @@ extension MacClient: LiveTerminalTransport {
             guard !Task.isCancelled, runID == run, self.connectionID == connectionID, connected else { return }
             do {
                 try await client.resizeTerminal(connectionID, columns: columns, rows: rows)
-                if runID == run { synchronizedGrid = grid }
+                guard !Task.isCancelled, runID == run, self.connectionID == connectionID else { return }
+                synchronizedGrid = grid
+                if self.error == resizeError { self.error = nil }
+                resizeError = nil
+                resizeFailures = 0
             } catch {
-                if !Task.isCancelled, runID == run, self.connectionID == connectionID {
-                    self.error = "终端尺寸同步失败：\(error.localizedDescription)"
+                if !Task.isCancelled, runID == run, self.connectionID == connectionID, gridGeneration == grid {
+                    sizePending = true
+                    resizeFailures += 1
+                    resizeError = "终端尺寸同步失败：\(error.localizedDescription)"
+                    self.error = resizeError
                 }
             }
         }

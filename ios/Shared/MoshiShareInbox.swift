@@ -104,33 +104,58 @@ public struct MoshiShareInboxStore: Sendable {
     public func validatedFiles(for item: MoshiSharedPayload) throws -> [URL] {
         guard item.filePaths.count <= 10 else { throw CocoaError(.fileReadTooLarge) }
         var remaining = Self.attachmentBudget
-        let base = attachmentsURL.standardizedFileURL
-        let keys: Set<URLResourceKey> = [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
         return try item.filePaths.map { path in
-            let file = URL(fileURLWithPath: path).standardizedFileURL
-            let parent = file.deletingLastPathComponent()
-            let flat = parent.path == base.path
-            guard flat || (UUID(uuidString: item.id) != nil && parent.lastPathComponent == item.id &&
-                           parent.deletingLastPathComponent().path == base.path),
-                  try base.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
-                  try parent.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
-            else { throw CocoaError(.fileReadNoPermission) }
-            let info = try file.resourceValues(forKeys: keys)
-            guard info.isSymbolicLink == false, info.isRegularFile == true, let size = info.fileSize,
+            let file = try safeAttachment(path, ownerID: item.id)
+            guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
                   (0...remaining).contains(size) else { throw CocoaError(.fileReadCorruptFile) }
             remaining -= size
             return file
         }
     }
 
-    /// Call only after durable draft import or explicit discard. A replaced
-    /// record and any files referenced by other shares must survive.
+    private func safeAttachment(_ path: String, ownerID: String) throws -> URL {
+        let base = attachmentsURL.standardizedFileURL
+        let file = URL(fileURLWithPath: path).standardizedFileURL
+        let parent = file.deletingLastPathComponent()
+        let flat = parent.path == base.path
+        guard flat || (UUID(uuidString: ownerID) != nil && parent.lastPathComponent == ownerID &&
+                       parent.deletingLastPathComponent().path == base.path),
+              try base.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
+              try parent.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
+        else { throw CocoaError(.fileReadNoPermission) }
+        let info = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isSymbolicLink == false, info.isRegularFile == true else { throw CocoaError(.fileReadCorruptFile) }
+        return file
+    }
+
+    /// Only acknowledge a completed import when all attachments are still valid.
     public func finishImport(_ item: MoshiSharedPayload) throws {
+        try removeMatchingRecord(item, files: validatedFiles(for: item))
+    }
+
+    /// Explicit discard does not need to read the contents or fit the import
+    /// budget. A missing or unsafe attachment cannot block other records.
+    /// Return the number of records which changed or could not be removed.
+    public func discard(_ items: [MoshiSharedPayload]) -> Int {
+        var failures = 0
+        for item in items {
+            let files = item.filePaths.compactMap { try? safeAttachment($0, ownerID: item.id) }
+            do { try removeMatchingRecord(item, files: files) }
+            catch { failures += 1 }
+        }
+        return failures
+    }
+
+    private func removeMatchingRecord(_ item: MoshiSharedPayload, files: [URL]) throws {
         guard pending().contains(item) else { throw CocoaError(.fileReadNoSuchFile) }
-        let files = try validatedFiles(for: item)
         try consume(id: item.id)
+        guard !files.isEmpty else { return }
         let others = pending()
-        if usesGroupContainer, try recordURLs().count != others.count { return }
+        if usesGroupContainer {
+            guard (try? recordURLs().count) == others.count else { return }
+        } else {
+            guard defaults.dictionaryRepresentation().keys.filter({ $0.hasPrefix(Self.defaultsPrefix) }).count == others.count else { return }
+        }
         let referenced = Set(others.flatMap(\.filePaths).map { URL(fileURLWithPath: $0).standardizedFileURL.path })
         for file in files where !referenced.contains(file.path) {
             try? FileManager.default.removeItem(at: file)

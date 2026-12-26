@@ -19,6 +19,10 @@ struct HistorySearchOperation: Sendable {
             guard next.beforeOffset != transcript.beforeOffset else { throw MacError.invalidResponse }
             return Self(next.historyWindow(limit: AgentTranscript.maxPreservedHistoryRecords))
         }
+
+        @concurrent static func earlierInRecord(_ transcript: AgentTranscript) async -> Self? {
+            transcript.earlierRecordWindow().map(Self.init)
+        }
     }
 
     private struct Cursor: Hashable {
@@ -31,6 +35,10 @@ struct HistorySearchOperation: Sendable {
 
     @concurrent func find(in live: AgentTranscript,
                           fetch: @MainActor @Sendable (Int) async throws -> JSONValue) async throws -> Window? {
+        if live.hasEarlierInRecord {
+            let local = live.historyWindow(limit: 2_000, including: targetID)
+            if local.entries.contains(where: { $0.id == targetID }) { return Window(local) }
+        }
         var window = live.historyWindow(limit: 1_024)
         var visited = Set<Cursor>()
         var emptyPages = 0
@@ -64,6 +72,7 @@ struct HistorySearchOperation: Sendable {
     private var publishedAgent = ""
     private var publishedModel = ""
     private var publishedIdentity = ""
+    private var publishedAgentSessionID: String?
     private var publishedTruncated = false
 
     var transcriptState: String { publishedState }
@@ -75,7 +84,7 @@ struct HistorySearchOperation: Sendable {
     var transcript: AgentTranscript {
         get {
             // Preserve the full snapshot while observing only what the chat can display.
-            _ = (publishedState, publishedAgent, publishedModel, publishedIdentity, publishedTruncated, transcriptEntriesRevision)
+            _ = (publishedState, publishedAgent, publishedModel, publishedIdentity, publishedAgentSessionID, publishedTruncated, transcriptEntriesRevision)
             return rawTranscript
         }
         set {
@@ -97,6 +106,7 @@ struct HistorySearchOperation: Sendable {
 
     var cachedBlocks: [ChatBlock] { visibleProjection.blocks }
     var appendedBlockStart: Int? { visibleProjection.appendedAt }
+    var blockOverlap: ChatTranscriptPresentation.Overlap? { visibleProjection.overlap }
     var changedBlockIndices: Set<Int> { visibleProjection.changedIndices }
     var toolBlockIndices: [Int] { visibleProjection.toolIndices }
     var cachedBlockSignatures: [Int] { visibleProjection.signatures }
@@ -106,9 +116,13 @@ struct HistorySearchOperation: Sendable {
     var cachedAnchorInsertionIndexByBlockID: [String: Int] { visibleProjection.anchorInsertionIndexByBlockID }
     private(set) var cachedChoicePrompt: ApprovalChoices.NumberedPrompt?
     private(set) var transcriptEntriesRevision = 0
+    private var historyEntriesRevision = 0
+    var visibleEntriesRevision: Int { showingHistoryWindow ? historyEntriesRevision : transcriptEntriesRevision }
+    private var liveEarlierInRecord = false
+    private var hasEarlierInRecord: Bool { historyWindow?.transcript.hasEarlierInRecord ?? liveEarlierInRecord }
     private var liveBeforeOffset: Int?
     var beforeOffset: Int? { historyWindow?.transcript.beforeOffset ?? liveBeforeOffset }
-    var hasOlder: Bool { (beforeOffset ?? 0) > 0 }
+    var hasOlder: Bool { hasEarlierInRecord || (beforeOffset ?? 0) > 0 }
     private(set) var loadingOlder = false
     private(set) var historyError: String?
     @ObservationIgnored var readingHistory = false
@@ -125,6 +139,8 @@ struct HistorySearchOperation: Sendable {
     var refresh = 0
     /// The queued message being sent; it can no longer be taken back.
     var inFlightID: String?
+    var queueError: String?
+    @ObservationIgnored var deliveryFinished: (() -> Void)?
     @ObservationIgnored private var approvalGeneration = 0
     @ObservationIgnored private var pollSleep: Task<Void, Never>?
     @ObservationIgnored private var wakePending = false
@@ -132,11 +148,11 @@ struct HistorySearchOperation: Sendable {
     @ObservationIgnored private var previewCatchUp: AgentTranscript?
     @ObservationIgnored var saveTranscriptPreview: (@MainActor (AgentTranscript) -> Void)?
 
-    var showingCachedPreview: Bool { !transcriptIdentity.isEmpty && rawTranscript.cursor.isEmpty }
+    private(set) var showingCachedPreview = false
 
     func hydratePreview(_ cached: SessionInstantCache.Chat) {
         guard rawTranscript.identity.isEmpty, !cached.entries.isEmpty else { return }
-        transcript = AgentTranscript(previewEntries: cached.entries, identity: cached.identity)
+        transcript = AgentTranscript(previewEntries: cached.entries, identity: cached.identity, agentSessionID: cached.agentSessionID)
         previewCatchUp = AgentTranscript()
     }
 
@@ -151,7 +167,6 @@ struct HistorySearchOperation: Sendable {
         historyWindow = nil
         loadingOlder = false
         historyError = nil
-        transcriptEntriesRevision &+= 1
         transcriptGeneration &+= 1
     }
 
@@ -175,11 +190,27 @@ struct HistorySearchOperation: Sendable {
         try Task.checkCancellation()
         guard generation == searchGeneration else { throw CancellationError() }
         guard let result else { return false }
-        historyWindow = result
+        publishHistory(result)
+        return true
+    }
+
+    private func publishHistory(_ window: HistorySearchOperation.Window) {
+        historyWindow = window
         historyError = nil
         loadingOlder = false
-        transcriptEntriesRevision &+= 1
+        historyEntriesRevision &+= 1
         transcriptGeneration &+= 1
+    }
+
+    /// Run on the same polling lane as a network-backed history request.
+    func loadEarlierInRecord(isCurrent: () -> Bool = { true }) async -> Bool {
+        guard loadingOlder, hasEarlierInRecord else { return false }
+        let generation = transcriptGeneration
+        let source = historyWindow?.transcript ?? rawTranscript
+        if let window = await HistorySearchOperation.Window.earlierInRecord(source),
+           !Task.isCancelled, generation == transcriptGeneration, isCurrent() {
+            publishHistory(window)
+        }
         return true
     }
 
@@ -198,7 +229,7 @@ struct HistorySearchOperation: Sendable {
         var input: [String: JSONValue] = [
             "hostId": .string(hostID), "sessionId": .string(sessionID), "cursor": .string(cursor)
         ]
-        if loadingOlder, let beforeOffset, beforeOffset > 0 {
+        if loadingOlder, !hasEarlierInRecord, let beforeOffset, beforeOffset > 0 {
             input["beforeOffset"] = .number(Double(beforeOffset))
             input["identity"] = .string(rawTranscript.identity)
         } else if cursor.isEmpty {
@@ -213,10 +244,7 @@ struct HistorySearchOperation: Sendable {
             let window = try await historyWindow.prepending(page)
             try Task.checkCancellation()
             guard generation == transcriptGeneration, isCurrent() else { throw CancellationError() }
-            self.historyWindow = window
-            loadingOlder = false
-            transcriptEntriesRevision &+= 1
-            transcriptGeneration &+= 1
+            publishHistory(window)
             return
         }
         let publication = try await ChatTranscriptPresentation.applying(
@@ -266,12 +294,16 @@ struct HistorySearchOperation: Sendable {
 
     private func publishState(_ next: AgentTranscript, changed: Bool) {
         transcriptGeneration += 1
+        let preview = !next.identity.isEmpty && next.cursor.isEmpty
+        if showingCachedPreview != preview { showingCachedPreview = preview }
         if publishedState != next.state { publishedState = next.state }
         if publishedAgent != next.agent { publishedAgent = next.agent }
         if publishedModel != next.currentModel { publishedModel = next.currentModel }
         if publishedIdentity != next.identity { publishedIdentity = next.identity }
+        if publishedAgentSessionID != next.agentSessionID { publishedAgentSessionID = next.agentSessionID }
         if publishedTruncated != next.truncated { publishedTruncated = next.truncated }
         if liveBeforeOffset != next.beforeOffset { liveBeforeOffset = next.beforeOffset }
+        if liveEarlierInRecord != next.hasEarlierInRecord { liveEarlierInRecord = next.hasEarlierInRecord }
         let ready = !next.cursor.isEmpty && (next.beforeOffset != nil || !next.hasMore)
         if canLocateMessage != ready { canLocateMessage = ready }
         if changed { transcriptEntriesRevision += 1 }
@@ -363,6 +395,7 @@ struct HistorySearchOperation: Sendable {
         var backgroundPagesRemaining = 3
         while current() {
             guard let session = store.session(sessionID) else { error = "会话已不存在"; return }
+            if loadingOlder, await loadEarlierInRecord(isCurrent: current) { continue }
             var delay: Duration = allowsActions() ? .seconds(2) : .seconds(30)
             let input = transcriptRequest(hostID: session.hostID, sessionID: sessionID)
             let history = input["beforeOffset"].number != nil
@@ -435,7 +468,7 @@ struct HistorySearchOperation: Sendable {
     }
 
     func scope(store: WorkspaceStore, sessionID: String) -> ConversationScope? {
-        guard let scope = store.conversationScope(sessionID, transcriptIdentity: transcriptIdentity),
+        guard let scope = store.conversationScope(sessionID, transcriptIdentity: transcriptIdentity, agentSessionID: publishedAgentSessionID),
               target == nil || target == scope.session else { return nil }
         return scope
     }
@@ -460,9 +493,11 @@ struct HistorySearchOperation: Sendable {
             guard current() else { return false }
             guard result["sent"].bool else { throw MacError.invalidResponse }
             error = nil
-            updateQueue(store: store, sessionID: sessionID) {
-                $0.lastSentSequence = sequence
-                $0.lastSentIdentity = destination.transcriptIdentity
+            if inFlightID == nil {
+                await updateQueue(store: store, sessionID: sessionID) {
+                    $0.lastSentSequence = sequence
+                    $0.lastSentIdentity = destination.transcriptIdentity
+                }
             }
             wake()
             return true
@@ -523,7 +558,7 @@ struct HistorySearchOperation: Sendable {
     func queue(store: WorkspaceStore, sessionID: String) -> AgentMessageQueue? {
         guard let fingerprint = store.macClient?.credentials.fingerprint,
               let key = scope(store: store, sessionID: sessionID)?.session.storageKey,
-              let queues = store.preferences.agentMessageQueues,
+              let queues = store.agentMessageQueues,
               let queue = queues[key] ?? queues[sessionID], queue.macFingerprint == fingerprint else { return nil }
         return queue
     }
@@ -533,62 +568,116 @@ struct HistorySearchOperation: Sendable {
             && ["working", "waiting", "waiting_permission", "idle"].contains(transcriptState)
     }
 
-    func updateQueue(store: WorkspaceStore, sessionID: String, _ change: (inout AgentMessageQueue) -> Void) {
-        guard let fingerprint = store.macClient?.credentials.fingerprint,
-              let key = scope(store: store, sessionID: sessionID)?.session.storageKey else { return }
-        var queues = store.preferences.agentMessageQueues ?? [:]
-        var queue = queue(store: store, sessionID: sessionID) ?? AgentMessageQueue(macFingerprint: fingerprint)
-        if queues[key] == nil, queues[sessionID]?.macFingerprint == fingerprint {
-            queues.removeValue(forKey: sessionID)
-            queue.lastSentSequence = nil
+    @discardableResult
+    func updateQueue(store: WorkspaceStore, sessionID: String, delivery: WorkspaceStore.AgentDelivery? = nil,
+                     _ change: @escaping @MainActor (inout AgentMessageQueue) throws -> Void) async -> Bool {
+        guard let target = scope(store: store, sessionID: sessionID) else { return false }
+        do {
+            try await store.commitAgentQueue(in: target, delivery: delivery, change)
+            queueError = nil
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            queueError = "队列更改未保存，原内容已保留。请检查手机缓存后重试。\n\(error.localizedDescription)"
+            return false
         }
-        change(&queue)
-        queues[key] = queue.messages.isEmpty && queue.lastSentSequence == nil ? nil : queue
-        store.preferences.agentMessageQueues = queues.isEmpty ? nil : queues
+    }
+
+    func enqueue(_ text: String, in destination: ConversationScope, store: WorkspaceStore) async -> Bool {
+        guard destination.isAgent, scope(store: store, sessionID: destination.sessionID) == destination,
+              canQueue(store: store), text.contains(where: { !$0.isWhitespace }) else { return false }
+        let committed = await updateQueue(store: store, sessionID: destination.sessionID) {
+            $0.enqueue(text, in: destination)
+        }
+        if committed { wake() }
+        return committed
+    }
+
+    /// Both files have a durable copy during the handoff. A crash can leave a
+    /// paused item, but never a sendable item alongside the recovered draft.
+    func moveToDraft(_ message: QueuedAgentMessage, in destination: ConversationScope,
+                     scratch: SessionScratch, store: WorkspaceStore) async -> Bool {
+        let id = destination.sessionID
+        let connection = store.connectionGeneration
+        func current() -> Bool {
+            connection == store.connectionGeneration && scope(store: store, sessionID: id) == destination
+                && destination.isAgent && scratch.matches(destination) && !showingCachedPreview && !transcriptUnavailable
+        }
+        guard current(), store.deliveringMessage(in: destination) != message.id else { return false }
+        let paused = await updateQueue(store: store, sessionID: id) {
+            guard $0.messages.contains(message) else { throw CancellationError() }
+            $0.beginDraftTransfer(message.id)
+        }
+        guard paused, current() else { return false }
+        do {
+            try await scratch.importChat(id: "queue/" + message.id, text: message.text)
+        } catch {
+            queueError = "转回草稿失败，消息仍保留在队列中。\(error.localizedDescription)"
+            return false
+        }
+        guard current() else { return false }
+        return await updateQueue(store: store, sessionID: id) {
+            guard $0.messages.contains(where: { $0.id == message.id && $0.movingToDraft == true }) else { throw CancellationError() }
+            $0.remove(message.id)
+        }
     }
 
     func deliverQueued(store: WorkspaceStore, sessionID: String) async {
-        guard !sending, inFlightID == nil, !transcriptUnavailable, !showingCachedPreview,
+        guard !Task.isCancelled, !sending, inFlightID == nil, !transcriptUnavailable, !showingCachedPreview,
               let destination = scope(store: store, sessionID: sessionID), destination.isAgent,
               let queue = queue(store: store, sessionID: sessionID), let head = queue.messages.first,
               head.failure == nil else { return }
         let sequence = rawTranscript.sequence
         guard head.matches(destination) else {
-            updateQueue(store: store, sessionID: sessionID) {
+            await updateQueue(store: store, sessionID: sessionID) {
+                guard $0.messages.first == head else { throw CancellationError() }
                 $0.failed(head.id, reason: "原会话已变化或身份不明，已暂停发送。可保留或转为当前草稿。")
             }
             return
         }
         if let last = queue.lastSentSequence, sequence < last, queue.lastSentIdentity == destination.transcriptIdentity {
-            updateQueue(store: store, sessionID: sessionID) {
+            await updateQueue(store: store, sessionID: sessionID) {
+                guard $0.messages.first == head else { throw CancellationError() }
                 $0.failed(head.id, reason: "会话计数已重置，请核对后转为草稿。")
                 $0.lastSentSequence = nil
             }
             return
         }
-        guard let message = queue.next(state: rawTranscript.state, sequence: sequence, in: destination) else { return }
+        guard let message = queue.next(state: rawTranscript.state, sequence: sequence, in: destination),
+              let delivery = store.claimAgentDelivery(in: destination, message: message) else { return }
         let connection = store.connectionGeneration
         inFlightID = message.id
-        defer { inFlightID = nil }
-        // This transition cannot wait for the preference debounce. A crash
-        // after a successful send must not automatically replay the message.
-        updateQueue(store: store, sessionID: sessionID) {
-            $0.failed(message.id, reason: "发送结果未确认，请查看原会话后决定重试或删除。")
+        defer {
+            store.endAgentDelivery(delivery)
+            inFlightID = nil
+            deliveryFinished?()
         }
-        await store.flushPersistence()
-        guard !Task.isCancelled, connection == store.connectionGeneration,
-              scope(store: store, sessionID: sessionID) == destination,
+        // A withdrawal or another sender may already be in the disk FIFO.
+        let uncertain = AgentMessageQueue.unconfirmedDelivery
+        let reserved = await updateQueue(store: store, sessionID: sessionID, delivery: delivery) {
+            guard $0.next(state: "idle", sequence: sequence, in: destination) == message else { throw CancellationError() }
+            $0.failed(message.id, reason: uncertain)
+        }
+        guard reserved else { return }
+        guard !Task.isCancelled, !sending, !showingCachedPreview, !transcriptUnavailable,
+              connection == store.connectionGeneration, scope(store: store, sessionID: sessionID) == destination,
               rawTranscript.sequence == sequence, rawTranscript.state == "idle",
               let current = self.queue(store: store, sessionID: sessionID)?.messages.first,
-              current.id == message.id, current.failure != nil, current.matches(destination) else { return }
-        guard store.persistenceError == nil else {
-            updateQueue(store: store, sessionID: sessionID) {
-                $0.failed(message.id, reason: "无法保存发送状态，消息未发送。请修复手机缓存后重试。")
+              current.id == message.id, current.failure == uncertain, current.matches(destination) else {
+            // No request left the phone. Undo only our own reservation.
+            if connection == store.connectionGeneration {
+                await updateQueue(store: store, sessionID: sessionID, delivery: delivery) {
+                    guard let head = $0.messages.first, head.id == message.id, head.failure == uncertain,
+                          head.matches(destination) else { throw CancellationError() }
+                    $0.retry(message.id)
+                }
             }
             return
         }
-        guard await send(message.text, store: store, sessionID: sessionID, transcriptIdentity: message.transcriptIdentity),
+        guard store.markDispatched(delivery),
+              await send(message.text, store: store, sessionID: sessionID, transcriptIdentity: message.transcriptIdentity),
               connection == store.connectionGeneration, scope(store: store, sessionID: sessionID) == destination else { return }
-        updateQueue(store: store, sessionID: sessionID) { $0.delivered(message.id, atSequence: sequence) }
+        await updateQueue(store: store, sessionID: sessionID, delivery: delivery) { $0.delivered(message.id, atSequence: sequence) }
     }
 }

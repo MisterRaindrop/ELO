@@ -16,6 +16,7 @@ import MoshiCore
     var key: Key?
     var window = ChatFeedWindow()
     var blockCount = 0
+    var headerCount = 0
 }
 
 struct SessionChatFeed: View {
@@ -46,7 +47,7 @@ struct SessionChatFeed: View {
 
     private var feedRows: ChatFeedWindow {
         let key = SessionRowCache.Key(
-            model: ObjectIdentifier(model), revision: model.transcriptEntriesRevision,
+            model: ObjectIdentifier(model), revision: model.visibleEntriesRevision,
             connected: isConnectedTranscript, working: model.transcriptState == "working",
             unavailable: model.transcriptUnavailable, truncated: model.transcriptTruncated,
             hasOlder: model.hasOlder, loading: model.loadingOlder, historyError: model.historyError,
@@ -103,7 +104,15 @@ struct SessionChatFeed: View {
                 if let i = model.cachedBlockIndexByID[id] { edits.insert(start + i) }
             }
         }
-        cache.window.update(keeping: keep, edits: edits, count: end + footers.count) { index in
+        var overlap: ChatTranscriptPresentation.Overlap?
+        if keep == nil, let old = cache.key, old.model == key.model, !old.historyWindow, !key.historyWindow,
+           old.claude == key.claude, old.expanded == key.expanded, old.working == key.working,
+           old.revision + 1 == key.revision, let shared = model.blockOverlap,
+           shared.oldStart + shared.count <= cache.blockCount, shared.newStart + shared.count <= blocks.count {
+            overlap = .init(oldStart: cache.headerCount + shared.oldStart,
+                            newStart: start + shared.newStart, count: shared.count)
+        }
+        cache.window.update(keeping: keep, edits: edits, count: end + footers.count, overlap: overlap) { index in
             if index < start { return headers[index] }
             if index >= end { return footers[index - end] }
             let block = blocks[index - start]
@@ -129,6 +138,7 @@ struct SessionChatFeed: View {
         }
         cache.key = key
         cache.blockCount = blocks.count
+        cache.headerCount = start
         return cache.window
     }
 

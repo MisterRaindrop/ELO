@@ -223,21 +223,25 @@ import Observation
     }
 
     func testAgentQueueStopsWhenReceiptCannotBeSavedOrTranscriptChanges() async throws {
-        let store = try await connectedStore(persistence: SimulatorTestPersistence(failWrites: true))
+        let disk = SimulatorTestPersistence()
+        let store = try await connectedStore(persistence: disk)
         let id = try XCTUnwrap(store.snapshot.sessions.first?.id)
         let agent = AgentSessionModel()
         try agent.transcript.apply(["available": true, "identity": "first", "cursor": "live", "state": "idle"])
         let target = try XCTUnwrap(agent.scope(store: store, sessionID: id))
-        agent.updateQueue(store: store, sessionID: id) { $0.enqueue("original", in: target) }
+        let committed = await agent.enqueue("original", in: target, store: store)
+        XCTAssertTrue(committed)
+        await disk.setFailWrites(true)
         await agent.deliverQueued(store: store, sessionID: id)
         let paused = try XCTUnwrap(agent.queue(store: store, sessionID: id)?.messages.first)
         XCTAssertNotNil(store.persistenceError)
-        XCTAssertTrue(paused.failure?.contains("未发送") == true)
+        XCTAssertNotNil(agent.queueError)
+        XCTAssertNil(paused.failure, "A failed reservation must leave the last committed item untouched")
         XCTAssertNil(agent.error)
         XCTAssertNil(agent.inFlightID)
 
+        await disk.setFailWrites(false)
         try agent.transcript.apply(["available": true, "identity": "restart", "cursor": "new", "state": "idle"])
-        agent.updateQueue(store: store, sessionID: id) { $0.retry(paused.id) }
         await agent.deliverQueued(store: store, sessionID: id)
         let stopped = try XCTUnwrap(agent.queue(store: store, sessionID: id)?.messages.first)
         XCTAssertTrue(stopped.failure?.contains("已暂停") == true)
@@ -256,12 +260,28 @@ import Observation
     }
 }
 
-private final class SimulatorTestPersistence: WorkspacePersistence {
-    let failWrites: Bool
+private actor SimulatorTestPersistence: WorkspacePersistence {
+    var failWrites: Bool
+    func setFailWrites(_ value: Bool) { failWrites = value }
     init(failWrites: Bool = false) { self.failWrites = failWrites }
     func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { WorkspaceDocument(snapshot: PreviewData.workspace()) }
-    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {
+    private(set) var stored: WorkspaceDocument?
+    private var pause = false
+    private let arrived = AsyncStream<Void>.makeStream()
+    private let release = AsyncStream<Void>.makeStream()
+
+    func pauseNextSave() { pause = true }
+    func waitForPause() async { for await _ in arrived.stream { break } }
+    func resume() { release.continuation.finish() }
+
+    func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) async throws {
+        if pause {
+            pause = false
+            arrived.continuation.yield()
+            for await _ in release.stream {}
+        }
         if failWrites { throw CocoaError(.fileWriteOutOfSpace) }
+        stored = document
     }
 }
 
@@ -447,5 +467,91 @@ extension SessionSimulatorControllerTests {
             _ = simulator.connection
         } onChange: { connected.fulfill() }
         await fulfillment(of: [connected], timeout: 2)
+    }
+}
+
+extension SessionSimulatorControllerTests {
+    func testFailedEnqueueAndWithdrawalNeverPublishOrDiscardInput() async throws {
+        let disk = SimulatorTestPersistence(failWrites: true)
+        let store = try await connectedStore(persistence: disk)
+        let id = try XCTUnwrap(store.sessions.first?.id)
+        let agent = AgentSessionModel()
+        try agent.transcript.apply(["available": true, "identity": "a", "cursor": "live", "state": "working"])
+        let simulator = SessionSimulatorController { _, _, _ in ["devices": []] }
+        defer { simulator.stop() }
+        simulator.activate(store: store)
+        simulator.togglePicking()
+        simulator.queueSelection(at: CGPoint(x: 0.3, y: 0.4), deviceName: "phone")
+        var text = "preserve"
+        let draft = Binding(get: { text }, set: { text = $0 })
+        let rejected = await simulator.submit(draft: draft, agent: agent, store: store, sessionID: id)
+        XCTAssertFalse(rejected)
+        XCTAssertEqual(text, "preserve")
+        XCTAssertEqual(simulator.queuedAnnotations.count, 1)
+        XCTAssertNil(agent.queue(store: store, sessionID: id))
+        await disk.setFailWrites(false)
+        let accepted = await simulator.submit(draft: draft, agent: agent, store: store, sessionID: id)
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(text, "")
+        let queued = try XCTUnwrap(agent.queue(store: store, sessionID: id)?.messages.first)
+        await disk.setFailWrites(true)
+        let revoked = await agent.updateQueue(store: store, sessionID: id) { $0.remove(queued.id) }
+        XCTAssertFalse(revoked)
+        XCTAssertEqual(agent.queue(store: store, sessionID: id)?.messages.first, queued)
+        XCTAssertNotNil(agent.queueError)
+    }
+
+    func testCancelledPreflightRestoresQueuedHeadBeforeAnyRequest() async throws {
+        let disk = SimulatorTestPersistence()
+        let store = try await connectedStore(persistence: disk)
+        let id = try XCTUnwrap(store.sessions.first?.id)
+        let agent = AgentSessionModel()
+        try agent.transcript.apply(["available": true, "identity": "a", "cursor": "live", "state": "idle"])
+        let scope = try XCTUnwrap(agent.scope(store: store, sessionID: id))
+        let accepted = await agent.enqueue("first", in: scope, store: store)
+        XCTAssertTrue(accepted)
+        await disk.pauseNextSave()
+        let attempt = Task { await agent.deliverQueued(store: store, sessionID: id) }
+        await disk.waitForPause()
+        XCTAssertNotNil(agent.inFlightID)
+        attempt.cancel()
+        await disk.resume()
+        await attempt.value
+        XCTAssertNil(agent.inFlightID)
+        XCTAssertNil(agent.error)
+        let queued = await disk.stored?.preferences.agentMessageQueues?[scope.session.storageKey]?.messages
+        XCTAssertEqual(queued?.first?.text, "first")
+        XCTAssertNil(queued?.first?.failure)
+    }
+
+    func testMoveToDraftPausesDurablyOnWriteFailureThenCompletesOnce() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = SimulatorTestPersistence()
+        let store = try await connectedStore(persistence: disk)
+        let id = try XCTUnwrap(store.sessions.first?.id)
+        let agent = AgentSessionModel()
+        try agent.transcript.apply(["available": true, "identity": "a", "cursor": "live", "state": "working"])
+        let scope = try XCTUnwrap(agent.scope(store: store, sessionID: id))
+        let accepted = await agent.enqueue("queued", in: scope, store: store)
+        XCTAssertTrue(accepted)
+        let queued = try XCTUnwrap(agent.queue(store: store, sessionID: id)?.messages.first)
+        try Data([0]).write(to: root)
+        let url = root.appending(path: "drafts.json")
+        let pool = SessionScratch.Pool(drafts: DraftPersistenceHelper(fileURL: url))
+        let failed = await agent.moveToDraft(queued, in: scope, scratch: pool.session(scope), store: store)
+        XCTAssertFalse(failed)
+        let paused = try XCTUnwrap(agent.queue(store: store, sessionID: id)?.messages.first)
+        XCTAssertNotNil(paused.failure)
+        try FileManager.default.removeItem(at: root)
+        let fresh = SessionScratch.Pool(drafts: DraftPersistenceHelper(fileURL: url))
+        let scratch = fresh.session(scope)
+        scratch.chatDraft = "original"
+        let result = await agent.moveToDraft(paused, in: scope, scratch: scratch, store: store)
+        XCTAssertTrue(result)
+        let latest = await DraftPersistenceHelper(fileURL: url).load(for: .scoped(.chat, scope))
+        XCTAssertEqual(latest, "original\n\nqueued")
+        let removed = await disk.stored?.preferences.agentMessageQueues
+        XCTAssertNil(removed)
     }
 }

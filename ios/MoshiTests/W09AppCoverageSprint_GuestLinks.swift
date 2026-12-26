@@ -214,3 +214,94 @@ private actor GuestScript: GuestLinksHTTPTransport {
         return (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
 }
+
+extension W09GuestLinkTests {
+    func testApprovedGuestSurvivesPairingChangeDuringReviewAndDoesNotAutoReplay() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "receipts.json")
+        let journal = GuestApprovalJournal(url: url)
+        let scope = ConversationScope(pairingKey: "pair", hostID: "mac", sessionID: "t", transcriptIdentity: "live")
+        let pending = message("a")
+        var approved = message("a", status: .approved)
+        approved.transcriptIdentity = "remote-log"
+        let (started, begin) = AsyncStream<Void>.makeStream()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let transport = try GuestScript([.json([link([pending])]), .wait(begin, gate, JSONEncoder().encode(approved))])
+        let links = GuestLinksStore(threadId: "t", client: .init(baseURL: base, bearerToken: "", transport: transport))
+        await links.refresh()
+        let task = Task {
+            await journal.approve(pending, in: scope, links: links, isCurrent: { links.threadId == "t" }) { _ in
+                XCTFail("Old review delivered to another conversation")
+                return true
+            }
+        }
+        for await _ in started { break }
+        XCTAssertEqual(journal.records.first?.message, pending)
+        links.configure(threadId: "new", macClient: nil)
+        release.finish()
+        let sent = await task.value
+        XCTAssertFalse(sent)
+        let reopened = GuestApprovalJournal(url: url)
+        await reopened.refresh()
+        let record = try XCTUnwrap(reopened.records.first)
+        XCTAssertEqual(record.message, approved)
+        XCTAssertEqual(record.scope, scope)
+        XCTAssertFalse(record.permitsDelivery(to: scope))
+        await reopened.remove(record)
+        XCTAssertTrue(reopened.records.isEmpty)
+    }
+
+    func testApprovedReceiptIsDurableBeforeEnqueueAndRetainedOnQueueFailure() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "receipts.json")
+        let journal = GuestApprovalJournal(url: url)
+        let scope = ConversationScope(pairingKey: "pair", hostID: "mac", sessionID: "t", transcriptIdentity: "live")
+        let pending = message("a")
+        var approved = message("a", status: .approved)
+        approved.transcriptIdentity = "live"
+        let transport = try GuestScript([.json([link([pending])]), .json(approved)])
+        let links = GuestLinksStore(threadId: "t", client: .init(baseURL: base, bearerToken: "", transport: transport))
+        await links.refresh()
+        var enqueues = 0
+        let result = await journal.approve(pending, in: scope, links: links, isCurrent: { true }) { text in
+            let restarted = GuestApprovalJournal(url: url)
+            await restarted.refresh()
+            XCTAssertEqual(restarted.records.first?.message, approved)
+            XCTAssertEqual(text, "[Guest] test")
+            enqueues += 1
+            return false
+        }
+        XCTAssertFalse(result)
+        XCTAssertEqual(enqueues, 1)
+        XCTAssertEqual(journal.records.first?.message, approved)
+    }
+}
+
+extension W09GuestLinkTests {
+    func testLostApprovalResponseCannotBeOverwrittenBySecondAttemptOrMissingIdentity() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = GuestApprovalJournal(url: root.appending(path: "guest.json"))
+        let scope = ConversationScope(pairingKey: "pair", hostID: "mac", sessionID: "t", transcriptIdentity: "live")
+        let other = ConversationScope(pairingKey: "pair", hostID: "mac", sessionID: "t", transcriptIdentity: "changed")
+        let pending = message("a")
+        let approved = message("a", status: .approved)
+        XCTAssertFalse(GuestApprovalJournal.Record(scope: scope, message: approved).permitsDelivery(to: scope))
+        let transport = try GuestScript([.json([link([pending])]), .cancel])
+        let links = GuestLinksStore(threadId: "t", client: .init(baseURL: base, bearerToken: "", transport: transport))
+        await links.refresh()
+        for target in [scope, other] {
+            let sent = await journal.approve(pending, in: target, links: links, isCurrent: { true }) { _ in
+                XCTFail("An unconfirmed review must not send")
+                return true
+            }
+            XCTAssertFalse(sent)
+        }
+        await journal.refresh()
+        XCTAssertEqual(journal.records, [.init(scope: scope, message: pending)])
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 2)
+    }
+}

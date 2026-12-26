@@ -39,12 +39,15 @@ import MoshiCore
         store.macClient != nil && polledClient === store.macClient && polledConnection == store.connectionGeneration && polledInstance == store.remoteInstanceID
     }
 
-    nonisolated static func backgroundNeeded(events: Bool, notifications: Bool, liveActivity: Bool, hasRunning: Bool) -> Bool {
-        !events && hasRunning && (notifications || liveActivity)
+    // Only a stream that survives scene suspension can replace the background
+    // poll. WorkspaceSceneServices cancels its stream on leaving the foreground.
+    nonisolated static func backgroundNeeded(events backgroundEvents: Bool = false, notifications: Bool,
+                                              liveActivity: Bool, hasRunning: Bool) -> Bool {
+        !backgroundEvents && hasRunning && (notifications || liveActivity)
     }
 
     private func needsBackground(_ store: WorkspaceStore) -> Bool {
-        matches(store) && Self.backgroundNeeded(events: store.isEventStreamConnected,
+        matches(store) && Self.backgroundNeeded(
             notifications: store.systemPreferences.botNotificationsEnabled != false,
             liveActivity: store.systemPreferences.liveActivityEnabled == true,
             hasRunning: !replying.isEmpty || statuses.values.contains { if case .running = $0 { true } else { false } })
@@ -52,6 +55,7 @@ import MoshiCore
 
     /// Polls until cancelled; called while the scene is active.
     func run(_ store: WorkspaceStore) async {
+        guard !Task.isCancelled else { return }
         endBackground()
         while !Task.isCancelled {
             await poll(store)

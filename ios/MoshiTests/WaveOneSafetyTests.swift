@@ -172,3 +172,99 @@ import UIKit
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
     }
 }
+
+extension WaveOneSafetyTests {
+    func testExternalPromptRestoresWithoutChatMountAndSurvivesRelaunch() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "drafts.json")
+        let key = DraftKey.scoped(.chat, first)
+        let saved = DraftPersistenceHelper(fileURL: url)
+        saved.save("existing", for: key)
+        await saved.flushAndWait()
+
+        let drafts = DraftPersistenceHelper(fileURL: url)
+        let pool = SessionScratch.Pool(drafts: drafts)
+        let scratch = pool.session(first)
+        XCTAssertFalse(scratch.chatReady)
+        await scratch.restore()
+        scratch.appendChat("workflow")
+        await scratch.restoreChat()
+        scratch.appendChat("screenshot", separator: "\n")
+        await drafts.flushAndWait()
+        let latest = await DraftPersistenceHelper(fileURL: url).load(for: key)
+        XCTAssertEqual(latest, "existing\n\nworkflow\nscreenshot")
+    }
+
+    func testInFlightChatPinsScratchAndStaleReceiptCannotClearSameTextRevision() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "drafts.json")
+        let drafts = DraftPersistenceHelper(fileURL: url)
+        let pool = SessionScratch.Pool(drafts: drafts)
+        let scratch = pool.session(first)
+        scratch.chatDraft = "same"
+        let receipt = try XCTUnwrap(scratch.beginChatSend())
+        await pool.trim(memoryWarning: true)?.value
+        XCTAssertTrue(pool.session(first) === scratch)
+        scratch.chatDraft = "edited"
+        scratch.chatDraft = "same"
+        scratch.finishChatSend(receipt, sent: true)
+        XCTAssertEqual(scratch.chatDraft, "same")
+        let earlier = try XCTUnwrap(scratch.beginChatSend())
+        let replacement = SessionScratch.Pool(drafts: drafts)
+        let fresh = replacement.session(first)
+        fresh.chatDraft = "new page"
+        scratch.finishChatSend(earlier, sent: true)
+        await drafts.flushAndWait()
+        let latest = await DraftPersistenceHelper(fileURL: url).load(for: .scoped(.chat, first))
+        XCTAssertEqual(latest, "new page")
+        let accepted = try XCTUnwrap(fresh.beginChatSend())
+        fresh.finishChatSend(accepted, sent: true)
+        await drafts.flushAndWait()
+        let removed = await drafts.load(for: .scoped(.chat, first))
+        XCTAssertNil(removed)
+    }
+
+    func testCachedPreviewCannotApproveAndLiveCursorRestoresEligibility() async throws {
+        let agent = AgentSessionModel()
+        let entry = AgentTranscriptEntry(["id": "preview", "kind": "assistant", "text": "hello"])
+        agent.hydratePreview(.init(identity: "a", entries: [entry]))
+        XCTAssertTrue(agent.showingCachedPreview)
+        try await agent.applyTranscriptPage(["available": true, "identity": "a", "cursor": "live",
+                                            "agentSessionID": "stable", "state": "idle", "events": []])
+        XCTAssertFalse(agent.showingCachedPreview)
+        XCTAssertEqual(agent.transcript.agentSessionID, "stable")
+    }
+}
+
+extension WaveOneSafetyTests {
+    func testChangedSamplingSharesTextButRejectsOldTerminalReceipt() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appending(path: "drafts.json")
+        let pool = SessionScratch.Pool(drafts: DraftPersistenceHelper(fileURL: url))
+        func scope(_ checksum: String) -> ConversationScope {
+            ConversationScope(pairingKey: "pair", hostID: "host", sessionID: "s",
+                              transcriptIdentity: checksum, agentSessionID: "stable")
+        }
+        let original = pool.session(scope("old"))
+        original.presented = true
+        original.text = "old"
+        let submitted = original.version
+        original.chatDraft = "draft"
+        let editor = pool.chatEditor(for: scope("new"))
+        XCTAssertTrue(editor === original)
+        try await editor.importChat(id: "prompt", text: "incoming")
+        XCTAssertEqual(original.chatDraft, "draft\n\nincoming")
+        original.presented = false
+        let next = pool.session(scope("new"))
+        await next.restore()
+        XCTAssertEqual(next.text, "old")
+        XCTAssertEqual(next.chatDraft, "draft\n\nincoming")
+        next.text = "keep"
+        original.clearTerminalText(ifVersion: submitted)
+        await original.restore()
+        XCTAssertEqual(original.text, "keep")
+        await pool.drafts.flushAndWait()
+        let disk = await DraftPersistenceHelper(fileURL: url).load(for: .scoped(.terminal, scope("third")))
+        XCTAssertEqual(disk, "keep")
+    }
+}

@@ -28,6 +28,7 @@ enum TerminalSubmission {
 struct TerminalInputBar: View {
     @Bindable var model: LiveTerminalModel
     @Binding var directInput: Bool
+    let currentScope: () -> ConversationScope?
     /// Session and host names, handed to speech recognition as words to expect.
     var voiceNames: [String] = []
     var attach: (() -> Void)? = nil
@@ -81,7 +82,9 @@ struct TerminalInputBar: View {
             .modifier(ToolbarStrip(claudeStyle: store.claudeStyle, directInput: directInput, palette: palette))
             }
             // Its own view: typing re-renders only the draft row, not the shortcut keys.
-            if !directInput { TerminalDraftRow(model: model, composing: $composing, voiceNames: voiceNames) }
+            if !directInput {
+                TerminalDraftRow(model: model, composing: $composing, currentScope: currentScope, voiceNames: voiceNames)
+            }
         }
         .background {
             if store.claudeStyle { palette.terminalBackground }
@@ -226,11 +229,26 @@ struct TerminalInputBar: View {
 private struct TerminalDraftRow: View {
     @Bindable var model: LiveTerminalModel
     @Binding var composing: Bool
+    let currentScope: () -> ConversationScope?
     var voiceNames: [String] = []
     @State private var talk = VoiceSettings.shared.preferences.talkBar
     @Environment(\.moshiPalette) private var palette
     @Environment(WorkspaceStore.self) private var store
     var body: some View {
+        let scratch = model.scratch
+        if !scratch.pendingVoice.isEmpty {
+            HStack {
+                Text("未发送的转写：\(scratch.pendingVoice)").lineLimit(2)
+                Spacer()
+                Button("追加到草稿") {
+                    guard model.scratch === scratch, scratch.matches(currentScope()) else { return }
+                    scratch.text = SegmentedTranscript.join(scratch.text, scratch.pendingVoice)
+                    scratch.pendingVoice = ""
+                    editDraft()
+                }
+                Button("丢弃") { scratch.pendingVoice = "" }
+            }.font(.caption).padding(.horizontal, 12)
+        }
         if store.claudeStyle { tuiBody } else { appBody }
     }
     /// Claude TUI: a bordered `>` prompt with ⏎, like Claude Code's own input.
@@ -314,11 +332,12 @@ private struct TerminalDraftRow: View {
             }
         }.padding(.horizontal, 10).padding(.vertical, 7)
     }
-    private func submitCurrentDraft() {
-        let target = model.scratch
+    private func submitCurrentDraft(_ target: LiveTerminalModel.DraftTarget? = nil) {
+        let target = target ?? model.draftTarget(scope: currentScope(), connection: store.connectionGeneration)
         Task {
-            guard model.scratch === target else { return }
-            await model.submitDraft()
+            await model.submitDraft {
+                target.matches(model, scope: currentScope(), connection: store.connectionGeneration)
+            }
         }
     }
 
@@ -334,9 +353,18 @@ private struct TerminalDraftRow: View {
                              let screen = model.view?.assistantScreen().text ?? ""
                              return VoiceContext(names: voiceNames, recentText: String(screen.suffix(3_000)))
                          },
-                         finished: { text, zone in
-                             model.draft = SegmentedTranscript.join(model.draft, text)
-                             if zone == .send && VoiceSettings.shared.preferences.afterRelease == .send { submitCurrentDraft() }
+                         captureCompletion: {
+                             let target = model.draftTarget(scope: currentScope(), connection: store.connectionGeneration)
+                             target.scratch.recordingVoice = true
+                             return { text, zone in
+                                 defer { target.scratch.recordingVoice = false }
+                                 guard let text, let updated = model.acceptVoice(text, target: target,
+                                     scope: currentScope(), connection: store.connectionGeneration) else { return }
+                                 if zone == .send, updated.scope != nil, release == .send,
+                                    VoiceSettings.shared.preferences.afterRelease == .send {
+                                     submitCurrentDraft(updated)
+                                 }
+                             }
                          })
     }
     /// Attached images, small inside the field; each path is typed only when the draft is sent.

@@ -191,10 +191,14 @@ final class VoiceSampleBuffer: Sendable {
     var audioSink: VoiceSampleSink { get }
     /// Ends the audio and waits for the last word.
     func finish() async -> String
+    /// A best-effort transcript may be edited but must never trigger Send.
+    var incompleteReason: String? { get }
     func cancel()
 }
 
 extension SpeechRecognizing {
+    var incompleteReason: String? { nil }
+
     func dispose() {
         onText = nil
         onFailure = nil
@@ -347,21 +351,38 @@ struct VoicePCMPackets {
 }
 
 private actor VolcanoAudio {
+    typealias Sender = @Sendable (Data, Bool) async throws -> Void
+    let send: Sender
+    let report: @MainActor @Sendable (Double) -> Void
     private var packets = VoicePCMPackets()
-    private var failed = false
-    func append(_ samples: [Float], to socket: URLSessionWebSocketTask) async throws {
-        guard !failed else { return }
-        do {
-            for packet in packets.append(samples) {
-                try Task.checkCancellation()
-                try await socket.send(.data(VolcanoFrame.audio(packet, last: false)))
-            }
-        } catch { failed = true; throw error }
+    private var acknowledgedBytes = 0
+    private var closed = false
+
+    init(send: @escaping Sender, report: @escaping @MainActor @Sendable (Double) -> Void) {
+        self.send = send
+        self.report = report
     }
 
-    func finalPacket() -> (Data, Double) {
-        let final = packets.finish()
-        return (final, Double(packets.sentBytes) / 32_000)
+    func append(_ samples: [Float]) async throws {
+        for packet in packets.append(samples) { try await write(packet, last: false) }
+    }
+
+    func finish() async throws { try await write(packets.finish(), last: true) }
+
+    private func write(_ packet: Data, last: Bool) async throws {
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        try await send(packet, last)
+        acknowledgedBytes += packet.count
+        // A successful socket write can return after cancellation.
+        if closed { await close() }
+    }
+
+    func close() async {
+        closed = true
+        let bytes = acknowledgedBytes
+        acknowledgedBytes = 0
+        if bytes > 0 { await report(Double(bytes) / 32_000) }
     }
 }
 
@@ -374,17 +395,34 @@ private actor VolcanoAudio {
     private let preferences: VoicePreferences
     private var socket: URLSessionWebSocketTask?
     private var session: URLSession?
-    private let audio = VolcanoAudio()
+    private var audio: VolcanoAudio?
+    private let finishTimeout: Duration
+    private let reportUsage: @MainActor @Sendable (Double) -> Void
     private var writer: VoiceSampleWriter?
     var audioSink: VoiceSampleSink { { [writer] in writer?.enqueue($0) == true } }
     private var latest = VolcanoFrame.Response(text: "", settled: "", isFinal: false)
     private var finalWaiter: CheckedContinuation<String, Never>?
     private var timeout: Task<Void, Never>?
     private var closed = false
-    private(set) var sentSeconds: Double = 0
+    private enum Stage { case uploading, sendingEnd, waitingForFinal, confirmed }
+    private var stage: Stage = .uploading
+    var incompleteReason: String? {
+        switch stage {
+        case .uploading: "录音未完整上传"
+        case .sendingEnd: "录音结束包未确认送达"
+        case .waitingForFinal: "未收到最终识别结果"
+        case .confirmed: nil
+        }
+    }
     static let endpoint = URL(string: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async")!
 
-    init(key: String, preferences: VoicePreferences) { self.key = key; self.preferences = preferences }
+    init(key: String, preferences: VoicePreferences, finishTimeout: Duration = .seconds(4),
+         reportUsage: @escaping @MainActor @Sendable (Double) -> Void = { VoiceSettings.shared.addOnline(seconds: $0) }) {
+        self.key = key
+        self.preferences = preferences
+        self.finishTimeout = finishTimeout
+        self.reportUsage = reportUsage
+    }
 
     func start(plan: HotwordPlan) async throws {
         var request = URLRequest(url: Self.endpoint, timeoutInterval: 6)
@@ -402,11 +440,19 @@ private actor VolcanoAudio {
         log.info("volcano start model=\(self.preferences.resourceID, privacy: .public) words=\(plan.sent.count) context=\(plan.context != nil)")
         try await socket.send(.data(VolcanoFrame.request(payload)))
         guard !closed, !Task.isCancelled else { throw CancellationError() }
-        writer = VoiceSampleWriter { [weak self, audio] samples in
-            do { try await audio.append(samples, to: socket) }
-            catch { if !Task.isCancelled { await self?.fail(error) } }
+        beginAudio { packet, last in
+            try await socket.send(.data(VolcanoFrame.audio(packet, last: last)))
         }
         receive()
+    }
+
+    func beginAudio(send: @escaping @Sendable (Data, Bool) async throws -> Void) {
+        let audio = VolcanoAudio(send: send, report: reportUsage)
+        self.audio = audio
+        writer = VoiceSampleWriter { [weak self, audio] samples in
+            do { try await audio.append(samples) }
+            catch { if !Task.isCancelled { await self?.fail(error) } }
+        }
     }
 
     private func receive() {
@@ -424,16 +470,32 @@ private actor VolcanoAudio {
         case .success(.data(let data)):
             do {
                 let response = try VolcanoFrame.decode(data)
-                heardBack = true
-                if !response.text.isEmpty || response.isFinal { latest = response; onText?(response) }
-                if response.isFinal { complete(); return }
-                receive()
+                accept(response)
+                if !response.isFinal { receive() }
             } catch {
                 log.error("volcano frame error: \(error.localizedDescription, privacy: .public)")
                 fail(error)
             }
         case .success:
             receive()
+        }
+    }
+
+    func accept(_ response: VolcanoFrame.Response) {
+        guard !closed else { return }
+        heardBack = true
+        if !response.text.isEmpty || response.isFinal { latest = response; onText?(response) }
+        guard response.isFinal else { return }
+        switch stage {
+        case .uploading:
+            // An early final cannot cover audio still queued on the phone.
+            fail(VoiceFailure.unavailable)
+        case .sendingEnd:
+            // A receive callback can win the race with the last send callback.
+            break
+        case .waitingForFinal, .confirmed:
+            stage = .confirmed
+            complete()
         }
     }
 
@@ -450,23 +512,28 @@ private actor VolcanoAudio {
     }
 
     func finish() async -> String {
-        guard !closed, let socket else { return latest.text }
+        guard !closed, let audio, let writer else { return latest.text }
         // The same deadline covers the queued audio writes and the final reply.
         // A stalled WebSocket must not leave the press stuck in .finishing.
         return await withCheckedContinuation { done in
             finalWaiter = done
-            timeout = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(4)) } catch { return }
-                log.info("volcano final timed out; using the last partial")
+            timeout = Task { [weak self, finishTimeout] in
+                do { try await Task.sleep(for: finishTimeout) } catch { return }
+                log.info("volcano finish timed out; retaining draft only")
                 self?.complete()
             }
-            Task { [weak self, writer, audio] in
-                await writer?.drain()
-                let (last, seconds) = await audio.finalPacket()
+            Task { [weak self] in
+                await writer.drain()
                 guard let self, !self.closed else { return }
-                self.sentSeconds = seconds
-                do { try await socket.send(.data(VolcanoFrame.audio(last, last: true))) }
-                catch { self.fail(error) }
+                self.stage = .sendingEnd
+                do {
+                    try await audio.finish()
+                    guard !self.closed else { return }
+                    if self.latest.isFinal {
+                        self.stage = .confirmed
+                        self.complete()
+                    } else { self.stage = .waitingForFinal }
+                } catch { self.fail(error) }
             }
         }
     }
@@ -481,6 +548,7 @@ private actor VolcanoAudio {
         closed = true
         timeout?.cancel(); timeout = nil
         writer?.cancel(); writer = nil
+        if let audio { Task { await audio.close() }; self.audio = nil }
         socket?.cancel(with: .normalClosure, reason: nil); socket = nil
         session?.invalidateAndCancel(); session = nil
     }
@@ -621,6 +689,7 @@ private final class ConverterBox: @unchecked Sendable {
     }
 
     private(set) var phase: Phase = .idle
+    private(set) var pressID = UUID()
     private(set) var interactionMode: InteractionMode = .hold
     private(set) var text = ""
     private(set) var settled = ""
@@ -674,6 +743,7 @@ private final class ConverterBox: @unchecked Sendable {
 
     func begin(context: VoiceContext, canEdit: Bool, releaseTitle: String, interactionMode: InteractionMode = .hold) {
         guard phase == .idle else { return }
+        pressID = UUID()
         phase = .starting; self.interactionMode = interactionMode
         text = ""; settled = ""; note = nil; lastError = nil; zone = .send
         self.canEdit = canEdit; self.releaseTitle = releaseTitle
@@ -734,8 +804,16 @@ private final class ConverterBox: @unchecked Sendable {
         next.onFailure = { [weak self, weak next] error in
             guard let self, let next, self.recognizer === next else { return }
             log.error("voice \(engine == .volcano ? "volcano" : "apple", privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
-            if fallback, self.phase == .listening { self.handOver(plan: plan, why: "在线识别出错，后面改用离线识别") }
-            else { self.stop(error: error.localizedDescription) }
+            if fallback, self.phase == .listening {
+                self.handOver(plan: plan, why: "在线识别出错，后面改用离线识别")
+            } else if let reason = next.incompleteReason, !self.text.isEmpty {
+                // Keep the result available for release or cancellation, but
+                // stop the tap now that the recognizer can no longer accept PCM.
+                self.recorder?.stop(); self.recorder = nil
+                self.meter?.cancel(); self.meter = nil
+                self.samples?.close()
+                self.note = reason + "，仅保留文字"
+            } else { self.stop(error: error.localizedDescription) }
         }
         startup = Task { [weak self, weak next] in
             guard !Task.isCancelled, let next else { return }
@@ -783,8 +861,14 @@ private final class ConverterBox: @unchecked Sendable {
     }
     #endif
 
-    /// The finger lifted. Returns the text to use, or nil when cancelled or nothing was heard.
+    /// A caller without an editable fallback must never receive partial text for Send.
     @discardableResult func release(as zone: VoiceZone) async -> String? {
+        guard let result = await releaseResult(as: zone), result.zone == zone else { return nil }
+        return result.text
+    }
+
+    /// The disposition travels with the text, even if another press starts immediately.
+    func releaseResult(as zone: VoiceZone) async -> (text: String, zone: VoiceZone)? {
         // The tap-mode pill still offers cancellation while awaiting the final transcript.
         if zone == .cancel {
             if active { dispose() }
@@ -804,12 +888,16 @@ private final class ConverterBox: @unchecked Sendable {
         guard samples?.failed != true else { stop(error: "音频处理超时，请重新录音"); return nil }
         let final = await current.finish()
         guard recognizer === current else { return nil }
-        if let volcano = current as? VolcanoRecognizer { VoiceSettings.shared.addOnline(seconds: volcano.sentSeconds) }
+        let incomplete = current.incompleteReason
         dispose()
         let trimmed = final.trimmingCharacters(in: .whitespacesAndNewlines)
         log.info("voice done chars=\(trimmed.count) zone=\(String(describing: zone), privacy: .public)")
-        if trimmed.isEmpty { lastError = lastError ?? "没听清，再说一次" }
-        return trimmed.isEmpty ? nil : trimmed
+        guard !trimmed.isEmpty else { lastError = incomplete ?? "没听清，再说一次"; return nil }
+        if let incomplete {
+            lastError = incomplete + "，请核对草稿后手动发送"
+            return (trimmed, .edit)
+        }
+        return (trimmed, zone)
     }
 
     private func disposeRecognizer() {

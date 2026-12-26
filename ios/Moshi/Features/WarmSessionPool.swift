@@ -278,7 +278,7 @@ import MoshiCore
         underMemoryPressure = true
         ChatMemoryPressure.clearCaches()
         SessionScratch.sharedPool.trim(memoryWarning: true)
-        for id in recency where id != activeSessionID { removeEntry(id) }
+        for id in recency where id != activeSessionID && entries[id]?.agent.inFlightID == nil { removeEntry(id) }
     }
 
     func prune(validSessionIDs: Set<String>) {
@@ -329,6 +329,12 @@ import MoshiCore
 
     private func makeEntry(_ id: String) -> Entry {
         let entry = Entry(id: id, observedNetworkChange: networkChange())
+        entry.agent.deliveryFinished = { [weak self, weak entry] in
+            guard let self, let entry, self.entries[id] === entry else { return }
+            if self.underMemoryPressure, self.activeEntry !== entry { self.removeEntry(id) }
+            else if let store = self.store { self.synchronize(with: store) }
+            else { self.trimToCapacity() }
+        }
         if let hostID = store?.session(id)?.hostID { bindPreview(in: entry, hostID: hostID) }
         return entry
     }
@@ -376,7 +382,7 @@ import MoshiCore
 
     private func trimToCapacity(protecting id: String? = nil) {
         while entries.count > limit,
-              let oldest = recency.first(where: { $0 != id && $0 != activeSessionID }) {
+              let oldest = recency.first(where: { $0 != id && $0 != activeSessionID && entries[$0]?.agent.inFlightID == nil }) {
             removeEntry(oldest)
         }
     }
@@ -473,7 +479,9 @@ import MoshiCore
         let recentLimit = limit - (activeSessionID == nil ? 0 : 1)
         // Retain the most recent return target before warming the next
         // sibling. Both compete within the existing direct/relay budgets.
-        var candidates: [String] = []
+        // A persisted reservation temporarily makes the head ineligible.
+        // Reserve its slot until the command or the preflight rollback finishes.
+        var candidates = recency.filter { entries[$0]?.agent.inFlightID != nil }
         if !underMemoryPressure, let client {
             // Keep a pending send in scope even after navigating elsewhere.
             // Unscoped legacy drafts cannot start work for a different target.
@@ -500,7 +508,7 @@ import MoshiCore
         // single new candidate must not evict and rebuild another selected grid.
         let misses = preferred.count { entries[$0] == nil }
         while entries.count + misses > limit,
-              let victim = recency.first(where: { !seen.contains($0) && $0 != activeSessionID }) {
+              let victim = recency.first(where: { !seen.contains($0) && $0 != activeSessionID && entries[$0]?.agent.inFlightID == nil }) {
             removeEntry(victim)
         }
         for id in preferred.reversed() where entries[id] == nil { _ = entry(for: id) }

@@ -557,13 +557,8 @@ struct SimulatorUIAnnotation: Identifiable, Equatable, Sendable {
                 submissionError = "会话暂时无法排队，请稍后重试。"
                 return false
             }
-            var enqueued = false
-            agent.updateQueue(store: store, sessionID: sessionID) {
-                $0.enqueue(text, in: destination)
-                enqueued = true
-            }
-            guard enqueued else {
-                submissionError = "会话暂时无法排队，请稍后重试。"
+            guard await agent.enqueue(text, in: destination, store: store) else {
+                submissionError = agent.queueError ?? "会话暂时无法排队，请稍后重试。"
                 return false
             }
         } else {
@@ -722,7 +717,8 @@ struct SessionSimulatorOverlay: View {
     let simulator: SessionSimulatorController
     let agent: AgentSessionModel
     let sessionID: String
-    let draft: Binding<String>
+    let scratch: SessionScratch
+    private var draft: Binding<String> { Bindable(scratch).chatDraft }
     @Binding var attachments: [SessionPendingAttachment]
     let composerHeight: CGFloat
     var chatAvailable: Bool = true
@@ -1127,7 +1123,7 @@ struct SessionSimulatorOverlay: View {
     }
 
     private var expandedComposer: some View {
-        let enabled = chatAvailable && simulator.canSubmit(draft.wrappedValue, hasAttachments: !attachments.isEmpty,
+        let enabled = chatAvailable && scratch.chatReady && scratch.chatSubmission == nil && simulator.canSubmit(draft.wrappedValue, hasAttachments: !attachments.isEmpty,
                                                            agent: agent, store: store, sessionID: sessionID)
         return VStack(alignment: .leading, spacing: 5) {
             if simulator.isMacWindow && simulator.isLive {
@@ -1151,6 +1147,7 @@ struct SessionSimulatorOverlay: View {
                         TextField(simulator.queuedAnnotations.isEmpty ? "输入修改意见…" : "补充说明后一起发送…", text: draft)
                             .font(.subheadline).submitLabel(.send)
                             .onSubmit { submit() }
+                            .disabled(!scratch.chatReady)
                             .accessibilityIdentifier("sessionSimulator.draft")
                         Button(action: submit) {
                             Group {
@@ -1190,12 +1187,17 @@ struct SessionSimulatorOverlay: View {
     }
 
     private func submit() {
-        guard let target = agent.scope(store: store, sessionID: sessionID) else { return }
+        guard let target = agent.scope(store: store, sessionID: sessionID), target.isAgent,
+              scratch.matches(target), let receipt = scratch.beginChatSend() else { return }
+        let connection = store.connectionGeneration
+        let outgoing = attachments
+        let message = SessionAttachmentParser.compose(draft: scratch.chatDraft, quotedPaths: outgoing.map(\.quotedPath))
         Task {
-            guard target == agent.scope(store: store, sessionID: sessionID) else { return }
-            let outgoing = attachments
-            if await simulator.submit(draft: draft, quotedPaths: outgoing.map(\.quotedPath),
-                                      agent: agent, store: store, sessionID: sessionID) {
+            var sent = false
+            defer { scratch.finishChatSend(receipt, sent: sent) }
+            guard connection == store.connectionGeneration, target == agent.scope(store: store, sessionID: sessionID) else { return }
+            sent = await simulator.submit(message: message, agent: agent, store: store, sessionID: sessionID)
+            if sent, connection == store.connectionGeneration, target == agent.scope(store: store, sessionID: sessionID) {
                 let sentIDs = Set(outgoing.map(\.id))
                 attachments.removeAll { sentIDs.contains($0.id) }
                 didSend()

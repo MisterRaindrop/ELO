@@ -24,8 +24,12 @@ struct LiveTerminalScreen: View {
     /// Approval and queue recovery can temporarily take the user to the other mode.
     @State private var showChatOverride: Bool?
     @State private var initialProjectCommand: String?
-    @State private var selectedProjectCommand: String?
-    @State private var replacementProjectCommand: String?
+    private struct ProjectCommand {
+        let text: String
+        let target: LiveTerminalModel.DraftTarget
+    }
+    @State private var selectedProjectCommand: ProjectCommand?
+    @State private var replacementProjectCommand: ProjectCommand?
     @State private var confirmReplaceTerminalDraft = false
     @State private var showKeys = false
     /// Polled here, not in the chat, so the terminal shows the same prompt and
@@ -52,10 +56,7 @@ struct LiveTerminalScreen: View {
     private var conversationScope: ConversationScope? {
         agent.scope(store: store, sessionID: sessionID)
     }
-    private var chatDraft: String {
-        get { model.scratch.chatDraft }
-        nonmutating set { model.scratch.chatDraft = newValue }
-    }
+    private var chatDraft: String { model.scratch.chatDraft }
     private var chatAttachments: [SessionPendingAttachment] { model.scratch.chatAttachments }
     private var scratchBinding: Bindable<SessionScratch> { Bindable(model.scratch) }
     @State private var continuousVoiceToggleSignal = 0
@@ -140,6 +141,7 @@ struct LiveTerminalScreen: View {
         let activated = WarmSessionPool.shared.activate(sessionID: sessionID, store: store,
                                                         nextSessionID: switcher?.nextSibling(after: sessionID))
         if model !== activated.terminal {
+            model.scratch.presented = false
             model.onOpenDetectedFile = nil
             model.onOpenDetectedURL = nil
             model.fontSizeChanged = nil
@@ -206,7 +208,7 @@ struct LiveTerminalScreen: View {
             .accessibilityHidden(simulatorExpanded)
             .overlay {
                 if simulator.isActive, model.scratch.matches(conversationScope) {
-                    SessionSimulatorOverlay(simulator: simulator, agent: agent, sessionID: sessionID, draft: scratchBinding.chatDraft,
+                    SessionSimulatorOverlay(simulator: simulator, agent: agent, sessionID: sessionID, scratch: model.scratch,
                                             attachments: scratchBinding.chatAttachments,
                                             composerHeight: chatRenderingVisible ? chatComposerHeight : terminalComposerHeight,
                                             chatAvailable: chatAvailable) {
@@ -371,7 +373,7 @@ struct LiveTerminalScreen: View {
                 directory: session.directory,
                 sessionName: session.name,
                 lastError: agent.error ?? "",
-                onRunInTerminal: { selectedProjectCommand = $0 },
+                onRunInTerminal: { selectedProjectCommand = projectCommand($0) },
                 onInsertPrompt: chatAvailable ? { insertWorkflowPrompt($0) } : nil
             )
             .environment(\.moshiPalette, palette)
@@ -417,7 +419,7 @@ struct LiveTerminalScreen: View {
                 await model.scratch.restore()
                 if let command = initialProjectCommand, !Task.isCancelled {
                     initialProjectCommand = nil
-                    stageProjectCommand(command)
+                    stageProjectCommand(projectCommand(command))
                 }
             }
             .onChange(of: scenePhase) { _, phase in if phase != .active { simulator.stop() } }
@@ -496,7 +498,7 @@ struct LiveTerminalScreen: View {
                     SessionChatView(
                         sessionID: sessionID, embedded: true,
                         interrupt: model.connected ? { model.sendKey(.escape) } : nil,
-                        visible: chatRenderingVisible, agent: agent, simulator: simulator, draftBinding: scratchBinding.chatDraft,
+                        visible: chatRenderingVisible, agent: agent, simulator: simulator, embeddedScratch: model.scratch,
                         attachmentBinding: scratchBinding.chatAttachments, continuousVoiceToggleSignal: continuousVoiceToggleSignal,
                         handledContinuousVoiceSignal: $handledContinuousVoiceSignal,
                         composerHeightChanged: { chatComposerHeight = $0 }, initialMessageID: messageID,
@@ -528,8 +530,19 @@ struct LiveTerminalScreen: View {
     }
 
     private func insertWorkflowPrompt(_ prompt: String) {
-        chatDraft += chatDraft.isEmpty ? prompt : "\n\n" + prompt
-        withAnimation(.snappy) { showChatOverride = true }
+        let scratch = model.scratch
+        let generation = store.connectionGeneration
+        guard let scope = conversationScope, scratch.matches(scope), scope.isAgent, !agent.showingCachedPreview else {
+            model.draftError = "请等待会话身份确认后再插入工作流。"
+            return
+        }
+        Task {
+            let loaded = await scratch.restoreChat()
+            guard generation == store.connectionGeneration, scope == conversationScope, scratch === model.scratch else { return }
+            guard loaded else { model.draftError = "无法读取聊天草稿，请稍后重试。"; return }
+            scratch.appendChat(prompt)
+            withAnimation(.snappy) { showChatOverride = true }
+        }
     }
 
     private func openLaunchedThread(id: String, error: String?) {
@@ -549,8 +562,16 @@ struct LiveTerminalScreen: View {
         stageProjectCommand(command)
     }
 
-    private func stageProjectCommand(_ command: String) {
-        guard !model.hasDraft || (model.draft == command && model.images.isEmpty) else {
+    private func projectCommand(_ text: String) -> ProjectCommand {
+        .init(text: text, target: model.draftTarget(scope: conversationScope, connection: store.connectionGeneration))
+    }
+
+    private func stageProjectCommand(_ command: ProjectCommand) {
+        guard command.target.matches(model, scope: conversationScope, connection: store.connectionGeneration) else {
+            model.inputNotice = "会话或草稿已变化，请重新选择脚本。"
+            return
+        }
+        guard !model.hasDraft || (model.draft == command.text && model.images.isEmpty) else {
             replacementProjectCommand = command
             confirmReplaceTerminalDraft = true
             return
@@ -558,11 +579,14 @@ struct LiveTerminalScreen: View {
         fillTerminalDraft(command)
     }
 
-    private func fillTerminalDraft(_ command: String) {
+    private func fillTerminalDraft(_ command: ProjectCommand) {
+        guard model.replaceDraft(with: command.text, target: command.target,
+                                 scope: conversationScope, connection: store.connectionGeneration) else {
+            model.inputNotice = "会话或草稿已变化，请重新选择脚本。"
+            return
+        }
         returnToTerminal()
         directInput = false
-        model.images = []
-        model.draft = command
         model.draftFocused = true
     }
 
@@ -964,7 +988,7 @@ struct LiveTerminalScreen: View {
                                            .sessionTerminal(sessionID: sessionID)],
                                     destination: .scoped(.terminal, scope), text: scratchBinding.text)
             }
-            TerminalInputBar(model: model, directInput: $directInput,
+            TerminalInputBar(model: model, directInput: $directInput, currentScope: { conversationScope },
                              voiceNames: [store.session(sessionID)?.name, store.session(sessionID).flatMap { store.host($0.hostID)?.name }].compactMap { $0 },
                              attach: canUpload ? { showAttachments = true } : nil,
                              addImage: canUpload ? { showImages = true } : nil,
@@ -1023,7 +1047,10 @@ struct LiveTerminalScreen: View {
             guard current(), AttachmentUploadQueue.shared.items.contains(where: { $0.id == item.id }) else { throw CancellationError() }
             let prompt = "请查看当前预览页面（\(pageURL)）的截图：\(remotePath)"
             if chatAvailable {
-                chatDraft = chatDraft.isEmpty ? prompt : "\(chatDraft)\n\(prompt)"
+                let scratch = model.scratch
+                guard scratch.matches(scope), await scratch.restoreChat(), current(), scratch === model.scratch,
+                      AttachmentUploadQueue.shared.items.contains(where: { $0.id == item.id }) else { throw CancellationError() }
+                scratch.appendChat(prompt, separator: "\n")
                 showChatOverride = true
             } else {
                 model.draft = model.draft.isEmpty ? prompt : "\(model.draft) \(prompt)"
@@ -1178,6 +1205,14 @@ struct SessionTitleView: View {
             return scratch
         }
 
+        // A fresh read on the Mac can return a new checksum for the same Agent
+        // while an older cursor is still active. Import text into the visible
+        // editor for that durable address without rebinding attachments.
+        func chatEditor(for scope: ConversationScope) -> SessionScratch {
+            let key = DraftKey.scoped(.terminal, scope).persistenceKey
+            return entries.first { $0.value.presented && $0.key.persistenceKey == key }?.value ?? session(scope)
+        }
+
         fileprivate func touch(_ key: DraftKey) {
             guard entries[key] != nil else { return }
             recency.removeAll { $0 == key }
@@ -1221,10 +1256,11 @@ struct SessionTitleView: View {
     @ObservationIgnored private weak var pool: Pool?
     @ObservationIgnored private var revision = 0
     @ObservationIgnored var presented = false {
-        didSet { if presented != oldValue { revision &+= 1 } }
+        didSet { if presented != oldValue { revision &+= 1; terminalRevision &+= 1 } }
     }
     private var canRelease: Bool {
-        !presented && sendID == nil && error == nil && images.isEmpty && chatAttachments.isEmpty
+        !presented && sendID == nil && chatSubmission == nil && !importingChat && error == nil && images.isEmpty && chatAttachments.isEmpty
+            && !recordingVoice && pendingVoice.isEmpty
     }
 
     private func dropThumbnails() {
@@ -1235,29 +1271,134 @@ struct SessionTitleView: View {
     }
     private let key: DraftKey?
     private(set) var version = 0
-    var sendID: UUID? { didSet { revision &+= 1 } }
-    var error: String?
-    var text = "" {
+    private(set) var terminalRevision = 0
+    @ObservationIgnored var recordingVoice = false
+    var pendingVoice = ""
+    var sendID: UUID? {
         didSet {
-            guard text != oldValue else { return }
-            version &+= 1
             revision &+= 1
+            if oldValue != nil { terminalRevision &+= 1 }
+        }
+    }
+    var error: String?
+    private var terminalText = ""
+    private var loadedTerminalRevision: UInt64?
+    var text: String {
+        get { terminalText }
+        set {
+            guard terminalText != newValue else { return }
+            applyTerminalText(newValue)
             if let key {
-                (pool?.drafts ?? .shared).save(text, for: key)
+                drafts.save(newValue, for: key)
+                loadedTerminalRevision = drafts.revision(for: key)
                 pool?.touch(key)
             }
         }
     }
-    var images: [TerminalImage] = []
-    var chatDraft = "" {
+
+    private func applyTerminalText(_ value: String) {
+        terminalText = value
+        version &+= 1
+        terminalRevision &+= 1
+        revision &+= 1
+    }
+
+    func clearTerminalText(ifVersion submitted: Int) {
+        guard version == submitted else { return }
+        if let key, loadedTerminalRevision != drafts.revision(for: key) { return }
+        text = ""
+    }
+    var images: [TerminalImage] = [] {
         didSet {
-            if oldValue != chatDraft, case .scoped(.terminal, let scope) = key {
-                revision &+= 1
-                (pool?.drafts ?? .shared).save(chatDraft, for: .scoped(.chat, scope))
-                pool?.touch(.scoped(.terminal, scope))
+            guard !images.elementsEqual(oldValue, by: { $0.id == $1.id }) else { return }
+            terminalRevision &+= 1
+            revision &+= 1
+        }
+    }
+    private var chatKey: DraftKey? {
+        guard case let .scoped(.terminal, scope) = key else { return nil }
+        return .scoped(.chat, scope)
+    }
+    private var drafts: DraftPersistenceHelper { pool?.drafts ?? .shared }
+    private var chatText = ""
+    private var loadedChatRevision: UInt64?
+    private var importingChat = false
+    private(set) var chatSubmission: DraftPersistenceHelper.ChatSubmission?
+    var chatReady: Bool { loadedChatRevision != nil && !importingChat }
+
+    var chatDraft: String {
+        get { chatText }
+        set {
+            guard chatText != newValue, !importingChat else { return }
+            chatText = newValue
+            revision &+= 1
+            if let key, let chatKey {
+                drafts.save(newValue, for: chatKey)
+                loadedChatRevision = drafts.revision(for: chatKey)
+                pool?.touch(key)
             }
         }
     }
+
+    @discardableResult
+    func restoreChat() async -> Bool {
+        guard let chatKey, !importingChat else { return false }
+        let expected = drafts.revision(for: chatKey)
+        if loadedChatRevision == expected { return true }
+        let saved = await drafts.load(for: chatKey)
+        guard !Task.isCancelled, !importingChat, drafts.saveError == nil else { return false }
+        guard drafts.revision(for: chatKey) == expected else {
+            return loadedChatRevision == drafts.revision(for: chatKey)
+        }
+        chatText = saved ?? ""
+        loadedChatRevision = expected
+        revision &+= 1
+        return true
+    }
+
+    func appendChat(_ text: String, separator: String = "\n\n") {
+        guard chatReady else { return }
+        chatDraft = chatDraft.isEmpty ? text : chatDraft + separator + text
+    }
+
+    static func importChat(id: String, text: String, scope: ConversationScope) async throws {
+        guard scope.isAgent else { throw MacError.disconnected }
+        let scratch = sharedPool.chatEditor(for: scope)
+        try await scratch.importChat(id: id, text: text)
+    }
+
+    func importChat(id: String, text: String) async throws {
+        guard let chatKey, !importingChat else { throw MacError.server("请稍后重试导入。") }
+        importingChat = true
+        revision &+= 1
+        defer { importingChat = false }
+        try await drafts.importShare(id: id, text: text, images: [], for: chatKey)
+        let expected = drafts.revision(for: chatKey)
+        let saved = await drafts.load(for: chatKey)
+        guard let saved, expected == drafts.revision(for: chatKey) else { throw MacError.server("草稿已变化，请核对后重试。") }
+        chatText = saved
+        loadedChatRevision = expected
+    }
+
+    func beginChatSend() -> DraftPersistenceHelper.ChatSubmission? {
+        guard chatSubmission == nil, let chatKey, let loadedChatRevision, chatReady,
+              let receipt = drafts.beginChatSubmission(for: chatKey, revision: loadedChatRevision) else { return nil }
+        chatSubmission = receipt
+        revision &+= 1
+        return receipt
+    }
+
+    func finishChatSend(_ receipt: DraftPersistenceHelper.ChatSubmission, sent: Bool) {
+        guard chatSubmission == receipt else { return }
+        chatSubmission = nil
+        revision &+= 1
+        if drafts.finishChatSubmission(receipt, sent: sent) {
+            chatText = ""
+            loadedChatRevision = drafts.revision(for: receipt.key)
+        }
+        pool?.trim()
+    }
+
     var chatAttachments: [SessionPendingAttachment] = []
     var directInput = false
 
@@ -1273,13 +1414,15 @@ struct SessionTitleView: View {
     }
 
     func restore() async {
-        guard let key, version == 0, sendID == nil else { return }
-        let drafts = pool?.drafts ?? .shared
-        if let saved = await drafts.load(for: key) {
-            guard !Task.isCancelled, version == 0, sendID == nil else { return }
-            text = saved
-            return
-        }
+        await restoreChat()
+        guard let key, sendID == nil else { return }
+        let expected = drafts.revision(for: key)
+        guard loadedTerminalRevision != expected else { return }
+        let saved = await drafts.load(for: key)
+        guard !Task.isCancelled, drafts.saveError == nil, sendID == nil,
+              drafts.revision(for: key) == expected else { return }
+        if terminalText != saved ?? "" { applyTerminalText(saved ?? "") }
+        loadedTerminalRevision = expected
     }
 
     func keepPresentation(chatDraft: String, directInput: Bool) {

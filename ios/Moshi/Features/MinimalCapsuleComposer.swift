@@ -275,9 +275,9 @@ struct MinimalCapsuleComposer: View {
             Button {
                 Haptics.tap()
                 Task { @MainActor in
-                    let spoken = await VoiceInput.shared.release(as: .send)
+                    let result = await VoiceInput.shared.releaseResult(as: .send)
                     isTapRecording = false
-                    if let spoken { voiceConfig.onFinished(spoken, .send) }
+                    if let result { voiceConfig.onFinished(result.text, result.zone) }
                 }
             } label: {
                 Text("完成")

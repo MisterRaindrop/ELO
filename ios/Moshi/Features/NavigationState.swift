@@ -87,6 +87,15 @@ enum PrimaryRoute: Hashable {
         composerRequest = nil
         return request.intent
     }
+
+    /// A create receipt belongs to one particular blank iPad page. A user may
+    /// already have popped it and opened a different blank page in the meantime.
+    func createdDailyChat(_ id: String, replacing pathID: UUID) {
+        guard !compact, chatPathID == pathID, chatPath.last == .dailyChat(chatID: nil) else { return }
+        chatPath[chatPath.count - 1] = .dailyChat(chatID: id)
+        activeDailyChatID = id
+    }
+
     var workRootPage: WorkRootPage = .home
     /// A nil ID shows the blank Chat home.
     var activeDailyChatID: String? {
@@ -105,8 +114,14 @@ enum PrimaryRoute: Hashable {
         didSet { if selectedTab != .chat { composerRequest = nil } }
     }
     var feedPath: [PrimaryRoute] = []
+    private(set) var chatPathID = UUID()
     var chatPath: [PrimaryRoute] = [] {
-        didSet { if oldValue != chatPath { composerRequest = nil } }
+        didSet {
+            if oldValue != chatPath {
+                chatPathID = UUID()
+                composerRequest = nil
+            }
+        }
     }
     var botPath: [PrimaryRoute] = []
     var systemPath: [SystemRoute] = []

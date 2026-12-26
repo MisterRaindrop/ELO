@@ -241,6 +241,7 @@ struct AppRoot: View {
                     security.noteEnteredBackground()
                 } else if phase == .active {
                     foreground = true
+                    Task { await SessionActivity.shared.revocations.retry(using: store.macClient) }
                     WorkspaceProjectionPublisher.shared.schedule(store)
                     security.evaluateForegroundRelock()
                 }

@@ -20,6 +20,16 @@ struct QueuedAttachmentItem: Identifiable, Codable, Equatable, Sendable {
     var lastError: String?
     let createdAt: Date
     var retryAfter: Date?
+    // Old manifests wrote to id-fileName. A manual retry may follow a lost
+    // acknowledgement, so give that attempt a fresh destination on the Mac.
+    var remoteID: UUID?
+    var remoteFileName: String { "\(remoteID ?? id)-\(fileName)" }
+
+    func canAdopt(into destination: ConversationScope) -> Bool {
+        destination.isAgent && sessionID == destination.sessionID &&
+            (scope == nil || scope?.session == destination.session) && scope != destination &&
+            (status == .queued || status == .failed)
+    }
 }
 
 @MainActor @Observable
@@ -124,15 +134,35 @@ final class AttachmentUploadQueue {
 
     /// Explicit recovery only. Never infer the pairing of a legacy file on reconnect.
     func adoptLegacy(id: UUID, into scope: ConversationScope) async {
+        await waitForRestore()
+        guard let item = items.first(where: { $0.id == id && $0.scope == nil }) else { return }
+        await adopt(item, into: scope, isCurrent: { true })
+    }
+
+    @discardableResult
+    func adopt(_ original: QueuedAttachmentItem, into scope: ConversationScope,
+               isCurrent: @MainActor () -> Bool) async -> Bool {
         await beginEdit()
         defer { endEdit() }
-        guard let index = items.firstIndex(where: {
-            $0.id == id && $0.sessionID == scope.sessionID && $0.scope == nil && $0.status != .uploaded
-        }) else { return }
-        items[index].scope = scope
-        items[index].status = .failed
-        items[index].retryAfter = nil
-        await saveCurrentItems()
+        guard !Task.isCancelled, isCurrent(), original.canAdopt(into: scope),
+              let index = items.firstIndex(of: original) else { return false }
+        var updated = items
+        updated[index].scope = scope
+        updated[index].status = .failed
+        updated[index].lastError = "已认领，等待手动上传。"
+        updated[index].retryAfter = nil
+        let lease = OfflineWriteLease("Moshi attachment adoption")
+        defer { lease.finish() }
+        let result = await io.perform { [files, updated] in Result { try files.persist(updated) } }
+        do {
+            try result.get()
+            items = updated
+            storageError = nil
+            return true
+        } catch {
+            recordStorageFailure(error)
+            return false
+        }
     }
 
     func retry(id: UUID, in scope: ConversationScope, isCurrent: @MainActor () -> Bool,
@@ -140,7 +170,8 @@ final class AttachmentUploadQueue {
         // Keep the uploader scoped to the original task. Do not retain a view
         // or an old Mac connection indefinitely for later replay.
         for attempt in 0..<3 {
-            guard let retry = await attemptUpload(id: id, scope: scope, isCurrent: isCurrent, uploader: uploader), attempt < 2 else { return }
+            guard let retry = await attemptUpload(id: id, scope: scope, manual: attempt == 0,
+                                                 isCurrent: isCurrent, uploader: uploader), attempt < 2 else { return }
             do { try await Task.sleep(for: .seconds(max(0, retry.timeIntervalSinceNow))) }
             catch { return }
             guard !saver.shouldSuppressAutoImages,
@@ -148,7 +179,8 @@ final class AttachmentUploadQueue {
         }
     }
 
-    private func attemptUpload(id: UUID, scope: ConversationScope, isCurrent: @MainActor () -> Bool, uploader: Uploader) async -> Date? {
+    private func attemptUpload(id: UUID, scope: ConversationScope, manual: Bool = false,
+                               isCurrent: @MainActor () -> Bool, uploader: Uploader) async -> Date? {
         await beginEdit()
         guard !Task.isCancelled, isCurrent(),
               let index = items.firstIndex(where: { $0.id == id && $0.scope == scope && $0.sessionID == scope.sessionID }),
@@ -156,6 +188,7 @@ final class AttachmentUploadQueue {
 
         // Reserve before suspension. An overlapping retry or flush sees uploading.
         var upload = items[index]
+        if manual, upload.status == .failed { upload.remoteID = UUID() }
         upload.status = .uploading
         if upload.attemptCount < Int.max { upload.attemptCount += 1 }
         upload.lastError = nil

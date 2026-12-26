@@ -445,7 +445,7 @@ struct GuestLinksClient: Sendable {
 
     /// Explicitly approves a pending guest message. The caller is responsible for
     /// sending the returned message into the thread after user confirmation.
-    func approveMessage(id: String) async -> PendingGuestMessage? {
+    func approveMessage(id: String, persist: (PendingGuestMessage) async throws -> Void = { _ in }) async -> PendingGuestMessage? {
         guard let client, !isMutating, !Task.isCancelled else { return nil }
         let configuration = configurationRevision
         isMutating = true
@@ -453,7 +453,10 @@ struct GuestLinksClient: Sendable {
         defer { if configurationRevision == configuration { isMutating = false } }
         do {
             let approved = try await client.approveMessage(id: id)
-            guard configurationRevision == configuration, !Task.isCancelled, approved.threadId == threadId else { return nil }
+            // The Mac has consumed this approval even if this screen has
+            // disappeared or changed pairings while the request was in flight.
+            try await persist(approved)
+            guard approved.id == id, approved.status == .approved, configurationRevision == configuration, !Task.isCancelled, approved.threadId == threadId else { return nil }
             mutationRevision += 1
             removePendingMessage(id: id)
             return approved
@@ -545,5 +548,111 @@ enum GuestLinkFormatting {
             return "\(prefix)\(trimmedText)\n\n(Guest attachments: \(attachmentSummary))"
         }
         return "\(prefix)\(trimmedText)"
+    }
+}
+
+/// Independent of the active workspace. A receipt can arrive after its Mac has
+/// been detached. Recovered receipts never enter the delivery queue implicitly.
+@MainActor final class GuestApprovalJournal: ObservableObject {
+    struct Record: Codable, Equatable, Sendable {
+        let scope: ConversationScope
+        let message: PendingGuestMessage
+
+        func permitsDelivery(to current: ConversationScope?) -> Bool {
+            scope.isAgent && current == scope && message.status == .approved && message.threadId == scope.sessionID
+                && message.transcriptIdentity == scope.transcriptIdentity
+        }
+    }
+
+    static let shared = GuestApprovalJournal()
+    @Published private(set) var records: [Record] = []
+    @Published private(set) var busy: Set<String> = []
+    @Published private(set) var error: String?
+    private let url: URL
+    private let io = OfflineIO("guest-approvals")
+    private var revision = 0
+    private var published = 0
+
+    init(url: URL = URL.applicationSupportDirectory.appending(path: "Moshi/guest-approvals.json")) {
+        self.url = url
+    }
+
+    func refresh() async { _ = await update(nil) }
+
+    func remove(_ record: Record) async {
+        _ = await update { $0.removeAll { $0 == record } }
+    }
+
+    private func save(_ record: Record) async -> Bool {
+        await update { rows in
+            let previous = rows.firstIndex { $0.scope.session == record.scope.session && $0.message.id == record.message.id }
+            if let previous {
+                // A previous attempt may have lost its HTTP response. A new
+                // tap must never replace that only copy with a new destination.
+                guard record.message.status == .approved, rows[previous].scope == record.scope else {
+                    throw GuestLinksError.alreadyReviewed
+                }
+                rows[previous] = record
+            } else {
+                rows.append(record)
+            }
+        }
+    }
+
+    private func update(_ edit: (@Sendable (inout [Record]) throws -> Void)?) async -> Bool {
+        revision += 1
+        let operation = revision
+        let result = await io.perform { [url] in
+            Result {
+                var rows: [Record]
+                do { rows = try JSONDecoder().decode([Record].self, from: Data(contentsOf: url)) }
+                catch CocoaError.fileReadNoSuchFile { rows = [] }
+                if let edit {
+                    try edit(&rows)
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try JSONEncoder().encode(rows).write(to: url, options: [.atomic, .completeFileProtection])
+                }
+                return rows
+            }
+        }
+        do {
+            let rows = try result.get()
+            if operation > published { records = rows; published = operation; error = nil }
+            return true
+        } catch GuestLinksError.alreadyReviewed {
+            self.error = "上次访客审批结果待核对，请先查看本地记录。"
+            return false
+        } catch {
+            self.error = "无法保存或读取访客审批，请检查手机存储后重试。"
+            return false
+        }
+    }
+
+    func approve(_ message: PendingGuestMessage, in scope: ConversationScope, links: GuestLinksStore,
+                 isCurrent: () -> Bool, enqueue: (String) async -> Bool) async -> Bool {
+        guard scope.isAgent, isCurrent(), scope.sessionID == message.threadId,
+              message.status == .pending, links.pendingMessagesForThread.contains(message),
+              busy.insert(message.id).inserted else { return false }
+        defer { busy.remove(message.id) }
+        // Save the original before the irreversible POST, covering a lost HTTP
+        // response or a failed second write. Neither state is auto-replayed.
+        let original = Record(scope: scope, message: message)
+        guard await save(original) else { return false }
+        guard isCurrent(), links.pendingMessagesForThread.contains(message) else {
+            await remove(original)
+            return false
+        }
+        let approved = await links.approveMessage(id: message.id) { receipt in
+            guard receipt.id == message.id, receipt.linkId == message.linkId,
+                  receipt.status == .approved, receipt.threadId == message.threadId, receipt.text == message.text,
+                  receipt.authorName == message.authorName, receipt.attachments == message.attachments,
+                  await self.save(Record(scope: scope, message: receipt)) else { throw GuestLinksError.invalidResponse }
+        }
+        guard let approved else { return false }
+        let record = Record(scope: scope, message: approved)
+        guard isCurrent(), record.permitsDelivery(to: scope),
+              await enqueue(GuestLinkFormatting.formatApprovedPrompt(for: approved)) else { return false }
+        await remove(record)
+        return true
     }
 }

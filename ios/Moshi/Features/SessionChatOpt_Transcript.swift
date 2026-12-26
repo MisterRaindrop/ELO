@@ -43,6 +43,12 @@ enum ChatBlock: Identifiable, Sendable {
 /// Prepare just the affected groups on a worker. Applying a forward page
 /// mutates the published buffers in place after the polling generation check.
 struct ChatTranscriptPresentation: Sendable {
+    struct Overlap: Sendable, Equatable {
+        let oldStart: Int
+        let newStart: Int
+        var count: Int
+    }
+    private(set) var overlap: Overlap?
     private(set) var appendedAt: Int?
     private(set) var changedIndices: Set<Int> = []
     private(set) var toolIndices: [Int] = []
@@ -57,6 +63,22 @@ struct ChatTranscriptPresentation: Sendable {
 
     init(entries: [AgentTranscriptEntry] = [], previous: Self? = nil) {
         index(ChatBlock.group(entries), entries: entries, offset: 0, previous: previous)
+        // A seekable transcript trims whole records in batches. Find the
+        // longest unchanged run off the UI actor, including grouped tools.
+        guard let previous else { return }
+        var run: Overlap?
+        for i in blocks.indices {
+            let id = blocks[i].id
+            guard let j = previous.blockIndexByID[id], previous.blocks[j].id == id,
+                  previous.signatures[j] == signatures[i] else { run = nil; continue }
+            if var current = run, current.oldStart + current.count == j {
+                current.count += 1
+                run = current
+            } else {
+                run = Overlap(oldStart: j, newStart: i, count: 1)
+            }
+            if (run?.count ?? 0) > (overlap?.count ?? 0) { overlap = run }
+        }
     }
 
     private mutating func index(_ added: [ChatBlock], entries: [AgentTranscriptEntry],
@@ -144,6 +166,7 @@ struct ChatTranscriptPresentation: Sendable {
     }
 
     mutating func apply(_ delta: Delta) {
+        overlap = nil
         appendedAt = blocks.count
         changedIndices = Set(delta.replacements.map(\.index))
         for edit in delta.replacements {

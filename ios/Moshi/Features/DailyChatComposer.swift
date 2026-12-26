@@ -3,14 +3,55 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-/// Only the editor observes keystrokes. Send and voice actions still read the live value.
-@Observable @MainActor final class ChatComposerDraft {
+@MainActor protocol ComposerText: AnyObject, Observable {
+    var text: String { get set }
+}
+
+@Observable @MainActor final class ChatComposerDraft: ComposerText {
     var text = ""
     var hasContent: Bool { text.contains { !$0.isWhitespace } }
 }
 
-struct ChatDraftEditor<Content: View>: View {
-    @Bindable var draft: ChatComposerDraft
+/// A voice release may start a request before the next SwiftUI render. Register
+/// every edit synchronously, including edits from bindings and photo imports.
+@Observable @MainActor final class DailyComposerDraft: ComposerText {
+    private let persistence: DraftPersistenceHelper
+    private(set) var scope: ConversationScope?
+    @ObservationIgnored private(set) var revision = 0
+    var text = "" { didSet { if text != oldValue { persistEdit() } } }
+    var images: [DailyChatImage] = [] { didSet { if images != oldValue { persistEdit() } } }
+    var hasContent: Bool { text.contains { !$0.isWhitespace } }
+
+    init(persistence: DraftPersistenceHelper = .shared) {
+        self.persistence = persistence
+    }
+
+    /// Restoration and acknowledged clears already reflect the store. Writing
+    /// them back could invalidate another composer's in-flight submission.
+    func bind(_ scope: ConversationScope, record: DraftRecord?) {
+        self.scope = nil
+        text = record?.text ?? ""
+        images = record?.images ?? []
+        revision &+= 1
+        self.scope = scope
+    }
+
+    func appendVoice(_ spoken: String, to target: ConversationScope) -> Int? {
+        guard scope == target, !spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        text = SegmentedTranscript.join(text, spoken)
+        return revision
+    }
+
+    private func persistEdit() {
+        guard let scope else { return }
+        revision &+= 1
+        persistence.save(text, for: .scoped(.daily, scope), images: images)
+    }
+}
+
+/// Only the editor observes keystrokes. Send and voice actions still read the live value.
+struct ChatDraftEditor<Draft: ComposerText, Content: View>: View {
+    @Bindable var draft: Draft
     @ViewBuilder let content: (Binding<String>) -> Content
 
     var body: some View { content($draft.text) }

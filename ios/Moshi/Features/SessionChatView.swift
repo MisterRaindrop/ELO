@@ -16,7 +16,7 @@ struct SessionChatView: View {
     /// chat is shown on its own and polls for itself.
     var agent: AgentSessionModel? = nil
     var simulator: SessionSimulatorController? = nil
-    var draftBinding: Binding<String>? = nil
+    var embeddedScratch: SessionScratch? = nil
     var attachmentBinding: Binding<[SessionPendingAttachment]>? = nil
     var continuousVoiceToggleSignal: Int = 0
     var handledContinuousVoiceSignal: Binding<Int>? = nil
@@ -30,7 +30,8 @@ struct SessionChatView: View {
     @Environment(\.moshiPalette) private var palette
     @Environment(\.scenePhase) private var scenePhase
     @State private var ownAgent = AgentSessionModel()
-    @State private var ownDraft = ""
+    @State private var ownScratch = SessionScratch()
+    private var scratch: SessionScratch { embeddedScratch ?? ownScratch }
     @State private var scrollHUD = ChatScrollHUDState()
     @State private var scrollCommand: ChatFeedScrollCommand?
     @State private var showAttachments = false
@@ -49,6 +50,7 @@ struct SessionChatView: View {
     @State private var showHandoffSheet = false
     @State private var showGuestShareSheet = false
     @State private var showProjectScriptsSheet = false
+    @ObservedObject private var guestJournal = GuestApprovalJournal.shared
     @StateObject private var guestLinksStore = GuestLinksStore(threadId: "")
     @State private var citationState = CitationComposerState()
     @State private var selectedProjectCommand: String?
@@ -65,15 +67,24 @@ struct SessionChatView: View {
         isConnectedTranscript && (["working", "waiting", "waiting_permission"].contains(model.transcriptState) || !queued.isEmpty)
     }
     private var conversationScope: ConversationScope? { model.scope(store: store, sessionID: sessionID) }
+    private var recoveryScope: ConversationScope? {
+        guard isConnectedTranscript, !model.showingCachedPreview, let scope = conversationScope,
+              scope.isAgent, draftScope == scope else { return nil }
+        return scope
+    }
+    private var guestApprovalScope: ConversationScope? {
+        guard model.error == nil, model.canQueue(store: store) else { return nil }
+        return recoveryScope
+    }
     private var stashSessionKey: String { conversationScope?.storageKey ?? "unavailable" }
 
     private var composerDraft: Binding<String> {
-        if let draftBinding { return draftBinding }
         let original = conversationScope
-        return Binding(get: { original == draftScope ? ownDraft : "" }, set: { value in
-            guard let original, original == conversationScope, original == draftScope else { return }
-            ownDraft = value
-            DraftPersistenceHelper.shared.save(value, for: .scoped(.chat, original))
+        let target = scratch
+        return Binding(get: { target.matches(original) ? target.chatDraft : "" }, set: { value in
+            guard let original, original == conversationScope, original == draftScope,
+                  target === scratch, target.matches(original), target.chatReady else { return }
+            target.chatDraft = value
         })
     }
     private var draft: String {
@@ -130,7 +141,8 @@ struct SessionChatView: View {
             if !guestLinksStore.pendingMessagesForThread.isEmpty {
                 GuestMessageApprovalBar(
                     messages: guestLinksStore.pendingMessagesForThread,
-                    isBusy: guestLinksStore.isMutating,
+                    isBusy: guestLinksStore.isMutating || !guestJournal.busy.isEmpty,
+                    canApprove: guestApprovalScope != nil,
                     error: guestLinksStore.lastError,
                     onApproveAndSend: { message in
                         approveAndSendGuestMessage(message)
@@ -140,6 +152,10 @@ struct SessionChatView: View {
                     }
                 )
             }
+            if let scope = conversationScope {
+                GuestApprovalRecovery(journal: guestJournal, scope: scope, current: { recoveryScope })
+            }
+            if let error = model.queueError { ErrorText(text: error) }
             if !queued.isEmpty { queuedList }
             if let fileQuery = activeAtFileQuery, let session = store.session(sessionID) {
                 ComposerFilePickerPopover(
@@ -181,13 +197,14 @@ struct SessionChatView: View {
                 )
             }
             SessionPendingAttachmentChips(attachments: attachmentBinding ?? $ownPendingAttachments)
-            if let scope = conversationScope, scope.isAgent {
+            if let scope = recoveryScope {
                 LegacyDraftRecovery(keys: [.scoped(.chat, scope.session), .sessionChat(sessionID: sessionID)],
                                     destination: .scoped(.chat, scope), text: composerDraft)
             }
             ComposerContextChipsBar(
                 attachments: $contextAttachments,
-                scope: conversationScope
+                scope: recoveryScope,
+                currentScope: { recoveryScope }
             ) { item in
                 Task { await retryQueuedAttachment(item) }
             }
@@ -205,11 +222,15 @@ struct SessionChatView: View {
                 onRemove: { citationState.remove(id: $0) },
                 onClearAll: { citationState.clear() }
             )
-            PromptStashBar(sessionKey: stashSessionKey, draft: composerDraft)
+            if let scope = recoveryScope {
+                PromptStashRecovery(scope: scope, currentScope: { recoveryScope })
+                PromptStashBar(sessionKey: scope.storageKey, draft: composerDraft)
+            }
             Group {
                 if claude { tuiComposer } else { composer }
             }
             .id(conversationScope)
+            .disabled(!scratch.chatReady || draftScope != conversationScope)
         }
         .padding(.horizontal, 10)
         .padding(.top, 6)
@@ -292,6 +313,7 @@ struct SessionChatView: View {
             .onChange(of: palette.dark) { _, _ in prewarmRecentRows() }
             .onChange(of: claude) { _, _ in prewarmRecentRows() }
             .onDisappear {
+                if embeddedScratch == nil { ownScratch.presented = false }
                 model.closeHistoryWindow()
                 continuousVoice.stop()
                 if NotificationDismissalLedger.shared.activeSessionID == sessionID {
@@ -304,14 +326,19 @@ struct SessionChatView: View {
                     continuousVoice.stop()
                     contextAttachments = []
                     ownPendingAttachments = []
-                    ownDraft = ""
                     showAttachments = false
-                    draftScope = scope
+                    draftScope = nil
                 }
-                guard let scope, scope.isAgent, draft.isEmpty,
-                      let saved = await DraftPersistenceHelper.shared.load(for: .scoped(.chat, scope)),
-                      !Task.isCancelled, conversationScope == scope, draft.isEmpty else { return }
-                draft = saved
+                guard let scope, scope.isAgent else { return }
+                if embeddedScratch == nil {
+                    ownScratch.presented = false
+                    ownScratch = SessionScratch.session(scope)
+                    ownScratch.presented = true
+                }
+                let original = scratch
+                guard original.matches(scope), await original.restoreChat(), !Task.isCancelled,
+                      conversationScope == scope, original === scratch else { return }
+                draftScope = scope
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active { DraftPersistenceHelper.shared.flush() }
@@ -465,29 +492,15 @@ struct SessionChatView: View {
 
     private func approveAndSendGuestMessage(_ message: PendingGuestMessage) {
         let connection = store.connectionGeneration
-        guard let scope = conversationScope, scope.isAgent else { return }
+        guard let scope = guestApprovalScope else { return }
         Task {
-            guard let approved = await guestLinksStore.approveMessage(id: message.id) else {
-                MoshiHaptics.play(.errorOrAbort)
-                return
+            let sent = await guestJournal.approve(message, in: scope, links: guestLinksStore) {
+                store.connectionGeneration == connection && guestApprovalScope == scope
+            } enqueue: { text in
+                await model.enqueue(text, in: scope, store: store)
             }
-            guard connection == store.connectionGeneration, approved.threadId == sessionID,
-                  conversationScope == scope, approved.transcriptIdentity == nil || approved.transcriptIdentity == scope.transcriptIdentity
-            else { return }
-            let composed = GuestLinkFormatting.formatApprovedPrompt(for: approved)
-            let identity = approved.transcriptIdentity
-            if (identity != nil || isQueueing), model.canQueue(store: store) {
-                updateQueue { $0.enqueue(composed, in: scope) }
-                model.wake()
-                MoshiHaptics.play(.send)
-                scrollHUD.following = true
-            } else if await model.send(composed, store: store, sessionID: sessionID, transcriptIdentity: identity) {
-                MoshiHaptics.play(.send)
-                scrollHUD.following = true
-            } else if connection == store.connectionGeneration, scope == conversationScope {
-                draft = draft.isEmpty ? composed : draft + "\n\n" + composed
-                MoshiHaptics.play(.errorOrAbort)
-            }
+            MoshiHaptics.play(sent ? .send : .errorOrAbort)
+            if sent { scrollHUD.following = true }
         }
     }
 
@@ -830,7 +843,9 @@ struct SessionChatView: View {
                     continuousVoiceActive: continuousVoice.isActive,
                     onToggleContinuousVoice: toggleContinuousVoice
                 )
-                PromptStashButton(sessionKey: stashSessionKey, draft: composerDraft)
+                if let scope = recoveryScope {
+                    PromptStashButton(sessionKey: scope.storageKey, draft: composerDraft)
+                }
                 if !disabled || model.sending || simulator?.isSubmitting == true {
                     Button { submit(queueing: queueing) } label: {
                         Group {
@@ -948,9 +963,9 @@ struct SessionChatView: View {
     }
 
     private func retryQueuedAttachment(_ item: QueuedAttachmentItem) async {
-        guard let scope = item.scope, scope == conversationScope else { return }
+        guard let scope = item.scope, scope == recoveryScope else { return }
         let connection = store.connectionGeneration
-        func current() -> Bool { connection == store.connectionGeneration && conversationScope == scope }
+        func current() -> Bool { connection == store.connectionGeneration && recoveryScope == scope }
         await AttachmentUploadQueue.shared.retry(id: item.id, in: scope, isCurrent: current) { queued, file in
             let remotePath = try await store.uploadQueuedFile(file, item: queued, scope: scope, isCurrent: current)
             guard current(), AttachmentUploadQueue.shared.items.contains(where: { $0.id == queued.id }) else { throw CancellationError() }
@@ -960,7 +975,7 @@ struct SessionChatView: View {
     }
 
     private func sendDisabled(queueing: Bool) -> Bool {
-        guard isConnectedTranscript, !model.showingCachedPreview, draftScope == conversationScope, loadingThreadLinkID == nil else { return true }
+        guard recoveryScope != nil, scratch.chatReady, scratch.chatSubmission == nil, loadingThreadLinkID == nil else { return true }
         if let simulator {
             return !simulator.canSubmit(draft, hasAttachments: !contextAttachments.isEmpty || !pendingAttachments.isEmpty,
                                         agent: model, store: store, sessionID: sessionID)
@@ -1020,9 +1035,9 @@ struct SessionChatView: View {
     }
 
     private func submit(queueing: Bool) {
-        guard let scope = conversationScope, scope.isAgent, draftScope == scope else { return }
+        let target = scratch
+        guard let scope = recoveryScope, target.matches(scope), let receipt = target.beginChatSend() else { return }
         let originalDraft = draft
-        let origin = stashSessionKey
         let connection = store.connectionGeneration
         let originalCitations = citationState
         let outgoingCitations = originalCitations.citations
@@ -1032,9 +1047,20 @@ struct SessionChatView: View {
         let withContext = ClipboardContextDetector.composeMessage(userText: withCitations, attachments: outgoingAttachments)
         let composed = SessionAttachmentParser.compose(draft: withContext, quotedPaths: outgoingUploads.map(\.quotedPath))
 
-        func didSend() {
-            guard connection == store.connectionGeneration, origin == stashSessionKey, citationState === originalCitations else { return }
-            if draft == originalDraft { draft = "" }
+        Task {
+            var sent = false
+            defer { target.finishChatSend(receipt, sent: sent) }
+            guard connection == store.connectionGeneration, recoveryScope == scope, target === scratch else { return }
+            if let simulator {
+                sent = await simulator.submit(message: composed, agent: model, store: store, sessionID: sessionID)
+            } else if queueing {
+                sent = await model.enqueue(composed, in: scope, store: store)
+            } else {
+                sent = await model.send(composed, store: store, sessionID: sessionID, transcriptIdentity: scope.transcriptIdentity)
+            }
+            guard sent else { MoshiHaptics.play(.errorOrAbort); return }
+            guard connection == store.connectionGeneration, conversationScope == scope, target === scratch,
+                  citationState === originalCitations else { return }
             let sentCitationIDs = Set(outgoingCitations.map(\.id))
             let sentContextIDs = Set(outgoingAttachments.map(\.id))
             let sentUploadIDs = Set(outgoingUploads.map(\.id))
@@ -1044,34 +1070,33 @@ struct SessionChatView: View {
             MoshiHaptics.play(.send)
             scrollHUD.following = true
         }
-
-        if let simulator {
-            Task {
-                guard connection == store.connectionGeneration, conversationScope == scope else { return }
-                if await simulator.submit(message: composed, agent: model, store: store, sessionID: sessionID) {
-                    didSend()
-                }
-            }
-        } else if queueing {
-            guard !composed.isEmpty, model.canQueue(store: store) else { return }
-            updateQueue { $0.enqueue(composed, in: scope) }
-            didSend()
-        } else {
-            Task {
-                guard connection == store.connectionGeneration, conversationScope == scope else { return }
-                if await model.send(composed, store: store, sessionID: sessionID, transcriptIdentity: scope.transcriptIdentity) {
-                    didSend()
-                } else {
-                    MoshiHaptics.play(.errorOrAbort)
-                }
-            }
-        }
     }
 
     // MARK: Queue for the next turn
 
+    private var deliveringID: String? { conversationScope.flatMap { store.deliveringMessage(in: $0) } }
     private var queued: [QueuedAgentMessage] { model.queue(store: store, sessionID: sessionID)?.messages ?? [] }
-    private func updateQueue(_ change: (inout AgentMessageQueue) -> Void) { model.updateQueue(store: store, sessionID: sessionID, change) }
+    private func updateQueue(_ message: QueuedAgentMessage, _ change: @escaping @MainActor (inout AgentMessageQueue) -> Void) {
+        let generation = store.connectionGeneration
+        let scope = conversationScope
+        Task {
+            guard generation == store.connectionGeneration, scope == conversationScope, deliveringID != message.id else { return }
+            await model.updateQueue(store: store, sessionID: sessionID) {
+                guard $0.messages.contains(message) else { throw CancellationError() }
+                change(&$0)
+            }
+        }
+    }
+
+    private func recoverQueued(_ message: QueuedAgentMessage) {
+        guard let scope = recoveryScope else { return }
+        let target = scratch
+        let generation = store.connectionGeneration
+        Task {
+            guard generation == store.connectionGeneration, recoveryScope == scope, target === scratch else { return }
+            if await model.moveToDraft(message, in: scope, scratch: target, store: store) { focusDraft() }
+        }
+    }
     private var queuedList: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("本轮结束后按顺序发送 · \(queued.count)", systemImage: "clock").font(.caption2.weight(.semibold)).foregroundStyle(palette.secondary)
@@ -1093,22 +1118,17 @@ struct SessionChatView: View {
                     }
                     Spacer(minLength: 4)
                     // The message being sent cannot be taken back: it may already have reached the Agent.
-                    if message.id == model.inFlightID { ProgressView().frame(width: 32, height: 32).accessibilityLabel("正在发送") } else {
+                    if message.id == deliveringID { ProgressView().frame(width: 32, height: 32).accessibilityLabel("正在发送") } else {
                     Menu {
-                        if message.failure != nil, let scope = conversationScope, message.matches(scope) { Button("重试", systemImage: "arrow.clockwise") { updateQueue { $0.retry(message.id) } } }
+                        if message.failure != nil, message.movingToDraft != true, let scope = recoveryScope, message.matches(scope) { Button("重试", systemImage: "arrow.clockwise") { updateQueue(message) { $0.retry(message.id) } } }
                         Button("插队纠偏 (Steer)", systemImage: "arrow.up.to.line") {
-                            updateQueue { $0.markSteer(id: message.id, inFlightID: model.inFlightID) }
+                            updateQueue(message) { $0.markSteer(id: message.id, inFlightID: deliveringID) }
                             Haptics.select()
                         }
                         Button("改回草稿", systemImage: "pencil") {
-                            var removed: QueuedAgentMessage?
-                            updateQueue { removed = $0.remove(message.id) }
-                            if let removed {
-                                draft = removed.text + (draft.isEmpty ? "" : "\n" + draft)
-                                focusDraft()
-                            }
-                        }
-                        Button("删除", systemImage: "trash", role: .destructive) { updateQueue { _ = $0.remove(message.id) } }
+                            recoverQueued(message)
+                        }.disabled(recoveryScope == nil)
+                        Button("删除", systemImage: "trash", role: .destructive) { updateQueue(message) { _ = $0.remove(message.id) } }
                     } label: { Image(systemName: "ellipsis").frame(width: 32, height: 32) }
                         .accessibilityLabel("排队消息操作").accessibilityIdentifier("sessionChat.queued.menu")
                     }

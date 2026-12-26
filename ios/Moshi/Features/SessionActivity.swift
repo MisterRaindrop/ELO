@@ -194,13 +194,82 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
     var now: () -> ContinuousClock.Instant = { .now }
 }
 
+/// Revocation is per paired device. Persist only the opaque pairing keys so a
+/// restart can resume removal when the corresponding client reconnects.
+@MainActor final class SessionNotificationRevocations {
+    private static let defaultsKey = "Moshi.pendingNotificationRemovals"
+    private let defaults: UserDefaults
+    private let remove: @MainActor (MacClient) async throws -> Void
+    private let delays: [Duration]
+    private(set) var pending: Set<String>
+    private var clients: [String: MacClient] = [:]
+    private var active: Set<String> = []
+    private var repeatAfterActive: Set<String> = []
+    private var delayed: [String: Task<Void, Never>] = [:]
+
+    init(defaults: UserDefaults = .standard, delays: [Duration] = [.seconds(2), .seconds(8), .seconds(30)],
+         remove: @escaping @MainActor (MacClient) async throws -> Void = {
+             let response = try await $0.mobileFeature(.notificationRemove)
+             guard response["removed"].bool || response["ok"].bool else { throw MacError.invalidResponse }
+         }) {
+        self.defaults = defaults
+        self.delays = delays
+        self.remove = remove
+        pending = Set(defaults.stringArray(forKey: Self.defaultsKey) ?? [])
+    }
+
+    func enqueue(_ client: MacClient) {
+        guard !client.isUplink else { return }
+        let key = client.pairingCacheKey
+        clients[key] = client
+        if pending.insert(key).inserted { defaults.set(pending.sorted(), forKey: Self.defaultsKey) }
+        // A register response arriving during a removal requires another
+        // removal even if the older one subsequently succeeds.
+        if active.contains(key) { repeatAfterActive.insert(key) }
+    }
+
+    func retry(using client: MacClient?) async {
+        if let client, !client.isUplink, pending.contains(client.pairingCacheKey) {
+            clients[client.pairingCacheKey] = client
+        }
+        for key in Array(clients.keys) { await attempt(key, index: 0) }
+    }
+
+    private func attempt(_ key: String, index: Int) async {
+        guard let client = clients[key], active.insert(key).inserted else { return }
+        delayed.removeValue(forKey: key)?.cancel()
+        let removed: Bool
+        do {
+            try await remove(client)
+            removed = true
+        } catch { removed = false }
+        active.remove(key)
+        if repeatAfterActive.remove(key) != nil {
+            await attempt(key, index: 0)
+        } else if removed {
+            clients[key] = nil
+            pending.remove(key)
+            defaults.set(pending.sorted(), forKey: Self.defaultsKey)
+        } else if delays.indices.contains(index) {
+            let delay = delays[index]
+            delayed[key] = Task { [weak self] in
+                do { try await Task.sleep(for: delay) } catch { return }
+                self?.delayed[key] = nil
+                await self?.attempt(key, index: index + 1)
+            }
+        }
+    }
+}
+
 @Observable @MainActor final class SessionActivity {
     static let shared = SessionActivity()
     static var expectedHostID: String?
     private let system: SessionActivitySystem
+    let revocations: SessionNotificationRevocations
 
-    init(system: SessionActivitySystem = .init()) {
+    init(system: SessionActivitySystem = .init(), revocations: SessionNotificationRevocations = .init()) {
         self.system = system
+        self.revocations = revocations
     }
 
     var status: String?
@@ -210,6 +279,7 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
     private var currentSession: String?
     private var requestedAPNsToken = false
     private var registrationClient: MacClient?
+    @ObservationIgnored private var registrationGeneration = UUID()
     private var busy = false
     private var needsUpdate = false
     private var enabled = false
@@ -222,22 +292,22 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
     /// While the Agent works: when it started and what it last said.
     private var workingSince: [String: Date] = [:]
     private var liveWords: [String: (text: String, at: Date)] = [:]
-    func disable() async {
+    func disable(client: MacClient? = nil) async {
         enabled = false
         pushSupport = nil
         resetCompletion()
         resetRegistrations()
         currentSession = nil; requestedAPNsToken = false
-        if let client = registrationClient {
-            do {
-                _ = try await client.mobileFeature(.notificationRemove)
-                registrationClient = nil
-            } catch { /* Retry revocation on the next foreground refresh. */ }
-        }
+        let registeredClient = registrationClient
+        registrationClient = nil
+        if let registeredClient { revocations.enqueue(registeredClient) }
+        if let client { revocations.enqueue(client) }
         for activity in system.cards() { await activity.endImmediately() }
+        if registeredClient != nil || client != nil { await revocations.retry(using: client) }
     }
 
     private func resetRegistrations() {
+        registrationGeneration = UUID()
         for task in tokenTasks.values { task.cancel() }
         tokenTasks.removeAll()
         registered.removeAll()
@@ -440,6 +510,8 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
         let key = "\(client.credentials.deviceID):\(session.id):\(kind):\(token)"
         guard !registered.contains(key) else { return }
         guard enabled, currentSession == session.id, currentMac == client.credentials.fingerprint else { return }
+        guard !revocations.pending.contains(client.pairingCacheKey) else { return }
+        let generation = registrationGeneration
         registrationClient = client
         #if DEBUG
         let sandbox = true
@@ -448,9 +520,11 @@ extension Activity: SessionActivityCard where Attributes == MoshiActivityAttribu
         #endif
         _ = try await client.mobileFeature(.notificationRegister, input: ["bundle": .string(Bundle.main.bundleIdentifier ?? ""),
             "sandbox": .bool(sandbox), "hostID": .string(session.hostID), "sessionID": .string(session.id), "kind": .string(kind), "token": .string(token)])
-        guard enabled, !Task.isCancelled, currentSession == session.id, currentMac == client.credentials.fingerprint else {
-            _ = try? await client.mobileFeature(.notificationRemove)
+        guard generation == registrationGeneration, enabled, !Task.isCancelled,
+              currentSession == session.id, currentMac == client.credentials.fingerprint else {
+            revocations.enqueue(client)
             registered = []
+            await revocations.retry(using: client)
             return
         }
         registered.insert(key)
@@ -466,6 +540,7 @@ struct SessionNotificationSettings: View {
             Section {
                 // The label stays a single line of text: UI tests find this switch by that exact label.
                 Toggle(isOn: Binding(get: { store.preferences.liveActivityEnabled == true }, set: { enabled in
+                    let client = store.macClient
                     store.preferences.liveActivityEnabled = enabled
                     Task {
                         if enabled {
@@ -474,8 +549,7 @@ struct SessionNotificationSettings: View {
                                 UIApplication.shared.registerForRemoteNotifications()
                             } catch { self.error = error.localizedDescription }
                         } else {
-                            await SessionActivity.shared.disable()
-                            if let client = store.macClient { _ = try? await client.mobileFeature(.notificationRemove) }
+                            await SessionActivity.shared.disable(client: client)
                         }
                         await SessionActivity.shared.update(store)
                     }

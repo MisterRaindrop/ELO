@@ -89,7 +89,9 @@ struct ChatFeedWindow {
         pages[index / Self.size][index % Self.size]
     }
 
-    mutating func update(keeping prefix: Int?, edits: Set<Int> = [], count: Int, row: (Int) -> ChatFeedRowItem) {
+    mutating func update(keeping prefix: Int?, edits: Set<Int> = [], count: Int,
+                         overlap: ChatTranscriptPresentation.Overlap? = nil, row: (Int) -> ChatFeedRowItem) {
+        let previous = overlap == nil ? nil : self
         base = prefix == nil ? nil : version
         version = UUID()
         unchangedPrefix = prefix ?? 0
@@ -101,11 +103,64 @@ struct ChatFeedWindow {
             let partial = unchangedPrefix % Self.size
             if partial > 0 { pages[n - 1].removeLast(pages[n - 1].count - partial) }
         }
-        for index in unchangedPrefix..<count {
+        var index = unchangedPrefix
+        while index < count {
+            if let previous, let overlap, index >= overlap.newStart, index < overlap.newStart + overlap.count {
+                let old = index - overlap.newStart + overlap.oldStart
+                if index.isMultiple(of: Self.size), old.isMultiple(of: Self.size),
+                   index + Self.size <= overlap.newStart + overlap.count {
+                    pages.append(previous.pages[old / Self.size])
+                    index += Self.size
+                    continue
+                }
+                if index.isMultiple(of: Self.size) { pages.append([]) }
+                pages[index / Self.size].append(previous[old])
+                index += 1
+                continue
+            }
             if index.isMultiple(of: Self.size) { pages.append([]) }
             pages[index / Self.size].append(row(index))
+            index += 1
         }
         self.count = count
+    }
+}
+
+/// Keep the intersection of two ordered windows, including fixed headers
+/// and footers. UIKit expects deletions in old coordinates and insertions
+/// in new coordinates. Input IDs have already been deduplicated.
+struct ChatFeedIdentityDiff {
+    let indices: [String: Int]
+    let removed: [Int]
+    let inserted: [Int]
+
+    init(from old: [String], to new: [String]) {
+        indices = Dictionary(uniqueKeysWithValues: new.enumerated().map { ($0.element, $0.offset) })
+        var deletes: [Int] = []
+        var inserts: [Int] = []
+        var next = 0
+        for (i, id) in old.enumerated() {
+            guard let j = indices[id] else { deletes.append(i); continue }
+            guard j >= next else {
+                // An actual reorder is not a sliding window. Retain the
+                // common outer rows and replace the reordered middle.
+                let common = min(old.count, new.count)
+                var head = 0
+                var tail = 0
+                while head < common, old[head] == new[head] { head += 1 }
+                while head + tail < common, old[old.count - 1 - tail] == new[new.count - 1 - tail] {
+                    tail += 1
+                }
+                removed = Array(head..<(old.count - tail))
+                inserted = Array(head..<(new.count - tail))
+                return
+            }
+            if next < j { inserts.append(contentsOf: next..<j) }
+            next = j + 1
+        }
+        inserts.append(contentsOf: next..<new.count)
+        removed = deletes
+        inserted = inserts
     }
 }
 
@@ -510,35 +565,24 @@ struct ChatFeedCollectionView<RowContent: View>: UIViewRepresentable {
                 if !orderChanged {
                     itemsByID = lookup
                 } else {
-                    // Retain visible cells on a prepend, including feeds without
-                    // an explicit delta (Daily and Bot use full descriptors).
-                    let common = min(orderedIDs.count, ids.count)
-                    var head = 0
-                    var tail = 0
-                    while head < common, orderedIDs[head] == ids[head] { head += 1 }
-                    while head + tail < common, orderedIDs[orderedIDs.count - 1 - tail] == ids[ids.count - 1 - tail] {
-                        tail += 1
-                    }
-                    let removed = head..<(orderedIDs.count - tail)
-                    let inserted = head..<(ids.count - tail)
-                    let indices = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, $0.offset) })
+                    let diff = ChatFeedIdentityDiff(from: orderedIDs, to: ids)
                     UIView.performWithoutAnimation {
-                        if head == 0 && tail == 0 {
+                        if diff.removed.count == orderedIDs.count {
                             itemsByID = lookup
                             orderedIDs = ids
-                            indexByID = indices
+                            indexByID = diff.indices
                             isProseByID.removeAll()
                             changed.removeAll()
                             collectionView.reloadData()
                         } else {
-                            for i in removed { isProseByID.removeValue(forKey: orderedIDs[i]) }
-                            for i in inserted { changed.remove(ids[i]) }
+                            for i in diff.removed { isProseByID.removeValue(forKey: orderedIDs[i]) }
+                            for i in diff.inserted { changed.remove(ids[i]) }
                             collectionView.performBatchUpdates { [self] in
                                 itemsByID = lookup
                                 orderedIDs = ids
-                                indexByID = indices
-                                collectionView.deleteItems(at: removed.map { IndexPath(item: $0, section: 0) })
-                                collectionView.insertItems(at: inserted.map { IndexPath(item: $0, section: 0) })
+                                indexByID = diff.indices
+                                collectionView.deleteItems(at: diff.removed.map { IndexPath(item: $0, section: 0) })
+                                collectionView.insertItems(at: diff.inserted.map { IndexPath(item: $0, section: 0) })
                             }
                         }
                     }

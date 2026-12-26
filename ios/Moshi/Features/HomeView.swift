@@ -52,6 +52,11 @@ struct HomeView: View {
             .onChange(of: MoshiDeepLinkRouter.shared.pending, initial: true) { _, _ in
                 drainDeepLinks()
             }
+            .task(id: PromptLinkInbox.shared.threadRequestID) {
+                guard PromptLinkInbox.shared.threadRequestID != nil else { return }
+                restoredSession = true
+                await PromptLinkInbox.shared.resolveThread(in: store, coordinator: coordinator, allowed: { canHandleDeepLinks })
+            }
             .onChange(of: store.connectionGeneration) { _, generation in
                 coordinator.workspaceChanged(to: generation)
                 citationPreview = nil

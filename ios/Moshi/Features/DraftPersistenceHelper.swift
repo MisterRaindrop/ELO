@@ -28,6 +28,7 @@ public final class DraftPersistenceHelper {
     // A response can outlive its SwiftUI page. Edits from a replacement page
     // and imports must also invalidate the old page's right to clear the draft.
     @ObservationIgnored private var submissions: [DraftKey: String] = [:]
+    @ObservationIgnored private var revisions: [DraftKey: UInt64] = [:]
     @ObservationIgnored private var importing: Set<DraftKey> = []
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var lease: OfflineWriteLease?
@@ -40,7 +41,14 @@ public final class DraftPersistenceHelper {
         await loadRecord(for: key)?.text
     }
 
+    func legacyKeys(for key: DraftKey) async -> [DraftKey] {
+        if store == nil { startWorker() }
+        await worker?.value
+        return await store?.legacyKeys(for: key) ?? []
+    }
+
     func loadRecord(for key: DraftKey) async -> DraftRecord? {
+        let key = key.persistenceKey
         if store == nil { startWorker() }
         await worker?.value
         if let edit = pending[key] { return edit.text.isEmpty && edit.images == nil ? nil : edit }
@@ -48,6 +56,7 @@ public final class DraftPersistenceHelper {
     }
 
     func importShare(id: String, text: String, images: [DailyChatImage], for key: DraftKey) async throws {
+        let key = key.persistenceKey
         guard importing.insert(key).inserted else { throw MacError.server("正在导入到这份草稿，请稍后重试。") }
         defer { importing.remove(key) }
         submissions[key] = nil
@@ -56,27 +65,54 @@ public final class DraftPersistenceHelper {
         guard let store, saveError == nil else { throw MacError.server(saveError ?? "无法打开草稿。") }
         try Task.checkCancellation()
         try await store.importShare(id: id, text: text, images: images, for: key)
+        revisions[key, default: 0] &+= 1
+    }
+
+    struct ChatSubmission: Equatable {
+        let key: DraftKey
+        let revision: UInt64
+        let id = UUID().uuidString
+    }
+
+    func revision(for key: DraftKey) -> UInt64 { revisions[key.persistenceKey] ?? 0 }
+
+    func beginChatSubmission(for key: DraftKey, revision: UInt64) -> ChatSubmission? {
+        let key = key.persistenceKey
+        guard submissions[key] == nil, !importing.contains(key), self.revision(for: key) == revision else { return nil }
+        let receipt = ChatSubmission(key: key, revision: revision)
+        submissions[key] = receipt.id
+        return receipt
+    }
+
+    func finishChatSubmission(_ receipt: ChatSubmission, sent: Bool) -> Bool {
+        guard submissions[receipt.key] == receipt.id else { return false }
+        submissions[receipt.key] = nil
+        guard sent, revision(for: receipt.key) == receipt.revision else { return false }
+        clear(for: receipt.key)
+        return true
     }
 
     func beginSubmission(_ submission: DailyChatSubmission) {
-        let key = DraftKey.scoped(.daily, submission.scope)
+        let key = DraftKey.scoped(.daily, submission.scope).persistenceKey
         guard !importing.contains(key) else { return }
         submissions[key] = submission.messageID
     }
 
     func endSubmission(_ submission: DailyChatSubmission) {
-        let key = DraftKey.scoped(.daily, submission.scope)
+        let key = DraftKey.scoped(.daily, submission.scope).persistenceKey
         if submissions[key] == submission.messageID { submissions[key] = nil }
     }
 
     func clearSubmittedDraft(_ submission: DailyChatSubmission) -> Bool {
-        let key = DraftKey.scoped(.daily, submission.scope)
+        let key = DraftKey.scoped(.daily, submission.scope).persistenceKey
         guard submissions[key] == submission.messageID else { return false }
         clear(for: key)
         return true
     }
 
     public func save(_ text: String, for key: DraftKey, images: [DailyChatImage] = []) {
+        let key = key.persistenceKey
+        revisions[key, default: 0] &+= 1
         submissions[key] = nil
         pending[key] = DraftRecord(text: text, images: images)
         if text.isEmpty { flush() }
@@ -142,13 +178,23 @@ struct LegacyDraftRecovery: View {
                     .font(.footnote)
                     .confirmationDialog("将草稿加入当前会话？", isPresented: $confirming, titleVisibility: .visible) {
                         Button("加入当前草稿") {
-                            text = text.isEmpty ? candidate.text : text + "\n\n" + candidate.text
-                            self.candidate = nil
                             let drafts = DraftPersistenceHelper.shared
-                            drafts.save(text, for: destination, images: images)
+                            let before = drafts.revision(for: destination)
+                            let source = drafts.revision(for: candidate.key)
+                            let merged = text.isEmpty ? candidate.text : text + "\n\n" + candidate.text
+                            text = merged
+                            guard text == merged else { return }
+                            self.candidate = nil
+                            // Most bindings register the edit synchronously. A second save
+                            // would invalidate that composer's newly recorded revision.
+                            if drafts.revision(for: destination) == before {
+                                drafts.save(merged, for: destination, images: images)
+                            }
                             Task {
                                 await drafts.flushAndWait()
-                                if drafts.saveError == nil, await drafts.load(for: candidate.key) == candidate.text {
+                                if drafts.saveError == nil, await drafts.load(for: destination) == merged,
+                                   await drafts.load(for: candidate.key) == candidate.text,
+                                   drafts.revision(for: candidate.key) == source {
                                     drafts.clear(for: candidate.key)
                                 }
                             }
@@ -159,7 +205,8 @@ struct LegacyDraftRecovery: View {
         }
         .task(id: destination) {
             candidate = nil
-            for key in keys where key != destination {
+            let previous = await DraftPersistenceHelper.shared.legacyKeys(for: destination)
+            for key in keys + previous where key.persistenceKey != destination.persistenceKey {
                 if let value = await DraftPersistenceHelper.shared.load(for: key), !value.isEmpty, !Task.isCancelled {
                     candidate = (key, value)
                     break

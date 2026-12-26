@@ -129,7 +129,7 @@ extension WorkspaceStore {
                           isCurrent: @MainActor () -> Bool) async throws -> String {
         guard item.scope == scope, item.sessionID == scope.sessionID, file.lastPathComponent == item.id.uuidString
         else { throw MacError.disconnected }
-        return try await uploadAttachment(file, remoteName: "\(item.id)-\(item.fileName)", scope: scope, isCurrent: isCurrent)
+        return try await uploadAttachment(file, remoteName: item.remoteFileName, scope: scope, isCurrent: isCurrent)
     }
 
     private func uploadAttachment(_ file: URL, remoteName: String, scope: ConversationScope,

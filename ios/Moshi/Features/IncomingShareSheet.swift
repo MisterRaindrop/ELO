@@ -106,11 +106,8 @@ struct IncomingShareSheet: View {
                     importing = true
                     Task {
                         defer { importing = false }
-                        do {
-                            try await Task.detached { [inbox] in
-                                for item in items { try inbox.finishImport(item) }
-                            }.value
-                        } catch { statusMessage = error.localizedDescription }
+                        let failures = await Task.detached { [inbox] in inbox.discard(items) }.value
+                        statusMessage = failures == 0 ? nil : "\(failures) 条分享已变化或无法删除，请核对后重试。"
                         await reload()
                     }
                 }
@@ -134,13 +131,10 @@ struct IncomingShareSheet: View {
             do {
                 let target: ConversationScope
                 let content: SharedChatContent
-                let key: DraftKey
                 if let session {
                     guard let base = store.conversationScope(session.id), base.hostID == session.hostID,
                           generation == store.connectionGeneration else { throw MacError.disconnected }
-                    let identity = try await transcript(for: base)
-                    target = ConversationScope(pairingKey: base.pairingKey, hostID: base.hostID,
-                                               sessionID: base.sessionID, transcriptIdentity: identity)
+                    target = try await store.verifiedAgentScope(for: base, generation: generation)
                     let files = try await Task.detached { [inbox] in try inbox.validatedFiles(for: item) }.value
                     var parts = [item.formattedText]
                     for file in files {
@@ -149,27 +143,27 @@ struct IncomingShareSheet: View {
                         }
                         parts.append(path)
                     }
-                    guard generation == store.connectionGeneration, try await transcript(for: base) == identity else {
+                    guard try await store.verifiedAgentScope(for: base, generation: generation) == target else {
                         throw MacError.server("目标会话已变化，原分享仍保留在收件箱。")
                     }
-                    key = .scoped(.chat, target)
                     content = SharedChatContent(text: parts.filter { !$0.isEmpty }.joined(separator: "\n"), images: [])
                 } else {
                     target = daily
-                    key = .scoped(.daily, daily)
                     content = try await SharedChatContent.read(item, from: inbox)
                 }
                 guard generation == store.connectionGeneration, daily == store.dailyScope(nil) else { throw MacError.disconnected }
-                let drafts = DraftPersistenceHelper.shared
-                try await drafts.importShare(id: item.id, text: content.text, images: content.images, for: key)
-                guard generation == store.connectionGeneration else { throw MacError.disconnected }
+                if session != nil {
+                    try await SessionScratch.importChat(id: item.id, text: content.text, scope: target)
+                } else {
+                    try await DraftPersistenceHelper.shared.importShare(id: item.id, text: content.text, images: content.images, for: .scoped(.daily, daily))
+                }
+                guard generation == store.connectionGeneration,
+                      session == nil || store.conversationScope(target.sessionID) == target.session else { throw MacError.disconnected }
                 try await Task.detached { [inbox] in try inbox.finishImport(item) }.value
                 guard generation == store.connectionGeneration else { await reload(); return }
                 if let session {
-                    if let saved = await drafts.load(for: key), generation == store.connectionGeneration {
-                        SessionScratch.session(target).chatDraft = saved
-                        coordinator.openTerminal(session.id, openChat: true)
-                    }
+                    guard store.conversationScope(session.id) == target.session else { await reload(); return }
+                    coordinator.openTerminal(session.id, openChat: true)
                 } else {
                     coordinator.shareImportGeneration &+= 1
                     if coordinator.compact { coordinator.openDailyChat(nil) }
@@ -182,16 +176,23 @@ struct IncomingShareSheet: View {
             }
         }
     }
+}
 
-    private func transcript(for scope: ConversationScope) async throws -> String {
-        guard store.conversationScope(scope.sessionID) == scope else { throw MacError.disconnected }
-        let result = try await store.command("mobile:session-chat", input: [
+@MainActor extension WorkspaceStore {
+    /// Resolve the live Agent before appending an external draft. A cached
+    /// session row alone cannot identify the Agent currently in that pane.
+    func verifiedAgentScope(for scope: ConversationScope, generation: UUID) async throws -> ConversationScope {
+        guard connectionGeneration == generation, conversationScope(scope.sessionID) == scope else { throw MacError.disconnected }
+        let result = try await command("mobile:session-chat", input: [
             "hostId": .string(scope.hostID), "sessionId": .string(scope.sessionID), "cursor": ""
         ])
+        try Task.checkCancellation()
+        guard connectionGeneration == generation, conversationScope(scope.sessionID) == scope else { throw MacError.disconnected }
         guard result["available"].bool, let identity = result["identity"].string, !identity.isEmpty else {
             throw MacError.server("无法确认目标 Agent，请打开工作会话后重试。")
         }
-        return identity
+        return ConversationScope(pairingKey: scope.pairingKey, hostID: scope.hostID, sessionID: scope.sessionID,
+                                 transcriptIdentity: identity, agentSessionID: result["agentSessionID"].string)
     }
 }
 
