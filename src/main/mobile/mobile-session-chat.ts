@@ -308,11 +308,12 @@ export class MobileSessionChat {
     const headEvents = Array.isArray(page.headRecords)
       ? this.pageEvents(page, page.headRecords, false).map(({ offset: _offset, at: _at, ...event }) => event)
       : undefined;
+    const nativeTitle = string(page.nativeTitle).trim().slice(0, 200) || undefined;
     return { available: true, agent: canonicalAgent(page.agent), agentSessionID: page.agentSessionID, identity, cursor: page.cursor,
       reset: page.reset, hasMore: page.hasMore, state: pane.state ?? "unknown", sequence: pane.seq,
       ...(page.mode === "tail" || page.mode === "older"
         ? { mode: page.mode, beforeOffset: page.start, hasOlder: typeof page.start === "number" && page.start > 0 } : {}),
-      ...foundBy(page), events, ...(headEvents?.length ? { headEvents } : {}) };
+      ...foundBy(page), events, ...(headEvents?.length ? { headEvents } : {}), ...(nativeTitle ? { nativeTitle } : {}) };
   }
   /**
    * For Bots' lookups: the newest part of the Agent's own record, or the part before an earlier

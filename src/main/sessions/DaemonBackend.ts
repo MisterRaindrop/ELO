@@ -629,6 +629,7 @@ export function paneState(terminal: TerminalInfo, info: ProcessInfo | undefined)
     ...(agent === "codex" || agent === "claude" || agent === "antigravity" ? { agent } : {}),
     ...(options["@moshi_event"] ? { event: options["@moshi_event"] } : {}),
     seq: Number(options["@moshi_seq"]) || 0,
+    ...(Number.isFinite(terminal.createdAtMs) && terminal.createdAtMs > 0 ? { createdAtMs: terminal.createdAtMs } : {}),
     ...(ts > 0 ? { updatedAt: ts } : {}),
     ...(permissionSeq > 0 ? { permissionSeq } : {}),
     ...(terminal.pid > 0 ? { panePid: terminal.pid } : {}),

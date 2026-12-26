@@ -14,8 +14,8 @@ const repo = (trees: SidebarWorktreeView[]): SidebarDirectoryView => directory("
 
 describe("sidebar view", () => {
   it("recognizes only non-default settings", () => {
-    expect(hasActiveSidebarViewSettings({ groupBy: "project", sortBy: "manual", directoryPathDepth: 1, hideMainCheckout: false, hostIds: [] })).toBe(false);
-    for (const settings of [{ hideMainCheckout: true }, { hideInactiveDays: 7 as const }, { hideEmptyWorktreesDays: 3 as const }, { directoryPathDepth: "auto" as const }, { repoKeys: ["h\0/repo"] }, { groupBy: "none" as const }]) expect(hasActiveSidebarViewSettings(settings)).toBe(true);
+    expect(hasActiveSidebarViewSettings({ groupBy: "project", sortBy: "recent", directoryPathDepth: 1, hideMainCheckout: false, hostIds: [] })).toBe(false);
+    for (const settings of [{ sortBy: "manual" as const }, { sortBy: "name" as const }, { hideMainCheckout: true }, { hideInactiveDays: 7 as const }, { hideEmptyWorktreesDays: 3 as const }, { directoryPathDepth: "auto" as const }, { repoKeys: ["h\0/repo"] }, { groupBy: "none" as const }]) expect(hasActiveSidebarViewSettings(settings)).toBe(true);
   });
 
   it("filters hosts and repositories without mutating source or losing filed items in scope", () => {

@@ -51,7 +51,7 @@ import type { FloatingWorkspaceEvent } from "../shared/floating-workspace";
 import { surfaceWorkbenchEventChannel, surfaceWorkbenchInvokeChannels, type SurfaceWorkbenchEvent } from "../shared/surface-workbench";
 import { sessionSearchInvokeChannels } from "../shared/session-search";
 import { worktreeCleanupChannels } from "../shared/worktree-cleanup";
-import { activityChannels, activityFocusChannel } from "../shared/activity";
+import { activityChannels, activityFocusChannel, activitySessionTitlesChannel, type SessionTitlesSnapshot } from "../shared/activity";
 import { worktreeChannels } from "../shared/worktrees";
 import { checkpointInvokeChannels } from "../shared/checkpoints";
 import { handoffInvokeChannels } from "../shared/handoff";
@@ -476,6 +476,11 @@ const bridge = {
     const handler = (): void => listener();
     ipcRenderer.on(activityFocusChannel, handler);
     return () => ipcRenderer.removeListener(activityFocusChannel, handler);
+  },
+  onSessionTitlesChanged: (listener: (titles: SessionTitlesSnapshot) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, titles: SessionTitlesSnapshot): void => listener(titles);
+    ipcRenderer.on(activitySessionTitlesChannel, handler);
+    return () => ipcRenderer.removeListener(activitySessionTitlesChannel, handler);
   },
   onPluginsChanged: (listener: (plugins: PluginSummary[]) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: PluginSummary[]): void => listener(payload);

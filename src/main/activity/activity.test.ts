@@ -18,6 +18,7 @@ import {
   extractActivitySummary,
   extractActivityTitle,
   latestAssistantText,
+  sanitizeNativeAgentTitle,
 } from "./activity-preview";
 import { ActivityFocusQueue } from "./focus-queue";
 import { activityHandlers, registerActivityIpc } from "./register-activity-ipc";
@@ -145,6 +146,21 @@ describe("the activity IPC", () => {
       await expect(handlers[activityChannels.preview]({ ...target, ...options })).rejects.toThrow("Invalid activity");
     }
     expect(preview).toHaveBeenCalledTimes(2);
+  });
+
+  it("validates session title IPC reads and writes", async () => {
+    const snapshot = { s1: { title: "iOS UI Redesign Planning", source: "native" as const, updatedAt: 1 } };
+    const sessionTitlesGet = vi.fn(async () => snapshot);
+    const sessionTitleSet = vi.fn(async () => snapshot);
+    const handlers = activityHandlers({ notify: vi.fn(), sessionTitlesGet, sessionTitleSet });
+    await expect(handlers[activityChannels.sessionTitlesGet](undefined)).resolves.toEqual(snapshot);
+    await expect(handlers[activityChannels.sessionTitleSet]({ sessionId: "s1", title: "Custom" })).resolves.toEqual(snapshot);
+    expect(sessionTitleSet).toHaveBeenCalledWith({ sessionId: "s1", title: "Custom" });
+    await expect(handlers[activityChannels.sessionTitleSet]({ sessionId: "s1" })).resolves.toEqual(snapshot);
+    expect(sessionTitleSet).toHaveBeenLastCalledWith({ sessionId: "s1" });
+    for (const invalid of [null, [], { sessionId: "" }, { sessionId: "s1", title: 42 }, { sessionId: "s1", title: "a".repeat(201) }]) {
+      await expect(handlers[activityChannels.sessionTitleSet](invalid)).rejects.toThrow("Invalid session");
+    }
   });
 
   it("registers settings handlers on the trusted main frame and validates writes", async () => {
@@ -533,6 +549,37 @@ describe("card context extraction (title, summary, model, progress)", () => {
     aiEnabled = false;
     const rulePreview = await reader.preview({ hostId: "h", sessionId: "s", eventId: "e3", useAiSummary: false }, "zh-CN");
     expect(rulePreview).toMatchObject({ available: true, title: "最初任务：重构收件箱摘要与标题锁定" });
+  });
+
+  it("prefers sanitized native agent titles and skips bare slash commands during rule extraction", async () => {
+    expect(sanitizeNativeAgentTitle("  Agy 桌面端语音调整\n")).toBe("Agy 桌面端语音调整");
+    expect(sanitizeNativeAgentTitle("Untitled")).toBeUndefined();
+    expect(sanitizeNativeAgentTitle("OPENAI_API_KEY=sk-proj-synthetic-secret-123456")).toBeUndefined();
+    expect(extractActivityTitle([
+      { kind: "user", text: "/model gemini-4" },
+      { kind: "user", text: "帮我总结侧边栏会话标题\n/var/folders/v1/moshi-hub-images-501/img.png" },
+    ])).toBe("总结侧边栏会话标题");
+
+    const summarize = vi.fn<ActivityAiSummaryService["summarize"]>()
+      .mockResolvedValueOnce({ title: "LLM Title", summary: "已完成调整。" })
+      .mockResolvedValueOnce(undefined);
+    const reader = new ActivityPreviewReader(
+      async () => ({
+        available: true,
+        nativeTitle: "Agy 桌面端语音调整",
+        events: [
+          { kind: "user", text: "调整语音" },
+          { kind: "assistant", text: "已完成语音调整。" },
+        ],
+      }),
+      { aiSummary: { summarize } },
+    );
+
+    const enriched = await reader.preview({ hostId: "h", sessionId: "s", eventId: "e1", useAiSummary: true }, "zh-CN");
+    expect(enriched).toMatchObject({ available: true, title: "Agy 桌面端语音调整", summary: "已完成调整。", summarySource: "llm" });
+    const fallback = await reader.preview({ hostId: "h", sessionId: "s", eventId: "e2", useAiSummary: true }, "zh-CN");
+    expect(fallback).toMatchObject({ available: true, title: "Agy 桌面端语音调整" });
+    expect(fallback).not.toHaveProperty("summarySource", "llm");
   });
 });
 

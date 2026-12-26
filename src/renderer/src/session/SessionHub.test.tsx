@@ -9,7 +9,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostSnapshot, SessionRecord, SidebarProjectsState, TmuxSessionInfo } from "../../../shared/contracts";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorktreeOverview } from "../../../shared/worktrees";
+import { activityChannels, type SessionTitlesSnapshot } from "../../../shared/activity";
 import { resetActivityStoreForTests } from "../activity/activity-store";
+import { resetSessionTitlesForTests } from "./use-session-titles";
 import { BotCompanionIcon, InboxIcon, PlusIcon, SlidersIcon } from "../shell/icons";
 import { SESSION_DRAG_TYPE, endSessionDrag, onSessionDragEnd } from "../terminal/session-drag";
 import { SessionHub, runtimeLabel, type SessionHubProps } from "./SessionHub";
@@ -67,10 +69,12 @@ beforeEach(() => {
     setItem: (key: string, value: string) => void stored.set(key, value),
   });
   resetActivityStoreForTests();
+  resetSessionTitlesForTests();
 });
 afterEach(() => {
   cleanup();
   endSessionDrag();
+  resetSessionTitlesForTests();
   vi.unstubAllGlobals();
 });
 
@@ -647,7 +651,7 @@ describe("SessionHub structured chats", () => {
     const question: StructuredChatSummary = { ...chat, status: "waiting" };
     const chats = projectChats([question]);
     const { rerender } = renderHub({ chats });
-    expect(titles()).toEqual(["1", chat.title]);
+    expect(titles()).toEqual([chat.title, "1"]);
     const conversation = row(chat.title);
     expect(conversation).toHaveAttribute("data-chat-id", chat.id);
     expect(within(conversation).getByRole("img", { name: "等待处理" })).toHaveClass("elo-status-dot--waiting");
@@ -879,10 +883,35 @@ describe("SessionHub ordering and filing", () => {
   const second = { ...manual, id: "s2", remoteSessionId: "second", displayName: "second", tmuxPane: "second" };
   const other = { ...manual, id: "s3", remoteSessionId: "third", displayName: "third", tmuxPane: "third", cwd: "/srv/other" };
 
+  it("places newly created and most recently active conversations at the top by default and switches to manual on move", () => {
+    const onProjectsChange = vi.fn();
+    const older = { ...manual, id: "s-old", remoteSessionId: "old", displayName: "Older session", createdAt: "2026-11-19T00:00:00Z" };
+    const newest = { ...manual, id: "s-new", remoteSessionId: "new", displayName: "今天天气如何", createdAt: "2026-11-21T00:00:00Z", runtimeState: "working" as const };
+    renderHub({
+      hosts: [{ ...host, sessions: [older, newest] }],
+      chats: projectChats(),
+      onProjectsChange,
+    });
+    // Default recency order: newest terminal (Nov 21) -> chat (Nov 20) -> older terminal (Nov 19).
+    expect(titles()).toEqual(["今天天气如何", chat.title, "Older session"]);
+    const topMenu = contextMenu(row("今天天气如何"), "会话操作");
+    expect(topMenu.getByRole("menuitem", { name: "上移" })).toBeDisabled();
+    fireEvent.click(topMenu.getByRole("menuitem", { name: "下移" }));
+    expect(titles()).toEqual([chat.title, "今天天气如何", "Older session"]);
+    expect(onProjectsChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      sidebarViewSettings: { sortBy: "manual" },
+      sessionOrders: { [projectKey("host-1", "/srv/app")]: ["chat:c", "session:s-new", "session:s-old"] },
+    }));
+  });
+
   it("persists mixed terminal and chat order within their project and synchronizes terminal moves", () => {
     const onMoveSession = vi.fn(), onProjectsChange = vi.fn();
     const { rerender } = renderHub({
-      hosts: [{ ...host, sessions: [manual, other, second] }], chats: projectChats(), onMoveSession, onProjectsChange,
+      hosts: [{ ...host, sessions: [manual, other, second] }],
+      chats: projectChats(),
+      projects: { directories: [], expanded: [], sidebarViewSettings: { sortBy: "manual" } },
+      onMoveSession,
+      onProjectsChange,
     });
     const firstMenu = contextMenu(row("1"), "会话操作");
     expect(firstMenu.getByRole("menuitem", { name: "上移" })).toBeDisabled();
@@ -921,10 +950,10 @@ describe("SessionHub ordering and filing", () => {
     renderHub({
       projects: { directories: [], expanded: [], folders: [saved] }, chats: projectChats(), onProjectsChange, onNewSession,
     });
-    expect(titles()).toEqual(["1", chat.title]);
+    expect(titles()).toEqual([chat.title, "1"]);
     fireEvent.click(contextMenu(row(chat.title), "聊天操作").getByRole("menuitem", { name: "移到「Saved」" }));
     expect(onProjectsChange).toHaveBeenLastCalledWith(expect.objectContaining({ folders: [{ ...saved, items: [manual.id, "chat:c"] }] }));
-    expect(titles()).toEqual(["1", chat.title]);
+    expect(titles()).toEqual([chat.title, "1"]);
     fireEvent.click(contextMenu(row("1"), "会话操作").getByRole("menuitem", { name: /文件夹操作 · Saved/ }));
     fireEvent.click(menuItem("在这里新建会话"));
     expect(onNewSession).toHaveBeenCalledWith({ folderId: saved.id });
@@ -1105,5 +1134,58 @@ describe("SessionHub host menus", () => {
     await act(async () => { resolveRefresh([{ name: "stale", windows: 1, attachedClients: 0 }]); });
     expect(listHostSessions).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("button", { name: "接入 stale" })).toBeNull();
+  });
+
+  it("renders summarized session titles from main, reacts to live updates, and allows inline rename and restore", async () => {
+    let pushTitles: ((titles: SessionTitlesSnapshot) => void) | undefined;
+    let storedTitles: SessionTitlesSnapshot = {
+      "manual-1": { title: "iOS UI Redesign Planning", source: "native", updatedAt: 1 },
+    };
+    const invoke = vi.fn(async (channel: string, payload?: unknown) => {
+      if (channel === activityChannels.sessionTitlesGet) return storedTitles;
+      if (channel === activityChannels.sessionTitleSet) {
+        const { sessionId, title } = payload as { sessionId: string; title?: string };
+        storedTitles = title?.trim()
+          ? { ...storedTitles, [sessionId]: { title: title.trim(), source: "custom", updatedAt: 2 } }
+          : { ...storedTitles, [sessionId]: { title: "iOS UI Redesign Planning", source: "native", updatedAt: 3 } };
+        return storedTitles;
+      }
+      return undefined;
+    });
+    vi.stubGlobal("moshi", {
+      invoke,
+      onSessionTitlesChanged: (listener: (titles: SessionTitlesSnapshot) => void) => {
+        pushTitles = listener;
+        return () => { pushTitles = undefined; };
+      },
+    });
+
+    renderHub();
+    const initialRow = await waitFor(() => row("iOS UI Redesign Planning"));
+    expect(initialRow).toHaveAttribute("title", "iOS UI Redesign Planning\n1");
+
+    await act(async () => {
+      pushTitles?.({ "manual-1": { title: "Agy 桌面端语音调整", source: "native", updatedAt: 2 } });
+    });
+    expect(row("Agy 桌面端语音调整")).toHaveAttribute("title", "Agy 桌面端语音调整\n1");
+
+    // Rename session inline via context menu.
+    fireEvent.click(contextMenu(row("Agy 桌面端语音调整"), "会话操作").getByRole("menuitem", { name: "重命名" }));
+    const input = screen.getByRole("textbox", { name: "会话标题" });
+    fireEvent.change(input, { target: { value: "侧边栏语义标题优化" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(row("侧边栏语义标题优化")).toBeInTheDocument());
+    expect(invoke).toHaveBeenCalledWith(activityChannels.sessionTitleSet, {
+      sessionId: "manual-1",
+      title: "侧边栏语义标题优化",
+    });
+
+    // Restore automatic title.
+    fireEvent.click(contextMenu(row("侧边栏语义标题优化"), "会话操作").getByRole("menuitem", { name: "恢复自动标题" }));
+    await waitFor(() => expect(row("iOS UI Redesign Planning")).toBeInTheDocument());
+    expect(invoke).toHaveBeenCalledWith(activityChannels.sessionTitleSet, {
+      sessionId: "manual-1",
+      title: "",
+    });
   });
 });

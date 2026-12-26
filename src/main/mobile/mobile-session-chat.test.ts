@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, writeFile, appendFile, readdir, rm, symlink, realpath, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { readAgentTranscript } from "./agent-transcript-reader";
@@ -135,6 +136,66 @@ describe("native Agent transcript view", () => {
     await symlink(escaped, full);
     await hook({ conversationId: agySession, transcriptPath: full });
     expect(await read("", { ANTIGRAVITY_HOME: base })).toMatchObject({ available: false, reason: "会话记录不在 Agent 的记录目录内" });
+  });
+  it("extracts native titles for Antigravity, Claude Code, and Codex transcripts", async () => {
+    const { root, path: claudePath, identity, read } = await fixture();
+
+    // 1. Claude Code: prefers latest custom-title over ai-title and ignores sidechain titles.
+    await writeFile(claudePath, [
+      jsonl({ type: "user", message: { content: "Fix login" } }),
+      jsonl({ type: "ai-title", aiTitle: "Fix Login Timeout" }),
+      jsonl({ type: "custom-title", customTitle: "Sidechain Title", isSidechain: true }),
+    ].join(""));
+    expect(await read(JSON.stringify({ tail: 16384, head: 8192 }))).toMatchObject({
+      available: true, nativeTitle: "Fix Login Timeout",
+    });
+    await appendFile(claudePath, jsonl({ type: "custom-title", customTitle: "OAuth 重试修复" }));
+    expect(await read(JSON.stringify({ tail: 16384, head: 8192 }))).toMatchObject({
+      available: true, nativeTitle: "OAuth 重试修复",
+    });
+
+    // 2. Antigravity: reads summarized title from conversation_summaries.db (ignoring symlinks).
+    const agHome = join(root, ".gemini/antigravity-cli");
+    const agPath = await antigravityLog(agHome, agySession, jsonl({ type: "USER_INPUT", content: "<USER_REQUEST>hello</USER_REQUEST>" }));
+    const dbPath = join(agHome, "conversation_summaries.db");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT)");
+      db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run(agySession, "Agy 桌面端语音调整", "[]");
+    } finally {
+      db.close();
+    }
+    await writeFile(join(root, ".moshi/state/pane-1.transcript.json"), JSON.stringify({
+      panePid: 42, agent: "antigravity", payload: { conversationId: agySession, transcriptPath: agPath },
+    }));
+    expect(await read(JSON.stringify({ tail: 16384, head: 8192 }))).toMatchObject({
+      available: true, agent: "antigravity", nativeTitle: "Agy 桌面端语音调整",
+    });
+
+    // 3. Codex: reads session_index.jsonl thread_name first, falling back to session_meta.title.
+    const codexSid = "019ac865-abe2-7000-b1c0-a2622e4fa441";
+    const codexHome = join(root, ".codex");
+    const codexDay = join(codexHome, "sessions/2026/12/26");
+    await mkdir(codexDay, { recursive: true });
+    const codexPath = join(codexDay, `rollout-2026-12-26T09-00-00-${codexSid}.jsonl`);
+    await writeFile(codexPath, [
+      jsonl({ type: "session_meta", payload: { id: codexSid, cwd: "/srv/app", thread_name: "Meta Thread Name" } }),
+      jsonl({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] } }),
+    ].join(""));
+    await writeFile(join(root, ".moshi/state/pane-1.transcript.json"), JSON.stringify({
+      panePid: 42, agent: "codex", payload: { session_id: codexSid, transcript_path: codexPath },
+    }));
+    expect(await read(JSON.stringify({ tail: 16384, head: 8192 }), { CODEX_HOME: codexHome })).toMatchObject({
+      available: true, agent: "codex", nativeTitle: "Meta Thread Name",
+    });
+    await writeFile(join(codexHome, "session_index.jsonl"), [
+      jsonl({ id: codexSid, thread_name: "Old Indexed Name" }),
+      jsonl({ id: codexSid, thread_name: "Sidebar Summary Title" }),
+    ].join(""));
+    expect(await read(JSON.stringify({ tail: 16384, head: 8192 }), { CODEX_HOME: codexHome })).toMatchObject({
+      available: true, agent: "codex", nativeTitle: "Sidebar Summary Title",
+    });
+    await identity();
   });
   it("does not consume partial UTF-8 records and resumes without duplicates", async () => {
     const f = await fixture();

@@ -26,7 +26,7 @@ export const ACTIVITY_AI_SUMMARY_CHANGED_EVENT = "moshi:activity-ai-summary-chan
 const copy = {
   "zh-CN": {
     title: "收件箱智能摘要",
-    intro: "在收件箱卡片视图下，每轮任务结束时调用轻量模型归纳任务标题与进度，按轮次本地缓存；关闭或未配密钥时自动使用本地规则提取。",
+    intro: "在侧边栏和收件箱卡片视图下，调用轻量模型归纳简洁的任务标题与进度并本地缓存；关闭或未配密钥时优先读取 Agent 原生标题，否则使用本地规则提取。",
     enable: "启用收件箱智能摘要",
     provider: "摘要模型来源",
     followDefault: "跟随默认模型",
@@ -47,7 +47,7 @@ const copy = {
   },
   en: {
     title: "Inbox AI summary",
-    intro: "In inbox card view, summarize task title and progress once per finished turn using a lightweight model, cached locally; falls back to local rules when off or unconfigured.",
+    intro: "Summarize concise task titles and progress for the sidebar and inbox card view using a lightweight model, cached locally; uses native agent titles or local rules when off or unconfigured.",
     enable: "Enable inbox AI summary",
     provider: "Summary model source",
     followDefault: "Follow default model",

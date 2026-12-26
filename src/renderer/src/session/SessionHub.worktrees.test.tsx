@@ -340,7 +340,7 @@ describe("SessionHub worktrees", () => {
     };
     const sessions = [session("main", alias)];
     const { rerender } = render(hub(props, sessions));
-    expect(rowTitles(projectGroup("project-alias ☁ dev"))).toEqual(["main", "Filed chat"]);
+    expect(rowTitles(projectGroup("project-alias ☁ dev"))).toEqual(["Filed chat", "main"]);
     fireEvent.click(menuItem(openDirectoryMenu("project-alias ☁ dev"), "加入工作区板"));
     expect(stored.workspaceBoardKeys).toEqual([MAIN_KEY]);
 
@@ -502,7 +502,7 @@ describe("SessionHub worktrees", () => {
     await screen.findByText(`⎇ ${BRANCH}`);
     expect(invoke).toHaveBeenCalledWith(worktreeChannels.overview, { hostId: "host-1", directories: [WT, REPO].sort(), shown: [] });
     expect(document.querySelectorAll(".flat-project-group")).toHaveLength(1);
-    expect(rowTitles(projectGroup())).toEqual(["s-main", "s-wt"]);
+    expect(rowTitles(projectGroup())).toEqual(["s-wt", "s-main"]);
     expect(row("s-main")).toHaveAttribute("data-worktree-key", MAIN_KEY);
     expect(row("s-wt")).toHaveAttribute("data-worktree-key", WT_KEY);
   });
@@ -926,7 +926,7 @@ describe("SessionHub worktrees", () => {
     expect(groupId).toBeDefined();
     expect(stored.folders).toContainEqual(expect.objectContaining({ id: groupId, name: "核心业务" }));
     rerender(hub(props));
-    expect(rowTitles(projectGroup())).toEqual(["s-main", "s-wt"]);
+    expect(rowTitles(projectGroup())).toEqual(["s-wt", "s-main"]);
     fireEvent.click(menuItem(openSubmenu(main(), "父级与子级"), "新建子工作树…"));
     expect(props.onNewSession).toHaveBeenCalledWith({
       hostId: "host-1", directory: REPO, parentWorktreeKey: MAIN_KEY, forceWorktree: true,
@@ -1026,6 +1026,7 @@ it("reorders mixed rows only in their checkout, highlights a split tab for its f
   const list = [session("s-main", REPO), session("tab", WT), session("pane", `${WT}/sub`), session("second", WT)];
   const chat = { id: "c", hostId: "host-1", cwd: WT, agent: "codex" as const, title: "conversation", status: "idle" as const, createdAt: "2026-11-20T00:00:00Z" };
   const key = projectKey("host-1", WT);
+  stored.sidebarViewSettings = { sortBy: "manual" };
   stored.sessionOrders = { [key]: ["chat:c", "session:second", "session:tab"] };
   const props = {
     chats: { list: [chat], onSelect: vi.fn(), onEnd: vi.fn(), onDelete: vi.fn() },
@@ -1160,7 +1161,7 @@ describe("sidebar view settings", () => {
     const chat = { id: "main-chat", hostId: "host-1", cwd: REPO, agent: "codex" as const, title: "Main chat", createdAt: "2026-11-30T00:00:00Z", status: "working" as const };
     const props = { chats: { list: [chat], onSelect: vi.fn(), onEnd: vi.fn(), onDelete: vi.fn() } };
     const { rerender } = render(hub(props));
-    expect(rowTitles(projectGroup())).toEqual(["s-main", "Main chat", "s-wt"]);
+    expect(rowTitles(projectGroup())).toEqual(["Main chat", "s-wt", "s-main"]);
     fireEvent.click(screen.getByRole("button", { name: "侧栏视图设置" }));
     fireEvent.click(screen.getByRole("switch", { name: "隐藏默认分支" }));
     rerender(hub(props));
@@ -1169,7 +1170,7 @@ describe("sidebar view settings", () => {
     expect(within(row("Main chat")).getByRole("img", { name: "工作中" })).toHaveClass("elo-status-dot--working");
     fireEvent.click(screen.getByRole("switch", { name: "隐藏休眠项" }));
     rerender(hub(props));
-    expect(rowTitles(projectGroup())).toEqual(["s-main", "Main chat"]);
+    expect(rowTitles(projectGroup())).toEqual(["Main chat", "s-main"]);
     expect(stored.sleepingWorktrees).toEqual([WT_KEY]);
     fireEvent.click(screen.getByRole("switch", { name: "隐藏休眠项" }));
     rerender(hub(props));

@@ -246,6 +246,20 @@ describe("ManualSessionStore", () => {
     });
     await expect(new ManualSessionStore({ dataDirectory }).list()).resolves.toEqual([created]);
   });
+
+  it("persists session createdAt across reloads without breaking legacy records", async () => {
+    const fixedMs = Date.parse("2026-12-26T02:30:00.000Z");
+    const store = new ManualSessionStore({ dataDirectory, createId: () => "fresh", now: () => fixedMs });
+    const created = await store.create(host, {
+      kind: "moshi",
+      hostId: host.id,
+      name: "local-agy",
+      tmuxTarget: "d9999999999",
+    });
+    expect(created.createdAt).toBe("2026-12-26T02:30:00.000Z");
+    const [reloaded] = await new ManualSessionStore({ dataDirectory }).list();
+    expect(reloaded.createdAt).toBe("2026-12-26T02:30:00.000Z");
+  });
 });
 
 /** connections.json as Moshi before the daemon (6706c62) parsed it: anything else fails the whole file. */

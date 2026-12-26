@@ -118,6 +118,21 @@ describe("buildPaletteCommands", () => {
     expect(chatCmd?.detail).toContain("feat/palette");
 
     expect(commands.some((cmd) => cmd.id === "bot:bot-1")).toBe(true);
+
+    const titledCommands = buildPaletteCommands(createBaseInput({
+      sessionTitlesById: new Map([
+        ["sess-1", "iOS UI Redesign Planning"],
+        ["chat:chat-1", "Agy 桌面端语音调整"],
+      ]),
+    }));
+    expect(titledCommands.find((cmd) => cmd.id === "session:sess-1")).toMatchObject({
+      label: "iOS UI Redesign Planning",
+      detail: expect.stringContaining("dev"),
+    });
+    expect(titledCommands.find((cmd) => cmd.id === "chat:chat-1")).toMatchObject({
+      label: "Agy 桌面端语音调整",
+      detail: expect.stringContaining("Auth Refactor"),
+    });
     expect(commands.some((cmd) => cmd.id === "view:bots")).toBe(true);
 
     const withoutBots = buildPaletteCommands(createBaseInput({ botsEnabled: false, language: "zh-CN", copy: appCopy["zh-CN"] }));

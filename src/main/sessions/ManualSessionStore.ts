@@ -27,6 +27,7 @@ export interface ManualSessionStoreOptions {
   dataDirectory?: string;
   fileName?: string;
   createId?: () => string;
+  now?: () => number;
 }
 
 export class ManualSessionStore {
@@ -34,6 +35,7 @@ export class ManualSessionStore {
   /** Where daemon terminal connections are kept (see `PersistedDaemonSessions`). */
   readonly daemonFilePath: string;
   private readonly createId: () => string;
+  private readonly now: () => number;
   private sessions: SessionRecord[] | undefined;
   private operationQueue: Promise<void> = Promise.resolve();
 
@@ -44,6 +46,7 @@ export class ManualSessionStore {
     this.filePath = path.join(dataDirectory, options.fileName ?? "connections.json");
     this.daemonFilePath = this.filePath.replace(/(\.json)?$/u, "-daemon.json");
     this.createId = options.createId ?? randomUUID;
+    this.now = options.now ?? Date.now;
   }
 
   list(): Promise<SessionRecord[]> {
@@ -80,6 +83,7 @@ export class ManualSessionStore {
         if (existing) return existing;
       }
       const worktree = parseWorktreeOrigin(input.worktree);
+      const createdAt = new Date(this.now()).toISOString();
       const session: SessionRecord = {
         id:
           "manual:" +
@@ -90,6 +94,7 @@ export class ManualSessionStore {
         hostId: host.id,
         remoteSessionId: tmuxTarget ?? "shell:" + suffix,
         displayName: name,
+        createdAt,
         ...(cwd ? { cwd } : {}),
         ...(tmuxTarget ? { tmuxPane: tmuxTarget } : {}),
         ...(agentTypeOf(input.agentType) ? { agentType: input.agentType } : {}),
@@ -267,9 +272,17 @@ function validateManualSession(value: unknown): SessionRecord {
     session.tmuxPane = tmuxPane ?? session.remoteSessionId;
   }
   if (agentTypeOf(value.agentType)) session.agentType = value.agentType as string;
+  const createdAt = parseIsoTimestamp(value.createdAt);
+  if (createdAt) session.createdAt = createdAt;
   const worktree = parseWorktreeOrigin(value.worktree);
   if (worktree) session.worktree = worktree;
   return session;
+}
+
+function parseIsoTimestamp(value: unknown): string | undefined {
+  const text = optionalSafeText(value);
+  if (!text) return undefined;
+  return Number.isFinite(Date.parse(text)) ? text : undefined;
 }
 
 function parseWorktreeOrigin(value: unknown): SessionWorktreeOrigin | undefined {

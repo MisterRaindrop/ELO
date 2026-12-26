@@ -225,6 +225,8 @@ export interface IpcDependencies {
    * Esc. The window's only (it types into terminals): never in the phone's command registry.
    */
   terminalChat?: Pick<MobileSessionChat, "chatRead" | "chatSend" | "chatPrompt" | "chatAnswer" | "chatInterrupt">;
+  /** Called right after `session:start` creates a session (e.g. to seed an initial sidebar title from prompt). */
+  onSessionStarted?: (info: { sessionId: string; agent: string; prompt?: string; explicitName?: string }) => void;
   /** The user's ~/.ssh/config as 设置 › SSH 主机 lists it; tests pass their own. */
   readSshConfig?: () => Promise<SshConfigRead>;
   /** Updates the user's configured local terminal shell & arguments. */
@@ -951,6 +953,12 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     }, host, input, taken).finally(pending.release);
     // 「已启动 Agent」: a session that starts Claude Code or Codex, not a plain shell.
     if (input.agent !== "shell" && outcome.launch === "sent") dependencies.usageStats?.sessionStarted();
+    dependencies.onSessionStarted?.({
+      sessionId: outcome.session.id,
+      agent: input.agent,
+      ...(input.prompt ? { prompt: input.prompt } : {}),
+      ...(input.name ? { explicitName: input.name } : {}),
+    });
     return {
       ...coordinator.getSnapshot(),
       startedSessionId: outcome.session.id,

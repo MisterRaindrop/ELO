@@ -244,7 +244,7 @@ describe("DaemonBackend terminals", () => {
     expect(pane).toEqual({
       paneId: "d0123456789", sessionName: "work", windowIndex: 0, paneIndex: 0, active: true, windowActive: true,
       currentCommand: "2.1.3", currentPath: "/srv/app", state: "waiting_permission", agent: "claude",
-      event: "PermissionRequest", seq: 5, updatedAt: 1700000000, permissionSeq: 5, panePid: 4242, detail: "rm -rf build",
+      event: "PermissionRequest", seq: 5, createdAtMs: 1_700_000_000_000, updatedAt: 1700000000, permissionSeq: 5, panePid: 4242, detail: "rm -rf build",
     });
     expect(backend.cachedPanes("local")).toEqual([pane]);
     backend.forgetPanes("local");

@@ -17,7 +17,7 @@ import type { ActivityAiSummaryService } from "./activity-ai-summary";
 import type { Language } from "../../shared/contracts";
 
 /** What `MobileSessionChat.read` answers: a page of the record's rows, or why there is none. */
-type RecordPage = { available?: unknown; reason?: unknown; events?: unknown; headEvents?: unknown; identity?: unknown };
+type RecordPage = { available?: unknown; reason?: unknown; events?: unknown; headEvents?: unknown; identity?: unknown; nativeTitle?: unknown };
 type ReadRecord = (input: { hostId: string; sessionId: string; cursor: string }) => Promise<unknown>;
 
 const previewCopy = {
@@ -56,10 +56,15 @@ export function latestAssistantText(events: unknown, language: Language = "en", 
 }
 
 const ACTIVITY_TITLE_MAX_CHARS = 36;
+export const NATIVE_TITLE_MAX_CHARS = 48;
 const ACTIVITY_SUMMARY_MAX_CHARS = 240;
 const LEADING_FILLER = /^(?:(?:请|麻烦|可以|能不能|帮我|帮忙|你可以看|你看下?|看下|看一下|首先|先|再|然后|现在|继续|请问)[，,：:\s]*)+/u;
 const EN_LEADING_FILLER = /^(?:(?:please|can you|could you|help me|let'?s)\s+)+/iu;
 const SIMPLE_ACK = /^(?:继续|好的?|行|嗯|收到|明白|可以|ok(?:ay)?|yes|sure|go ahead|continue|done|thanks?)[。！!.?？\s]*$/iu;
+const BARE_SLASH_COMMAND = /^\/[a-z][a-z0-9_-]*(?:\s+[^\s]{1,40})?$/iu;
+const NATIVE_TITLE_CONTROLS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+const NATIVE_TITLE_PLACEHOLDER = /^(?:无标题|新(?:会话|对话|聊天)|untitled(?:\s+(?:chat|conversation|session))?|new\s+(?:chat|conversation|session))$/iu;
+const STAGED_IMAGE_PATH = /(?:['"]?(?:\/[^\s'"]*moshi-hub-images[^\s'"]*|\/[^\s'"]+\.(?:png|jpe?g|gif|webp))['"]?)/giu;
 /** What Codex records as user messages but the user never typed: its context and instructions. */
 const CODEX_INJECTED_USER = /^\s*(?:<environment_context>|<user_instructions>|<permissions instructions>|# AGENTS\.md instructions for )/u;
 
@@ -71,6 +76,17 @@ export function isSimpleAckTranscriptMessage(text: string): boolean {
   return SIMPLE_ACK.test(text.trim());
 }
 
+/** Sanitize a native agent title (Antigravity conversation_summaries, Claude ai/custom-title, Codex thread_name). */
+export function sanitizeNativeAgentTitle(raw: unknown, redact?: RedactText, max = NATIVE_TITLE_MAX_CHARS): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(NATIVE_TITLE_CONTROLS, " ").replace(/\s+/gu, " ").trim();
+  if (!cleaned) return undefined;
+  const redacted = redact?.(cleaned) ?? redactSecretLines(cleaned, ACTIVITY_REDACTED);
+  if (redacted !== cleaned || redacted.includes(ACTIVITY_REDACTED)) return undefined;
+  if (NATIVE_TITLE_PLACEHOLDER.test(cleaned)) return undefined;
+  return clipPreview(cleaned, max);
+}
+
 function stripMarkdownNoise(raw: string): string {
   return raw
     .replace(/```[\s\S]*?```/gu, " ")
@@ -80,6 +96,7 @@ function stripMarkdownNoise(raw: string): string {
     .replace(/<[^>]+>/gu, " ")
     .replace(/^[#>*\-\s]+/gmu, "")
     .replace(/[*_~]+/gu, "")
+    .replace(STAGED_IMAGE_PATH, " ")
     .replace(/(?:\/[A-Za-z0-9._-]+){3,}(?:\.[A-Za-z0-9]+)?/gu, " ")
     .replace(/https?:\/\/\S+/giu, " ")
     .replace(/\s+/gu, " ")
@@ -108,7 +125,7 @@ export function extractActivityTitle(events: unknown, redact?: RedactText): stri
         .replace(/[。！？.!?:：]+$/u, "")
         .trim();
       if (!cleaned) continue;
-      if (SIMPLE_ACK.test(cleaned)) {
+      if (SIMPLE_ACK.test(cleaned) || BARE_SLASH_COMMAND.test(cleaned)) {
         fallback ??= clipPreview(cleaned, ACTIVITY_TITLE_MAX_CHARS);
         continue;
       }
@@ -215,14 +232,16 @@ export class ActivityPreviewReader {
       const latest = latestAssistantText(page.events, language, redact);
       if (!latest) return { available: false, reason: previewCopy[language].noReply };
       conversationId = typeof page.identity === "string" && page.identity.trim() ? page.identity.trim() : undefined;
+      const nativeTitle = sanitizeNativeAgentTitle(page.nativeTitle, redact);
       const ruleTitle = extractActivityTitle(page.headEvents, redact) ?? extractActivityTitle(page.events, redact);
+      const resolvedTitle = nativeTitle ?? ruleTitle;
       const summary = extractActivitySummary(latest.text);
       const model = extractActivityModel(page.events, redact);
       const progress = extractActivityProgress(page.events, latest.text, redact);
       preview = {
         available: true,
         ...latest,
-        ...(ruleTitle ? { title: ruleTitle } : {}),
+        ...(resolvedTitle ? { title: resolvedTitle } : {}),
         ...(summary ? { summary } : {}),
         ...(model ? { model } : {}),
         ...(progress ? { progress } : {}),
@@ -233,6 +252,7 @@ export class ActivityPreviewReader {
       this.release();
     }
 
+    const nativeTitle = sanitizeNativeAgentTitle(page.nativeTitle, redact);
     const aiService = this.options.aiSummary;
     const redactEvents = (list: unknown) => (redact && Array.isArray(list) ? list.map((event) => {
       if (!event || typeof event !== "object") return event;
@@ -256,10 +276,11 @@ export class ActivityPreviewReader {
           // Keep eventless hashes identical for desktop and mobile, even if the outbound preview is stricter.
           fallbackText: redact ? latestAssistantText(page.events, language)?.text ?? preview.text : preview.text,
         });
-        const title = ai?.title?.trim();
+        const aiTitle = ai?.title?.trim();
         const summary = ai?.summary?.trim();
         const progress = ai?.progress?.trim();
-        if (title || summary || progress) {
+        if (aiTitle || summary || progress) {
+          const title = nativeTitle ?? aiTitle;
           return {
             ...preview,
             ...(title ? { title } : {}),
@@ -272,7 +293,7 @@ export class ActivityPreviewReader {
     }
 
     // Preserve the conversation's locked initial AI title across working/waiting turns and fallback reads.
-    if (aiService?.isEnabled?.() && aiService.peekTitle) {
+    if (!nativeTitle && aiService?.isEnabled?.() && aiService.peekTitle) {
       try {
         await aiService.loadCachedSummaries?.();
         const lockedTitle = aiService.peekTitle({

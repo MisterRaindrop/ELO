@@ -205,6 +205,7 @@ import { setAgentSandboxSettingsStore } from "./sessions/agent-launch";
 import { setNewSessionCustomAgentRegistry } from "./sessions/new-session";
 import { registerDiagnosticsIpc } from "./diagnostics/register-diagnostics-ipc";
 import { ActivityPreviewReader } from "./activity/activity-preview";
+import { readLocalAntigravityTitle, SessionTitleService } from "./activity/session-title-service";
 import { registerActivityIpc } from "./activity/register-activity-ipc";
 import { createBrowserSessionRuntime, isolateHelperWindow, isHelperWindow } from "./browser-cookies";
 import { installFloatingWorkspace } from "./floating-workspace/install-floating-workspace";
@@ -212,7 +213,7 @@ import { installSurfaceWorkbench } from "./surface-workbench/install-surface-wor
 import { createAgentSessionNotifications, createSessionNotifier } from "./activity/session-notifications";
 import { AgentNotificationPreferencesStore } from "./activity/notification-preferences";
 import { ActivityFocusQueue } from "./activity/focus-queue";
-import { activityFocusChannel } from "../shared/activity";
+import { activityFocusChannel, activitySessionTitlesChannel } from "../shared/activity";
 import { registerUpdaterIpc, type UpdateService } from "./updater";
 import {
   AgentCliProbeService,
@@ -2457,6 +2458,37 @@ app.whenReady().then(async () => {
     aiSummary: activityAiSummary,
     getLanguage: () => coordinator.getSnapshot().language,
   });
+  const sessionTitles = new SessionTitleService({
+    readRecord: (input) => sessionChat.read(input),
+    getSnapshot: () => coordinator.getSnapshot(),
+    aiSummary: activityAiSummary,
+    readNativeChatTitle: (chat) => {
+      if (chat.agent !== "antigravity" || !chat.agentSessionId) return undefined;
+      const host = coordinator.getSnapshot().hosts.find((entry) => entry.host.id === chat.hostId)?.host;
+      return host && isLocalHost(host, localUser) ? readLocalAntigravityTitle(chat.agentSessionId) : undefined;
+    },
+    cacheFile: join(dataDirectory, "session-titles.json"),
+    publish: (titles) => sendToWindow(activitySessionTitlesChannel, titles),
+  });
+  void workspaceChats.list().then((chats) => sessionTitles.observeStructuredChats(chats)).catch(() => undefined);
+  const offStructuredChatTitles = workspaceChats.subscribe((patch) => {
+    if (patch.removed) {
+      sessionTitles.removeStructuredChat(patch.chatId);
+      return;
+    }
+    const hasMessage = Boolean(
+      patch.reset?.events?.length
+      || patch.upsert?.some((event) => event.kind === "user" || event.kind === "assistant")
+      || patch.record?.agentSessionId
+      || patch.head.status === "idle",
+    );
+    if (!hasMessage) return;
+    void workspaceChats.list().then((chats) => {
+      const chat = chats.find((entry) => entry.id === patch.chatId);
+      if (!chat) return;
+      sessionTitles.observeStructuredChat(chat, patch.reset?.events ?? patch.upsert);
+    }).catch(() => undefined);
+  });
   commandRegistry.set("mobile:activity-preview", createMobileInboxPreviewHandler({
     activityPreview,
     getLanguage: () => coordinator.getSnapshot().language,
@@ -2465,7 +2497,11 @@ app.whenReady().then(async () => {
   const mobileAiSettings = createMobileAiSettingsHandlers({
     getProviderSecrets: getMobileProviderSecrets,
     getAiSummarySettings: () => activityAiSummary.getSnapshot(),
-    saveAiSummarySettings: (input) => activityAiSummary.saveSettings(input),
+    saveAiSummarySettings: async (input) => {
+      const updated = await activityAiSummary.saveSettings(input);
+      sessionTitles.notifyAiSummarySettingsChanged();
+      return updated;
+    },
     getPluginModelSettings: pluginModelSettings,
     savePluginModelSettings: (pluginModel) => globalSettingsHandlers[executionChannels.settingsSave]({
       ...executionStore.settings(), pluginModel,
@@ -2505,6 +2541,7 @@ app.whenReady().then(async () => {
     },
   });
   const observeAgentSessions = (snapshot: AppSnapshot): void => {
+    sessionTitles.observe(snapshot);
     void agentNotifications.observe(snapshot.hosts.flatMap((host) => host.sessions)).catch((error) => console.error("Agent notification failed", error));
   };
   // The main-process hook snapshots are shared by local daemon and SSH/tmux sessions.
@@ -2513,7 +2550,26 @@ app.whenReady().then(async () => {
   const unregisterActivityIpc = registerActivityIpc({
     preview: (input) => activityPreview.preview(input),
     aiSummarySettingsGet: () => activityAiSummary.getSnapshot(),
-    aiSummarySettingsSave: (input) => activityAiSummary.saveSettings(input),
+    aiSummarySettingsSave: async (input) => {
+      const updated = await activityAiSummary.saveSettings(input);
+      sessionTitles.notifyAiSummarySettingsChanged();
+      return updated;
+    },
+    sessionTitlesGet: () => sessionTitles.getSnapshot(),
+    sessionTitleSet: async ({ sessionId, title }) => {
+      const snapshot = await sessionTitles.setCustomTitle(sessionId, title);
+      if (sessionId.startsWith("chat:") && !title?.trim()) {
+        const chatId = sessionId.slice(5);
+        void Promise.all([
+          workspaceChats.list(),
+          workspaceChats.snapshot({ chatId }, { waitForHistory: false }).catch(() => undefined),
+        ]).then(([chats, snap]) => {
+          const chat = chats.find((entry) => entry.id === chatId);
+          if (chat) sessionTitles.observeStructuredChat(chat, snap?.snapshot.events);
+        }).catch(() => undefined);
+      }
+      return snapshot;
+    },
     ...(process.platform === "darwin" && app.dock ? { setBadge: (text: string) => app.dock?.setBadge(text) } : {}),
     notify: (input) => {
       if (mobileNotificationPrefsStore.allowsDesktopNotification(input.kind, input.localRuleEnabled)) sessionNotifier.show(input);
@@ -2528,6 +2584,8 @@ app.whenReady().then(async () => {
     workspaceNotifications.clear();
     for (const channel of Object.values(workspaceFocusChannels)) ipcMain.removeHandler(channel);
     unsubscribeAgentNotifications();
+    offStructuredChatTitles();
+    sessionTitles.dispose();
     agentNotifications.stop();
     unregisterActivityIpc();
   };
@@ -2743,6 +2801,10 @@ app.whenReady().then(async () => {
       languageStore.save(nextLanguage);
       refreshUpdateMenuItem(nextLanguage, checkForUpdates);
       mobile?.setLanguage(nextLanguage);
+      sessionTitles.observe();
+    },
+    onSessionStarted: ({ sessionId, prompt, explicitName }) => {
+      if (prompt && !explicitName) sessionTitles.seedInitialTitle(sessionId, prompt);
     },
     trustedSender: trustedIpcSender,
     trustedMainWindowSender,

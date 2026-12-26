@@ -91,6 +91,8 @@ export interface PaneHookState {
   agent?: "codex" | "claude" | "antigravity";
   event?: string;
   seq: number;
+  /** Epoch milliseconds when the backing terminal was created (daemon terminals). */
+  createdAtMs?: number;
   /** Host clock, epoch seconds. */
   updatedAt?: number;
   /** `seq` of the permission request that is still open. */
