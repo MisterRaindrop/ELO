@@ -151,6 +151,7 @@ struct VoiceSettingsView: View {
     private var settings: VoiceSettings { .shared }
 
     var body: some View {
+        @Bindable var settings = settings
         let p = settings.preferences
         let choice = VoiceInput.choice(p, hasKey: settings.hasKey, online: VoiceNetwork.shared.online)
         List { Group {
@@ -163,6 +164,27 @@ struct VoiceSettingsView: View {
                         subtitle: choice.why ?? (VoiceNetwork.shared.online ? (p.mode == .auto ? "网络正常 · 在线没响应时会自动换离线" : "网络正常") : "没网")
                     )
                 }.padding(.vertical, 2).accessibilityElement(children: .combine).accessibilityIdentifier("voice.status")
+            }
+            Section {
+                triggerRow(.hold, "按住说话（微信式）", "按住语音键直接录，松手结束；支持左滑取消、右滑转文字，轻点切全宽大栏")
+                triggerRow(.tap, "点击说话（听写式）", "点一下开始识别，再点一下结束；适合边想边说长需求")
+            } header: { EloSettingsSectionHeader("说话方式") }
+            Section {
+                Toggle(isOn: $settings.preferences.talkBar) {
+                    SettingsTitleSubtitle(
+                        title: "默认显示「按住 说话」大栏",
+                        subtitle: "打开聊天直接显示微信全宽语音条，可随时点左侧键盘切回文字输入"
+                    )
+                    .padding(.vertical, 2)
+                }
+                .tint(palette.switchOn)
+                .accessibilityIdentifier("voice.defaultTalkBar")
+            } header: { EloSettingsSectionHeader("默认输入形态") }
+            Section {
+                releaseRow(.draft, "放进输入框", "可以分几段说，看一眼再由你发送或回车")
+                releaseRow(.send, "直接发出", "Bot 里直接发送；终端里写进去并按回车")
+            } header: { EloSettingsSectionHeader("松手以后（Bot 和终端共用）") } footer: {
+                EloSettingsSectionFooter("按住时手指滑到左边取消；滑到右边「转文字」再松手，不管这里选哪个，都只放进输入框。")
             }
             Section {
                 modeRow(.auto, "自动（推荐）", "网络好用在线，更准；没网、没填密钥或在线没响应时换离线")
@@ -180,12 +202,6 @@ struct VoiceSettingsView: View {
                     row("热词和专业词", "我的词 \(p.myWords.count) 个" + (p.boostingTableID?.isEmpty == false ? " · 热词表" : ""), warn: false)
                 }.accessibilityIdentifier("voice.hotwords")
             }
-            Section {
-                releaseRow(.draft, "放进输入框", "可以分几段说，看一眼再由你发送或回车")
-                releaseRow(.send, "直接发出", "Bot 里直接发送；终端里写进去并按回车")
-            } header: { EloSettingsSectionHeader("松手以后（Bot 和终端共用）") } footer: {
-                EloSettingsSectionFooter("按住时手指滑到左边取消；滑到右边「转文字」再松手，不管这里选哪个，都只放进输入框。")
-            }
         }.listRowBackground(palette.settingsCard) }
         .eloSettingsListChrome()
         .navigationTitle("语音输入").navigationBarTitleDisplayMode(.inline)
@@ -200,6 +216,12 @@ struct VoiceSettingsView: View {
             settings.preferences.mode = mode
         }.accessibilityIdentifier("voice.mode.\(mode.rawValue)")
             .accessibilityAddTraits(settings.preferences.mode == mode ? [.isSelected] : [])
+    }
+    private func triggerRow(_ style: VoiceTriggerStyle, _ title: String, _ detail: String) -> some View {
+        SettingsChoiceRow(title: title, subtitle: detail, selected: settings.preferences.triggerStyle == style) {
+            settings.preferences.triggerStyle = style
+        }.accessibilityIdentifier("voice.trigger.\(style.rawValue)")
+            .accessibilityAddTraits(settings.preferences.triggerStyle == style ? [.isSelected] : [])
     }
     private func releaseRow(_ release: VoiceRelease, _ title: String, _ detail: String) -> some View {
         SettingsChoiceRow(title: title, subtitle: detail, selected: settings.preferences.afterRelease == release) {

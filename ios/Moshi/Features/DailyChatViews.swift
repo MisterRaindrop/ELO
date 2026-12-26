@@ -638,6 +638,9 @@ struct DailyChatConversationView: View {
                 )
             }
         }
+        .onChange(of: VoiceSettings.shared.preferences.talkBar) { _, newValue in
+            if talkBar != newValue { talkBar = newValue }
+        }
     }
 
     private func composerTalkBar(text: Binding<String>) -> some View {
@@ -663,20 +666,35 @@ struct DailyChatConversationView: View {
                     Image(systemName: "keyboard")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(palette.ink)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 38, height: 38)
                         .background(palette.fill, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("切换到键盘")
                 HoldToTalkButton(
                     background: palette.dark ? palette.fill : palette.card,
                     foreground: palette.ink,
-                    height: 38,
+                    height: 40,
                     title: text.wrappedValue.isEmpty ? "按住 说话" : "按住 接着说",
                     canEdit: true,
                     releaseTitle: voiceReleaseTitle,
                     context: { voiceContext },
                     finished: voiceFinished
                 )
+                if canSend && (!text.wrappedValue.isEmpty || !images.isEmpty) {
+                    Button {
+                        Haptics.tap()
+                        Task { await send() }
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(palette.invertedFg)
+                            .frame(width: 38, height: 38)
+                            .background(palette.invertedBg, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("发送")
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -711,9 +729,20 @@ struct DailyChatConversationView: View {
             selectedModelID: modelSelection,
             effort: effortSelection,
             permissionLabel: permissionLabel,
+            hasAttachments: !images.isEmpty,
             canSend: canSend,
             isSendingOrRunning: running || acting,
             onStop: stopAction,
+            voice: MinimalCapsuleVoiceConfig(
+                canEdit: true,
+                releaseTitle: { voiceReleaseTitle },
+                context: { voiceContext },
+                onFinished: voiceFinished,
+                onSwitchToTalkBar: {
+                    talkBar = true
+                    VoiceSettings.shared.preferences.talkBar = true
+                }
+            ),
             callbacks: callbacks,
             onSend: { Task { await send() } }
         )

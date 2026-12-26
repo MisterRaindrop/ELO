@@ -17,6 +17,12 @@ public enum VoiceMode: String, Codable, CaseIterable, Identifiable, Sendable {
 /// What letting go of the talk button does, in Bot chats and the terminal alike.
 public enum VoiceRelease: String, Codable, Sendable { case send, draft }
 
+/// How the capsule voice button triggers recording: WeChat-style hold-to-talk (default) or tap-to-toggle dictation.
+public enum VoiceTriggerStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case hold, tap
+    public var id: String { rawValue }
+}
+
 /// Voice settings kept on this iPhone. The Volcano API key is not here; it lives in the Keychain.
 public struct VoicePreferences: Codable, Equatable, Sendable {
     public var mode: VoiceMode = .auto
@@ -27,6 +33,8 @@ public struct VoicePreferences: Codable, Equatable, Sendable {
     public var arabicNumbers = true
     /// Named apart from the first version's `release` (which defaulted to sending), so that stored choice is dropped.
     public var afterRelease: VoiceRelease = .draft
+    /// How the capsule voice button starts/stops recording.
+    public var triggerStyle: VoiceTriggerStyle = .hold
     public var myWords: [String] = []
     public var autoNames = true
     public var autoRecent = true
@@ -53,6 +61,7 @@ public struct VoicePreferences: Codable, Equatable, Sendable {
         punctuation = try c.decodeIfPresent(Bool.self, forKey: .punctuation) ?? d.punctuation
         arabicNumbers = try c.decodeIfPresent(Bool.self, forKey: .arabicNumbers) ?? d.arabicNumbers
         afterRelease = try c.decodeIfPresent(VoiceRelease.self, forKey: .afterRelease) ?? d.afterRelease
+        triggerStyle = try c.decodeIfPresent(VoiceTriggerStyle.self, forKey: .triggerStyle) ?? d.triggerStyle
         myWords = try c.decodeIfPresent([String].self, forKey: .myWords) ?? d.myWords
         autoNames = try c.decodeIfPresent(Bool.self, forKey: .autoNames) ?? d.autoNames
         autoRecent = try c.decodeIfPresent(Bool.self, forKey: .autoRecent) ?? d.autoRecent

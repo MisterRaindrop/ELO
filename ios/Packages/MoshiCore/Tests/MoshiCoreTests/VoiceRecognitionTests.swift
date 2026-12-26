@@ -115,7 +115,20 @@ import Testing
         // The first version stored `release: send` as its default; letting go now fills the input box.
         let p = try JSONDecoder().decode(VoicePreferences.self, from: Data(#"{"mode":"offline","release":"send"}"#.utf8))
         #expect(p.mode == .offline && p.twoPass && p.afterRelease == .draft)
+        #expect(p.triggerStyle == .hold && !p.talkBar)
         #expect(p.resourceID == "volc.seedasr.sauc.duration")
+    }
+
+    @Test func triggerStyleAndTalkBarRoundTrip() throws {
+        var p = VoicePreferences()
+        p.triggerStyle = .tap
+        p.talkBar = true
+        p.afterRelease = .send
+        let encoded = try JSONEncoder().encode(p)
+        let decoded = try JSONDecoder().decode(VoicePreferences.self, from: encoded)
+        #expect(decoded.triggerStyle == .tap)
+        #expect(decoded.talkBar == true)
+        #expect(decoded.afterRelease == .send)
     }
 }
 

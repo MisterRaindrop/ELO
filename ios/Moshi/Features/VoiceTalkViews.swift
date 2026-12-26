@@ -123,6 +123,193 @@ struct HoldToTalkCircleButton: View {
     }
 }
 
+/// Circular voice trigger button tailored for `MinimalCapsuleComposer` (Scheme A).
+/// - In `.hold` (WeChat) mode: holding >= 160ms opens the full-screen `VoiceOverlay` (slide left to cancel,
+///   slide right for text-only, release per settings); a quick tap switches to the full-width "按住 说话" bar.
+/// - In `.tap` (dictation) mode: tapping toggles live inline dictation without blocking the screen.
+struct CapsuleVoiceCircleButton: View {
+    var background: Color
+    var foreground: Color = .white
+    var recordingBackground: Color = .red
+    var size: CGFloat = 32
+    var canEdit: Bool = true
+    var releaseTitle: () -> String
+    let context: () -> VoiceContext
+    let finished: (String, VoiceZone) -> Void
+    var onQuickTap: (() -> Void)? = nil
+    @Binding var isTapRecording: Bool
+
+    @GestureState private var pressed = false
+    @State private var touchDown = false
+    @State private var started = false
+    @State private var holdDelayTask: Task<Void, Never>?
+
+    private var triggerStyle: VoiceTriggerStyle {
+        VoiceSettings.shared.preferences.triggerStyle
+    }
+
+    var body: some View {
+        Group {
+            if triggerStyle == .tap || isTapRecording {
+                tapButton
+            } else {
+                holdButton
+            }
+        }
+        .onChange(of: VoiceInput.shared.phase) { _, phase in
+            if phase == .idle && isTapRecording {
+                isTapRecording = false
+            }
+        }
+        .onDisappear {
+            holdDelayTask?.cancel()
+            holdDelayTask = nil
+            if started {
+                started = false
+                touchDown = false
+                finish(.cancel)
+            } else if isTapRecording {
+                isTapRecording = false
+                Task { @MainActor in
+                    _ = await VoiceInput.shared.release(as: .cancel)
+                }
+            }
+        }
+    }
+
+    private var tapButton: some View {
+        Button {
+            Haptics.tap()
+            if isTapRecording {
+                Task { @MainActor in
+                    let text = await VoiceInput.shared.release(as: .send)
+                    isTapRecording = false
+                    if let text { finished(text, .send) }
+                }
+            } else {
+                isTapRecording = true
+                VoiceInput.shared.begin(
+                    context: context(),
+                    canEdit: canEdit,
+                    releaseTitle: releaseTitle(),
+                    interactionMode: .tap
+                )
+            }
+        } label: {
+            Image(systemName: isTapRecording ? "stop.fill" : "mic.fill")
+                .font(.system(size: isTapRecording ? 11 : 14, weight: .semibold))
+                .foregroundStyle(isTapRecording ? Color.white : foreground)
+                .frame(width: size, height: size)
+                .background(isTapRecording ? recordingBackground : background, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isTapRecording ? "结束语音输入" : "点击语音输入")
+        .accessibilityHint(isTapRecording ? "再次点击结束识别" : "点一下开始说话，再点一下结束")
+        .accessibilityIdentifier("composer.voice")
+    }
+
+    private var holdButton: some View {
+        Image(systemName: "waveform")
+            .font(.system(size: 14, weight: .bold))
+            .foregroundStyle(foreground)
+            .frame(width: size, height: size)
+            .background(pressed ? background.opacity(0.78) : background, in: Circle())
+            .scaleEffect(pressed ? 0.92 : 1)
+            .animation(.easeOut(duration: 0.12), value: pressed)
+            .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .updating($pressed) { _, state, _ in state = true }
+                    .onChanged { value in
+                        let voice = VoiceInput.shared
+                        if !touchDown {
+                            touchDown = true
+                            if onQuickTap != nil {
+                                holdDelayTask?.cancel()
+                                holdDelayTask = Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(160))
+                                    guard !Task.isCancelled, touchDown, !started else { return }
+                                    gestureLog.debug("capsule circle hold began")
+                                    started = true
+                                    voice.begin(
+                                        context: context(),
+                                        canEdit: canEdit,
+                                        releaseTitle: releaseTitle(),
+                                        interactionMode: .hold
+                                    )
+                                }
+                            } else {
+                                gestureLog.debug("capsule circle hold began immediate")
+                                started = true
+                                voice.begin(
+                                    context: context(),
+                                    canEdit: canEdit,
+                                    releaseTitle: releaseTitle(),
+                                    interactionMode: .hold
+                                )
+                            }
+                        }
+                        if started {
+                            let screen = HoldToTalkButton.screenSize
+                            let zone = VoiceZone.at(
+                                x: value.location.x,
+                                y: value.location.y,
+                                width: screen.width,
+                                height: screen.height,
+                                canEdit: canEdit
+                            )
+                            if zone != voice.zone {
+                                voice.zone = zone
+                                UISelectionFeedbackGenerator().selectionChanged()
+                            }
+                        }
+                    }
+                    .onEnded { value in
+                        holdDelayTask?.cancel()
+                        holdDelayTask = nil
+                        let wasStarted = started
+                        started = false
+                        touchDown = false
+                        if wasStarted {
+                            gestureLog.debug("capsule circle hold ended zone=\(String(describing: VoiceInput.shared.zone), privacy: .public) y=\(Int(value.location.y))")
+                            finish(VoiceInput.shared.zone)
+                        } else if let onQuickTap {
+                            Haptics.tap()
+                            onQuickTap()
+                        }
+                    }
+            )
+            .onChange(of: pressed) { _, down in
+                if !down {
+                    holdDelayTask?.cancel()
+                    holdDelayTask = nil
+                    if started {
+                        gestureLog.info("capsule circle hold taken away")
+                        started = false
+                        touchDown = false
+                        finish(.cancel)
+                    } else {
+                        touchDown = false
+                    }
+                }
+            }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("按住说话")
+            .accessibilityHint(onQuickTap == nil
+                ? "按住直接语音输入；手指滑到左边取消，滑到右边只转成文字放进输入框"
+                : "按住直接语音输入；轻点切换到全宽按住说话大栏")
+            .accessibilityIdentifier("composer.voice")
+    }
+
+    private func finish(_ zone: VoiceZone) {
+        Task { @MainActor in
+            let text = await VoiceInput.shared.release(as: zone)
+            if let text { finished(text, zone) }
+        }
+    }
+}
+
 /// "按住 说话": hold to talk; let go as the settings say, slide left to cancel, slide right for text only.
 struct HoldToTalkButton: View {
     var background: Color
@@ -247,7 +434,7 @@ struct VoiceOverlay: View {
     var body: some View {
         let voice = VoiceInput.shared
         ZStack {
-            if voice.active {
+            if voice.active && voice.interactionMode == .hold {
                 talking(voice).transition(.opacity)
             }
             if let message = errorShown {
