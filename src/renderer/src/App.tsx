@@ -159,7 +159,15 @@ import { StructuredChatFeeds, useStructuredChats } from "./chat/structured-chats
 import type { ChatImage, StructuredChatRuntimeSettings, StructuredChatRuntimeSettingsResponse, StructuredChatSummary } from "../../shared/structured-chat";
 import { shellEscapePath } from "./terminal/terminal-paste";
 import { resolveTerminalFontFamily, resolveTerminalTheme } from "./terminal/terminal-appearance";
-import { createNewSessionDraftStore, hasNewSessionDraft } from "./session/new-session-draft";
+import {
+  createNewSessionDraftStore,
+  findRemovedWorktreeMatch,
+  findWorktreeRepo,
+  forgetRecentDirectories,
+  hasNewSessionDraft,
+  reconcileDeletedWorktreesInComposer,
+  type DeletedWorktreeEntry,
+} from "./session/new-session-draft";
 import { buildSessionDisplayNameMap, nextDaemonTerminalName, nextShellDisplayName, sessionDisplayName } from "./session/labels";
 import { useSessionTitles } from "./session/use-session-titles";
 import { layoutWithout, leafIds, mergeLoadedLayouts, moveSessionToPane, neighbor, splitLeaf, tabHandover, type PaneDirection } from "./terminal/split-layout";
@@ -377,6 +385,8 @@ const AppWorkspace = memo(function AppWorkspace({
   const [terminalFocusRequest, setTerminalFocusRequest] = useState(0);
   const terminalFocusSequence = useRef(0);
   const [openedSessions, setOpenedSessions] = useState<SessionRecord[]>([]);
+  const openedSessionsRef = useRef(openedSessions);
+  openedSessionsRef.current = openedSessions;
   // Terminal tabs the user closed: their terminals stay connected (and are parked like any hidden
   // one); the tab comes back when the session is opened again.
   const [closedTabs, setClosedTabs] = useState<ReadonlySet<string>>(() => new Set());
@@ -490,6 +500,8 @@ const AppWorkspace = memo(function AppWorkspace({
   const [systemPrefersDark, setSystemPrefersDark] = useState(initialSystemPrefersDark);
   // The new-session page, shown in the main area while set (openNewSession).
   const [newSessionContext, setNewSessionContext] = useState<NewSessionContext>();
+  const newSessionContextRef = useRef(newSessionContext);
+  newSessionContextRef.current = newSessionContext;
   const [newSessionDraft] = useState(() => createNewSessionDraftStore(true));
   const newSessionDraftMounted = useRef(false);
   useEffect(() => {
@@ -2537,6 +2549,89 @@ const AppWorkspace = memo(function AppWorkspace({
     setSelectedSessionId((current) => current === session.id ? undefined : current);
   }, [activityTracker, closeSessionTerminal, commitWorkbench, detachPane]);
 
+  /** Closes stale tabs/sessions and reconciles Home/New-Session target after worktrees are deleted. */
+  const handleWorktreesDeleted = useCallback((rawRemoved: readonly DeletedWorktreeEntry[]): void => {
+    if (!rawRemoved.length) return;
+    const removed = rawRemoved.map((entry) => {
+      if (entry.repo) return entry;
+      const repo = findWorktreeRepo(sharedWorktreeState.overviews[entry.hostId], entry.path);
+      return repo ? { ...entry, repo } : entry;
+    });
+
+    forgetRecentDirectories(removed);
+
+    const endedSessionIds = new Set(removed.flatMap((entry) => entry.endedSessions ?? []));
+    const currentSelectedId = selectedSessionIdRef.current;
+    let activeViewRemovedEntry: DeletedWorktreeEntry | undefined;
+    const matchedSessions: SessionRecord[] = [];
+    for (const session of openedSessionsRef.current) {
+      const ownDir = sessionDirectory(session, terminalNotesRef.current, foundDirectoriesRef.current);
+      const matchedEntry = findRemovedWorktreeMatch(removed, session.hostId, ownDir)
+        ?? (endedSessionIds.has(session.id) ? removed.find((entry) => entry.endedSessions?.includes(session.id)) : undefined);
+      if (!matchedEntry) continue;
+      matchedSessions.push(session);
+      if (session.id === currentSelectedId) activeViewRemovedEntry = matchedEntry;
+    }
+    const discardedSessionIds = new Set(matchedSessions.map((session) => session.id));
+    for (const session of matchedSessions) {
+      forgetChatDraft(terminalDraftKey(session.hostId, session.id));
+      discardGoneSession(session);
+    }
+
+    const currentActiveChatId = activeChatIdRef.current;
+    const openChatIds = new Set(chatTabsRef.current);
+    if (currentActiveChatId) openChatIds.add(currentActiveChatId);
+    const closedChatIds = new Set<string>();
+    for (const chatId of openChatIds) {
+      const chat = structuredChatsRef.current.find((candidate) => candidate.id === chatId);
+      if (!chat) continue;
+      const matchedEntry = findRemovedWorktreeMatch(removed, chat.hostId, chat.cwd);
+      if (!matchedEntry) continue;
+      closedChatIds.add(chatId);
+      if (chatId === currentActiveChatId) activeViewRemovedEntry = matchedEntry;
+      if (chatTabsRef.current.includes(chatId)) closeChatTab(chatId);
+      else if (activeChatIdRef.current === chatId) {
+        activeChatIdRef.current = undefined;
+        setActiveChatId(undefined);
+      }
+    }
+
+    const draft = newSessionDraft.getSnapshot();
+    const reconciled = reconcileDeletedWorktreesInComposer({
+      removed,
+      draft,
+      newSessionContext: newSessionContextRef.current,
+      activeViewRemovedEntry,
+    });
+    if (reconciled.draftPatch) newSessionDraft.update(reconciled.draftPatch);
+    if (reconciled.clearParentWorktreeRef && newSessionParentWorktreeRef.current) {
+      newSessionParentWorktreeRef.current = undefined;
+    }
+    if (reconciled.contextChanged) {
+      newSessionContextRef.current = reconciled.nextNewSessionContext;
+      setNewSessionContext(reconciled.nextNewSessionContext);
+    }
+    const route = workspaceRouteRef.current;
+    if (route.mode === "new-session" && reconciled.contextChanged) {
+      const nextRoute: WorkspaceRoute = {
+        ...route,
+        ...(reconciled.nextNewSessionContext ? { newSessionContext: reconciled.nextNewSessionContext } : {}),
+      };
+      workspaceRouteRef.current = nextRoute;
+      window.history.replaceState(workspaceHistoryState(nextRoute), "");
+    } else if (route.mode === "terminal") {
+      const staleRouteSession = Boolean(route.sessionId && discardedSessionIds.has(route.sessionId));
+      const staleRouteChat = Boolean(route.chatId && closedChatIds.has(route.chatId));
+      if (staleRouteSession || staleRouteChat) {
+        const nextRoute: WorkspaceRoute = activeChatIdRef.current
+          ? { mode: "terminal", chatId: activeChatIdRef.current }
+          : { mode: "terminal" };
+        workspaceRouteRef.current = nextRoute;
+        window.history.replaceState(workspaceHistoryState(nextRoute), "");
+      }
+    }
+  }, [closeChatTab, discardGoneSession, newSessionDraft, sharedWorktreeState.overviews]);
+
   const deleteHost = useCallback(
     async (host: HostRecord): Promise<void> => {
       const confirmed = window.confirm(
@@ -4180,6 +4275,12 @@ const AppWorkspace = memo(function AppWorkspace({
           onAddLocalFolder={() => void addLocalFolderToWorkspace()}
           onAddHost={openAddHost}
           onCleanupWorktrees={(scope) => setWorktreeCleanup({ scope })}
+          onWorktreeDeleted={(target, result) => handleWorktreesDeleted([{
+            hostId: target.hostId,
+            path: target.path,
+            repo: target.repo,
+            ...(result?.endedSessions ? { endedSessions: result.endedSessions } : {}),
+          }])}
           worktrees={sidebarWorktrees}
           worktreeDrivenMode={displaySettings.worktreeDrivenMode}
           onSleepWorktrees={sleepWorktrees}
@@ -4821,6 +4922,12 @@ const AppWorkspace = memo(function AppWorkspace({
             unreadCompletedSessionIds={unreadCompletedSessionIds}
             worktreeInvoke={sidebarWorktrees.invoke}
             onRefreshWorktrees={sharedWorktreeState.refresh}
+            onWorktreeDeleted={(target, result) => handleWorktreesDeleted([{
+              hostId: target.hostId,
+              path: target.path,
+              repo: target.repo,
+              ...(result?.endedSessions ? { endedSessions: result.endedSessions } : {}),
+            }])}
             onProjectsChange={changeSidebarProjects}
             onUpdateProjects={changeSidebarProjects}
             onOpenSession={selectSession}
@@ -4948,6 +5055,7 @@ const AppWorkspace = memo(function AppWorkspace({
         sidebarProjectsRef={sidebarProjectsRef}
         changeSidebarProjects={changeSidebarProjects}
         refreshWorktrees={sharedWorktreeState.refresh}
+        onWorktreesDeleted={handleWorktreesDeleted}
         sessionDeleteRequest={sessionDeleteRequest}
         setSessionDeleteRequest={setSessionDeleteRequest}
         closePaneRequest={closePaneRequest}

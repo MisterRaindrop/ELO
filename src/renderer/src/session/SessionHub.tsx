@@ -188,6 +188,8 @@ export interface SessionHubProps {
   onAddHost?(): void;
   /** 清理 worktree…: worktree cleanup, narrowed to a machine. */
   onCleanupWorktrees?(context: { hostId: string; directory?: string }): void;
+  /** Called after a worktree is deleted from the sidebar so the app can close stale tabs and reconcile composer state. */
+  onWorktreeDeleted?(target: WorktreeDeleteTarget, result?: WorktreeCleanupRemoveResult): void;
   /** 搜索: the command palette. */
   onSearch(): void;
   onOpenSettings(page?: string): void;
@@ -622,6 +624,7 @@ export function SessionHub({
   onAddLocalFolder,
   onAddHost,
   onCleanupWorktrees,
+  onWorktreeDeleted,
   onSearch,
   searchActive,
   onOpenSearch,
@@ -1376,9 +1379,10 @@ export function SessionHub({
   };
 
   /** A deleted worktree: read its host again, and forget it where the sidebar kept it. */
-  const worktreeDeleted = (target: WorktreeDeleteTarget): void => {
+  const worktreeDeleted = (target: WorktreeDeleteTarget, result?: WorktreeCleanupRemoveResult): void => {
     worktreeState.refresh(target.hostId);
     commitProjects((current) => cleanDeletedWorktreeState(current, target.hostId, target.path));
+    onWorktreeDeleted?.(target, result);
   };
 
   const deletingWorktrees = useRef(new Set<string>());
@@ -1390,7 +1394,7 @@ export function SessionHub({
     deletingWorktrees.current.add(key);
     void deleteCleanWorktree(worktreeTools.invoke, target, language, sessionCwds).then((result) => {
       if (!result) { open(); return; }
-      worktreeDeleted(target);
+      worktreeDeleted(target, result);
       if (result.branch?.outcome === "kept") setWorktreeDialog({ kind: "delete", target, initialResult: result });
     }).finally(() => deletingWorktrees.current.delete(key));
   };
@@ -2252,7 +2256,7 @@ export function SessionHub({
           sessionCwds={sessionCwds}
           invoke={worktreeTools.invoke}
           onClose={() => setWorktreeDialog(undefined)}
-          onDeleted={() => worktreeDeleted(worktreeDialog.target)}
+          onDeleted={(result) => worktreeDeleted(worktreeDialog.target, result)}
         />
       ) : worktreeDialog.kind === "settings" && worktreeTools ? (
         <WorktreeSettingsDialog
