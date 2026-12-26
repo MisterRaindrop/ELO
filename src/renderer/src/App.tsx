@@ -311,6 +311,15 @@ const AppWorkspace = memo(function AppWorkspace({
 }: AppWorkspaceProps): React.JSX.Element {
   const [surfacePanels, setSurfacePanels] = useState<Record<string, { open: boolean; intent: SurfaceOpenIntent | null }>>({});
   const [surfaceDockMode, setSurfaceDockMode] = useState<SurfaceDockMode>(readSurfaceDockMode);
+  const [surfaceOutwardState, setSurfaceOutwardState] = useState<{ expanded: boolean; panelWidth: number }>({
+    expanded: false,
+    panelWidth: 560,
+  });
+  const handleSurfaceOutwardStateChange = useCallback((next: { expanded: boolean; panelWidth: number }): void => {
+    setSurfaceOutwardState((current) =>
+      current.expanded === next.expanded && current.panelWidth === next.panelWidth ? current : next,
+    );
+  }, []);
   const handleSurfaceDockModeChange = useCallback((next: SurfaceDockMode): void => {
     setSurfaceDockMode(next);
     saveSurfaceDockMode(next);
@@ -3400,7 +3409,32 @@ const AppWorkspace = memo(function AppWorkspace({
     }
   }, [invoke, language, openStructuredChat, selectSession, structuredChats.add]);
   const workbenchCovered = Boolean(composerShown || boardShown || activeChat || workspaceHidden);
-  const surfaceCovered = workbenchCovered && (!homeSurfaceOpen || workspaceHidden);
+  const surfaceCovered = Boolean((composerShown && !homeSurfaceOpen) || boardShown || workspaceHidden);
+  const rightSurfaceWindowExpanded = Boolean(
+    !workspaceHidden
+    && (!composerShown || homeSurfaceOpen)
+    && surfaceOutwardState.expanded,
+  );
+  const lastWindowExpandRef = useRef<{ expanded: boolean; panelWidth: number }>({
+    expanded: false,
+    panelWidth: 560,
+  });
+  useEffect(() => {
+    const prev = lastWindowExpandRef.current;
+    const panelWidth = surfaceOutwardState.panelWidth;
+    if (prev.expanded === rightSurfaceWindowExpanded && (!rightSurfaceWindowExpanded || prev.panelWidth === panelWidth)) {
+      return;
+    }
+    lastWindowExpandRef.current = { expanded: rightSurfaceWindowExpanded, panelWidth };
+    const invokeWindowAdjust = window.moshi?.invoke;
+    if (typeof invokeWindowAdjust !== "function") return;
+    void Promise.resolve(
+      invokeWindowAdjust(surfaceWorkbenchChannels.windowAdjust, {
+        expanded: rightSurfaceWindowExpanded,
+        panelWidth,
+      }),
+    ).catch(() => undefined);
+  }, [rightSurfaceWindowExpanded, surfaceOutwardState.panelWidth]);
 
   useEffect(() => {
     // A live update can arrive before the initial snapshot resolves.
@@ -4332,7 +4366,8 @@ const AppWorkspace = memo(function AppWorkspace({
         </div>
       ) : null}
 
-      <section className="workspace" hidden={workspaceHidden}>
+      <section className={`workspace workspace--dock-${surfaceDockMode}`} hidden={workspaceHidden}>
+        <div className="workspace__main">
         <WorkspaceTitlebar
           language={language}
           copy={t}
@@ -4366,7 +4401,7 @@ const AppWorkspace = memo(function AppWorkspace({
         />
 
         <div className={`workspace__content workspace__content--terminal${composerShown ? " workspace__content--new-session" : ""}${activeChat ? " workspace__content--chat" : ""}`}>
-          <div className={`workspace__workbench workspace__workbench--dock-${surfaceDockMode}`} aria-hidden={surfaceCovered || undefined} inert={surfaceCovered || undefined}>
+          <div className="workspace__workbench" aria-hidden={workbenchCovered || undefined} inert={workbenchCovered || undefined}>
             {/* Keep cached terminals mounted while there is no host to display. */}
             <div className="workspace__workbench-main" hidden={!activeWorkbenchHostId}>
             <WorkbenchShell
@@ -4559,88 +4594,6 @@ const AppWorkspace = memo(function AppWorkspace({
               }
             />
             </div>
-            {homeSurfaceOpen ? (
-              <div className="workspace__workbench-main workspace__content--new-session" style={{ isolation: "isolate" }}>
-                {composer}
-              </div>
-            ) : null}
-            <WorkspaceRightSurface
-              scopeKey={panelScopeKey}
-              retainedScopeKeys={retainedSurfaceScopes}
-              visible={!surfaceCovered && !displaySettingsOpen && !skinStudioOpen && !hostDialogOpen && !handToBot && !closePaneRequest && !worktreeCleanup}
-              open={surfacePanelOpen}
-              onOpenChange={setSurfacePanelOpen}
-              dockMode={surfaceDockMode}
-              onDockModeChange={handleSurfaceDockModeChange}
-              hostId={surfaceTargetHostId}
-              hostName={surfaceTargetHost?.displayName}
-              targetSessionName={targetSessionName}
-              gitLabLogSource={!botSurfaceTarget && activeWorkbenchSession && activeWorkbenchSession.hostId === surfaceTargetHostId && popoutSessionDirectory?.startsWith("/") ? {
-                hostId: activeWorkbenchSession.hostId, sessionId: activeWorkbenchSession.id,
-                sessionName: targetSessionName || activeWorkbenchSession.id, directory: popoutSessionDirectory,
-              } : undefined}
-              isLocalHost={surfaceTargetHostId === FLOATING_LOCAL_HOST_ID || Boolean(surfaceTargetHost && isLocalHost(surfaceTargetHost, window.moshi?.localUser))}
-              workspacePath={
-                botSurfaceTarget?.cwd ?? (activeWorkbenchSession ? (terminalNotes[activeWorkbenchSession.id]?.cwd ?? activeWorkbenchSession.cwd) : undefined)
-                ?? explorerStates[surfaceTargetHostId ?? ""]?.listing?.path
-                ?? activeWorkbench?.toolSidebar.explorerPath
-              }
-              language={language}
-              colorScheme={colorScheme}
-              intent={surfaceIntent}
-              explorerState={surfaceTargetHostId ? explorerStates[surfaceTargetHostId] : undefined}
-              gitState={surfaceTargetHostId ? gitStates[surfaceTargetHostId] : undefined}
-              onRefreshGit={handleSurfaceRefreshGit}
-              onSendToSession={handleSurfaceSendToSession}
-              onSendBrowserContext={handleSurfaceSendBrowserContext}
-              onBrowseDirectory={(path) => {
-                if (surfaceTargetHostId) void browseRemoteDirectory(surfaceTargetHostId, path);
-              }}
-              onReadRemoteDirectory={handleSurfaceReadRemoteDirectory}
-              onRefreshExplorer={() => {
-                if (!surfaceTargetHostId) return;
-                const path = explorerStates[surfaceTargetHostId]?.listing?.path
-                  ?? activeWorkbench?.toolSidebar.explorerPath;
-                void browseRemoteDirectory(surfaceTargetHostId, path);
-              }}
-              onOpenFileInWorkbench={(entry) => {
-                if (surfaceTargetHostId) openRemoteFile(surfaceTargetHostId, entry);
-              }}
-              onOpenFileAtLine={(path, line) => {
-                if (surfaceTargetHostId) openFileAtLine(surfaceTargetHostId, path, line);
-              }}
-              onUploadRemoteFiles={async (files, remoteDirectory) => {
-                if (!surfaceTargetHostId) return;
-                await uploadRemoteFiles(surfaceTargetHostId, files, remoteDirectory);
-              }}
-              onUploadRemoteEntries={(remoteDirectory) => surfaceTargetHostId
-                ? uploadRemoteEntries(surfaceTargetHostId, remoteDirectory)
-                : Promise.resolve({ status: "cancelled" })}
-              onDownloadRemoteFile={(entry) => surfaceTargetHostId
-                ? downloadRemoteFile(surfaceTargetHostId, entry)
-                : Promise.resolve({ status: "cancelled" })}
-              onDeleteRemoteEntry={async (entry) => {
-                if (!surfaceTargetHostId) return;
-                await deleteRemoteEntry(surfaceTargetHostId, entry);
-              }}
-              onPrepareRemoteFileDrag={(entry) => surfaceTargetHostId
-                ? prepareRemoteFileDrag(surfaceTargetHostId, entry)
-                : Promise.reject(new Error("No active Host"))}
-              onStartRemoteFileDrag={(token) => {
-                window.moshi.send(ipcChannels.remoteFileDragStart, { token });
-              }}
-              onOpenInExternalBrowser={(url) => {
-                void window.moshi.invoke(ipcChannels.externalOpen, { url }).catch(() => undefined);
-              }}
-              onOpenInVSCode={async (remotePath) => {
-                if (!surfaceTargetHostId) throw new Error("No active Host");
-                await invoke(ipcChannels.remoteVsCodeOpen, {
-                  hostId: surfaceTargetHostId,
-                  remotePath,
-                });
-              }}
-              onOpenSettingsPage={(page) => openSettings(page === "shortcuts" ? "codeEditor" : page)}
-            />
           </div>
           {/* Open structured chat tabs stay mounted and hidden when switching to terminals for instant 0ms switches. */}
           {(() => {
@@ -4697,8 +4650,87 @@ const AppWorkspace = memo(function AppWorkspace({
               );
             });
           })()}
-          {homeSurfaceOpen ? null : composer}
+          {composer}
         </div>
+        </div>
+        <WorkspaceRightSurface
+          scopeKey={panelScopeKey}
+          retainedScopeKeys={retainedSurfaceScopes}
+          visible={!surfaceCovered && !displaySettingsOpen && !skinStudioOpen && !hostDialogOpen && !handToBot && !closePaneRequest && !worktreeCleanup}
+          open={surfacePanelOpen}
+          onOpenChange={setSurfacePanelOpen}
+          dockMode={surfaceDockMode}
+          onDockModeChange={handleSurfaceDockModeChange}
+          onOutwardStateChange={handleSurfaceOutwardStateChange}
+          hostId={surfaceTargetHostId}
+          hostName={surfaceTargetHost?.displayName}
+          targetSessionName={targetSessionName}
+          gitLabLogSource={!botSurfaceTarget && activeWorkbenchSession && activeWorkbenchSession.hostId === surfaceTargetHostId && popoutSessionDirectory?.startsWith("/") ? {
+            hostId: activeWorkbenchSession.hostId, sessionId: activeWorkbenchSession.id,
+            sessionName: targetSessionName || activeWorkbenchSession.id, directory: popoutSessionDirectory,
+          } : undefined}
+          isLocalHost={surfaceTargetHostId === FLOATING_LOCAL_HOST_ID || Boolean(surfaceTargetHost && isLocalHost(surfaceTargetHost, window.moshi?.localUser))}
+          workspacePath={
+            botSurfaceTarget?.cwd ?? (activeWorkbenchSession ? (terminalNotes[activeWorkbenchSession.id]?.cwd ?? activeWorkbenchSession.cwd) : undefined)
+            ?? explorerStates[surfaceTargetHostId ?? ""]?.listing?.path
+            ?? activeWorkbench?.toolSidebar.explorerPath
+          }
+          language={language}
+          colorScheme={colorScheme}
+          intent={surfaceIntent}
+          explorerState={surfaceTargetHostId ? explorerStates[surfaceTargetHostId] : undefined}
+          gitState={surfaceTargetHostId ? gitStates[surfaceTargetHostId] : undefined}
+          onRefreshGit={handleSurfaceRefreshGit}
+          onSendToSession={handleSurfaceSendToSession}
+          onSendBrowserContext={handleSurfaceSendBrowserContext}
+          onBrowseDirectory={(path) => {
+            if (surfaceTargetHostId) void browseRemoteDirectory(surfaceTargetHostId, path);
+          }}
+          onReadRemoteDirectory={handleSurfaceReadRemoteDirectory}
+          onRefreshExplorer={() => {
+            if (!surfaceTargetHostId) return;
+            const path = explorerStates[surfaceTargetHostId]?.listing?.path
+              ?? activeWorkbench?.toolSidebar.explorerPath;
+            void browseRemoteDirectory(surfaceTargetHostId, path);
+          }}
+          onOpenFileInWorkbench={(entry) => {
+            if (surfaceTargetHostId) openRemoteFile(surfaceTargetHostId, entry);
+          }}
+          onOpenFileAtLine={(path, line) => {
+            if (surfaceTargetHostId) openFileAtLine(surfaceTargetHostId, path, line);
+          }}
+          onUploadRemoteFiles={async (files, remoteDirectory) => {
+            if (!surfaceTargetHostId) return;
+            await uploadRemoteFiles(surfaceTargetHostId, files, remoteDirectory);
+          }}
+          onUploadRemoteEntries={(remoteDirectory) => surfaceTargetHostId
+            ? uploadRemoteEntries(surfaceTargetHostId, remoteDirectory)
+            : Promise.resolve({ status: "cancelled" })}
+          onDownloadRemoteFile={(entry) => surfaceTargetHostId
+            ? downloadRemoteFile(surfaceTargetHostId, entry)
+            : Promise.resolve({ status: "cancelled" })}
+          onDeleteRemoteEntry={async (entry) => {
+            if (!surfaceTargetHostId) return;
+            await deleteRemoteEntry(surfaceTargetHostId, entry);
+          }}
+          onPrepareRemoteFileDrag={(entry) => surfaceTargetHostId
+            ? prepareRemoteFileDrag(surfaceTargetHostId, entry)
+            : Promise.reject(new Error("No active Host"))}
+          onStartRemoteFileDrag={(token) => {
+            window.moshi.send(ipcChannels.remoteFileDragStart, { token });
+          }}
+          onOpenInExternalBrowser={(url) => {
+            void window.moshi.invoke(ipcChannels.externalOpen, { url }).catch(() => undefined);
+          }}
+          onOpenInVSCode={async (remotePath) => {
+            if (!surfaceTargetHostId) throw new Error("No active Host");
+            await invoke(ipcChannels.remoteVsCodeOpen, {
+              hostId: surfaceTargetHostId,
+              remotePath,
+            });
+          }}
+          onOpenSettingsPage={(page) => openSettings(page === "shortcuts" ? "codeEditor" : page)}
+        />
       </section>
 
       {dailyChatRoute ? (

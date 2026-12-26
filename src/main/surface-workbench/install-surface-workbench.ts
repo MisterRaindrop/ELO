@@ -69,6 +69,8 @@ import {
   type SurfaceWebActionRequest,
   type SurfaceWebPopoutRequest,
   type SurfaceWebSyncItem,
+  type SurfaceWindowAdjustRequest,
+  type SurfaceWindowAdjustResult,
   type SurfaceWorkbenchEvent,
   type SurfaceWorkspaceWatchRequest,
 } from "../../shared/surface-workbench";
@@ -143,6 +145,7 @@ export function installSurfaceWorkbench(options: {
   spawner: RemoteProcessSpawner;
   secrets: InlineAiSecretStore;
   window(): BrowserWindow | null;
+  adjustSurfaceWindow?(request: SurfaceWindowAdjustRequest): SurfaceWindowAdjustResult;
   trustedSender(event: Electron.IpcMainInvokeEvent): boolean;
   trustedMainWindowSender?(event: Electron.IpcMainInvokeEvent): boolean;
   browserRuntime?: BrowserSessionRuntimeApi;
@@ -705,6 +708,15 @@ export function installSurfaceWorkbench(options: {
       if (main.isMinimized()) main.restore();
       main.focus();
     }
+  });
+
+  handle<SurfaceWindowAdjustRequest, SurfaceWindowAdjustResult>(ch.windowAdjust, (payload, event) => {
+    const trustedMain = options.trustedMainWindowSender ?? options.trustedSender;
+    if (!trustedMain(event)) throw new Error("Untrusted IPC sender");
+    if (!payload || typeof payload.expanded !== "boolean" || typeof payload.panelWidth !== "number" || !Number.isFinite(payload.panelWidth)) {
+      throw new Error("Invalid surface window adjust request");
+    }
+    return options.adjustSurfaceWindow?.(payload) ?? { expanded: payload.expanded, appliedDeltaWidth: 0 };
   });
 
   const detach = (): void => {

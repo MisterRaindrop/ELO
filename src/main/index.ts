@@ -768,6 +768,7 @@ app.whenReady().then(async () => {
       },
     },
     window: getMainWindow,
+    adjustSurfaceWindow: desktop.adjustSurfaceWindow,
     trustedSender: trustedIpcSender,
     initialProxySettings: toAppProxySettings(executionStore.settings()),
     resolveProxyEnv: resolveBaseProxyEnv,

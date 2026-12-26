@@ -68,6 +68,13 @@ export const PlusIcon = (props: IconProps): React.JSX.Element => <Icon {...props
 export const PlugIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0zM12 17v4" /></Icon>;
 export const HomeIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><path d="M4 11.5 12 5l8 6.5V19a1 1 0 0 1-1 1h-4.5v-5h-5v5H5a1 1 0 0 1-1-1z" /></Icon>;
 export const MoreIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><circle cx="6" cy="12" r="1.1" /><circle cx="12" cy="12" r="1.1" /><circle cx="18" cy="12" r="1.1" /></Icon>;
+export const MoreVerticalIcon = (props: IconProps): React.JSX.Element => (
+  <Icon {...props}>
+    <circle cx="12" cy="5.5" r="1.35" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="12" r="1.35" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="18.5" r="1.35" fill="currentColor" stroke="none" />
+  </Icon>
+);
 export const ChevronIcon = ({ open, ...props }: IconProps & { open?: boolean }): React.JSX.Element => <Icon {...props}><path d={open ? "m6 9 6 6 6-6" : "m9 6 6 6-6 6"} /></Icon>;
 export const GearIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></Icon>;
 export const HelpIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><circle cx="12" cy="12" r="8.5" /><path d="M9.6 9.5a2.5 2.5 0 0 1 4.8.9c0 1.7-2.4 2.1-2.4 3.6M12 17h.01" /></Icon>;
@@ -85,6 +92,28 @@ export const SplitIcon = (props: IconProps): React.JSX.Element => <Icon {...prop
 export const SplitDownIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M3.5 12h17" /></Icon>;
 export const PanelLeftIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M9 4.5v15" /></Icon>;
 export const PanelRightIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M15 4.5v15" /></Icon>;
+export const PanelRightFilledIcon = (props: IconProps): React.JSX.Element => (
+  <Icon {...props}>
+    <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+    <path d="M14.5 4.5H18a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-3.5z" fill="currentColor" stroke="none" />
+  </Icon>
+);
+export const CornersExpandIcon = (props: IconProps): React.JSX.Element => (
+  <Icon {...props}>
+    <path d="M4.5 9V6.5a2 2 0 0 1 2-2H9" />
+    <path d="M15 4.5h2.5a2 2 0 0 1 2 2V9" />
+    <path d="M19.5 15v2.5a2 2 0 0 1-2 2H15" />
+    <path d="M9 19.5H6.5a2 2 0 0 1-2-2V15" />
+  </Icon>
+);
+export const CornersRestoreIcon = (props: IconProps): React.JSX.Element => (
+  <Icon {...props}>
+    <path d="M9 4.5V7a2 2 0 0 1-2 2H4.5" />
+    <path d="M19.5 9H17a2 2 0 0 1-2-2V4.5" />
+    <path d="M15 19.5V17a2 2 0 0 1 2-2h2.5" />
+    <path d="M4.5 15H7a2 2 0 0 1 2 2v2.5" />
+  </Icon>
+);
 export const CloseIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><path d="M6 6l12 12M18 6 6 18" /></Icon>;
 export const LinkIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1" /><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" /></Icon>;
 export const ChartIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" /></Icon>;
