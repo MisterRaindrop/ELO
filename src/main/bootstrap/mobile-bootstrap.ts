@@ -1,4 +1,4 @@
-import { app, dialog, type BrowserWindow } from "electron";
+import { app, BrowserWindow, dialog } from "electron";
 import { execFile } from "node:child_process";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
@@ -26,6 +26,7 @@ import type { MobileApprovals } from "../mobile/mobile-approvals";
 import { MobileBotSharing } from "../mobile/mobile-bot-sharing";
 import type { MobileBots } from "../mobile/mobile-bots";
 import { MobileDiscussions } from "../mobile/mobile-discussions";
+import { createElectronSelfInspector } from "../mobile/mobile-mac-window-cdp";
 import { MobileNotifications, ApplePush, apnsConfig, type MobileNotificationsOptions } from "../mobile/mobile-notifications";
 import { MobilePreview } from "../mobile/mobile-preview";
 import { MobileProjectBrowser } from "../mobile/mobile-project-browser";
@@ -498,6 +499,7 @@ interface MobileRuntimeDependencies {
   hostStore: HostStore;
   askpass: SshAskpassService;
   uplinkRouteResolver?: UplinkRouteResolver;
+  uplinkHostIdFor?(hostId: string): string | undefined;
   mobileNotifications: MobileNotifications;
   getSnapshot(): AppSnapshot;
   localUser: string | undefined;
@@ -512,7 +514,7 @@ interface MobileRuntimeDependencies {
 export function createMobileRuntime({
   dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalActivity, keychain, localCliHost,
   hostStore, askpass, mobileNotifications, getSnapshot, localUser, mobileVoiceLibrary, voiceService, fileTransfers,
-  checkpoints, resolveProject, subscribeEvents, uplinkRouteResolver,
+  checkpoints, resolveProject, subscribeEvents, uplinkRouteResolver, uplinkHostIdFor,
 }: MobileRuntimeDependencies): MobileRuntime {
   return new MobileRuntime({ dataDirectory, language: initialLanguage, commands: commandRegistry, terminal: mobileTerminal, terminalActivity, checkpoints, resolveProject, subscribeEvents,
     secrets: {
@@ -530,11 +532,15 @@ export function createMobileRuntime({
     simulators: new MobileSimulator(
       join(app.isPackaged ? process.resourcesPath : app.getAppPath() + "/build", "simulator-preview/mobile-simulator-helper.cjs"),
       join(app.isPackaged ? process.resourcesPath : app.getAppPath() + "/build", "simulator-preview/dist/native/serve-sim-native.node"),
-      () => getSnapshot().hosts.find((h) => isLocalHost(h.host, localUser))?.host.id),
+      () => getSnapshot().hosts.find((h) => isLocalHost(h.host, localUser))?.host.id,
+      undefined, undefined,
+      join(app.isPackaged ? process.resourcesPath : app.getAppPath() + "/build", "mac-window-capture/elo-window-capture"),
+      createElectronSelfInspector(() => BrowserWindow.getAllWindows()),
+    ),
     voiceLibrary: mobileVoiceLibrary,
     terminalDiscussion: (source, screen) => voiceService.createFromPhoneTerminal(source, screen),
     terminalDiscussionOnce: (source, connectionID, key, screen) => voiceService.createFromPhoneTerminalOnce(source, connectionID, key, screen),
-    snapshot: () => mobileSnapshot(getSnapshot(), (host) => isLocalHost(host, localUser)), files: {
+    snapshot: () => mobileSnapshot(getSnapshot(), (host) => isLocalHost(host, localUser), uplinkHostIdFor), files: {
     supportsFolders: true,
     upload: async (hostId, directory, localPath) => {
       const host = await hostStore.get(hostId); if (!host) throw new Error("主机不存在");

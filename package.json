@@ -39,7 +39,7 @@
     "build:local-daemon": "node ./scripts/build-local-rust-daemon.mjs",
     "build:rust-binaries": "node ./scripts/build-local-rust-binaries.mjs",
     "build:win-daemon": "node ./scripts/build-windows-rust-daemon.mjs",
-    "prepackage:mac": "node ./scripts/fix-node-pty-permissions.cjs && node ./scripts/check-node-pty-leaks.cjs && bash ./scripts/build-mobile-pairing-qr.sh && python3 scripts/prepare-simulator-preview.py --ensure",
+    "prepackage:mac": "node ./scripts/fix-node-pty-permissions.cjs && node ./scripts/check-node-pty-leaks.cjs && bash ./scripts/build-mobile-pairing-qr.sh && python3 scripts/prepare-simulator-preview.py --ensure && bash ./scripts/prepare-mac-window-capture.sh --ensure",
     "package:mac": "install-electron && npm run build && npm run build:remote-daemon -- --release && npm run build:rust-binaries && node scripts/prepare-local-voice-runtime.cjs && node scripts/remote-daemon/check-remote-daemon.mjs && electron-builder --mac dmg zip --arm64 --publish never -c.electronDist=node_modules/electron/dist -c.mac.identity=null -c.mac.notarize=false",
     "package:mac:signed": "bash ./scripts/release-mac.sh never",
     "package:linux": "npm run build && npm run build:rust-binaries && electron-builder --linux AppImage deb --publish never",
@@ -73,7 +73,8 @@
     "lint": "biome lint --diagnostic-level=error .",
     "format": "biome format --write .",
     "hooks:install": "git config core.hooksPath .githooks",
-    "prepare:simulator": "python3 scripts/prepare-simulator-preview.py"
+    "prepare:simulator": "python3 scripts/prepare-simulator-preview.py",
+    "prepare:mac-window": "bash ./scripts/prepare-mac-window-capture.sh"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.305",
@@ -203,6 +204,10 @@
         {
           "from": "build/simulator-preview",
           "to": "simulator-preview"
+        },
+        {
+          "from": "build/mac-window-capture",
+          "to": "mac-window-capture"
         },
         {
           "from": "build/runtime/uv",

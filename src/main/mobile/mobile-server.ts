@@ -645,6 +645,7 @@ export class MobileServer {
       ...(!limited && this.options.voiceLibrary ? ["mobile:voice-import"] : []),
       ...(!limited && this.options.previews ? ["mobile:preview"] : []),
       ...(!limited && this.options.simulators ? ["mobile:simulator-direct"] : []),
+      ...(!limited && this.options.simulators?.supportsMacWindows ? ["mobile:mac-window-direct"] : []),
       ...(this.options.relayFingerprint ? ["mobile:relay"] : []),
     ];
   }
@@ -1591,6 +1592,7 @@ export class MobileServer {
         const simulator = this.options.simulators;
         let result: unknown;
         if (req.url === "/v1/simulator/list") result = await simulator.list();
+        else if (req.url === "/v1/simulator/inspect") result = await simulator.inspect(device.id, body);
         else if (req.url === "/v1/simulator/open") result = await this.once(device, body, () =>
           simulator.open(device.id, body, transport === "relay" ? "relay" : "default"));
         else if (req.url === "/v1/simulator/keepalive") result = simulator.keepalive(device.id, body);
