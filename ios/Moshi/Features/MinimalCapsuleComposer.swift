@@ -1,4 +1,33 @@
+import MoshiCore
 import SwiftUI
+
+// MARK: - Composer Voice Config
+
+/// Inline voice input configuration for `MinimalCapsuleComposer`'s trailing primary button (Scheme A).
+/// Shown in place of the disabled send arrow when the draft and attachments are empty.
+@MainActor
+struct MinimalCapsuleVoiceConfig {
+    var canEdit: Bool = true
+    var releaseTitle: () -> String = { VoiceSettings.shared.preferences.afterRelease.title(terminal: false) }
+    var context: () -> VoiceContext
+    var onFinished: (String, VoiceZone) -> Void
+    /// Invoked on a quick tap in WeChat hold-to-talk mode (e.g. switch to the full-width "按住 说话" bar).
+    var onSwitchToTalkBar: (() -> Void)? = nil
+
+    init(
+        canEdit: Bool = true,
+        releaseTitle: @escaping () -> String = { VoiceSettings.shared.preferences.afterRelease.title(terminal: false) },
+        context: @escaping () -> VoiceContext,
+        onFinished: @escaping (String, VoiceZone) -> Void,
+        onSwitchToTalkBar: (() -> Void)? = nil
+    ) {
+        self.canEdit = canEdit
+        self.releaseTitle = releaseTitle
+        self.context = context
+        self.onFinished = onFinished
+        self.onSwitchToTalkBar = onSwitchToTalkBar
+    }
+}
 
 // MARK: - Composer Callbacks
 
@@ -49,9 +78,11 @@ struct MinimalCapsuleComposer: View {
     var permissionLabel: String? = nil
     var quotedLine: String? = nil
     var onClearQuote: (() -> Void)? = nil
+    var hasAttachments: Bool = false
     var canSend: Bool = true
     var isSendingOrRunning: Bool = false
     var onStop: (() -> Void)? = nil
+    var voice: MinimalCapsuleVoiceConfig? = nil
     var callbacks: MinimalCapsuleComposerCallbacks = .init()
     let onSend: () -> Void
 
@@ -60,6 +91,7 @@ struct MinimalCapsuleComposer: View {
     @State private var showPlusPopover = false
     @State private var showModelPopover = false
     @State private var pendingPlusAction: PendingPlusAction? = nil
+    @State private var isTapRecording = false
 
     init(
         text: Binding<String>,
@@ -71,9 +103,11 @@ struct MinimalCapsuleComposer: View {
         permissionLabel: String? = nil,
         quotedLine: String? = nil,
         onClearQuote: (() -> Void)? = nil,
+        hasAttachments: Bool = false,
         canSend: Bool = true,
         isSendingOrRunning: Bool = false,
         onStop: (() -> Void)? = nil,
+        voice: MinimalCapsuleVoiceConfig? = nil,
         callbacks: MinimalCapsuleComposerCallbacks = .init(),
         onSend: @escaping () -> Void
     ) {
@@ -86,9 +120,11 @@ struct MinimalCapsuleComposer: View {
         self.permissionLabel = permissionLabel
         self.quotedLine = quotedLine
         self.onClearQuote = onClearQuote
+        self.hasAttachments = hasAttachments
         self.canSend = canSend
         self.isSendingOrRunning = isSendingOrRunning
         self.onStop = onStop
+        self.voice = voice
         self.callbacks = callbacks
         self.onSend = onSend
     }
@@ -117,7 +153,11 @@ struct MinimalCapsuleComposer: View {
     }
 
     private var isSendEnabled: Bool {
-        canSend && hasText && !isSendingOrRunning
+        canSend && (hasText || hasAttachments) && !isSendingOrRunning
+    }
+
+    private var shouldShowVoiceButton: Bool {
+        voice != nil && !isSendingOrRunning && !hasText && !hasAttachments
     }
 
     private var trimmedQuote: String? {
@@ -142,6 +182,11 @@ struct MinimalCapsuleComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
+            if isTapRecording, let voiceConfig = voice {
+                liveDictationPill(voiceConfig)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             if let quote = trimmedQuote {
                 quotedLinePill(quote)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -150,6 +195,7 @@ struct MinimalCapsuleComposer: View {
             capsuleBar
         }
         .animation(.easeOut(duration: 0.16), value: trimmedQuote != nil)
+        .animation(.easeOut(duration: 0.16), value: isTapRecording)
         .task(id: pendingPlusAction) {
             guard let pending = pendingPlusAction else { return }
             try? await Task.sleep(for: .milliseconds(120))
@@ -157,6 +203,81 @@ struct MinimalCapsuleComposer: View {
             pendingPlusAction = nil
             invokePlusAction(pending)
         }
+    }
+
+    // MARK: Live Tap-to-Talk Dictation Pill
+
+    private func liveDictationPill(_ voiceConfig: MinimalCapsuleVoiceConfig) -> some View {
+        let liveVoice = VoiceInput.shared
+        let liveText = liveVoice.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let statusText: String = {
+            if liveVoice.phase == .finishing { return "识别中…" }
+            if !liveText.isEmpty { return liveText }
+            return liveVoice.phase == .starting ? "正在准备麦克风…" : "正在聆听… 点完成结束"
+        }()
+
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(palette.bad)
+                .frame(width: 7.5, height: 7.5)
+                .accessibilityHidden(true)
+
+            Text(statusText)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                Haptics.tap()
+                isTapRecording = false
+                Task { @MainActor in
+                    _ = await VoiceInput.shared.release(as: .cancel)
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("取消语音输入")
+            .accessibilityIdentifier("composer.voice.cancel")
+
+            Button {
+                Haptics.tap()
+                Task { @MainActor in
+                    let spoken = await VoiceInput.shared.release(as: .send)
+                    isTapRecording = false
+                    if let spoken { voiceConfig.onFinished(spoken, .send) }
+                }
+            } label: {
+                Text("完成")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.invertedFg)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
+                    .background(palette.invertedBg, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(liveVoice.phase == .finishing)
+            .accessibilityLabel("完成语音输入")
+            .accessibilityIdentifier("composer.voice.done")
+        }
+        .padding(.vertical, 6)
+        .padding(.leading, 11)
+        .padding(.trailing, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(palette.bad.opacity(palette.dark ? 0.16 : 0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(palette.bad.opacity(0.28), lineWidth: 0.75)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("composer.voice.dictationPill")
     }
 
     // MARK: Quoted Diff Pill
@@ -674,6 +795,22 @@ struct MinimalCapsuleComposer: View {
             .buttonStyle(CapsulePressButtonStyle())
             .accessibilityLabel("停止")
             .accessibilityIdentifier("composer.stop")
+        } else if let voiceConfig = voice, (isTapRecording || shouldShowVoiceButton) {
+            let voiceBackground = isClaudeSelected ? palette.claudeClay : palette.invertedBg
+            let voiceForeground = isClaudeSelected ? Color.white : palette.invertedFg
+            CapsuleVoiceCircleButton(
+                background: voiceBackground,
+                foreground: voiceForeground,
+                recordingBackground: palette.bad,
+                size: 32,
+                canEdit: voiceConfig.canEdit,
+                releaseTitle: voiceConfig.releaseTitle,
+                context: voiceConfig.context,
+                finished: voiceConfig.onFinished,
+                onQuickTap: voiceConfig.onSwitchToTalkBar,
+                isTapRecording: $isTapRecording
+            )
+            .animation(.easeInOut(duration: 0.18), value: isClaudeSelected)
         } else {
             // ONLY Claude uses signature terracotta (#D97757) with white arrow;
             // Codex, Gemini, Antigravity and others use monochrome inverted send button.
@@ -681,7 +818,7 @@ struct MinimalCapsuleComposer: View {
             let sendForeground = isClaudeSelected ? Color.white : palette.invertedFg
             let buttonOpacity: Double = {
                 if !canSend || isSendingOrRunning { return 0.45 }
-                return hasText ? 1.0 : 0.90
+                return (hasText || hasAttachments) ? 1.0 : 0.90
             }()
 
             Button {

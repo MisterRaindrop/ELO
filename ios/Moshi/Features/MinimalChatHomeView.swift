@@ -347,8 +347,16 @@ struct MinimalChatHomeView: View {
                 models: catalogOptions,
                 selectedModelID: selectedModelBinding,
                 effort: effortBinding,
+                hasAttachments: !pendingImages.isEmpty,
                 canSend: canSubmit,
                 isSendingOrRunning: isSubmitting,
+                voice: MinimalCapsuleVoiceConfig(
+                    canEdit: true,
+                    releaseTitle: { VoiceSettings.shared.preferences.afterRelease.title(terminal: false) },
+                    context: { voiceContext },
+                    onFinished: handleVoiceFinished,
+                    onSwitchToTalkBar: handleVoiceAction
+                ),
                 callbacks: composerCallbacks,
                 onSend: {
                     Task { await submitChat() }

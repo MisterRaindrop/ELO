@@ -1,0 +1,2302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ELO iOS · 终端聊天语音输入交互方案预览</title>
+<style>
+  :root {
+    --page-bg: #F3F4F6;
+    --page-card: #FFFFFF;
+    --page-border: rgba(0, 0, 0, 0.08);
+    --page-ink: #111113;
+    --page-sec: #6B6B73;
+
+    /* ELO Dual-World Tokens (Light) */
+    --bg: #FFFFFF;
+    --bg-soft: #F7F7F8;
+    --card: #FFFFFF;
+    --settings-bg: #F4F4F6;
+    --settings-card: #FFFFFF;
+    --fill: #EFEFF2;
+    --fill2: #E6E6EA;
+    --ink: #141416;
+    --sec: #6E6E76;
+    --muted: #A1A1A6;
+    --line: rgba(0, 0, 0, 0.08);
+    --line-strong: rgba(0, 0, 0, 0.16);
+    --inv-bg: #141416;
+    --inv-fg: #FFFFFF;
+    --claude: #D97757;
+    --ok: #16A34A;
+    --bad: #EF4444;
+    --run: #2563EB;
+    --wait: #D97706;
+    --popover: rgba(255, 255, 255, 0.94);
+    --capsule-shadow: 0 3px 12px rgba(0, 0, 0, 0.06);
+  }
+
+  [data-theme="dark"] {
+    --page-bg: #0B0B0E;
+    --page-card: #151519;
+    --page-border: rgba(255, 255, 255, 0.1);
+    --page-ink: #F4F4F6;
+    --page-sec: #9898A2;
+
+    /* ELO Dual-World Tokens (Dark) */
+    --bg: #0E0E11;
+    --bg-soft: #131317;
+    --card: #16161B;
+    --settings-bg: #0E0E11;
+    --settings-card: #16161B;
+    --fill: #202026;
+    --fill2: #282830;
+    --ink: #F4F4F6;
+    --sec: #9A9AA4;
+    --muted: #58585E;
+    --line: rgba(255, 255, 255, 0.095);
+    --line-strong: rgba(255, 255, 255, 0.22);
+    --inv-bg: #F4F4F5;
+    --inv-fg: #0A0A0C;
+    --claude: #D97757;
+    --ok: #22C55E;
+    --bad: #F87171;
+    --run: #60A5FA;
+    --wait: #F59E0B;
+    --popover: rgba(28, 28, 34, 0.95);
+    --capsule-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    background: var(--page-bg);
+    color: var(--page-ink);
+    line-height: 1.45;
+    transition: background 0.2s, color 0.2s;
+  }
+
+  /* Top sticky control header */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 60;
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    background: color-mix(in srgb, var(--page-card) 86%, transparent);
+    border-bottom: 1px solid var(--page-border);
+    padding: 12px 24px;
+  }
+
+  .topbar-inner {
+    max-width: 1220px;
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .brand-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .brand-title h1 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -0.2px;
+  }
+
+  .brand-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--fill);
+    color: var(--sec);
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .seg {
+    display: inline-flex;
+    background: var(--fill);
+    padding: 3px;
+    border-radius: 10px;
+    gap: 2px;
+  }
+
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--sec);
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 5px 11px;
+    border-radius: 7.5px;
+    cursor: pointer;
+    transition: all 0.16s ease;
+    font-family: inherit;
+  }
+
+  .seg button.active {
+    background: var(--page-card);
+    color: var(--page-ink);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  }
+
+  /* Main layout */
+  .container {
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 24px 24px 56px;
+  }
+
+  .hint-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    background: var(--page-card);
+    border: 1px solid var(--page-border);
+    border-radius: 14px;
+    padding: 12px 16px;
+    margin-bottom: 22px;
+    font-size: 13px;
+    color: var(--page-sec);
+  }
+
+  .hint-banner strong {
+    color: var(--page-ink);
+  }
+
+  .preset-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .chip-btn {
+    border: 1px solid var(--page-border);
+    background: var(--bg-soft);
+    color: var(--page-ink);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.15s;
+  }
+
+  .chip-btn:hover {
+    background: var(--fill);
+  }
+
+  .chip-btn.active {
+    background: var(--inv-bg);
+    color: var(--inv-fg);
+    border-color: transparent;
+  }
+
+  .playground-grid {
+    display: grid;
+    grid-template-columns: 422px minmax(340px, 1fr);
+    gap: 28px;
+    align-items: start;
+  }
+
+  @media (max-width: 920px) {
+    .playground-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  /* iPhone frame */
+  .phone-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .phone {
+    width: 390px;
+    height: 760px;
+    border-radius: 48px;
+    background: var(--bg);
+    border: 10px solid #1C1C1F;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.18), 0 2px 10px rgba(0, 0, 0, 0.08);
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    user-select: none;
+  }
+
+  [data-theme="dark"] .phone {
+    border-color: #2A2A30;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  }
+
+  .dynamic-island {
+    position: absolute;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 112px;
+    height: 30px;
+    background: #000;
+    border-radius: 18px;
+    z-index: 30;
+  }
+
+  .status-bar {
+    height: 50px;
+    padding: 14px 24px 0;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    flex-shrink: 0;
+  }
+
+  .nav-bar {
+    height: 46px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--line);
+    flex-shrink: 0;
+  }
+
+  .nav-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+  }
+
+  .nav-btn:hover {
+    background: var(--fill);
+  }
+
+  .nav-center {
+    text-align: center;
+  }
+
+  .nav-title {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.25px;
+    color: var(--ink);
+  }
+
+  .nav-sub {
+    font-size: 11px;
+    color: var(--sec);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+  }
+
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    display: inline-block;
+  }
+
+  .status-dot.running {
+    background: var(--run);
+    animation: pulse 1.2s infinite;
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.8); }
+  }
+
+  /* Chat feed */
+  .chat-feed {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 14px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    user-select: text;
+  }
+
+  .msg {
+    max-width: 86%;
+    font-size: 14px;
+    line-height: 1.5;
+    word-break: break-word;
+  }
+
+  .msg.user {
+    align-self: flex-end;
+    background: var(--fill);
+    color: var(--ink);
+    padding: 9px 13px;
+    border-radius: 18px 18px 5px 18px;
+  }
+
+  .msg.assistant {
+    align-self: flex-start;
+    color: var(--ink);
+    padding: 4px 2px;
+  }
+
+  .msg-meta {
+    font-size: 11px;
+    color: var(--sec);
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .tool-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--sec);
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    padding: 3px 8px;
+    border-radius: 8px;
+    margin-bottom: 6px;
+  }
+
+  /* Dictation banner when tap-to-talk is active */
+  .dictation-bar {
+    margin: 0 12px 6px;
+    padding: 8px 12px;
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--bad) 10%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--bad) 28%, transparent);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+
+  .rec-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--bad);
+    animation: pulse 0.9s infinite;
+    flex-shrink: 0;
+  }
+
+  /* Composer dock */
+  .composer-dock {
+    padding: 6px 10px 26px;
+    position: relative;
+    flex-shrink: 0;
+    background: linear-gradient(to top, var(--bg) 82%, transparent);
+  }
+
+  .home-indicator {
+    position: absolute;
+    bottom: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 132px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--ink);
+    opacity: 0.22;
+  }
+
+  /* Exact 46pt MinimalCapsuleComposer */
+  .capsule {
+    min-height: 46px;
+    border-radius: 23px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    box-shadow: var(--capsule-shadow);
+    padding: 6px 6px 6px 7px;
+    display: flex;
+    align-items: flex-end;
+    gap: 5px;
+    transition: border-color 0.15s;
+    position: relative;
+  }
+
+  .capsule.focused {
+    border-color: color-mix(in srgb, var(--muted) 75%, transparent);
+  }
+
+  .icon-circle-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: transform 0.12s, background 0.15s;
+    padding: 0;
+  }
+
+  .icon-circle-btn:active {
+    transform: scale(0.92);
+  }
+
+  .icon-circle-btn.open,
+  .icon-circle-btn:hover {
+    background: var(--fill);
+  }
+
+  .capsule-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 14.5px;
+    letter-spacing: -0.15px;
+    line-height: 20px;
+    padding: 6px 2px 6px 3px;
+    resize: none;
+    max-height: 88px;
+    overflow-y: auto;
+  }
+
+  .capsule-input::placeholder {
+    color: var(--muted);
+  }
+
+  /* Model pill */
+  .model-pill {
+    height: 28px;
+    margin-bottom: 2px;
+    border-radius: 999px;
+    border: none;
+    background: var(--bg-soft);
+    color: var(--sec);
+    padding: 0 8px 0 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4.5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    letter-spacing: -0.1px;
+    cursor: pointer;
+    flex-shrink: 0;
+    max-width: 122px;
+    transition: all 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    font-family: inherit;
+  }
+
+  .model-pill:hover,
+  .model-pill.open {
+    background: var(--fill);
+    color: var(--ink);
+  }
+
+  .model-pill .model-label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 92px;
+    transition: max-width 0.2s ease, opacity 0.16s ease, margin 0.2s ease;
+  }
+
+  /* Scheme B collapsed model pill when typing */
+  .model-pill.collapsed {
+    padding: 0;
+    width: 28px;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .model-pill.collapsed .model-label {
+    max-width: 0;
+    opacity: 0;
+  }
+
+  /* Inline mic in Scheme B when typing */
+  .inline-mic-btn {
+    width: 28px;
+    height: 28px;
+    margin-bottom: 2px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: var(--sec);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    padding: 0;
+    transition: all 0.16s ease;
+  }
+
+  .inline-mic-btn:hover {
+    background: var(--fill);
+    color: var(--ink);
+  }
+
+  .inline-mic-btn.recording {
+    background: color-mix(in srgb, var(--bad) 16%, transparent);
+    color: var(--bad);
+    animation: pulse 0.9s infinite;
+  }
+
+  /* Far-right primary circular button */
+  .primary-circle {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: none;
+    background: var(--inv-bg);
+    color: var(--inv-fg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: transform 0.12s, background 0.18s, opacity 0.15s;
+    padding: 0;
+    touch-action: none;
+  }
+
+  .primary-circle.claude {
+    background: var(--claude);
+    color: #FFFFFF;
+  }
+
+  .primary-circle.stop {
+    background: var(--bad);
+    color: #FFFFFF;
+  }
+
+  .primary-circle.disabled-legacy {
+    background: var(--muted);
+    color: #FFFFFF;
+    opacity: 0.72;
+    cursor: default;
+  }
+
+  .primary-circle.recording {
+    background: var(--bad);
+    color: #FFFFFF;
+    animation: pulse 0.9s infinite;
+  }
+
+  .primary-circle:active {
+    transform: scale(0.92);
+  }
+
+  /* Full-width WeChat Talk Bar */
+  .talkbar-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .draft-preview {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 8px 12px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+  }
+
+  .draft-preview-text {
+    font-size: 13.5px;
+    color: var(--ink);
+    line-height: 1.4;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .draft-preview-edit {
+    font-size: 11.5px;
+    color: var(--sec);
+    white-space: nowrap;
+    flex-shrink: 0;
+    padding-top: 2px;
+  }
+
+  .talkbar-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .talkbar-kbd {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    box-shadow: var(--capsule-shadow);
+  }
+
+  .talkbar-kbd:active {
+    transform: scale(0.93);
+  }
+
+  .hold-bar-btn {
+    flex: 1;
+    height: 44px;
+    border-radius: 22px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--ink);
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: 0.2px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: pointer;
+    box-shadow: var(--capsule-shadow);
+    touch-action: none;
+    transition: background 0.12s, transform 0.12s;
+  }
+
+  .hold-bar-btn.pressing {
+    background: var(--fill);
+    transform: scale(0.985);
+  }
+
+  .talkbar-send-mini {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: none;
+    background: var(--inv-bg);
+    color: var(--inv-fg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .talkbar-send-mini.claude {
+    background: var(--claude);
+    color: #fff;
+  }
+
+  /* Popovers inside phone */
+  .popover {
+    position: absolute;
+    bottom: 80px;
+    background: var(--popover);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.16);
+    z-index: 40;
+    overflow: hidden;
+    display: none;
+    animation: popIn 0.15s ease-out;
+  }
+
+  .popover.show {
+    display: block;
+  }
+
+  @keyframes popIn {
+    from { opacity: 0; transform: translateY(6px) scale(0.97); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+
+  .popover-plus {
+    left: 12px;
+    width: 232px;
+  }
+
+  .popover-model {
+    right: 12px;
+    width: 268px;
+  }
+
+  .media-strip {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    padding: 6px;
+    gap: 3px;
+  }
+
+  .media-tile {
+    border: none;
+    background: transparent;
+    border-radius: 11px;
+    padding: 8px 4px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    color: var(--ink);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+  }
+
+  .media-tile:hover {
+    background: var(--fill);
+  }
+
+  .hairline {
+    height: 1px;
+    background: var(--line);
+  }
+
+  .pop-row {
+    width: 100%;
+    height: 41px;
+    padding: 0 14px;
+    border: none;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--ink);
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+  }
+
+  .pop-row:hover {
+    background: var(--fill);
+  }
+
+  .pop-row-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+
+  .pop-row-right {
+    font-size: 12px;
+    color: var(--sec);
+  }
+
+  .effort-box {
+    padding: 10px 12px 11px;
+  }
+
+  .effort-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--sec);
+    margin-bottom: 7px;
+  }
+
+  .effort-head span:last-child {
+    color: var(--ink);
+  }
+
+  .effort-seg {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 2px;
+    background: var(--fill);
+    padding: 2.5px;
+    border-radius: 9px;
+  }
+
+  .effort-seg button {
+    border: none;
+    background: transparent;
+    height: 25px;
+    border-radius: 7px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--sec);
+    cursor: pointer;
+    font-family: inherit;
+  }
+
+  .effort-seg button.active {
+    background: var(--card);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  }
+
+  /* Full-screen WeChat VoiceOverlay inside phone */
+  .voice-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.68);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    z-index: 50;
+    display: none;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    padding-bottom: 0;
+    color: #FFF;
+    pointer-events: none;
+  }
+
+  .voice-overlay.show {
+    display: flex;
+  }
+
+  .voice-bubble {
+    width: 84%;
+    min-height: 92px;
+    border-radius: 22px;
+    background: #22C55E;
+    color: #062812;
+    padding: 16px 18px;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.45;
+    margin-bottom: 18px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+    transition: background 0.15s, color 0.15s;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .voice-bubble.cancel {
+    background: #EF4444;
+    color: #FFFFFF;
+  }
+
+  .voice-bubble.edit {
+    background: #3B82F6;
+    color: #FFFFFF;
+  }
+
+  .wave-bars {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 22px;
+  }
+
+  .wave-bars span {
+    width: 3.5px;
+    border-radius: 3px;
+    background: currentColor;
+    opacity: 0.78;
+    animation: wave 0.75s ease-in-out infinite alternate;
+  }
+
+  .wave-bars span:nth-child(2) { animation-delay: 0.1s; }
+  .wave-bars span:nth-child(3) { animation-delay: 0.25s; }
+  .wave-bars span:nth-child(4) { animation-delay: 0.05s; }
+  .wave-bars span:nth-child(5) { animation-delay: 0.3s; }
+  .wave-bars span:nth-child(6) { animation-delay: 0.15s; }
+  .wave-bars span:nth-child(7) { animation-delay: 0.2s; }
+
+  @keyframes wave {
+    from { height: 5px; }
+    to { height: 21px; }
+  }
+
+  .voice-hint {
+    font-size: 15px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.88);
+    margin-bottom: 48px;
+  }
+
+  .voice-zones {
+    width: 100%;
+    padding: 0 28px 18px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+  }
+
+  .zone-pill {
+    padding: 10px 16px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.16);
+    color: rgba(255, 255, 255, 0.85);
+    font-size: 13px;
+    font-weight: 600;
+    transition: all 0.15s;
+  }
+
+  .zone-pill.left { transform: rotate(-6deg); }
+  .zone-pill.right { transform: rotate(6deg); }
+
+  .zone-pill.active-cancel {
+    background: #EF4444;
+    color: #fff;
+    transform: rotate(-6deg) scale(1.1);
+  }
+
+  .zone-pill.active-edit {
+    background: #FFFFFF;
+    color: #111113;
+    transform: rotate(6deg) scale(1.1);
+  }
+
+  .voice-arc {
+    width: 118%;
+    height: 118px;
+    border-radius: 50% 50% 0 0 / 70% 70% 0 0;
+    background: rgba(255, 255, 255, 0.16);
+    border-top: 1px solid rgba(255, 255, 255, 0.22);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    color: rgba(255, 255, 255, 0.72);
+    transition: background 0.15s;
+  }
+
+  .voice-arc.active {
+    background: rgba(255, 255, 255, 0.28);
+    color: #fff;
+  }
+
+  /* Right column: Settings mirror + Design notes */
+  .right-col {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .panel-card {
+    background: var(--page-card);
+    border: 1px solid var(--page-border);
+    border-radius: 20px;
+    overflow: hidden;
+  }
+
+  .panel-header {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--page-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .panel-header h2 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 650;
+  }
+
+  .panel-header span {
+    font-size: 12px;
+    color: var(--page-sec);
+  }
+
+  /* iOS Settings list styling */
+  .ios-settings {
+    background: var(--settings-bg);
+    padding: 14px 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .ios-sec-header {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--sec);
+    padding: 0 12px 6px;
+    letter-spacing: -0.1px;
+  }
+
+  .ios-sec-footer {
+    font-size: 11.5px;
+    color: var(--sec);
+    padding: 6px 12px 0;
+    line-height: 1.45;
+  }
+
+  .ios-group {
+    background: var(--settings-card);
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+  }
+
+  .ios-row {
+    width: 100%;
+    border: none;
+    background: transparent;
+    padding: 11px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    text-align: left;
+    cursor: pointer;
+    font-family: inherit;
+    position: relative;
+  }
+
+  .ios-row:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 14px;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    background: var(--line);
+  }
+
+  .ios-row:hover {
+    background: color-mix(in srgb, var(--fill) 55%, transparent);
+  }
+
+  .ios-row-title {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--ink);
+    letter-spacing: -0.15px;
+  }
+
+  .ios-row-sub {
+    font-size: 11.5px;
+    color: var(--sec);
+    margin-top: 2px;
+    line-height: 1.38;
+  }
+
+  .ios-check {
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .new-tag {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--ok) 16%, transparent);
+    color: var(--ok);
+    margin-left: 6px;
+    vertical-align: middle;
+  }
+
+  /* iOS Switch */
+  .ios-switch {
+    width: 46px;
+    height: 28px;
+    border-radius: 999px;
+    background: var(--fill2);
+    position: relative;
+    flex-shrink: 0;
+    transition: background 0.18s;
+  }
+
+  .ios-switch.on {
+    background: var(--ok);
+  }
+
+  .ios-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: #FFFFFF;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.2);
+    transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ios-switch.on::after {
+    transform: translateX(18px);
+  }
+
+  /* Comparison matrix section */
+  .matrix-section {
+    margin-top: 28px;
+  }
+
+  .matrix-title {
+    font-size: 16px;
+    font-weight: 650;
+    margin: 0 0 6px;
+  }
+
+  .matrix-sub {
+    font-size: 13px;
+    color: var(--page-sec);
+    margin: 0 0 16px;
+  }
+
+  .matrix-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(360px, 1fr));
+    gap: 20px;
+  }
+
+  @media (max-width: 860px) {
+    .matrix-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .scheme-card {
+    background: var(--page-card);
+    border: 1.5px solid var(--page-border);
+    border-radius: 20px;
+    padding: 18px;
+    transition: border-color 0.2s;
+  }
+
+  .scheme-card.selected {
+    border-color: var(--ink);
+  }
+
+  .scheme-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+  }
+
+  .scheme-head h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 650;
+  }
+
+  .scheme-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--fill);
+    color: var(--sec);
+  }
+
+  .scheme-card.selected .scheme-pill {
+    background: var(--inv-bg);
+    color: var(--inv-fg);
+  }
+
+  .state-sample {
+    margin-bottom: 14px;
+  }
+
+  .state-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--sec);
+    margin-bottom: 6px;
+    display: flex;
+    justify-content: space-between;
+  }
+
+  .state-stage {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 12px 10px;
+  }
+
+  .pros-cons {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+    font-size: 12.5px;
+    color: var(--page-sec);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .pros-cons b {
+    color: var(--page-ink);
+  }
+
+  /* Toast inside phone */
+  .phone-toast {
+    position: absolute;
+    top: 106px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(20, 20, 22, 0.88);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 7px 14px;
+    border-radius: 999px;
+    z-index: 45;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s;
+    white-space: nowrap;
+  }
+
+  .phone-toast.show {
+    opacity: 1;
+  }
+
+  .helper-caption {
+    font-size: 12px;
+    color: var(--page-sec);
+    text-align: center;
+    max-width: 390px;
+  }
+</style>
+</head>
+<body data-theme="light">
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-title">
+        <h1>ELO iOS · 胶囊输入栏语音方案原型</h1>
+        <span class="brand-badge">390pt 实机比例 · 可直接操作</span>
+      </div>
+
+      <div class="controls">
+        <div class="seg" role="group" aria-label="方案选择">
+          <button id="btnSchemeA" onclick="setScheme('A')">方案 A · 紧凑版</button>
+          <button id="btnSchemeB" class="active" onclick="setScheme('B')">方案 B · 进阶版（推荐）</button>
+        </div>
+
+        <div class="seg" role="group" aria-label="外观模式">
+          <button id="btnLight" class="active" onclick="setTheme('light')">浅色</button>
+          <button id="btnDark" onclick="setTheme('dark')">深色</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="hint-banner">
+      <div>
+        <strong>试试看：</strong>
+        在下方手机里直接 <strong>按住右侧圆按钮说话</strong>（按住后往左拖取消 / 往右拖只转文字），<strong>轻点一下</strong>切换微信全宽大栏；也可以直接打字对比方案 A / B。
+      </div>
+      <div class="preset-row">
+        <button class="chip-btn" onclick="applyPreset('empty')">空态</button>
+        <button class="chip-btn" onclick="applyPreset('typing')">模拟打字中</button>
+        <button class="chip-btn" onclick="applyPreset('talkbar')">全宽按住说话</button>
+        <button class="chip-btn" onclick="applyPreset('running')">AI 运行中</button>
+      </div>
+    </div>
+
+    <div class="playground-grid">
+      <!-- Left: Interactive iPhone 390pt Simulator -->
+      <div class="phone-wrap">
+        <div class="phone" id="phoneFrame">
+          <div class="dynamic-island"></div>
+
+          <div class="status-bar">
+            <span>10:58</span>
+            <span style="display:flex;align-items:center;gap:6px;font-size:12px;">
+              <span>5G</span>
+              <svg width="22" height="11" viewBox="0 0 22 11" fill="none">
+                <rect x="0.5" y="0.5" width="18" height="10" rx="2.5" stroke="currentColor" stroke-opacity="0.4"/>
+                <rect x="2" y="2" width="14" height="7" rx="1.5" fill="currentColor"/>
+                <path d="M20 3.5V7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              </svg>
+            </span>
+          </div>
+
+          <div class="nav-bar">
+            <button class="nav-btn" title="返回">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+            </button>
+            <div class="nav-center">
+              <div class="nav-title">ELO-voice-composer</div>
+              <div class="nav-sub">
+                <span class="status-dot" id="navDot"></span>
+                <span id="navSubText">Mac Studio · 运行正常</span>
+              </div>
+            </div>
+            <button class="nav-btn" title="打开终端" onclick="showToast('已切换到完整终端视图')">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            </button>
+          </div>
+
+          <div class="phone-toast" id="phoneToast"></div>
+
+          <div class="chat-feed" id="chatFeed">
+            <div class="msg user">终端聊天这里没有语音入口，帮我看看怎么加比较顺手？</div>
+            <div class="msg assistant">
+              <div class="msg-meta">
+                <span>▲ Antigravity · Gemini 4 Neo</span>
+              </div>
+              <div class="tool-pill">
+                <span>✓</span>
+                <span>MinimalCapsuleComposer.swift</span>
+              </div>
+              <div>
+                目前语音藏在左侧 <code>+</code> 弹层里，右侧空态的 <code>↑</code> 又是灰掉的。把空态右侧直接改成微信式按住说话，手感最自然；你现在就可以直接在下面输入栏试按、左滑取消、右滑转文字。
+              </div>
+            </div>
+          </div>
+
+          <!-- Dictation live bar (only when tap-to-talk is active) -->
+          <div class="dictation-bar" id="dictationBar" style="display:none;">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="rec-dot"></span>
+              <span id="dictationText" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">正在听写… 再点麦克风结束</span>
+            </div>
+            <button class="chip-btn" style="padding:3px 9px;" onclick="stopDictation(true)">完成</button>
+          </div>
+
+          <!-- Plus Popover -->
+          <div class="popover popover-plus" id="plusPopover">
+            <div class="media-strip">
+              <button class="media-tile" onclick="closePopovers();showToast('打开相机')">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                <span>相机</span>
+              </button>
+              <button class="media-tile" onclick="closePopovers();showToast('选择照片')">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+                <span>照片</span>
+              </button>
+              <button class="media-tile" onclick="closePopovers();showToast('选择文件')">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                <span>文件</span>
+              </button>
+            </div>
+            <div class="hairline"></div>
+            <button class="pop-row" onclick="closePopovers();toggleTalkBar(true)">
+              <span class="pop-row-left">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
+                <span>语音输入（全宽大栏）</span>
+              </span>
+            </button>
+            <div class="hairline"></div>
+            <button class="pop-row" onclick="closePopovers();showToast('已触发免提连续语音（支持蓝牙耳机）')">
+              <span class="pop-row-left">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+                <span>免提连续语音</span>
+              </span>
+            </button>
+            <div class="hairline"></div>
+            <button class="pop-row" onclick="closePopovers();showToast('查看权限设置')">
+              <span class="pop-row-left">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <span>权限</span>
+              </span>
+              <span class="pop-row-right">默认 ›</span>
+            </button>
+            <div class="hairline"></div>
+            <button class="pop-row" onclick="closePopovers();insertRef()">
+              <span class="pop-row-left">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                <span>引用仓库文件</span>
+              </span>
+            </button>
+          </div>
+
+          <!-- Model Popover -->
+          <div class="popover popover-model" id="modelPopover">
+            <div class="effort-box">
+              <div class="effort-head">
+                <span>思考深度</span>
+                <span id="effortLabel">中</span>
+              </div>
+              <div class="effort-seg" id="effortSeg">
+                <button onclick="setEffort('关')">关</button>
+                <button onclick="setEffort('低')">低</button>
+                <button class="active" onclick="setEffort('中')">中</button>
+                <button onclick="setEffort('高')">高</button>
+                <button onclick="setEffort('极高')">极高</button>
+              </div>
+            </div>
+            <div class="hairline"></div>
+            <div style="padding:8px 14px 3px;font-size:11px;font-weight:600;color:var(--sec);">模型</div>
+            <button class="pop-row" onclick="selectModel('gemini')">
+              <span class="pop-row-left">
+                <span style="font-weight:700;">▲</span>
+                <span><strong>Gemini</strong> <span style="color:var(--sec);font-weight:400;">4 Neo</span></span>
+              </span>
+              <span class="ios-check" id="chk-gemini">✓</span>
+            </button>
+            <div class="hairline"></div>
+            <button class="pop-row" onclick="selectModel('claude')">
+              <span class="pop-row-left">
+                <span style="color:#D97757;font-weight:700;">✳</span>
+                <span><strong>Claude</strong> <span style="color:var(--sec);font-weight:400;">Opus 4</span></span>
+              </span>
+              <span class="ios-check" id="chk-claude" style="display:none;">✓</span>
+            </button>
+            <div class="hairline"></div>
+            <button class="pop-row" onclick="selectModel('codex')">
+              <span class="pop-row-left">
+                <span style="font-weight:700;">⌘</span>
+                <span><strong>Codex</strong> <span style="color:var(--sec);font-weight:400;">GPT-5.4</span></span>
+              </span>
+              <span class="ios-check" id="chk-codex" style="display:none;">✓</span>
+            </button>
+          </div>
+
+          <!-- Composer Dock -->
+          <div class="composer-dock" id="composerDock">
+            <!-- Capsule mode -->
+            <div id="capsuleView">
+              <div class="capsule" id="capsuleBar">
+                <button class="icon-circle-btn" id="plusBtn" onclick="togglePopover('plus')" title="附件与工具">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                </button>
+
+                <textarea
+                  id="draftInput"
+                  class="capsule-input"
+                  rows="1"
+                  placeholder="继续发消息…"
+                  oninput="onDraftChange()"
+                  onfocus="onInputFocus(true)"
+                  onblur="onInputFocus(false)"
+                  onkeydown="onDraftKeydown(event)"
+                ></textarea>
+
+                <button class="model-pill" id="modelPill" onclick="togglePopover('model')">
+                  <span id="modelGlyph" style="font-size:12px;line-height:1;">▲</span>
+                  <span class="model-label" id="modelLabel">Gemini 4 Neo…</span>
+                </button>
+
+                <!-- Scheme B inline mic (shown only when Scheme B + hasText + !running) -->
+                <button
+                  class="inline-mic-btn"
+                  id="inlineMicBtn"
+                  style="display:none;"
+                  title="按住接着说 / 轻点听写"
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
+                </button>
+
+                <!-- Right primary action button: Voice (when empty) / Send (when hasText) / Stop (when running) -->
+                <button class="primary-circle" id="primaryBtn" title="按住说话 / 轻点切全宽大栏"></button>
+              </div>
+            </div>
+
+            <!-- Full-width WeChat Talk Bar mode -->
+            <div id="talkBarView" class="talkbar-wrap" style="display:none;">
+              <div class="draft-preview" id="talkDraftPreview" style="display:none;" onclick="toggleTalkBar(false);focusInput()">
+                <div class="draft-preview-text" id="talkDraftPreviewText"></div>
+                <span class="draft-preview-edit">点一下改</span>
+              </div>
+              <div class="talkbar-row">
+                <button class="talkbar-kbd" onclick="toggleTalkBar(false);focusInput()" title="切回键盘">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/></svg>
+                </button>
+                <div class="hold-bar-btn" id="holdBarBtn">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                  <span id="holdBarLabel">按住 说话</span>
+                </div>
+                <button class="talkbar-send-mini" id="talkBarSendBtn" style="display:none;" onclick="sendMessage()" title="发送当前文字">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="home-indicator"></div>
+          </div>
+
+          <!-- Full-screen WeChat VoiceOverlay -->
+          <div class="voice-overlay" id="voiceOverlay">
+            <div class="voice-bubble" id="voiceBubble">
+              <div id="voiceTranscript">正在听你说…</div>
+              <div class="wave-bars">
+                <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+              </div>
+            </div>
+            <div class="voice-hint" id="voiceHint">松手 放进输入框</div>
+            <div class="voice-zones">
+              <div class="zone-pill left" id="zoneCancel">✕ 取消</div>
+              <div class="zone-pill right" id="zoneEdit">滑到这里 转文字</div>
+            </div>
+            <div class="voice-arc active" id="voiceArc">
+              按住中 · 左滑取消 · 右滑转文字
+            </div>
+          </div>
+        </div>
+
+        <div class="helper-caption" id="phoneCaption">
+          当前：<strong>方案 B（进阶版）</strong> · <strong>按住说话（微信式）</strong> · 松手后<strong>放进输入框</strong>
+        </div>
+      </div>
+
+      <!-- Right: Live Linked iOS Settings Page -->
+      <div class="right-col">
+        <div class="panel-card">
+          <div class="panel-header">
+            <h2>设置 → 语音输入（实时联动左侧手机）</h2>
+            <span>直接点这里改偏好</span>
+          </div>
+
+          <div class="ios-settings">
+            <div>
+              <div class="ios-sec-header">说话方式 <span class="new-tag">新增</span></div>
+              <div class="ios-group">
+                <button class="ios-row" onclick="setTriggerStyle('hold')">
+                  <div>
+                    <div class="ios-row-title">按住说话（微信式）</div>
+                    <div class="ios-row-sub">按住语音键直接录，松手结束；支持左滑取消、右滑转文字。轻点一下可切全宽大栏</div>
+                  </div>
+                  <span class="ios-check" id="chk-trigger-hold">✓</span>
+                </button>
+                <button class="ios-row" onclick="setTriggerStyle('tap')">
+                  <div>
+                    <div class="ios-row-title">点击说话（听写式）</div>
+                    <div class="ios-row-sub">点一下开始识别，再点一下结束；适合边想边说长需求</div>
+                  </div>
+                  <span class="ios-check" id="chk-trigger-tap" style="display:none;">✓</span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div class="ios-sec-header">默认输入形态 <span class="new-tag">透出已有偏好</span></div>
+              <div class="ios-group">
+                <button class="ios-row" onclick="toggleDefaultTalkBar()">
+                  <div>
+                    <div class="ios-row-title">默认显示「按住 说话」大栏</div>
+                    <div class="ios-row-sub">打开聊天直接显示微信全宽语音条，可随时点左侧 ⌨ 切回键盘</div>
+                  </div>
+                  <span class="ios-switch" id="switchTalkBar"></span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div class="ios-sec-header">松手以后（Bot 和终端共用 · 已有设置）</div>
+              <div class="ios-group">
+                <button class="ios-row" onclick="setAfterRelease('draft')">
+                  <div>
+                    <div class="ios-row-title">放进输入框</div>
+                    <div class="ios-row-sub">可以分几段说，看一眼再由你发送或回车</div>
+                  </div>
+                  <span class="ios-check" id="chk-release-draft">✓</span>
+                </button>
+                <button class="ios-row" onclick="setAfterRelease('send')">
+                  <div>
+                    <div class="ios-row-title">直接发出</div>
+                    <div class="ios-row-sub">对话里直接发送；终端里写进去并按回车</div>
+                  </div>
+                  <span class="ios-check" id="chk-release-send" style="display:none;">✓</span>
+                </button>
+              </div>
+              <div class="ios-sec-footer">
+                按住时手指滑到左边取消；滑到右边「转文字」再松手，不管这里选哪个，都只放进输入框。
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-card" style="padding:16px 18px;">
+          <div style="font-size:14px;font-weight:650;margin-bottom:8px;">交互细节说明</div>
+          <ul style="margin:0;padding-left:18px;font-size:13px;color:var(--page-sec);display:flex;flex-direction:column;gap:6px;">
+            <li><strong style="color:var(--page-ink);">手势不冲突：</strong>在微信式模式下，按住圆钮超过 <code>160ms</code> 立刻进入录音浮层；短促轻点一下则切换到整条全宽「按住 说话」大栏。</li>
+            <li><strong style="color:var(--page-ink);">不浪费黄金拇指位：</strong>空态下原灰掉的 <code>↑</code> 直接变成实心语音主按钮，切换 Claude 模型时同样保持标志性的 <code>#D97757</code> 陶土红。</li>
+            <li><strong style="color:var(--page-ink);">四处入口统一：</strong>终端会话聊天、日常聊天、首页与新建任务都共用 <code>MinimalCapsuleComposer</code>，改一次全部同步。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom: Side-by-side Static Matrix A vs B -->
+    <section class="matrix-section">
+      <h2 class="matrix-title">方案 A（紧凑版）vs 方案 B（进阶版）全状态并排对比</h2>
+      <p class="matrix-sub">点击任一卡片可立即切换到左侧手机里实际试玩。重点看第 2 行「打字中」的空间与麦克风入口差异。</p>
+
+      <div class="matrix-grid">
+        <!-- Scheme A Card -->
+        <div class="scheme-card" id="cardSchemeA" onclick="setScheme('A')" style="cursor:pointer;">
+          <div class="scheme-head">
+            <h3>方案 A · 紧凑版</h3>
+            <span class="scheme-pill" id="pillSchemeA">点击试用</span>
+          </div>
+
+          <div class="state-sample">
+            <div class="state-label"><span>1. 空态（没打字）</span><span>按住说话 · 轻点切大栏</span></div>
+            <div class="state-stage">
+              <div class="capsule">
+                <div class="icon-circle-btn">+</div>
+                <div class="capsule-input" style="color:var(--muted);">继续发消息…</div>
+                <div class="model-pill"><span>▲</span><span class="model-label">Gemini 4 Neo…</span></div>
+                <div class="primary-circle">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="state-sample">
+            <div class="state-label"><span>2. 打字中（有文字）</span><span>模型胶囊不变，右侧切 ↑</span></div>
+            <div class="state-stage">
+              <div class="capsule focused">
+                <div class="icon-circle-btn">+</div>
+                <div class="capsule-input">帮我把终端聊天里加…</div>
+                <div class="model-pill"><span>▲</span><span class="model-label">Gemini 4 Neo…</span></div>
+                <div class="primary-circle">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="state-sample" style="margin-bottom:0;">
+            <div class="state-label"><span>3. 对比现状（参考）</span><span>原空态右侧是灰掉的 ↑</span></div>
+            <div class="state-stage">
+              <div class="capsule">
+                <div class="icon-circle-btn">+</div>
+                <div class="capsule-input" style="color:var(--muted);">继续发消息…</div>
+                <div class="model-pill"><span>▲</span><span class="model-label">Gemini 4 Neo…</span></div>
+                <div class="primary-circle disabled-legacy">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="pros-cons">
+            <div><b>优点：</b>视觉变动极小，打字时模型名称始终完整可见。</div>
+            <div><b>取舍：</b>已经打了一半字想接着语音补充时，要点 <code>+</code> → 语音输入。</div>
+          </div>
+        </div>
+
+        <!-- Scheme B Card -->
+        <div class="scheme-card selected" id="cardSchemeB" onclick="setScheme('B')" style="cursor:pointer;">
+          <div class="scheme-head">
+            <h3>方案 B · 进阶版（推荐）</h3>
+            <span class="scheme-pill" id="pillSchemeB">当前正在预览</span>
+          </div>
+
+          <div class="state-sample">
+            <div class="state-label"><span>1. 空态（没打字）</span><span>按住说话 · 轻点切大栏</span></div>
+            <div class="state-stage">
+              <div class="capsule">
+                <div class="icon-circle-btn">+</div>
+                <div class="capsule-input" style="color:var(--muted);">继续发消息…</div>
+                <div class="model-pill"><span>▲</span><span class="model-label">Gemini 4 Neo…</span></div>
+                <div class="primary-circle">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="state-sample">
+            <div class="state-label"><span>2. 打字中（有文字）</span><span>模型缩成图标 + 露出小 🎙</span></div>
+            <div class="state-stage">
+              <div class="capsule focused">
+                <div class="icon-circle-btn">+</div>
+                <div class="capsule-input">帮我把终端聊天里加上按住说话</div>
+                <div class="model-pill collapsed"><span>▲</span></div>
+                <div class="inline-mic-btn" style="color:var(--sec);">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
+                </div>
+                <div class="primary-circle">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="state-sample" style="margin-bottom:0;">
+            <div class="state-label"><span>3. 全宽「按住 说话」大栏</span><span>轻点语音键或设置默认开启</span></div>
+            <div class="state-stage">
+              <div class="talkbar-row">
+                <div class="talkbar-kbd" style="width:36px;height:36px;">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M7 16h10"/></svg>
+                </div>
+                <div class="hold-bar-btn" style="height:38px;font-size:14px;">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                  <span>按住 说话</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="pros-cons">
+            <div><b>优点：</b>打字时输入框更宽，且随时可按住 <code>🎙</code> 追加语音，真正兼顾极简与混输。</div>
+            <div><b>取舍：</b>打字时模型胶囊只剩品牌图标（点一下照样展开完整模型与思考深度）。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+<script>
+  const state = {
+    scheme: 'B',           // 'A' | 'B'
+    theme: 'light',        // 'light' | 'dark'
+    triggerStyle: 'hold',  // 'hold' (WeChat) | 'tap' (Dictation)
+    afterRelease: 'draft', // 'draft' | 'send'
+    defaultTalkBar: false,
+    talkBar: false,
+    running: false,
+    dictating: false,
+    model: 'gemini',       // 'gemini' | 'claude' | 'codex'
+    effort: '中',
+    draft: ''
+  };
+
+  const models = {
+    gemini: { glyph: '▲', label: 'Gemini 4 Neo…', full: 'Antigravity · Gemini 4 Neo', claude: false },
+    claude: { glyph: '✳', label: 'Claude Opus…',  full: 'Claude · Opus 4', claude: true },
+    codex:  { glyph: '⌘', label: 'Codex 5.4',     full: 'Codex · GPT-5.4', claude: false }
+  };
+
+  const samplePhrases = [
+    '把终端聊天这个输入栏加上微信式的按住说话',
+    '顺便在语音设置里加一个开关，支持切点击说话',
+    '帮我跑一下 ios 这边的单测看看有没有报错',
+    '把这个胶囊按钮的触感反馈和动画调顺滑一点'
+  ];
+  let phraseIdx = 0;
+
+  const SVG_WAVE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></svg>`;
+  const SVG_MIC  = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`;
+  const SVG_SEND = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>`;
+  const SVG_STOP = `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>`;
+
+  const draftInput = document.getElementById('draftInput');
+  const primaryBtn = document.getElementById('primaryBtn');
+  const inlineMicBtn = document.getElementById('inlineMicBtn');
+  const modelPill = document.getElementById('modelPill');
+  const holdBarBtn = document.getElementById('holdBarBtn');
+
+  function hasText() {
+    return state.draft.trim().length > 0;
+  }
+
+  function render() {
+    document.body.dataset.theme = state.theme;
+    document.getElementById('btnLight').classList.toggle('active', state.theme === 'light');
+    document.getElementById('btnDark').classList.toggle('active', state.theme === 'dark');
+
+    document.getElementById('btnSchemeA').classList.toggle('active', state.scheme === 'A');
+    document.getElementById('btnSchemeB').classList.toggle('active', state.scheme === 'B');
+    document.getElementById('cardSchemeA').classList.toggle('selected', state.scheme === 'A');
+    document.getElementById('cardSchemeB').classList.toggle('selected', state.scheme === 'B');
+    document.getElementById('pillSchemeA').textContent = state.scheme === 'A' ? '当前正在预览' : '点击试用';
+    document.getElementById('pillSchemeB').textContent = state.scheme === 'B' ? '当前正在预览' : '点击试用';
+
+    // Settings sync
+    document.getElementById('chk-trigger-hold').style.display = state.triggerStyle === 'hold' ? '' : 'none';
+    document.getElementById('chk-trigger-tap').style.display  = state.triggerStyle === 'tap'  ? '' : 'none';
+    document.getElementById('chk-release-draft').style.display = state.afterRelease === 'draft' ? '' : 'none';
+    document.getElementById('chk-release-send').style.display  = state.afterRelease === 'send'  ? '' : 'none';
+    document.getElementById('switchTalkBar').classList.toggle('on', state.defaultTalkBar);
+
+    // Model info
+    const m = models[state.model];
+    const glyphEl = document.getElementById('modelGlyph');
+    glyphEl.textContent = m.glyph;
+    glyphEl.style.color = m.claude ? '#D97757' : 'var(--ink)';
+    document.getElementById('modelLabel').textContent = m.label;
+    ['gemini', 'claude', 'codex'].forEach(id => {
+      document.getElementById('chk-' + id).style.display = state.model === id ? '' : 'none';
+    });
+
+    // Nav status
+    document.getElementById('navDot').classList.toggle('running', state.running);
+    document.getElementById('navSubText').textContent = state.running ? '正在生成回复…' : 'Mac Studio · 运行正常';
+
+    // TalkBar vs Capsule
+    document.getElementById('capsuleView').style.display = state.talkBar ? 'none' : 'block';
+    document.getElementById('talkBarView').style.display = state.talkBar ? 'flex' : 'none';
+
+    const textPresent = hasText();
+    // TalkBar draft preview
+    document.getElementById('talkDraftPreview').style.display = textPresent ? 'flex' : 'none';
+    document.getElementById('talkDraftPreviewText').textContent = state.draft;
+    document.getElementById('holdBarLabel').textContent = textPresent ? '按住 接着说' : '按住 说话';
+    const talkSend = document.getElementById('talkBarSendBtn');
+    talkSend.style.display = textPresent ? 'flex' : 'none';
+    talkSend.classList.toggle('claude', m.claude);
+
+    // Capsule layout: Scheme A vs B
+    const collapseModel = (state.scheme === 'B' && textPresent && !state.running);
+    modelPill.classList.toggle('collapsed', collapseModel);
+    inlineMicBtn.style.display = collapseModel ? 'inline-flex' : 'none';
+    inlineMicBtn.classList.toggle('recording', state.dictating);
+
+    // Primary button
+    primaryBtn.className = 'primary-circle';
+    if (state.running) {
+      primaryBtn.classList.add('stop');
+      primaryBtn.innerHTML = SVG_STOP;
+      primaryBtn.title = '停止生成';
+    } else if (textPresent) {
+      if (m.claude) primaryBtn.classList.add('claude');
+      primaryBtn.innerHTML = SVG_SEND;
+      primaryBtn.title = '发送';
+    } else {
+      if (state.dictating) {
+        primaryBtn.classList.add('recording');
+      } else if (m.claude) {
+        primaryBtn.classList.add('claude');
+      }
+      primaryBtn.innerHTML = state.triggerStyle === 'hold' ? SVG_WAVE : SVG_MIC;
+      primaryBtn.title = state.triggerStyle === 'hold'
+        ? '按住说话 · 轻点切全宽大栏'
+        : '点一下开始听写';
+    }
+
+    // Dictation bar
+    document.getElementById('dictationBar').style.display = state.dictating ? 'flex' : 'none';
+
+    // Caption
+    document.getElementById('phoneCaption').innerHTML =
+      `当前：<strong>方案 ${state.scheme}（${state.scheme === 'A' ? '紧凑版' : '进阶版'}）</strong> · ` +
+      `<strong>${state.triggerStyle === 'hold' ? '按住说话（微信式）' : '点击说话（听写式）'}</strong> · ` +
+      `松手后<strong>${state.afterRelease === 'draft' ? '放进输入框' : '直接发出'}</strong>`;
+  }
+
+  function setScheme(s) {
+    state.scheme = s;
+    render();
+  }
+
+  function setTheme(t) {
+    state.theme = t;
+    render();
+  }
+
+  function setTriggerStyle(style) {
+    stopDictation(false);
+    state.triggerStyle = style;
+    render();
+    showToast(style === 'hold' ? '已切为：按住说话（微信式）' : '已切为：点击说话（听写式）');
+  }
+
+  function setAfterRelease(mode) {
+    state.afterRelease = mode;
+    render();
+  }
+
+  function toggleDefaultTalkBar() {
+    state.defaultTalkBar = !state.defaultTalkBar;
+    state.talkBar = state.defaultTalkBar;
+    closePopovers();
+    render();
+  }
+
+  function toggleTalkBar(val) {
+    stopDictation(false);
+    state.talkBar = val;
+    render();
+  }
+
+  function selectModel(id) {
+    state.model = id;
+    closePopovers();
+    render();
+  }
+
+  function setEffort(level) {
+    state.effort = level;
+    document.getElementById('effortLabel').textContent = level;
+    Array.from(document.querySelectorAll('#effortSeg button')).forEach(btn => {
+      btn.classList.toggle('active', btn.textContent === level);
+    });
+  }
+
+  function togglePopover(which) {
+    const plus = document.getElementById('plusPopover');
+    const model = document.getElementById('modelPopover');
+    const plusBtn = document.getElementById('plusBtn');
+    if (which === 'plus') {
+      const open = !plus.classList.contains('show');
+      closePopovers();
+      if (open) { plus.classList.add('show'); plusBtn.classList.add('open'); }
+    } else {
+      const open = !model.classList.contains('show');
+      closePopovers();
+      if (open) { model.classList.add('show'); modelPill.classList.add('open'); }
+    }
+  }
+
+  function closePopovers() {
+    document.getElementById('plusPopover').classList.remove('show');
+    document.getElementById('modelPopover').classList.remove('show');
+    document.getElementById('plusBtn').classList.remove('open');
+    modelPill.classList.remove('open');
+  }
+
+  function focusInput() {
+    setTimeout(() => draftInput.focus(), 30);
+  }
+
+  function onInputFocus(focused) {
+    document.getElementById('capsuleBar').classList.toggle('focused', focused);
+    if (focused) closePopovers();
+  }
+
+  function onDraftChange() {
+    state.draft = draftInput.value;
+    autoResizeTextarea();
+    render();
+  }
+
+  function autoResizeTextarea() {
+    draftInput.style.height = 'auto';
+    draftInput.style.height = Math.min(draftInput.scrollHeight, 88) + 'px';
+  }
+
+  function setDraft(val) {
+    state.draft = val;
+    draftInput.value = val;
+    autoResizeTextarea();
+    render();
+  }
+
+  function onDraftKeydown(e) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (hasText() && !state.running) sendMessage();
+    }
+  }
+
+  function insertRef() {
+    const next = state.draft ? state.draft + ' @MinimalCapsuleComposer.swift ' : '@MinimalCapsuleComposer.swift ';
+    setDraft(next);
+    focusInput();
+  }
+
+  let runningTimer = null;
+  function sendMessage() {
+    const text = state.draft.trim();
+    if (!text) return;
+    closePopovers();
+    appendMessage('user', text);
+    setDraft('');
+    state.running = true;
+    render();
+
+    clearTimeout(runningTimer);
+    runningTimer = setTimeout(() => {
+      if (!state.running) return;
+      state.running = false;
+      appendMessage('assistant', `收到！已按你刚才说的处理完成（模型：${models[state.model].full}，思考深度：${state.effort}）。`);
+      render();
+    }, 1800);
+  }
+
+  function stopRunning() {
+    clearTimeout(runningTimer);
+    state.running = false;
+    render();
+    showToast('已停止当前生成');
+  }
+
+  function appendMessage(role, text) {
+    const feed = document.getElementById('chatFeed');
+    const div = document.createElement('div');
+    div.className = 'msg ' + role;
+    if (role === 'assistant') {
+      div.innerHTML = `<div class="msg-meta"><span>${models[state.model].glyph} ${models[state.model].full}</span></div><div>${escapeHtml(text)}</div>`;
+    } else {
+      div.textContent = text;
+    }
+    feed.appendChild(div);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function escapeHtml(s) {
+    return s.replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  // Toast
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById('phoneToast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 1800);
+  }
+
+  // Presets
+  function applyPreset(name) {
+    closePopovers();
+    stopDictation(false);
+    clearTimeout(runningTimer);
+    state.running = false;
+    if (name === 'empty') {
+      state.talkBar = false;
+      setDraft('');
+    } else if (name === 'typing') {
+      state.talkBar = false;
+      setDraft('帮我把终端聊天里加上按住说话，设置里也能切换');
+      focusInput();
+    } else if (name === 'talkbar') {
+      state.talkBar = true;
+      render();
+    } else if (name === 'running') {
+      state.talkBar = false;
+      state.running = true;
+      render();
+    }
+  }
+
+  // --- Tap-to-talk (Dictation) simulation ---
+  let dictTimer = null;
+  let dictTarget = '';
+  let dictPos = 0;
+
+  function startDictation() {
+    if (state.dictating) {
+      stopDictation(true);
+      return;
+    }
+    closePopovers();
+    state.dictating = true;
+    dictTarget = samplePhrases[phraseIdx++ % samplePhrases.length];
+    dictPos = 0;
+    document.getElementById('dictationText').textContent = '正在听写…';
+    render();
+    dictTimer = setInterval(() => {
+      dictPos = Math.min(dictTarget.length, dictPos + 2);
+      document.getElementById('dictationText').textContent = dictTarget.slice(0, dictPos);
+    }, 110);
+  }
+
+  function stopDictation(commit) {
+    if (!state.dictating) return;
+    clearInterval(dictTimer);
+    state.dictating = false;
+    if (commit) {
+      const spoken = dictPos > 2 ? dictTarget.slice(0, dictPos) : dictTarget;
+      applySpokenText(spoken, 'normal');
+    }
+    render();
+  }
+
+  function applySpokenText(spoken, zone) {
+    const joined = state.draft.trim() ? state.draft.trim() + ' ' + spoken : spoken;
+    if (zone === 'edit' || state.afterRelease === 'draft') {
+      setDraft(joined);
+      showToast(zone === 'edit' ? '已转文字放入输入框' : '语音已放入输入框');
+    } else {
+      setDraft(joined);
+      sendMessage();
+    }
+  }
+
+  // --- Hold-to-talk (WeChat gesture with Left=Cancel, Right=Edit) ---
+  let holdTimer = null;
+  let holdActive = false;
+  let holdSource = null; // 'primary' | 'inline' | 'bar'
+  let holdStartX = 0;
+  let holdStartY = 0;
+  let holdZone = 'normal'; // 'normal' | 'cancel' | 'edit'
+  let holdStreamTimer = null;
+  let holdPhrase = '';
+  let holdCharIdx = 0;
+
+  function beginHoldOverlay(source, clientX, clientY) {
+    holdActive = true;
+    holdSource = source;
+    holdZone = 'normal';
+    holdPhrase = samplePhrases[phraseIdx++ % samplePhrases.length];
+    holdCharIdx = 0;
+    if (source === 'bar') holdBarBtn.classList.add('pressing');
+
+    const overlay = document.getElementById('voiceOverlay');
+    overlay.classList.add('show');
+    updateOverlayZone('normal');
+    document.getElementById('voiceTranscript').textContent = '正在听你说…';
+
+    clearInterval(holdStreamTimer);
+    holdStreamTimer = setInterval(() => {
+      holdCharIdx = Math.min(holdPhrase.length, holdCharIdx + 2);
+      document.getElementById('voiceTranscript').textContent = '“' + holdPhrase.slice(0, holdCharIdx) + '”';
+    }, 95);
+  }
+
+  function updateOverlayZone(zone) {
+    holdZone = zone;
+    const bubble = document.getElementById('voiceBubble');
+    const hint = document.getElementById('voiceHint');
+    const zCancel = document.getElementById('zoneCancel');
+    const zEdit = document.getElementById('zoneEdit');
+    const arc = document.getElementById('voiceArc');
+
+    bubble.className = 'voice-bubble' + (zone === 'cancel' ? ' cancel' : zone === 'edit' ? ' edit' : '');
+    zCancel.className = 'zone-pill left' + (zone === 'cancel' ? ' active-cancel' : '');
+    zEdit.className = 'zone-pill right' + (zone === 'edit' ? ' active-edit' : '');
+    arc.className = 'voice-arc' + (zone === 'normal' ? ' active' : '');
+
+    if (zone === 'cancel') {
+      hint.textContent = '松手 取消';
+    } else if (zone === 'edit') {
+      hint.textContent = '松手 转成文字放进输入框';
+    } else {
+      hint.textContent = state.afterRelease === 'send' ? '松手 直接发出' : '松手 放进输入框';
+    }
+  }
+
+  function endHoldOverlay(cancelledBySystem) {
+    clearInterval(holdStreamTimer);
+    holdBarBtn.classList.remove('pressing');
+    document.getElementById('voiceOverlay').classList.remove('show');
+    const zone = cancelledBySystem ? 'cancel' : holdZone;
+    const spoken = holdCharIdx > 3 ? holdPhrase.slice(0, holdCharIdx) : holdPhrase;
+    holdActive = false;
+    holdSource = null;
+
+    if (zone === 'cancel') {
+      showToast('已取消语音');
+    } else {
+      applySpokenText(spoken, zone);
+    }
+  }
+
+  function attachVoicePointer(el, source) {
+    el.addEventListener('pointerdown', (e) => {
+      // Handle non-voice states on primaryBtn
+      if (source === 'primary') {
+        if (state.running) { stopRunning(); return; }
+        if (hasText()) { sendMessage(); return; }
+      }
+      closePopovers();
+
+      // Tap-to-talk mode (except full-width WeChat bar which is always hold-to-talk)
+      if (state.triggerStyle === 'tap' && source !== 'bar') {
+        startDictation();
+        return;
+      }
+
+      e.preventDefault();
+      el.setPointerCapture?.(e.pointerId);
+      holdStartX = e.clientX;
+      holdStartY = e.clientY;
+      holdSource = source;
+
+      // Full-width bar starts immediately; small circle waits 160ms so quick tap toggles TalkBar
+      const delay = source === 'bar' ? 40 : 160;
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => {
+        beginHoldOverlay(source, e.clientX, e.clientY);
+      }, delay);
+    });
+
+    el.addEventListener('pointermove', (e) => {
+      if (!holdActive) return;
+      const phoneRect = document.getElementById('phoneFrame').getBoundingClientRect();
+      const relX = (e.clientX - phoneRect.left) / phoneRect.width;
+      const deltaY = holdStartY - e.clientY;
+
+      if (deltaY > 45 || Math.abs(e.clientX - holdStartX) > 42) {
+        if (relX < 0.36 || (e.clientX - holdStartX) < -55) {
+          if (holdZone !== 'cancel') updateOverlayZone('cancel');
+        } else if (relX > 0.64 || (e.clientX - holdStartX) > 55) {
+          if (holdZone !== 'edit') updateOverlayZone('edit');
+        } else if (deltaY < 50) {
+          if (holdZone !== 'normal') updateOverlayZone('normal');
+        }
+      } else {
+        if (holdZone !== 'normal') updateOverlayZone('normal');
+      }
+    });
+
+    const onUp = () => {
+      if (holdTimer) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+      if (holdActive) {
+        endHoldOverlay(false);
+      } else if (holdSource === 'primary' && state.triggerStyle === 'hold' && !state.running && !hasText()) {
+        // Quick tap on empty voice circle -> switch to WeChat full-width TalkBar
+        toggleTalkBar(true);
+        showToast('已切换到全宽「按住 说话」大栏');
+      } else if (holdSource === 'inline' && state.triggerStyle === 'hold') {
+        // Quick tap on inline mic -> switch to TalkBar with draft preview
+        toggleTalkBar(true);
+      }
+      holdSource = null;
+    };
+
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', () => {
+      clearTimeout(holdTimer);
+      if (holdActive) endHoldOverlay(true);
+      holdSource = null;
+    });
+  }
+
+  attachVoicePointer(primaryBtn, 'primary');
+  attachVoicePointer(inlineMicBtn, 'inline');
+  attachVoicePointer(holdBarBtn, 'bar');
+
+  // Dismiss popovers when clicking chat feed
+  document.getElementById('chatFeed').addEventListener('click', closePopovers);
+
+  render();
+</script>
+</body>
+</html>

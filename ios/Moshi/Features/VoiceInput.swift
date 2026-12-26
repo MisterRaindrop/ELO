@@ -452,12 +452,14 @@ private final class ConverterBox: @unchecked Sendable {
 @MainActor @Observable final class VoiceInput {
     static let shared = VoiceInput()
     enum Phase: Equatable { case idle, starting, listening, finishing }
+    enum InteractionMode: Equatable { case hold, tap }
     enum Engine: Equatable {
         case volcano, apple
         var label: String { self == .volcano ? "在线 · 豆包" : "离线 · 苹果设备端" }
     }
 
     private(set) var phase: Phase = .idle
+    private(set) var interactionMode: InteractionMode = .hold
     private(set) var text = ""
     private(set) var settled = ""
     private(set) var engine: Engine = .apple
@@ -478,6 +480,7 @@ private final class ConverterBox: @unchecked Sendable {
     private var ready = false
     private var watchdog: Task<Void, Never>?
     private var releasedEarly = false
+    private var cancelledEarly = false
 
     var active: Bool { phase != .idle }
 
@@ -496,11 +499,12 @@ private final class ConverterBox: @unchecked Sendable {
         }
     }
 
-    func begin(context: VoiceContext, canEdit: Bool, releaseTitle: String) {
+    func begin(context: VoiceContext, canEdit: Bool, releaseTitle: String, interactionMode: InteractionMode = .hold) {
         guard phase == .idle else { return }
-        phase = .starting; text = ""; settled = ""; note = nil; lastError = nil; zone = .send
+        phase = .starting; self.interactionMode = interactionMode
+        text = ""; settled = ""; note = nil; lastError = nil; zone = .send
         self.canEdit = canEdit; self.releaseTitle = releaseTitle
-        audio = []; ready = false; releasedEarly = false; startedAt = Date()
+        audio = []; ready = false; releasedEarly = false; cancelledEarly = false; startedAt = Date()
         levels = Array(repeating: 0, count: levels.count)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         Task { await start(context: context) }
@@ -521,6 +525,7 @@ private final class ConverterBox: @unchecked Sendable {
         recorder.onSamples = { [weak self] samples, level in self?.take(samples, level: level) }
         do { try recorder.start() } catch { stop(error: "麦克风打不开：\(error.localizedDescription)"); return }
         self.recorder = recorder
+        if cancelledEarly { stop(error: nil); return }
         if releasedEarly { stop(error: "说话时间太短"); return }
         phase = .listening
         log.info("voice press engine=\(first == .volcano ? "volcano" : "apple", privacy: .public) mode=\(p.mode.rawValue, privacy: .public)")
@@ -586,7 +591,10 @@ private final class ConverterBox: @unchecked Sendable {
 
     /// The finger lifted. Returns the text to use, or nil when cancelled or nothing was heard.
     @discardableResult func release(as zone: VoiceZone) async -> String? {
-        if phase == .starting { releasedEarly = true; return nil }
+        if phase == .starting {
+            if zone == .cancel { cancelledEarly = true } else { releasedEarly = true }
+            return nil
+        }
         guard phase == .listening else { return nil }
         // Still connecting: what was recorded has not reached the recognizer yet.
         if !ready, let recognizer { ready = true; recognizer.append(audio) }
@@ -608,13 +616,15 @@ private final class ConverterBox: @unchecked Sendable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private func stop(error: String) {
+    private func stop(error: String?) {
         watchdog?.cancel()
         recorder?.stop(); recorder = nil
         recognizer?.cancel(); recognizer = nil
-        lastError = error
+        if let error {
+            lastError = error
+            log.error("voice stopped: \(error, privacy: .public)")
+        }
         phase = .idle
-        log.error("voice stopped: \(error, privacy: .public)")
     }
 
     func clearError() { lastError = nil }

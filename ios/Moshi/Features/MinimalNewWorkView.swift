@@ -23,6 +23,7 @@ struct MinimalNewWorkView: View {
     @State private var activeSheet: NewWorkSheet? = nil
     @State private var envSheetPage: EnvSheetPage = .root
     @State private var didBootstrap = false
+    @State private var talkBar = VoiceSettings.shared.preferences.talkBar
 
     init(
         prefill: SessionCreationPrefill? = nil,
@@ -86,9 +87,13 @@ struct MinimalNewWorkView: View {
             }
         }
         .onAppear {
+            talkBar = VoiceSettings.shared.preferences.talkBar
             guard !didBootstrap else { return }
             didBootstrap = true
             flow.bootstrap(store: store, prefill: prefill)
+        }
+        .onChange(of: VoiceSettings.shared.preferences.talkBar) { _, newValue in
+            if talkBar != newValue { talkBar = newValue }
         }
         .sheet(item: $activeSheet) { sheet in
             sheetContent(for: sheet)
@@ -234,31 +239,130 @@ struct MinimalNewWorkView: View {
         .accessibilityIdentifier(accessibilityID)
     }
 
+    private var voiceContext: VoiceContext {
+        VoiceContext(
+            names: [flow.env.label, flow.dir.name, flow.selectedAgent.displayName],
+            recentText: flow.draftText,
+            agentLine: nil
+        )
+    }
+
+    private func handleVoiceFinished(_ spoken: String, _ zone: VoiceZone) {
+        flow.draftText = SegmentedTranscript.join(flow.draftText, spoken)
+        guard zone == .send,
+              VoiceSettings.shared.preferences.afterRelease == .send,
+              flow.canSubmit else { return }
+        Task {
+            if let session = await flow.submit(store: store) {
+                Haptics.success()
+                onCreated(session)
+            }
+        }
+    }
+
+    @ViewBuilder
     private var composerRow: some View {
-        MinimalCapsuleComposer(
-            text: $flow.draftText,
-            placeholder: "描述任务，直接开始…",
-            context: .work,
-            models: MinimalAgentOption.defaults,
-            selectedModelID: $flow.selectedAgentID,
-            effort: $flow.effort,
-            permissionLabel: flow.permission.rawValue,
-            canSend: flow.canSubmit,
-            isSendingOrRunning: flow.isSubmitting,
-            callbacks: MinimalCapsuleComposerCallbacks(
-                onPermission: {
-                    activeSheet = .permission
+        if talkBar {
+            VStack(spacing: 6) {
+                if !flow.draftText.isEmpty {
+                    VoiceDraftPreview(
+                        text: flow.draftText,
+                        font: .subheadline,
+                        foreground: palette.ink,
+                        secondary: palette.secondary,
+                        background: palette.dark ? palette.fill : palette.card,
+                        edit: {
+                            talkBar = false
+                            VoiceSettings.shared.preferences.talkBar = false
+                        }
+                    )
                 }
-            ),
-            onSend: {
-                Task {
-                    if let session = await flow.submit(store: store) {
-                        Haptics.success()
-                        onCreated(session)
+                HStack(spacing: 8) {
+                    Button {
+                        talkBar = false
+                        VoiceSettings.shared.preferences.talkBar = false
+                    } label: {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(palette.ink)
+                            .frame(width: 38, height: 38)
+                            .background(palette.fill, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换到键盘")
+
+                    HoldToTalkButton(
+                        background: palette.dark ? palette.fill : palette.card,
+                        foreground: palette.ink,
+                        height: 40,
+                        title: flow.draftText.isEmpty ? "按住 说话" : "按住 接着说",
+                        canEdit: true,
+                        releaseTitle: VoiceSettings.shared.preferences.afterRelease.title(terminal: false),
+                        context: { voiceContext },
+                        finished: handleVoiceFinished
+                    )
+
+                    if flow.canSubmit {
+                        Button {
+                            Haptics.tap()
+                            Task {
+                                if let session = await flow.submit(store: store) {
+                                    Haptics.success()
+                                    onCreated(session)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(palette.invertedFg)
+                                .frame(width: 38, height: 38)
+                                .background(palette.invertedBg, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("发送")
                     }
                 }
             }
-        )
+        } else {
+            MinimalCapsuleComposer(
+                text: $flow.draftText,
+                placeholder: "描述任务，直接开始…",
+                context: .work,
+                models: MinimalAgentOption.defaults,
+                selectedModelID: $flow.selectedAgentID,
+                effort: $flow.effort,
+                permissionLabel: flow.permission.rawValue,
+                canSend: flow.canSubmit,
+                isSendingOrRunning: flow.isSubmitting,
+                voice: MinimalCapsuleVoiceConfig(
+                    canEdit: true,
+                    releaseTitle: { VoiceSettings.shared.preferences.afterRelease.title(terminal: false) },
+                    context: { voiceContext },
+                    onFinished: handleVoiceFinished,
+                    onSwitchToTalkBar: {
+                        talkBar = true
+                        VoiceSettings.shared.preferences.talkBar = true
+                    }
+                ),
+                callbacks: MinimalCapsuleComposerCallbacks(
+                    onVoice: {
+                        talkBar = true
+                        VoiceSettings.shared.preferences.talkBar = true
+                    },
+                    onPermission: {
+                        activeSheet = .permission
+                    }
+                ),
+                onSend: {
+                    Task {
+                        if let session = await flow.submit(store: store) {
+                            Haptics.success()
+                            onCreated(session)
+                        }
+                    }
+                }
+            )
+        }
     }
 
     // MARK: Native Inset Sheets

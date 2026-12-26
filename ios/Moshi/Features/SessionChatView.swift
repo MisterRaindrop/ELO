@@ -608,19 +608,58 @@ struct SessionChatView: View {
                     .font(.caption2).foregroundStyle(palette.secondary).padding(.horizontal, 14)
             }
             if talkBar {
-                HStack(spacing: 8) {
-                    Button {
-                        focusDraft()
-                    } label: {
-                        Image(systemName: "keyboard")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(palette.ink)
-                            .frame(width: 36, height: 36)
-                            .background(palette.fill, in: Circle())
+                VStack(spacing: 6) {
+                    if !draft.isEmpty {
+                        VoiceDraftPreview(
+                            text: draft,
+                            font: .subheadline,
+                            foreground: palette.ink,
+                            secondary: palette.secondary,
+                            background: palette.dark ? palette.fill : palette.card,
+                            edit: focusDraft
+                        )
                     }
-                    .buttonStyle(.plain)
-                    voiceComposerInput(background: palette.dark ? palette.fill : palette.card,
-                                       foreground: palette.ink, secondary: palette.secondary)
+                    HStack(spacing: 8) {
+                        Button {
+                            focusDraft()
+                        } label: {
+                            Image(systemName: "keyboard")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(palette.ink)
+                                .frame(width: 38, height: 38)
+                                .background(palette.fill, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换到键盘")
+                        .accessibilityIdentifier("voice.keyboard")
+
+                        HoldToTalkButton(
+                            background: palette.dark ? palette.fill : palette.card,
+                            foreground: palette.ink,
+                            height: 40,
+                            title: draft.isEmpty ? "按住 说话" : "按住 接着说",
+                            canEdit: true,
+                            releaseTitle: voiceReleaseTitle,
+                            context: { voiceContext },
+                            finished: voiceFinished
+                        )
+
+                        if !draft.isEmpty, canSend, !(model.sending || simulator?.isSubmitting == true) {
+                            Button {
+                                Haptics.tap()
+                                submit(queueing: queueing)
+                            } label: {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(palette.invertedFg)
+                                    .frame(width: 38, height: 38)
+                                    .background(palette.invertedBg, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(queueing ? "本轮结束后发送" : "发送")
+                            .accessibilityIdentifier("voice.send")
+                        }
+                    }
                 }
                 .padding(.horizontal, 6)
             } else {
@@ -632,14 +671,27 @@ struct SessionChatView: View {
                     selectedModelID: modelSelection,
                     effort: effortSelection,
                     permissionLabel: prefs.permission,
+                    hasAttachments: !contextAttachments.isEmpty || !pendingAttachments.isEmpty,
                     canSend: canSend,
                     isSendingOrRunning: model.sending || simulator?.isSubmitting == true,
                     onStop: interrupt,
+                    voice: MinimalCapsuleVoiceConfig(
+                        canEdit: true,
+                        releaseTitle: { voiceReleaseTitle },
+                        context: { voiceContext },
+                        onFinished: voiceFinished,
+                        onSwitchToTalkBar: {
+                            focused = false
+                            talkBar = true
+                            VoiceSettings.shared.preferences.talkBar = true
+                        }
+                    ),
                     callbacks: MinimalCapsuleComposerCallbacks(
                         onCamera: store.capabilities.contains("mobile:session-upload-directory") ? { focused = false; showAttachments = true } : nil,
                         onPhotos: store.capabilities.contains("mobile:session-upload-directory") ? { focused = false; showAttachments = true } : nil,
                         onFiles: store.capabilities.contains("mobile:session-upload-directory") ? { focused = false; showAttachments = true } : nil,
                         onVoice: {
+                            focused = false
                             talkBar = true
                             VoiceSettings.shared.preferences.talkBar = true
                         },
@@ -663,6 +715,9 @@ struct SessionChatView: View {
                 .padding(.horizontal, 6)
                 .focused($focused)
             }
+        }
+        .onChange(of: VoiceSettings.shared.preferences.talkBar) { _, newValue in
+            if talkBar != newValue { talkBar = newValue }
         }
     }
 
