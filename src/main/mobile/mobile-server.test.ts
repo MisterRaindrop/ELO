@@ -150,6 +150,28 @@ describe("authenticated native mobile service", () => {
   });
   afterEach(async () => { await server?.stop(); await rm(directory, { recursive: true, force: true }); });
 
+  it("skips workspace construction for result-only and matching device-bound delta reads", async () => {
+    const command = "mobile:bot-snapshot";
+    commands.set(command, () => ({ unchanged: true }));
+    const snapshot = vi.spyOn(serverOptions, "snapshot");
+    let version = "one";
+    serverOptions.workspaceSourceVersion = () => version;
+    const request = (input: object, who = token) => call("/v1/command", { command, ...input }, who);
+    expect((await request({ responseMode: "result-only" })).body).toEqual({ result: { unchanged: true } });
+    expect(snapshot).not.toHaveBeenCalled();
+    const first = (await request({ responseMode: "delta" })).body;
+    expect(first).toMatchObject({ workspace: expect.any(Object), sync: { revision: 1 } });
+    const delta = { responseMode: "delta", knownWorkspaceRevision: first.workspaceRevision };
+    expect((await request(delta)).body).toEqual({
+      result: { unchanged: true }, workspaceRevision: first.workspaceRevision, workspaceUnchanged: true,
+    });
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect((await request(delta, await pair())).body.workspaceRevision).not.toBe(first.workspaceRevision);
+    version = "two";
+    expect((await request(delta)).body.workspace).toBeDefined();
+    expect((await request({})).body).toMatchObject({ workspace: expect.any(Object), sync: { revision: 4 } });
+  });
+
   it("compresses UTF-8 JSON only for explicit gzip acceptance and sends one header of each name", async () => {
     const result = { text: "多字节".repeat(400) };
     commands.set("mobile:bot-snapshot", () => result);
@@ -555,6 +577,24 @@ describe("authenticated native mobile service", () => {
       await call("/v1/terminal/close", { connectionID: connectionId });
       expect(unsubscribe).toHaveBeenCalledOnce();
     } finally { openMirror.mockRestore(); }
+  });
+  it("discards a late terminal after its host closed without invalidating a new attachment", async () => {
+    let release!: () => void;
+    vi.mocked(terminal.open).mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve({ connectionId: "stale", transport: "ssh" });
+    }));
+    const open = () => call("/v1/terminal/open", { ...terminalInput, requestId: randomUUID() });
+    const pending = open();
+    await vi.waitFor(() => expect(terminal.open).toHaveBeenCalledOnce());
+    server.closeHost(terminalInput.hostID);
+    const fresh = await open();
+    release();
+    expect((await pending).status).toBe(401);
+    expect(fresh.status).toBe(200);
+    expect(terminal.close).toHaveBeenCalledExactlyOnceWith("stale");
+    expect(terminal.ready).toHaveBeenCalledExactlyOnceWith(fresh.body.connectionId);
+    expect((await open()).body.connectionId).toBe(fresh.body.connectionId);
+    expect(terminal.open).toHaveBeenCalledTimes(2);
   });
   it("reuses one attachable stream across new request IDs and only resizes it when the grid changes", async () => {
     const input = { ...terminalInput, requestId: "original-attachment", attachmentId: "phone-view" };
@@ -1267,6 +1307,59 @@ describe("authenticated native mobile service", () => {
     expect((await binary("/v1/files/upload?hostId=h&directory=%2Ftmp&name=..%2Fsecret", Buffer.from("no"))).status).toBe(400);
     expect(files.upload).toHaveBeenCalledTimes(1);
   });
+  it.each(["upload", "download"])("cancels the active host %s on HTTP disconnect and holds its slot until cleanup", async (direction) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const signals: AbortSignal[] = [];
+    const wait = async (signal?: AbortSignal) => {
+      signals.push(signal!);
+      await gate;
+      signal!.throwIfAborted();
+      return { name: "test" };
+    };
+    files.upload = async (_host, _directory, _path, signal) => wait(signal);
+    files.download = async (_host, _remote, _path, _kind, signal) => wait(signal);
+    const upload = direction === "upload";
+    const path = upload ? "/v1/files/upload?hostId=h&directory=/tmp&name=test" : "/v1/files/download?hostId=h&path=/tmp/test";
+    const requests = [0, 1].map(() => {
+      const req = request(server.url + path, { method: upload ? "POST" : "GET", rejectUnauthorized: false, agent: false,
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/octet-stream" } });
+      req.on("error", () => {});
+      req.end(upload ? Buffer.from("test") : undefined);
+      return req;
+    });
+    try {
+      await vi.waitFor(() => expect(signals).toHaveLength(2));
+      for (const req of requests) req.destroy();
+      await vi.waitFor(() => expect(signals.every((signal) => signal.aborted)).toBe(true));
+      expect((await binary(path, upload ? Buffer.from("test") : undefined)).status).toBe(429);
+    } finally {
+      release();
+      for (const req of requests) req.destroy();
+    }
+    await vi.waitFor(async () => expect(await readdir(join(directory, "transfers"))).toEqual([]));
+    files.upload = async () => ({ name: "fresh" });
+    expect((await binary("/v1/files/upload?hostId=h&directory=/tmp&name=fresh", Buffer.from("test"))).status).toBe(200);
+  });
+  it("limits aggregate transfers on a host and across all hosts while admitting other devices", async () => {
+    const devices = [token, await pair(), await pair(), await pair(), await pair()];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const download = files.download;
+    files.download = vi.fn(async (...args: Parameters<typeof download>) => { await gate; return download(...args); });
+    const fetch = (device: number, host: string) => rawCall(`/v1/files/download?hostId=${host}&path=/tmp/file`, undefined, devices[device]);
+    const pending = [fetch(0, "a"), fetch(0, "a"), fetch(1, "a"), fetch(1, "a")];
+    try {
+      await vi.waitFor(() => expect(files.download).toHaveBeenCalledTimes(4));
+      expect((await fetch(2, "a")).status).toBe(429);
+      pending.push(fetch(2, "b"), fetch(2, "b"), fetch(3, "b"), fetch(3, "b"));
+      await vi.waitFor(() => expect(files.download).toHaveBeenCalledTimes(8));
+      expect((await fetch(4, "c")).status).toBe(429);
+    } finally { release(); }
+    expect((await Promise.all(pending)).every(({ status }) => status === 200)).toBe(true);
+    await vi.waitFor(async () => expect(await readdir(join(directory, "transfers"))).toEqual([]));
+    expect((await fetch(4, "c")).status).toBe(200);
+  });
   it("keeps a large file download uncompressed even when gzip is accepted", async () => {
     const payload = Buffer.alloc(4_096, 255);
     vi.mocked(files.download).mockImplementationOnce(async (_hostId, _remotePath, destination) => {
@@ -1305,6 +1398,7 @@ describe("authenticated native mobile service", () => {
     { end: "revoked", folder: false }, { end: "expired", folder: false },
     { end: "revoked", folder: true }, { end: "expired", folder: true },
     { end: "client-cancelled", folder: false }, { end: "service-stopped", folder: true },
+    { end: "host-closed", folder: false },
   ])("cleans a paused upload without waiting for more bytes when $end (folder=$folder)", async ({ end, folder }) => {
     files.supportsFolders = true;
     const prefix = Buffer.alloc(1024, 0xa5);
@@ -1325,12 +1419,13 @@ describe("authenticated native mobile service", () => {
       if (end === "revoked") await server.revokeAll();
       else if (end === "expired") clock += 91 * 24 * 60 * 60_000;
       else if (end === "service-stopped") await server.stop();
+      else if (end === "host-closed") server.closeHost("h");
       else req.destroy();
       await vi.waitFor(() => expect(closed).toBe(true), { timeout: 2500 });
       await vi.waitFor(async () => expect(await readdir(join(directory, "transfers"))).toEqual([]));
       expect(files.upload).not.toHaveBeenCalled();
       if (end === "service-stopped") { server = new MobileServer(serverOptions); await server.start(); }
-      else if (end !== "client-cancelled") {
+      else if (end === "revoked" || end === "expired") {
         expect((await call("/v1/snapshot")).status).toBe(401); token = await pair();
       }
       const fresh = await Promise.all([0, 1].map((index) => binary(`/v1/files/upload?hostId=h&directory=%2Ftemporary&name=fresh-${index}`, Buffer.from([0, 1, 2, 255]))));
@@ -2461,6 +2556,34 @@ describe("mobile device permissions over the in-memory relay", () => {
     expect((await call("/v1/notifications/register", { kind: "bot_needs_you" }, scoped)).status).toBe(403);
     expect(server.pairedDevices).toContainEqual(expect.objectContaining({ allowedProjectIds }));
   });
+  it("reserves transfer slots before scoped path lookup and releases failed reservations", async () => {
+    const root = join(directory, "project");
+    await mkdir(root);
+    const file = join(root, "file.bin");
+    await writeFile(file, "bytes");
+    const snapshot = serverOptions.snapshot;
+    serverOptions.snapshot = () => ({ ...snapshot() as object, hosts: [{ id: "h", isLocal: true }] });
+    token = await pair({ allowedProjectIds: [root] });
+    const scoped = server as unknown as { scopedFilePath(scope: unknown, host: string, path: string): Promise<string> };
+    const original = scoped.scopedFilePath.bind(server);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const lookup = vi.spyOn(scoped, "scopedFilePath").mockImplementation(async (...args) => { await gate; return original(...args); });
+    const download = (path: string) => binary(`/v1/files/download?${new URLSearchParams({ hostId: "h", path })}`);
+    const pending = [download(file), download(join(root, "missing"))];
+    try {
+      await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(2));
+      let thirdStatus: number | undefined;
+      const third = download(file).then(({ status }) => { thirdStatus = status; });
+      await vi.waitFor(() => expect(thirdStatus).toBe(429));
+      await third;
+      expect(lookup).toHaveBeenCalledTimes(2);
+      expect(files.download).not.toHaveBeenCalled();
+    } finally { release(); }
+    expect((await Promise.all(pending)).map(({ status }) => status)).toEqual([200, 403]);
+    await vi.waitFor(async () => expect(await readdir(join(directory, "transfers"))).toEqual([]));
+    expect((await Promise.all([download(file), download(file)])).map(({ status }) => status)).toEqual([200, 200]);
+  });
   it("uses canonical local paths for scoped files and rejects unrelated hosts and filesystem paths", async () => {
     const root = join(directory, "project");
     const neighbor = join(directory, "project-other");
@@ -2491,7 +2614,7 @@ describe("mobile device permissions over the in-memory relay", () => {
     expect(read).toHaveBeenCalledExactlyOnceWith({ hostId: "h", path: await realpath(allowed) });
     expect((await download(allowed)).status).toBe(200);
     expect((await upload(root)).status).toBe(200);
-    expect(files.upload).toHaveBeenCalledExactlyOnceWith("h", await realpath(root), expect.any(String));
+    expect(files.upload).toHaveBeenCalledExactlyOnceWith("h", await realpath(root), expect.any(String), expect.any(AbortSignal));
     token = await pair({ accessMode: "read-only", allowedProjectIds: [root] });
     expect((await download(allowed)).status).toBe(200);
     expect((await upload(root)).status).toBe(403);

@@ -30,6 +30,23 @@ async function finishedJob(worker: ReturnType<typeof createKnowledgeWorker>, job
 }
 
 describe("knowledge worker", () => {
+  it("loads previews without opening summary details or documents for session lists and the feed", async () => {
+    raw.listSessionPreviews = vi.fn(async () => [fakeSummary({ id: "session", title: "Preview" })]);
+    const details = vi.spyOn(raw, "listSessions");
+    const worker = createKnowledgeWorker(host, raw);
+    try {
+      expect(await worker.handlePanelRequest("sessions.list", {})).toMatchObject({
+        sessions: [{ id: "session", title: "Preview", documents: [] }],
+      });
+      expect(raw.listSessionPreviews).toHaveBeenCalledWith(expect.objectContaining({ limit: 200 }));
+      expect(await worker.handlePanelRequest("feed", {})).toMatchObject({ items: [{ id: "session", title: "Preview" }] });
+      expect(raw.listSessionPreviews).toHaveBeenCalledTimes(2);
+      expect(details).not.toHaveBeenCalled();
+    } finally {
+      await worker.dispose();
+    }
+  });
+
   it("reports exact raw counts and independent health when Git initialization fails", async () => {
     writeFileSync(join(host.dataDirPath, "knowledge"), "blocks git init");
     host.settingsValue.collectHosts = ["host-a", "host-missing"];

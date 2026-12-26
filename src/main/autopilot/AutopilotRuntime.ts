@@ -335,12 +335,7 @@ export class AutopilotRuntime {
         return { exitCode: check.exitCode, output: check.output };
       },
       forge: this.forge,
-      getLastLoopRunFinishedAt: (loopId) => {
-        const finished = this.store.listRuns({ limit: 200 })
-          .filter((run) => run.loopId === loopId && run.finishedAt)
-          .sort((a, b) => (b.finishedAt ?? "").localeCompare(a.finishedAt ?? ""));
-        return finished[0]?.finishedAt;
-      },
+      getLastLoopRunFinishedAt: (loopId) => this.store.lastLoopRunFinishedAt(loopId),
     });
 
     this.mobile = new MobileAutopilot(this.store, {
@@ -364,9 +359,9 @@ export class AutopilotRuntime {
     return localized(this.language, english, chinese);
   }
 
-  async start(): Promise<void> {
+  async start(probes?: ReadonlyMap<string, Promise<void>>): Promise<void> {
     await this.controlServer.start();
-    this.engine.start();
+    this.engine.start(probes);
     this.scheduler.start();
   }
 
@@ -486,7 +481,9 @@ export class AutopilotRuntime {
     return {
       getSettings: () => store.getSettings(),
       getProject: (projectId) => store.getProject(projectId),
-      listRuns: () => store.listRuns({ limit: 500 }),
+      listQueuedRunIds: (limit, blocked, probing) => store.listQueuedRunIds(limit, blocked, probing),
+      listRecoverableRuns: () => store.listRecoverableRuns(),
+      listDirectLockCandidates: () => store.listDirectLockCandidates(),
       getRun: (runId) => store.getRun(runId),
       createRun: (run) => store.createRun(run),
       updateRun: (runId, patch) => {
@@ -506,16 +503,7 @@ export class AutopilotRuntime {
       listFindings: (runId) => store.listFindings(runId),
       addFinding: (finding: AutopilotFinding) => store.addFinding(finding),
       createDecision: (decision: DecisionGateRecord) => store.createDecision(decision),
-      getDecision: (decisionId) => {
-        const all = store.listOpenDecisions();
-        const found = all.find((item) => item.id === decisionId);
-        if (found) return found;
-        for (const run of store.listRuns({ limit: 200 })) {
-          const match = store.listDecisions(run.id).find((item) => item.id === decisionId);
-          if (match) return match;
-        }
-        return undefined;
-      },
+      getDecision: (decisionId) => store.getDecision(decisionId),
       updateDecision: (decisionId, patch) => {
         if (patch.status === "answered" && patch.answer !== undefined) {
           const answered = store.answerDecision(decisionId, patch.answer, patch.answeredBy ?? "desktop");
@@ -529,15 +517,7 @@ export class AutopilotRuntime {
       },
       listDecisions: (runId) => (runId ? store.listDecisions(runId) : store.listOpenDecisions()),
       createApproval: (approval: AutopilotApprovalRecord) => store.createApproval(approval),
-      getApproval: (approvalId) => {
-        const open = store.listOpenApprovals().find((item) => item.id === approvalId);
-        if (open) return open;
-        for (const run of store.listRuns({ limit: 200 })) {
-          const match = store.listApprovals(run.id).find((item) => item.id === approvalId);
-          if (match) return match;
-        }
-        return undefined;
-      },
+      getApproval: (approvalId) => store.getApproval(approvalId),
       updateApproval: (approvalId, patch) => {
         if (patch.status === "approved" || patch.status === "denied") {
           const decided = store.decideApproval(approvalId, patch.status, patch.decidedBy ?? "desktop");
@@ -548,16 +528,10 @@ export class AutopilotRuntime {
       listApprovals: (runId) => (runId ? store.listApprovals(runId) : store.listOpenApprovals()),
       listComments: (runId) => store.listComments(runId),
       updateComment: (commentId, patch) => {
-        for (const run of store.listRuns({ limit: 200 })) {
-          const existing = store.listComments(run.id).find((c) => c.id === commentId);
-          if (existing) {
-            if (patch.status === "sent") {
-              store.markCommentsSent(run.id, [commentId]);
-            }
-            return { ...existing, ...patch } satisfies InlineReviewComment;
-          }
-        }
-        throw new Error(this.copy(`Comment not found: ${commentId}`, `批注不存在：${commentId}`));
+        const existing = store.getComment(commentId);
+        if (!existing) throw new Error(this.copy(`Comment not found: ${commentId}`, `批注不存在：${commentId}`));
+        if (patch.status === "sent") store.markCommentsSent(existing.runId, [commentId]);
+        return { ...existing, ...patch } satisfies InlineReviewComment;
       },
       createSubWorker: (worker: SubWorkerRecord) => store.createSubWorker(worker),
       getSubWorker: (workerId) => store.getSubWorker(workerId),

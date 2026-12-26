@@ -85,7 +85,7 @@ type RelayEntry = {
 // The relay-specific installer API can land independently of these lifecycle changes.
 type RelayInstaller = {
   ensure(host: HostRecord, profile: string, engine: RemoteDaemonEngine, options: { relayOnly: true }): ReturnType<RemoteDaemonInstaller["ensure"]>;
-  probeReadOnly?(host: HostRecord): Promise<RemoteMcpProbeSummary>;
+  probeReadOnly?(host: HostRecord, signal?: AbortSignal): Promise<RemoteMcpProbeSummary>;
 };
 
 const MIB = 1024 * 1024;
@@ -165,7 +165,7 @@ export class RemoteDaemonHosts implements RemoteDaemonClients {
     return this.entries.get(hostId)?.endpoints.forwarding ?? null;
   }
 
-  async probeReadOnly(host: HostRecord): Promise<RemoteMcpProbeSummary> {
+  async probeReadOnly(host: HostRecord, signal?: AbortSignal): Promise<RemoteMcpProbeSummary> {
     let artifacts: RemoteDaemonArtifacts;
     try {
       artifacts = this.loadArtifacts();
@@ -174,7 +174,8 @@ export class RemoteDaemonHosts implements RemoteDaemonClients {
     }
     // Never fall back to probe(), which creates the remote installation root.
     const installer: RelayInstaller = this.installer(artifacts);
-    return installer.probeReadOnly?.(host) ?? this.unavailableProbe("这个 Moshi 版本不支持远程后台进程的只读预检");
+    signal?.throwIfAborted();
+    return installer.probeReadOnly?.(host, signal) ?? this.unavailableProbe("这个 Moshi 版本不支持远程后台进程的只读预检");
   }
 
   async ensureRelay(host: HostRecord, options: { upgrade?: boolean; refresh?: boolean } = {}): Promise<RemoteRelayEndpoint> {

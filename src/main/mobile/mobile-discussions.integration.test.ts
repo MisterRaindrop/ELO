@@ -206,6 +206,7 @@ describe("persisted mobile assistant workflow", () => {
       list: () => botExecutions,
       active: () => botExecutions.filter((execution) => !["done", "failed", "cancelled"].includes(String(execution.state))),
       pendingApproval: (id: string) => botApprovals.find((approval) => approval.executionId === id),
+      pendingApprovals: () => botApprovals,
     } as unknown as ExecutionStore,
       new BotScheduleStore(botDatabase), () => structuredClone(state), async () => "GPT-6 Sol", async () => [{ provider: "codex", id: "gpt-6-sol", label: "GPT-6 Sol", supportedEfforts: ["low", "medium", "high"] }],
       botImages = new BotImageStore(join(directory, "bot-images")));

@@ -1,7 +1,7 @@
 import type { Language } from "../../shared/contracts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { AccountProviderId, ProviderAccountLaunchEnv } from "../../shared/provider-accounts";
@@ -1515,21 +1515,34 @@ export async function supportedEfforts(environment?: NodeJS.ProcessEnv, modelOve
   }
 }
 
+// Mobile polls also need this label when no Bot data has changed. Keep
+// only the derived display name and invalidate it on edits or file swaps.
+let modelLabelCache: { key: string; label: string } | undefined;
+
 /** A compact, human-readable name for the model behind the Bot composer. */
 export async function configuredModelLabel(): Promise<string> {
   const env = await loginEnvironment();
   const home = env.CODEX_HOME || join(homedir(), ".codex");
   try {
-    const config = await readFile(join(home, "config.toml"), "utf8");
+    const configPath = join(home, "config.toml");
+    const modelsPath = join(home, "models_cache.json");
+    const files = await Promise.all([configPath, modelsPath].map((path) => stat(path, { bigint: true })));
+    const key = JSON.stringify([home, ...files.map((f) => [f.dev, f.ino, f.size, f.mtimeNs, f.ctimeNs].join(":"))]);
+    if (modelLabelCache?.key === key) return modelLabelCache.label;
+    const config = await readFile(configPath, "utf8");
     const model = topLevelModel(config);
-    if (!model) return "Codex";
-    const cache = JSON.parse(await readFile(join(home, "models_cache.json"), "utf8")) as {
+    if (!model) {
+      modelLabelCache = { key, label: "Codex" };
+      return "Codex";
+    }
+    const cache = JSON.parse(await readFile(modelsPath, "utf8")) as {
       models?: Array<{ slug?: string; display_name?: string; displayName?: string }>;
     };
     const entry = cache.models?.find((candidate) => candidate.slug === model);
     const label = entry?.display_name?.trim() || entry?.displayName?.trim() || model;
     // Codex names use a version hyphen and often another hyphen before the family.
-    return label.replace(/-([A-Za-z][A-Za-z0-9.]*)$/u, " $1");
+    modelLabelCache = { key, label: label.replace(/-([A-Za-z][A-Za-z0-9.]*)$/u, " $1") };
+    return modelLabelCache.label;
   } catch {
     return "Codex";
   }

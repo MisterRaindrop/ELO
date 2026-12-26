@@ -1,9 +1,13 @@
+import { getEventListeners } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildPluginWorkerEnv, startPluginWorker, type PluginWorkerHandle } from "./plugin-worker-process";
+import { wrapCommandAsync } from "../sandbox";
 import { WORKER_METHODS } from "../../shared/plugins/plugin-protocol";
+
+vi.mock("../sandbox", () => ({ wrapCommandAsync: vi.fn() }));
 
 /** A worker speaking the envelope by hand: echoes, calls the host, crashes, hangs or prints its env on request. */
 const FIXTURE = String.raw`
@@ -33,10 +37,20 @@ process.on("message", (m) => {
     return;
   }
   if (m.kind !== "req") return;
-  if (m.method === "worker.canIdleExit") return;
+  if (m.method === "worker.canIdleExit") {
+    if (dataDir === "/responsive") send({ moshi: 1, kind: "res", id: m.id, result: { ok: false, retryAfterMs: 500 } });
+    return;
+  }
   const { commandId } = m.params;
   if (commandId === "crash") process.exit(3);
   if (commandId === "hang") return;
+  if (commandId === "slow") return setTimeout(() => send({ moshi: 1, kind: "res", id: m.id, result: "done" }), 450);
+  if (commandId === "host-bytes") {
+    const id = hostId++;
+    pending.set(id, (res) => send({ moshi: 1, kind: "res", id: m.id, result: res.result ?? res.error }));
+    send({ moshi: 1, kind: "req", id, method: "hosts.list", params: { data: "x".repeat(m.params.bytes) } });
+    return;
+  }
   if (commandId === "env") return send({ moshi: 1, kind: "res", id: m.id, result: process.env });
   if (commandId === "host") {
     const id = hostId++;
@@ -154,6 +168,74 @@ describe("plugin worker process", () => {
     await expect(handle.request("command.invoke", { commandId: "x" }, 2_000, "x")).rejects.toMatchObject({ code: "unavailable" });
   });
 
+  it("fails closed on an unavailable async sandbox and cleans grants on cancellation during the probe", async () => {
+    const sandbox = { pluginRoot: directory };
+    const wrap = vi.mocked(wrapCommandAsync);
+    wrap.mockRejectedValueOnce(new Error("sandbox unavailable"));
+    await expect(start(directory, { sandbox })).rejects.toThrow("sandbox unavailable");
+    expect(wrap).toHaveBeenCalledWith(expect.any(String), [entryPath], expect.objectContaining({
+      required: true, networkAccess: "none", mode: "workspace-write",
+    }), expect.anything());
+    const controller = new AbortController();
+    const cleanup = vi.fn();
+    wrap.mockImplementationOnce(async (command, args, profile, options) => {
+      controller.abort(new Error("disabled during probe"));
+      return { command, args: [...args], cwd: profile.workspaceRoot, env: options?.env ?? {}, backend: "seatbelt", cleanup };
+    });
+    await expect(start(directory, { sandbox, startupSignal: controller.signal })).rejects.toThrow("disabled during probe");
+    expect(cleanup).toHaveBeenCalledOnce();
+  });
+
+  it("caps host-to-worker requests and releases slots and abort listeners after cancellation", async () => {
+    const { handle } = await start();
+    const controllers = Array.from({ length: 64 }, () => new AbortController());
+    const requests = controllers.map(({ signal }) => expect(handle.request("command.invoke", { commandId: "hang" }, 5_000, "hang", signal))
+      .rejects.toMatchObject({ code: "cancelled" }));
+    await expect(handle.request("command.invoke", { commandId: "echo" }, 2_000, "echo")).rejects.toMatchObject({ code: "rate_limited" });
+    controllers[0]!.abort();
+    await requests[0];
+    const signal = new AbortController().signal;
+    await expect(handle.request("command.invoke", { commandId: "echo" }, 2_000, "echo", signal)).resolves.toEqual({ echo: { commandId: "echo" } });
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+    for (const controller of controllers) controller.abort();
+    await Promise.all(requests);
+    expect(controllers.every(({ signal }) => getEventListeners(signal, "abort").length === 0)).toBe(true);
+  });
+
+  it("distinguishes oversized calls from aggregate pressure in both directions and recovers the byte budget", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const executeHostCall = vi.fn<Parameters<typeof startPluginWorker>[0]["executeHostCall"]>(async () => {
+      await pending;
+      return { ok: true, value: "ok" };
+    });
+    const { handle } = await start("/data", { maxInFlightBytes: 1024, executeHostCall });
+    const large = (bytes: number, signal?: AbortSignal) => handle.request("command.invoke", { commandId: "hang", data: "x".repeat(bytes) }, 3_000, "hang", signal);
+    const fromWorker = (bytes: number) => handle.request("command.invoke", { commandId: "host-bytes", bytes }, 3_000, "host");
+    await expect(large(1025)).rejects.toMatchObject({ code: "too_large" });
+    const controller = new AbortController();
+    const first = expect(large(650, controller.signal)).rejects.toMatchObject({ code: "cancelled" });
+    await expect(large(650)).rejects.toMatchObject({ code: "rate_limited" });
+    controller.abort();
+    await first;
+    await expect(fromWorker(1025)).resolves.toMatchObject({ code: "too_large" });
+    expect(executeHostCall).not.toHaveBeenCalled();
+    const held = fromWorker(650);
+    await expect(fromWorker(650)).resolves.toMatchObject({ code: "rate_limited" });
+    expect(executeHostCall).toHaveBeenCalledOnce();
+    release();
+    await expect(held).resolves.toBe("ok");
+    await expect(fromWorker(650)).resolves.toBe("ok");
+  });
+
+  it("keeps unrelated work alive when a timed-out handler is cancelled on a responsive worker", async () => {
+    const { handle } = await start("/responsive");
+    const slow = handle.request("command.invoke", { commandId: "slow" }, 2_000, "slow");
+    await expect(handle.request("command.invoke", { commandId: "hang" }, 75, "hang")).rejects.toMatchObject({ code: "timeout" });
+    await expect(slow).resolves.toBe("done");
+    await expect(handle.request("command.invoke", { commandId: "host" }, 2_000, "host")).resolves.toEqual([{ hostId: "h" }]);
+  });
+
   it("times out and terminates a worker that ignores cancellation", async () => {
     const { handle } = await start();
     const exited = new Promise<NodeJS.Signals | null>((resolve) => handle.onExit((_code, signal) => resolve(signal)));
@@ -218,6 +300,10 @@ describe("plugin worker process", () => {
     await aborted;
     expect(executeHostCall).toHaveBeenCalledExactlyOnceWith("model.complete", { system: "s", prompt: "p", purpose: "summary" }, expect.any(AbortSignal));
     expect(executeHostCall.mock.calls[0][2].aborted).toBe(true);
+  });
+
+  it("observes an executable startup error before the ready timeout", async () => {
+    await expect(start("/data", { forkOptions: { execPath: join(directory, "missing-node") } })).rejects.toThrow(/ENOENT/u);
   });
 
   it("fails to start on a fatal report or no ready in time", async () => {

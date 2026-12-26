@@ -71,6 +71,89 @@ async function connectedPair(route: "uplink" | "direct", binary = false) {
   return { client, sockets, requests, reply, output, disconnected };
 }
 
+it.each([false, true])("routes 1,000 events to one of 100 session subscriptions, binary=%s", async (binary) => {
+  const { client, output } = await connectedPair("direct", binary);
+  const global = vi.fn();
+  const other = vi.fn();
+  const selected = vi.fn();
+  const off = Array.from({ length: 99 }, (_, i) => client.onSessionEvent(`other-${i}`, other));
+  off.push(client.onSessionEvent("id", selected));
+  client.onEvent(global);
+  for (let i = 0; i < 1_000; i++) output();
+  expect(selected).toHaveBeenCalledTimes(1_000);
+  expect(global).toHaveBeenCalledTimes(1_000);
+  expect(other).not.toHaveBeenCalled();
+  for (const unsubscribe of off) unsubscribe();
+  expect(client["sessionListeners"].size).toBe(0);
+  output();
+  expect(selected).toHaveBeenCalledTimes(1_000);
+  expect(global).toHaveBeenCalledTimes(1_001);
+  client.disconnect();
+});
+
+it("isolates faulty session listeners and ignores stale removal after a reconnect", async () => {
+  const { client, sockets, output } = await connectedPair("direct");
+  const selected = vi.fn();
+  client.onSessionEvent("id", () => { throw new Error("sync"); });
+  client.onSessionEvent("id", async () => { throw new Error("async"); });
+  const removeOld = client.onSessionEvent("id", selected);
+  output();
+  expect(selected).toHaveBeenCalledOnce();
+  client.disconnect();
+  expect(client["sessionListeners"].size).toBe(0);
+  await client.connect();
+  const removeNew = client.onSessionEvent("id", selected);
+  removeOld();
+  output(); // Old transport.
+  expect(selected).toHaveBeenCalledOnce();
+  sockets[3].emit("data", Buffer.from('{"type":"event","event":"exit","sessionId":"id","exitCode":0,"signal":null}\n'));
+  expect(selected).toHaveBeenLastCalledWith(expect.objectContaining({ event: "exit" }));
+  removeNew();
+  removeNew();
+  expect(client["sessionListeners"].size).toBe(0);
+  client.disconnect();
+});
+
+it("holds notifications and requests in wire order across repeated drain events, dropping aborted writes", async () => {
+  const { client, sockets: [socket], requests, reply } = await connectedPair("direct");
+  const write = socket.write;
+  vi.spyOn(socket, "write").mockImplementation((data) => { write(data); return false; });
+  const first = client.request("write", { id: "term", data: "paste" });
+  reply(0); // The daemon can acknowledge before the local socket drains.
+  await first;
+  const abort = new AbortController();
+  const skipped = expect(client.request("write", { id: "term", data: "skip" }, { signal: abort.signal })).rejects.toThrow();
+  client.notify("resize", { id: "term", rows: 30, cols: 90 });
+  const submit = client.request("write", { id: "term", data: "\r" });
+  abort.abort();
+  await skipped;
+  expect(requests.map(({ type }) => type)).toEqual(["write"]);
+  socket.emit("drain");
+  expect(requests.map(({ type }) => type)).toEqual(["write", "resize"]);
+  socket.emit("drain");
+  expect(requests[2]).toMatchObject({ type: "write", payload: { data: "\r" } });
+  reply(2);
+  await submit;
+  client.disconnect();
+  expect(socket.listenerCount("drain")).toBe(0);
+});
+
+it("never sends a queued write after a transport replacement", async () => {
+  const { client, sockets: [old], requests } = await connectedPair("direct");
+  const write = old.write;
+  vi.spyOn(old, "write").mockImplementationOnce((data) => { write(data); return false; });
+  expect(client.notify("write", { id: "term", data: "first" })).toBe(true);
+  const queued = expect(client.request("write", { id: "term", data: "never" })).rejects.toThrow("Disconnected");
+  client.disconnect();
+  await queued;
+  await client.connect();
+  old.emit("drain");
+  client.notify("write", { id: "term", data: "new" });
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toMatchObject({ payload: { data: "new" } });
+  client.disconnect();
+});
+
 it.each(["stream", "binary", "control"])("keeps both channels when a list times out after recent %s activity", async (activity) => {
   const pair = await connectedPair("uplink", activity === "binary");
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

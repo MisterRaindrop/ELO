@@ -1,3 +1,7 @@
+import {
+  MobileTerminalReplay, TerminalReplayBudget, TERMINAL_RING_BYTES, TERMINAL_RELAY_POLL_BYTES,
+  TERMINAL_DIRECT_FRAME_BYTES, TERMINAL_RELAY_FRAME_BYTES, jsonStringBytes, jsonCodePointBytes,
+} from "./mobile-terminal-replay";
 import { snapshotText } from "../terminal/daemon-pty";
 import type { AuthorityScreen } from "../terminal/terminal-screen-source";
 import { TerminalMirrors } from "../terminal/terminal-mirror";
@@ -68,12 +72,8 @@ export interface MobileTerminal {
   onData(listener: (event: TerminalChunk) => void): () => void;
   onExit(listener: (event: { connectionId: string; exitCode: number }) => void): () => void;
 }
-const TERMINAL_RING_BYTES = 2_000_000;
 const TERMINAL_RELAY_OPEN_BYTES = 48 * 1024;
 const TERMINAL_DIRECT_OPEN_BYTES = 128 * 1024;
-const TERMINAL_RELAY_POLL_BYTES = 64 * 1024;
-const TERMINAL_DIRECT_FRAME_BYTES = 128 * 1024;
-const TERMINAL_RELAY_FRAME_BYTES = 32 * 1024;
 const TERMINAL_RELAY_RESET_BYTES = 64 * 1024;
 const TERMINAL_FRAME_HEADER_BYTES = 14;
 const TERMINAL_FRAME_TRUNCATED = 0x01;
@@ -81,33 +81,28 @@ const TERMINAL_FRAME_DEFLATE = 0x02;
 const TERMINAL_FLUSH_MS = 4;
 const TERMINAL_HEARTBEAT_MS = 20_000;
 const MAX_TERMINALS_PER_DEVICE = 5;
+const MAX_TRANSFERS_PER_DEVICE = 2;
+const MAX_TRANSFERS_PER_HOST = 4;
+const MAX_TRANSFERS = 8;
 const TERMINAL_IDLE_MS = 600_000;
 const MAX_EVENT_STREAMS_PER_DEVICE = 2;
 const MAX_PENDING_GUEST_REQUESTS = 32;
-type SequencedTerminalOutput = { seq: number; data: string };
 enum TerminalFrameType { Data = 1, Reset, Exit, Heartbeat, GapError }
+interface PendingTerminal {
+  hostId: string;
+  sessionId: string;
+  cancelled: boolean;
+  shared?: Promise<TerminalStream>;
+}
 type TerminalSubscriber = { schedule: () => void; end: () => void; destroy: () => void };
 interface TerminalStream {
   authority?: AuthorityScreen;
   unsubscribeShell?: () => void;
   connectionId: string; transport: string; attachmentId: string; generation: string;
-  attachable: boolean; relay: boolean; columns: number; rows: number;
-  owner: string; hostId: string; sessionId: string; seq: number; bytes: number;
-  initial: SequencedTerminalOutput[]; chunks: SequencedTerminalOutput[];
-  touchedAt: number; discardedThrough: number; exitCode?: number; wake?: () => void; subscriber?: TerminalSubscriber;
+  attachable: boolean; columns: number; rows: number;
+  owner: string; hostId: string; sessionId: string; replay: MobileTerminalReplay;
+  touchedAt: number; exitCode?: number; wake?: () => void; subscriber?: TerminalSubscriber;
   screen?: { text: string; cursor: number; revision: number; receivedAt: number; atBottom: boolean };
-}
-
-const jsonStringBytes = (data: string): number => Buffer.byteLength(JSON.stringify(data));
-
-// Match JSON.stringify's UTF-8 cost for one code point, excluding the surrounding quotes.
-function jsonCodePointBytes(codePoint: number): number {
-  if (codePoint < 0x20) return codePoint === 0x08 || codePoint === 0x09 || codePoint === 0x0a
-    || codePoint === 0x0c || codePoint === 0x0d ? 2 : 6;
-  if (codePoint < 0x80) return codePoint === 0x22 || codePoint === 0x5c ? 2 : 1;
-  if (codePoint < 0x800) return 2;
-  if (codePoint >= 0xd800 && codePoint <= 0xdfff) return 6; // An unpaired surrogate is escaped.
-  return codePoint <= 0xffff ? 3 : 4;
 }
 
 function jsonStringTail(data: string, maxBytes: number): string {
@@ -131,49 +126,9 @@ function capTerminalOpenOutput<T extends { data: string }>(output: T, maxBytes: 
   return data.length === output.data.length ? output : { ...output, data, truncated: true };
 }
 
-function splitTerminalOutput(data: string, bytes: number, relay: boolean): string[] {
-  const rawLimit = relay ? TERMINAL_RELAY_FRAME_BYTES : TERMINAL_DIRECT_FRAME_BYTES;
-  if (bytes <= rawLimit && (!relay || jsonStringBytes(data) <= TERMINAL_RELAY_POLL_BYTES)) return [data];
-  const parts: string[] = [];
-  let start = 0, offset = 0, rawBytes = 0, jsonBytes = 2;
-  for (const character of data) {
-    const rawSize = Buffer.byteLength(character);
-    const jsonSize = relay ? jsonCodePointBytes(character.codePointAt(0)!) : 0;
-    if (rawBytes + rawSize > rawLimit || jsonBytes + jsonSize > TERMINAL_RELAY_POLL_BYTES) {
-      parts.push(data.slice(start, offset));
-      start = offset;
-      rawBytes = 0;
-      jsonBytes = 2;
-    }
-    rawBytes += rawSize;
-    jsonBytes += jsonSize;
-    offset += character.length;
-  }
-  parts.push(data.slice(start));
-  return parts;
-}
-
 function terminalOutputAfter(stream: TerminalStream, cursor: number, maxBytes = Infinity, raw = false) {
-  const parts: string[] = [];
-  let bytes = raw ? 0 : 2;
-  for (const chunks of [stream.initial, stream.chunks]) {
-    let start = 0, end = chunks.length;
-    while (start < end) {
-      const middle = Math.floor((start + end) / 2);
-      if (chunks[middle]!.seq <= cursor) start = middle + 1;
-      else end = middle;
-    }
-    for (let index = start; index < chunks.length; index++) {
-      const chunk = chunks[index]!;
-      if (maxBytes !== Infinity) {
-        bytes += raw ? Buffer.byteLength(chunk.data) : jsonStringBytes(chunk.data) - 2;
-        if (bytes > maxBytes) return { cursor, data: parts.join("") };
-      }
-      parts.push(chunk.data);
-      cursor = chunk.seq;
-    }
-  }
-  return { cursor, data: parts.join(""), exitCode: stream.exitCode };
+  const output = stream.replay.after(cursor, maxBytes, raw);
+  return output.cursor === stream.replay.seq ? { ...output, exitCode: stream.exitCode } : output;
 }
 
 const compressFrame = promisify(deflateRaw);
@@ -204,6 +159,8 @@ export interface MobileServerOptions {
   onRelayAllowlistChanged?: (snapshot: RelayAllowlist, requireConnection?: boolean) => Promise<void>;
   onRelayDisconnectDevice?: (reason: "revoked" | "shutdown", deviceId?: string) => void;
   name: string; version: string; snapshot(): unknown; commands: Map<string, (value: unknown, capabilities?: string[]) => unknown>;
+  /** Opaque version of every input to the unscoped workspace projection. */
+  workspaceSourceVersion?: () => string;
   /** Resolve desktop-configured project IDs to their authoritative host and root path. */
   resolveProject?: ResolveMobileProject;
   terminal: MobileTerminal; now?: () => number;
@@ -220,8 +177,8 @@ export interface MobileServerOptions {
   terminalDiscussionOnce?: (source: { hostId: string; sessionId: string }, connectionID: string, operationKey: string, screen: () => PhoneTerminalScreen | undefined) => Promise<unknown>;
   files?: {
     supportsFolders?: boolean;
-    upload(hostId: string, directory: string, localPath: string): Promise<unknown>;
-    download(hostId: string, remotePath: string, localPath: string, kind?: "directory"): Promise<{ name: string }>;
+    upload(hostId: string, directory: string, localPath: string, signal?: AbortSignal): Promise<unknown>;
+    download(hostId: string, remotePath: string, localPath: string, kind?: "directory", signal?: AbortSignal): Promise<{ name: string }>;
   };
 }
 async function registerMobileHostCommands(
@@ -553,16 +510,13 @@ export class MobileServer {
   private authEpoch = 0;
   private globalAttempts?: { count: number; at: number };
   private pairing?: Pairing;
+  private readonly replayBudget = new TerminalReplayBudget();
   private streams = new Map<string, TerminalStream>();
   private readonly terminalMirrors = new TerminalMirrors();
   private requests = new Map<string, { fingerprint: string; result: Promise<unknown>; completedAt?: number }>();
-  private opening = new Map<string, number>();
-  private readonly openingAttachments = new Map<string, Promise<TerminalStream>>();
-  private transferring = new Map<string, number>();
-  private downloads = new Map<AbortController, string>();
+  private readonly opening = new Map<string, Set<PendingTerminal>>();
+  private readonly transfers = new Map<AbortController, { deviceId: string; hostId?: string }>();
   private incomingBodies = new Map<IncomingMessage, string>();
-  private hostGenerations = new Map<string, number>();
-  private generation = 0;
   private attempts = new Map<string, { count: number; at: number }>();
   private cleanupTimer?: ReturnType<typeof setInterval>;
   private unsubscribe: Array<() => void> = [];
@@ -628,11 +582,35 @@ export class MobileServer {
     const revision = advanceRevision ? ++this.workspaceRevision : this.workspaceRevision;
     return { workspace, sync: { instanceID: this.workspaceInstanceID, revision } };
   }
+  private commandWorkspace(device: Device, body: Record<string, unknown>) {
+    // Opt-in only. Existing phones rely on a full workspace and monotonically
+    // increasing sync stamp after every command, even a read.
+    if (body.responseMode === "result-only") return {};
+    if (body.responseMode !== "delta") return this.workspaceResponse(device);
+
+    const scope = JSON.stringify([this.workspaceInstanceID, device.id, device.accessMode, device.allowedProjectIds]);
+    const source = projectRestricted(device) ? undefined : this.options.workspaceSourceVersion?.();
+    let workspace: unknown;
+    let workspaceRevision: string;
+    if (source !== undefined) {
+      workspaceRevision = hash(JSON.stringify([scope, source]));
+      if (body.knownWorkspaceRevision !== workspaceRevision) workspace = this.options.snapshot();
+    } else {
+      // Re-evaluate project bindings and permissions on every scoped request.
+      workspace = this.projectScope(device)?.workspace ?? this.options.snapshot();
+      if (!this.encodedWorkspace?.matches(device, workspace)) this.encodedWorkspace = new EncodedWorkspace(device, workspace);
+      workspaceRevision = this.encodedWorkspace.etag(scope).slice(1, -1);
+    }
+    if (body.knownWorkspaceRevision === workspaceRevision) return { workspaceRevision, workspaceUnchanged: true };
+    return { workspaceRevision, workspace, sync: { instanceID: this.workspaceInstanceID, revision: ++this.workspaceRevision } };
+  }
+
   private capabilities(device?: Device): string[] {
     const readOnly = device?.accessMode === "read-only";
     const scoped = device !== undefined && projectRestricted(device);
     const limited = readOnly || scoped;
     return [
+      "mobile:command-response-mode",
       ...[...mobileCommands].filter((name) => this.options.commands.has(name) &&
         (!readOnly || mobileReadCommands.has(name)) &&
         (!scoped || supportsScopedCommand(name))),
@@ -708,24 +686,7 @@ export class MobileServer {
         if (data && !reset) this.options.terminalActivity?.(stream.sessionId, "output");
         const text = reset ? "\x18\x1bc" + data : data;
         if (!text.length) return;
-        const bytes = Buffer.byteLength(text);
-        const baseline = reset && stream.seq === 0 && bytes <= TERMINAL_RING_BYTES;
-        // Polls and binary frames advance over whole chunks. Keep oversized writes
-        // that exceed the ring budget on the existing overflow recovery path.
-        const parts = bytes <= TERMINAL_RING_BYTES ? splitTerminalOutput(text, bytes, stream.relay) : [text];
-        const chunks = baseline ? stream.initial : stream.chunks;
-        for (const part of parts) chunks.push({ seq: ++stream.seq, data: part });
-        // The attach baseline has its own budget and cannot evict itself.
-        if (!baseline) {
-          stream.bytes += bytes;
-          while (stream.bytes > TERMINAL_RING_BYTES && stream.chunks.length) {
-            const removed = stream.chunks.shift()!;
-            stream.bytes -= Buffer.byteLength(removed.data);
-            stream.discardedThrough = removed.seq;
-            // No cursor before this gap can replay the attach baseline.
-            stream.initial.length = 0;
-          }
-        }
+        stream.replay.append(text, !!reset);
         stream.wake?.();
         stream.subscriber?.schedule();
       }),
@@ -822,7 +783,10 @@ export class MobileServer {
   }
   closeHost(hostId: string): void {
     this.options.previews?.closeHost(hostId);
-    this.hostGenerations.set(hostId, (this.hostGenerations.get(hostId) ?? 0) + 1);
+    for (const pending of this.opening.values()) {
+      for (const entry of pending) if (entry.hostId === hostId) entry.cancelled = true;
+    }
+    for (const [controller, transfer] of this.transfers) if (transfer.hostId === hostId) controller.abort();
     for (const [id, stream] of this.streams) if (stream.hostId === hostId) this.closeStream(id);
   }
   createPairing(permissions: MobilePermissions = {}): string {
@@ -901,7 +865,10 @@ export class MobileServer {
     this.closeEventStreams(deviceId);
     this.options.onRelayDisconnectDevice?.(reason, deviceId);
     for (const [request, owner] of this.incomingBodies) if (matches(owner)) request.destroy();
-    for (const [download, owner] of this.downloads) if (matches(owner)) download.abort();
+    for (const [controller, transfer] of this.transfers) if (matches(transfer.deviceId)) controller.abort();
+    for (const [owner, pending] of this.opening) if (matches(owner)) {
+      for (const entry of pending) entry.cancelled = true;
+    }
     for (const [id, stream] of this.streams) if (matches(stream.owner)) this.closeStream(id);
     for (const [key] of this.requests) if (matches(key.slice(0, key.indexOf(":")))) this.requests.delete(key);
     const activeSockets = new Set<IncomingMessage["socket"]>();
@@ -925,7 +892,6 @@ export class MobileServer {
     ++this.authEpoch;
     this.options.previews?.stop();
     this.options.simulators?.stop();
-    this.generation++;
     clearInterval(this.cleanupTimer);
     clearInterval(this.eventKeepalive);
     clearInterval(this.eventAuthorization);
@@ -952,7 +918,7 @@ export class MobileServer {
     const stream = this.streams.get(id);
     stream?.subscriber?.destroy();
     stream?.wake?.();
-    if (stream) { stream.unsubscribeShell?.(); stream.chunks = []; stream.initial = []; stream.bytes = 0; }
+    if (stream) { stream.unsubscribeShell?.(); stream.replay.clear(); }
     this.streams.delete(id);
     this.terminalMirrors.close(id);
     if (stream) this.options.terminalActivity?.(stream.sessionId, "close");
@@ -1070,13 +1036,13 @@ export class MobileServer {
     const stream = this.ownedStream(id, device);
     const rawCursor = searchParams.get("cursor");
     let cursor = Number(rawCursor);
-    if (!rawCursor || !/^\d+$/u.test(rawCursor) || !Number.isSafeInteger(cursor) || cursor > stream.seq) {
+    if (!rawCursor || !/^\d+$/u.test(rawCursor) || !Number.isSafeInteger(cursor) || cursor > stream.replay.seq) {
       throw new RequestError(400, "终端游标无效");
     }
     const relay = req.socket instanceof MuxStreamSocket;
     const maxBytes = relay ? TERMINAL_RELAY_FRAME_BYTES : TERMINAL_DIRECT_FRAME_BYTES;
     const resync = searchParams.get("resync") === "1";
-    let heartbeatDue = cursor === stream.seq;
+    let heartbeatDue = cursor === stream.replay.seq;
     let flushing = false;
     let blocked = false;
     let flushTimer: NodeJS.Timeout | undefined;
@@ -1100,7 +1066,7 @@ export class MobileServer {
         this.requireActive(device);
         stream.touchedAt = this.now();
         while (!blocked && !res.destroyed && !res.writableEnded && stream.subscriber === subscriber) {
-          if (cursor < stream.discardedThrough) {
+          if (cursor < stream.replay.discardedThrough) {
             // Capture the cursor at the mirror's parser barrier and check for
             // output that arrived during serialization on the next pass.
             const snapshotBudget = relay ? TERMINAL_RELAY_RESET_BYTES : TERMINAL_RING_BYTES;
@@ -1117,7 +1083,7 @@ export class MobileServer {
             // Keep the complete ANSI reset, including buffer modes and cursor
             // placement. StreamMux splits a dense viewport across bounded writes.
             await write(TerminalFrameType.Reset, Buffer.from(data, "utf8"), TERMINAL_FRAME_TRUNCATED);
-          } else if (cursor < stream.seq) {
+          } else if (cursor < stream.replay.seq) {
             const output = terminalOutputAfter(stream, cursor, maxBytes, true);
             if (output.cursor === cursor) { res.destroy(); return; }
             cursor = output.cursor;
@@ -1131,7 +1097,7 @@ export class MobileServer {
             } else if (heartbeatDue) {
               heartbeatDue = false;
               await write(TerminalFrameType.Heartbeat);
-              if (cursor < stream.seq || stream.exitCode !== undefined) continue;
+              if (cursor < stream.replay.seq || stream.exitCode !== undefined) continue;
             }
             return;
           }
@@ -1201,12 +1167,12 @@ export class MobileServer {
     }
   }
   private async attachTerminal(device: Device, input: Parameters<MobileTerminal["open"]>[0], attachmentId: string | undefined) {
-    const hostGeneration = this.hostGenerations.get(input.hostId) ?? 0;
-    const attachmentKey = JSON.stringify([device.id, input.hostId, input.sessionId, this.generation, hostGeneration]);
+    const pending = this.opening.get(device.id) ?? new Set<PendingTerminal>();
     let stream = [...this.streams.values()].find((candidate) => candidate.attachable && candidate.owner === device.id && candidate.exitCode === undefined
       && candidate.hostId === input.hostId && candidate.sessionId === input.sessionId);
     if (!stream) {
-      const opening = this.openingAttachments.get(attachmentKey);
+      const opening = [...pending].find((entry) => !entry.cancelled && entry.shared
+        && entry.hostId === input.hostId && entry.sessionId === input.sessionId)?.shared;
       if (opening) stream = await opening;
     }
 
@@ -1216,42 +1182,45 @@ export class MobileServer {
       const workspace = this.options.snapshot() as { sessions?: Array<{ id: string; hostID: string; kind: string }> } | undefined;
       const attachable = workspace?.sessions?.some((session) =>
         session.id === input.sessionId && session.hostID === input.hostId && session.kind === "tmux") ?? false;
-      const opening = this.openTerminalStream(device, input, { attachmentId, attachable });
-      if (attachable) this.openingAttachments.set(attachmentKey, opening);
-      try { stream = await opening; }
-      finally { if (attachable) this.openingAttachments.delete(attachmentKey); }
+      const entry: PendingTerminal = { hostId: input.hostId, sessionId: input.sessionId, cancelled: false };
+      pending.add(entry);
+      this.opening.set(device.id, pending);
+      try {
+        const opening = this.openTerminalStream(device, input, { attachmentId, attachable }, entry);
+        if (attachable) entry.shared = opening;
+        stream = await opening;
+      } finally {
+        pending.delete(entry);
+        if (!pending.size) this.opening.delete(device.id);
+      }
     }
     return { connectionId: stream.connectionId, transport: stream.transport, attachmentId: stream.attachmentId, generation: stream.generation, reused };
   }
-  private async openTerminalStream(device: Device, input: Parameters<MobileTerminal["open"]>[0], attachment: { attachmentId?: string; attachable: boolean }): Promise<TerminalStream> {
-    const generation = this.generation;
-    const hostGeneration = this.hostGenerations.get(input.hostId) ?? 0;
-    const pending = this.opening.get(device.id) ?? 0;
+  private async openTerminalStream(device: Device, input: Parameters<MobileTerminal["open"]>[0], attachment: { attachmentId?: string; attachable: boolean }, entry: PendingTerminal): Promise<TerminalStream> {
+    const pending = this.opening.get(device.id)!.size;
     const owned = [...this.streams.values()].filter((stream) => stream.owner === device.id);
-    if (pending + owned.length >= MAX_TERMINALS_PER_DEVICE) {
+    if (pending + owned.length > MAX_TERMINALS_PER_DEVICE) {
       const oldestIdle = owned.filter((stream) => !stream.wake && !stream.subscriber && (stream.hostId !== input.hostId || stream.sessionId !== input.sessionId))
         .sort((a, b) => a.touchedAt - b.touchedAt)[0];
       if (!oldestIdle) throw new RequestError(429, `最多同时打开 ${MAX_TERMINALS_PER_DEVICE} 个手机终端`);
       this.closeStream(oldestIdle.connectionId);
     }
-    this.opening.set(device.id, pending + 1);
+    const result = await this.options.terminal.open(input);
+    if (entry.cancelled || !this.isAuthorized(device)) {
+      this.options.terminal.close(result.connectionId); throw new RequestError(401, "设备授权已失效，请重新配对");
+    }
+    const stream: TerminalStream = {
+      ...result, ...input, owner: device.id, attachable: attachment.attachable,
+      attachmentId: attachment.attachmentId ?? randomUUID(), generation: randomUUID(),
+      replay: new MobileTerminalReplay(this.replayBudget, "identityScope" in device), touchedAt: this.now(),
+    };
+    this.streams.set(result.connectionId, stream);
     try {
-      const result = await this.options.terminal.open(input);
-      if (generation !== this.generation || hostGeneration !== (this.hostGenerations.get(input.hostId) ?? 0) || !this.isAuthorized(device)) {
-        this.options.terminal.close(result.connectionId); throw new RequestError(401, "设备授权已失效，请重新配对");
-      }
-      const stream: TerminalStream = {
-        ...result, ...input, owner: device.id, attachable: attachment.attachable, relay: "identityScope" in device,
-        attachmentId: attachment.attachmentId ?? randomUUID(), generation: randomUUID(),
-        initial: [], chunks: [], seq: 0, bytes: 0, discardedThrough: 0, touchedAt: this.now(),
-      };
-      this.streams.set(result.connectionId, stream);
       this.bindTerminalScreen(stream, true);
       this.options.terminalActivity?.(input.sessionId, "open");
-      try { this.options.terminal.ready(result.connectionId); }
-      catch (error) { this.closeStream(result.connectionId); throw error; }
-      return stream;
-    } finally { this.opening.set(device.id, (this.opening.get(device.id) ?? 1) - 1); }
+      this.options.terminal.ready(result.connectionId);
+    } catch (error) { this.closeStream(result.connectionId); throw error; }
+    return stream;
   }
   private shellEvent(event: TerminalShellEvent): void {
     const stream = this.streams.get(event.connectionId);
@@ -1282,7 +1251,7 @@ export class MobileServer {
   private async mobileSnapshot(stream: TerminalStream, maxBytes: number) {
     const { connectionId, authority } = stream;
     if (!authority) {
-      const cursor = stream.seq;
+      const cursor = stream.replay.seq;
       const data = await this.terminalMirrors.mobileSnapshot(connectionId, maxBytes).catch(() => undefined);
       return data === undefined ? undefined : { cursor, data };
     }
@@ -1290,7 +1259,7 @@ export class MobileServer {
     // identifies which mobile deltas are already present in the snapshot.
     for (const history of [250, 0]) {
       let cursor: number | undefined;
-      const result = await authority.captureViewport(false, () => { cursor = stream.seq; }, history).catch(() => undefined);
+      const result = await authority.captureViewport(false, () => { cursor = stream.replay.seq; }, history).catch(() => undefined);
       if (!result || cursor === undefined || stream.authority !== authority || this.streams.get(connectionId) !== stream) return;
       const data = snapshotText(result.snapshot);
       if (Buffer.byteLength(data) <= maxBytes) return { cursor, data };
@@ -1313,9 +1282,9 @@ export class MobileServer {
     this.ownedStream(connectionId, device);
     if (snapshot) {
       const { cursor, data } = snapshot;
-      return { cursor, data, reset: true, truncated: false, exitCode: cursor === stream.seq ? stream.exitCode : undefined };
+      return { cursor, data, reset: true, truncated: false, exitCode: cursor === stream.replay.seq ? stream.exitCode : undefined };
     }
-    if (stream.discardedThrough === 0) return { ...terminalOutputAfter(stream, 0), reset: true, truncated: false };
+    if (stream.replay.discardedThrough === 0) return { ...terminalOutputAfter(stream, 0), reset: true, truncated: false };
     throw new RequestError(409, "终端输出已更新，请重新连接", "terminal_output_gap");
   }
   private requireActive(device: Device): void {
@@ -1650,7 +1619,7 @@ export class MobileServer {
         // A long-running command may outlive revocation or token expiry. Its
         // side effects cannot be undone here, but its data must stay on the Mac.
         this.requireActive(device);
-        return await reply({ result: publicResult(result) ?? null, ...this.workspaceResponse(device) });
+        return await reply({ result: publicResult(result) ?? null, ...this.commandWorkspace(device, body) });
       }
       if (req.url === "/v1/terminal/open") {
         const { columns, rows, receipt: { reused, ...attachment } } = await this.openTerminal(device, body);
@@ -1662,7 +1631,7 @@ export class MobileServer {
         if (reused) {
           const { lastCursor } = body;
           if (body.generation === stream.generation && typeof lastCursor === "number"
-            && lastCursor >= stream.discardedThrough && lastCursor <= stream.seq) {
+            && lastCursor >= stream.replay.discardedThrough && lastCursor <= stream.replay.seq) {
             return await reply({ ...attachment, resumed: true,
               initialOutput: capTerminalOpenOutput({ ...terminalOutputAfter(stream, lastCursor), reset: false, truncated: false }, maxBytes),
             });
@@ -1670,7 +1639,7 @@ export class MobileServer {
           const initialOutput = await this.terminalOpenSnapshot(stream, device);
           return await reply({ ...attachment, resumed: false, initialOutput: capTerminalOpenOutput(initialOutput, maxBytes) });
         }
-        if (body.initialOutput === 1 && stream.discardedThrough === 0 && (stream.seq > 0 || stream.exitCode !== undefined)) {
+        if (body.initialOutput === 1 && stream.replay.discardedThrough === 0 && (stream.replay.seq > 0 || stream.exitCode !== undefined)) {
           return await reply({ ...attachment, resumed: false, initialOutput: capTerminalOpenOutput(terminalOutputAfter(stream, 0), maxBytes) });
         }
         return await reply({ ...attachment, resumed: false });
@@ -1690,7 +1659,7 @@ export class MobileServer {
           if (!screen) return undefined;
           return { text: screen.text, capturedAt: new Date(screen.receivedAt).toISOString(), available: this.isAuthorized(device)
             && this.streams.get(id) === stream
-            && stream.exitCode === undefined && screen.atBottom && screen.cursor === stream.seq && this.now() - screen.receivedAt < 5_000 };
+            && stream.exitCode === undefined && screen.atBottom && screen.cursor === stream.replay.seq && this.now() - screen.receivedAt < 5_000 };
         }), true);
         this.requireActive(device);
         return await reply({ result: publicResult(result), ...this.workspaceResponse(device) });
@@ -1701,7 +1670,7 @@ export class MobileServer {
           case "/v1/terminal/screen": {
             if (!this.options.terminalDiscussion) throw new RequestError(404, "当前 Mac 不支持手机终端上下文");
             if (typeof body.text !== "string" || body.text.length > 16_000 || /[\u0000-\u0008\u000b-\u001f\u007f]/u.test(body.text)
-              || typeof body.atBottom !== "boolean" || !Number.isSafeInteger(body.cursor) || Number(body.cursor) < stream.discardedThrough || Number(body.cursor) > stream.seq
+              || typeof body.atBottom !== "boolean" || !Number.isSafeInteger(body.cursor) || Number(body.cursor) < stream.replay.discardedThrough || Number(body.cursor) > stream.replay.seq
               || !Number.isSafeInteger(body.revision) || Number(body.revision) < 1) throw new RequestError(400, "终端屏幕格式无效");
             if (stream.exitCode !== undefined || (stream.screen && (Number(body.revision) <= stream.screen.revision || Number(body.cursor) < stream.screen.cursor))) throw new RequestError(409, "终端屏幕已过期");
             stream.screen = { text: body.text, atBottom: body.atBottom, cursor: Number(body.cursor), revision: Number(body.revision), receivedAt: this.now() };
@@ -1715,7 +1684,7 @@ export class MobileServer {
               if (!value) return undefined;
               return { text: value.text, capturedAt: new Date(value.receivedAt).toISOString(),
                 available: this.isAuthorized(device) && this.streams.get(id) === stream
-                  && stream.exitCode === undefined && value.atBottom && value.cursor === stream.seq && this.now() - value.receivedAt < 5_000 };
+                  && stream.exitCode === undefined && value.atBottom && value.cursor === stream.replay.seq && this.now() - value.receivedAt < 5_000 };
             };
             if (!screen()?.available) throw new RequestError(409, "请等待终端同步并滚动到最新输出后再新建讨论。");
             const result = await this.once(device, body, () => create({ hostId: stream.hostId, sessionId: stream.sessionId }, screen));
@@ -1724,10 +1693,10 @@ export class MobileServer {
           }
           case "/v1/terminal/poll": {
             const cursor = body.cursor;
-            if (!Number.isSafeInteger(cursor) || Number(cursor) < 0 || Number(cursor) > stream.seq) throw new RequestError(400, "终端游标无效");
-            if (cursor === stream.seq && stream.exitCode === undefined) {
+            if (!Number.isSafeInteger(cursor) || Number(cursor) < 0 || Number(cursor) > stream.replay.seq) throw new RequestError(400, "终端游标无效");
+            if (cursor === stream.replay.seq && stream.exitCode === undefined) {
               if (body.immediate === 1 || body.immediate === true) {
-                return await reply({ cursor: stream.seq, data: "", reset: false, truncated: false });
+                return await reply({ cursor: stream.replay.seq, data: "", reset: false, truncated: false });
               }
               if (res.destroyed) return;
               await new Promise<void>((resolve) => {
@@ -1738,7 +1707,7 @@ export class MobileServer {
             }
             this.ownedStream(id, device);
             const relay = req.socket instanceof MuxStreamSocket;
-            if (Number(cursor) < stream.discardedThrough) {
+            if (Number(cursor) < stream.replay.discardedThrough) {
               const supportsResync = body.resync === 1;
               if (supportsResync || cursor === 0) {
                 const snapshot = await this.mobileSnapshot(stream, TERMINAL_RING_BYTES);
@@ -1749,7 +1718,7 @@ export class MobileServer {
                   const tail = relay ? jsonStringTail(data, TERMINAL_RELAY_POLL_BYTES - (jsonStringBytes(prefix) - 2)) : data;
                   return await reply({
                     cursor: cut, data: prefix + tail,
-                    reset: true, truncated: true, exitCode: cut === stream.seq ? stream.exitCode : undefined,
+                    reset: true, truncated: true, exitCode: cut === stream.replay.seq ? stream.exitCode : undefined,
                   });
                 }
               }
@@ -1858,6 +1827,21 @@ export class MobileServer {
     try { return await preview.poll(deviceId, body, controller.signal); }
     finally { res.off("close", cancel); }
   }
+  // Reserve synchronously before any filesystem work, including scoped realpath.
+  // Each token lives until its own cleanup, even if a client disconnects earlier.
+  private reserveTransfer(deviceId: string, hostId?: string): AbortController {
+    let owned = 0, onHost = 0;
+    for (const transfer of this.transfers.values()) {
+      if (transfer.deviceId === deviceId) owned++;
+      if (hostId && transfer.hostId === hostId) onHost++;
+    }
+    if (owned >= MAX_TRANSFERS_PER_DEVICE || onHost >= MAX_TRANSFERS_PER_HOST || this.transfers.size >= MAX_TRANSFERS) {
+      throw new RequestError(429, "请等待当前传输完成");
+    }
+    const controller = new AbortController();
+    this.transfers.set(controller, { deviceId, hostId });
+    return controller;
+  }
   private async importVoice(req: IncomingMessage, res: ServerResponse, device: Device): Promise<void> {
     const library = this.options.voiceLibrary;
     if (!library) throw new RequestError(404, "当前 Mac 不支持手机导入音色");
@@ -1869,9 +1853,7 @@ export class MobileServer {
     catch { throw new RequestError(400, "音色信息无效"); }
     const label = text(metadata.label, 30); const sourceText = text(metadata.sourceText, 300); const requestId = text(metadata.requestId, 100);
     if (Number(req.headers["content-length"] ?? 0) > VOICE_IMPORT_BYTES) throw new RequestError(413, "录音不能超过 20 MB");
-    const count = this.transferring.get(device.id) ?? 0;
-    if (count >= 2) throw new RequestError(429, "请等待当前传输完成");
-    this.transferring.set(device.id, count + 1);
+    const controller = this.reserveTransfer(device.id);
     try {
       let size = 0; const chunks: Buffer[] = [];
       for await (const chunk of req) {
@@ -1883,7 +1865,7 @@ export class MobileServer {
       const audio = Buffer.concat(chunks);
       const result = await this.once(device, { requestId, command: "mobile:voice-import", label, sourceText, audioHash: createHash("sha256").update(audio).digest("hex") }, async () => library.import(label, sourceText, audio));
       this.requireActive(device); await this.reply(res, result, req);
-    } finally { this.transferring.set(device.id, (this.transferring.get(device.id) ?? 1) - 1); }
+    } finally { this.transfers.delete(controller); }
   }
   private async transfer(req: IncomingMessage, res: ServerResponse, device: Device): Promise<void> {
     const files = this.options.files;
@@ -1895,21 +1877,28 @@ export class MobileServer {
     const folder = kind === "directory";
     if (folder && !files.supportsFolders) throw new RequestError(404, "请更新 Mac 后使用文件夹传输");
     if (!upload && !(url.pathname === "/v1/files/download" && req.method === "GET")) throw new RequestError(404, "文件接口不存在");
-    const count = this.transferring.get(device.id) ?? 0;
-    if (count >= 2) throw new RequestError(429, "请等待当前文件传输完成");
     const hostId = text(url.searchParams.get("hostId"));
     const target = text(url.searchParams.get(upload ? "directory" : "path"), 4096);
-    const scope = this.projectScope(device);
-    const scopedTarget = scope && await this.scopedFilePath(scope, hostId, target);
-    this.requireActive(device);
     const name = upload ? text(url.searchParams.get("name"), 240) : "download";
     if (name === "." || name === ".." || /[\\/\u0000-\u001f]/u.test(name)) throw new RequestError(400, "文件名无效");
     const limit = folder ? FOLDER_WIRE_BYTES : FOLDER_BYTES;
     if (upload && Number(req.headers["content-length"]) > limit) throw new RequestError(413, "手机每次传输上限为 64 MB");
     const root = join(this.options.dataDirectory, "transfers");
-    this.transferring.set(device.id, count + 1);
+    const controller = this.reserveTransfer(device.id, hostId);
+    const { signal } = controller;
+    const cancel = () => { if (!res.writableFinished) controller.abort(); };
+    const interruptBody = () => { if (!req.complete) req.destroy(); };
+    const check = () => { this.requireActive(device); signal.throwIfAborted(); };
+    // Also cover SSH work and paused downloads, where no bytes may move for minutes.
+    const expiry = setInterval(() => { if (!this.isAuthorized(device)) controller.abort(); }, 1_000).unref();
+    res.once("close", cancel);
+    signal.addEventListener("abort", interruptBody, { once: true });
     let temporary: string | undefined;
     try {
+      if (res.destroyed) return;
+      const scope = this.projectScope(device);
+      const scopedTarget = scope && await this.scopedFilePath(scope, hostId, target);
+      check();
       await mkdir(root, { recursive: true, mode: 0o700 });
       temporary = await mkdtemp(join(root, "transfer-"));
       const path = join(temporary, folder ? "body" : name);
@@ -1918,49 +1907,48 @@ export class MobileServer {
         const handle = await open(path, "wx", 0o600); let size = 0;
         try {
           for await (const chunk of req) {
-            this.requireActive(device); size += chunk.length;
+            check(); size += chunk.length;
             if (size > limit) throw new RequestError(413, "手机每次传输上限为 64 MB");
             await handle.writeFile(chunk);
           }
         } finally { await handle.close(); }
-        this.requireActive(device);
+        check();
         let source = path;
         if (folder) {
           const parent = join(temporary, "unpacked"); await mkdir(parent, { mode: 0o700 });
-          source = join(parent, name); await unpackFolder(path, source);
-          this.requireActive(device);
+          source = join(parent, name); await unpackFolder(path, source, signal);
+          check();
         }
         const currentScope = this.projectScope(device);
         const directory = currentScope ? await this.scopedFilePath(currentScope, hostId, target) : target;
-        this.requireActive(device);
-        const result = await files.upload(hostId, directory, source);
-        this.requireActive(device); await this.reply(res, publicResult(result), req);
+        check();
+        const result = await files.upload(hostId, directory, source, signal);
+        check(); await this.reply(res, publicResult(result), req);
       } else {
-        this.requireActive(device);
+        check();
         const remote = scopedTarget ?? target;
-        const result = folder ? await files.download(hostId, remote, path, "directory") : await files.download(hostId, remote, path);
-        this.requireActive(device);
+        const result = await files.download(hostId, remote, path, folder ? "directory" : undefined, signal);
+        check();
         let source = path;
-        if (folder) { source = join(temporary, "bundle"); await packFolder(path, source); this.requireActive(device); }
+        if (folder) { source = join(temporary, "bundle"); await packFolder(path, source, signal); check(); }
         const info = await stat(source);
-        this.requireActive(device);
+        check();
         if (!info.isFile() || info.size > limit) throw new RequestError(413, "手机单文件传输上限为 64 MB");
         res.setHeader("Content-Type", folder ? FOLDER_CONTENT_TYPE : "application/octet-stream");
         res.setHeader("Content-Length", info.size);
         res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(result.name)}`);
-        await this.sendDownload(source, device, res);
+        await this.sendDownload(source, device, res, signal);
       }
     } finally {
-      const remaining = (this.transferring.get(device.id) ?? 1) - 1;
-      if (remaining > 0) this.transferring.set(device.id, remaining);
-      else this.transferring.delete(device.id);
-      if (temporary) await rm(temporary, { recursive: true, force: true });
+      clearInterval(expiry);
+      res.off("close", cancel);
+      signal.removeEventListener("abort", interruptBody);
+      try { if (temporary) await rm(temporary, { recursive: true, force: true }); }
+      finally { this.transfers.delete(controller); }
     }
   }
-  private async sendDownload(path: string, device: Device, res: ServerResponse): Promise<void> {
+  private async sendDownload(path: string, device: Device, res: ServerResponse, signal: AbortSignal): Promise<void> {
     this.requireActive(device);
-    const controller = new AbortController();
-    this.downloads.set(controller, device.id);
     // Recheck each chunk, and also while backpressure prevents further reads.
     // Bytes already delivered or buffered by the transport cannot be recalled.
     const guard = new Transform({
@@ -1969,12 +1957,6 @@ export class MobileServer {
         catch (error) { callback(error as Error); }
       },
     });
-    const expiry = setInterval(() => {
-      try { this.requireActive(device); }
-      catch { controller.abort(); }
-    }, 1_000);
-    expiry.unref();
-    try { await pipeline(createReadStream(path), guard, res, { signal: controller.signal }); }
-    finally { clearInterval(expiry); this.downloads.delete(controller); }
+    await pipeline(createReadStream(path), guard, res, { signal });
   }
 }

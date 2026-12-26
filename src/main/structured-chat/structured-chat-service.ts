@@ -62,7 +62,7 @@ import type { AgentRelayClient } from "./agent-relay-client";
 import type { AgentProcessOptions } from "./agent-process";
 import type { StructuredAutoReviewerFn } from "./auto-review";
 import { buildBackgroundHandoff } from "./background-handoff";
-import { ChatMessageQueue } from "./chat-queue";
+import { ChatMessageQueue, type QueuedMessageEntry } from "./chat-queue";
 import { ChatTimeline, PromptQueue, type PendingPrompt } from "./chat-timeline";
 import { AcpChat } from "./acp-chat";
 import { ClaudeChat } from "./claude-chat";
@@ -267,6 +267,32 @@ export interface StructuredChatServiceOptions {
 const VALID_EFFORTS = new Set<string>(["auto", "low", "medium", "high", "xhigh", "max"]);
 const MODEL_ID_PATTERN = /^[A-Za-z0-9._:/-]{1,160}$/u;
 
+export interface ChatActivityChange {
+  chatId: string;
+  type: "activity-changed" | "approval-required" | "completed" | "metadata-changed";
+}
+
+type ActivityHead = Pick<ChatSnapshot, "status" | "reason" | "lastTurn" | "recovery" | "effort"> & {
+  prompt?: StructuredChatSummary["prompt"];
+};
+
+// Keep only fields exposed to the inbox. In particular, never retain timeline chunks or queue DTOs.
+function classifyChange(
+  previous: ActivityHead | undefined,
+  head: ActivityHead,
+  recordChanged: boolean,
+): ChatActivityChange["type"] | "timeline-delta" {
+  const promptChanged = previous?.prompt?.id !== head.prompt?.id
+    || previous?.prompt?.kind !== head.prompt?.kind
+    || previous?.prompt?.title !== head.prompt?.title;
+  if (promptChanged && head.prompt?.kind === "permission") return "approval-required";
+  if (head.lastTurn?.status === "done" && head.lastTurn !== previous?.lastTurn) return "completed";
+  if (promptChanged || previous?.status !== head.status || previous?.reason !== head.reason
+    || previous?.lastTurn !== head.lastTurn || previous?.recovery !== head.recovery) return "activity-changed";
+  if (recordChanged || previous?.effort !== head.effort) return "metadata-changed";
+  return "timeline-delta";
+}
+
 interface Chat {
   record: StructuredChatRecord;
   timeline: ChatTimeline;
@@ -316,6 +342,7 @@ interface Chat {
   countStart?: boolean;
   version: number;
   dirty: boolean;
+  activityHead?: ActivityHead;
   flushTimer?: ReturnType<typeof setTimeout>;
   removed: boolean;
   /** A turn cut short that can be picked up (see chat-recovery.ts), and its automatic continue's timer. */
@@ -347,8 +374,14 @@ interface Chat {
   held?: { outcome: Extract<ChatTurnOutcome, { kind: "usage_limit" | "failed" }>; spent: boolean; userSteppedIn?: true };
   /** The automatic continue scheduled now waited across a restart (it then also needs 重启后继续工作). */
   recoveryAcrossRestart?: boolean;
+  restartHandled?: boolean;
   /** Per-chat follow-up message queue drained FIFO when a turn completes. */
   queue: ChatMessageQueue;
+  dispatchingItemId?: string;
+  pendingDispatchId?: string;
+  pendingQueueWrites: Array<() => void>;
+  queueRetryTimer?: ReturnType<typeof setTimeout>;
+  queueRetryDelay?: number;
   /** Account ids already tried for auto-failover during the current usage-limit cut sequence. */
   triedFailoverAccounts: Set<string>;
   /** Prevents overlapping failover attempts for the same cut. */
@@ -398,6 +431,7 @@ export class StructuredChatService {
   private ledgerClosed = false;
   private readonly acpTranscripts: AcpTranscriptStore;
   private readonly listeners = new Set<(patch: StructuredChatPatch) => void>();
+  private readonly activityListeners = new Set<(change: ChatActivityChange) => void>();
   private readonly runtimeSettingsListeners = new Set<(settings: StructuredChatRuntimeSettings) => void>();
   /** Moshi is quitting: an Agent still starting is ended as soon as it has started, and none is started. */
   private quitting = false;
@@ -454,13 +488,51 @@ export class StructuredChatService {
     return this.ledger.db.isOpen;
   }
 
-  private persistQueue(chat: Chat): void {
-    if (!this.ledgerOpen() || chat.removed || this.ledger.isDeleted(chat.record.id)) return;
+  private requireWritableQueue(chat: Chat): void {
+    if (chat.queueRetryTimer) throw new Error("队列尚未保存，请稍后重试");
+    if (!this.ledgerOpen() || chat.removed || this.ledger.isDeleted(chat.record.id)) throw new Error("这段聊天已关闭");
+  }
+
+  // An accepted send cannot be undone. Retain the exact failed mutations (not a full queue
+  // snapshot) until committed. Block further edits and automatic sends during a storage outage.
+  private persistQueue(chat: Chat, write?: () => void): void {
+    if (chat.removed || this.ledgerClosed) return;
+    if (write) chat.pendingQueueWrites.push(write);
+    if (chat.queueRetryTimer) return;
+    const chatId = chat.record.id;
     try {
-      this.ledger.saveQueue(chat.record.id, chat.queue.items, chat.queue.isPaused, chat.queue.pauseReason);
-    } catch {
-      // Non-fatal persistence error; in-memory queue remains consistent.
+      this.ledger.transaction(() => {
+        if (this.ledger.isDeleted(chatId)) return;
+        for (const apply of chat.pendingQueueWrites) apply();
+        this.ledger.updateQueueState(chatId, chat.queue.isPaused, chat.queue.pauseReason);
+      });
+      chat.pendingQueueWrites.length = 0;
+      chat.pendingDispatchId = undefined;
+      chat.queueRetryDelay = undefined;
+    } catch (error) {
+      if (!chat.queueRetryDelay || this.quitting) console.error("聊天队列保存失败", chatId, error);
+      if (this.quitting) return;
+      chat.queueRetryDelay = Math.min((chat.queueRetryDelay ?? 1_000) * 2, 60_000);
+      const id = "queue-save";
+      chat.timeline.upsert({ id, kind: "notice", text: "队列未能保存，已暂停自动发送，正在重试。" });
+      chat.queueRetryTimer = setTimeout(() => {
+        chat.queueRetryTimer = undefined;
+        if (chat.removed || this.quitting) return;
+        this.persistQueue(chat);
+        if (chat.queueRetryTimer) return;
+        chat.timeline.upsert({ id, kind: "notice", text: "队列已重新保存。" });
+        this.schedule(chat, true);
+        if (chat.activity === "idle") this.scheduleDrainQueue(chatId);
+      }, chat.queueRetryDelay);
+      chat.queueRetryTimer.unref?.();
     }
+  }
+
+  private enqueue(chat: Chat, text: string, images: readonly ChatImage[], target?: ChatTargetSelection): void {
+    this.requireWritableQueue(chat);
+    const item = chat.queue.enqueue(text, images, target);
+    this.persistQueue(chat, () => this.ledger.enqueueItem(chat.record.id, item));
+    this.schedule(chat, true);
   }
 
   private async persistLocalAcpEvents(chat: Chat, events?: readonly ChatEvent[]): Promise<void> {
@@ -623,6 +695,12 @@ export class StructuredChatService {
   subscribe(listener: (patch: StructuredChatPatch) => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  /** Business changes only. Content subscribers still get every patch via subscribe(). */
+  subscribeActivity(listener: (change: ChatActivityChange) => void): () => void {
+    this.activityListeners.add(listener);
+    return () => { this.activityListeners.delete(listener); };
   }
 
   async list(): Promise<StructuredChatSummary[]> {
@@ -827,9 +905,7 @@ export class StructuredChatService {
         const stillSwitches = target.agent !== chat.record.agent;
         const busy = chat.activity === "working" || chat.outstanding.length > 0 || chat.prompts.size > 0;
         if (busy) {
-          chat.queue.enqueue(message.text, message.images, target);
-          this.persistQueue(chat);
-          this.schedule(chat, true);
+          this.enqueue(chat, message.text, message.images, target);
           return;
         }
         chat.triedFailoverAccounts.clear();
@@ -848,9 +924,7 @@ export class StructuredChatService {
         || (mode === undefined && queueEnabled)
         || (mode === "steer" && !supportsSteer && queueEnabled);
       if (shouldQueue) {
-        chat.queue.enqueue(message.text, message.images, target);
-        this.persistQueue(chat);
-        this.schedule(chat, true);
+        this.enqueue(chat, message.text, message.images, target);
         return;
       }
     }
@@ -871,8 +945,10 @@ export class StructuredChatService {
       const input = value as { id?: unknown; toIndex?: unknown };
       if (typeof input.id !== "string" || !input.id) throw new Error("无效的队列消息");
       if (typeof input.toIndex !== "number" || !Number.isFinite(input.toIndex)) throw new Error("无效的目标位置");
-      if (!chat.queue.reorder(input.id, input.toIndex)) throw new Error("队列里找不到这条消息");
-      this.persistQueue(chat);
+      this.requireWritableQueue(chat);
+      const { id, toIndex } = input;
+      if (!chat.queue.reorder(id, toIndex)) throw new Error("队列里找不到这条消息");
+      this.persistQueue(chat, () => this.ledger.moveItem(chatId, id, toIndex));
       this.schedule(chat, true);
     });
   }
@@ -883,9 +959,10 @@ export class StructuredChatService {
       const chat = await this.chat(chatId);
       const input = value as { id?: unknown; text?: unknown };
       if (typeof input.id !== "string" || !input.id) throw new Error("无效的队列消息");
+      this.requireWritableQueue(chat);
       const updated = chat.queue.edit(input.id, input.text as string);
       if (!updated) throw new Error("队列里找不到这条消息");
-      this.persistQueue(chat);
+      this.persistQueue(chat, () => this.ledger.updateItemText(chatId, updated.id, updated.text));
       this.schedule(chat, true);
     });
   }
@@ -896,8 +973,10 @@ export class StructuredChatService {
       const chat = await this.chat(chatId);
       const input = value as { id?: unknown };
       if (typeof input.id !== "string" || !input.id) throw new Error("无效的队列消息");
-      if (!chat.queue.remove(input.id)) throw new Error("队列里找不到这条消息");
-      this.persistQueue(chat);
+      this.requireWritableQueue(chat);
+      const id = input.id;
+      if (!chat.queue.remove(id)) throw new Error("队列里找不到这条消息");
+      this.persistQueue(chat, () => this.ledger.removeItem(chatId, id));
       this.syncIdleTimer(chat);
       this.schedule(chat, true);
     });
@@ -909,24 +988,11 @@ export class StructuredChatService {
       const chat = await this.chat(chatId);
       const input = value as { id?: unknown };
       if (typeof input.id !== "string" || !input.id) throw new Error("无效的队列消息");
-      const removed = chat.queue.remove(input.id);
-      if (!removed) throw new Error("队列里找不到这条消息");
-      this.persistQueue(chat);
-      this.schedule(chat, true);
+      this.requireWritableQueue(chat);
+      const item = chat.queue.items.find((entry) => entry.id === input.id);
+      if (!item) throw new Error("队列里找不到这条消息");
       chat.triedFailoverAccounts.clear();
-      try {
-        if (removed.target && removed.target.agent !== chat.record.agent) {
-          await this.switchAgentAndDeliver(chat, removed.target, removed.text, removed.images);
-        } else {
-          await this.deliver(chat, removed.text, removed.images);
-        }
-      } catch (error) {
-        chat.queue.unshift(removed);
-        chat.queue.pause("队列消息发送失败，已保留在队首");
-        this.persistQueue(chat);
-        this.schedule(chat, true);
-        throw error;
-      }
+      await this.dispatchQueued(chat, item);
     });
   }
 
@@ -934,39 +1000,61 @@ export class StructuredChatService {
     const chatId = requireChatId(value);
     return this.withChatLock(chatId, async () => {
       const chat = await this.chat(chatId);
+      this.requireWritableQueue(chat);
       const combined = chat.queue.combineAll();
       if (!combined) return;
-      this.persistQueue(chat);
-      const switchesAgent = Boolean(combined.target && combined.target.agent !== chat.record.agent);
-      const supportsSteer = !switchesAgent && chat.record.agent === "codex" && Boolean(chat.connection && !chat.connection.ended);
-      if ((chat.activity === "working" || chat.outstanding.length > 0) && !supportsSteer) {
-        // Combine into one entry ready to run FIFO as soon as the active turn completes.
-        chat.queue.enqueue(combined.text, combined.images, combined.target);
-        this.persistQueue(chat);
-        this.schedule(chat, true);
-        return;
-      }
+      const item = chat.queue.enqueue(combined.text, combined.images, combined.target);
+      this.persistQueue(chat, () => this.ledger.combineItems(chatId, item));
       this.schedule(chat, true);
+      const switchesAgent = Boolean(item.target && item.target.agent !== chat.record.agent);
+      const supportsSteer = !switchesAgent && chat.record.agent === "codex" && Boolean(chat.connection && !chat.connection.ended);
+      if (chat.queueRetryTimer || ((chat.activity === "working" || chat.outstanding.length > 0) && !supportsSteer)) return;
       chat.triedFailoverAccounts.clear();
-      try {
-        if (switchesAgent && combined.target) {
-          await this.switchAgentAndDeliver(chat, combined.target, combined.text, combined.images);
-        } else {
-          await this.deliver(chat, combined.text, combined.images);
-        }
-      } catch (error) {
-        chat.queue.unshift({
-          id: randomUUID(),
-          text: combined.text,
-          images: [...combined.images],
-          createdAt: this.now().toISOString(),
-          ...(combined.target ? { target: combined.target } : {}),
-        });
-        chat.queue.pause("合并消息发送失败，已保留在队首");
-        this.persistQueue(chat);
-        this.schedule(chat, true);
-        throw error;
+      await this.dispatchQueued(chat, item);
+    });
+  }
+
+  private async dispatchQueued(chat: Chat, item: QueuedMessageEntry): Promise<void> {
+    // Use a stable submission key on retry. Keep the item and its attachments until accepted.
+    if (this.ledger.getSubmission(chat.record.id, item.id)?.status === "sent_unknown") {
+      const reason = "这条队列消息送达状态未知，请核对历史后再处理。";
+      chat.queue.pause(reason);
+      this.persistQueue(chat);
+      this.schedule(chat, true);
+      throw new Error(reason);
+    }
+    const options = { clientMessageId: item.id };
+    chat.dispatchingItemId = item.id;
+    try {
+      if (item.target && item.target.agent !== chat.record.agent) {
+        await this.switchAgentAndDeliver(chat, item.target, item.text, item.images, options);
+      } else {
+        await this.deliver(chat, item.text, item.images, options);
       }
+      // A prior synchronous acceptance or turn-end callback may already have committed it.
+      this.commitDispatch(chat, item.id);
+    } catch (error) {
+      if (chat.queue.reorder(item.id, 0)) {
+        chat.queue.pause("队列消息发送失败，已保留在队首");
+        this.persistQueue(chat, () => this.ledger.moveItem(chat.record.id, item.id, 0));
+      }
+      throw error;
+    } finally {
+      chat.dispatchingItemId = undefined;
+      this.schedule(chat, true);
+    }
+  }
+
+  private commitDispatch(chat: Chat, id: string, receipt?: () => void): void {
+    if (chat.dispatchingItemId !== id || !chat.queue.remove(id)) {
+      if (receipt && chat.pendingDispatchId === id) chat.pendingQueueWrites.push(receipt);
+      else receipt?.();
+      return;
+    }
+    chat.pendingDispatchId = id;
+    this.persistQueue(chat, () => {
+      receipt?.();
+      this.ledger.removeItem(chat.record.id, id);
     });
   }
 
@@ -974,6 +1062,7 @@ export class StructuredChatService {
     const chatId = requireChatId(value);
     await this.withChatLock(chatId, async () => {
       const chat = await this.chat(chatId);
+      this.requireWritableQueue(chat);
       chat.queue.resume();
       this.persistQueue(chat);
       this.schedule(chat, true);
@@ -1456,6 +1545,7 @@ export class StructuredChatService {
       // One still starting is closed once it has started.
       const connection = chat?.connection ?? (chat?.starting ? await chat.starting.catch(() => undefined) : undefined);
       if (chat) {
+        chat.restartHandled = true;
         chat.stopReason = "user_closed";
         if (this.ledgerOpen() && !forget) {
           this.ledger.upsertState(id, { stopReason: "user_closed" });
@@ -1470,6 +1560,7 @@ export class StructuredChatService {
       connection?.close();
       if (!forget) return;
       if (this.ledgerOpen()) this.ledger.markDeleted(id, this.now().toISOString());
+      if (chat?.queueRetryTimer) clearTimeout(chat.queueRetryTimer);
       await Promise.all([
         this.options.store.remove(id),
         this.acpTranscripts.removeChat(id).catch(() => undefined),
@@ -1484,6 +1575,7 @@ export class StructuredChatService {
         chat.version += 1;
         this.publish({ chatId: id, version: chat.version, removed: true, head: { ...this.head(chat), status: "stopped", reason: "这段聊天已关闭" } });
       }
+      this.publishActivity({ chatId: id, type: "metadata-changed" });
     });
   }
 
@@ -1497,6 +1589,11 @@ export class StructuredChatService {
     for (const chat of this.chats.values()) {
       this.clearIdleTimer(chat);
       this.clearRecoveryTimer(chat);
+      if (chat.queueRetryTimer) {
+        clearTimeout(chat.queueRetryTimer);
+        chat.queueRetryTimer = undefined;
+        this.persistQueue(chat);
+      }
       if (chat.connection && !chat.connection.ended) {
         chat.stopReason = "app_quit";
         if (this.ledgerOpen()) this.ledger.upsertState(chat.record.id, { stopReason: "app_quit" });
@@ -1539,6 +1636,10 @@ export class StructuredChatService {
   private publish(patch: StructuredChatPatch): void {
     this.options.publish?.(patch);
     for (const listener of this.listeners) listener(patch);
+  }
+
+  private publishActivity(change: ChatActivityChange): void {
+    for (const listener of this.activityListeners) listener(change);
   }
 
   private now(): Date {
@@ -1617,6 +1718,7 @@ export class StructuredChatService {
       outstanding: [],
       turnSeq: 0,
       queue,
+      pendingQueueWrites: [],
       triedFailoverAccounts: new Set(),
     };
     this.chats.set(record.id, chat);
@@ -1632,8 +1734,8 @@ export class StructuredChatService {
       : status === "stopped" ? chat.stoppedReason ?? (chat.record.agentSessionId ? STOPPED_REASON : NOT_STARTED_REASON) : undefined;
     const prompt = running && !chat.ending ? chat.prompts.current?.prompt : undefined;
     const queuedMessages = chat.queue.size > 0 ? chat.queue.snapshot() : undefined;
-    const queuePaused = chat.queue.isPaused ? true : undefined;
-    const queuePauseReason = chat.queue.pauseReason;
+    const queuePaused = chat.queueRetryTimer || chat.queue.isPaused ? true : undefined;
+    const queuePauseReason = chat.queueRetryTimer ? "队列尚未保存，正在重试" : chat.queue.pauseReason;
     const supportsSteer = chat.record.agent === "codex" ? true : undefined;
     const cannotSend = running && chat.ending
       ? ENDING
@@ -1693,6 +1795,12 @@ export class StructuredChatService {
     chat.dirty = false;
     chat.version += 1;
     const head = this.head(chat);
+    const { status, reason, lastTurn, recovery, effort, prompt } = head;
+    const type = classifyChange(chat.activityHead, head, chat.recordChanged === true);
+    chat.activityHead = {
+      status, reason, lastTurn, recovery, effort,
+      ...(prompt ? { prompt: { id: prompt.id, title: prompt.title, kind: prompt.kind } } : {}),
+    };
     const record = chat.recordChanged ? {
       agent: chat.record.agent,
       ...(chat.record.accountId ? { accountId: chat.record.accountId } : {}),
@@ -1708,6 +1816,7 @@ export class StructuredChatService {
     chat.recordChanged = false;
     chat.clearAgentSessionIdOnPatch = false;
     chat.clearEffortOnPatch = false;
+    if (type !== "timeline-delta") this.publishActivity({ chatId: chat.record.id, type });
     if (rows?.reset) {
       this.publish({ chatId: chat.record.id, version: chat.version, head, ...(record ? { record } : {}), reset: { ...head, events: [...chat.timeline.events] } });
       return;
@@ -2009,7 +2118,9 @@ export class StructuredChatService {
       || chat.record.agent === "codex"
       || (chat.record.agent === "claude" && connection.asyncTurnAcceptance !== true);
     if (isNativeAcked && entry.state !== "ended" && this.ledgerOpen()) {
-      this.ledger.updateSubmissionStatus(chat.record.id, clientMessageId, "accepted", { clearHandoff: true, now: this.now().toISOString() });
+      this.commitDispatch(chat, clientMessageId, () => {
+        this.ledger.updateSubmissionStatus(chat.record.id, clientMessageId, "accepted", { clearHandoff: true, now: this.now().toISOString() });
+      });
     }
     // Taken: from here this message is an ordinary turn (or part of the running one); what follows is bookkeeping.
     this.sendSettled(chat, entry, steered ? "joined" : "turn", priorRecovery);
@@ -2032,6 +2143,9 @@ export class StructuredChatService {
     const ownTurnEnded = entry.state === "ended";
     if (how === "turn" && !ownTurnEnded) entry.state = "turn";
     else chat.outstanding = chat.outstanding.filter((candidate) => candidate !== entry);
+    if (how === "refused" && chat.activeSubmissionId === entry.clientMessageId) {
+      chat.activeSubmissionId = chat.outstanding.at(-1)?.clientMessageId;
+    }
     this.reconcileTurnMark(chat);
     this.syncIdleTimer(chat);
     if (how === "refused") this.stepIn(chat, priorRecovery);
@@ -2204,23 +2318,28 @@ export class StructuredChatService {
         if (!current()) return;
         ownedPromptIds.add(prompt.prompt.id);
         chat.prompts.add(prompt);
+        this.schedule(chat, true);
       },
       replace: (id: string, next: PendingPrompt) => {
         if (!current()) return;
         ownedPromptIds.delete(id);
         ownedPromptIds.add(next.prompt.id);
         chat.prompts.replace(id, next);
+        this.schedule(chat, true);
       },
       find: (id: string) => (current() ? chat.prompts.find(id) : undefined),
       remove: (id: string) => {
         if (!current()) return false;
         ownedPromptIds.delete(id);
-        return chat.prompts.remove(id);
+        const removed = chat.prompts.remove(id);
+        if (removed) this.schedule(chat, true);
+        return removed;
       },
       clear: () => {
         if (!current()) return;
         for (const id of ownedPromptIds) chat.prompts.remove(id);
         ownedPromptIds.clear();
+        this.schedule(chat, true);
       },
     };
     return {
@@ -2295,9 +2414,9 @@ export class StructuredChatService {
       turnAccepted: () => {
         if (!current() || !chat.activeSubmissionId) return;
         if (this.ledgerOpen()) {
-          this.ledger.updateSubmissionStatus(chat.record.id, chat.activeSubmissionId, "accepted", {
-            clearHandoff: true,
-            now: this.now().toISOString(),
+          const id = chat.activeSubmissionId;
+          this.commitDispatch(chat, id, () => {
+            this.ledger.updateSubmissionStatus(chat.record.id, id, "accepted", { clearHandoff: true, now: this.now().toISOString() });
           });
         }
       },
@@ -2328,15 +2447,19 @@ export class StructuredChatService {
         if (!current()) return;
         if (chat.activeSubmissionId && this.ledgerOpen()) {
           const finalStatus = outcome.kind === "completed" || outcome.kind === "interrupted" ? "completed" : "rejected";
-          this.ledger.updateSubmissionStatus(chat.record.id, chat.activeSubmissionId, finalStatus, {
-            clearHandoff: outcome.kind === "completed",
-            now: this.now().toISOString(),
+          const id = chat.activeSubmissionId;
+          this.commitDispatch(chat, id, () => {
+            this.ledger.updateSubmissionStatus(chat.record.id, id, finalStatus, {
+              clearHandoff: outcome.kind === "completed",
+              now: this.now().toISOString(),
+            });
           });
           chat.activeSubmissionId = undefined;
         }
         void this.persistLocalAcpEvents(chat);
         this.turnEnded(chat, outcome);
         this.syncIdleTimer(chat);
+        this.flush(chat);
       },
       ended: (reason) => {
         if (!current()) return;
@@ -2467,50 +2590,82 @@ export class StructuredChatService {
    * confirms the turn was accepted (never auto-resend when delivery outcome is `sent_unknown`),
    * and usage-limit cuts waiting across the restart are scheduled again.
    */
-  async resumeAfterRestart(): Promise<number> {
+  async resumeAfterRestart(hostReady?: (hostId: string) => Promise<void> | undefined): Promise<number> {
     await this.reconcileRelays();
-    const settings = this.recoverySettings();
-    let continued = 0;
     const records = await this.options.store.list();
+    if (this.quitting) return 0;
     // Prune orphan local ACP transcript directories belonging to evicted/removed chats.
     void this.acpTranscripts.pruneOrphans(new Set(records.map((r) => r.id))).catch(() => undefined);
+    const byHost = new Map<string, StructuredChatRecord[]>();
     for (const record of records) {
-      if (record.turn) {
-        const chat = await this.chat(record.id);
-        if (chat.ownershipUnknown || chat.relayId) continue;
-        const unfinished = this.ledgerOpen() ? this.ledger.getLatestUnfinishedSubmission(record.id) : undefined;
-        if (unfinished && (unfinished.status === "sent_unknown" || unfinished.status === "not_sent")) {
-          // Delivery outcome is unknown: never auto-resend; surface manual recovery instead.
-          this.markTurnEnded(chat);
-          chat.pendingSubmission = {
-            clientMessageId: unfinished.clientMessageId,
-            status: unfinished.status,
-            text: unfinished.displayText,
-          };
-          this.setRecovery(chat, {
-            kind: "restart",
-            action: "continue",
-            text: "上次重启前有一条消息送达状态未知，已暂停自动重发，请核对历史后手动继续。",
-          });
-          continue;
-        }
-        if (settings.resumeWorkOnRestart && !record.turn.auto) {
-          continued += 1;
-          this.autoContinue(chat, RESTART_CONTINUED_NOTICE);
-        } else {
-          this.markTurnEnded(chat);
-          this.setRecovery(chat, restartRecovery(record.turn.auto === true));
-        }
-      } else if (record.usageLimit) {
-        const chat = await this.chat(record.id);
-        const resetsAt = record.usageLimit.resetsAt ? Date.parse(record.usageLimit.resetsAt) : undefined;
-        // Its one automatic continue is spent when that continue was itself refused by the limit.
-        const auto = settings.autoContinueAfterUsageLimit && settings.resumeWorkOnRestart && !record.usageLimit.cancelled && !record.usageLimit.autoSpent;
-        this.offerUsageLimit(chat, resetsAt, auto ? usageLimitContinueAt(resetsAt, this.now().getTime()) : undefined,
-          { cancelled: record.usageLimit.cancelled === true, spent: record.usageLimit.autoSpent === true, acrossRestart: true });
+      if (!record.turn && !record.usageLimit) continue;
+      const group = byHost.get(record.hostId) ?? [];
+      group.push(record);
+      byHost.set(record.hostId, group);
+    }
+    let continued = 0;
+    for (const [hostId, group] of byHost) {
+      const ready = hostReady?.(hostId);
+      if (!ready) {
+        for (const record of group) if (this.resumeRecord(record)) continued += 1;
+        continue;
       }
+      // Do not hold up other hosts, and never recover a new turn started during the probe.
+      void ready.then(() => {
+        for (const initial of group) {
+          if (this.quitting) return;
+          void this.withChatLock(initial.id, async () => {
+            if (this.quitting) return;
+            const current = await this.options.store.get(initial.id);
+            if (!current || current.hostId !== hostId || current.turn?.startedAt !== initial.turn?.startedAt
+              || current.usageLimit?.at !== initial.usageLimit?.at) return;
+            this.resumeRecord(current);
+          }).catch((error) => console.error("结构化聊天延迟恢复失败", initial.id, error));
+        }
+      }).catch((error) => console.error("结构化聊天延迟恢复失败", hostId, error));
     }
     return continued;
+  }
+
+  private resumeRecord(record: StructuredChatRecord): boolean {
+    if (this.quitting || (this.ledgerOpen(false) && this.ledger.isDeleted(record.id))) return false;
+    const chat = this.chats.get(record.id) ?? this.adopt(record);
+    if (chat.restartHandled || chat.removed || chat.ending || chat.connection || chat.starting
+      || chat.turnSeq || chat.ownershipUnknown || chat.relayId || chat.recovery) return false;
+    chat.restartHandled = true;
+    const settings = this.recoverySettings();
+    if (record.turn) {
+      const unfinished = this.ledgerOpen() ? this.ledger.getLatestUnfinishedSubmission(record.id) : undefined;
+      if (unfinished && (unfinished.status === "sent_unknown" || unfinished.status === "not_sent")) {
+        // Delivery outcome is unknown: never auto-resend; surface manual recovery instead.
+        this.markTurnEnded(chat);
+        chat.pendingSubmission = {
+          clientMessageId: unfinished.clientMessageId,
+          status: unfinished.status,
+          text: unfinished.displayText,
+        };
+        this.setRecovery(chat, {
+          kind: "restart",
+          action: "continue",
+          text: "上次重启前有一条消息送达状态未知，已暂停自动重发，请核对历史后手动继续。",
+        });
+        return false;
+      }
+      if (settings.resumeWorkOnRestart && !record.turn.auto) {
+        this.autoContinue(chat, RESTART_CONTINUED_NOTICE);
+        return true;
+      } else {
+        this.markTurnEnded(chat);
+        this.setRecovery(chat, restartRecovery(record.turn.auto === true));
+      }
+    } else if (record.usageLimit) {
+      const resetsAt = record.usageLimit.resetsAt ? Date.parse(record.usageLimit.resetsAt) : undefined;
+      // Its one automatic continue is spent when that continue was itself refused by the limit.
+      const auto = settings.autoContinueAfterUsageLimit && settings.resumeWorkOnRestart && !record.usageLimit.cancelled && !record.usageLimit.autoSpent;
+      this.offerUsageLimit(chat, resetsAt, auto ? usageLimitContinueAt(resetsAt, this.now().getTime()) : undefined,
+        { cancelled: record.usageLimit.cancelled === true, spent: record.usageLimit.autoSpent === true, acrossRestart: true });
+    }
+    return false;
   }
 
   /** `structured-chat:recover`: picks up the cut turn now, or calls off its automatic continue (`cancel`). */
@@ -2626,6 +2781,7 @@ export class StructuredChatService {
       || chat.permissionPendingRestart
       || chat.queue.isEmpty
       || chat.queue.isPaused
+      || chat.queueRetryTimer
       || chat.outstanding.length > 0
       || chat.prompts.size > 0
     ) {
@@ -2633,27 +2789,20 @@ export class StructuredChatService {
     }
     const next = chat.queue.peek();
     if (!next) return;
-    try {
-      if (next.target && next.target.agent !== chat.record.agent) {
-        await this.switchAgentAndDeliver(chat, next.target, next.text, next.images);
-      } else {
-        if (next.target && (next.target.model !== undefined || next.target.effort !== undefined)) {
-          await this.applyOptionsLocked(chat, {
-            ...(next.target.model !== undefined ? { model: next.target.model } : {}),
-            ...(next.target.effort !== undefined ? { effort: next.target.effort } : {}),
-          });
-        }
-        await this.deliver(chat, next.text, next.images);
+    if (next.target && next.target.agent === chat.record.agent && (next.target.model !== undefined || next.target.effort !== undefined)) {
+      try {
+        await this.applyOptionsLocked(chat, {
+          ...(next.target.model !== undefined ? { model: next.target.model } : {}),
+          ...(next.target.effort !== undefined ? { effort: next.target.effort } : {}),
+        });
+      } catch {
+        chat.queue.pause("上一条队列消息发送失败，已保留在队首");
+        this.persistQueue(chat);
+        this.schedule(chat, true);
+        return;
       }
-      // Remove only after dispatch succeeds so failed sends never drop queued items.
-      chat.queue.remove(next.id);
-      this.persistQueue(chat);
-      this.schedule(chat, true);
-    } catch {
-      chat.queue.pause("上一条队列消息发送失败，已保留在队首");
-      this.persistQueue(chat);
-      this.schedule(chat, true);
     }
+    await this.dispatchQueued(chat, next);
   }
 
   /** The cut stands: offered, kept on disk, and continued once by itself when allowed (never after the user stepped in). */

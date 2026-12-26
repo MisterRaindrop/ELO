@@ -6,14 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pluginInstallChannels } from "../../shared/custom-agents";
 import { pluginChannels } from "../../shared/plugins/plugin-ipc";
 import { parsePluginManifest, PLUGIN_MANIFEST_FILE } from "../../shared/plugins/plugin-manifest";
-import { wrapCommand } from "../sandbox";
+import { wrapCommandAsync } from "../sandbox";
 import type { PluginFrameHost } from "./plugin-frame-host";
 import { installThirdPartyPlugin, previewPluginInstall, uninstallThirdPartyPlugin } from "./plugin-installer";
 import { PluginService } from "./plugin-service";
 import { registerPluginIpc } from "./register-plugin-ipc";
 
 vi.mock("electron", () => ({ ipcMain: { handle: vi.fn(), removeHandler: vi.fn() } }));
-vi.mock("../sandbox", () => ({ wrapCommand: vi.fn() }));
+vi.mock("../sandbox", () => ({ wrapCommandAsync: vi.fn() }));
 
 const manifest = {
   manifestVersion: 1, id: "tools", publisher: "example", name: "Example tools", version: "1.2.3",
@@ -252,7 +252,7 @@ describe("plugin installer IPC", () => {
       });
     `);
     // Exercise real worker IPC in environments where a parent sandbox prevents OS sandbox creation.
-    vi.mocked(wrapCommand).mockImplementation((command, args, policy, options) => ({
+    vi.mocked(wrapCommandAsync).mockImplementation(async (command, args, policy, options) => ({
       command, args: [...args], cwd: policy.workspaceRoot, env: options?.env ?? {}, backend: "seatbelt",
     }));
     const log = vi.fn();
@@ -285,7 +285,7 @@ describe("plugin installer IPC", () => {
       const installed = join(targetRoot, pluginId);
       const pid = await plugins.invokeCommand(pluginId, "pid") as number;
       expect(pid).not.toBe(process.pid);
-      expect(wrapCommand).toHaveBeenCalledWith(expect.any(String), [join(installed, "dist", "worker.mjs")], {
+      expect(wrapCommandAsync).toHaveBeenCalledWith(expect.any(String), [join(installed, "dist", "worker.mjs")], {
         workspaceRoot: join(root, "state", "third-party-data", pluginId),
         mode: "workspace-write", required: true, networkAccess: "none", additionalReadPaths: [installed, expect.any(String)],
       }, expect.anything());

@@ -146,6 +146,9 @@ import { checkpointInvokeChannels } from "../../shared/checkpoints";
 import { registerCheckpointsIpc, type CheckpointsIpcService } from "./register-checkpoints-ipc";
 import { handoffInvokeChannels } from "../../shared/handoff";
 import { registerHandoffIpc } from "./register-handoff-ipc";
+import { snapshotDeltaChannels } from "../../shared/snapshot-delta";
+import { localPerformance } from "../health/local-performance";
+import { SnapshotDelivery } from "./snapshot-delivery";
 import { createTerminalOutputScheduler } from "./terminal-output-scheduler";
 import { TmuxClientSizing } from "../terminal/tmux-client-sizing";
 import { TerminalDelivery, TerminalMirrors } from "../terminal/terminal-mirror";
@@ -179,6 +182,7 @@ export interface IpcDependencies {
   /** The OS user this Mac's host record names (`isLocalHost`); defaults to the user Moshi runs as. */
   localUser?: string;
   coordinator: SnapshotCoordinator;
+  trySendPort?: (contents: WebContents, channel: string, payload: unknown) => boolean;
   taskStore: TaskStore;
   boardStageStore: BoardStageStore;
   hostStore: HostStore;
@@ -272,6 +276,8 @@ interface TerminalSubscriber {
   generation: number;
   legacy: boolean;
   hiddenByWindow?: boolean;
+  usedPort?: boolean;
+  exiting?: { chars: number; epoch: number; timer: ReturnType<typeof setTimeout>; finish: () => void };
   outputSeq: number;
   output: "pending" | "live" | { dirty: boolean; restore?: Promise<boolean>; draining?: Promise<void> };
 }
@@ -282,7 +288,7 @@ interface RendererSubscriptions {
   revision: number;
   terminals: Set<string>;
   hidden?: boolean;
-  snapshots?: WebContents;
+  snapshots?: SnapshotDelivery;
   dispose(): void;
 }
 
@@ -426,7 +432,10 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   };
   const on = (channel: string, listener: Parameters<typeof ipcMain.on>[1]): void => {
     const guarded: typeof listener = (event, ...args) => {
-      if (dependencies.trustedSender(event)) listener(event, ...args);
+      if (!dependencies.trustedSender(event)) return;
+      const started = performance.now();
+      try { listener(event, ...args); }
+      finally { localPerformance.record("ipc", channel, performance.now() - started); }
     };
     ipcMain.on(channel, guarded);
     listenedChannels.push({ channel, listener: guarded });
@@ -436,10 +445,19 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   handle(ipcChannels.snapshotGet, (event, value: unknown) => {
     // The App installs its push listener before asking for its first snapshot.
     const contents = event?.sender;
-    if ((value as { subscribe?: boolean })?.subscribe === true && contents && !contents.isDestroyed()) {
-      watchRenderer(contents).snapshots = contents;
+    const options = value as { subscribe?: boolean; delta?: boolean } | undefined;
+    const snapshot = coordinator.getSnapshot();
+    if (options?.subscribe === true && contents && !contents.isDestroyed()) {
+      const owner = watchRenderer(contents);
+      const baseline = { snapshot, revision: coordinator.businessRevision };
+      owner.snapshots?.dispose();
+      owner.snapshots = new SnapshotDelivery(contents, baseline, options.delta === true);
+      if (options.delta === true) return baseline;
     }
-    return coordinator.getSnapshot();
+    return snapshot;
+  });
+  on(snapshotDeltaChannels.ack, (event, revision: unknown) => {
+    rendererSubscriptions.get(event.sender.id)?.snapshots?.acknowledge(revision);
   });
   handle(ipcChannels.languageSet, (_event, value: unknown) => {
     if (value !== "zh-CN" && value !== "en") throw new Error("Unsupported language");
@@ -1262,10 +1280,34 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     if (selected.canceled || !selected.filePaths[0]) return null;
     return selected.filePaths[0];
   });
-  handle(ipcChannels.remoteDirectoryList, async (_event, value: unknown) => {
+  const directoryReads = new Map<string, AbortController>();
+  handle(ipcChannels.remoteDirectoryList, async (event, value: unknown) => {
     const input = value as ListRemoteDirectoryInput;
-    const host = await requireHost(hostStore, requireId(input?.hostId, "host"));
-    return remoteFiles.list(host, input?.path);
+    const hostId = requireId(input?.hostId, "host");
+    const { pageSize, cursor, requestId, cancel } = input;
+    if (requestId === undefined && !cancel) {
+      const host = await requireHost(hostStore, hostId);
+      return pageSize === undefined && cursor === undefined
+        ? remoteFiles.list(host, input.path)
+        : remoteFiles.list(host, input.path, { pageSize, cursor });
+    }
+    if (!event?.sender || typeof requestId !== "string" || !requestId || requestId.length > 128) {
+      throw new Error("Invalid directory request ID");
+    }
+    const key = JSON.stringify([event.sender.id, hostId, requestId]);
+    directoryReads.get(key)?.abort();
+    if (cancel) return;
+    const controller = new AbortController();
+    directoryReads.set(key, controller);
+    const abort = () => controller.abort();
+    event.sender.once("destroyed", abort);
+    try {
+      const host = await requireHost(hostStore, hostId);
+      return await remoteFiles.list(host, input.path, { pageSize, cursor, signal: controller.signal });
+    } finally {
+      event.sender.removeListener("destroyed", abort);
+      if (directoryReads.get(key) === controller) directoryReads.delete(key);
+    }
   });
   handle(ipcChannels.remoteFileRead, async (_event, value: unknown) => {
     const input = value as ReadRemoteFileInput;
@@ -1434,8 +1476,19 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
 
   const sendTerminalEvent = (subscriber: TerminalSubscriber, channel: string, payload: unknown): boolean => {
     if (subscriber.contents.isDestroyed()) return false;
-    subscriber.contents.send(channel, payload);
-    return true;
+    // An exit has no ACK or later frame to reveal a lost message. Keep it
+    // on IPC even if a concurrent port close hasn't reached main yet.
+    if (channel !== ipcChannels.terminalExit && dependencies.trySendPort?.(subscriber.contents, channel, payload)) {
+      if (channel === ipcChannels.terminalData) subscriber.usedPort = true;
+      return true;
+    }
+    try {
+      subscriber.contents.send(channel, payload);
+      return true;
+    } catch {
+      // The target document can disappear while another subscriber remains live.
+      return false;
+    }
   };
   const terminalOutput = createTerminalOutputScheduler({
     batchWindowMs: 6,
@@ -1460,6 +1513,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   });
   const removeTerminalSubscriber = (connectionId: string, senderId: number): void => {
     const state = terminalSubscriptions.get(connectionId);
+    const exiting = state?.subscribers.get(senderId)?.exiting;
+    if (exiting) clearTimeout(exiting.timer);
     if (!state?.subscribers.delete(senderId)) return;
     rendererSubscriptions.get(senderId)?.terminals.delete(connectionId);
     terminalOutput.removeSubscriber(connectionId, senderId);
@@ -1486,6 +1541,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     };
     const release = (): void => {
       owner.revision += 1;
+      owner.snapshots?.dispose();
       delete owner.snapshots;
       delete owner.hidden;
       for (const connectionId of owner.terminals) removeTerminalSubscriber(connectionId, id);
@@ -1773,6 +1829,13 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   on(ipcChannels.terminalAck, (event, value: unknown) => {
     const input = value as Partial<TerminalAckInput>;
     if (typeof input?.connectionId !== "string" || typeof input.chars !== "number" || typeof input.epoch !== "number") return;
+    const exiting = terminalSubscriptions.get(input.connectionId)?.subscribers.get(event.sender.id)?.exiting;
+    if (exiting) {
+      if (input.epoch !== exiting.epoch || !Number.isSafeInteger(input.chars) || input.chars <= 0) return;
+      exiting.chars -= input.chars;
+      if (exiting.chars <= 0) exiting.finish();
+      return;
+    }
     terminalOutput.ack(input.connectionId, event.sender.id, input.chars, input.epoch);
   });
   handle(ipcChannels.terminalClose, (event, value: unknown) => {
@@ -1940,9 +2003,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   });
 
   const unsubscribeSnapshot = coordinator.subscribe((snapshot) => {
-    for (const { snapshots } of rendererSubscriptions.values()) {
-      if (snapshots && !snapshots.isDestroyed()) snapshots.send(ipcChannels.snapshotChanged, snapshot);
-    }
+    const next = { snapshot, revision: coordinator.businessRevision };
+    for (const owner of rendererSubscriptions.values()) owner.snapshots?.publish(next);
   }, { businessOnly: true });
   const unsubscribeTerminalData = terminal.onData((chunk) => {
     const state = terminalSubscriptions.get(chunk.connectionId);
@@ -1958,8 +2020,16 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
       terminalOutput.flushConnection(connectionId);
       for (const [senderId, subscriber] of state.subscribers) {
         if (subscriber.output === "pending") continue;
-        sendTerminalEvent(subscriber, ipcChannels.terminalExit, state.exitPayload);
-        removeTerminalSubscriber(connectionId, senderId);
+        const sendExit = () => {
+          if (terminalSubscriptions.get(connectionId)?.subscribers.get(senderId) !== subscriber) return;
+          sendTerminalEvent(subscriber, ipcChannels.terminalExit, state.exitPayload);
+          removeTerminalSubscriber(connectionId, senderId);
+        };
+        // IPC can overtake a port write. Drain only this subscriber's final
+        // epoch, without retaining PTY buffers or blocking other subscribers.
+        const credit = subscriber.usedPort && terminalOutput.outstanding(connectionId, senderId);
+        if (!credit) sendExit();
+        else subscriber.exiting = { ...credit, finish: sendExit, timer: setTimeout(sendExit, 500).unref() };
       }
       terminalOutput.close(connectionId);
       state.close();
@@ -1969,6 +2039,8 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   });
 
   const dispose = () => {
+    for (const controller of directoryReads.values()) controller.abort();
+    directoryReads.clear();
     pendingKeepers.forEach(releasePending);
     dependencies.commandRegistry?.delete("mobile:task-create");
     dependencies.commandRegistry?.delete("mobile:task-edit");

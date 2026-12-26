@@ -16,7 +16,7 @@ export const SESSION_SEARCH_PROTOCOL_VERSION = 1;
 /** What the script reads on stdin. */
 export interface SessionSearchScriptRequest {
   v: typeof SESSION_SEARCH_PROTOCOL_VERSION;
-  /** "search": a pass, then the query; "index": a pass only; "status": the index's counts; "clear": delete the index. */
+  /** "search": read the existing index; "index": a pass only; "status": the index's counts; "clear": delete the index. */
   op: "search" | "index" | "status" | "clear" | "context";
   context?: Omit<SessionSearchContextInput, "source" | "query">;
   /** The index directory; absent on a host (~/.moshi/search/ there). */

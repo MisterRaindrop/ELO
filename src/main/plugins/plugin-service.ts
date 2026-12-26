@@ -34,6 +34,7 @@ import {
   type PluginMcpTool,
 } from "../../shared/plugins/plugin-manifest";
 import {
+  estimatePluginPayloadBytes,
   normalizePluginErrorCode,
   PluginCallError,
   pluginMcpCallerSchema,
@@ -54,6 +55,7 @@ import { PluginRemoteService } from "./plugin-remote-service";
 import { PluginScheduler, type PluginScheduleTarget } from "./plugin-scheduler";
 import { PluginKvStore } from "./plugin-storage";
 import { PluginSupervisor } from "./plugin-supervisor";
+import { MAX_WORKER_BYTES, MAX_WORKER_CALLS } from "./plugin-worker-outbox";
 import { startPluginWorker, workerStopReason, type PluginWorkerHandle, type PluginWorkerStopIntent, type StartPluginWorkerOptions } from "./plugin-worker-process";
 
 const mcpRequest = new AsyncLocalStorage<{ caller: PluginMcpCaller; signal: AbortSignal }>();
@@ -128,6 +130,7 @@ interface WorkerSlot {
   exitIntent?: PluginWorkerStopIntent | "reenable";
   calls: AbortController;
   inFlightCalls: number;
+  inFlightBytes: number;
   idleTimer?: ReturnType<typeof setTimeout>;
   lastPanelCall?: number;
   state: PluginWorkerState;
@@ -191,7 +194,8 @@ export class PluginService {
   /** Discovers plugins and starts enabled resident workers and schedules. */
   async start(): Promise<void> {
     await this.queueRefresh(async () => {
-      this.bundledPlugins = await this.options.discover();
+      const [bundled] = await Promise.all([this.options.discover(), this.scheduler.load()]);
+      this.bundledPlugins = bundled;
       await this.refreshInstalledPlugins();
     });
     if (this.stopped) return;
@@ -254,6 +258,7 @@ export class PluginService {
     this.stopped = true;
     this.scheduler.stop();
     await Promise.all([...this.slots.keys()].map((key) => this.stopWorker(key, "appQuit")));
+    await this.scheduler.settled();
   }
 
   // ---- What the settings page and the sidebar show ----
@@ -471,7 +476,7 @@ export class PluginService {
       case "agents.listSessions": return services.agentSessions(params as never);
       case "storage.dataDir": return this.dataDirectory(plugin);
       case "storage.get": return this.store(key).get(params.key as string);
-      case "storage.set": this.store(key).set(params.key as string, params.value); return undefined;
+      case "storage.set": return this.store(key).set(params.key as string, params.value);
       case "secrets.get": return (await services.secrets.get(key, params.key as string)) ?? undefined;
       case "secrets.set": await services.secrets.set(key, params.key as string, params.value as string); return undefined;
       case "secrets.delete": await services.secrets.delete(key, params.key as string); return undefined;
@@ -538,9 +543,15 @@ export class PluginService {
     if (slot.exitIntent && slot.exitIntent !== "idle" && slot.exitIntent !== "reenable") {
       throw new PluginCallError("unavailable", workerStopReason(slot.exitIntent));
     }
+    if (signal?.aborted) throw new PluginCallError("cancelled", `${label} was cancelled`);
+    // A cold start or an idle drain can stall before the worker's IPC limits apply.
+    if (slot.inFlightCalls >= MAX_WORKER_CALLS) throw new PluginCallError("rate_limited", "插件请求积压过多");
+    const bytes = estimatePluginPayloadBytes(params, MAX_WORKER_BYTES);
+    if (bytes > MAX_WORKER_BYTES) throw new PluginCallError("too_large", "插件请求过大");
+    if (slot.inFlightBytes + bytes > MAX_WORKER_BYTES) throw new PluginCallError("rate_limited", "插件请求积压过多");
     const lifecycle = slot.calls.signal;
     const requestSignal = signal ? AbortSignal.any([signal, lifecycle]) : lifecycle;
-    if (signal?.aborted) throw new PluginCallError("cancelled", `${label} was cancelled`);
+    slot.inFlightBytes += bytes;
     slot.inFlightCalls += 1;
     this.cancelIdleCheck(slot);
     let onAbort: (() => void) | undefined;
@@ -549,14 +560,15 @@ export class PluginService {
         onAbort = () => reject(lifecycle.aborted ? lifecycle.reason : new PluginCallError("cancelled", `${label} was cancelled`));
         requestSignal.addEventListener("abort", onAbort, { once: true });
       });
-      return await Promise.race([stopped, (async () => {
-        const worker = await this.launch(plugin, slot, lifecycle);
-        requestSignal.throwIfAborted();
-        // In particular, a scheduled command starts its timeout after an idle drain and a fresh ready.
-        return worker.request(method, params, timeoutMs, label, requestSignal);
-      })()]);
+      // Don't retain a cancelled request's payload in a continuation of a slow launch.
+      const worker = await Promise.race([stopped, this.launch(plugin, slot, lifecycle)]);
+      if (lifecycle.aborted) throw lifecycle.reason;
+      if (requestSignal.aborted) throw new PluginCallError("cancelled", `${label} was cancelled`);
+      // A scheduled command starts its timeout after an idle drain and a fresh ready.
+      return await Promise.race([stopped, worker.request(method, params, timeoutMs, label, requestSignal)]);
     } finally {
       if (onAbort) requestSignal.removeEventListener("abort", onAbort);
+      slot.inFlightBytes -= bytes;
       slot.inFlightCalls -= 1;
       this.scheduleIdleCheck(plugin, slot);
     }
@@ -615,7 +627,8 @@ export class PluginService {
       this.scheduleIdleCheck(plugin, slot);
       this.changed();
       return handle;
-    }, (error: unknown) => {
+    }, async (error: unknown) => {
+      if (slot.kv) await slot.kv.settled();
       slot.kv = undefined;
       if (slot.generation === generation && !this.stopped) {
         if (this.supervisor.getState(key) === "inactive") this.supervisor.markRunning(key, { resetRestarts: true });
@@ -681,7 +694,8 @@ export class PluginService {
   }
 
   private trackExit(slot: WorkerSlot, terminated: Promise<void>): Promise<void> {
-    const exiting = terminated.then(() => {
+    const exiting = terminated.then(async () => {
+      if (slot.kv) await slot.kv.settled();
       const wentIdle = slot.exitIntent === "idle";
       // The store writes through to disk. Release its decoded values with this worker.
       slot.kv = undefined;
@@ -766,7 +780,7 @@ export class PluginService {
   private slot(key: string): WorkerSlot {
     let slot = this.slots.get(key);
     if (!slot) {
-      slot = { state: "stopped", generation: 0, calls: new AbortController(), inFlightCalls: 0 };
+      slot = { state: "stopped", generation: 0, calls: new AbortController(), inFlightCalls: 0, inFlightBytes: 0 };
       this.slots.set(key, slot);
     }
     return slot;

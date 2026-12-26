@@ -1766,6 +1766,28 @@ describe("IPC handlers", () => {
     );
   });
 
+  it("scopes cancellable directory pages to the window that started the read", async () => {
+    const host = { id: "host-1" };
+    const values = dependencies();
+    const list = vi.fn((_host, _path, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    }));
+    values.hostStore = { get: vi.fn().mockResolvedValue(host) } as unknown as IpcDependencies["hostStore"];
+    values.remoteFiles = { list } as unknown as IpcDependencies["remoteFiles"];
+    registerIpcHandlers(values);
+    const sender = Object.assign(new EventEmitter(), { id: 1 });
+    const invoke = electron.handlers.get(ipcChannels.remoteDirectoryList)!;
+    const input = { hostId: host.id, requestId: "explorer", path: "/dir", pageSize: 100, cursor: "100:abcd" };
+    const read = invoke({ sender }, input);
+    await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+    expect(list.mock.calls[0][2]).toMatchObject({ pageSize: 100, cursor: "100:abcd" });
+    await invoke({ sender: { id: 2 } }, { ...input, cancel: true });
+    expect(list.mock.calls[0][2].signal.aborted).toBe(false);
+    await invoke({ sender }, { ...input, cancel: true });
+    await expect(read).rejects.toThrow("aborted");
+    expect(sender.listenerCount("destroyed")).toBe(0);
+  });
+
   it("forwards comparison revisions and exact rename paths to Git diff", async () => {
     const host = { id: "host-1", displayName: "server" };
     const diff = vi.fn().mockResolvedValue({});
@@ -2428,14 +2450,128 @@ describe("IPC handlers", () => {
     }
   });
 
-  it("only pushes root snapshots to the current App document that opted in", () => {
+  it("uses a single ordered terminal transport per subscriber and falls back after a port closes", async () => {
+    const owner = renderer();
+    let emit!: Parameters<TerminalManager["onData"]>[0];
+    const values = dependencies({
+      open: vi.fn().mockResolvedValue({ connectionId: "live", transport: "ssh" }),
+      ready: vi.fn(), setPaused: vi.fn(),
+      onData: listener => { emit = listener; return () => undefined; },
+    });
+    const send = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    values.trySendPort = send;
+    const dispose = registerIpcHandlers(values);
+    try {
+      const subscription = await electron.handlers.get(ipcChannels.terminalOpen)!(owner, { columns: 80, rows: 24 });
+      await electron.handlers.get(ipcChannels.terminalReady)!(owner, subscription);
+      emit({ connectionId: "live", data: "a" });
+      await vi.waitFor(() => expect(send).toHaveBeenCalledExactlyOnceWith(owner.sender, ipcChannels.terminalData,
+        expect.objectContaining({ data: "a", outputSeq: 1, ack: { epoch: 0, chars: 1 } })));
+      expect(owner.sender.send).not.toHaveBeenCalled();
+      emit({ connectionId: "live", data: "bb" });
+      await vi.waitFor(() => expect(owner.sender.send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalData,
+        expect.objectContaining({ data: "bb", outputSeq: 3, ack: { epoch: 0, chars: 2 } })));
+    } finally { dispose(); }
+  });
+
+  it.each(["ack", "port lost", "navigation"])("keeps exit on IPC after the last port frame (%s)", async mode => {
+    vi.useFakeTimers();
+    const owner = renderer();
+    const connectionId = "last-frame";
+    let data!: Parameters<TerminalManager["onData"]>[0];
+    let exit!: Parameters<TerminalManager["onExit"]>[0];
+    const values = dependencies({
+      open: vi.fn().mockResolvedValue({ connectionId, transport: "ssh" }), ready: vi.fn(),
+      onData: listener => { data = listener; return () => undefined; },
+      onExit: listener => { exit = listener; return () => undefined; },
+    });
+    // A closing port may accept a post without ever delivering the frame.
+    const port = vi.fn().mockReturnValue(true);
+    values.trySendPort = port;
+    const dispose = registerIpcHandlers(values);
+    try {
+      const subscription = await electron.handlers.get(ipcChannels.terminalOpen)!(owner, { columns: 80, rows: 24 });
+      await electron.handlers.get(ipcChannels.terminalReady)!(owner, subscription);
+      data({ connectionId, data: "done" });
+      exit({ connectionId, exitCode: 0, transport: "ssh" });
+      expect(port).toHaveBeenCalledExactlyOnceWith(owner.sender, ipcChannels.terminalData,
+        expect.objectContaining({ data: "done", ack: { chars: 4, epoch: 0 } }));
+      const ack = electron.listeners.get(ipcChannels.terminalAck)!;
+      ack(owner, { connectionId, chars: 4, epoch: 1 });
+      ack(owner, { connectionId, chars: 3, epoch: 0 });
+      expect(owner.sender.send).not.toHaveBeenCalled();
+      if (mode === "ack") {
+        ack(owner, { connectionId, chars: 1, epoch: 0 });
+        expect(owner.sender.send).toHaveBeenCalledOnce();
+      } else if (mode === "navigation") {
+        owner.sender.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+      }
+      vi.advanceTimersByTime(1_000);
+      if (mode === "navigation") expect(owner.sender.send).not.toHaveBeenCalled();
+      else expect(owner.sender.send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalExit, connectionId);
+    } finally { dispose(); vi.useRealTimers(); }
+  });
+
+  it("negotiates domain deltas, collapses bursts, and only advances a slow window after its ACK", async () => {
+    const app = renderer();
+    const legacy = renderer(2);
+    const values = dependencies();
+    const host = { host: { id: "h" }, sessions: [], runtimeState: "online" } as unknown as AppSnapshot["hosts"][number];
+    let snapshot: AppSnapshot = { hosts: [host], tasks: [], stages: [], language: "en" };
+    let emit!: (snapshot: AppSnapshot) => void;
+    let revision = 0;
+    values.coordinator = { get businessRevision() { return revision; }, getSnapshot: () => snapshot,
+      subscribe(listener: typeof emit) { emit = listener; return () => undefined; } } as unknown as IpcDependencies["coordinator"];
+    const dispose = registerIpcHandlers(values);
+    try {
+      const get = electron.handlers.get(ipcChannels.snapshotGet)!;
+      const delta = { subscribe: true, delta: true };
+      expect(get(app, delta)).toEqual({ snapshot, revision: 0 });
+      expect(get(legacy, { subscribe: true })).toBe(snapshot);
+      const changed = { ...host, notice: "connecting" };
+      revision++;
+      emit(snapshot = { ...snapshot, hosts: [changed] });
+      revision++;
+      emit(snapshot = { ...snapshot, language: "zh-CN" });
+      await Promise.resolve();
+      expect(app.sender.send).toHaveBeenCalledExactlyOnceWith("snapshot:delta",
+        { baseRevision: 0, revision: 2, hosts: { changed: [changed] }, language: "zh-CN" });
+      expect(legacy.sender.send).toHaveBeenCalledExactlyOnceWith(ipcChannels.snapshotChanged, snapshot);
+      revision++;
+      emit({ ...snapshot, language: "en" });
+      await Promise.resolve();
+      revision++;
+      emit(snapshot = { ...snapshot, hosts: [] });
+      const ack = electron.listeners.get("snapshot:ack")!;
+      ack(legacy, 2);
+      ack(app, 1);
+      await Promise.resolve();
+      expect(app.sender.send).toHaveBeenCalledOnce();
+      ack(app, 2);
+      await Promise.resolve();
+      expect(app.sender.send).toHaveBeenLastCalledWith("snapshot:delta",
+        { baseRevision: 2, revision: 4, hosts: { changed: [], ids: [] } });
+      expect(get(app, delta)).toEqual({ snapshot, revision: 4 });
+      emit(snapshot);
+      await Promise.resolve();
+      expect(app.sender.send).toHaveBeenCalledTimes(2);
+      revision++;
+      emit({ ...snapshot, language: "en" });
+      app.destroy();
+      await Promise.resolve();
+      expect(app.sender.send).toHaveBeenCalledTimes(2);
+    } finally { dispose(); }
+  });
+
+  it("only pushes root snapshots to the current App document that opted in", async () => {
     const app = renderer();
     const other = renderer(2);
     const values = dependencies();
     const snapshot: AppSnapshot = { hosts: [], tasks: [], stages: [], language: "zh-CN" };
     let emit!: (snapshot: AppSnapshot) => void;
     const subscribe = vi.fn((listener: typeof emit) => { emit = listener; return () => undefined; });
-    values.coordinator = { getSnapshot: () => snapshot, subscribe } as unknown as IpcDependencies["coordinator"];
+    let revision = 0;
+    values.coordinator = { get businessRevision() { return revision; }, getSnapshot: () => snapshot, subscribe } as unknown as IpcDependencies["coordinator"];
     const dispose = registerIpcHandlers(values);
     try {
       const getSnapshot = electron.handlers.get(ipcChannels.snapshotGet)!;
@@ -2443,10 +2579,17 @@ describe("IPC handlers", () => {
       expect(getSnapshot(other)).toBe(snapshot);
       expect(subscribe).toHaveBeenCalledWith(expect.any(Function), { businessOnly: true });
       emit(snapshot);
+      await Promise.resolve();
+      expect(app.sender.send).not.toHaveBeenCalled();
+      revision++;
+      emit(snapshot);
+      await Promise.resolve();
       expect(app.sender.send).toHaveBeenCalledWith(ipcChannels.snapshotChanged, snapshot);
       expect(other.sender.send).not.toHaveBeenCalled();
       app.sender.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+      revision++;
       emit(snapshot);
+      await Promise.resolve();
       expect(app.sender.send).toHaveBeenCalledOnce();
     } finally {
       dispose();
@@ -2870,8 +3013,12 @@ describe("additional IPC flows", () => {
     register(values);
     const snapshot = { hosts: [], tasks: [], stages: [], language: "en" } satisfies AppSnapshot;
     values.coordinator.getSnapshot = vi.fn(() => snapshot);
+    let revision = 0;
+    Object.defineProperty(values.coordinator, "businessRevision", { get: () => revision });
     call(ipcChannels.snapshotGet, { subscribe: true });
+    revision++;
     publishSnapshot(snapshot);
+    await Promise.resolve();
     expect(send).toHaveBeenCalledWith(ipcChannels.snapshotChanged, snapshot);
     send.mockClear();
     const connection = { connectionId: "terminal" };

@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { BotRepository } from "./BotRepository";
 import { CoreDatabase } from "../core/database";
-import { BotItemError, BotItemStore, type BotItemContext } from "./BotItemStore";
+import { BotItemError, BotItemStore, coreItemContext, type BotItemContext } from "./BotItemStore";
 
 const bot = { kind: "bot" as const, botId: "b1", conversationId: "c1" };
 const other = { kind: "bot" as const, botId: "b2", conversationId: "c2" };
@@ -32,6 +33,31 @@ function code(work: () => unknown): string | undefined {
 }
 
 describe("BotItemStore", () => {
+  it("loads 100 open items, questions, links and their display context in constant queries", () => {
+    const core = new CoreDatabase(":memory:");
+    try {
+      const { bot: owner, conversation } = new BotRepository(core).createBot({
+        name: "Agent", avatar: "A", avatarKind: "monogram", responsibility: "", environment: "local",
+      });
+      const tasks = vi.fn(() => [{ id: "t1", title: "Task", stage: "done" }]);
+      const store = new BotItemStore(core, coreItemContext(core, tasks));
+      const actor = { ...bot, botId: owner.id, conversationId: conversation.id };
+      for (let i = 0; i < 100; i++) {
+        const { uid } = store.add({ ownerBotId: owner.id, conversationId: conversation.id, title: "Item " + i,
+          links: [{ kind: "task", ref: "t1" }, { kind: "execution", ref: "missing" }] }, actor);
+        store.set(uid, { status: "needs_you", comment: "Ready?" }, actor);
+      }
+      tasks.mockClear();
+      const prepare = vi.spyOn(core.db, "prepare");
+      const items = store.openItems();
+      expect(prepare).toHaveBeenCalledTimes(6);
+      expect(tasks).toHaveBeenCalledTimes(1);
+      expect(items).toHaveLength(100);
+      expect(items[0]).toEqual(store.get(items[0].uid));
+      expect(items[0].links).toMatchObject([{ title: "Task", completed: true }, { state: "missing" }]);
+    } finally { core.close(); }
+  });
+
   it("numbers items, keeps their links and says which conversation changed", () => {
     const w = world();
     const first = w.store.add({ ownerBotId: "b1", conversationId: "c1", title: "修 CI", links: [{ kind: "pr", ref: "https://github.com/acme/app/pull/41" }, { kind: "task", ref: "t1" }] }, bot);

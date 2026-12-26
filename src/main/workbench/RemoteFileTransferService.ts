@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { link, lstat, mkdir, readdir, rename, rm, stat, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, readdir, rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, posix } from "node:path";
 
 import type {
@@ -8,6 +8,8 @@ import type {
   RemoteFileTransferResult,
 } from "../../shared/contracts";
 import type { RemoteCommandRunner, RemoteFileTransport } from "../remote";
+import type { RemoteProcessSpawner } from "../providers/ccmux/ssh-runner";
+import { streamFolder } from "./remote-folder-stream";
 
 export const REMOTE_FILE_TRANSFER_LIMIT_BYTES = 4 * 1024 * 1024 * 1024;
 export const REMOTE_FOLDER_ENTRY_LIMIT = 100_000;
@@ -34,7 +36,7 @@ fi
 
 const LIST_REMOTE_TRANSFER_DIRECTORY_SCRIPT = String.raw`
 directory=$1
-if [ ! -d "$directory" ] || [ ! -r "$directory" ] || [ ! -x "$directory" ]; then
+if [ -L "$directory" ] || [ ! -d "$directory" ] || [ ! -r "$directory" ] || [ ! -x "$directory" ]; then
   printf 'ERROR\tNOT_READABLE\n'
   exit 0
 fi
@@ -186,13 +188,41 @@ interface RemoteTreeEntry {
   size: number;
 }
 
+interface FolderLimits {
+  maximumBytes: number;
+  maximumEntries?: number;
+  maximumDepth?: number;
+}
+
+function reserveEntry(
+  entry: RemoteTreeEntry,
+  depth: number,
+  progress: { count: number; size: number },
+  limits?: FolderLimits,
+) {
+  const entryLimit = Math.min(limits?.maximumEntries ?? REMOTE_FOLDER_ENTRY_LIMIT, REMOTE_FOLDER_ENTRY_LIMIT);
+  if (++progress.count > entryLimit || limits?.maximumDepth !== undefined && depth > limits.maximumDepth) {
+    throw new Error(`Folder exceeds the ${entryLimit} entry or directory depth transfer limit`);
+  }
+  const { name, kind, size } = entry;
+  if (kind === "link") throw new Error(`Folder contains a symbolic link: ${name}`);
+  if (kind === "other") throw new Error(`Folder contains an unsupported entry: ${name}`);
+  if (kind === "file") {
+    assertTransferSize(size);
+    progress.size += size;
+    if (!Number.isSafeInteger(progress.size)) throw new Error("Folder transfer size is too large");
+    if (limits && progress.size > limits.maximumBytes) throw new Error("手机文件夹传输上限为 64 MB");
+  }
+  return { name, kind, size };
+}
+
 export class RemoteFileTransferService {
   private readonly preparedDragFiles = new Map<string, PreparedDragFile>();
   private readonly preparedDragTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private cacheReady?: Promise<void>;
 
   constructor(
-    private readonly runner: RemoteCommandRunner,
+    private readonly runner: RemoteCommandRunner & Partial<RemoteProcessSpawner>,
     private readonly transport: RemoteFileTransport,
     private readonly cacheDirectory: string,
   ) {}
@@ -201,15 +231,18 @@ export class RemoteFileTransferService {
     host: HostRecord,
     localPath: string,
     remoteDirectory: string,
+    signal?: AbortSignal,
   ): Promise<RemoteFileTransferResult> {
+    signal?.throwIfAborted();
     const safeLocalPath = requiredLocalAbsolutePath(localPath, "upload path");
     const safeRemoteDirectory = requiredRemoteAbsolutePath(remoteDirectory, "upload directory");
     const local = await lstat(safeLocalPath).catch(() => undefined);
+    signal?.throwIfAborted();
     if (!local || local.isSymbolicLink()) throw new Error("Symbolic links cannot be uploaded");
     if (local.isFile()) {
-      return this.uploadFile(host, safeLocalPath, safeRemoteDirectory, local.size);
+      return this.uploadFile(host, safeLocalPath, safeRemoteDirectory, local.size, signal);
     }
-    if (local.isDirectory()) return this.uploadFolder(host, safeLocalPath, safeRemoteDirectory);
+    if (local.isDirectory()) return this.uploadFolder(host, safeLocalPath, safeRemoteDirectory, signal);
     throw new Error("Only regular local files and folders can be uploaded");
   }
 
@@ -217,18 +250,21 @@ export class RemoteFileTransferService {
     host: HostRecord,
     remotePath: string,
     localPath: string,
-    limits?: { maximumBytes: number; fileOnly: boolean; maximumEntries?: number; maximumDepth?: number },
+    limits?: FolderLimits & { fileOnly: boolean },
+    signal?: AbortSignal,
   ): Promise<RemoteFileTransferResult> {
-    const description = await this.describe(host, remotePath);
+    signal?.throwIfAborted();
+    const description = await this.describe(host, remotePath, signal);
+    signal?.throwIfAborted();
     if (limits && (description.size > limits.maximumBytes || limits.fileOnly && description.kind !== "file")) {
       throw new Error("手机暂支持下载 64 MB 以内的单个文件。");
     }
     const safeLocalPath = requiredLocalAbsolutePath(localPath, "download destination");
     if (description.kind === "file") {
-      await this.downloadFile(host, description, safeLocalPath);
+      await this.downloadFile(host, description, safeLocalPath, signal);
       return transferResult(description);
     }
-    return this.downloadFolder(host, description, safeLocalPath, limits);
+    return this.downloadFolder(host, description, safeLocalPath, limits, signal);
   }
 
   async prepareDrag(host: HostRecord, remotePath: string): Promise<PreparedRemoteFileDrag> {
@@ -298,18 +334,21 @@ export class RemoteFileTransferService {
     localPath: string,
     remoteDirectory: string,
     size: number,
+    signal?: AbortSignal,
   ): Promise<RemoteFileTransferResult> {
     assertTransferSize(size);
     const name = requiredLeafName(basename(localPath));
     const remotePath = posix.join(remoteDirectory, name);
     const temporaryPath = posix.join(remoteDirectory, `.moshi-hub-upload-${randomUUID()}.part`);
-    await this.prepareRemoteUpload(host, remoteDirectory, remotePath, temporaryPath, false);
+    await this.prepareRemoteUpload(host, remoteDirectory, remotePath, temporaryPath, false, signal);
     try {
-      await this.transport.uploadFile(host, localPath, temporaryPath);
+      signal?.throwIfAborted();
+      await this.transport.uploadFile(host, localPath, temporaryPath, { signal });
+      signal?.throwIfAborted();
       const finished = await this.runner.run(
         host,
         ["sh", "-c", FINISH_REMOTE_UPLOAD_SCRIPT, "moshi-hub-upload-finish", temporaryPath, remotePath],
-        { timeoutMs: 20_000 },
+        { timeoutMs: 20_000, signal },
       );
       assertUploadResponse(finished.stdout);
     } catch (error) {
@@ -323,16 +362,19 @@ export class RemoteFileTransferService {
     host: HostRecord,
     localPath: string,
     remoteDirectory: string,
+    signal?: AbortSignal,
   ): Promise<RemoteFileTransferResult> {
+    signal?.throwIfAborted();
     const name = requiredLeafName(basename(localPath));
-    const entries = await readLocalTree(localPath);
+    const entries = await readLocalTree(localPath, signal);
     const size = entries.reduce((total, entry) => total + entry.size, 0);
     if (!Number.isSafeInteger(size)) throw new Error("Folder transfer size is too large");
     const remotePath = posix.join(remoteDirectory, name);
     const temporaryPath = posix.join(remoteDirectory, `.moshi-hub-upload-${randomUUID()}.part`);
-    await this.prepareRemoteUpload(host, remoteDirectory, remotePath, temporaryPath, true);
+    await this.prepareRemoteUpload(host, remoteDirectory, remotePath, temporaryPath, true, signal);
     try {
       for (const entry of entries) {
+        signal?.throwIfAborted();
         const target = posix.join(temporaryPath, entry.relativePath);
         if (entry.kind === "directory") {
           const current = await lstat(entry.localPath);
@@ -342,7 +384,7 @@ export class RemoteFileTransferService {
           const created = await this.runner.run(
             host,
             ["sh", "-c", CREATE_REMOTE_FOLDER_SCRIPT, "moshi-hub-upload-mkdir", target],
-            { timeoutMs: 20_000 },
+            { timeoutMs: 20_000, signal },
           );
           assertUploadResponse(created.stdout);
         } else {
@@ -350,9 +392,10 @@ export class RemoteFileTransferService {
           if (current.isSymbolicLink() || !current.isFile() || current.size !== entry.size) {
             throw new Error(`Local file changed while it was being uploaded: ${entry.relativePath}`);
           }
-          await this.transport.uploadFile(host, entry.localPath, target);
+          await this.transport.uploadFile(host, entry.localPath, target, { signal });
         }
       }
+      signal?.throwIfAborted();
       const finished = await this.runner.run(
         host,
         [
@@ -363,7 +406,7 @@ export class RemoteFileTransferService {
           temporaryPath,
           remotePath,
         ],
-        { timeoutMs: 60_000 },
+        { timeoutMs: 60_000, signal },
       );
       assertUploadResponse(finished.stdout);
     } catch (error) {
@@ -379,7 +422,9 @@ export class RemoteFileTransferService {
     target: string,
     temporary: string,
     folder: boolean,
+    signal?: AbortSignal,
   ): Promise<void> {
+    signal?.throwIfAborted();
     const prepared = await this.runner.run(
       host,
       [
@@ -391,7 +436,9 @@ export class RemoteFileTransferService {
         target,
         temporary,
       ],
-      { timeoutMs: 20_000 },
+      // The folder command creates our staging directory. Wait for its ownership
+      // check before reacting to cancellation so cleanup can safely remove it.
+      { timeoutMs: 20_000, signal: folder ? undefined : signal },
     );
     assertUploadResponse(prepared.stdout);
   }
@@ -400,13 +447,16 @@ export class RemoteFileTransferService {
     host: HostRecord,
     description: RemoteEntryDescription,
     localPath: string,
+    signal?: AbortSignal,
   ): Promise<void> {
     await assertLocalTargetMissing(localPath);
     await mkdir(dirname(localPath), { recursive: true, mode: 0o700 });
     const temporaryPath = join(dirname(localPath), `.moshi-hub-download-${randomUUID()}.part`);
     try {
-      await this.transport.downloadFile(host, description.remotePath, temporaryPath);
-      const downloaded = await stat(temporaryPath);
+      signal?.throwIfAborted();
+      await this.transport.downloadFile(host, description.remotePath, temporaryPath, { signal });
+      signal?.throwIfAborted();
+      const downloaded = await lstat(temporaryPath);
       if (!downloaded.isFile() || downloaded.size !== description.size) {
         throw new Error("Remote file changed while it was being downloaded");
       }
@@ -425,7 +475,8 @@ export class RemoteFileTransferService {
     host: HostRecord,
     description: RemoteEntryDescription,
     localPath: string,
-    limits?: { maximumBytes: number; maximumEntries?: number; maximumDepth?: number },
+    limits?: FolderLimits,
+    signal?: AbortSignal,
   ): Promise<RemoteFileTransferResult> {
     await assertLocalTargetMissing(localPath);
     await mkdir(dirname(localPath), { recursive: true, mode: 0o700 });
@@ -433,7 +484,21 @@ export class RemoteFileTransferService {
     await mkdir(temporaryPath, { mode: 0o700 });
     const progress = { count: 0, size: 0 };
     try {
-      await this.downloadFolderContents(host, description.remotePath, temporaryPath, progress, limits);
+      const streamed = this.runner.spawnStream && await streamFolder(
+        this.runner.spawnStream.bind(this.runner), host, description.remotePath, temporaryPath,
+        (line, depth, count) => {
+          if (count > REMOTE_FOLDER_DIRECTORY_ENTRY_LIMIT) {
+            throw new Error(`Remote directory exceeds ${REMOTE_FOLDER_DIRECTORY_ENTRY_LIMIT} entries`);
+          }
+          const [entry] = parseRemoteTransferDirectory(line);
+          if (!entry || entry.kind === "directory" && entry.size !== 0) throw new Error("Invalid remote folder entry");
+          return reserveEntry(entry, depth, progress, limits);
+        }, signal,
+      );
+      if (!streamed) {
+        await this.downloadFolderContents(host, description.remotePath, temporaryPath, progress, limits, signal);
+      }
+      signal?.throwIfAborted();
       await assertLocalTargetMissing(localPath);
       await rename(temporaryPath, localPath).catch((error: unknown) => {
         if (isNodeError(error) && (error.code === "EEXIST" || error.code === "ENOTEMPTY")) {
@@ -452,48 +517,44 @@ export class RemoteFileTransferService {
     remoteDirectory: string,
     localDirectory: string,
     progress: { count: number; size: number },
-    limits?: { maximumBytes: number; maximumEntries?: number; maximumDepth?: number },
+    limits?: FolderLimits,
+    signal?: AbortSignal,
     depth = 0,
   ): Promise<void> {
-    const entries = await this.listRemoteTransferDirectory(host, remoteDirectory);
+    const entries = await this.listRemoteTransferDirectory(host, remoteDirectory, signal);
     for (const entry of entries) {
-      progress.count += 1;
-      const entryLimit = Math.min(limits?.maximumEntries ?? REMOTE_FOLDER_ENTRY_LIMIT, REMOTE_FOLDER_ENTRY_LIMIT);
-      if (progress.count > entryLimit || limits?.maximumDepth !== undefined && depth + 1 > limits.maximumDepth) {
-        throw new Error(`Folder exceeds the ${entryLimit} entry or directory depth transfer limit`);
-      }
-      if (entry.kind === "link") throw new Error(`Folder contains a symbolic link: ${entry.name}`);
-      if (entry.kind === "other") throw new Error(`Folder contains an unsupported entry: ${entry.name}`);
+      signal?.throwIfAborted();
+      reserveEntry(entry, depth + 1, progress, limits);
       const remotePath = posix.join(remoteDirectory, entry.name);
       const localPath = join(localDirectory, entry.name);
-      const current = await this.describe(host, remotePath);
+      const current = await this.describe(host, remotePath, signal);
       if (current.kind !== entry.kind || (current.kind === "file" && current.size !== entry.size)) {
         throw new Error(`Remote entry changed while it was being downloaded: ${entry.name}`);
       }
       if (entry.kind === "directory") {
         await mkdir(localPath, { mode: 0o700 });
-        await this.downloadFolderContents(host, remotePath, localPath, progress, limits, depth + 1);
+        await this.downloadFolderContents(host, remotePath, localPath, progress, limits, signal, depth + 1);
       } else {
-        assertTransferSize(current.size);
-        if (limits && progress.size + current.size > limits.maximumBytes) throw new Error("手机文件夹传输上限为 64 MB");
         await assertLocalTargetMissing(localPath);
-        await this.transport.downloadFile(host, remotePath, localPath);
-        const downloaded = await stat(localPath);
+        signal?.throwIfAborted();
+        await this.transport.downloadFile(host, remotePath, localPath, { signal });
+        signal?.throwIfAborted();
+        const downloaded = await lstat(localPath);
         if (!downloaded.isFile() || downloaded.size !== current.size) {
           throw new Error(`Remote file changed while it was being downloaded: ${entry.name}`);
         }
-        progress.size += downloaded.size;
-        if (!Number.isSafeInteger(progress.size)) throw new Error("Folder transfer size is too large");
       }
     }
   }
 
-  private async describe(host: HostRecord, remotePath: string): Promise<RemoteEntryDescription> {
-    const safeRemotePath = requiredRemoteAbsolutePath(remotePath, "download path");
+  private async describe(host: HostRecord, remotePath: string, signal?: AbortSignal): Promise<RemoteEntryDescription> {
+    // A trailing slash would make the shell's -L follow the last component.
+    const safeRemotePath = requiredRemoteAbsolutePath(remotePath, "download path").replace(/\/$/u, "");
+    if (!safeRemotePath) throw new Error("Invalid remote download path");
     const result = await this.runner.run(
       host,
       ["sh", "-c", DESCRIBE_REMOTE_ENTRY_SCRIPT, "moshi-hub-download-describe", safeRemotePath],
-      { timeoutMs: 20_000 },
+      { timeoutMs: 20_000, signal },
     );
     return parseRemoteDescription(safeRemotePath, result.stdout);
   }
@@ -501,6 +562,7 @@ export class RemoteFileTransferService {
   private async listRemoteTransferDirectory(
     host: HostRecord,
     remoteDirectory: string,
+    signal?: AbortSignal,
   ): Promise<RemoteTreeEntry[]> {
     const result = await this.runner.run(
       host,
@@ -511,7 +573,7 @@ export class RemoteFileTransferService {
         "moshi-hub-download-list",
         remoteDirectory,
       ],
-      { timeoutMs: 20_000 },
+      { timeoutMs: 20_000, signal },
     );
     return parseRemoteTransferDirectory(result.stdout);
   }
@@ -569,6 +631,7 @@ export function parseRemoteTransferDirectory(source: string): RemoteTreeEntry[] 
       throw new Error("Remote directory returned an invalid transfer response");
     }
     const name = decodeRemoteName(encodedName);
+    if (!/^\d+$/u.test(sizeText)) throw new Error("Remote entry size is invalid");
     const size = Number(sizeText);
     if (!Number.isSafeInteger(size) || size < 0) throw new Error("Remote entry size is invalid");
     entries.push({ name, kind, size });
@@ -576,11 +639,12 @@ export function parseRemoteTransferDirectory(source: string): RemoteTreeEntry[] 
   return entries;
 }
 
-async function readLocalTree(root: string): Promise<LocalTreeEntry[]> {
+async function readLocalTree(root: string, signal?: AbortSignal): Promise<LocalTreeEntry[]> {
   const result: LocalTreeEntry[] = [];
   const visit = async (directory: string, relativeDirectory: string): Promise<void> => {
     const names = (await readdir(directory)).sort((left, right) => left.localeCompare(right));
     for (const name of names) {
+      signal?.throwIfAborted();
       requiredLeafName(name);
       const localPath = join(directory, name);
       const relativePath = relativeDirectory ? posix.join(relativeDirectory, name) : name;
@@ -655,6 +719,7 @@ function requiredLeafName(value: string): string {
     || value === "."
     || value === ".."
     || value.includes("/")
+    || (process.platform === "win32" && /[\\:]/u.test(value))
     || /[\0\r\n]/u.test(value)
   ) {
     throw new Error("File name is invalid");

@@ -117,6 +117,43 @@ describe.skipIf(process.platform === "win32")("DaemonServer with Unix sockets an
     expect(await client.request("list")).toEqual([]);
   });
 
+  it("keeps a shared PTY live while a second client stalls, resnapshots, then detaches", async () => {
+    await start();
+    const id = "shared";
+    await create(id);
+    const observer = new DaemonClient(daemonEndpointPaths(dir, "test"));
+    const observed: DaemonEvent[] = [];
+    observer.onSessionEvent(id, (event) => observed.push(event));
+    await observer.connect();
+    const output = (all: DaemonEvent[]) => all.map((event) => event.event === "data" ? event.data : "").join("");
+    try {
+      await client.request("attach", { id });
+      await observer.request("attach", { id, attachmentId: "first" });
+      await until(() => observed, (all) => all.some((event) => event.event === "attached"));
+      const stream = server["connections"].get(observer.clientId)!.streamSocket!;
+      Object.defineProperty(stream, "writableNeedDrain", { configurable: true, value: true });
+      server["batcher"].enqueue(observer.clientId, id, "x".repeat(2 * 1024 * 1024));
+      await client.request("sendText", { id, text: "echo healthy-$((2+3))\r" });
+      await until(() => output(events), (data) => data.includes("healthy-5"));
+      expect(events.some((event) => event.event === "dataGap")).toBe(false);
+      expect(output(observed)).not.toContain("healthy-5");
+      Reflect.deleteProperty(stream, "writableNeedDrain");
+      stream.emit("drain");
+      await until(() => observed, (all) => all.some((event) => event.event === "dataGap"));
+      const { snapshot } = await observer.request("attach", { id, attachmentId: "recovered" });
+      expect(snapshot.snapshotAnsi).toContain("healthy-5");
+      await client.request("sendText", { id, text: "echo resumed-$((3+4))\r" });
+      await until(() => output(observed), (data) => data.includes("resumed-7"));
+      expect(observed.filter((event) => event.event === "dataGap")).toHaveLength(1);
+      await observer.request("detach", { id });
+      await client.request("detach", { id });
+      expect(server["attachments"].size).toBe(0);
+      expect(server["batcher"]["gaps"].size).toBe(0);
+    } finally {
+      observer.disconnect();
+    }
+  });
+
   it("writes binary input to the program byte for byte, and text UTF-8 encoded", async () => {
     await start();
     await create("tb");

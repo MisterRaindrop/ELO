@@ -7,6 +7,7 @@ import type { ChatImage } from "../../shared/structured-chat";
 import { ChatMessageQueue, MAX_QUEUED_MESSAGES } from "./chat-queue";
 import type { ChatConnection, ChatSink, ChatTurnOutcome, ConnectionLaunch } from "./connection";
 import { StructuredChatService, type StructuredChatServiceOptions } from "./structured-chat-service";
+import { StructuredChatLedger } from "./structured-chat-ledger";
 import { StructuredChatStore } from "./structured-chat-store";
 
 const tempDirs: string[] = [];
@@ -126,6 +127,7 @@ describe("ChatMessageQueue", () => {
 
 describe("StructuredChatService queue, checkpoints, and auto-failover", () => {
   function setup(options: {
+    ledger?: StructuredChatLedger;
     checkpoints?: StructuredChatServiceOptions["checkpoints"];
     accountFailover?: StructuredChatServiceOptions["accountFailover"];
   } = {}) {
@@ -133,7 +135,7 @@ describe("StructuredChatService queue, checkpoints, and auto-failover", () => {
     const store = new StructuredChatStore({ dataDirectory: dir });
     const connections: FakeConnection[] = [];
     const service = new StructuredChatService({
-      store,
+      store, ledger: options.ledger,
       host: async (id) => (id === localHost.id ? localHost : undefined),
       isLocal: () => true,
       records: { run: vi.fn(async () => ({ stdout: "", stderr: "", exitCode: 0 })) },
@@ -154,6 +156,87 @@ describe("StructuredChatService queue, checkpoints, and auto-failover", () => {
     });
     return { dir, store, service, connections };
   }
+
+  it("rolls queue writes back on failure, surfaces the unsaved state, and retries once storage recovers", async () => {
+    const ledger = new StructuredChatLedger(":memory:");
+    const { dir, service } = setup({ ledger });
+    const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "codex", prompt: "working" });
+    const chatId = chat.id;
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(ledger, "updateQueueState").mockImplementationOnce(() => { throw new Error("disk full"); });
+      const images = [{ name: "a", mimeType: "image/png", data: "AA==" }];
+      await service.send({ chatId, text: "queued", images });
+      expect(error).toHaveBeenCalledWith("聊天队列保存失败", chatId, expect.any(Error));
+      expect(ledger.loadQueue(chatId).items).toHaveLength(0);
+      expect(ledger.db.prepare("SELECT count(*) n FROM chat_attachments").get()?.n).toBe(0);
+      expect((await service.snapshot({ chatId })).snapshot).toMatchObject({
+        queuePaused: true, queuePauseReason: expect.stringContaining("重试"), queuedMessages: [{ text: "queued" }],
+      });
+      await expect(service.queueResume({ chatId })).rejects.toThrow("队列尚未保存");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(ledger.loadQueue(chatId)).toMatchObject({ paused: false, items: [{ text: "queued", images }] });
+      expect((await service.snapshot({ chatId })).snapshot.queuePaused).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      error.mockRestore();
+      await service.closeAll(0);
+      ledger.close();
+    }
+  });
+
+  it("commits dequeue with acceptance and does not resend when a late completion arrives during retry", async () => {
+    const ledger = new StructuredChatLedger(":memory:");
+    const { dir, service, connections } = setup({ ledger });
+    const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "codex", prompt: "working" });
+    const chatId = chat.id;
+    await service.send({ chatId, text: "queued" });
+    const id = ledger.loadQueue(chatId).items[0].id;
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(ledger, "removeItem").mockImplementationOnce(() => { throw new Error("disk full"); });
+      await service.queueSteer({ chatId, id });
+      expect(ledger.getSubmission(chatId, id)?.status).toBe("sent_unknown");
+      expect(ledger.loadQueue(chatId).items).toHaveLength(1);
+      connections[0].finishTurn();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(ledger.getSubmission(chatId, id)?.status).toBe("completed");
+      expect(ledger.loadQueue(chatId).items).toHaveLength(0);
+      expect(connections[0].sent.map((entry) => entry.text)).toEqual(["working", "queued"]);
+    } finally {
+      vi.useRealTimers();
+      error.mockRestore();
+      await service.closeAll(0);
+      ledger.close();
+    }
+  });
+
+  it("keeps a rejected steer at the front and merges its images in the resulting FIFO order", async () => {
+    const ledger = new StructuredChatLedger(":memory:");
+    const { dir, service, connections } = setup({ ledger });
+    const { chat } = await service.create({ hostId: localHost.id, directory: dir, agent: "codex", prompt: "working" });
+    const chatId = chat.id;
+    try {
+      const a = { name: "a", mimeType: "image/png", data: "AA==" };
+      const b = { ...a, name: "b" };
+      await service.send({ chatId, text: "first", images: [a] });
+      await service.send({ chatId, text: "second", images: [b] });
+      const id = ledger.loadQueue(chatId).items[1].id;
+      connections[0].onSend = () => { throw new Error("failed"); };
+      await expect(service.queueSteer({ chatId, id })).rejects.toThrow("failed");
+      expect(ledger.loadQueue(chatId)).toMatchObject({ paused: true, items: [{ id, images: [b] }, { images: [a] }] });
+      connections[0].onSend = () => "steer";
+      await service.queueSendAll({ chatId });
+      expect(connections[0].sent.at(-1)).toEqual({ text: "second\n\nfirst", images: [b, a] });
+      expect(ledger.loadQueue(chatId)).toEqual({ paused: false, items: [] });
+      expect(ledger.db.prepare("SELECT count(*) n FROM chat_attachments").get()?.n).toBe(0);
+    } finally {
+      await service.closeAll(0);
+      ledger.close();
+    }
+  });
 
   it("queues messages while working, drains FIFO on completion, and pauses on failure", async () => {
     const { dir, service, connections } = setup();

@@ -1,5 +1,5 @@
 export const customAgentChannels = { list: "customAgents:list", upsert: "customAgents:upsert", remove: "customAgents:remove" } as const;
-export const diagnosticsChannels = { export: "diagnostics:export" } as const;
+export const diagnosticsChannels = { export: "diagnostics:export", localPerformance: "diagnostics:local-performance" } as const;
 export const pluginInstallChannels = { preview: "plugins:previewInstall", install: "plugins:install", uninstall: "plugins:uninstall" } as const;
 export const customAgentsAndDiagnosticsInvokeChannels = [...Object.values(customAgentChannels), ...Object.values(diagnosticsChannels), ...Object.values(pluginInstallChannels)] as const;
 

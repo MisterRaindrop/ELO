@@ -44,7 +44,7 @@ export class GitError extends Error {
 }
 
 /** Runs `git <args>` in `cwd`. `args` is an argv array; it never goes through a shell. */
-export function runGit(cwd: string, args: string[], options: { timeoutMs?: number } = {}): Promise<GitResult> {
+export function runGit(cwd: string, args: string[], options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<GitResult> {
   const argv: string[] = [];
   for (const setting of FORCED_CONFIG) argv.push("-c", setting);
   argv.push(...args);
@@ -52,7 +52,7 @@ export function runGit(cwd: string, args: string[], options: { timeoutMs?: numbe
     execFile(
       "git",
       argv,
-      { cwd, env: gitEnv(), timeout: options.timeoutMs ?? GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER, windowsHide: true },
+      { cwd, env: gitEnv(), signal: options.signal, timeout: options.timeoutMs ?? GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER, windowsHide: true },
       (error, stdout, stderr) => {
         if (error) {
           const detail = String(stderr || error.message).trim().slice(0, 2000);

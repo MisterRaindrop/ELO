@@ -66,6 +66,39 @@ describe("RemoteFileTransferService", () => {
     expect(run.mock.calls.flatMap((call) => call[1])).not.toContain("hello");
   });
 
+  it.each(["file", "folder"])("does not publish a cancelled %s upload and cleans its own remote staging path", async (kind) => {
+    const controller = new AbortController();
+    const source = join(root, "incoming");
+    if (kind === "folder") {
+      await mkdir(source);
+      await writeFile(join(source, "one"), "hello");
+      await writeFile(join(source, "two"), "world");
+    } else await writeFile(source, "hello");
+    const run = vi.fn<RemoteCommandRunner["run"]>().mockResolvedValue({ stdout: "OK\n", stderr: "", exitCode: 0 });
+    const uploadFile = vi.fn<RemoteFileTransport["uploadFile"]>(async (_host, _source, _path, options) => {
+      expect(options?.signal).toBe(controller.signal);
+      controller.abort();
+    });
+    const service = new RemoteFileTransferService({ run }, { uploadFile, downloadFile: vi.fn() }, join(root, "cache"));
+    await expect(service.upload(host, source, "/srv/project", controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(uploadFile).toHaveBeenCalledOnce();
+    expect(run.mock.calls.map(([, args]) => args[3])).toEqual(["moshi-hub-upload-prepare", "moshi-hub-upload-cleanup"]);
+    expect(run.mock.calls[1]![1][4]).toBe(run.mock.calls[0]![1][6]);
+    expect(run.mock.calls[1]![2]?.signal).toBeUndefined();
+  });
+  it("propagates a download cancellation through metadata and file transport and removes partial bytes", async () => {
+    const controller = new AbortController();
+    const run = vi.fn<RemoteCommandRunner["run"]>().mockResolvedValue({ stdout: "OK\tfile\t5\t0\n", stderr: "", exitCode: 0 });
+    const downloadFile: RemoteFileTransport["downloadFile"] = async (_host, _remote, path, options) => {
+      expect(options?.signal).toBe(controller.signal);
+      await writeFile(path, "hello");
+      controller.abort();
+    };
+    const service = new RemoteFileTransferService({ run }, { uploadFile: vi.fn(), downloadFile }, join(root, "cache"));
+    await expect(service.download(host, "/srv/file", join(root, "file"), undefined, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(run.mock.calls[0]![2]?.signal).toBe(controller.signal);
+    expect(await readdir(root)).toEqual([]);
+  });
   it("refuses to overwrite an existing remote file", async () => {
     const source = join(root, "README.md");
     await writeFile(source, "hello");

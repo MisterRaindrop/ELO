@@ -35,6 +35,100 @@ describe("BotScheduler", () => {
     for (let i = 0; i < 3; i++) store.breakerStore().recordRunOutcome(id, { kind: "run_failed", reason: "构建失败" });
   }
 
+  it("keeps tmux receipts pending during startup and re-reads targets before dispatching once", async () => {
+    const target = { hostId: "remote", sessionId: "shell", transport: "tmux" };
+    bots.setConversationOptions(conversationId, { linkedTargets: [target] });
+    const { id } = store.save({ conversationId, name: "审核", prompt: "检查", kind: "daily", localTime: "09:00", retryLimit: 1 });
+    store.claim(id, "pending");
+    store.claim(id, "cancelled");
+    store.claim(id, "retry");
+    const retry = store.run(id, "retry")!;
+    store.startRun(retry.id);
+    store.failRun(retry.id, "启动失败");
+    now = new Date(now.getTime() + 60_000);
+    const probing = new Set(["remote"]);
+    const createExecutions = vi.fn(() => [{ id: "exec" } as StoredExecution]);
+    const scheduler = new BotScheduler(store, bots, { createExecutions }, clock, undefined, undefined,
+      { probing: (hostId) => probing.has(hostId) });
+    scheduler.start();
+    try {
+      await scheduler.tick();
+      expect(createExecutions).not.toHaveBeenCalled();
+      expect(store.run(id, "pending")).toMatchObject({ state: "pending", attempt: 0 });
+      expect(store.run(id, "retry")).toMatchObject({ state: "retry_wait", attempt: 1 });
+      expect(store.run(id, "2026-10-20")).toMatchObject({ state: "pending", attempt: 0 });
+      expect(store.breakerStore().get(id).consecutiveRunFailures).toBe(0);
+
+      const updated = { ...target, sessionId: "updated" };
+      bots.setConversationOptions(conversationId, { linkedTargets: [updated] });
+      store.completeRun(store.run(id, "cancelled")!.id, "skipped", "已取消");
+      const due = vi.spyOn(store, "due");
+      probing.clear();
+      scheduler.hostReady("remote");
+      scheduler.hostReady("remote");
+      await vi.waitFor(() => expect(createExecutions).toHaveBeenCalledTimes(3));
+      expect(createExecutions).toHaveBeenCalledWith(expect.objectContaining({ targets: [updated] }));
+      expect(store.run(id, "retry")).toMatchObject({ state: "dispatched", attempt: 2 });
+      expect(store.run(id, "cancelled")).toMatchObject({ state: "skipped", attempt: 0 });
+      expect(due).not.toHaveBeenCalled();
+    } finally {
+      scheduler.stop();
+    }
+  });
+
+  it("runs local work while probing and handles the host becoming ready during an active tick", async () => {
+    bots.setConversationOptions(conversationId, { linkedTargets: [{ hostId: "remote", sessionId: "shell", transport: "tmux" }] });
+    const remote = store.save({ conversationId, name: "审核", prompt: "检查", kind: "daily", localTime: "09:00" });
+    const local = bots.createBot({
+      name: "Local", avatar: "L", avatarKind: "monogram", responsibility: "整理", environment: "本机",
+    }).conversation;
+    store.save({ conversationId: local.id, name: "整理", prompt: "整理", kind: "daily", localTime: "09:00" });
+    let release!: (items: StoredExecution[]) => void;
+    const createWorkspaceExecutions = vi.fn(() => new Promise<StoredExecution[]>((resolve) => { release = resolve; }));
+    const createExecutions = vi.fn(() => [{ id: "exec" } as StoredExecution]);
+    const probing = new Set(["remote"]);
+    const scheduler = new BotScheduler(store, bots, { createExecutions, createWorkspaceExecutions }, clock, undefined, undefined,
+      { probing: (hostId) => probing.has(hostId) });
+    scheduler.start();
+    try {
+      await vi.waitFor(() => expect(createWorkspaceExecutions).toHaveBeenCalledTimes(1));
+      expect(store.run(remote.id, "2026-10-20")).toMatchObject({ state: "pending", attempt: 0 });
+      const tick = scheduler.tick();
+      probing.clear();
+      scheduler.hostReady("remote");
+      release([{ id: "local" } as StoredExecution]);
+      await tick;
+      await vi.waitFor(() => expect(createExecutions).toHaveBeenCalledTimes(1));
+      expect(createWorkspaceExecutions).toHaveBeenCalledTimes(1);
+      expect(store.run(remote.id, "2026-10-20")).toMatchObject({ state: "dispatched", attempt: 1 });
+    } finally {
+      scheduler.stop();
+    }
+  });
+
+  it("ignores late probe completions after stop and resumes pending work on restart", async () => {
+    bots.setConversationOptions(conversationId, { linkedTargets: [{ hostId: "remote", sessionId: "shell", transport: "tmux" }] });
+    store.save({ conversationId, name: "审核", prompt: "检查", kind: "daily", localTime: "09:00" });
+    const probing = new Set(["remote"]);
+    const createExecutions = vi.fn(() => [{ id: "exec" } as StoredExecution]);
+    const scheduler = new BotScheduler(store, bots, { createExecutions }, clock, undefined, undefined,
+      { probing: (hostId) => probing.has(hostId) });
+    scheduler.start();
+    try {
+      await scheduler.tick();
+      scheduler.stop();
+      probing.clear();
+      scheduler.hostReady("remote");
+      await Promise.resolve();
+      expect(createExecutions).not.toHaveBeenCalled();
+      scheduler.start();
+      await scheduler.tick();
+      expect(createExecutions).toHaveBeenCalledTimes(1);
+    } finally {
+      scheduler.stop();
+    }
+  });
+
   it("blocks pending, retry and due work without claiming it, then closes after one half-open probe", async () => {
     const { id } = store.save({ conversationId, name: "构建", prompt: "检查", kind: "daily", localTime: "09:00", retryLimit: 1 });
     store.claim(id, "pending");

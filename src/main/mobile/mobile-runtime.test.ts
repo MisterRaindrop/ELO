@@ -490,6 +490,23 @@ describe("mobile menu and lifecycle with temporary certificates", () => {
     fake.dialog.mockResolvedValue({ response: 1 }); const revoking = click("Revoke All Phones…");
     release(); await Promise.all([opening, revoking]); expect(fake.instances[0]!.revokeAll).toHaveBeenCalledOnce();
   });
+  it("keeps the live server on an equivalent save, but reconnects for a changed path or secret", async () => {
+    fake.address = undefined;
+    await runtime.initialize();
+    const relay = { enabled: true, url: "wss://relay.example/ws", serverId: "test-mac" };
+    await runtime.saveRelayConfig({ ...relay, serverSecret: "fixture-secret" });
+    await runtime.saveRelayConfig({ ...relay, url: "wss://RELAY.example:443/ws" });
+    await runtime.saveRelayConfig({ ...relay, serverSecret: "fixture-secret" });
+    expect(fake.dialRelay).toHaveBeenCalledOnce();
+    expect(fake.instances[0]!.stop).not.toHaveBeenCalled();
+    const changed = { ...relay, url: "wss://relay.example/other" };
+    await runtime.saveRelayConfig(changed);
+    expect(fake.instances[0]!.stop).toHaveBeenCalledOnce();
+    await runtime.saveRelayConfig({ ...changed, serverSecret: "replacement-secret" });
+    expect(fake.instances[1]!.stop).toHaveBeenCalledOnce();
+    expect(fake.dialRelay).toHaveBeenCalledTimes(3);
+    expect(fake.dialRelay).toHaveBeenLastCalledWith(expect.objectContaining({ ...changed, serverSecret: "replacement-secret" }));
+  });
   it("wakes relay and rebinds direct listeners immediately on network changes", async () => {
     const secrets = memoryMobileSecrets();
     runtime = makeRuntime({ secrets });
@@ -508,11 +525,12 @@ describe("mobile menu and lifecycle with temporary certificates", () => {
     expect(fake.wakeRelay).toHaveBeenCalledTimes(1);
     expect(fake.instances).toHaveLength(1);
 
-    // Tailscale VPN disconnects while relay remains enabled: wakes relay and restarts to drop stale direct endpoint.
+    // A changed direct endpoint needs one rebind without probing the outgoing relay.
     fake.address = undefined;
     runtime.onNetworkChanged();
     await vi.waitFor(() => expect(fake.instances).toHaveLength(2));
     expect(fake.instances[0]!.stop).toHaveBeenCalledOnce();
     expect(fake.instances[1]!.options.address).toBeUndefined();
+    expect(fake.wakeRelay).toHaveBeenCalledTimes(1);
   });
 });

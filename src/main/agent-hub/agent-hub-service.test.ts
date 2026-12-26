@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "../../shared/contracts";
 import { MCP_REVERSE_CAPABILITY } from "../../shared/mcp/mcp-bridge-protocol";
-import type { RemoteMcpProbeSummary } from "../../shared/settings/agent-hub-channels";
+import type { LocalSkillAssetStatus, RemoteMcpProbeSummary } from "../../shared/settings/agent-hub-channels";
 import { ExecFileProcessRunner, type RemoteCommandRunner } from "../providers/ccmux/ssh-runner";
 import type { RemoteRelayEndpoint } from "../remote-daemon/remote-daemon-hosts";
 import { RemoteShareStore } from "./remote-share-store";
@@ -96,6 +96,7 @@ describe("AgentHubService Phase 2B orchestration", () => {
     releaseRelay?: (hostId: string) => void;
     probeReadOnly?: (host: HostRecord) => Promise<RemoteMcpProbeSummary>;
     online?: () => boolean;
+    hosts?: HostRecord[];
     listTools?: () => Promise<unknown[]>;
     runSsh?: RemoteCommandRunner["run"];
   }) {
@@ -128,7 +129,7 @@ describe("AgentHubService Phase 2B orchestration", () => {
         probeReadOnly: overrides.probeReadOnly ?? (async () => okProbe),
       },
       remoteRunner: { run: runSsh },
-      listRemoteHosts: () => [{ host: hostA, connected: overrides.online?.() ?? true, sessionKeeper: "daemon" }],
+      listRemoteHosts: () => (overrides.hosts ?? [hostA]).map(host => ({ host, connected: overrides.online?.() ?? true, sessionKeeper: "daemon" as const })),
     });
     closers.push(() => service.stop());
     return { service, releaseRelay, runSsh };
@@ -432,17 +433,137 @@ describe("AgentHubService Phase 2B orchestration", () => {
     expect(ensureRelay).not.toHaveBeenCalled();
   });
 
+  it("builds one catalog for the local view and every host in a refresh", async () => {
+    const hosts = Array.from({ length: 6 }, (_, i) => ({ ...hostA, id: "host-" + i }));
+    const probe = vi.fn(async () => okProbe);
+    const { service } = makeService({ hosts, probeReadOnly: probe });
+    const catalog = vi.spyOn(service["options"].plugins, "enabledKeys");
+    await service.status({ refreshRemotes: true });
+    expect(catalog).toHaveBeenCalledOnce();
+    expect(probe).toHaveBeenCalledTimes(hosts.length);
+    for (const host of hosts) service.onHostRemoved(host.id);
+    expect(service["remoteGenerations"].size).toBe(0);
+    expect(service["remoteProbeSeq"].size).toBe(0);
+  });
+
+  it("shares matching host refreshes but supersedes one invalidated by a placement check", async () => {
+    let firstSignal: AbortSignal | undefined;
+    const probe = vi.fn(async (_host: HostRecord, signal?: AbortSignal) => {
+      if (firstSignal) return { ...okProbe, arch: "arm64" };
+      firstSignal = signal;
+      return new Promise<RemoteMcpProbeSummary>(() => {});
+    });
+    const { service } = makeService({ probeReadOnly: probe });
+    const initial = service["refreshHost"](hostA, []);
+    const duplicate = service["refreshHost"](hostA, []);
+    expect(probe).toHaveBeenCalledOnce();
+    await service["refreshSkillPlacements"](hostA, []);
+    const fresh = service["refreshHost"](hostA, []);
+    expect(firstSignal?.aborted).toBe(true);
+    await Promise.all([initial, duplicate, fresh]);
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(service["remoteProbes"].get(hostA.id)?.arch).toBe("arm64");
+    expect(service["refreshes"].size).toBe(0);
+  });
+
+  it("does not probe a reused ID when host removal interrupts preflight catalog loading", async () => {
+    const probe = vi.fn(async () => okProbe);
+    const { service, runSsh } = makeService({ probeReadOnly: probe });
+    const load = vi.spyOn(service["managed"], "loadAssets").mockImplementationOnce(() => new Promise(() => {}));
+    const plan = service.remoteProvisionPlan({ hostId: hostA.id });
+    expect(load).toHaveBeenCalledOnce();
+    service.onHostRemoved(hostA.id);
+    expect(load.mock.calls[0]![0]?.aborted).toBe(true);
+    expect(await plan).toMatchObject({ ok: false });
+    expect(probe).not.toHaveBeenCalled();
+    expect(runSsh).not.toHaveBeenCalled();
+    expect(service["remoteGenerations"].has(hostA.id)).toBe(false);
+  });
+
+  it("loads the preflight catalog once and cancels every read-only check on an identity change", async () => {
+    const signals: AbortSignal[] = [];
+    const stall = (signal?: AbortSignal) => {
+      if (signal) signals.push(signal);
+      return new Promise<never>(() => {});
+    };
+    const { service } = makeService({
+      runSsh: (_host, _argv, options) => stall(options?.signal),
+      probeReadOnly: (_host, signal?: AbortSignal) => stall(signal),
+    });
+    const catalog = vi.spyOn(service["options"].plugins, "enabledKeys");
+    const plan = service.remoteProvisionPlan({ hostId: hostA.id });
+    await vi.waitFor(() => expect(signals).toHaveLength(4));
+    service.onHostIdentityChanged({ ...hostA, address: "new-address" });
+    expect(await plan).toMatchObject({ ok: false });
+    expect(signals.every(signal => signal.aborted)).toBe(true);
+    expect(catalog).toHaveBeenCalledOnce();
+    expect(service["remoteProbes"].size).toBe(0);
+  });
+
+  it("preserves local and remote skills and runs unrelated checks when the catalog times out", async () => {
+    const { service, runSsh } = makeService({});
+    const known: LocalSkillAssetStatus = {
+      slug: "existing", name: "existing", nameEn: "", description: "", descriptionEn: "",
+      source: { kind: "builtin", pluginKey: "test" }, requiresTools: [], remoteSupported: true,
+      state: "installed", needsWritePermission: false, placements: [],
+    };
+    service["lastLocalSkills"] = [known];
+    service["remoteSkills"].set(hostA.id, [known]);
+    const load = vi.spyOn(service["managed"], "loadAssets").mockImplementationOnce(() => new Promise(() => {}));
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const refreshing = service.status({ refreshRemotes: true });
+      await vi.advanceTimersByTimeAsync(8_001);
+      const snapshot = await refreshing;
+      expect(load).toHaveBeenCalledOnce();
+      expect(load.mock.calls[0]![0]?.aborted).toBe(true);
+      expect(snapshot.skills).toEqual([known]);
+      expect(snapshot.remoteHosts?.[0]).toMatchObject({ skills: [known], probe: { os: "Linux" } });
+      expect(runSsh).toHaveBeenCalledTimes(3); // MCP, instructions, independent skill discovery
+    } finally {
+      vi.useRealTimers();
+      warning.mockRestore();
+    }
+  });
+
+  it("cancels in-flight checks on host removal, including the daemon probe, and fences a reused ID", async () => {
+    const signals: AbortSignal[] = [];
+    const stall = (signal?: AbortSignal) => {
+      if (signal) signals.push(signal);
+      return new Promise<never>(() => {});
+    };
+    const { service } = makeService({
+      runSsh: (_host, _argv, options) => stall(options?.signal),
+      probeReadOnly: (_host, signal?: AbortSignal) => stall(signal),
+    });
+    const refresh = service.status({ refreshRemotes: true });
+    await vi.waitFor(() => expect(signals.length).toBe(5));
+    const generation = service["remoteGeneration"](hostA.id);
+    service.onHostRemoved(hostA.id);
+    expect(signals.every(signal => signal.aborted)).toBe(true);
+    expect(service["remoteGeneration"](hostA.id)).not.toEqual(generation);
+    await refresh;
+    expect(service["remoteProbes"].size).toBe(0);
+  });
+
   it("bounds a stalled refresh and preserves the completed checks", async () => {
     const probe = vi.fn(async () => okProbe);
+    const signals: AbortSignal[] = [];
     const { service } = makeService({
       probeReadOnly: probe,
-      runSsh: () => new Promise(() => {}),
+      runSsh: (_host, _argv, options) => {
+        if (options?.signal) signals.push(options.signal);
+        return new Promise(() => {});
+      },
     });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const refresh = service.status({ refreshRemotes: true });
       await vi.advanceTimersByTimeAsync(8_001);
       expect(probe).toHaveBeenCalledOnce();
+      expect(signals).toHaveLength(4);
+      expect(signals.every(signal => signal.aborted)).toBe(true);
       const snapshot = await refresh;
       expect(snapshot.remoteHosts?.[0].probe?.os).toBe("Linux");
     } finally {

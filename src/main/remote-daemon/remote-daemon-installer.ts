@@ -331,11 +331,12 @@ export class RemoteDaemonInstaller {
     args: readonly string[],
     timeoutMs = COMMAND_TIMEOUT_MS,
     root = this.installRoot,
+    signal?: AbortSignal,
   ): Promise<ScriptLine[]> {
     // Keep the allowlist local to these exact scripts. Installation, locks, cleanup
     // and process control have unknown outcomes when SSH loses the reply.
     const retryableRead = [ENDPOINTS_SCRIPT, TOKEN_SCRIPT, PROBE_READONLY_SCRIPT, LIST_SCRIPT].includes(source);
-    const result = await this.options.transport.run(host, ["sh", "-c", source, "moshi-remote-daemon", root, ...args], { timeoutMs, retryableRead });
+    const result = await this.options.transport.run(host, ["sh", "-c", source, "moshi-remote-daemon", root, ...args], { timeoutMs, retryableRead, signal });
     const lines = parseScriptOutput(result.stdout);
     throwScriptError(lines);
     return lines;
@@ -349,9 +350,9 @@ export class RemoteDaemonInstaller {
   }
 
   /** Probe existing host state without creating the install root or checking write access. */
-  async probeReadOnly(host: HostRecord): Promise<RemoteHostReadOnlyProbe> {
+  async probeReadOnly(host: HostRecord, signal?: AbortSignal): Promise<RemoteHostReadOnlyProbe> {
     this.options.onProgress?.({ phase: "probe" });
-    const lines = await this.script(host, PROBE_READONLY_SCRIPT, []);
+    const lines = await this.script(host, PROBE_READONLY_SCRIPT, [], COMMAND_TIMEOUT_MS, this.installRoot, signal);
     if (!first(lines, "done")) throw new RemoteDaemonError("protocol", "the host probe did not finish");
     const value = (key: string): string => first(lines, key)?.rest ?? "";
     const machine = value("arch");

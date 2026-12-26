@@ -347,6 +347,12 @@ export class TerminalManager {
       terminal.pty.write(Buffer.from(data, "latin1"));
       return;
     }
+    // The daemon adapter owns the whole paste so it can wait for each
+    // acceptance before producing another slice or sending the submit key.
+    if (terminal.transport === "daemon") {
+      terminal.pty.write(data);
+      return;
+    }
     // A large paste goes in pieces: one huge write can stall ssh's pty and the program reading it.
     for (const chunk of writeChunks(data)) terminal.pty.write(chunk);
   }

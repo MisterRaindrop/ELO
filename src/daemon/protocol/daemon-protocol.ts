@@ -259,7 +259,18 @@ export type DaemonRequestMap = {
   }
   detach: { request: { id: string }; response: { detached: boolean } }
   /** `binary`: each character of `data` is one byte, written as is (X10 mouse reports), not UTF-8. */
-  write: { request: { id: string; data: string; binary?: boolean }; response: { written: boolean } }
+  write: {
+    request: { id: string; data: string; binary?: boolean; waitForWrite?: boolean }
+    /** Legacy written=true confirms enqueue only. An accepted write must never be resent. */
+    response: {
+      written: boolean
+      accepted?: boolean
+      acceptedThrough?: number
+      writtenThrough?: number
+      availableBytes?: number
+      flushed?: boolean
+    }
+  }
   resize: { request: { id: string; cols: number; rows: number }; response: { resized: boolean } }
   kill: { request: { id: string }; response: { killed: boolean } }
   rename: { request: { id: string; name: string }; response: TerminalInfo }

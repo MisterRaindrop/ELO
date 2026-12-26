@@ -48,16 +48,19 @@ describe("independent voice discussions", () => {
     vi.setSystemTime(new Date("2026-10-17T00:00:00Z"));
     const state = structuredClone(snapshot);
     if (origin === "tmux") state.hosts[0]!.sessions[0]!.provider = "tmux";
-    const { service } = await fixture(vi.fn<typeof fetch>(), "subscription", state, undefined, undefined, async () => "unchanged screen");
+    const { service, root } = await fixture(vi.fn<typeof fetch>(), "subscription", state, undefined, undefined, async () => "unchanged screen");
     const source = { hostId: "host", sessionId: "source" };
     try {
       const discussion = origin === "phone" ? await service.createFromPhoneTerminal(source, () => ({ text: "unchanged screen", capturedAt: new Date().toISOString(), available: true })) : await service.create(source);
       const refresh = () => service.refreshContext(discussion.id, origin === "desktop" ? { ...source, terminalSnapshot: "unchanged screen" } : source);
       const initial = (await refresh()).capturedAt;
+      const disk = () => readFile(join(root, "voice-discussions.json"), "utf8");
+      const saved = await disk();
       vi.setSystemTime(new Date("2026-10-17T00:01:00Z"));
       const next = await refresh();
       expect(next).toMatchObject({ terminalStatus: "live", terminalSnapshot: "unchanged screen", capturedAt: new Date().toISOString() });
       expect(next.capturedAt).not.toBe(initial);
+      expect(await disk()).toBe(saved);
     } finally { service.dispose(); vi.useRealTimers(); }
   });
   it("reads fresh tmux output during a long discussion and marks failed or removed sources unavailable", async () => {

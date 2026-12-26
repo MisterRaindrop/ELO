@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { HostRecord, SessionRecord, TaskRecord } from "../../shared/contracts";
-import { SnapshotCoordinator, startHostPolling } from "./snapshot-coordinator";
+import { SnapshotCoordinator, snapshotDelta, startHostPolling } from "./snapshot-coordinator";
 
 const host: HostRecord = {
   id: "host-1",
@@ -34,6 +34,52 @@ const session: SessionRecord = {
 };
 
 describe("SnapshotCoordinator", () => {
+  it("diffs only changed domains across skipped revisions and preserves order after deletes", async () => {
+    const hosts = Array.from({ length: 20 }, (_, i) => ({ ...host, id: "h" + i }));
+    const tasks = Array.from({ length: 100 }, (_, i) => ({ ...task, id: "t" + i }));
+    const coordinator = new SnapshotCoordinator({ list: async () => tasks }, { list: async () => hosts },
+      { snapshot: async target => Array.from({ length: 50 }, (_, i) => ({
+        ...session, hostId: target.id, id: target.id + "-" + i,
+      })) });
+    await coordinator.initialize();
+    const read = () => ({ snapshot: coordinator.getSnapshot(), revision: coordinator.businessRevision });
+    const base = read();
+    await coordinator.syncHost("h3", { silent: true });
+    expect(read().revision).toBe(base.revision);
+    coordinator.replaceHostSessions("h8", [{ ...session, id: "h8-active", hostId: "h8" }]);
+    const next = read();
+    const delta = snapshotDelta(base, next);
+    expect(delta).toEqual({ baseRevision: base.revision, revision: base.revision + 1,
+      hosts: { changed: [next.snapshot.hosts[8]] } });
+    expect(JSON.stringify(delta).length).toBeLessThan(JSON.stringify(next.snapshot).length / 10);
+    tasks.splice(4, 1);
+    tasks.reverse();
+    await coordinator.reloadTasks();
+    tasks[1].title = "update";
+    await coordinator.reloadTasks();
+    expect(snapshotDelta(next, read())).toEqual({
+      baseRevision: next.revision, revision: next.revision + 2,
+      tasks: { ids: tasks.map(item => item.id), changed: [tasks[1]] },
+    });
+  });
+
+  it("starts local services while a remote probe is pending and converges independently", async () => {
+    let resolve!: (sessions: SessionRecord[]) => void;
+    const remote = new Promise<SessionRecord[]>((done) => { resolve = done; });
+    const local = { ...host, id: "local" };
+    const coordinator = new SnapshotCoordinator(
+      { list: async () => [] }, { list: async () => [host, local] },
+      { snapshot: (target) => target.id === local.id ? Promise.resolve([]) : remote },
+    );
+    const initial = await coordinator.initialize((target) => target.id === local.id);
+    expect(initial.hosts.map((h) => h.runtimeState)).toEqual(["syncing", "online"]);
+    expect([...coordinator.pendingInitialProbes.keys()]).toEqual([host.id]);
+    resolve([session]);
+    await coordinator.pendingInitialProbes.get(host.id);
+    expect(coordinator.pendingInitialProbes.size).toBe(0);
+    expect(coordinator.getSnapshot().hosts[0].runtimeState).toBe("online");
+  });
+
   it("uses the supplied startup language and publishes language changes to renderers", async () => {
     const coordinator = new SnapshotCoordinator(
       { list: async () => [] }, { list: async () => [] }, { snapshot: async () => [] }, "en",
@@ -540,4 +586,24 @@ it("keeps a large unchanged board off the 5s polling path", async () => {
     stop();
     vi.useRealTimers();
   }
+});
+
+it("keeps the business update across reentrant no-op refreshes without delivering stale revisions", () => {
+  const coordinator = new SnapshotCoordinator({ list: async () => [] }, { list: async () => [] }, { snapshot: async () => [] });
+  const seen: string[] = [];
+  let nested = false;
+  coordinator.subscribe(snapshot => {
+    if (nested) return;
+    nested = true;
+    coordinator.setLanguage(snapshot.language);
+    nested = false;
+  });
+  coordinator.subscribe(snapshot => {
+    if (snapshot.language === "en") coordinator.setLanguage("zh-CN");
+  }, { businessOnly: true });
+  coordinator.subscribe(snapshot => seen.push(snapshot.language), { businessOnly: true });
+  coordinator.setLanguage("zh-CN");
+  coordinator.setLanguage("en");
+  expect(seen).toEqual(["zh-CN", "zh-CN"]);
+  expect(coordinator.businessRevision).toBe(3);
 });

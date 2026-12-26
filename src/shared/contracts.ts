@@ -435,6 +435,8 @@ export interface TerminalChunk {
   /** Report `chars` back on `terminalAck` with this `epoch` once drawn; the main process waits on it before sending more. */
   ack?: { chars: number; epoch: number };
   restoreLayer?: "viewport" | "full";
+  /** This recovery skipped output. The next live chunk follows outputSeq, not the old screen. */
+  outputGap?: "restore-overflow" | "restore-failed";
   /** Exclusive UTF-16 stream offset. A redraw does not advance the stream. */
   outputSeq?: number;
   snapshotId?: string;
@@ -691,11 +693,18 @@ export interface RemoteDirectoryListing {
   parentPath?: string;
   entries: RemoteDirectoryEntry[];
   truncated?: boolean;
+  nextCursor?: string;
 }
 
 export interface ListRemoteDirectoryInput {
   hostId: string;
   path?: string;
+  /** Omit to use the original bounded, single-page listing. */
+  pageSize?: number;
+  cursor?: string;
+  /** Reusing a request ID supersedes a pending read in this window. */
+  requestId?: string;
+  cancel?: boolean;
 }
 
 export interface PickLocalDirectoryInput {

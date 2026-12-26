@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { DaemonClientRequestMap, DaemonScreenSnapshot, DaemonShellEvent } from "../../daemon/protocol/daemon-protocol";
 import type { TerminalSnapshot } from "../../daemon/protocol/terminal-snapshot";
 import type { TerminalChunk, TerminalHistoryPageRequest, TerminalHistoryPageResponse, TerminalShellEvent } from "../../shared/contracts";
@@ -31,8 +30,7 @@ export type ScreenAttachment = {
   authority?: AuthorityScreen;
 };
 
-/** The PTY factory can cross host/session lookup awaits before calling its daemon manager. */
-export const screenAttachmentObserver = new AsyncLocalStorage<(attachment: ScreenAttachment) => void>();
+export { screenAttachmentObserver } from "./daemon-pty";
 
 export function staleHistoryPage(snapshotId: string): TerminalHistoryPageResponse {
   return { snapshotId, lines: [], startLine: 0, nextCursor: null, done: true, staleSnapshot: true };

@@ -51,3 +51,35 @@ import remoteSessionSearch from "../../../crates/elo-workspace/src/remote_sessio
  * Omit only the shared file's license header and preserve the original script's leading and trailing LF.
  */
 export const sessionSearchScript = remoteSessionSearch.replaceAll("\r\n", "\n").replace(/^(?:#.*\n)+/u, "");
+
+/**
+ * Reuse the canonical parser, ownership checks and ranking functions. The
+ * shared script's normal entry point opens a writer and walks the entire
+ * history even with seconds=0. Keep it exclusively for background passes.
+ */
+const entry = sessionSearchScript.indexOf('\nif OP=="context":');
+if (entry < 0) throw new Error("Session search script entry point changed");
+export const sessionQueryScript = sessionSearchScript.slice(0, entry) + String.raw`
+from types import SimpleNamespace
+from urllib.parse import quote
+
+if OP!="search": finish({"v":V,"error":"request"})
+def unbuilt():
+    finish({"v":V,"hits":[],"index":{"built":False}})
+if not os.path.isfile(DB): unbuilt()
+if not own_directory(): finish({"v":V,"error":"unsafe"})
+try:
+    conn=sqlite3.connect("file:"+quote(DB)+"?mode=ro",uri=True,timeout=2)
+    conn.execute("BEGIN")
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone(): unbuilt()
+    meta=dict(conn.execute("SELECT key,value FROM meta"))
+    if meta.get("schema")!=SCHEMA: unbuilt()
+    fts=FTS_ALLOWED and bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='messages_fts'").fetchone())
+    index=SimpleNamespace(conn=conn,fts=fts)
+    result=search(index,QUERY)
+    result.update(v=V,index={"built":True,"mode":"trigram" if index.fts else "like",
+        "lastPass":int(meta.get("last_pass") or 0),"due":int(meta.get("due") or 0),"partial":meta.get("partial")=="1"})
+    finish(result)
+except (sqlite3.DatabaseError,ValueError):
+    finish({"v":V,"error":"index"})
+`;

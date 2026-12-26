@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { lstat, open, opendir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
-import { isLocalHost } from "../../shared/session-keeper";
+import { hostConnectionKey, isLocalHost } from "../../shared/session-keeper";
 import { currentLocalUser } from "../local-user";
 import { REMOTE_PREVIEW_READ } from "../surface-workbench/preview-asset";
 
@@ -17,13 +18,79 @@ import type { RemoteCommandRunner } from "../remote";
 
 export const REMOTE_TEXT_FILE_LIMIT_BYTES = 2 * 1024 * 1024;
 export const REMOTE_DIRECTORY_ENTRY_LIMIT = 5_000;
+const directoryOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const cursorPattern = /^(?:[1-9]\d{0,3}:[a-f0-9]{64}|[01]:[a-f0-9-]{1,100}:[a-zA-Z0-9+/]{1,1024}={0,2})$/u;
+interface DirectoryOptions { pageSize?: number; cursor?: string; signal?: AbortSignal }
 
 const LIST_DIRECTORY_SCRIPT = String.raw`
 root=$1
 if [ -z "$root" ]; then root=$HOME; fi
-if ! cd "$root" 2>/dev/null; then
+if ! CDPATH= cd -- "$root" 2>/dev/null; then
   printf 'ERROR\tNOT_DIRECTORY\n'
   exit 0
+fi
+if command -v python3 >/dev/null 2>&1; then
+  python3 -I -S - "${"${2:-0}"}" "${"${3:-}"}" <<'PY'
+import base64, heapq, itertools, os, re, stat, sys
+if not hasattr(os, "scandir") or sys.version_info < (3, 6):
+    sys.exit(125)
+def encoded(value):
+    return base64.b64encode(os.fsencode(value)).decode("ascii")
+def version():
+    s = os.stat(".")
+    return "%x-%x-%x" % (s.st_dev, s.st_ino, s.st_mtime_ns)
+page = int(sys.argv[1])
+limit = page or ${REMOTE_DIRECTORY_ENTRY_LIMIT}
+cursor = sys.argv[2].split(":") if sys.argv[2] else None
+def sort_key(not_dir, name):
+    natural = [int(p) if i % 2 else p for i, p in enumerate(re.split("([0-9]+)", name.casefold()))]
+    return (not_dir, natural, name)
+def candidates(entries, after):
+    for item in entries:
+        try:
+            directory = item.is_dir()
+        except OSError:
+            directory = False
+        key = sort_key(not directory, item.name) if page else (not directory,)
+        if not after or key > after:
+            yield key, item
+try:
+    revision = version()
+    if cursor and (len(cursor) != 3 or cursor[1] != revision):
+        print("ERROR\tCHANGED")
+        sys.exit(0)
+    after = sort_key(int(cursor[0]), os.fsdecode(base64.b64decode(cursor[2]))) if cursor else None
+    with os.scandir(".") as entries:
+        stream = candidates(entries, after)
+        # Keyset paging bounds memory even beyond the legacy 5,000-entry cap.
+        items = heapq.nsmallest(limit + 1, stream) if page else list(itertools.islice(stream, limit + 1))
+    truncated = len(items) > limit
+    if truncated:
+        items.pop()
+    rows = ["OK\t" + encoded(os.getcwd()) + ("\tPAGED" if page else "")]
+    for key, item in items:
+        not_dir = key[0]
+        info = item.stat(follow_symlinks=False)
+        link = stat.S_ISLNK(info.st_mode)
+        kind = "directory" if not not_dir else "other"
+        if not_dir:
+            try:
+                if item.is_file():
+                    kind = "file"
+            except OSError:
+                pass
+        rows.append("ENTRY\t%s\t%s\t%d\t%d\t%d" % (encoded(item.name), kind, info.st_size, info.st_mtime, link))
+    if page and truncated:
+        rows.append("NEXT\t%d:%s:%s" % (not_dir, revision, encoded(item.name)))
+    elif truncated:
+        rows.append("LIMIT")
+    print("\n".join(rows) if not page or revision == version() else "ERROR\tCHANGED")
+except FileNotFoundError:
+    print("ERROR\tCHANGED")
+except OSError:
+    print("ERROR\tNOT_DIRECTORY")
+PY
+  case $? in 125|126|127) ;; *) exit $? ;; esac
 fi
 resolved=$(pwd -P)
 printf 'OK\t'
@@ -119,17 +186,69 @@ fi
 `;
 
 export class RemoteFileService {
+  private readonly pending = new Map<string, Promise<RemoteDirectoryListing>>();
   constructor(private readonly runner: RemoteCommandRunner, private readonly localUser = currentLocalUser()) {}
 
-  async list(host: HostRecord, path?: string): Promise<RemoteDirectoryListing> {
-    const requestedPath = optionalRemotePath(path);
-    if (isLocalHost(host, this.localUser)) return listLocalDirectory(localPath(requestedPath));
+  async list(host: HostRecord, path?: string, options: DirectoryOptions = {}): Promise<RemoteDirectoryListing> {
+    const optionalPath = optionalRemotePath(path);
+    const requestedPath = optionalPath ?? "";
+    const { signal, cursor } = options;
+    signal?.throwIfAborted();
+    const pageSize = options.pageSize ?? (cursor ? 200 : undefined);
+    if (pageSize !== undefined && (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > REMOTE_DIRECTORY_ENTRY_LIMIT)) {
+      throw new Error("Invalid directory page size");
+    }
+    if (cursor !== undefined && (typeof cursor !== "string" || !cursorPattern.test(cursor))) {
+      throw new Error("Invalid directory cursor");
+    }
+    if (isLocalHost(host, this.localUser)) {
+      const listing = await listLocalDirectory(localPath(optionalPath));
+      signal?.throwIfAborted();
+      if (!pageSize) return listing;
+      const version = createHash("sha256").update(JSON.stringify(listing.entries)).digest("hex");
+      if (cursor && (cursor.split(":").length !== 2 || cursor.split(":")[1] !== version)) {
+        throw new Error("Remote directory changed, refresh the listing");
+      }
+      const offset = cursor ? Number(cursor.split(":")[0]) : 0;
+      const end = offset + pageSize;
+      return {
+        ...listing,
+        entries: listing.entries.slice(offset, end),
+        ...(end < listing.entries.length ? { nextCursor: `${end}:${version}`, truncated: true } : {}),
+      };
+    }
+    // Cancellable reads own their process, so an abort never kills another window's read.
+    const key = JSON.stringify([hostConnectionKey(host), host.updatedAt, requestedPath, pageSize, cursor]);
+    if (!signal && this.pending.has(key)) return this.pending.get(key)!;
+    const read = this.readDirectory(host, requestedPath, { pageSize, cursor, signal });
+    if (signal) return read;
+    this.pending.set(key, read);
+    try { return await read; } finally { this.pending.delete(key); }
+  }
+
+  private async readDirectory(host: HostRecord, path: string, { pageSize, cursor, signal }: DirectoryOptions): Promise<RemoteDirectoryListing> {
     const result = await this.runner.run(
       host,
-      ["sh", "-c", LIST_DIRECTORY_SCRIPT, "moshi-hub-list", requestedPath ?? ""],
-      { timeoutMs: 20_000 },
+      ["sh", "-c", LIST_DIRECTORY_SCRIPT, "moshi-hub-list", path, ...(pageSize ? [String(pageSize), cursor ?? ""] : [])],
+      { timeoutMs: 20_000, signal },
     );
-    return parseDirectoryListing(result.stdout);
+    signal?.throwIfAborted();
+    if (result.exitCode !== 0) throw new Error("Remote directory listing failed");
+    const listing = parseDirectoryListing(result.stdout);
+    // Older hosts emit no directory revision. Page the bounded legacy response
+    // locally, checking its content before serving the next slice.
+    if (!pageSize || result.stdout.split("\n", 1)[0].endsWith("\tPAGED")) return listing;
+    const version = createHash("sha256").update(result.stdout).digest("hex");
+    if (cursor && (cursor.split(":").length !== 2 || cursor.split(":")[1] !== version)) {
+      throw new Error("Remote directory changed, refresh the listing");
+    }
+    const offset = cursor ? Number(cursor.split(":")[0]) : 0;
+    const end = offset + pageSize;
+    return {
+      ...listing,
+      entries: listing.entries.slice(offset, end),
+      ...(end < listing.entries.length ? { nextCursor: `${end}:${version}`, truncated: true } : {}),
+    };
   }
 
   async read(host: HostRecord, path: string): Promise<RemoteFileContent> {
@@ -290,6 +409,7 @@ async function readLocalFile(path: string): Promise<RemoteFileContent> {
 export function parseDirectoryListing(source: string): RemoteDirectoryListing {
   const lines = source.split("\n");
   const header = lines.shift()?.split("\t") ?? [];
+  if (header[0] === "ERROR" && header[1] === "CHANGED") throw new Error("Remote directory changed, refresh the listing");
   if (header[0] === "ERROR") throw new Error("Remote directory does not exist or is not accessible");
   if (header[0] !== "OK" || !header[1]) throw new Error("Remote directory returned an invalid response");
   const resolvedPath = decodeBase64Text(header[1], "directory path");
@@ -297,8 +417,15 @@ export function parseDirectoryListing(source: string): RemoteDirectoryListing {
 
   const entries: RemoteDirectoryEntry[] = [];
   let truncated = false;
+  let nextCursor: string | undefined;
   for (const line of lines) {
     if (!line) continue;
+    if (line.startsWith("NEXT\t")) {
+      nextCursor = line.slice(5);
+      if (!cursorPattern.test(nextCursor)) throw new Error("Invalid directory cursor");
+      truncated = true;
+      continue;
+    }
     if (line === "LIMIT") {
       truncated = true;
       continue;
@@ -326,20 +453,31 @@ export function parseDirectoryListing(source: string): RemoteDirectoryListing {
       ...(modifiedAt ? { modifiedAt } : {}),
     });
   }
-  return directoryListing(resolvedPath, posix.dirname(resolvedPath), entries, truncated);
+  return directoryListing(resolvedPath, posix.dirname(resolvedPath), entries, truncated, {
+    sort: header[2] !== "PAGED",
+    nextCursor,
+  });
 }
 
-function directoryListing(path: string, parentPath: string, entries: RemoteDirectoryEntry[], truncated: boolean): RemoteDirectoryListing {
-  entries.sort((left, right) => {
+function directoryListing(
+  path: string,
+  parentPath: string,
+  entries: RemoteDirectoryEntry[],
+  truncated: boolean,
+  options: { sort?: boolean; nextCursor?: string } = {},
+): RemoteDirectoryListing {
+  // Keep the server's global page order across page boundaries.
+  if (options.sort !== false) entries.sort((left, right) => {
     if (left.kind === "directory" && right.kind !== "directory") return -1;
     if (left.kind !== "directory" && right.kind === "directory") return 1;
-    return left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: "base" });
+    return directoryOrder.compare(left.name, right.name);
   });
   return {
     path,
     ...(parentPath === path ? {} : { parentPath }),
     entries,
     ...(truncated ? { truncated: true } : {}),
+    ...(options.nextCursor ? { nextCursor: options.nextCursor } : {}),
   };
 }
 

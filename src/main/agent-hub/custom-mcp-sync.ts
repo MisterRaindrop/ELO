@@ -293,8 +293,9 @@ export class CustomMcpSync {
           outcomes = (await transform(file.text, file.detected, file.path)).result;
         } else if (remote) {
           if (!this.options.remoteRunner) throw new Error("SSH unavailable");
-          const task = withRemoteMcpConfig(remote.host, client, this.options.remoteRunner, transform);
-          outcomes = operation === "inspect" ? await withTimeout(task, 8_000) : await task;
+          const runner = this.options.remoteRunner;
+          const inspect = (signal?: AbortSignal) => withRemoteMcpConfig(remote.host, client, runner, transform, signal);
+          outcomes = operation === "inspect" ? await withTimeout(inspect, 8_000) : await inspect();
         } else {
           const local = await defaultMcpTarget(client, this.options);
           outcomes = await withLocalMcpConfig(local.configPath, raw => transform(raw, local.cliInstalled, local.configPath));

@@ -236,8 +236,8 @@ export class ActivityInboxService {
 
   action(input: unknown) {
     return this.serial(async () => {
-      await this.apply(input, false);
-      return this.dto(await this.threads());
+      const sources = await this.apply(input, false);
+      return this.dto(await this.threads(sources));
     });
   }
 
@@ -263,7 +263,8 @@ export class ActivityInboxService {
       refs = value.items.map(eventRef);
     } else if (desktop) throw new Error("Missing Inbox events");
 
-    const { threads } = await this.threads();
+    const sources = await this.options.sources();
+    const { threads } = await this.threads(sources);
     const scope = threads.filter((thread) => activityInHostScope(thread, hostId));
     const byKey = new Map(scope.map((thread) => [thread.key, thread]));
     const selected = refs
@@ -289,10 +290,11 @@ export class ActivityInboxService {
     });
     const next = applyActivityMarks(this.marks, action, eligible, this.now(), new Set(threads.map((thread) => thread.key)));
     if (next !== this.marks) await this.commit(next, this.migrated, eligible.map((thread) => thread.key));
+    return sources;
   }
 
-  private async threads(reconcile = true): Promise<InboxThreads> {
-    const sources = await this.options.sources();
+  private async threads(current?: InboxSources): Promise<InboxThreads> {
+    const sources = current ?? await this.options.sources();
     const live = new Set(sources.hosts.flatMap(({ sessions }) => sessions.map(({ id }) => id)));
     for (const collection of [this.phoneStates, this.phoneNotes, this.phoneCompletions]) {
       for (const id of collection.keys()) if (!live.has(id)) collection.delete(id);
@@ -302,22 +304,19 @@ export class ActivityInboxService {
       ...host,
       sessions: host.sessions.map((session) => withTerminalActivity(session, state.runtimes[session.id])),
     }));
-    const threads = buildActivityThreads({
+    const build = () => buildActivityThreads({
       ...sources, hosts, marks: this.marks, now: this.now(), notes: state.notes,
       unreadCompleted: new Set(state.unreadCompleted), completions: state.completions,
     });
-    const result = { threads, language: sources.language };
-    if (!reconcile) {
-      this.scheduleAiWarm(result);
-      return result;
-    }
+    let threads = build();
     const next = reconcileActivityMarks(this.marks, threads, this.now(), new Set(threads.map((thread) => thread.key)));
-    if (next === this.marks) {
-      this.scheduleAiWarm(result);
-      return result;
+    if (next !== this.marks) {
+      await this.commit(next);
+      threads = build();
     }
-    await this.commit(next);
-    return this.threads(false);
+    const result = { threads, language: sources.language };
+    this.scheduleAiWarm(result);
+    return result;
   }
 
   private scheduleAiWarm({ threads, language }: InboxThreads): void {

@@ -6,6 +6,7 @@ import type { TerminalChunk } from "../../shared/contracts";
 import { DAEMON_LOST_EXIT_CODE, isTerminalProtocolReply, openDaemonPty, snapshotText, type DaemonPtyClient } from "./daemon-pty";
 import { DaemonBackend } from "../sessions/DaemonBackend";
 import { TerminalManager } from "./TerminalManager";
+import { screenAttachmentObserver } from "./terminal-screen-source";
 import type { PtyLike, PtySnapshotMetadata } from "./types";
 
 function snapshot(overrides: Partial<TerminalSnapshot> = {}): TerminalSnapshot {
@@ -80,6 +81,60 @@ describe("daemon PTY adapter", () => {
     ]);
   });
 
+  it("acknowledges one paste slice at a time and holds another view's submit key behind it", async () => {
+    const daemon = new FakeDaemon();
+    const first = await openDaemonPty(daemon.client, "d0000000001", 80, 24);
+    const other = await openDaemonPty(daemon.client, "d0000000001", 80, 24);
+    const writes: string[] = [];
+    const confirmations: ((value: { written: boolean }) => void)[] = [];
+    daemon.client.request = (async (_type: string, payload: { data: string }) => {
+      writes.push(payload.data);
+      return new Promise<{ written: boolean }>((resolve) => confirmations.push(resolve));
+    }) as DaemonPtyClient["request"];
+    const paste = "\x1b[200~" + "x".repeat(64 * 1024 - 7) + "😀\x1b[201~";
+    first.write(paste);
+    other.write("\r");
+    expect(writes).toEqual([paste.slice(0, -8)]);
+    confirmations[0]({ written: false });
+    await vi.waitFor(() => expect(writes).toEqual([writes[0], writes[0]]));
+    confirmations[1]({ written: true });
+    await vi.waitFor(() => expect(writes).toHaveLength(3));
+    expect(writes.slice(1).join("")).toBe(paste);
+    expect(daemon.notifications).toEqual([]);
+    confirmations[2]({ written: true });
+    await vi.waitFor(() => expect(writes.at(-1)).toBe("\r"));
+    confirmations[3]({ written: true });
+    first.kill();
+    other.kill();
+  });
+
+  it("does not retry an unknown write outcome or submit a partial paste", async () => {
+    const daemon = new FakeDaemon();
+    const pty = await openDaemonPty(daemon.client, "d0000000001", 80, 24);
+    const seen = collect(pty);
+    const request = vi.spyOn(daemon.client, "request").mockRejectedValue(new Error("lost reply"));
+    pty.write("中".repeat(256 * 1024));
+    pty.write("\r");
+    await vi.waitFor(() => expect(seen.exits).toHaveLength(1));
+    expect(seen.data.at(-1)?.data).toContain("input was interrupted");
+    expect(request).toHaveBeenCalledOnce();
+    expect(daemon.notifications).toEqual([]);
+  });
+
+  it("stops after an accepted write whose PTY flush timed out", async () => {
+    const daemon = new FakeDaemon();
+    const pty = await openDaemonPty(daemon.client, "d0000000001", 80, 24);
+    const seen = collect(pty);
+    const request = vi.spyOn(daemon.client, "request").mockResolvedValue({
+      written: true, accepted: true, flushed: false, acceptedThrough: 65536, writtenThrough: 32768,
+    });
+    pty.write("x".repeat(256 * 1024));
+    pty.write("\r");
+    await vi.waitFor(() => expect(seen.exits).toHaveLength(1));
+    expect(request).toHaveBeenCalledExactlyOnceWith("write", expect.objectContaining({ waitForWrite: true }));
+    expect(daemon.notifications).toEqual([]);
+  });
+
   it("replaces what a reused view still shows with the snapshot: the dead program's alternate screen goes", async () => {
     // The view in front when the daemon died keeps its xterm and attaches again on a new
     // connection: it is still in the old program's alternate screen, under the reconnect notices.
@@ -138,14 +193,22 @@ describe("daemon PTY adapter", () => {
 
   it("redraws from a fresh snapshot after output was dropped", async () => {
     const daemon = new FakeDaemon();
+    const delegated = daemon.client.attach;
+    const observers: unknown[] = [];
+    daemon.client.attach = (...args) => {
+      observers.push(screenAttachmentObserver.getStore());
+      return delegated(...args);
+    };
+    const observer = vi.fn();
     const source = new HeadlessEmulator({ cols: 120, rows: 40 });
     source.writeSync("\x1b[?2026hfresh\x1b[");
     daemon.snapshots[1] = source.getSnapshot();
     source.dispose();
-    const pty = await openDaemonPty(daemon.client, "d0000000001", 80, 24);
+    const pty = await screenAttachmentObserver.run(observer, () => openDaemonPty(daemon.client, "d0000000001", 80, 24));
     const seen = collect(pty);
-    daemon.live.onGap?.();
+    screenAttachmentObserver.run(vi.fn(), () => daemon.live.onGap?.());
     await vi.waitFor(() => expect(seen.data).toHaveLength(2));
+    expect(observers).toEqual([observer, observer]);
     expect(seen.data[1]).toEqual({
       data: expect.stringMatching(/^\x1b\[\?2026h.*fresh.*\x1b\[$/u),
       snapshot: { reset: true, snapshotSize: { columns: 120, rows: 40 }, synchronizedOutputMode: true },
@@ -373,6 +436,29 @@ describe("TerminalManager with daemon sessions", () => {
   const target = (provider: "moshi" | "tmux") => ({
     host: { id: "local", address: "127.0.0.1", sshPort: 22, username: "me", authKind: "ssh-agent" as const, preferredTransport: "ssh" as const },
     session: { id: "s1", provider, remoteSessionId: "work", tmuxPane: "work" },
+  });
+
+  it("streams the full 16 MiB paste with its bracket markers and submit in order", async () => {
+    const daemon = new FakeDaemon();
+    const manager = new TerminalManager({
+      openDaemon: (_target, cols, rows) => openDaemonPty(daemon.client, "d0000000001", cols, rows),
+      resolveTarget: () => target("moshi"),
+    });
+    const { connectionId } = await manager.open({ hostId: "local", sessionId: "s1", columns: 80, rows: 24 });
+    const paste = "\x1b[200~" + "x".repeat(16 * 1024 * 1024) + "\x1b[201~";
+    const writes: string[] = [];
+    daemon.client.request = (async (_type: string, payload: { data: string }) => {
+      writes.push(payload.data);
+      return { written: true, flushed: true };
+    }) as DaemonPtyClient["request"];
+    manager.write(connectionId, paste);
+    manager.write(connectionId, "\r");
+    expect(writes).toHaveLength(1);
+    await vi.waitFor(() => expect(writes.at(-1)).toBe("\r"));
+    expect(writes.every((chunk) => chunk.length <= 64 * 1024)).toBe(true);
+    expect(writes.join("") === paste + "\r").toBe(true);
+    expect(daemon.notifications).toEqual([]);
+    manager.closeAll();
   });
 
   it("opens a moshi session through the daemon, without ssh credentials or a tmux client", async () => {

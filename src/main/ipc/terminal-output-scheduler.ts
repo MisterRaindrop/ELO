@@ -40,6 +40,8 @@ export interface TerminalOutputScheduler {
   removeSubscriber(connectionId: string, subscriberId: number): void;
   /** Track a recovery snapshot until it is drawn, just like a live write. */
   sendRecoverySnapshot(chunk: TerminalChunk, subscriberId: number, send: (chunk: TerminalChunk) => boolean): boolean;
+  /** Copy the remaining delivery credit before retiring a connection. */
+  outstanding(connectionId: string, subscriberId: number): TerminalChunk["ack"];
   /** The subscriber drew `chars` of what was sent in `epoch`. */
   ack(connectionId: string, subscriberId: number, chars: number, epoch: number): void;
   /** Someone typed into this connection. */
@@ -321,6 +323,10 @@ export function createTerminalOutputScheduler(options: {
       updateCredit(current);
       if (inFlight > 0) schedule(ackSilenceMs, true);
       return true;
+    },
+    outstanding(connectionId, subscriberId) {
+      const credit = states.get(connectionId)?.subscribers.get(subscriberId);
+      return credit?.outstanding ? { chars: credit.outstanding, epoch: credit.epoch } : undefined;
     },
     ack(connectionId, subscriberId, chars, epoch): void {
       const current = states.get(connectionId);

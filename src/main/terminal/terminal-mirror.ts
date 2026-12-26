@@ -23,6 +23,8 @@ const maxCommandMarks = 2_000;
 const restoreAttempts = 3;
 export const restoreCaptureTimeoutMs = 10_000;
 // A discarded tail may have ended an escape sequence or synchronized frame.
+// Keep this exact legacy marker. The new outputGap flag drives renderer recovery
+// without injecting diagnostic text or moving the cursor in a live TUI.
 const restoreAfterGapAnsi = "\x18\x1b[?2026l";
 /** UTF-16 characters plus an allowance for each queued chunk's metadata. */
 export const restoreQueueLimitChars = 2 * 1024 * 1024;
@@ -559,7 +561,8 @@ export class TerminalDelivery<T extends Viewer> {
             for (const chunk of queued.splice(0, beforeCut)) callbacks.deliver(chunk);
             callbacks.flush();
             const recovery: TerminalChunk = capture.gapped ? {
-              ...snapshot, data: snapshot.data + restoreAfterGapAnsi, outputSeq: this.outputSeq, synchronizedOutputMode: false,
+              ...snapshot, data: snapshot.data + restoreAfterGapAnsi, outputSeq: this.outputSeq,
+              synchronizedOutputMode: false, outputGap: "restore-overflow",
             } : snapshot;
             if (!callbacks.sendRecovery(recovery)) return;
             subscriber.outputSeq = recovery.outputSeq ?? subscriber.outputSeq;
@@ -584,7 +587,9 @@ export class TerminalDelivery<T extends Viewer> {
       // the current view can draw subsequent output even if a previous subscriber fell behind.
       callbacks.flush();
       if (!stillParked() || this.exited) return false;
-      if (!callbacks.sendRecovery({ connectionId: this.connectionId, data: restoreAfterGapAnsi, outputSeq: this.outputSeq })) return false;
+      if (!callbacks.sendRecovery({
+        connectionId: this.connectionId, data: restoreAfterGapAnsi, outputSeq: this.outputSeq, outputGap: "restore-failed",
+      })) return false;
       subscriber.outputSeq = this.outputSeq;
       goLive();
       return true;

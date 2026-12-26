@@ -17,6 +17,7 @@ import {
   decodeLogHeader,
   encodeLogBatch,
   encodeLogHeader,
+  logBatchBytes,
   LOG_HEADER_BYTES
 } from './terminal-history-log'
 import type { SessionMeta } from './terminal-history-metadata'
@@ -24,13 +25,11 @@ import type { PendingOutputRecord } from '../protocol/daemon-protocol'
 import type { TerminalSnapshot } from '../protocol/terminal-snapshot'
 import {
   TERMINAL_HISTORY_CHECKPOINT_MAX_BYTES,
+  TERMINAL_HISTORY_LOG_MAX_BYTES,
   tightenTerminalHistorySessionDirMode
 } from './terminal-history-files'
 import { serializeTerminalCheckpointWithinLimit } from './terminal-checkpoint-serializer'
 import { PRIVATE_FILE_MODE, tightenPathMode } from '../endpoint/daemon-private-file-modes'
-
-// Bound replay work and disk use; a full log requests a checkpoint before accepting more output.
-const LOG_MAX_BYTES = 5 * 1024 * 1024
 
 export class TerminalHistorySessionWriter {
   readonly checkpointPath: string
@@ -56,11 +55,12 @@ export class TerminalHistorySessionWriter {
     records: PendingOutputRecord[]
   ): Promise<'ok' | 'needs-checkpoint'> {
     this.resolveLogState()
-    const batch = encodeLogBatch(seq, records)
-    const projectedBytes = Math.max(this.logBytes ?? 0, LOG_HEADER_BYTES) + batch.length
-    if (projectedBytes > LOG_MAX_BYTES) {
+    const bytes = logBatchBytes(records)
+    const projectedBytes = Math.max(this.logBytes ?? 0, LOG_HEADER_BYTES) + bytes
+    if (projectedBytes > TERMINAL_HISTORY_LOG_MAX_BYTES) {
       return 'needs-checkpoint'
     }
+    const batch = encodeLogBatch(seq, records, bytes)
     if (this.logBytes === 0) {
       await fsPromises.writeFile(this.logPath, encodeLogHeader(this.logGeneration ?? 0), {
         mode: PRIVATE_FILE_MODE

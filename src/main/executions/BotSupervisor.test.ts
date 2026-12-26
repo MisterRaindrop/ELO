@@ -1046,6 +1046,27 @@ describe("persistent follow-ups and pre-busy routing", () => {
 });
 
 describe("BotSupervisor", () => {
+  it("uses just one liveness query per pass for every execution, including orphans", async () => {
+    const t = setup();
+    try {
+      const live = vi.spyOn(t.bots, "listLiveConversationIds");
+      const cancel = vi.spyOn(t.supervisor, "cancel");
+      const passes = vi.spyOn(t.supervisor as unknown as { pass(): Promise<void> }, "pass");
+      const inputs = [t.conversationId, t.conversationId, "missing"];
+      for (const conversationId of inputs) {
+        const execution = t.store.create({ botId: "personal-assistant", conversationId, hostId: host.id, target: "t", goal: "g" });
+        t.store.transition(execution.id, "running");
+        t.store.transition(execution.id, "waiting_user", { waitingFor: "paused" });
+      }
+      await t.cycle();
+      // Cancelling an orphan can immediately request a follow-up pass.
+      expect(live).toHaveBeenCalledTimes(passes.mock.calls.length);
+      expect(live).toHaveBeenCalledWith(inputs);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(t.store.get(cancel.mock.calls[0][0])).toMatchObject({ conversationId: "missing", state: "cancelled" });
+    } finally { t.core.close(); }
+  });
+
   describe("managed native accounts", () => {
     const managedAccount = { env: { env: { PROFILE_HOME: "/managed/profile" }, unset: ["INHERITED_API_KEY"] }, accountLabel: "Work account" };
 

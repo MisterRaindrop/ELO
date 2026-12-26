@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { userInfo } from "node:os";
@@ -99,6 +99,7 @@ async function mockDaemon(options: {
   const socketPath = join(root, "control.sock");
   const sockets = new Set<Socket>();
   const messages: { role: string; capabilities?: string[]; connectionGeneration: string }[] = [];
+  const attachments: { screenViewport?: boolean; scrollbackRows?: number }[] = [];
   let control: Socket;
   let stream: Socket;
   await writeFile(tokenPath, "token", { mode: 0o600 });
@@ -127,8 +128,10 @@ async function mockDaemon(options: {
         }
         const infos = (options.ids ?? [id]).map((id) => ({ id, pid: process.pid, ...snapshot }));
         const answer = (payload: object) => socket.write(JSON.stringify({ id: message.id, ok: true, payload }) + "\n");
-        if (message.type === "attach") options.attach?.(message.payload.attachmentId, answer, stream, message.payload.id);
-        else if (message.type === "list") answer(infos);
+        if (message.type === "attach") {
+          attachments.push(message.payload);
+          options.attach?.(message.payload.attachmentId, answer, stream, message.payload.id);
+        } else if (message.type === "list") answer(infos);
         else if (message.type === "create") answer(infos[0]);
         else if (message.type === "ping") answer({ ...fixtureDaemon, terminals: 1 });
         else if (message.type.startsWith("screen") && options.onScreenRequest) options.onScreenRequest(message.type, answer);
@@ -146,6 +149,7 @@ async function mockDaemon(options: {
   return {
     paths: { ...daemonEndpointPaths(root, fixtureDaemon.daemonVersion), socketPath, tokenPath, engine: "rust" as const },
     messages,
+    attachments,
     stream: () => stream,
     control: () => control,
     root,
@@ -233,6 +237,38 @@ describe.skipIf(process.platform === "win32")("negotiated stream", () => {
     expect(daemon.messages.map(({ capabilities }) => capabilities)).toEqual([screen, [...screen, BINARY_STREAM_CAPABILITY]]);
   });
 
+  it("opens a paged viewport at the first cut, respecting explicit row counts and the full restore switch", async () => {
+    vi.stubEnv("MOSHI_KEEP_MAIN_MIRROR", "0");
+    vi.stubEnv("MOSHI_DISABLE_LAYERED_RESTORE", "0");
+    vi.stubEnv("MOSHI_DISABLE_BINARY_STREAM_V2", "0");
+    const page = { snapshotId: "first-cut", lines: ["older"], startLine: 0, done: true, nextCursor: null };
+    let seq = 0;
+    const daemon = await mockDaemon({
+      authority: true, binary: true,
+      attach(attachmentId, reply, stream) {
+        const barrier = { generation: 3, attachmentId, snapshotSeq: ++seq };
+        stream.write(jsonFrame(StreamKind.ATTACH_BARRIER, seq, barrier));
+        reply({ snapshot, ...barrier, screen: { snapshotId: page.snapshotId, snapshotTailLines: 350 } });
+      },
+      onScreenRequest(type, reply) { if (type === "screenHistoryPage") reply(page); },
+    });
+    const manager = mockManager(daemon);
+    await manager.start();
+    let observed: ScreenAttachment | undefined;
+    const first = await screenAttachmentObserver.run((value) => { observed = value; }, () =>
+      manager.attach(id, { onData: vi.fn() }));
+    expect(daemon.attachments[0]).toMatchObject({ screenViewport: true });
+    expect(observed?.screen?.snapshotId).toBe(page.snapshotId);
+    await expect(observed?.authority?.readHistoryPage({ snapshotId: page.snapshotId, lines: 1 })).resolves.toEqual(page);
+    const explicit = await manager.attach(id, { onData: vi.fn() }, 0);
+    expect(daemon.attachments[1]).toMatchObject({ scrollbackRows: 0 });
+    expect(daemon.attachments[1].screenViewport).toBeUndefined();
+    vi.stubEnv("MOSHI_DISABLE_LAYERED_RESTORE", "1");
+    const full = await manager.attach(id, { onData: vi.fn() });
+    expect(daemon.attachments[2].screenViewport).toBeUndefined();
+    await Promise.all([first.detach(), explicit.detach(), full.detach()]);
+  });
+
   it.each([
     { engine: "node", binary: false, keepMirror: false },
     { engine: "rust", binary: false, keepMirror: true },
@@ -279,6 +315,8 @@ describe.skipIf(process.platform === "win32")("negotiated stream", () => {
     cleanup.push(() => { terminal.close(connectionId); });
     const authority = terminal.authorityScreen(connectionId);
     expect(Boolean(authority)).toBe(useAuthority);
+    expect(daemon.attachments[0].screenViewport).toBe(useAuthority ? true : undefined);
+    expect(daemon.attachments[0].scrollbackRows).toBeUndefined();
     const mirrors = new TerminalMirrors();
     const view = new TerminalDelivery(connectionId, mirrors, 132, 43, vi.fn(), authority);
     cleanup.push(() => view.close());
@@ -503,6 +541,42 @@ async function realDaemon(binary: string) {
 }
 
 describe.skipIf(!rustBin || process.platform === "win32")("Node client ↔ Rust process", () => {
+  it("opens the first viewport with paged history and writes a framed 16 MiB paste to a raw PTY", async () => {
+    vi.stubEnv("MOSHI_KEEP_MAIN_MIRROR", "0");
+    vi.stubEnv("MOSHI_DISABLE_LAYERED_RESTORE", "0");
+    const { manager, home } = await realDaemon(rustBin!);
+    await manager.createTerminal({
+      id, cols: 80, rows: 24, cwd: home,
+      command: "for ((i=0;i<420;i++)); do printf 'HISTORY_%03d\\n' \"$i\"; done; " +
+        "stty raw -echo && printf 'READY_FOR_INPUT' && exec cat > received",
+    });
+    await vi.waitFor(async () => {
+      expect((await manager.request("screenText", { id })).text).toContain("READY_FOR_INPUT");
+    }, { timeout: 5_000 });
+    const terminal = new TerminalManager({
+      resolveTarget: () => ({ host: { id: "local" }, session: { provider: "moshi", remoteSessionId: id } }) as never,
+      openDaemon: (_target, cols, rows) => openDaemonPty(manager, id, cols, rows),
+    });
+    const { connectionId } = await terminal.open({ hostId: "local", sessionId: "session", columns: 80, rows: 24 });
+    cleanup.push(() => { terminal.close(connectionId); });
+    const delivered: TerminalChunk[] = [];
+    terminal.onData((chunk) => delivered.push(chunk));
+    terminal.ready(connectionId);
+    const first = delivered[0];
+    expect(first).toMatchObject({ restoreLayer: "viewport", snapshotTailLines: 350, hasOlderHistory: true });
+    expect(first.data).not.toContain("HISTORY_000");
+    const older = await terminal.authorityScreen(connectionId)!.readHistoryPage({ snapshotId: first.snapshotId!, lines: 500 });
+    expect(older.lines).toContain("HISTORY_000");
+
+    const paste = "\x1b[200~" + "x".repeat(16 * 1024 * 1024 - 4) + "😀\x1b[201~";
+    terminal.write(connectionId, paste);
+    terminal.write(connectionId, "\r");
+    const expected = Buffer.from(paste + "\r");
+    const path = join(home, "received");
+    await vi.waitFor(async () => expect((await stat(path)).size).toBe(expected.length), { timeout: 20_000 });
+    expect((await readFile(path)).equals(expected)).toBe(true);
+  }, 30_000);
+
   it("parks only the last active view, takes no background data and resumes at the authority marker", async () => {
     const { manager, home } = await realDaemon(rustBin!);
     await manager.createTerminal({ id, cols: 80, rows: 24, cwd: home });
@@ -537,6 +611,8 @@ describe.skipIf(!rustBin || process.platform === "win32")("Node client ↔ Rust 
   }, 15_000);
 
   it("attaches and reattaches a screen with more than 16 MiB of encoded history after a real stream gap", async () => {
+    // Exercise the control-frame size fallback even when the normal viewport would fit.
+    vi.stubEnv("MOSHI_DISABLE_LAYERED_RESTORE", "1");
     const { manager, home } = await realDaemon(rustBin!);
     const connect = vi.spyOn(DaemonClient.prototype, "connect");
     cleanup.push(() => connect.mockRestore());
@@ -616,7 +692,7 @@ describe.skipIf(!rustBin || process.platform === "win32")("Node client ↔ Rust 
     await manager.createTerminal({ id, cols: 80, rows: 24, cwd: home, env: { PS1: "$ " } });
     const backend = new DaemonBackend(manager);
     const local = { id: "local", address: "127.0.0.1", sshPort: 22, username: userInfo().username } as HostRecord;
-    expect(await manager.request("write", { id, data: "echo WP15-$((350))\r" })).toEqual({ written: true });
+    expect(await manager.request("write", { id, data: "echo WP15-$((350))\r" })).toMatchObject({ written: true });
     await vi.waitFor(async () => expect(await backend.captureRecent(local, id, 350)).toMatch(/^WP15-350$/mu));
     await manager.request("write", { id, data: "printf '\\033[?2026hSYNC_%s\\n' FRAME\r" });
     await vi.waitFor(async () => expect(await backend.captureRecent(local, id, 350)).toMatch(/^SYNC_FRAME$/mu));

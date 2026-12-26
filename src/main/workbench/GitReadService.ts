@@ -7,11 +7,15 @@ import type {
   RemoteGitDiff,
   RemoteGitStatus,
 } from "../../shared/contracts";
+import { hostConnectionKey } from "../../shared/session-keeper";
 import type { RemoteCommandRunner } from "../remote";
 import { isAbsoluteGitPath, isRepositoryRelativeGitPath } from "./git-path";
 
 export const REMOTE_GIT_DIFF_LIMIT_BYTES = 4 * 1024 * 1024;
 export const REMOTE_GIT_HISTORY_PAGE_SIZE = 200;
+const HISTORY_CONTEXT_TTL = 5 * 60_000;
+const HISTORY_CONTEXT_COUNT = 12;
+const HISTORY_CONTEXT_MAX_BYTES = 512 * 1024;
 
 const DISCOVER_REPOSITORY_SCRIPT = String.raw`
 directory=$1
@@ -78,6 +82,10 @@ offset=$2
 limit=$3
 ref=$4
 if [ -n "$ref" ]; then
+  if ! git -C "$root" show-ref --verify --quiet "$ref"; then
+    printf 'MISSING_REF\n'
+    exit 0
+  fi
   git -C "$root" log "$ref" --topo-order --skip "$offset" -n "$limit" --date=iso-strict '--format=%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%D%x1f%s%x1e' 2>/dev/null || true
 else
   git -C "$root" log --all --topo-order --skip "$offset" -n "$limit" --date=iso-strict '--format=%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%D%x1f%s%x1e' 2>/dev/null || true
@@ -146,6 +154,13 @@ exit 0
 const COMMIT_NUMSTAT_SCRIPT = COMMIT_FILES_SCRIPT.replaceAll("--name-status", "--numstat");
 
 export class GitReadService {
+  // Both renderers replace the whole status when appending commits. Only a
+  // continuation may reuse its worktree context. Offset zero always refreshes.
+  private readonly contexts = new Map<string, {
+    expires: number;
+    status: Omit<RemoteGitStatus, "directory" | "commits" | "hasMoreCommits" | "historyRef">;
+  }>();
+
   constructor(private readonly runner: RemoteCommandRunner) {}
 
   async inspect(host: HostRecord, directory: string, historyOffset = 0, historyRef?: string): Promise<RemoteGitStatus> {
@@ -170,6 +185,32 @@ export class GitReadService {
     }
 
     const root = parsed.repositoryPath;
+    const key = JSON.stringify([hostConnectionKey(host), host.updatedAt, root]);
+    const context = this.contexts.get(key);
+    const readPage = async () => {
+      const log = await this.runner.run(
+        host,
+        ["sh", "-c", LOG_SCRIPT, "moshi-hub-git-log", root, String(historyOffset),
+          String(REMOTE_GIT_HISTORY_PAGE_SIZE + 1), historyRef ?? ""],
+        { timeoutMs: 20_000 },
+      );
+      if (log.stdout.trim() === "MISSING_REF") throw new Error("选定的 Git 分支已不存在，请刷新分支列表。");
+      const history = parseGitLog(log.stdout);
+      return {
+        commits: history.slice(0, REMOTE_GIT_HISTORY_PAGE_SIZE),
+        hasMoreCommits: history.length > REMOTE_GIT_HISTORY_PAGE_SIZE,
+      };
+    };
+    if (historyOffset > 0 && context && context.expires > Date.now()
+      && (!historyRef || context.status.branches?.includes(historyRef))) {
+      return {
+        directory: parsed.directory,
+        ...context.status,
+        ...(historyRef ? { historyRef } : {}),
+        ...await readPage(),
+      };
+    }
+    this.contexts.delete(key);
     const readRefs = () => this.runner.run(host,
       ["git", "-C", root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"],
       { timeoutMs: 20_000 });
@@ -184,20 +225,7 @@ export class GitReadService {
         ["git", "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
         { timeoutMs: 20_000 },
       ),
-      this.runner.run(
-        host,
-        [
-          "sh",
-          "-c",
-          LOG_SCRIPT,
-          "moshi-hub-git-log",
-          root,
-          String(historyOffset),
-          String(REMOTE_GIT_HISTORY_PAGE_SIZE + 1),
-          historyRef ?? "",
-        ],
-        { timeoutMs: 20_000 },
-      ),
+      readPage(),
     ]);
     const branchList = (refs: { stdout: string }) => refs.stdout.split("\n").map((ref) => ref.trim())
       .filter((ref) => /^refs\/(?:heads|remotes)\/[^\s\u0000]+$/u.test(ref) && !ref.endsWith("/HEAD"));
@@ -214,21 +242,22 @@ export class GitReadService {
       branches = branchList(refs);
       rest = others;
     }
-    const [branchResult, statusResult, logResult] = rest;
+    const [branchResult, statusResult, page] = rest;
     const branch = parseBranch(branchResult.stdout);
-    const history = parseGitLog(logResult.stdout);
-    return {
-      directory: parsed.directory,
+    const status = {
       repositoryPath: root,
       ...(branch.name ? { branch: branch.name } : {}),
       branches,
-      ...(historyRef ? { historyRef } : {}),
       ...(branch.headHash ? { headHash: branch.headHash } : {}),
       detached: branch.detached,
       changes: parseGitStatus(statusResult.stdout),
-      commits: history.slice(0, REMOTE_GIT_HISTORY_PAGE_SIZE),
-      hasMoreCommits: history.length > REMOTE_GIT_HISTORY_PAGE_SIZE,
     };
+    if (Buffer.byteLength(statusResult.stdout) + branches.reduce((sum, ref) => sum + Buffer.byteLength(ref), 0)
+      <= HISTORY_CONTEXT_MAX_BYTES) {
+      this.contexts.set(key, { status, expires: Date.now() + HISTORY_CONTEXT_TTL });
+      if (this.contexts.size > HISTORY_CONTEXT_COUNT) this.contexts.delete(this.contexts.keys().next().value!);
+    }
+    return { directory: parsed.directory, ...status, ...(historyRef ? { historyRef } : {}), ...page };
   }
 
   async diff(

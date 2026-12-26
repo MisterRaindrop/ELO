@@ -144,6 +144,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS sessions_time ON sessions (ended_at);
+CREATE INDEX IF NOT EXISTS sessions_activity ON sessions (COALESCE(ended_at, last_activity) DESC);
+CREATE INDEX IF NOT EXISTS sessions_host_activity ON sessions (host_id, COALESCE(ended_at, last_activity) DESC);
 CREATE INDEX IF NOT EXISTS sessions_host ON sessions (host_id, ended);
 CREATE TABLE IF NOT EXISTS summaries (
   session_id TEXT PRIMARY KEY,
@@ -291,6 +293,11 @@ export class RawStore {
         this.db.exec("UPDATE documents SET origin = 'saved' WHERE session_id IS NULL OR source_path IS NULL");
       }
       this.db.exec("CREATE INDEX IF NOT EXISTS documents_updated ON documents (updated_at, id)");
+      if (!this.db.prepare("PRAGMA table_info(summaries)").all().some((column) => column.name === "fts_rowid")) {
+        // FTS5 cannot index session_id. Backfill the integer document keys in one scan.
+        this.db.exec(`ALTER TABLE summaries ADD COLUMN fts_rowid INTEGER;
+          UPDATE summaries SET fts_rowid = f.rowid FROM summaries_fts AS f WHERE summaries.session_id = f.session_id`);
+      }
       const userVersion = Number(this.db.prepare("PRAGMA user_version").get()?.user_version);
       if (userVersion < 2) {
         // Older versions incremented summary_failures on missing API keys with no cap; reset pending rows once.
@@ -396,17 +403,28 @@ export class RawStore {
     this.db.prepare(sql).run(...keys.map((key) => (fields as Record<string, unknown>)[key] as never), id);
   }
 
-  listSessionRows(filter: SessionFilter): SessionRow[] {
+  private sessionList(filter: SessionFilter, columns: string) {
     const where: string[] = [];
     const args: (string | number)[] = [];
     if (filter.from !== undefined) { where.push("COALESCE(ended_at, last_activity) >= ?"); args.push(filter.from); }
     if (filter.to !== undefined) { where.push("COALESCE(started_at, last_activity) <= ?"); args.push(filter.to); }
     if (filter.hostId) { where.push("host_id = ?"); args.push(filter.hostId); }
     if (filter.project) { where.push("(project = ? OR cwd = ?)"); args.push(filter.project, filter.project); }
-    where.push("record_count > 0 OR raw_evicted = 1 OR id IN (SELECT session_id FROM summaries)");
+    where.push("record_count > 0 OR raw_evicted = 1 OR m.session_id IS NOT NULL");
     const limit = clampLimit(filter.limit, 50, 1000);
-    return this.db.prepare(`SELECT * FROM sessions WHERE ${where.map((clause) => `(${clause})`).join(" AND ")}
-      ORDER BY COALESCE(ended_at, last_activity) DESC LIMIT ${limit}`).all(...args) as unknown as SessionRow[];
+    return this.prepare(`SELECT ${columns} FROM sessions s LEFT JOIN summaries m ON m.session_id = s.id
+      WHERE ${where.map((clause) => `(${clause})`).join(" AND ")} ORDER BY ${SESSION_TIME} DESC LIMIT ?`).all(...args, limit);
+  }
+
+  listSessionRows(filter: SessionFilter): SessionRow[] {
+    return this.sessionList(filter, "s.*") as unknown as SessionRow[];
+  }
+
+  listSessionPreviews(filter: SessionFilter): SessionSummary[] {
+    const rows = this.sessionList(filter, `s.id, s.host_id, s.agent, s.agent_session_id, s.project, s.cwd, s.title,
+      s.first_user, s.started_at, s.ended_at, s.last_activity, s.ended, s.raw_evicted, s.evicted_before,
+      m.title AS summary_title, m.outcome`) as unknown as Array<PreviewRow & { summary_title: string | null; outcome: SessionOutcome | null }>;
+    return rows.map((row) => sessionPreview(row, row.summary_title, row.outcome));
   }
 
   /** Quiet sessions that still have to be finalized (docs, summary). */
@@ -508,12 +526,19 @@ export class RawStore {
   }
 
   saveSummary(row: SummaryRow, searchText: string): void {
-    this.prepare(`INSERT INTO summaries (session_id, title, did, outcome, problems, key_commands, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+    const previous = this.prepare("SELECT fts_rowid FROM summaries WHERE session_id = ?").get(row.session_id);
+    if (previous) {
+      const id = previous.fts_rowid;
+      if (typeof id !== "number" || this.prepare("DELETE FROM summaries_fts WHERE rowid = ? AND session_id = ?").run(id, row.session_id).changes === 0) {
+        // A downgraded writer may have replaced a document without updating its mapping.
+        this.prepare("DELETE FROM summaries_fts WHERE session_id = ?").run(row.session_id);
+      }
+    }
+    const doc = this.prepare("INSERT INTO summaries_fts (session_id, text) VALUES (?, ?)").run(row.session_id, searchText);
+    this.prepare(`INSERT INTO summaries (session_id, title, did, outcome, problems, key_commands, created_at, fts_rowid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (session_id) DO UPDATE SET title = excluded.title, did = excluded.did, outcome = excluded.outcome,
-        problems = excluded.problems, key_commands = excluded.key_commands, created_at = excluded.created_at`)
-      .run(row.session_id, row.title, row.did, row.outcome, row.problems, row.key_commands, row.created_at);
-    this.prepare("DELETE FROM summaries_fts WHERE session_id = ?").run(row.session_id);
-    this.prepare("INSERT INTO summaries_fts (session_id, text) VALUES (?, ?)").run(row.session_id, searchText);
+        problems = excluded.problems, key_commands = excluded.key_commands, created_at = excluded.created_at, fts_rowid = excluded.fts_rowid`)
+      .run(row.session_id, row.title, row.did, row.outcome, row.problems, row.key_commands, row.created_at, doc.lastInsertRowid);
   }
 
   // ---- writes and documents
@@ -649,30 +674,61 @@ export class RawStore {
   }
 
   toSummary(row: SessionRow, documentsDir: (relPath: string) => string, hostId?: string): SessionSummary {
-    const summary = this.getSummary(row.id);
-    const result: SessionSummary = {
-      id: row.id,
-      hostId: row.host_id,
-      agent: row.agent,
-      agentSessionId: row.agent_session_id,
-      project: row.project ?? row.cwd ?? undefined,
-      cwd: row.cwd ?? undefined,
-      title: summary?.title || row.title || row.first_user || row.agent_session_id,
-      startedAt: row.started_at ?? row.last_activity,
-      endedAt: row.ended_at ?? row.last_activity,
-      ended: row.ended === 1,
-      rawEvicted: row.raw_evicted === 1,
-      evictedBefore: row.evicted_before === 1,
-      documents: this.documentsOf(row.id, hostId).map((document) => ({ id: document.id, name: document.name, path: documentsDir(document.rel_path), size: document.size })),
-    };
-    if (summary) {
-      result.did = parseList(summary.did);
-      result.outcome = summary.outcome;
-      result.problems = parseList(summary.problems);
-      result.keyCommands = parseList(summary.key_commands);
-    }
-    return result;
+    return this.toSummaries([row], documentsDir, hostId)[0]!;
   }
+
+  /** The full API still needs summary arrays and host-scoped documents. Batch each separately
+   * so a many-document session never duplicates a large summary in the result set. */
+  toSummaries(rows: SessionRow[], documentsDir: (relPath: string) => string, hostId?: string): SessionSummary[] {
+    if (!rows.length) return [];
+    const ids = JSON.stringify(rows.map((row) => row.id));
+    const summaries = this.prepare("SELECT * FROM summaries WHERE session_id IN (SELECT value FROM json_each(?))")
+      .all(ids) as unknown as SummaryRow[];
+    const byId = new Map(summaries.map((row) => [row.session_id, row]));
+    const results = rows.map((row) => {
+      const summary = byId.get(row.id);
+      const result = sessionPreview(row, summary?.title, summary?.outcome);
+      if (summary) {
+        result.did = parseList(summary.did);
+        result.problems = parseList(summary.problems);
+        result.keyCommands = parseList(summary.key_commands);
+      }
+      return result;
+    });
+    const bySession = new Map(results.map((session) => [session.id, session.documents]));
+    const { clauses, params } = documentFilters({ hostId });
+    clauses.unshift("d.session_id IN (SELECT value FROM json_each(?))");
+    const docs = this.prepare(`SELECT d.id, d.name, d.session_id, d.rel_path, d.size FROM ${DOCUMENT_SESSIONS}
+      WHERE ${clauses.join(" AND ")} ORDER BY d.session_id, d.name`).all(ids, ...params);
+    for (const doc of docs) {
+      bySession.get(String(doc.session_id))!.push({
+        id: String(doc.id), name: String(doc.name), path: documentsDir(String(doc.rel_path)), size: Number(doc.size),
+      });
+    }
+    return results;
+  }
+}
+
+type PreviewRow = Pick<SessionRow, "id" | "host_id" | "agent" | "agent_session_id" | "project" | "cwd" | "title"
+  | "first_user" | "started_at" | "ended_at" | "last_activity" | "ended" | "raw_evicted" | "evicted_before">;
+
+function sessionPreview(row: PreviewRow, title?: string | null, outcome?: SessionOutcome | null): SessionSummary {
+  return {
+    id: row.id,
+    hostId: row.host_id,
+    agent: row.agent,
+    agentSessionId: row.agent_session_id,
+    project: row.project ?? row.cwd ?? undefined,
+    cwd: row.cwd ?? undefined,
+    title: title || row.title || row.first_user || row.agent_session_id,
+    startedAt: row.started_at ?? row.last_activity,
+    endedAt: row.ended_at ?? row.last_activity,
+    ended: row.ended === 1,
+    rawEvicted: row.raw_evicted === 1,
+    evictedBefore: row.evicted_before === 1,
+    ...(outcome ? { outcome } : {}),
+    documents: [],
+  };
 }
 
 function addSessionFilter(where: string[], args: (string | number)[], filter: SessionFilter, column: string): void {

@@ -34,6 +34,7 @@ type DaemonClientConnectionOptions = {
   onLastAuthenticatedClientDisconnected: () => void
   onControlRequest: (socket: Socket, clientId: string, request: DaemonRequestFrame) => void
   onStreamDrain: (clientId: string) => void
+  onStreamReplaced: (clientId: string) => void
   onClientDisconnected: (clientId: string) => void
 }
 
@@ -212,8 +213,15 @@ export class DaemonClientConnections {
     // The stream is write-only from here; drop anything the client sends.
     socket.on('data', () => {})
     client.streamSocket = socket
-    socket.on('drain', () => this.options.onStreamDrain(client.clientId))
+    if (previous) this.options.onStreamReplaced(client.clientId)
+    const drain = (): void => {
+      if (this.clients.get(client.clientId) === client && client.streamSocket === socket) {
+        this.options.onStreamDrain(client.clientId)
+      }
+    }
+    socket.on('drain', drain)
     const cleanup = (): void => {
+      socket.removeListener('drain', drain)
       socket.removeListener('close', cleanup)
       socket.removeListener('error', cleanup)
       if (this.clients.get(client.clientId) !== client || client.streamSocket !== socket) {

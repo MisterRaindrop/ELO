@@ -162,12 +162,13 @@ function createFakeWebContents() {
     once(event, listener) {
       emitter.once(event, listener);
     },
+    removeListener(event, listener) { emitter.removeListener(event, listener); },
     destroy() {
       destroyed = true;
       emitter.emit("destroyed");
     },
   };
-  return { webContents, postMessage, send };
+  return { webContents, postMessage, send, emitter };
 }
 
 function createFakeMessageChannel() {
@@ -499,6 +500,34 @@ describe("CoreBridge settings persistence, IPC, lazy startup, and MessageChannel
 
     detach(); // idempotent
     await bridge.shutdown();
+  });
+
+  it("targets just one attached port and invalidates closed, failed and replaced ports", async () => {
+    let channel = createFakeMessageChannel();
+    const a = createFakeWebContents();
+    const b = createFakeWebContents();
+    const bridge = new CoreBridge({ dataDirectory: createTempDir(), createMessageChannel: () => channel.pair });
+    const send = () => bridge.trySendPort(a.webContents, "terminal:data", "private");
+    expect(send()).toBe(false);
+    bridge.attachWindow(a.webContents);
+    const other = channel = createFakeMessageChannel();
+    bridge.attachWindow(b.webContents);
+    expect(send()).toBe(true);
+    expect(other.posted).toEqual([]);
+    channel = createFakeMessageChannel();
+    bridge.attachWindow(a.webContents);
+    expect(a.emitter.listenerCount("destroyed")).toBe(1);
+    channel.emitter.emit("close");
+    expect(send()).toBe(false);
+    channel = createFakeMessageChannel();
+    bridge.attachWindow(a.webContents);
+    vi.mocked(channel.port1.postMessage).mockImplementationOnce(() => { throw new Error("broken"); });
+    expect(send()).toBe(false);
+    expect(send()).toBe(false);
+    expect(channel.port1.postMessage).toHaveBeenCalledOnce();
+    expect(channel.emitter.listenerCount("close")).toBe(0);
+    await bridge.shutdown();
+    expect(a.emitter.listenerCount("destroyed")).toBe(0);
   });
 
   it("advertises a receive-only port when there is no handler and stays quiet while dormant on legacy Node", async () => {

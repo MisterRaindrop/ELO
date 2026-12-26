@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentRuntimeEvent } from "../../shared/execution-contracts";
 import { CoreDatabase } from "../core/database";
 import { ExecutionStore } from "./ExecutionStore";
@@ -14,10 +14,71 @@ function fixture() {
   const append = (event: Partial<AgentRuntimeEvent> = {}) => store.appendRuntimeEvent({
     executionId: execution.id, source: "codex", type: "tool_started", ...event,
   });
-  return { store, execution, append, activities: () => store.get(execution.id)!.activities! };
+  return { core, store, execution, append, activities: () => store.get(execution.id)!.activities! };
 }
 
 describe("structured runtime activities", () => {
+  it("commits 100 stream events as one projection, with no state notification", () => {
+    const t = fixture();
+    const changed = vi.fn(), state = vi.fn(), business = vi.fn();
+    t.store.onChange(business, { businessOnly: true });
+    t.store.onChange(changed);
+    t.store.onStateChange(state);
+    const prepare = vi.spyOn(t.core.db, "prepare");
+    vi.useFakeTimers();
+    try {
+      for (let i = 0; i < 100; i++) t.store.queueRuntimeEvent({
+        id: "e" + i, executionId: t.execution.id, source: "codex", type: "reasoning", detail: String(i), data: { callId: "thought" },
+      });
+      expect(changed).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(50);
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(state).not.toHaveBeenCalled();
+      expect(business).not.toHaveBeenCalled();
+      expect(prepare).toHaveBeenCalledTimes(3);
+      expect(t.activities()).toMatchObject([{ detail: "99", seq: 1 }]);
+      expect(t.store.runtimeEvents(t.execution.id)).toHaveLength(100);
+      t.store.transition(t.execution.id, "running");
+      expect(state).toHaveBeenCalledTimes(1);
+      expect(business).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["approval_requested", "error", "turn_completed"] as const)("flushes progress before %s and rolls back failed projections", (type) => {
+    const t = fixture();
+    const changed = vi.fn();
+    t.store.onChange(changed);
+    const event = { executionId: t.execution.id, source: "codex", type: "message", id: "m" } as const;
+    t.store.queueRuntimeEvent(event);
+    t.store.queueRuntimeEvent(event);
+    t.core.db.exec("CREATE TRIGGER fail BEFORE UPDATE OF activity_json ON executions BEGIN SELECT RAISE(ABORT, 'projection failure'); END");
+    expect(() => t.store.queueRuntimeEvent({ ...event, id: "end", type })).toThrow("projection failure");
+    expect(t.core.db.prepare("SELECT id FROM agent_runtime_events").all()).toHaveLength(0);
+    expect(changed).not.toHaveBeenCalled();
+    t.core.db.exec("DROP TRIGGER fail");
+    t.store.queueRuntimeEvent({ ...event, id: "end", type });
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(t.activities().map((a) => a.event)).toEqual(["message", type]);
+    expect(t.store.runtimeEvents(t.execution.id).map((e) => e.id)).toEqual(["m", "end"]);
+  });
+
+  it("retains pre-existing progress and suppresses notifications across an outer rollback", () => {
+    const t = fixture();
+    const changed = vi.fn();
+    t.store.onChange(changed);
+    t.store.queueRuntimeEvent({ executionId: t.execution.id, source: "codex", type: "message", detail: "keep" });
+    expect(() => t.store.transaction(() => {
+      t.store.transition(t.execution.id, "running");
+      t.store.queueRuntimeEvent({ executionId: t.execution.id, source: "codex", type: "message", detail: "rollback" });
+      expect(changed).not.toHaveBeenCalled();
+      throw new Error("outer rollback");
+    })).toThrow("outer rollback");
+    expect(changed).not.toHaveBeenCalled();
+    expect(t.store.runtimeEvents(t.execution.id).map((event) => event.detail)).toEqual(["keep"]);
+    expect(t.activities()).toMatchObject([{ detail: "keep" }]);
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
   it("projects tool fields, raw detail and output without losing runtime evidence", () => {
     const t = fixture();
     const data = { callId: "call-1", kind: "tool", status: "done", tool: "Bash", summary: "git status", rawDetail: "/bin/zsh -lc 'git status'", output: "clean", approvalId: "approval-1", approvalDecision: "approved_once" };

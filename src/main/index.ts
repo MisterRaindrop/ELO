@@ -25,7 +25,7 @@ import { waitWithSignal } from "./wait-with-signal";
 import { isConversationWorkspace } from "./bots/workspaces";
 import { app, dialog, Notification, ipcMain, powerMonitor, powerSaveBlocker, session, shell, BrowserWindow } from "electron";
 import { LanguageStore, SnapshotCoordinator, startHostPolling } from "./application";
-import { applyLaunchAtLogin, shouldOpenWindowAtStartup, shouldQuitAfterLastWindowClosed } from "./desktop-lifecycle";
+import { applyLaunchAtLogin, releaseOnRendererReset, shouldOpenWindowAtStartup, shouldQuitAfterLastWindowClosed } from "./desktop-lifecycle";
 import { isTrustedRendererUrl } from "./trusted-renderer";
 import { KeychainService, SshAskpassService } from "./hosts";
 import { UplinkHostStore } from "./ipc/uplink-ipc";
@@ -66,7 +66,7 @@ import { TaskRunEngine } from "./bots/runtime/task-run-engine";
 import { WaitEngine } from "./bots/runtime/wait-engine";
 import { WorkerDispatcher } from "./bots/runtime/worker-dispatcher";
 import { BotMemoryStore } from "./bots/BotMemory";
-import { BotItemStore } from "./bots/BotItemStore";
+import { BotItemStore, coreItemContext } from "./bots/BotItemStore";
 import { BotItemsService } from "./bots/bot-items-service";
 import { BotItemPullRequests } from "./bots/bot-item-pull-requests";
 import { BotItemSnoozeClock } from "./bots/bot-item-snooze-clock";
@@ -128,6 +128,7 @@ import { PluginModelCatalogService } from "./plugins/plugin-model-catalog";
 import { pluginModelProviderInfo } from "../shared/plugins/plugin-model-settings";
 import { RuntimeBotRepository, type BotSupervisor, type TaskBrief } from "./executions/BotSupervisor";
 import type { AppSnapshot, HostRecord, SessionRecord, TaskRecord } from "../shared/contracts";
+import { localPerformance } from "./health/local-performance";
 import { ThreadpoolWatchdog } from "./health/threadpool-watchdog";
 import { ExecutionStore } from "./executions/ExecutionStore";
 import { AgentBackendRegistry, findExecutable, type AgentRunInput } from "./agents/agent-backend";
@@ -410,7 +411,9 @@ app.whenReady().then(async () => {
       appPath: app.getAppPath(),
     },
   });
+  localPerformance.start();
   dualTrackIpc = installDualTrackIpcRouter(ipcMain, coreBridge, {
+    measure: (channel, run) => localPerformance.measureIpc(channel, run),
     isTrustedSender: (event) => trustedIpcSender(event as Electron.IpcMainInvokeEvent),
   });
   app.on("browser-window-created", (_event, win) => {
@@ -421,9 +424,14 @@ app.whenReady().then(async () => {
       const remaining = BrowserWindow.getAllWindows().filter((other) => other !== win && !other.isDestroyed());
       if (remaining.length && remaining.every((other) => browserRuntime?.helperRegistry.isHelperWindow(other))) app.quit();
     });
+    let detachTransport: (() => void) | undefined;
+    releaseOnRendererReset(win.webContents, () => {
+      detachTransport?.();
+      detachTransport = undefined;
+    });
     win.webContents.on("did-finish-load", () => {
       if (win === getMainWindow()) {
-        coreBridge?.attachWindow(win);
+        detachTransport = coreBridge?.attachWindow(win);
       }
     });
   });
@@ -1113,20 +1121,7 @@ app.whenReady().then(async () => {
   powerMonitor.on("suspend", () => threadpoolWatchdog?.suspended());
   powerMonitor.on("resume", () => threadpoolWatchdog?.resumed());
   // Bot items (事项): what each Bot does for the user; Bots write theirs through the MCP item tools.
-  const botItems = new BotItemStore(coreDatabase, {
-    botName: (botId) => botRepository.getBot(botId)?.name ?? null,
-    conversation: (conversationId) => {
-      const conversation = botRepository.getConversation(conversationId);
-      if (!conversation) return undefined;
-      const parent = conversation.parentId ? botRepository.getConversation(conversation.parentId) : undefined;
-      return { kind: conversation.parentId ? "thread" : conversation.kind, title: parent ? `${parent.name} › ${conversation.name}` : conversation.name };
-    },
-    execution: (executionId) => executionStore.get(executionId),
-    task: (taskId) => {
-      const task = coordinator.getSnapshot().tasks.find((candidate) => candidate.id === taskId);
-      return task ? { title: task.title, completed: task.completed === true || task.stage === "done" } : undefined;
-    },
-  });
+  const botItems = new BotItemStore(coreDatabase, coreItemContext(coreDatabase, () => coordinator.getSnapshot().tasks));
   // A snooze that ends writes nothing; this tells the bell and the items lists when one does.
   botItemSnoozes = new BotItemSnoozeClock(botItems);
   botItemSnoozes.start();
@@ -1430,6 +1425,7 @@ app.whenReady().then(async () => {
     // Chat progress should feel live without hammering remote hosts.
     tickMs: 1_000,
     hosts: {
+      probing: (hostId) => coordinator.pendingInitialProbes.has(hostId),
       host: (hostId) => coordinator.getSnapshot().hosts.find((candidate) => candidate.host.id === hostId)?.host,
       session: (hostId, sessionId) => coordinator.getSnapshot().hosts
         .find((candidate) => candidate.host.id === hostId)?.sessions.find((candidate) => candidate.id === sessionId),
@@ -1583,14 +1579,14 @@ app.whenReady().then(async () => {
   });
   const scheduler = botScheduler = new BotScheduler(
     scheduleStore, botRepository, botSupervisor, () => new Date(), executionStore, botCore.upkeep,
-    { switches: runtimeSwitches, waitEngine },
+    { switches: runtimeSwitches, waitEngine, probing: (id) => coordinator.pendingInitialProbes.has(id) },
   );
   let botRuntimeStarted = false;
   sleepGuard = new SleepGuard(powerSaveBlocker);
   const updateSleep = (): void => {
     sleepGuard?.update(executionStore.settings().preventSleep && !botSupervisor.pausedAll, executionStore.active());
   };
-  executionStore.onChange(updateSleep);
+  executionStore.onStateChange(updateSleep);
   const handlers = executionHandlers(executionStore, supervisor);
   Object.assign(handlers, connectorOfferHandlers(core, botRepository, connectorOfferService, botSupervisor));
   const defaultBotBrainProvider = async () => {
@@ -2057,11 +2053,7 @@ app.whenReady().then(async () => {
     decorateSnapshot: (snapshot) => ({
       ...snapshot,
       executions: executionStore.list({ limit: 100 }).map(publicExecution),
-      pendingApprovals: executionStore.active()
-        .filter((execution) => execution.state === "waiting_approval")
-        .map((execution) => executionStore.pendingApproval(execution.id))
-        .filter((approval) => approval !== undefined)
-        .map(({ paneSeq: _paneSeq, ...approval }) => approval),
+      pendingApprovals: executionStore.pendingApprovals(),
       replying: supervisor?.replying() ?? [],
       schedules: scheduleStore.list(),
       scheduleRuns: scheduleStore.runs({ limit: 100 }),
@@ -2076,7 +2068,8 @@ app.whenReady().then(async () => {
         pruneDeletedBots();
         mobileBotsForChanges?.notifyNeedsYouChanged();
       });
-      const offExecutions = executionStore.onChange((execution) => changed([execution.conversationId]));
+      // MobileBots subscribes directly and can ignore activity-only updates for Needs you.
+      const offExecutions = executionStore.onChange((execution) => emit([execution.conversationId]));
       const offSchedules = botScheduler?.onChange((conversationId) => changed([conversationId]));
       const offReplies = supervisor?.onReplyingChange((conversationId) => changed([conversationId]));
       const offItems = botItems.onChange((change) => changed(change.conversationIds));
@@ -2315,7 +2308,10 @@ app.whenReady().then(async () => {
     botCore,
     connectors,
     views,
-    { repoRules },
+    { repoRules, workspaceRevision: () => {
+      const { hosts, language } = coordinator.domainRevisions;
+      return `${hosts}:${language}`;
+    } },
   ));
   registerMobileBotCommands(commandRegistry, {
     mobileBots, botSharing, botComputers, botCore, handlers, supervisor, scheduleStore, getBotScheduler: () => botScheduler,
@@ -2619,7 +2615,7 @@ app.whenReady().then(async () => {
       return {
         hosts: coordinator.getSnapshot().hosts,
         chats, dailyChatNeeds: dailyChatNeedsOf(daily.chats),
-        botRows: mobileBots.needsYouSnapshot().rows,
+        botRows: mobileBots.needsYouRows(),
         accessRequests: connectorsService.access.requests({ waitingOnly: true }),
         localUser, language: coordinator.getSnapshot().language,
       };
@@ -2639,7 +2635,7 @@ app.whenReady().then(async () => {
   commandRegistry.set("mobile:inbox", () => activityInbox.snapshot());
   commandRegistry.set("mobile:inbox-action", (value) => activityInbox.action(value));
   const offInboxHosts = coordinator.subscribe(() => activityInbox.sourceChanged(), { businessOnly: true });
-  const offInboxChats = workspaceChats.subscribe(() => activityInbox.sourceChanged());
+  const offInboxChats = workspaceChats.subscribeActivity(() => activityInbox.sourceChanged());
   const phoneActivity = createMobileTerminalActivity(() => coordinator.getSnapshot(), activityInbox);
   disposeActivityInbox = () => {
     offInboxHosts(); offInboxChats(); phoneActivity.dispose();
@@ -2795,6 +2791,7 @@ app.whenReady().then(async () => {
   commandRegistry.set("mobile:pr-watch-remove", mobilePrFlywheel.removeWatch);
   commandRegistry.set("mobile:pr-distill", mobilePrFlywheel.distillPr);
   const ipc = registerIpcHandlers({
+    trySendPort: (contents, channel, payload) => coreBridge?.trySendPort(contents, channel, payload) ?? false,
     getMainWindow,
     runtimeProfile: runtimeProfile.userDataDirectoryName,
     uplink,
@@ -2997,6 +2994,10 @@ app.whenReady().then(async () => {
   mobile = createMobileRuntime({
     uplinkRouteResolver: uplink.resolveRoute,
     uplinkHostIdFor: (hostId) => uplink.store.getCachedUplinkHostId(hostId),
+    workspaceSourceVersion: () => JSON.stringify([
+      coordinator.domainRevisions,
+      coordinator.getSnapshot().hosts.map(({ host }) => uplink.store.getCachedUplinkHostId(host.id)),
+    ]),
     dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalActivity: phoneActivity.terminalActivity,
     keychain, localCliHost, hostStore, askpass, mobileNotifications, getSnapshot: () => coordinator.getSnapshot(),
     localUser, mobileVoiceLibrary, voiceService, fileTransfers, checkpoints,
@@ -3084,7 +3085,7 @@ app.whenReady().then(async () => {
     const { summary } = planBatchMigration(sessions);
     runtimeLogger.info("migration", "legacy_tmux_audit", summary);
   }
-  void coordinator.initialize().then((snapshot) => {
+  void coordinator.initialize((host) => isLocalHost(host, localUser)).then((snapshot) => {
     recordTestRuntime("snapshot-ready");
     if (quitting || resourcesDisposed) return;
     if (testRoot) return;
@@ -3099,15 +3100,20 @@ app.whenReady().then(async () => {
     void supervisor?.moveTempWorkspaces(tempWorkspaceMigrationRoots(app.getPath("documents"), runtimeProfile))
       .then(({ moved, kept }) => { if (moved.length || kept.length) console.info("临时工作区迁移", { moved, kept }); })
       .catch((error) => console.error("临时工作区迁移失败", error));
-    // Hosts and sessions are known now; resume executions left by the last run (B-7).
+    // Local sessions are ready. Remote recovery waits only for its own probe.
     botSupervisor.start();
     void runtimeLoop.start().catch((error) => console.error("Bot 运行时循环启动失败", error));
     botRuntimeStarted = true;
-    void autopilotRuntime?.start().catch((error) => console.error("Autopilot Core 启动失败", error));
+    void autopilotRuntime?.start(coordinator.pendingInitialProbes).catch((error) => console.error("Autopilot Core 启动失败", error));
     void desktopControlServer?.start().catch((error) => console.error("ELO DesktopControlServer 启动失败", error));
     // Structured chats a quit, crash or update cut mid-turn: continued once, or offered (重启后继续工作).
-    void structuredChats?.resumeAfterRestart().catch((error) => console.error("结构化聊天恢复失败", error));
+    void structuredChats?.resumeAfterRestart((id) => coordinator.pendingInitialProbes.get(id)).catch((error) => console.error("结构化聊天恢复失败", error));
     if (!botSupervisor.pausedAll) scheduler.start();
+    for (const [hostId, ready] of coordinator.pendingInitialProbes) {
+      void ready.then(() => {
+        if (!quitting && !resourcesDisposed) scheduler.hostReady(hostId);
+      }).catch((error) => console.error("主机探测后恢复调度失败", hostId, error));
+    }
     void connectors?.start().catch((error) => console.error("Bot 连接器启动失败", error));
     scheduleRepoRulePoll();
     botViews?.start();
@@ -3215,6 +3221,8 @@ function disposeApplicationResources(options?: { keepUpdater?: boolean }): void 
   disposeSecretRequestIpc?.();
   secretRequests?.dispose();
   disposePluginIpc?.();
+  localPerformance.stop();
+  threadpoolWatchdog?.stop();
   dualTrackIpc?.dispose();
   dualTrackIpc = undefined;
   pluginFrames?.dispose();

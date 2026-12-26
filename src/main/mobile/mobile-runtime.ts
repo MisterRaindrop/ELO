@@ -74,7 +74,7 @@ export class MobileRuntime {
   private pairingWindow?: BrowserWindow;
   private pairingExpires?: ReturnType<typeof setTimeout>;
   private currentLanguage: Language;
-  constructor(private options: Pick<MobileServerOptions, "snapshot" | "resolveProject" | "commands" | "terminal" | "terminalActivity" | "files" | "terminalDiscussion" | "terminalDiscussionOnce" | "voiceLibrary" | "previews" | "notifications" | "simulators" | "checkpoints" | "subscribeEvents"> & {
+  constructor(private options: Pick<MobileServerOptions, "snapshot" | "workspaceSourceVersion" | "resolveProject" | "commands" | "terminal" | "terminalActivity" | "files" | "terminalDiscussion" | "terminalDiscussionOnce" | "voiceLibrary" | "previews" | "notifications" | "simulators" | "checkpoints" | "subscribeEvents"> & {
     dataDirectory: string; secrets?: MobileSecretStore; tailscaleAddress?: () => string | undefined; lanAddress?: () => string | undefined; port?: number; language?: Language;
   }) {
     this.secrets = options.secrets ?? memoryMobileSecrets();
@@ -416,7 +416,14 @@ export class MobileRuntime {
         }
         throw error;
       }
-      const stopping = this.halt(false);
+      // The secret binding covers the origin, but the WebSocket path matters
+      // for connection reuse. Never switch paths or rotate a secret in place.
+      const sameTransport = relay.enabled
+        ? this.relayTransport && unchanged && relay.url === this.relayConfig?.url && next === this.relaySecret
+        : !this.relayTransport;
+      const keepRunning = this.server && sameTransport
+        && this.address() === this.activeTailscaleAddress && this.localAddress() === this.activeLanAddress;
+      const stopping = keepRunning ? undefined : this.halt(false);
       this.relayConfig = relay;
       this.relaySecret = next;
       this.relayError = undefined;
@@ -447,14 +454,16 @@ export class MobileRuntime {
   }
   onNetworkChanged(): void {
     if (this.stopped || !this.enabled) return;
-    this.relayTransport?.wake();
     if (!this.server) {
       this.retryEnabledConnection();
       return;
     }
     const nextTailscale = this.address();
     const nextLan = this.localAddress();
-    if (nextTailscale === this.activeTailscaleAddress && nextLan === this.activeLanAddress) return;
+    if (nextTailscale === this.activeTailscaleAddress && nextLan === this.activeLanAddress) {
+      this.relayTransport?.wake(false);
+      return;
+    }
     if (!nextTailscale && !this.relayConfig?.enabled) return;
     void this.mutate(async () => {
       if (this.stopped || !this.enabled || !this.server) return;

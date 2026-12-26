@@ -171,6 +171,13 @@ describe("Codex brain calls", () => {
       writeFileSync(join(root, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6-sol", display_name: "GPT-6-Sol" }] }));
       process.env.CODEX_HOME = root;
       expect(await configuredModelLabel()).toBe("GPT-6 Sol");
+      expect(await configuredModelLabel()).toBe("GPT-6 Sol");
+      writeFileSync(join(root, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6-sol", display_name: "Updated" }] }));
+      expect(await configuredModelLabel()).toBe("Updated");
+      writeFileSync(join(root, "config.toml"), 'model = "custom"\n');
+      expect(await configuredModelLabel()).toBe("custom");
+      rmSync(join(root, "models_cache.json"));
+      expect(await configuredModelLabel()).toBe("Codex");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

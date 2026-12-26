@@ -11,8 +11,7 @@ import type {
   SurfaceSearchReplaceResult,
 } from "../../shared/surface-workbench";
 import type { RemoteCommandRunner } from "../providers/ccmux/ssh-runner";
-
-const MAX_BYTES = 4 * 1024 * 1024;
+import { MAX_REPLACE_BYTES, ReplaceWorker } from "./replace-worker";
 
 function validatedGlobs(globs: string[] = []): string[] {
   return globs.map((glob) => {
@@ -106,9 +105,7 @@ export class CodeSearchService {
     if (!request.query) return result;
     validatedGlobs(request.includeGlobs);
     validatedGlobs(request.excludeGlobs);
-    const pattern = request.regex ? request.query : request.query.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-    const word = "[\\p{L}\\p{M}\\p{N}\\p{Pc}]";
-    const re = new RegExp(request.wholeWord ? `(?<!${word})(?:${pattern})(?!${word})` : pattern, request.caseSensitive ? "gu" : "giu");
+    const worker = new ReplaceWorker(request);
     const candidates = request.targetFiles ?? (await this.search(host, request, true)).groups;
     const files = new Map<string, Set<number> | undefined>();
     for (const target of candidates) {
@@ -124,43 +121,38 @@ export class CodeSearchService {
         result.errors.push({ path: target.path, error: err instanceof Error ? err.message : String(err) });
       }
     }
-    for (const [path, selected] of files) {
-      try {
-        const command = ["sh", "-c", REPLACE_FILE_SCRIPT, "moshi-replace", root, path];
-        const read = await this.runner.run(host, [...command, "read"], { timeoutMs: 15_000 });
-        if (read.exitCode !== 0) throw new Error(read.stderr.trim() || "Unable to read file");
-        if (read.stdout.trim() === "SKIP") continue;
-        if (!read.stdout.startsWith("DATA\n")) throw new Error("Expected a regular file inside the workspace");
-        const bytes = Buffer.from(read.stdout.slice(5), "base64");
-        if (bytes.length > MAX_BYTES || bytes.includes(0) || !isUtf8(bytes)) continue;
-        const content = bytes.toString("utf8");
-        // Keep the original line endings, including the absence of a final newline.
-        const parts = content.split(/(\r\n|\n)/u);
-        let count = 0;
-        for (let i = 0; i < parts.length; i += 2) {
-          if (selected && !selected.has(i / 2 + 1)) continue;
-          if (i === parts.length - 1 && !parts[i] && i > 0) break;
-          const line = parts[i];
-          const replaced = request.regex ? line.replace(re, request.replacement) : line.replace(re, () => request.replacement);
-          if (replaced === line) continue;
-          for (const _match of line.matchAll(re)) count++;
-          parts[i] = replaced;
+    try {
+      await worker.validate();
+      for (const [path, selected] of files) {
+        try {
+          const command = ["sh", "-c", REPLACE_FILE_SCRIPT, "moshi-replace", root, path];
+          const read = await this.runner.run(host, [...command, "read"], { timeoutMs: 15_000 });
+          if (read.exitCode !== 0) throw new Error(read.stderr.trim() || "Unable to read file");
+          if (read.stdout.trim() === "SKIP") continue;
+          if (!read.stdout.startsWith("DATA\n")) throw new Error("Expected a regular file inside the workspace");
+          const bytes = Buffer.from(read.stdout.slice(5), "base64");
+          if (bytes.length > MAX_REPLACE_BYTES || bytes.includes(0) || !isUtf8(bytes)) continue;
+          const { count, base64 } = await worker.replace(bytes, selected);
+          if (!count) continue;
+          if (!request.dryRun) {
+            if (base64 === undefined) throw new Error("Replacement worker returned no output");
+            const digest = createHash("sha256").update(bytes).digest("hex");
+            const write = await this.runner.run(host, [...command, "write", digest], {
+              stdin: base64, timeoutMs: 20_000,
+            });
+            if (write.stdout.trim() === "CONFLICT") throw new Error("File changed during replacement");
+            if (write.exitCode !== 0 || write.stdout.trim() !== "OK") throw new Error(write.stderr.trim() || "Unable to replace file");
+          }
+          result.changedPaths.push(path);
+          result.filesChanged++;
+          result.replacements += count;
+        } catch (err) {
+          result.errors.push({ path, error: err instanceof Error ? err.message : String(err) });
+          if (worker.stopped) break;
         }
-        if (!count) continue;
-        if (!request.dryRun) {
-          const digest = createHash("sha256").update(bytes).digest("hex");
-          const write = await this.runner.run(host, [...command, "write", digest], {
-            stdin: Buffer.from(parts.join("")).toString("base64"), timeoutMs: 20_000,
-          });
-          if (write.stdout.trim() === "CONFLICT") throw new Error("File changed during replacement");
-          if (write.exitCode !== 0 || write.stdout.trim() !== "OK") throw new Error(write.stderr.trim() || "Unable to replace file");
-        }
-        result.changedPaths.push(path);
-        result.filesChanged++;
-        result.replacements += count;
-      } catch (err) {
-        result.errors.push({ path, error: err instanceof Error ? err.message : String(err) });
       }
+    } finally {
+      worker.close();
     }
     return result;
   }

@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -14,6 +15,90 @@ afterEach(async () => {
 });
 
 describe("StructuredChatLedger", () => {
+  it("migrates legacy inline images atomically and keeps content shared across queues", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sc-migration-"));
+    dirs.push(dir);
+    const file = join(dir, "ledger.sqlite");
+    const legacy = new DatabaseSync(file);
+    legacy.exec(`
+      PRAGMA user_version = 2;
+      CREATE TABLE chat_state (chat_id TEXT PRIMARY KEY, model TEXT, effort TEXT, permission TEXT,
+        last_context_usage_json TEXT, stop_reason TEXT, queue_paused INTEGER, queue_pause_reason TEXT,
+        relay_placement_json TEXT, last_acked_seq INTEGER, deleted_at TEXT, updated_at TEXT);
+      CREATE TABLE chat_queue_items (chat_id TEXT, id TEXT, position INTEGER, text TEXT, images_json TEXT DEFAULT '[]',
+        target_json TEXT, created_at TEXT, PRIMARY KEY(chat_id, id));
+      INSERT INTO chat_state(chat_id, queue_paused, queue_pause_reason) VALUES ('a', 1, 'paused');
+    `);
+    const image = { name: "one", mimeType: "image/png", data: "AA==" };
+    const other = { ...image, name: "two", mimeType: "image/jpeg" };
+    const insert = legacy.prepare("INSERT INTO chat_queue_items VALUES(?, 'q', 0, 'text', ?, NULL, 'now')");
+    insert.run("a", JSON.stringify([image, other]));
+    insert.run("b", "broken");
+    legacy.close();
+    expect(() => new StructuredChatLedger(file)).toThrow("迁移");
+    const repair = new DatabaseSync(file);
+    expect(repair.prepare("PRAGMA user_version").get()?.user_version).toBe(2);
+    expect(repair.prepare("SELECT images_json FROM chat_queue_items WHERE chat_id = 'a'").get()?.images_json)
+      .toBe(JSON.stringify([image, other]));
+    repair.prepare("UPDATE chat_queue_items SET images_json = ? WHERE chat_id = 'b'").run(JSON.stringify([other]));
+    repair.close();
+
+    const ledger = new StructuredChatLedger(file);
+    try {
+      expect(ledger.loadQueue("a")).toMatchObject({ paused: true, pauseReason: "paused", items: [{ images: [image, other] }] });
+      const count = () => ledger.db.prepare("SELECT count(*) AS n FROM chat_attachments").get()?.n;
+      expect(count()).toBe(1);
+      ledger.markDeleted("a");
+      expect(ledger.loadQueue("b").items[0].images).toEqual([other]);
+      expect(count()).toBe(1);
+      ledger.removeItem("b", "q");
+      expect(count()).toBe(0);
+      expect(ledger.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("inserts exactly 50 messages for 50 appends and moves or merges references without rewriting images", () => {
+    const ledger = new StructuredChatLedger(":memory:");
+    try {
+      ledger.db.exec(`
+        CREATE TEMP TABLE writes(kind TEXT);
+        CREATE TEMP TRIGGER appended AFTER INSERT ON chat_queue_items BEGIN INSERT INTO writes VALUES ('insert'); END;
+        CREATE TEMP TRIGGER touched AFTER UPDATE ON chat_queue_items BEGIN INSERT INTO writes VALUES ('update'); END;
+        CREATE TEMP TRIGGER removed AFTER DELETE ON chat_queue_items BEGIN INSERT INTO writes VALUES ('delete'); END;
+        CREATE TEMP TRIGGER saved AFTER INSERT ON chat_attachments BEGIN INSERT INTO writes VALUES ('image'); END;
+      `);
+      const data = Buffer.alloc(256 * 1024, 1).toString("base64");
+      const images = Array.from({ length: 50 }, (_, index) => ({ data, name: String(index), mimeType: "image/png" }));
+      images.forEach((image) => ledger.enqueueItem("a", { id: image.name, text: "text", createdAt: "now", images: [image] }));
+      ledger.updateItemText("a", "0", "edited");
+      ledger.moveItem("a", "49", 1);
+      ledger.updateQueueState("a", true, "paused");
+      expect(ledger.db.prepare("SELECT kind, count(*) n FROM writes GROUP BY kind ORDER BY kind").all()).toEqual([
+        { kind: "image", n: 1 }, { kind: "insert", n: 50 }, { kind: "update", n: 2 },
+      ]);
+      const order = images.map((image) => image.name);
+      order.splice(1, 0, order.pop()!);
+      for (let i = 0; i < 32; i += 1) {
+        const last = order.pop()!;
+        ledger.moveItem("a", last, 1);
+        order.splice(1, 0, last);
+      }
+      const result = ledger.loadQueue("a");
+      expect(result.items.map((item) => item.id)).toEqual(order);
+      expect(result.items[0].text).toBe("edited");
+      const combined = { id: "combined", text: "new", createdAt: "now", images: result.items.slice(0, 2).flatMap((item) => item.images) };
+      ledger.combineItems("a", combined);
+      expect(ledger.loadQueue("a")).toMatchObject({ items: [combined], paused: false });
+      expect(ledger.db.prepare("SELECT count(*) n FROM writes WHERE kind = 'image'").get()?.n).toBe(1);
+      ledger.markDeleted("a");
+      expect(ledger.db.prepare("SELECT count(*) n FROM chat_attachments").get()?.n).toBe(0);
+    } finally {
+      ledger.close();
+    }
+  });
+
   it("tracks ordered segments, durable submissions, persistent queues, state, and tombstones across restarts", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sc-ledger-"));
     dirs.push(dir);
@@ -47,20 +132,16 @@ describe("StructuredChatLedger", () => {
       handoffPending: true,
     });
 
-    ledger1.saveQueue(
-      "chat-1",
-      [
-        {
-          id: "q-1",
-          text: "Then switch to Codex",
-          images: [],
-          createdAt: "2026-12-22T10:01:02.000Z",
-          target: { agent: "codex", model: "gpt-5.4", effort: "high" },
-        },
-      ],
-      true,
-      "interrupted",
-    );
+    ledger1.transaction(() => {
+      ledger1.enqueueItem("chat-1", {
+        id: "q-1",
+        text: "Then switch to Codex",
+        images: [],
+        createdAt: "2026-12-22T10:01:02.000Z",
+        target: { agent: "codex", model: "gpt-5.4", effort: "high" },
+      });
+      ledger1.updateQueueState("chat-1", true, "interrupted");
+    });
     ledger1.upsertState("chat-1", {
       model: "gemini-3-pro",
       effort: "high",

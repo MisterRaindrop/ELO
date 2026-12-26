@@ -5,6 +5,8 @@
 // item mail): Moshi notes it in the item's conversation and has the Bot reply there.
 import type { BotConversationRecord, BotRecord, MessageAttachment } from "../../shared/bot-contracts";
 import {
+  BOT_ITEM_DEFAULT_STALE_DAYS,
+  botItemActivityAt,
   botItemChannels,
   boardCompletionCopy,
   botItemStatusName,
@@ -19,7 +21,7 @@ import {
 } from "../../shared/bot-items";
 import type { Language, SessionRecord } from "../../shared/contracts";
 import type { ApprovalRecord, ExecutionRecord } from "../../shared/execution-contracts";
-import { buildNeedsYou, type NeedsYouRow } from "../../shared/needs-you";
+import { buildNeedsYou, type NeedsYouRow, type NeedsYouSources } from "../../shared/needs-you";
 import { parseAttachments, type BotRepository } from "./BotRepository";
 import type { BotItemOwnerActor, BotItemStore } from "./BotItemStore";
 import type { BotItemPullRequests } from "./bot-item-pull-requests";
@@ -194,23 +196,37 @@ export class BotItemsService {
   }
 
   /** Everything waiting on the user from Bots; `sessions` adds terminal sessions waiting for an answer (the phone's list). */
-  needsYou(sessions?: readonly SessionRecord[], language = this.options.getLanguage?.() ?? "zh-CN"): NeedsYouRow[] {
-    const executions = this.options.executions.active();
+  needsYou(
+    sessions?: readonly SessionRecord[],
+    language = this.options.getLanguage?.() ?? "zh-CN",
+    known?: Pick<NeedsYouSources, "bots" | "executions" | "approvals"> & { expiresAt: number },
+  ): NeedsYouRow[] {
+    const executions = known?.executions ?? this.options.executions.active();
     const waitingIds = executions.filter((execution) => execution.state === "waiting_approval").map((execution) => execution.id);
-    const { bots, approvals } = this.options.bots.needsYouSources?.(waitingIds) ?? {
+    const { bots, approvals } = known ?? this.options.bots.needsYouSources?.(waitingIds) ?? {
       bots: this.options.bots.snapshot().bots,
       approvals: waitingIds.flatMap((id) => this.options.executions.pendingApproval(id) ?? []),
     };
     const liveBots = new Set(bots.map((bot) => bot.id));
+    const items = this.options.store.openItems().filter((item) => !item.chat.gone && liveBots.has(item.owner.botId));
+    const now = this.options.now?.() ?? Date.now();
+    // Staleness and snooze expiry need no database write. Never cache
+    // a version past the next time-driven transition.
+    if (known) for (const item of items) {
+      if (item.status !== "needs_you") continue;
+      const expires = item.snoozedUntil !== null && item.snoozedUntil > now ? item.snoozedUntil
+        : botItemActivityAt(item, now) + BOT_ITEM_DEFAULT_STALE_DAYS * 86_400_000;
+      if (expires > now) known.expiresAt = Math.min(known.expiresAt, expires);
+    }
     const rows = buildNeedsYou({
       language,
       executions,
       approvals,
       bots,
       // A deleted Bot's items, or those of a deleted chat, have nowhere to be answered.
-      items: this.options.store.openItems().filter((item) => !item.chat.gone && liveBots.has(item.owner.botId)),
+      items,
       ...(sessions ? { sessions } : {}),
-      now: this.options.now?.() ?? Date.now(),
+      now,
     });
     // Board confirmations are desktop actions. Phone Needs you keeps its existing answer contract.
     if (!sessions) for (const prompt of this.options.store.boardCompletions()) {

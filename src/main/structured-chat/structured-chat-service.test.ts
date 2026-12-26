@@ -105,6 +105,39 @@ function applied(patches: StructuredChatPatch[], chatId: string): ChatEvent[] {
 }
 
 describe("structured chats", () => {
+  it("publishes every timeline patch but wakes inbox subscribers only for business changes", async () => {
+    const { chats, connections, patches } = await service();
+    const { chat } = await chats.create({ hostId: "mac", agent: "codex", prompt: "hello" });
+    const sink = connections[0].sink;
+    const activity = vi.fn();
+    const off = chats.subscribeActivity(activity);
+    const start = patches.length;
+    for (let i = 0; i < 100; i += 1) {
+      sink.timeline.upsert({ id: "reply", kind: "assistant", text: String(i) });
+      sink.changed();
+      await chats.snapshot({ chatId: chat.id });
+    }
+    expect(patches.length - start).toBe(100);
+    expect(activity).not.toHaveBeenCalled();
+    sink.prompts.add({
+      prompt: { id: "approval", kind: "permission", title: "Continue?", options: [{ id: "allow", label: "Allow" }] },
+      answer: () => sink.prompts.remove("approval"),
+    });
+    expect(activity).toHaveBeenLastCalledWith({ chatId: chat.id, type: "approval-required" });
+    await chats.answer({ chatId: chat.id, promptId: "approval", optionIds: ["allow"] });
+    expect(activity).toHaveBeenLastCalledWith({ chatId: chat.id, type: "activity-changed" });
+    sink.session("session-123");
+    await chats.snapshot({ chatId: chat.id });
+    expect(activity).toHaveBeenLastCalledWith({ chatId: chat.id, type: "metadata-changed" });
+    sink.activity("idle");
+    sink.turnEnded?.({ kind: "completed" });
+    expect(activity).toHaveBeenLastCalledWith({ chatId: chat.id, type: "completed" });
+    expect(activity).toHaveBeenCalledTimes(4);
+    off();
+    await chats.closeAll();
+    expect(activity).toHaveBeenCalledTimes(4);
+  });
+
   it("defaults to 0 (disabled), protects unresumable and outstanding turns when enabled, and honors zero", async () => {
     const { chats, connections } = await service();
     expect(chats.getRuntimeSettings().idleStopMinutes).toBe(0);

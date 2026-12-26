@@ -14,20 +14,17 @@ const SESSION_HIGH_WATER_BYTES = 64 * 1024
 const SESSION_LOW_WATER_BYTES = 32 * 1024
 
 type ClientBacklog = {
-  queuedChars: Map<string, number>
-  queuedMetadataBytes: Map<string, number>
+  queued: Map<string, number>
   pendingWriteBytes: Map<string, number>
   queuedBytes: number
+  writingBytes: number
 }
 
 /** Counts held strings and socket writes together, including small writes that bypass the hold. */
 export class DaemonStreamBackpressure {
   private readonly clients = new Map<string, ClientBacklog>()
-  private readonly pausedSessions = new Set<string>()
-  // Keep-tail dropping bounds stalled consumers; pausing again would freeze the shell behind them.
-  private readonly stallReleasedSessions = new Set<string>()
+  private readonly pausedSessions = new Map<string, { clientId: string; onStall: () => void }>()
   private pressured = false
-  // Includes droppable data, so below high water this is a safe upper bound.
   private backlogBytes = 0
 
   constructor(
@@ -36,163 +33,115 @@ export class DaemonStreamBackpressure {
       paused: boolean,
       onStallTimeout?: () => void
     ) => void,
-    private readonly isDroppable: (sessionId: string) => boolean,
-    private readonly ownsSession: (clientId: string, sessionId: string) => boolean = () => true,
-    // Stall release must reconcile cached droppability for already-queued data.
-    private readonly onDroppabilityChanged: (sessionId: string) => void = () => {}
+    private readonly canPause: (clientId: string, sessionId: string) => boolean,
+    private readonly onStall: (clientId: string, sessionId: string) => void
   ) {}
 
-  setQueuedChars(clientId: string, sessionId: string, chars: number): void {
+  bytesForClient(clientId: string): number {
+    const client = this.clients.get(clientId)
+    return client ? client.queuedBytes + client.writingBytes : 0
+  }
+
+  adjustQueuedBytes(clientId: string, sessionId: string, delta: number): void {
     const client = this.getOrCreateClient(clientId)
-    const delta = 2 * (chars - (client.queuedChars.get(sessionId) ?? 0))
-    client.queuedChars.set(sessionId, chars)
-    client.queuedBytes += delta
-    this.backlogBytes += delta
+    this.adjust(client, sessionId, delta)
+    this.pruneClient(clientId, client)
     this.refresh()
   }
 
-  setQueued(
-    clientId: string,
-    queuedChars: ReadonlyMap<string, number>,
-    queuedMetadataBytes?: ReadonlyMap<string, number>
-  ): void {
-    const client = this.getOrCreateClient(clientId)
-    const previous = client.queuedBytes
-    client.queuedBytes = 0
-    client.queuedChars.clear()
-    for (const [sessionId, chars] of queuedChars) {
-      client.queuedChars.set(sessionId, chars)
-      client.queuedBytes += 2 * chars
+  clearSession(clientId: string, sessionId: string): void {
+    const client = this.clients.get(clientId)
+    if (client) {
+      this.adjust(client, sessionId, -(client.queued.get(sessionId) ?? 0))
+      this.pruneClient(clientId, client)
     }
-    client.queuedMetadataBytes.clear()
-    if (queuedMetadataBytes) {
-      for (const [sessionId, bytes] of queuedMetadataBytes) {
-        client.queuedMetadataBytes.set(sessionId, bytes)
-        client.queuedBytes += bytes
-      }
-    }
-    this.backlogBytes += client.queuedBytes - previous
-    this.pruneClient(clientId, client)
+    // Removing a reader can change which producer may pause even without queued bytes.
     this.refresh()
+  }
+
+  private adjust(client: ClientBacklog, sessionId: string, delta: number): void {
+    const bytes = (client.queued.get(sessionId) ?? 0) + delta
+    if (bytes) client.queued.set(sessionId, bytes)
+    else client.queued.delete(sessionId)
+    client.queuedBytes += delta
+    this.backlogBytes += delta
   }
 
   write(
     clientId: string,
     sessionId: string,
     socket: Pick<Socket, 'write'>,
-    line: string | Buffer,
+    line: string,
+    fromQueueBytes: number,
     onComplete?: () => void
-  ): void {
+  ): boolean {
     const client = this.getOrCreateClient(clientId)
-    const bytes =
-      (typeof line === 'string' ? Buffer.byteLength(line) : line.length) +
-      STREAM_ENTRY_OVERHEAD_BYTES
+    // Transfer ownership in one step. An empty queue does not mean the socket has drained.
+    this.adjust(client, sessionId, -fromQueueBytes)
+    const bytes = Buffer.byteLength(line) + STREAM_ENTRY_OVERHEAD_BYTES
     client.pendingWriteBytes.set(sessionId, (client.pendingWriteBytes.get(sessionId) ?? 0) + bytes)
+    client.writingBytes += bytes
     this.backlogBytes += bytes
     this.refresh()
-    socket.write(line, () => {
+    return socket.write(line, () => {
       // A disconnected client's callbacks must not debit a replacement connection's writes.
-      if (this.clients.get(clientId) === client) {
-        this.backlogBytes -= bytes
-        const remaining = (client.pendingWriteBytes.get(sessionId) ?? 0) - bytes
-        if (remaining > 0) {
-          client.pendingWriteBytes.set(sessionId, remaining)
-        } else {
-          client.pendingWriteBytes.delete(sessionId)
-        }
-        this.pruneClient(clientId, client)
-        this.refresh()
-      }
+      if (this.clients.get(clientId) !== client) return
+      this.backlogBytes -= bytes
+      client.writingBytes -= bytes
+      const remaining = (client.pendingWriteBytes.get(sessionId) ?? 0) - bytes
+      if (remaining > 0) client.pendingWriteBytes.set(sessionId, remaining)
+      else client.pendingWriteBytes.delete(sessionId)
+      this.pruneClient(clientId, client)
+      this.refresh()
       onComplete?.()
     })
   }
 
   refresh(): void {
-    if (this.backlogBytes < HIGH_WATER_BYTES && !this.pressured && this.stallReleasedSessions.size === 0) {
-      return
-    }
-    const bytesBySession = new Map<string, number>()
-    // Include droppable data: stall release ends only when all queued and in-flight bytes leave.
-    const accountedSessions = new Set<string>()
+    if (this.backlogBytes < HIGH_WATER_BYTES && !this.pressured) return
+    // Only a sole reader can pause its producer. Backlog for observers, including broadcast
+    // controls, cannot push unrelated terminals over the pressure threshold.
+    const producers = new Map<string, { clientId: string; bytes: number }>()
     let total = 0
     for (const [clientId, client] of this.clients) {
-      for (const [sessionId, chars] of client.queuedChars) {
-        accountedSessions.add(sessionId)
-        // Background data has its own keep-tail budget; only its undroppable frames need pausing.
-        if (this.isDroppable(sessionId)) {
-          continue
-        }
-        const bytes = 2 * chars
-        total += bytes
-        if (this.ownsSession(clientId, sessionId)) {
-          bytesBySession.set(sessionId, (bytesBySession.get(sessionId) ?? 0) + bytes)
-        }
-      }
-      for (const counts of [client.queuedMetadataBytes, client.pendingWriteBytes]) {
+      for (const counts of [client.queued, client.pendingWriteBytes]) {
         for (const [sessionId, bytes] of counts) {
-          accountedSessions.add(sessionId)
+          if (!this.canPause(clientId, sessionId)) continue
           total += bytes
-          if (this.ownsSession(clientId, sessionId)) {
-            bytesBySession.set(sessionId, (bytesBySession.get(sessionId) ?? 0) + bytes)
-          }
+          const producer = producers.get(sessionId)
+          if (producer) producer.bytes += bytes
+          else producers.set(sessionId, { clientId, bytes })
         }
       }
     }
-    if (total >= HIGH_WATER_BYTES) {
-      this.pressured = true
-    } else if (total <= LOW_WATER_BYTES) {
-      this.pressured = false
-    }
+    if (total >= HIGH_WATER_BYTES) this.pressured = true
+    else if (total <= LOW_WATER_BYTES) this.pressured = false
 
-    for (const sessionId of this.pausedSessions) {
-      if (!this.pressured || (bytesBySession.get(sessionId) ?? 0) <= SESSION_LOW_WATER_BYTES) {
+    for (const [sessionId, pause] of this.pausedSessions) {
+      const producer = producers.get(sessionId)
+      if (!this.pressured || producer?.clientId !== pause.clientId || producer.bytes <= SESSION_LOW_WATER_BYTES) {
         this.pausedSessions.delete(sessionId)
         this.setPaused(sessionId, false)
       }
     }
-    if (this.pressured) {
-      for (const [sessionId, bytes] of bytesBySession) {
-        if (bytes >= SESSION_HIGH_WATER_BYTES && !this.stallReleasedSessions.has(sessionId)) {
-          this.pausedSessions.add(sessionId)
-          // Detach/termination may have released the session's pause since the last update.
-          this.setPaused(sessionId, true, () => this.releaseStalledSession(sessionId))
-        }
+    if (!this.pressured) return
+    for (const [sessionId, { clientId, bytes }] of producers) {
+      if (bytes < SESSION_HIGH_WATER_BYTES || this.pausedSessions.has(sessionId)) continue
+      const onStall = () => {
+        if (this.pausedSessions.get(sessionId)?.onStall === onStall) this.onStall(clientId, sessionId)
       }
+      this.pausedSessions.set(sessionId, { clientId, onStall })
+      this.setPaused(sessionId, true, onStall)
     }
-    for (const sessionId of this.stallReleasedSessions) {
-      // Resume ordinary pausing only after this session has no remaining backlog.
-      if (!accountedSessions.has(sessionId)) {
-        this.stallReleasedSessions.delete(sessionId)
-      }
-    }
-  }
-
-  /** Release a stalled producer into keep-tail dropping; lost contact does not prove child exit. */
-  releaseStalledSession(sessionId: string): void {
-    this.stallReleasedSessions.add(sessionId)
-    this.onDroppabilityChanged(sessionId)
-    if (this.pausedSessions.delete(sessionId)) {
-      this.setPaused(sessionId, false)
-    }
-    this.refresh()
-  }
-
-  isStallReleased(sessionId: string): boolean {
-    return this.stallReleasedSessions.has(sessionId)
   }
 
   clear(clientId?: string): void {
     if (clientId === undefined) {
       this.clients.clear()
       this.backlogBytes = 0
-      this.stallReleasedSessions.clear()
     } else {
-      const client = this.clients.get(clientId)
-      if (client) {
-        this.backlogBytes -= client.queuedBytes
-        for (const bytes of client.pendingWriteBytes.values()) this.backlogBytes -= bytes
-        this.clients.delete(clientId)
-      }
+      this.backlogBytes -= this.bytesForClient(clientId)
+      this.clients.delete(clientId)
     }
     this.refresh()
   }
@@ -200,24 +149,13 @@ export class DaemonStreamBackpressure {
   private getOrCreateClient(clientId: string): ClientBacklog {
     let client = this.clients.get(clientId)
     if (!client) {
-      client = {
-        queuedChars: new Map(),
-        queuedMetadataBytes: new Map(),
-        pendingWriteBytes: new Map(),
-        queuedBytes: 0
-      }
+      client = { queued: new Map(), pendingWriteBytes: new Map(), queuedBytes: 0, writingBytes: 0 }
       this.clients.set(clientId, client)
     }
     return client
   }
 
   private pruneClient(clientId: string, client: ClientBacklog): void {
-    if (
-      client.queuedChars.size === 0 &&
-      client.queuedMetadataBytes.size === 0 &&
-      client.pendingWriteBytes.size === 0
-    ) {
-      this.clients.delete(clientId)
-    }
+    if (!client.queuedBytes && !client.writingBytes) this.clients.delete(clientId)
   }
 }

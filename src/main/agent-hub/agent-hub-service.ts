@@ -1,6 +1,7 @@
 import { accessSync, constants, existsSync, lstatSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { delimiter, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { HostRecord, SessionKeeper } from "../../shared/contracts";
 import { SYSTEM_ACCOUNT_ID } from "../../shared/provider-accounts";
 import { AGENT_HUB_CLIENTS } from "../../shared/settings/agent-hub-channels";
@@ -57,6 +58,7 @@ import { LocalMcpSocket } from "../mcp/local-mcp-socket";
 import type { PluginService } from "../plugins/plugin-service";
 import type { ProviderAccountService } from "../provider-accounts/ProviderAccountService";
 import type { RemoteCommandRunner } from "../remote";
+import { waitWithSignal } from "../wait-with-signal";
 import type { RemoteDaemonHosts, RemoteRelayEndpoint } from "../remote-daemon/remote-daemon-hosts";
 import { CustomMcpStore, type CustomMcpKeychain } from "./custom-mcp-store";
 import { CustomMcpSync } from "./custom-mcp-sync";
@@ -157,6 +159,19 @@ function parseRemoteInstructionClient(targetId: string, hostId: string): AgentHu
   return AGENT_HUB_CLIENTS.find(client => targetId === client || targetId === `remote:${hostId}:${client}`);
 }
 
+// null means an unavailable catalog, distinct from an authoritative empty list.
+type RefreshCatalog = readonly LocalSkillAsset[] | null;
+
+function sameCatalog(a?: RefreshCatalog, b?: RefreshCatalog): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  // The digest covers file contents. Compare only metadata for overlapping refreshes.
+  return a.every(({ files: _files, ...asset }, i) => {
+    const { files: _otherFiles, ...other } = b[i]!;
+    return isDeepStrictEqual(asset, other);
+  });
+}
+
 export class AgentHubService {
   readonly profile: string;
   private readonly homeDir: string;
@@ -183,7 +198,13 @@ export class AgentHubService {
   private readonly reconnectFailures = new Map<string, { until: number; message: string }>();
   private readonly remoteEnabling = new Set<string>();
   private readonly remoteUpgradeRequired = new Set<string>();
-  private readonly remoteGenerations = new Map<string, number>();
+  private nextGeneration = 0;
+  private readonly remoteGenerations = new Map<string, { id: number; controller: AbortController }>();
+  private readonly refreshes = new Map<string, {
+    seq: number; config: GlobalInstructionsConfig; catalog?: RefreshCatalog;
+    controller: AbortController; task: Promise<void>;
+  }>();
+  private lastLocalSkills: readonly LocalSkillAssetStatus[] = [];
   private readonly remoteProbeSeq = new Map<string, number>();
   private shimInstallError: string | undefined;
   private shuttingDown = false;
@@ -486,24 +507,27 @@ export class AgentHubService {
     };
   }
 
-  private async inspectHost(host: HostRecord, config: GlobalInstructionsConfig, timeoutMs?: number) {
+  private async inspectHost(host: HostRecord, config: GlobalInstructionsConfig, timeoutMs: number | undefined,
+    catalog: RefreshCatalog | undefined, parent: AbortSignal, seq = this.bumpRemoteProbeSeq(host.id)) {
     const { remoteRunner: runner, remoteDaemons } = this.options;
     if (!runner) throw new Error("SSH 通道未就绪。");
-    const seq = this.bumpRemoteProbeSeq(host.id);
     const gen = this.remoteGeneration(host.id);
     const opts = { runner, profile: this.profile, timeoutMs };
     const writeEnabled = this.remoteStore?.getActiveGrant(host)?.policy.allowWrite === true;
-    const optional = <T>(task: Promise<T>) => (timeoutMs ? withTimeout(task, timeoutMs) : task).catch(() => undefined);
-    const remoteAssets = (await this.listCatalog()).filter(asset => asset.remoteSupported);
+    const optional = <T>(work: (signal: AbortSignal) => Promise<T>) =>
+      (timeoutMs ? withTimeout(work, timeoutMs, parent) : waitWithSignal(work(parent), parent)).catch(() => undefined);
+    const remoteAssets = (catalog === undefined ? await this.listCatalog(parent) : catalog)?.filter(asset => asset.remoteSupported);
+    parent.throwIfAborted();
     let files: RemoteConfigRead[] = [];
     const [probe, hostInspection, skillsInspection, instructions] = await Promise.all([
-      remoteDaemons && optional(remoteDaemons.probeReadOnly(host)),
-      optional(inspectRemoteHost(host, {
-        ...opts, knownHostedUrl: this.options.mcpServer.hostedStatus().url ?? undefined,
-      }, data => { files = data; })),
-      optional(inspectRemoteSkills(host, remoteAssets, { ...opts, writeEnabled })),
-      optional(inspectRemoteInstructions(host, config, opts)),
+      remoteDaemons && optional(signal => remoteDaemons.probeReadOnly(host, signal)),
+      optional(signal => inspectRemoteHost(host, {
+        ...opts, signal, knownHostedUrl: this.options.mcpServer.hostedStatus().url ?? undefined,
+      }, data => { if (!signal?.aborted) files = data; })),
+      remoteAssets && optional(signal => inspectRemoteSkills(host, remoteAssets, { ...opts, signal, writeEnabled })),
+      optional(signal => inspectRemoteInstructions(host, config, { ...opts, signal })),
     ]);
+    parent.throwIfAborted();
     const mergedProbe = probe && {
       ...probe,
       claudeDetected: hostInspection?.claudeDetected ?? probe.claudeDetected,
@@ -521,20 +545,41 @@ export class AgentHubService {
     return { mergedProbe, hostInspection, skillsInspection, instructions };
   }
 
-  private async refreshHost(host: HostRecord): Promise<void> {
+  private async refreshHost(host: HostRecord, catalog?: RefreshCatalog): Promise<void> {
     const descriptor = this.findRemoteHost(host.id);
     if (!descriptor?.connected || hostTargetKey(descriptor.host) !== hostTargetKey(host) || this.shuttingDown) return;
-    await withTimeout(this.inspectHost(host, this.currentInstructions(), 7_500), 8_000).catch(() => undefined);
+    const running = this.refreshes.get(host.id);
+    const config = this.currentInstructions();
+    // A placement update can invalidate a full inspection without changing the host generation.
+    if (running && running.seq === this.remoteProbeSeq.get(host.id) &&
+        isDeepStrictEqual(running.config, config) && sameCatalog(running.catalog, catalog)) return running.task;
+    running?.controller.abort();
+    const seq = this.bumpRemoteProbeSeq(host.id);
+    const controller = new AbortController();
+    const parent = AbortSignal.any([this.hostLifetime(host.id).controller.signal, controller.signal]);
+    const task = withTimeout(signal => this.inspectHost(host, config, 7_500, catalog, signal, seq),
+      8_000, parent).then(() => undefined, () => undefined).finally(() => {
+      if (this.refreshes.get(host.id)?.task === task) this.refreshes.delete(host.id);
+    });
+    this.refreshes.set(host.id, { seq, config, catalog, controller, task });
+    return task;
   }
 
   async status(request?: AgentHubStatusRequest): Promise<AgentHubLocalSnapshot> {
     const online = (this.options.listRemoteHosts?.() ?? []).filter(entry => entry.connected);
+    let catalog: RefreshCatalog | undefined;
     if (request?.refreshRemotes === true && !this.shuttingDown) {
+      catalog = await withTimeout(signal => this.listCatalog(signal), 8_000).catch(error => {
+        console.warn("[agent-hub] skill catalog:", errorMessage(error));
+        return null;
+      });
       await forEachHost(online, async ({ host }) => {
+        const descriptor = this.findRemoteHost(host.id);
+        if (!descriptor?.connected || this.shuttingDown || hostTargetKey(descriptor.host) !== hostTargetKey(host)) return;
         const relay = this.reconnect(host);
         await Promise.all([
-          relay && withTimeout(relay, 8_000).catch(() => undefined),
-          this.refreshHost(host),
+          relay && withTimeout(relay, 8_000, this.hostLifetime(host.id).controller.signal).catch(() => undefined),
+          this.refreshHost(host, catalog),
           this.discoverRemote(host, 7_500),
         ]);
       });
@@ -548,10 +593,11 @@ export class AgentHubService {
     const [customMcpCatalog, mcpTargets, skills, localInstructions, discovered] = await Promise.all([
       this.custom.inspectCatalog(false).catch(() => undefined),
       this.mcpInstaller(hostedMcp.url ?? undefined).inspectAll(),
-      this.inspectSkills(hostedMcp.mayWrite),
+      catalog === null ? this.lastLocalSkills : this.inspectSkills(hostedMcp.mayWrite, catalog),
       this.localInstructionInstaller().inspectAll(instructions),
       this.discoverLocal(false, skillMarketplaces),
     ]);
+    if (catalog !== null) this.lastLocalSkills = skills;
     const localSocketError = socketStatus.error ?? this.shimInstallError;
     const remoteHosts = this.options.listRemoteHosts ? this.buildRemoteHostsSnapshot(skills) : undefined;
     return {
@@ -737,7 +783,7 @@ export class AgentHubService {
     const pending = this.discoveryRuns.get(host.id);
     if (pending) return pending;
     const gen = this.remoteGeneration(host.id);
-    const scan = readRemoteSkillSources(host, { runner, timeoutMs }).then(results => {
+    const scan = readRemoteSkillSources(host, { runner, timeoutMs, signal: this.hostLifetime(host.id).controller.signal }).then(results => {
       if (!this.currentRemoteHost(host, gen) || this.discoveryRuns.get(host.id) !== scan) return [];
       this.remoteDiscovery.set(host.id, results);
       return results;
@@ -777,10 +823,10 @@ export class AgentHubService {
     const gen = this.remoteGeneration(host.id);
     if (!runner || !this.currentRemoteHost(host, gen)) return;
     const seq = this.bumpRemoteProbeSeq(host.id);
-    const result = await withTimeout(inspectRemoteSkills(host, assets.filter(asset => asset.remoteSupported), {
-      runner, profile: this.profile, timeoutMs: 12_000,
+    const result = await withTimeout(signal => inspectRemoteSkills(host, assets.filter(asset => asset.remoteSupported), {
+      runner, profile: this.profile, timeoutMs: 12_000, signal,
       writeEnabled: this.remoteStore?.getActiveGrant(host)?.policy.allowWrite === true,
-    }), 12_000).catch(() => undefined);
+    }), 12_000, this.hostLifetime(host.id).controller.signal).catch(() => undefined);
     if (result && this.remoteProbeSeq.get(host.id) === seq && this.currentRemoteHost(host, gen)) {
       this.remoteSkills.set(host.id, result.skills);
     }
@@ -1598,7 +1644,18 @@ export class AgentHubService {
       };
     }
     const targetKey = hostTargetKey(descriptor.host);
-    const inScope = new Set((await this.listCatalog()).filter(asset =>
+    // Pin the host before any filesystem wait. Never create a new lifetime for an
+    // old descriptor after its ID has been removed or assigned to another target.
+    const parent = this.hostLifetime(request.hostId).controller.signal;
+    const changed = (): RemoteProvisionPlan => ({
+      ok: false, message: "远程主机状态已变更，请重新预检。",
+      hostId: descriptor.host.id, hostName: descriptor.host.displayName, targetKey, connected: false,
+      sharingEnabled: false, relayState: "disabled", mcpTargets: [], skills: [], instructions: [], hasInstructionsContent: false,
+    });
+    const catalog = await withTimeout(signal => this.listCatalog(signal), 8_000, parent).catch(() => undefined);
+    const live = this.findRemoteHost(request.hostId);
+    if (parent.aborted || this.shuttingDown || !live || hostTargetKey(live.host) !== targetKey) return changed();
+    const inScope = new Set((catalog ?? this.lastLocalSkills).filter(asset =>
       asset.remoteSupported && skillInScope(asset, request.hostId)).map(asset => asset.slug));
     const scoped = (skills: readonly LocalSkillAssetStatus[] = []) => skills.filter(item => inScope.has(item.slug));
     const record = this.remoteStore?.getForHost(descriptor.host);
@@ -1611,10 +1668,10 @@ export class AgentHubService {
       .listRemoteHosts?.()
       .find((entry) => entry.host.id !== descriptor.host.id && this.remoteStore?.getActiveGrant(entry.host)?.targetKey === targetKey);
 
-    if (!this.options.remoteDaemons || !this.options.remoteRunner) {
+    if (!catalog || !this.options.remoteDaemons || !this.options.remoteRunner) {
       return {
         ok: false,
-        message: "远程知识库中继服务未就绪。",
+        message: !catalog ? "无法读取 Skill 目录，请重新预检。" : "远程知识库中继服务未就绪。",
         hostId: descriptor.host.id,
         hostName: descriptor.host.displayName,
         targetKey,
@@ -1630,7 +1687,10 @@ export class AgentHubService {
     }
 
     try {
-      const { mergedProbe, hostInspection, skillsInspection, instructions } = await this.inspectHost(descriptor.host, config);
+      // Keep the normal command deadlines for interactive preflight.
+      const { mergedProbe, hostInspection, skillsInspection, instructions } = await waitWithSignal(
+        this.inspectHost(descriptor.host, config, undefined, catalog, parent), parent);
+      parent.throwIfAborted();
       const latestSharingEnabled = this.remoteStore?.getForHost(descriptor.host)?.enabled === true;
       const bridgeState = this.remoteBridge?.state(descriptor.host.id);
       let relayState = bridgeState?.relayState ?? "disabled";
@@ -1654,6 +1714,7 @@ export class AgentHubService {
         hasInstructionsContent,
       };
     } catch (error) {
+      if (parent.aborted) return changed();
       return {
         ok: false,
         message: `只读预检失败：${errorMessage(error)}`,
@@ -1848,8 +1909,17 @@ export class AgentHubService {
     }
   }
 
+  private hostLifetime(hostId: string) {
+    let lifetime = this.remoteGenerations.get(hostId);
+    if (!lifetime) {
+      lifetime = { id: ++this.nextGeneration, controller: new AbortController() };
+      this.remoteGenerations.set(hostId, lifetime);
+    }
+    return lifetime;
+  }
+
   private remoteGeneration(hostId: string): number {
-    return this.remoteGenerations.get(hostId) ?? 0;
+    return this.hostLifetime(hostId).id;
   }
 
   private cancelRetry(hostId: string): void {
@@ -1857,12 +1927,16 @@ export class AgentHubService {
     this.retryTimers.delete(hostId);
   }
 
-  private bumpRemoteGeneration(hostId: string): number {
+  private bumpRemoteGeneration(hostId: string): void {
     this.cancelRetry(hostId);
     this.reconnectFailures.delete(hostId);
-    const next = this.remoteGeneration(hostId) + 1;
-    this.remoteGenerations.set(hostId, next);
-    return next;
+    // IDs never repeat, even when the same host is removed and re-added.
+    const previous = this.remoteGenerations.get(hostId);
+    this.remoteGenerations.delete(hostId);
+    this.remoteProbeSeq.delete(hostId);
+    this.refreshes.delete(hostId);
+    this.discoveryRuns.delete(hostId);
+    previous?.controller.abort();
   }
 
   private bumpRemoteProbeSeq(hostId: string): number {
@@ -1872,7 +1946,7 @@ export class AgentHubService {
   }
 
   private isRemoteGenerationCurrent(hostId: string, gen: number): boolean {
-    return this.remoteGeneration(hostId) === gen;
+    return this.remoteGenerations.get(hostId)?.id === gen;
   }
 
   private async ensureRemoteShim(host: HostRecord, endpoint: RemoteRelayEndpoint): Promise<void> {
@@ -2043,9 +2117,11 @@ export class AgentHubService {
     });
   }
 
-  private async listCatalog() {
+  private async listCatalog(signal?: AbortSignal) {
     return buildSkillCatalog({
-      managedSkills: await this.managed.loadAssets().catch(error => {
+      signal,
+      managedSkills: await this.managed.loadAssets(signal).catch(error => {
+        signal?.throwIfAborted();
         console.warn("[agent-hub] managed skills:", errorMessage(error));
         return [];
       }),
@@ -2055,8 +2131,8 @@ export class AgentHubService {
     });
   }
 
-  private async inspectSkills(writeEnabled: boolean) {
-    const assets = await this.listCatalog();
+  private async inspectSkills(writeEnabled: boolean, catalog?: readonly LocalSkillAsset[]) {
+    const assets = catalog ?? await this.listCatalog();
     return this.skillInstaller(writeEnabled).inspectSkills(assets);
   }
 

@@ -127,6 +127,7 @@ function botMcpScopes(readOnly: boolean, ownerTurn = false): ReadonlySet<string>
 }
 
 export interface SupervisorHosts {
+  probing?(hostId: string): boolean;
   host(hostId: string): HostRecord | undefined;
   session(hostId: string, sessionId: string): SessionRecord | undefined;
 }
@@ -559,6 +560,7 @@ export class BotSupervisor {
     for (const entry of this.directSessionGrants.values()) entry.grant.revoke();
     this.directSessionGrants.clear();
     this.options.agentBackends?.dispose();
+    this.options.store.flushRuntimeEvents();
     if (timeoutMs > 0) await Promise.race([this.idle(), new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
   }
 
@@ -2027,24 +2029,20 @@ export class BotSupervisor {
     return { mcp: { url, token, tools } };
   }
 
-  private revokeFinishedGrants(): void {
+  private revokeFinishedGrants(activeIds: ReadonlySet<string>, live: ReadonlySet<string>): void {
     for (const [id, entry] of this.executionGrants) {
-      const execution = this.options.store.get(id);
-      if (execution && !FINISHED_STATES.has(execution.state)) continue;
+      if (activeIds.has(id)) continue;
       entry.grant.revoke();
       this.executionGrants.delete(id);
     }
     for (const [key, entry] of this.directSessionGrants) {
       const conversationId = key.split(":")[0] ?? "";
-      if (!this.options.bots.getConversation(conversationId)) {
+      if (!live.has(conversationId)) {
         entry.grant.revoke();
         this.directSessionGrants.delete(key);
         continue;
       }
-      if (entry.activeExecutionId) {
-        const current = this.options.store.get(entry.activeExecutionId);
-        if (!current || FINISHED_STATES.has(current.state)) entry.activeExecutionId = undefined;
-      }
+      if (entry.activeExecutionId && !activeIds.has(entry.activeExecutionId)) entry.activeExecutionId = undefined;
     }
   }
 
@@ -2053,17 +2051,15 @@ export class BotSupervisor {
    * so a long-running app does not keep one per task it ever ran. Work still running keeps its
    * counter, so its next guard sees no change.
    */
-  private forgetFinished(): void {
+  private forgetFinished(activeIds: ReadonlySet<string>): void {
     const busy = [...this.inFlight.keys(), ...this.settling.keys(), ...this.nativeControllers.keys()];
     for (const id of this.epochs.keys()) {
-      const execution = this.options.store.get(id);
-      if (execution && !FINISHED_STATES.has(execution.state)) continue;
+      if (activeIds.has(id)) continue;
       if (busy.some((key) => key.includes(id))) continue;
       this.epochs.delete(id);
     }
     for (const id of this.nonUserDirectExecutions) {
-      const execution = this.options.store.get(id);
-      if (!execution || FINISHED_STATES.has(execution.state)) this.nonUserDirectExecutions.delete(id);
+      if (!activeIds.has(id)) this.nonUserDirectExecutions.delete(id);
     }
   }
 
@@ -2298,13 +2294,18 @@ export class BotSupervisor {
    */
   private async pass(only?: ReadonlySet<string>): Promise<void> {
     if (this.pausedAll) return;
+    if (!only && this.recoverHandoffsOnTick) {
+      this.recoverHandoffsOnTick = false;
+      this.handoffs.resumeHandoffs();
+    }
+    const all = this.options.store.active();
+    const conversationIds = all.map((execution) => execution.conversationId);
+    if (!only) for (const key of this.directSessionGrants.keys()) conversationIds.push(key.split(":")[0]);
+    const live = this.options.bots.listLiveConversationIds(conversationIds);
     if (!only) {
-      if (this.recoverHandoffsOnTick) {
-        this.recoverHandoffsOnTick = false;
-        this.handoffs.resumeHandoffs();
-      }
-      this.revokeFinishedGrants();
-      this.forgetFinished();
+      const activeIds = new Set(all.map((execution) => execution.id));
+      this.revokeFinishedGrants(activeIds, live);
+      this.forgetFinished(activeIds);
     }
     const pendingBorder = only ? [] : this.options.store.withPendingBorder().filter((execution) => execution.transport !== "native");
     if (!only) {
@@ -2312,6 +2313,7 @@ export class BotSupervisor {
       for (const id of this.borderAttempts.keys()) if (!pending.has(id)) this.borderAttempts.delete(id);
     }
     for (const finished of pendingBorder) {
+      if (this.options.hosts.probing?.(finished.hostId)) continue;
       // At most one attempt a minute per task while the host stays unreachable.
       const last = this.borderAttempts.get(finished.id) ?? 0;
       if (this.now() - last < 60_000) continue;
@@ -2321,13 +2323,13 @@ export class BotSupervisor {
         await this.restorePendingBorder(finished, host ? await this.options.terminal.panes(host) : undefined);
       });
     }
-    const all = this.options.store.active();
     // Work whose conversation is gone (a task unlinked while it was starting, then maybe a restart) is stopped, not advanced.
-    for (const orphan of all.filter((candidate) => !this.assigning.has(candidate.id) && !this.options.bots.getConversation(candidate.conversationId))) {
+    for (const orphan of all.filter((candidate) => !this.assigning.has(candidate.id) && !live.has(candidate.conversationId))) {
       this.run(`orphan:${orphan.id}`, () => this.cancel(orphan.id));
     }
-    const active = all.filter((candidate) => this.options.bots.getConversation(candidate.conversationId));
-    const local = active.filter((candidate) => this.drivesExecution(candidate.id) && !this.assigning.has(candidate.id) && (!only || only.has(candidate.id)));
+    const active = all.filter((candidate) => live.has(candidate.conversationId));
+    const local = active.filter((candidate) => !this.options.hosts.probing?.(candidate.hostId)
+      && this.drivesExecution(candidate.id) && !this.assigning.has(candidate.id) && (!only || only.has(candidate.id)));
     for (const execution of local.filter((candidate) => candidate.transport === "native")) {
       if (this.inFlight.has(execution.id)) {
         this.skipped.add(execution.id);
@@ -3100,7 +3102,7 @@ export class BotSupervisor {
           if (controller.signal.aborted) return;
           hear();
           if (event.type !== "error") turn?.accepted();
-          this.options.store.appendRuntimeEvent({ id: `${execution.id}:${backend.id}:${key}`, executionId: execution.id, ...event });
+          this.options.store.queueRuntimeEvent({ id: `${execution.id}:${backend.id}:${key}`, executionId: execution.id, ...event });
         },
         onSession: (sessionId) => {
           if (controller.signal.aborted) return;
@@ -3211,6 +3213,7 @@ export class BotSupervisor {
         this.nativeRunPermission.delete(execution.id);
       }
       turn?.release();
+      this.options.store.flushRuntimeEvents(execution.id);
     }
     const current = this.require(execution.id);
     if (current.state !== "understanding" && current.state !== "running") return;
@@ -3672,8 +3675,7 @@ export class BotSupervisor {
       title: pane.event,
       ...(detail ? { detail } : {}),
       data: { paneId: pane.paneId, seq: pane.seq },
-    });
-    this.options.store.update(execution.id, { activities: [...(execution.activities ?? []), activity].slice(-80) });
+    }, activity);
   }
 
   private async takeOver(execution: StoredExecution, host: HostRecord, panes: PaneHookState[], active: StoredExecution[], guard: () => void): Promise<void> {
@@ -4633,7 +4635,7 @@ export class BotSupervisor {
         claim: claim || item.result || (this.language === "en" ? "(The agent returned no written verdict.)" : "（Agent 没有给出文字结论）"),
         signal: controller.signal,
         onSession: (sessionId) => { this.bindAccountSession(execution, key, sessionId, accountFingerprint); },
-        onEvent: (eventKey, event) => store.appendRuntimeEvent({
+        onEvent: (eventKey, event) => store.queueRuntimeEvent({
           id: `${execution.id}:inspector:${inspector.id}:${eventKey}`, executionId: execution.id, ...event, title: (this.language === "en" ? `Inspector · ${event.title ?? event.type}` : `核查员 · ${event.title ?? event.type}`),
         }),
       });
@@ -4643,6 +4645,7 @@ export class BotSupervisor {
       inspection = { backend: inspector.id, verdict: "unsure", evidence: (this.language === "en" ? `The inspector did not finish: ${errorText(error)}` : `核查员没有完成：${errorText(error)}`) };
     } finally {
       if (this.nativeControllers.get(execution.id) === controller) this.nativeControllers.delete(execution.id);
+      store.flushRuntimeEvents(execution.id);
     }
     guard();
     store.event(execution.id, "inspection", { workItemId: item.id, ...inspection });
@@ -4734,7 +4737,7 @@ export class BotSupervisor {
         spec,
         signal: controller.signal,
         onSession: (sessionId) => { this.bindAccountSession(execution, key, sessionId, accountFingerprint); },
-        onEvent: (eventKey, event) => store.appendRuntimeEvent({
+        onEvent: (eventKey, event) => store.queueRuntimeEvent({
           id: `${execution.id}:reviewer:${backend.id}:${eventKey}`, executionId: execution.id, ...event, title: (this.language === "en" ? `Cross-review · ${event.title ?? event.type}` : `交叉审核 · ${event.title ?? event.type}`),
         }),
       });
@@ -4744,6 +4747,7 @@ export class BotSupervisor {
       review = { backend: backend.id, verdict: "unsure", findings: (this.language === "en" ? `The reviewer did not finish: ${errorText(error)}` : `审核员没有完成：${errorText(error)}`) };
     } finally {
       if (this.nativeControllers.get(execution.id) === controller) this.nativeControllers.delete(execution.id);
+      store.flushRuntimeEvents(execution.id);
     }
     guard();
     store.event(execution.id, "cross_review", { ...review });
@@ -5585,20 +5589,23 @@ export class BotSupervisor {
   }
 
   /** Conversations with work running or a reply being thought; one lookup serves many `threadSummaries`. */
-  workingConversations(): ReadonlySet<string> {
+  workingConversations(active = this.options.store.active(), replying = this.replying()): ReadonlySet<string> {
     // A Bot still thinking about its reply counts as working on the thread.
-    return new Set([...this.options.store.active().map((execution) => execution.conversationId), ...this.replying().map((entry) => entry.conversationId)]);
+    return new Set([...active.map((execution) => execution.conversationId), ...replying.map((entry) => entry.conversationId)]);
   }
 
   /** A conversation's task threads: the review queue (oldest first), then running, idle and closed ones. */
   threadSummaries(conversationId: string, active = this.workingConversations()): ThreadSummary[] {
-    const { bots, store } = this.options;
+    return this.threadSummariesByParent([conversationId], active).get(conversationId) ?? [];
+  }
+
+  threadSummariesByParent(parentIds: string[], active = this.workingConversations()): Map<string, ThreadSummary[]> {
     const rank: Record<ThreadSummary["status"], number> = { waiting: 0, running: 1, idle: 2, closed: 3 };
-    return bots.threads(conversationId).map((thread): ThreadSummary => {
-      const latest = store.list({ conversationId: thread.id, limit: 1 })[0];
-      const last = bots.messages(thread.id, { limit: 1 })[0];
+    const groups = new Map<string, ThreadSummary[]>();
+    for (const { thread, latest, last } of this.options.bots.threadPreviews(parentIds)) {
       const status = thread.reviewState === "closed" ? "closed" : thread.reviewState === "queued" ? "waiting" : active.has(thread.id) ? "running" : "idle";
-      return {
+      const group = groups.get(thread.parentId) ?? [];
+      group.push({
         id: thread.id,
         taskId: thread.taskId,
         title: thread.title,
@@ -5608,8 +5615,13 @@ export class BotSupervisor {
         ...(latest ? { botId: latest.botId, hostId: latest.hostId, ...(latest.agent ? { agent: latest.agent } : {}) } : {}),
         ...(last ? { preview: { sender: last.sender, text: clip(last.text, 400), createdAt: last.createdAt } } : {}),
         updatedAt: thread.updatedAt,
-      };
-    }).sort((a, b) => rank[a.status] - rank[b.status] || (a.status === "waiting" ? (a.queuedAt ?? "").localeCompare(b.queuedAt ?? "") : 0));
+      });
+      groups.set(thread.parentId, group);
+    }
+    for (const group of groups.values()) {
+      group.sort((a, b) => rank[a.status] - rank[b.status] || (a.status === "waiting" ? (a.queuedAt ?? "").localeCompare(b.queuedAt ?? "") : 0));
+    }
+    return groups;
   }
 
   /** `close` ticks the task on the board; it is refused while the thread still has work running. */

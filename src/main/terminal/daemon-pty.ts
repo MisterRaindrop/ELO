@@ -3,12 +3,18 @@
 // back as daemon notifications. Attaching first draws the daemon's snapshot of the screen and its
 // history, then live output follows in order. Closing the PTY only detaches: the terminal keeps
 // running in the daemon, as a tmux session does when its ssh client goes.
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { TerminalSnapshot } from "../../daemon/protocol/terminal-snapshot";
+import { clampToSafeSplitIndex } from "../../daemon/shared/utf16-split";
 import type { TerminalDisconnectReason } from "../../shared/contracts";
 import type { DaemonManager } from "../daemon/daemon-manager";
+import type { ScreenAttachment } from "./terminal-screen-source";
 import type { DisposableLike, PtyExitEvent, PtyLike, PtySnapshotMetadata } from "./types";
 
 export type DaemonPtyClient = Pick<DaemonManager, "attach" | "notify" | "request" | "supportsBinaryWrite">;
+
+/** The PTY factory can cross host/session lookup awaits before calling its daemon manager. */
+export const screenAttachmentObserver = new AsyncLocalStorage<(attachment: ScreenAttachment) => void>();
 
 /** Exit code reported when the daemon connection drops under an open terminal. */
 export const DAEMON_LOST_EXIT_CODE = 255;
@@ -33,8 +39,17 @@ export function snapshotMetadata(snapshot: TerminalSnapshot): PtySnapshotMetadat
 
 type Size = { cols: number; rows: number };
 
+// A single ordered input stream per terminal, including its other attached views.
+type InputQueue = { tail?: Promise<boolean>; acknowledged: boolean; bytes: number };
+const acknowledgedWriteChars = 4 * 1024;
+const writeBatchChars = 64 * 1024;
+// One maximum renderer paste (16 Mi characters plus framing), a small tail
+// and an allowance for each pending operation. Do not pre-encode the paste.
+const maxQueuedInputBytes = 34 * 1024 * 1024;
+
 type SizedView = {
   terminalId: string;
+  input: InputQueue;
   size: Size;
   /** Claimed by TmuxClientSizing: in front of a focused desktop window. */
   claimed: boolean;
@@ -87,7 +102,9 @@ export class DaemonViewSizing {
 
   /** A new view at its size; resolves once the terminal has the size that now applies. */
   open(terminalId: string, size: Size): { view: SizedView; settled: Promise<void> } {
-    const view: SizedView = { terminalId, size, claimed: false, touched: ++this.clock };
+    const input = [...this.views].find((view) => view.terminalId === terminalId)?.input ??
+      { acknowledged: false, bytes: 0 };
+    const view: SizedView = { terminalId, input, size, claimed: false, touched: ++this.clock };
     this.views.add(view);
     return { view, settled: this.apply(terminalId, "request") ?? Promise.resolve() };
   }
@@ -222,6 +239,9 @@ export function daemonViewSizing(client: Pick<DaemonPtyClient, "notify" | "reque
 type DataListener = Parameters<PtyLike["onData"]>[0];
 
 class DaemonPty implements PtyLike {
+  // A size recovery may run in another view's async context. Its paged
+  // snapshot and authority must still be associated with this connection.
+  private readonly observer = screenAttachmentObserver.getStore();
   private readonly dataListeners = new Set<DataListener>();
   private readonly exitListeners = new Set<(event: PtyExitEvent) => void>();
   /** Output before anyone listens (the snapshot arrives before TerminalManager subscribes). */
@@ -232,7 +252,7 @@ class DaemonPty implements PtyLike {
   private exitEvent: PtyExitEvent | undefined;
   private resyncing: Promise<void> | undefined;
   private resyncQueued = false;
-  private pendingWrites: Promise<void> | undefined;
+  private pendingWrites: Promise<boolean> | undefined;
   private processExited = false;
 
   constructor(
@@ -252,13 +272,14 @@ class DaemonPty implements PtyLike {
   };
 
   async attach(): Promise<void> {
-    const attached = await this.client.attach(this.terminalId, {
+    const attach = () => this.client.attach(this.terminalId, {
       onData: (data) => this.emit(data),
       onSnapshot: (snapshot) => this.emitSnapshot(snapshot),
       onExit: (exitCode, signal) => this.exit({ exitCode, reason: "process-exit", ...(signal === null ? {} : { signal }) }),
       onGap: () => void this.resync(),
       onDisconnect: this.onDisconnect,
     });
+    const attached = await (this.observer ? screenAttachmentObserver.run(this.observer, attach) : attach());
     this.detach = attached.detach;
     if (this.ended) {
       void attached.detach();
@@ -310,9 +331,9 @@ class DaemonPty implements PtyLike {
   }
 
   private exit(event: PtyExitEvent): void {
+    this.processExited = true;
     if (this.ended) return;
     this.ended = true;
-    this.processExited = true;
     this.exitEvent = event;
     this.sizing.close(this.sized);
     void this.detach?.().catch(() => undefined);
@@ -320,42 +341,77 @@ class DaemonPty implements PtyLike {
     for (const listener of this.exitListeners) listener(event);
   }
 
+  /** A window of one is intentional: write(false) from the daemon means
+   * "not accepted". A later in-flight slice could otherwise overtake it.
+   * Never retry a transport error, timeout, or an ambiguous reply. */
+  private async writeAcknowledged(text: string, binary: boolean): Promise<void> {
+    for (let start = 0; start < text.length;) {
+      const end = clampToSafeSplitIndex(text, start, Math.min(start + writeBatchChars, text.length));
+      const payload = { id: this.terminalId, data: text.slice(start, end), waitForWrite: true, ...(binary ? { binary } : {}) };
+      const deadline = performance.now() + 10_000;
+      for (let delay = 10; ; delay = Math.min(250, delay * 2)) {
+        if (this.processExited) throw new Error("Terminal closed during input");
+        const reply = await this.client.request("write", payload);
+        if (reply?.written === true && reply.accepted !== false && reply.flushed !== false) break;
+        if (reply?.written !== false || reply.accepted === true || performance.now() + delay > deadline) {
+          throw new Error("Terminal input was not confirmed");
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      }
+      start = end;
+    }
+  }
+
+  private inputFailed(): false {
+    if (!this.ended) {
+      this.emit("\x18\x1b[?2026l\r\n[ELO: Terminal input was interrupted. Check the command before retrying.]\r\n");
+      this.onDisconnect();
+    }
+    return false;
+  }
+
   write(data: string | Buffer): void {
-    if (this.ended) return;
+    if (this.ended || !data.length) return;
     const userInput = !isTerminalProtocolReply(data);
     const binary = typeof data !== "string" && data.some((byte) => byte >= 0x80);
     if (binary && !this.client.supportsBinaryWrite(this.terminalId)) return;
     const text = typeof data === "string" ? data : data.toString("latin1");
-    const send = () => this.client.notify("write", { id: this.terminalId, data: text, ...(binary ? { binary } : {}) });
-    const previous = this.pendingWrites;
+    const input = this.sized.input;
+    const bytes = text.length * 2 + 256;
+    if (input.bytes + bytes > maxQueuedInputBytes) throw new Error("Terminal input queue is full");
+    const previous = input.tail;
+    const acknowledged = input.acknowledged || text.length >= acknowledgedWriteChars;
+    const notify = () => this.client.notify("write", { id: this.terminalId, data: text, ...(binary ? { binary } : {}) });
     const sizing = !previous && userInput ? this.sizing.activate(this.sized) : undefined;
-    if (!previous && !sizing && !this.resyncing) {
-      send();
+    if (!acknowledged && !previous && !sizing && !this.resyncing) {
+      if (!notify()) this.inputFailed();
       return;
     }
+    input.acknowledged = acknowledged;
+    input.bytes += bytes;
     const pending = (async () => {
-      await (previous ?? sizing);
-      if (this.processExited) return;
-      if (this.ended) {
-        send();
-        return;
-      }
-      if (previous && userInput) await this.sizing.activate(this.sized);
-      while (!this.processExited) {
-        if (this.ended) {
-          send();
-          return;
-        }
+      if (previous && !(await previous)) return this.inputFailed();
+      if (sizing) await sizing;
+      if (previous && userInput && !this.ended) await this.sizing.activate(this.sized);
+      while (!this.ended) {
         if (userInput && this.sized.staleSize) await this.sizing.activate(this.sized);
         else if (this.resyncing) await this.resyncing;
-        else { send(); return; }
+        else break;
       }
-    })().catch(() => {
-      if (!this.ended) this.onDisconnect();
-    }).finally(() => {
+      // kill() detaches after accepted input drains. A process exit is final.
+      if (this.processExited) return false;
+      if (acknowledged) await this.writeAcknowledged(text, binary);
+      else if (!notify()) return this.inputFailed();
+      return true;
+    })().catch(() => this.inputFailed()).finally(() => {
+      input.bytes -= bytes;
+      if (input.tail === pending) {
+        input.tail = undefined;
+        input.acknowledged = false;
+      }
       if (this.pendingWrites === pending) this.pendingWrites = undefined;
     });
-    this.pendingWrites = pending;
+    input.tail = this.pendingWrites = pending;
   }
 
   /** Applies only while this view sizes the terminal (DaemonViewSizing). */

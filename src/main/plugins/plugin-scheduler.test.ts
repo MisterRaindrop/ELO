@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginSchedule } from "../../shared/plugins/plugin-manifest";
 import { lastOccurrence, localParts, PluginScheduler, type PluginScheduleTarget } from "./plugin-scheduler";
 
@@ -74,8 +74,7 @@ describe("plugin scheduler", () => {
   it("puts a run interrupted by a quit back to waiting, once", async () => {
     const clock = { at: new Date("2026-11-19T02:00:00Z") };
     const first = scheduler([interval], clock, () => new Promise(() => undefined));
-    void first.instance.tick();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await first.instance.tick();
     expect(first.instance.state("moshi.knowledge", "collect")?.runs[0]?.state).toBe("running");
     const second = scheduler([interval], clock);
     await step(second.instance);
@@ -119,6 +118,134 @@ describe("plugin scheduler", () => {
     expect(runs[0]?.runKey).toMatch(/^manual:/u);
     expect(instance.state("moshi.knowledge", "skills")?.lastRunKey).toBeUndefined();
     await expect(instance.runNow("moshi.knowledge", "nope")).rejects.toThrow();
+  });
+
+  it("waits for each manual run behind a scheduled run, FIFO even at identical timestamps", async () => {
+    const clock = { at: new Date("2026-11-19T02:00:00Z") };
+    const releases: Array<() => void> = [];
+    const completed: string[] = [];
+    const { instance, runs } = scheduler([interval, weekly], clock, async (target) => {
+      if (target.schedule.id === "collect") await new Promise<void>((resolve) => releases.push(resolve));
+    });
+    const state = () => instance.state("moshi.knowledge", "collect")!;
+    await instance.tick();
+    const first = instance.runNow("moshi.knowledge", "collect").then(() => completed.push("first"));
+    const second = instance.runNow("moshi.knowledge", "collect").then(() => completed.push("second"));
+    await instance.runNow("moshi.knowledge", "skills");
+    await instance.tick();
+    expect(runs.map((run) => run.id)).toEqual(["collect", "skills"]);
+    expect(state().runs.map((run) => run.state)).toEqual(["running", "pending", "pending"]);
+    const keys = state().runs.map((run) => run.runKey);
+    expect(new Set(keys).size).toBe(3);
+    expect(completed).toEqual([]);
+    releases[0]!();
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    expect(completed).toEqual([]);
+    releases[1]!();
+    await first;
+    expect(completed).toEqual(["first"]);
+    await vi.waitFor(() => expect(releases).toHaveLength(3));
+    releases[2]!();
+    await second;
+    expect(completed).toEqual(["first", "second"]);
+    expect(runs.filter((run) => run.id === "collect").map((run) => run.runKey)).toEqual(keys);
+    expect(state().nextRunAt).toBe("2026-11-19T02:10:00.000Z");
+    expect(state().runs.every((run) => run.state === "succeeded")).toBe(true);
+    const saved = JSON.parse(readFileSync(join(directory, "schedules.json"), "utf8"));
+    expect(saved["moshi.knowledge/collect"]).toEqual(state());
+  });
+
+  it.each([19, 20, 23])("keeps all %i open runs and only remaining completed history, including on reload", async (open) => {
+    const clock = { at: new Date("2026-11-19T02:00:00Z") };
+    const key = "moshi.knowledge/skills";
+    const file = join(directory, "schedules.json");
+    const records = Array.from({ length: 40 + open }, (_, index) => ({
+      runKey: String(index), trigger: "manual", scheduledAt: clock.at.toISOString(), attempt: 1,
+      ...(index < 40 ? { state: "succeeded" } : { state: "retry_wait", nextAttemptAt: "2026-11-20T02:00:00Z" }),
+    }));
+    writeFileSync(file, JSON.stringify({ [key]: { since: clock.at.toISOString(), runs: records } }));
+    const { instance, runs } = scheduler([weekly], clock);
+    await step(instance);
+    expect(runs).toHaveLength(0);
+    const expected = records.slice(open === 19 ? 39 : 40);
+    expect(instance.state("moshi.knowledge", "skills")?.runs).toEqual(expected);
+    expect(JSON.parse(readFileSync(file, "utf8"))[key].runs).toEqual(expected);
+  });
+
+  it("persists the claim before dispatch, then saves backoff and retries the same occurrence after restart", async () => {
+    const clock = { at: new Date("2026-11-19T02:00:00Z") };
+    const file = join(directory, "schedules.json");
+    const saved = () => JSON.parse(readFileSync(file, "utf8"))["moshi.knowledge/skills"].runs[0];
+    let claim: unknown;
+    const first = scheduler([weekly], clock, async () => { claim = saved(); throw new Error("retry me"); });
+    await first.instance.runNow("moshi.knowledge", "skills");
+    expect(claim).toMatchObject({ state: "running", attempt: 1 });
+    expect(saved()).toMatchObject({ state: "retry_wait", nextAttemptAt: "2026-11-19T02:01:00.000Z" });
+    const second = scheduler([weekly], clock);
+    await step(second.instance);
+    expect(second.runs).toHaveLength(0);
+    clock.at = new Date("2026-11-19T02:01:00Z");
+    await step(second.instance);
+    expect(second.runs).toEqual([{ ...first.runs[0]!, attempt: 2 }]);
+    expect(saved()).toMatchObject({ state: "succeeded", attempt: 2 });
+  });
+
+  it("does not dispatch before a successful atomic rename or strand a failed claim", async () => {
+    const clock = { at: new Date("2026-11-19T02:00:00Z") };
+    const file = join(directory, "schedules.json");
+    const { instance, runs } = scheduler([interval], clock);
+    await instance.load();
+    mkdirSync(file);
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await expect(instance.tick()).rejects.toThrow();
+      expect(runs).toHaveLength(0);
+      expect(instance.state("moshi.knowledge", "collect")?.runs[0]?.state).toBe("pending");
+      expect(readdirSync(directory)).toEqual(["schedules.json"]);
+      rmSync(file, { recursive: true });
+      await step(instance);
+      expect(runs).toHaveLength(1);
+      expect(instance.state("moshi.knowledge", "collect")?.runs[0]?.state).toBe("succeeded");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("rejects a manual enqueue on disk failure without silently dispatching it later", async () => {
+    const clock = { at: new Date("2026-11-19T02:00:00Z") };
+    const file = join(directory, "schedules.json");
+    const { instance, runs } = scheduler([weekly], clock);
+    await instance.load();
+    mkdirSync(file);
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await expect(instance.runNow("moshi.knowledge", "skills")).rejects.toThrow();
+      rmSync(file, { recursive: true });
+      await step(instance);
+      expect(runs).toHaveLength(0);
+      expect(instance.state("moshi.knowledge", "skills")?.runs).toEqual([]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("stops draining on shutdown and restores the remaining manual FIFO on restart", async () => {
+    const clock = { at: new Date("2026-11-19T02:00:00Z") };
+    let release!: () => void;
+    const first = scheduler([interval], clock, () => new Promise<void>((resolve) => { release = resolve; }));
+    await first.instance.tick();
+    const queued = expect(first.instance.runNow("moshi.knowledge", "collect")).rejects.toThrow("已停止");
+    await first.instance.tick();
+    const manual = first.instance.state("moshi.knowledge", "collect")?.runs.at(-1);
+    expect(manual?.state).toBe("pending");
+    first.instance.stop();
+    release();
+    await queued;
+    await first.instance.settled();
+    expect(first.runs).toHaveLength(1);
+    const next = scheduler([interval], clock);
+    await step(next.instance);
+    expect(next.runs).toEqual([{ id: "collect", runKey: manual!.runKey, attempt: 1 }]);
   });
 
   it("finds the last occurrence in local time", () => {

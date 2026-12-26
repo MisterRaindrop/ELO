@@ -142,6 +142,39 @@ describe("GitReadService", () => {
     expect(run.mock.calls[4][1].slice(-4)).toEqual(["/srv/project", "200", "201", ""]);
   });
 
+  it("only reads discovery and log for continuation pages and refreshes worktree data on demand", async () => {
+    let changed = "a";
+    let missing = false;
+    const run = vi.fn(async (_host, argv: readonly string[]) => {
+      const stdout = argv.includes("moshi-hub-git") ? `OK\t${b64("/repo")}\t${b64("/repo")}\n`
+        : argv.includes("for-each-ref") ? "refs/heads/main\n"
+        : argv.includes("moshi-hub-git-branch") ? `BRANCH\t${b64("main")}\n`
+        : argv.includes("status") ? ` M ${changed}\0`
+        : missing ? "MISSING_REF\n" : "";
+      return { stdout, stderr: "", exitCode: 0 };
+    });
+    const service = new GitReadService({ run });
+    const page = () => service.inspect(host, "/repo", 200, "refs/heads/main");
+    const first = await service.inspect(host, "/repo", 0, "refs/heads/main");
+    changed = "b";
+    run.mockClear();
+    await expect(page()).resolves.toEqual(first);
+    expect(run.mock.calls.map(([, argv]) => argv[3])).toEqual(["moshi-hub-git", "moshi-hub-git-log"]);
+    missing = true;
+    await expect(page()).rejects.toThrow("已不存在");
+    missing = false;
+    const next = { changes: [{ path: "b" }] };
+    await expect(service.inspect({ ...host, address: "other" }, "/repo", 200)).resolves.toMatchObject(next);
+    await expect(service.inspect(host, "/repo")).resolves.toMatchObject(next);
+    changed = "c";
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+    try {
+      await expect(page()).resolves.toMatchObject({ changes: [{ path: "c" }] });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("reads the selected branch history without changing the checkout", async () => {
     const run = vi.fn().mockImplementation(async (_host, argv: string[]) => {
       if (argv.includes("moshi-hub-git")) return { stdout: `OK\t${b64("/srv/project")}\t${b64("/srv/project")}\n` };

@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { MeasuredDatabase } from "../health/measured-database";
 import type { NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
 import type {
   ChatContextUsage,
@@ -135,7 +137,31 @@ ALTER TABLE chat_state ADD COLUMN relay_placement_json TEXT;
 ALTER TABLE chat_state ADD COLUMN last_acked_seq INTEGER NOT NULL DEFAULT 0;
 `;
 
-const migrations: readonly string[] = [SCHEMA_V1_SQL, SCHEMA_V2_SQL];
+const POSITION_STEP = 1024;
+const SCHEMA_V3_SQL = `
+CREATE TABLE chat_attachments (
+  content_hash TEXT PRIMARY KEY,
+  data_base64 TEXT NOT NULL
+);
+CREATE TABLE chat_queue_attachments (
+  chat_id TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  content_hash TEXT NOT NULL REFERENCES chat_attachments(content_hash),
+  PRIMARY KEY (chat_id, item_id, ordinal),
+  FOREIGN KEY (chat_id, item_id) REFERENCES chat_queue_items(chat_id, id) ON DELETE CASCADE
+);
+CREATE INDEX chat_queue_attachment_hash ON chat_queue_attachments (content_hash);
+CREATE TRIGGER chat_queue_attachment_cleanup AFTER DELETE ON chat_queue_attachments
+BEGIN
+  DELETE FROM chat_attachments WHERE content_hash = OLD.content_hash
+    AND NOT EXISTS (SELECT 1 FROM chat_queue_attachments WHERE content_hash = OLD.content_hash);
+END;
+`;
+
+const migrations: readonly string[] = [SCHEMA_V1_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL];
 
 function parseJson<T>(raw: unknown): T | undefined {
   if (typeof raw !== "string" || !raw) return undefined;
@@ -160,14 +186,19 @@ export class StructuredChatLedger {
       mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
       closeSync(openSync(filePath, "a", 0o600));
     }
-    this.db = new DatabaseSync(filePath);
+    this.db = new MeasuredDatabase(filePath, "chat");
     this.db.exec("PRAGMA foreign_keys = ON");
     this.db.exec("PRAGMA busy_timeout = 5000");
     if (filePath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL");
       this.db.exec("PRAGMA synchronous = NORMAL");
     }
-    this.migrate();
+    try {
+      this.migrate();
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
   transaction<T>(work: () => T): T {
@@ -180,8 +211,11 @@ export class StructuredChatLedger {
       this.db.exec(depth === 0 ? "COMMIT" : `RELEASE ${savepoint}`);
       return result;
     } catch (error) {
-      if (depth === 0) this.db.exec("ROLLBACK");
-      else this.db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
+      // Some I/O errors (including SQLITE_FULL) roll back the transaction themselves.
+      if (this.db.isTransaction !== false) {
+        if (depth === 0) this.db.exec("ROLLBACK");
+        else this.db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
+      }
       throw error;
     } finally {
       this.transactionDepth -= 1;
@@ -201,6 +235,7 @@ export class StructuredChatLedger {
     for (let version = current; version < migrations.length; version += 1) {
       this.transaction(() => {
         this.db.exec(migrations[version]!);
+        if (version + 1 === 3) this.migrateQueueImages();
         this.db.exec(`PRAGMA user_version = ${version + 1}`);
       });
     }
@@ -542,53 +577,137 @@ export class StructuredChatLedger {
 
   // ---- Persistent Queue -------------------------------------------------------------------------
 
+  private migrateQueueImages(): void {
+    // Bound migration memory to one message even if multiple chats have large pending queues.
+    const read = this.db.prepare(`SELECT rowid, chat_id, id, images_json FROM chat_queue_items
+      WHERE rowid > ? AND images_json <> '[]' ORDER BY rowid LIMIT 1`);
+    let after = 0;
+    while (true) {
+      const row = read.get(after);
+      if (!row) break;
+      const images = parseJson<ChatImage[]>(row.images_json);
+      if (!Array.isArray(images)) throw new Error("无法迁移聊天队列中的图片");
+      this.linkImages(String(row.chat_id), String(row.id), images);
+      after = Number(row.rowid);
+    }
+    this.db.exec(`ALTER TABLE chat_queue_items DROP COLUMN images_json;
+      UPDATE chat_queue_items SET position = position * ${POSITION_STEP}`);
+  }
+
+  private linkImages(chatId: string, id: string, images: readonly ChatImage[]): void {
+    if (!images.length) return;
+    // Preserve the original wire encoding, including legacy unpadded base64. Names and MIME
+    // types belong to each reference, so two pastes of one image can have different filenames.
+    const insert = this.db.prepare(`INSERT INTO chat_attachments (content_hash, data_base64)
+      VALUES (?, ?) ON CONFLICT (content_hash) DO NOTHING`);
+    const link = this.db.prepare(`INSERT INTO chat_queue_attachments
+      (chat_id, item_id, ordinal, name, mime_type, content_hash) VALUES (?, ?, ?, ?, ?, ?)`);
+    images.forEach((image, index) => {
+      const hash = createHash("sha256").update(image.data).digest("hex");
+      insert.run(hash, image.data);
+      link.run(chatId, id, index, image.name, image.mimeType, hash);
+    });
+  }
+
   loadQueue(chatId: string): { items: LedgerQueueItem[]; paused: boolean; pauseReason?: string } {
     const state = this.getState(chatId);
     const rows = this.db.prepare(
-      `SELECT chat_id, id, position, text, images_json, target_json, created_at
+      `SELECT chat_id, id, position, text, target_json, created_at
        FROM chat_queue_items WHERE chat_id = ? ORDER BY position ASC`,
-    ).all(chatId) as Array<Record<string, unknown>>;
-    const items: LedgerQueueItem[] = rows.map((row) => ({
-      chatId: String(row.chat_id),
-      id: String(row.id),
-      position: Number(row.position),
-      text: String(row.text),
-      images: parseJson<ChatImage[]>(row.images_json) ?? [],
-      ...(parseJson<ChatTargetSelection>(row.target_json) ? { target: parseJson<ChatTargetSelection>(row.target_json) } : {}),
-      createdAt: String(row.created_at),
-    }));
+    ).all(chatId);
+    const items = new Map<string, LedgerQueueItem>();
+    for (const row of rows) {
+      const id = String(row.id);
+      const target = parseJson<ChatTargetSelection>(row.target_json);
+      items.set(id, {
+        chatId, id,
+        position: Number(row.position),
+        text: String(row.text),
+        images: [],
+        ...(target ? { target } : {}),
+        createdAt: String(row.created_at),
+      });
+    }
+    if (items.size) {
+      const attachments = this.db.prepare(`SELECT r.item_id, r.name, r.mime_type, a.data_base64
+        FROM chat_queue_attachments r JOIN chat_attachments a USING (content_hash)
+        WHERE r.chat_id = ? ORDER BY r.item_id, r.ordinal`);
+      for (const row of attachments.iterate(chatId)) {
+        items.get(String(row.item_id))!.images.push({
+          name: String(row.name), mimeType: String(row.mime_type), data: String(row.data_base64),
+        });
+      }
+    }
     return {
-      items,
+      items: [...items.values()],
       paused: state?.queuePaused ?? false,
       ...(state?.queuePauseReason ? { pauseReason: state.queuePauseReason } : {}),
     };
   }
 
-  saveQueue(
-    chatId: string,
-    items: readonly Omit<LedgerQueueItem, "chatId" | "position">[],
-    paused: boolean,
-    pauseReason?: string,
-  ): void {
-    if (this.isDeleted(chatId)) return;
+  enqueueItem(chatId: string, item: Omit<LedgerQueueItem, "chatId" | "position">): void {
     this.transaction(() => {
-      this.db.prepare("DELETE FROM chat_queue_items WHERE chat_id = ?").run(chatId);
-      const insert = this.db.prepare(
-        `INSERT INTO chat_queue_items (chat_id, id, position, text, images_json, target_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      );
-      items.forEach((item, index) => {
-        insert.run(
-          chatId,
-          item.id,
-          index,
-          item.text,
-          JSON.stringify(item.images ?? []),
-          item.target ? JSON.stringify(item.target) : null,
-          item.createdAt,
-        );
-      });
-      this.upsertState(chatId, { queuePaused: paused, queuePauseReason: pauseReason });
+      if (this.isDeleted(chatId)) return;
+      this.db.prepare(`INSERT INTO chat_queue_items (chat_id, id, position, text, target_json, created_at)
+        SELECT ?, ?, COALESCE(MAX(position), 0) + ?, ?, ?, ? FROM chat_queue_items WHERE chat_id = ?`)
+        .run(chatId, item.id, POSITION_STEP, item.text, item.target ? JSON.stringify(item.target) : null, item.createdAt, chatId);
+      this.linkImages(chatId, item.id, item.images);
     });
+  }
+
+  /** Consolidate the existing queue by copying only the original references in FIFO order. */
+  combineItems(chatId: string, item: Omit<LedgerQueueItem, "chatId" | "position">): void {
+    this.transaction(() => {
+      if (this.isDeleted(chatId)) return;
+      this.enqueueItem(chatId, { ...item, images: [] });
+      this.db.prepare(`INSERT INTO chat_queue_attachments (chat_id, item_id, ordinal, name, mime_type, content_hash)
+        SELECT r.chat_id, ?, ROW_NUMBER() OVER (ORDER BY q.position, r.ordinal) - 1, r.name, r.mime_type, r.content_hash
+        FROM chat_queue_items q JOIN chat_queue_attachments r ON q.chat_id = r.chat_id AND q.id = r.item_id
+        WHERE q.chat_id = ? AND q.id <> ? ORDER BY q.position, r.ordinal LIMIT ?`)
+        .run(item.id, chatId, item.id, item.images.length);
+      this.db.prepare("DELETE FROM chat_queue_items WHERE chat_id = ? AND id <> ?").run(chatId, item.id);
+      this.updateQueueState(chatId, false);
+    });
+  }
+
+  removeItem(chatId: string, id: string): void {
+    this.db.prepare("DELETE FROM chat_queue_items WHERE chat_id = ? AND id = ?").run(chatId, id);
+  }
+
+  updateItemText(chatId: string, id: string, text: string): void {
+    this.db.prepare("UPDATE chat_queue_items SET text = ? WHERE chat_id = ? AND id = ?").run(text, chatId, id);
+  }
+
+  moveItem(chatId: string, id: string, toIndex: number): void {
+    if (!Number.isFinite(toIndex)) throw new Error("无效的目标位置");
+    this.transaction(() => {
+      const rows = this.db.prepare("SELECT id, position FROM chat_queue_items WHERE chat_id = ? ORDER BY position").all(chatId);
+      const from = rows.findIndex((row) => row.id === id);
+      const to = Math.max(0, Math.min(rows.length - 1, Math.trunc(toIndex)));
+      if (from < 0 || from === to) return;
+      const [moved] = rows.splice(from, 1);
+      const before = rows[to - 1];
+      const after = rows[to];
+      const position = !before ? Number(after!.position) - POSITION_STEP
+        : !after ? Number(before.position) + POSITION_STEP
+          : Math.floor((Number(before.position) + Number(after.position)) / 2);
+      const update = this.db.prepare("UPDATE chat_queue_items SET position = ? WHERE chat_id = ? AND id = ?");
+      if (Number.isSafeInteger(position) && before?.position !== position && after?.position !== position) {
+        update.run(position, chatId, id);
+        return;
+      }
+      // Repeated insertions in the same gap can exhaust it. Re-space just the integer keys.
+      rows.splice(to, 0, moved!);
+      rows.forEach((row, index) => update.run((index + 1) * POSITION_STEP, chatId, row.id));
+    });
+  }
+
+  updateQueueState(chatId: string, paused: boolean, pauseReason?: string): void {
+    this.db.prepare(`INSERT INTO chat_state (chat_id, queue_paused, queue_pause_reason, updated_at)
+      VALUES (?, ?, ?, ?) ON CONFLICT (chat_id) DO UPDATE SET
+        queue_paused = excluded.queue_paused, queue_pause_reason = excluded.queue_pause_reason,
+        updated_at = excluded.updated_at WHERE chat_state.deleted_at IS NULL
+        AND (chat_state.queue_paused <> excluded.queue_paused OR chat_state.queue_pause_reason IS NOT excluded.queue_pause_reason)`)
+      .run(chatId, paused ? 1 : 0, paused ? pauseReason ?? null : null, new Date().toISOString());
   }
 }

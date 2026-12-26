@@ -2,6 +2,7 @@ import type { HostRecord } from "../../shared/contracts";
 import type { PaneHookState } from "../../shared/hook-contracts";
 import type { ChoiceKey, ChoicePaneState, PasteResult, SendResult, StartAgentResult, TypeCommandResult } from "../executions/AgentTerminal";
 import type { BorderBackup } from "../executions/ExecutionStore";
+import { readInputPane } from "../hooks/pane-state";
 import { HookStateService } from "../hooks/HookStateService";
 import type { RemoteCommandRunner } from "../remote";
 import { buildTmuxAttachCommand } from "../terminal/command";
@@ -23,7 +24,7 @@ export class TmuxBackend implements SessionBackend {
   private readonly probedPanes = new Map<string, PaneHookState[]>();
 
   constructor(
-    runner: RemoteCommandRunner,
+    private readonly runner: RemoteCommandRunner,
     options: {
       /** New sessions' shells start with Moshi's prompt marks when the host takes them. */
       shellIntegration?: { ensure(host: HostRecord): Promise<boolean> };
@@ -55,6 +56,9 @@ export class TmuxBackend implements SessionBackend {
     const panes = await this.hookStates.refresh(host, signal);
     this.probedPanes.set(host.id, panes);
     return panes;
+  }
+  inputPane(host: HostRecord, target: string): Promise<PaneHookState | undefined> {
+    return readInputPane(this.runner, host, target);
   }
   cachedPanes(hostId: string): PaneHookState[] | undefined {
     return this.probedPanes.get(hostId) ?? this.hookStates.panes(hostId);

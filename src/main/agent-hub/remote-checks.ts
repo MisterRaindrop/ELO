@@ -1,13 +1,22 @@
 import type { HostRecord } from "../../shared/contracts";
 import type { RemoteCommandRunner } from "../remote";
 import { remotePathPreamble } from "../remote-environment";
+import { waitWithSignal } from "../wait-with-signal";
 
-export async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
+/** Start owned work with a cancellable deadline. For a shared operation
+ * (such as a relay reconnect), cancel only the caller's wait. */
+export async function withTimeout<T>(
+  work: Promise<T> | ((signal: AbortSignal) => Promise<T>), ms: number, parent?: AbortSignal,
+): Promise<T> {
+  const controller = new AbortController();
+  const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
+  const timer = setTimeout(() => controller.abort(new Error("远程检查超时")), ms);
   try {
-    return await Promise.race([work, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("远程检查超时")), ms);
-    })]);
+    if (typeof work === "function") {
+      signal.throwIfAborted();
+      return await waitWithSignal(work(signal), signal);
+    }
+    return await waitWithSignal(work, signal);
   } finally {
     clearTimeout(timer);
   }
@@ -48,8 +57,8 @@ with socket.socket(socket.AF_UNIX) as sock:
 
 export async function checkRelayTools(runner: RemoteCommandRunner, host: HostRecord, socket: string, profile: string) {
   const start = performance.now();
-  const result = await withTimeout(runner.run(host, ["sh", "-c", checkScript, "moshi-check-relay", socket, profile],
-    { timeoutMs: 5_000 }), 5_500);
+  const result = await withTimeout(signal => runner.run(host, ["sh", "-c", checkScript, "moshi-check-relay", socket, profile],
+    { timeoutMs: 5_000, signal }), 5_500);
   if (result.exitCode !== 0 || !/^\d+$/u.test(result.stdout.trim())) {
     throw new Error("无法通过远端代理读取工具列表，请检查中继连接和远端 Python 3。");
   }

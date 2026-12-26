@@ -448,6 +448,22 @@ describe("installDualTrackIpcRouter", () => {
     router.dispose();
   });
 
+  it("measures one end-to-end invocation across direct, legacy and Rust routes", async () => {
+    const fake = createFakeIpcMain();
+    const bridge = createFakeCoreBridge();
+    const measure = vi.fn((_channel: string, run: () => unknown) => run());
+    const router = installDualTrackIpcRouter(fake.ipcMain, bridge, { isTrustedSender, measure });
+    const channel = "agent-hub:instructions-get";
+    fake.ipcMain.handle("skin:get", () => "skin");
+    fake.ipcMain.handle(channel, async () => "legacy");
+    expect(await fake.invoke("skin:get", trustedEvent)).toBe("skin");
+    expect(await fake.invoke(channel, trustedEvent)).toBe("legacy");
+    bridge.setDomainRust("agent-hub", true);
+    expect(await fake.invoke(channel, trustedEvent)).toMatchObject({ engine: "rust" });
+    expect(measure.mock.calls.map(([name]) => name)).toEqual(["skin:get", channel, channel]);
+    router.dispose();
+  });
+
   it("leaves unrouted channels completely unwrapped and restores ipcMain.handle cleanly on dispose", async () => {
     const fake = createFakeIpcMain();
     const originalHandle = fake.ipcMain.handle;

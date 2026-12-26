@@ -25,6 +25,21 @@ function memoryRepository(maxMessages?: number): BotRepository {
 }
 
 describe("BotRepository", () => {
+  it("checks every live root and thread in one lookup without reading messages or members", () => {
+    const core = new CoreDatabase(":memory:");
+    try {
+      const repo = new BotRepository(core);
+      core.db.exec(`INSERT INTO conversations(id, parent_id, kind, name, created_at, updated_at, archived_at) VALUES
+        ('a', NULL, 'group', 'a', 'now', 'now', NULL), ('b', NULL, 'group', 'b', 'now', 'now', 'gone'),
+        ('t', 'a', 'group', 't', 'now', 'now', NULL), ('u', 'b', 'group', 'u', 'now', 'now', NULL)`);
+      const prepare = vi.spyOn(core.db, "prepare");
+      expect(repo.listLiveConversationIds([])).toEqual(new Set());
+      expect(repo.listLiveConversationIds(["a", "b", "t", "u", "a", "missing"])).toEqual(new Set(["a", "t"]));
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(prepare.mock.calls[0][0]).not.toMatch(/members|messages|count/i);
+    } finally { core.close(); }
+  });
+
   it("reads 1,000 roots with members and latest messages in four queries regardless of thread count", () => {
     const core = new CoreDatabase(":memory:");
     try {
@@ -56,6 +71,12 @@ describe("BotRepository", () => {
       expect(conversations.at(-2)).toMatchObject({ id: "c1", memberIds: [], messageCount: 0 });
       expect(conversations.at(-2)).not.toHaveProperty("lastMessage");
       expect(conversations.at(-1)).toMatchObject({ id: "c2", messageCount: 2, lastMessage: message });
+      repository.appendMessage({ conversationId: "c1-1", sender: "me", text: "a\0b" + "汉".repeat(500) });
+      prepare.mockClear();
+      const threads = repository.threadPreviews(conversations.map(({ id }) => id));
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(threads).toHaveLength(5000);
+      expect(threads.find(({ thread }) => thread.id === "c1-1")?.last?.text).toBe("a\0b" + "汉".repeat(398));
     } finally { core.close(); }
   });
 

@@ -18,6 +18,8 @@ import { groupDeps, groupRoomActions } from "../bots/register-bot-group-ipc";
 import { resolveReplyTo } from "../bots/bot-group-reply";
 
 export interface MobileBotsOptions {
+  /** Coordinated host/session revision, including language but not probe timestamps. */
+  workspaceRevision?: () => string;
   repoRules?: {
     list(botId?: string): RepoRuleRecord[];
     save(draft: RepoRuleDraft): RepoRuleRecord;
@@ -42,6 +44,8 @@ export class MobileBots {
   private needsYouUnsubscribes: Array<() => void> = [];
   private lastNeedsYouRevision?: string;
   private needsYouQueued = false;
+  private snapshotGeneration = 0;
+  private cachedVersion?: { key: string; version: string; expiresAt: number; workspace?: AppSnapshot };
   constructor(
     private readonly bots: BotRepository,
     private readonly supervisor: BotSupervisor,
@@ -106,8 +110,11 @@ export class MobileBots {
     return this.needsYouSnapshot();
   }
 
-  needsYouSnapshot(): { rows: NeedsYouRow[]; count: number; revision: string } {
-    const rows = this.items?.needsYou(this.workspace().hosts.flatMap((host) => host.sessions)) ?? [];
+  needsYouRows(known?: Parameters<BotItemsService["needsYou"]>[2]): NeedsYouRow[] {
+    return this.items?.needsYou(this.workspace().hosts.flatMap((host) => host.sessions), undefined, known) ?? [];
+  }
+
+  needsYouSnapshot(rows = this.needsYouRows()): { rows: NeedsYouRow[]; count: number; revision: string } {
     // Ignore list ordering and object property ordering, but include card content and targets.
     const state = [...rows].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
       .map((row) => Object.fromEntries(Object.entries(row).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
@@ -133,7 +140,7 @@ export class MobileBots {
     if (!this.needsYouListeners.size) {
       this.lastNeedsYouRevision = this.needsYouSnapshot().revision;
       const notify = () => this.notifyNeedsYouChanged();
-      this.needsYouUnsubscribes = [this.executions.onChange?.(notify), this.bots.onChange(notify),
+      this.needsYouUnsubscribes = [this.executions.onChange?.(notify, { businessOnly: true }), this.bots.onChange(notify),
         this.options.subscribeNeedsYouChanges?.(notify)].filter((off): off is () => void => !!off);
     }
     this.needsYouListeners.add(listener);
@@ -147,6 +154,7 @@ export class MobileBots {
 
   /** Also usable by an item store or supervisor that owns the change event. */
   notifyNeedsYouChanged(): void {
+    this.snapshotGeneration++;
     for (const listener of this.snapshotListeners) listener();
     if (this.needsYouQueued || !this.needsYouListeners.size) return;
     this.needsYouQueued = true;
@@ -305,37 +313,52 @@ export class MobileBots {
     return { dataUrl };
   }
 
-  snapshot(): Promise<Awaited<ReturnType<MobileBots["snapshotPayload"]>> & { snapshotVersion: string }>;
+  snapshot(): Promise<Omit<ReturnType<MobileBots["snapshotPayload"]>, "expiresAt"> & { snapshotVersion: string }>;
   snapshot(value: unknown): Promise<
-    (Awaited<ReturnType<MobileBots["snapshotPayload"]>> & { snapshotVersion: string }) |
+    (Omit<ReturnType<MobileBots["snapshotPayload"]>, "expiresAt"> & { snapshotVersion: string }) |
     UnchangedBotSnapshot
   >;
   async snapshot(value?: unknown) {
-    const payload = await this.snapshotPayload();
+    // Resolve external settings before taking a synchronous Core snapshot.
+    // A matching client need not hydrate or hash any messages, avatars or activities.
+    const defaultModelLabel = await this.defaultModel();
+    const replying = this.supervisor.replying();
+    const revision = this.bots.snapshotRevision();
+    const workspace = this.items && !this.options.workspaceRevision ? this.workspace() : undefined;
+    const key = JSON.stringify([revision, this.snapshotGeneration, this.options.workspaceRevision?.(), replying, defaultModelLabel]);
+    const cached = this.cachedVersion;
+    if (revision && cached?.key === key && cached.workspace === workspace && Date.now() < cached.expiresAt) {
+      const unchanged = unchangedBotSnapshot(value, cached.version);
+      if (unchanged) return unchanged;
+    }
+    const { expiresAt, ...payload } = this.snapshotPayload(defaultModelLabel, replying);
     const snapshotVersion = createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 24);
+    if (revision) this.cachedVersion = { key, version: snapshotVersion, expiresAt, workspace };
     return unchangedBotSnapshot(value, snapshotVersion) ?? { ...payload, snapshotVersion };
   }
 
-  private async snapshotPayload() {
+  private snapshotPayload(defaultModelLabel: string, replying: ReturnType<BotSupervisor["replying"]>) {
     const workspace = this.bots.snapshot();
-    const working = this.supervisor.workingConversations();
-    const needsYou = this.needsYouSnapshot();
+    const active = this.executions.active();
+    const working = this.supervisor.workingConversations(active, replying);
+    const summaries = this.supervisor.threadSummariesByParent?.(workspace.conversations.map((c) => c.id), working);
+    const pendingApprovals = active.some((e) => e.state === "waiting_approval") ? this.executions.pendingApprovals(active) : [];
+    const sources = { bots: workspace.bots, executions: active, approvals: pendingApprovals, expiresAt: Infinity };
+    const needsYou = this.needsYouSnapshot(this.needsYouRows(sources));
     return {
       ...workspace,
       bots: workspace.bots.map(phoneAvatar),
       // Every task thread with its status, so the phone can name, badge and open one from the list or a notification.
       threads: workspace.conversations.flatMap((conversation) =>
-        this.supervisor.threadSummaries(conversation.id, working).map((thread) => ({ ...thread, parentId: conversation.id }))),
+        (summaries ? summaries.get(conversation.id) ?? [] : this.supervisor.threadSummaries(conversation.id, working))
+          .map((thread) => ({ ...thread, parentId: conversation.id }))),
       schedules: this.schedules.list(),
       scheduleRuns: this.schedules.runs({ limit: 100 }),
-      replying: this.supervisor.replying(),
+      replying,
       executions: this.executions.list({ limit: 100 }).map(publicExecution),
-      pendingApprovals: this.executions.active()
-        .filter((execution) => execution.state === "waiting_approval")
-        .map((execution) => this.executions.pendingApproval(execution.id))
-        .filter((approval) => approval !== undefined)
-        .map(({ paneSeq: _paneSeq, ...approval }) => approval),
-      defaultModelLabel: await this.defaultModel(),
+      pendingApprovals,
+      defaultModelLabel,
+      expiresAt: sources.expiresAt,
       needsYou: needsYou.rows,
       needsYouRevision: needsYou.revision,
     };

@@ -150,6 +150,31 @@ describe.skipIf(process.platform === "win32")("DaemonManager views with POSIX sh
     again.kill();
   });
 
+  it("shares one targeted listener per terminal and releases it on last detach or disconnect", async () => {
+    const client = manager["own"]!.client;
+    const global = vi.spyOn(client, "onEvent");
+    const scoped = vi.spyOn(client, "onSessionEvent");
+    try {
+      const first = await manager.attach("v1", { onData: vi.fn() });
+      const second = await manager.attach("v1", { onData: vi.fn() });
+      expect(scoped).toHaveBeenCalledExactlyOnceWith("v1", expect.any(Function));
+      expect(global).not.toHaveBeenCalled();
+      await first.detach();
+      expect(client["sessionListeners"].get("v1")?.size).toBe(1);
+      await second.detach();
+      expect(client["sessionListeners"].size).toBe(0);
+      const onDisconnect = vi.fn();
+      await manager.attach("v1", { onData: vi.fn(), onDisconnect });
+      manager.stop();
+      expect(onDisconnect).toHaveBeenCalledOnce();
+      expect(client["sessionListeners"].size).toBe(0);
+      expect(manager["subscriptions"].size).toBe(0);
+    } finally {
+      global.mockRestore();
+      scoped.mockRestore();
+    }
+  });
+
   it("gives a view attached during heavy output its snapshot and then each later byte exactly once", { timeout: 30_000 }, async () => {
     const first = await openDaemonPty(manager, "v1", 80, 24);
     const firstOut = collect(first);

@@ -236,6 +236,17 @@ export class BotRepository {
     return row ? toBot(row) : undefined;
   }
 
+  listLiveConversationIds(ids: string[]): Set<string> {
+    if (!ids.length) return new Set();
+    const rows = this.core.db.prepare(`
+      SELECT c.id FROM json_each(?) input
+      JOIN conversations c ON c.id = input.value
+      LEFT JOIN conversations p ON p.id = c.parent_id
+      WHERE c.archived_at IS NULL AND (c.parent_id IS NULL OR (p.id IS NOT NULL AND p.archived_at IS NULL))
+    `).all(JSON.stringify([...new Set(ids)]));
+    return new Set(rows.map((row) => row.id as string));
+  }
+
   getConversation(id: string): BotConversationRecord | undefined {
     const row = this.conversationRow(id);
     if (!row) return undefined;
@@ -250,6 +261,44 @@ export class BotRepository {
       WHERE conversation_id = (SELECT COALESCE(parent_id, id) FROM conversations WHERE id = ?)
     `).all(id) as Array<{ bot_id: string }>;
     return rows.map((row) => row.bot_id);
+  }
+
+  /** Core stores share one connection. total_changes covers its own writes
+   * (including schedules and approvals), data_version covers other writers. */
+  snapshotRevision(): string | undefined {
+    if (this.core.db.isTransaction) return undefined;
+    const row = this.core.db.prepare("SELECT total_changes() AS local, data_version AS external FROM pragma_data_version").get()!;
+    return `${row.local}:${row.external}`;
+  }
+
+  /** One indexed last-message and latest-execution seek per thread. Avoid
+   * hydrating the execution JSON, message metadata or turn model switches. */
+  threadPreviews(parentIds: readonly string[]) {
+    if (!parentIds.length) return [];
+    const rows = this.core.db.prepare(`
+      SELECT c.id, c.parent_id, c.name, c.task_id, c.review_state, c.review_queued_at,
+             c.read_at, c.created_at, c.updated_at, e.bot_id, e.host_id, e.agent,
+             m.sender, substr(CAST(m.text AS BLOB), 1, 1203) AS preview, m.created_at AS message_at
+      FROM conversations c
+      LEFT JOIN executions e ON e.rowid = (
+        SELECT rowid FROM executions WHERE conversation_id = c.id ORDER BY created_at DESC, rowid DESC LIMIT 1
+      )
+      LEFT JOIN messages m ON m.seq = (
+        SELECT seq FROM messages WHERE conversation_id = c.id ORDER BY seq DESC LIMIT 1
+      )
+      WHERE c.parent_id IN (SELECT value FROM json_each(?)) AND c.task_id IS NOT NULL AND c.archived_at IS NULL
+      ORDER BY c.created_at, c.rowid
+    `).all(JSON.stringify(parentIds)) as unknown as Array<ConversationRow & {
+      bot_id: string | null; host_id: string; agent: string | null;
+      sender: MessageRow["sender"] | null; preview: Uint8Array; message_at: string;
+    }>;
+    return rows.map((row) => ({
+      thread: toThreadRow(row),
+      latest: row.bot_id ? { botId: row.bot_id, hostId: row.host_id, ...(isAgentBackendId(row.agent) ? { agent: row.agent } : {}) } : undefined,
+      // TEXT truncates at embedded NULs. 3 UTF-8 bytes per UTF-16 unit
+      // covers 400 units plus one to distinguish an ellipsis from an exact fit.
+      last: row.sender ? { sender: row.sender, text: messageTextDecoder.decode(row.preview).slice(0, 401), createdAt: row.message_at } : undefined,
+    }));
   }
 
   /** A conversation's task threads, oldest first. */

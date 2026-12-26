@@ -1,3 +1,4 @@
+import { localPerformance } from "../health/local-performance";
 import { extname, isAbsolute } from "node:path";
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
@@ -28,6 +29,12 @@ export function registerDiagnosticsIpc({
   chooseSavePath?: ChooseSavePath;
   diagnosticOptions?: DiagnosticOptions;
 }): () => void {
+  ipcMain.handle(diagnosticsChannels.localPerformance, (event) => {
+    if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame || !trustedSender(event)) {
+      throw new Error("Untrusted diagnostics request");
+    }
+    return localPerformance.snapshot();
+  });
   ipcMain.handle(diagnosticsChannels.export, async (event, value: unknown, ...extra: unknown[]): Promise<DiagnosticsExportResult> => {
     if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame || !trustedSender(event)) {
       throw new Error("Untrusted diagnostics export request");
@@ -52,5 +59,8 @@ export function registerDiagnosticsIpc({
     await exportDiagnosticBundle(bundle, filePath);
     return { filePath, format, summary };
   });
-  return () => ipcMain.removeHandler(diagnosticsChannels.export);
+  return () => {
+    ipcMain.removeHandler(diagnosticsChannels.localPerformance);
+    ipcMain.removeHandler(diagnosticsChannels.export);
+  };
 }

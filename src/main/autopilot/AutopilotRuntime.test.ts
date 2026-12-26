@@ -146,6 +146,28 @@ async function initWorktreeProject(setupCommands: string[] = []): Promise<Autopi
 }
 
 describe("Autopilot runtime", () => {
+  it("drives local work independently and pumps a remote project when its probe settles", async () => {
+    const remote = saveProject({ location: { kind: "ssh", hostId: host.id }, path: "/srv/project" });
+    const local = saveProject();
+    await writeFile(options.cliPath, "console.log('fixture');");
+    sshRun.mockImplementation(async (_target, argv) => ({
+      stdout: argv.at(-1) === "--version" ? "codex-cli 1.0.0" : "/home/dev/.moshi/bin/moshi", stderr: "", exitCode: 0,
+    }));
+    let resolve!: () => void;
+    const probe = new Promise<void>((done) => { resolve = done; });
+    const remoteRun = enqueue(remote);
+    const localRun = enqueue(local);
+    runtime.store.updateRun(remoteRun.id, { state: "running" });
+    const history = vi.spyOn(runtime.store, "listRuns");
+    await runtime.start(new Map([[host.id, probe]]));
+    await waitForState(localRun.id, "silent_done");
+    expect(runtime.store.getRun(remoteRun.id)?.state).toBe("queued");
+    expect(sshRun).not.toHaveBeenCalled();
+    resolve();
+    await waitForState(remoteRun.id, "silent_done");
+    expect(history).not.toHaveBeenCalled();
+  });
+
   it("removes a failed setup worktree and records the rollback in SQLite", async () => {
     const project = await initWorktreeProject(["echo setup > incomplete; exit 4"]);
     const run = enqueue(project, false);

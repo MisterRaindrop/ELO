@@ -118,7 +118,8 @@ it("pauses each capture and restores the final bounded viewport under continuous
   await expect(restoring).resolves.toBe(true);
   expect(setProducerPaused.mock.calls).toEqual([[true], [false], [true], [false], [true], [false]]);
   expect(sendRecovery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    reset: true, data: "viewport 3\x18\x1b[?2026l", outputSeq: finalOffset,
+    reset: true, data: "viewport 3\x18\x1b[?2026l",
+    outputSeq: finalOffset, outputGap: "restore-overflow",
   }));
   expect(goLive).toHaveBeenCalledOnce();
   expect(subscriber.output).toBe("live");
@@ -147,6 +148,7 @@ it("resumes live delivery after a capture deadline, an undefined snapshot and a 
     await expect(restoring).resolves.toBe(true);
     expect(sendRecovery).toHaveBeenCalledExactlyOnceWith({
       connectionId: "c1", data: "\x18\x1b[?2026l", outputSeq: "while parked".length,
+      outputGap: "restore-failed",
     });
     expect(goLive).toHaveBeenCalledOnce();
     expect(subscriber.output).toBe("live");

@@ -168,7 +168,9 @@ describe('terminal checkpoint serialization', () => {
       await serializeTerminalCheckpointWithinLimit(threeRows, metadata, 64 * 1024), 'utf8'
     )).toBeGreaterThan(maxBytes)
 
+    const replayWrite = vi.spyOn(HeadlessEmulator.prototype, 'writeSync')
     const trimmed = await serializeTerminalCheckpointWithinLimit(snapshot, metadata, maxBytes)
+    expect(replayWrite).not.toHaveBeenCalled()
     expect(trimmed).toBe(expected)
     const path = join(dir, 'checkpoint.json')
     await writeFile(path, trimmed)
@@ -178,6 +180,19 @@ describe('terminal checkpoint serialization', () => {
     expect(restored.getVisibleLines()).toEqual(source.getVisibleLines())
     expect(restored.getSnapshot().snapshotAnsi).toContain('history-12 🐈')
     expect(restored.getSnapshot().snapshotAnsi).not.toContain('history-11')
+  })
+
+  it('bounds serialization probes for styled history and preserves the visible frame', async () => {
+    const source = terminal()
+    await source.write(Array.from({ length: 1024 }, (_, i) => `\x1b[3${i % 7}mrow-${i}\x1b[0m\r\n`).join('') + 'prompt> ')
+    const snapshot = source.getSnapshot()
+    const snapshots = vi.spyOn(HeadlessEmulator.prototype, 'getSnapshot')
+    const trimmed = await serializeTerminalCheckpointWithinLimit(snapshot, metadata, 4096)
+    expect(Buffer.byteLength(trimmed)).toBeLessThanOrEqual(4096)
+    expect(snapshots.mock.calls.length).toBeLessThanOrEqual(8)
+    const restored = await replay(JSON.parse(trimmed))
+    expect(restored.getVisibleLines()).toEqual(source.getVisibleLines())
+    expect(restored.getSnapshot().snapshotAnsi).toContain('row-1021')
   })
 
   it('keeps an existing checkpoint when even the visible frame and metadata exceed the limit', async () => {

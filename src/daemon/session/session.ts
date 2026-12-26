@@ -15,6 +15,7 @@ import { homedir } from 'node:os'
 import { win32 } from 'node:path'
 import type { IPty } from 'node-pty'
 import { HeadlessEmulator } from '../emulation/headless-emulator'
+import { LOG_BATCH_HEADER_BYTES, LOG_FRAME_HEADER_BYTES, logRecordBytes } from '../history/terminal-history-log'
 import type { PendingOutputRecord, TerminalInfo, TerminalOptions } from '../protocol/daemon-protocol'
 import type { TerminalSnapshot } from '../protocol/terminal-snapshot'
 import { capturePane, type CaptureOptions } from '../terminal/capture-pane'
@@ -24,8 +25,15 @@ import type { SessionSubagent } from '../../shared/subagent-roster'
 import { createProgramStatusOscScanner } from '../../shared/program-status/osc-scanner'
 import { SubagentRoster } from '../agent/subagent-state'
 
-// Count UTF-16 units; even JSON escape expansion stays below the NDJSON line cap.
+// Count encoded UTF-8 log frames, including batch and resize headers.
 const PENDING_OUTPUT_MAX_BYTES = 2 * 1024 * 1024
+const PENDING_OUTPUT_FLUSH_BYTES = 256 * 1024
+
+type HistoryBudget = {
+  reserve(bytes: number): boolean
+  release(bytes: number): void
+  flushSoon(): void
+}
 // A paused reader that stops answering: give the stream backlog up rather than freeze the shell.
 const STREAM_STALL_RELEASE_MS = 10_000
 // tmux kill-session hangs up the pane; a program that ignores SIGHUP is killed after this.
@@ -86,6 +94,7 @@ export type SessionListener = {
 
 export type TakePendingOutputResult = {
   records: PendingOutputRecord[]
+  bytes: number
   seq: number
   overflowed: boolean
 }
@@ -226,6 +235,7 @@ export class Session {
   readonly hookPayloads = new Map<'stop' | 'permission', string>()
   private guardedWrites: Promise<unknown> = Promise.resolve()
   private pendingOutputRecords: PendingOutputRecord[] = []
+  private historyBudget?: HistoryBudget
   private pendingOutputBytes = 0
   private pendingOutputOverflowed = false
   private pendingOutputSeq = 0
@@ -420,31 +430,48 @@ export class Session {
     this.dirty = true
   }
 
+  /** The daemon owns one shared budget. Account for any data received before open(). */
+  setHistoryBudget(budget?: HistoryBudget): void {
+    this.historyBudget?.release(this.pendingOutputBytes)
+    this.historyBudget = budget
+    if (budget && !budget.reserve(this.pendingOutputBytes)) {
+      this.pendingOutputBytes = 0
+      this.requestCheckpoint()
+      budget.flushSoon()
+    }
+  }
+
   private record(record: PendingOutputRecord): void {
     this.dirty = true
     if (this.pendingOutputOverflowed) {
       return
     }
-    const bytes = record.kind === 'output' ? record.data.length : 8
-    if (this.pendingOutputBytes + bytes > PENDING_OUTPUT_MAX_BYTES) {
-      this.pendingOutputRecords = []
-      this.pendingOutputBytes = 0
-      this.pendingOutputOverflowed = true
+    const last = this.pendingOutputRecords.at(-1)
+    const merge = record.kind === 'output' && last?.kind === 'output' && last.data.length < 64 * 1024
+    const bytes = logRecordBytes(record) + (last ? 0 : LOG_BATCH_HEADER_BYTES) - (merge ? LOG_FRAME_HEADER_BYTES : 0)
+    const next = this.pendingOutputBytes + bytes
+    if (next > PENDING_OUTPUT_MAX_BYTES || (this.historyBudget && !this.historyBudget.reserve(bytes))) {
+      this.requestCheckpoint()
+      this.historyBudget?.flushSoon()
       return
     }
     // Coalesce small adjacent output records to reduce log-frame overhead.
-    const last = this.pendingOutputRecords.at(-1)
-    if (record.kind === 'output' && last?.kind === 'output' && last.data.length < 64 * 1024) {
+    if (merge) {
       last.data += record.data
     } else {
       this.pendingOutputRecords.push(record)
     }
-    this.pendingOutputBytes += bytes
+    this.pendingOutputBytes = next
+    if (next >= PENDING_OUTPUT_FLUSH_BYTES && next - bytes < PENDING_OUTPUT_FLUSH_BYTES) {
+      this.historyBudget?.flushSoon()
+    }
   }
 
   /** Drain in one synchronous turn so no PTY bytes can be written twice. */
   takePendingOutput(): TakePendingOutputResult {
     const records = this.pendingOutputRecords
+    const bytes = this.pendingOutputBytes
+    this.historyBudget?.release(bytes)
     const overflowed = this.pendingOutputOverflowed
     this.pendingOutputRecords = []
     this.pendingOutputBytes = 0
@@ -453,11 +480,12 @@ export class Session {
     if (records.length > 0 || overflowed) {
       this.pendingOutputSeq += 1
     }
-    return { records, seq: this.pendingOutputSeq, overflowed }
+    return { records, bytes, seq: this.pendingOutputSeq, overflowed }
   }
 
   /** The next history write must be a full checkpoint (the log is full). */
   requestCheckpoint(): void {
+    this.historyBudget?.release(this.pendingOutputBytes)
     this.pendingOutputRecords = []
     this.pendingOutputBytes = 0
     this.pendingOutputOverflowed = true

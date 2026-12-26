@@ -79,6 +79,47 @@ describe("Mac Relay transport", () => {
     expect(sockets).toHaveLength(4);
   });
 
+  it("coalesces wakes during hello and keeps data sessions alive on a successful probe", async () => {
+    transport.wake();
+    const control = await hello();
+    transport.wake();
+    await ack(control);
+    control.event({ type: "connected", controlGen: generation, kind: "bulk", deviceId: "phone", connectionId: "c".repeat(32) });
+    transport.wake();
+    transport.wake(false);
+    expect(control.ping).toHaveBeenCalledOnce();
+    control.emit("pong");
+    await vi.advanceTimersByTimeAsync(5_001);
+    expect(sockets).toHaveLength(2);
+    expect(control.terminate).not.toHaveBeenCalled();
+    expect(sockets[1]!.terminate).not.toHaveBeenCalled();
+    expect(transport.state).toBe("connected");
+  });
+
+  it("only replaces a nonresponsive generation and keeps backoff across network notifications", async () => {
+    const control = await hello();
+    await ack(control);
+    transport.wake();
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(control.terminate).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(control.terminate).toHaveBeenCalledOnce();
+    expect(transport.state).toBe("reconnecting");
+    transport.wake(false);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    const next = await hello();
+    await ack(next);
+    control.emit("close");
+    expect(transport.state).toBe("connected");
+    transport.wake();
+    transport.stop();
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(sockets).toHaveLength(2);
+    expect(transport.state).toBe("off");
+  });
+
   it("sends periodic pings and reconnects 35 seconds after the last pong", async () => {
     const control = await hello();
     await ack(control);
@@ -270,7 +311,7 @@ describe("Mac Relay transport", () => {
     expect(attach).toHaveBeenCalledOnce();
   });
 
-  it("cancels scheduled data dial retries on disconnectDevice, wake, and stop", async () => {
+  it("cancels scheduled data dial retries on disconnectDevice, failed wake probes, and stop", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const control = await hello();
     await ack(control);
@@ -284,8 +325,10 @@ describe("Mac Relay transport", () => {
 
     control.event({ type: "connected", controlGen: generation, kind: "interactive", deviceId: "phone", connectionId: "6".repeat(32) });
     sockets[2]!.emit("error", transient);
+    control.ping.mockImplementationOnce((callback: (error: Error) => void) => callback(transient));
     transport.wake();
-    expect(sockets).toHaveLength(4);
+    expect(sockets).toHaveLength(3);
+    expect(control.terminate).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(1_000);
     expect(sockets).toHaveLength(4);
 

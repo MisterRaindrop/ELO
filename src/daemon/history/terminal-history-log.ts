@@ -9,6 +9,8 @@ import type { PendingOutputRecord } from '../protocol/daemon-protocol'
 const LOG_MAGIC = 'OCKL'
 const LOG_FORMAT_VERSION = 1
 export const LOG_HEADER_BYTES = 9
+export const LOG_BATCH_HEADER_BYTES = 9
+export const LOG_FRAME_HEADER_BYTES = 5
 
 const FRAME_BATCH = 0x01
 const FRAME_OUTPUT = 0x02
@@ -49,31 +51,27 @@ export function decodeLogHeader(buffer: Buffer): number | null {
   return buffer.readUInt32LE(5)
 }
 
-export function encodeLogBatch(seq: number, records: PendingOutputRecord[]): Buffer {
-  let byteLength = 9
-  const outputPayloads: Buffer[] = []
-  for (const record of records) {
-    if (record.kind === 'output') {
-      const payload = Buffer.from(record.data, 'utf8')
-      outputPayloads.push(payload)
-      byteLength += 5 + payload.length
-    } else {
-      byteLength += record.kind === 'resize' ? 9 : 5
-    }
-  }
+export function logRecordBytes(record: PendingOutputRecord): number {
+  return LOG_FRAME_HEADER_BYTES + (record.kind === 'output'
+    ? Buffer.byteLength(record.data, 'utf8') : record.kind === 'resize' ? 4 : 0)
+}
+
+export function logBatchBytes(records: PendingOutputRecord[]): number {
+  return records.reduce((bytes, record) => bytes + logRecordBytes(record), LOG_BATCH_HEADER_BYTES)
+}
+
+export function encodeLogBatch(seq: number, records: PendingOutputRecord[], byteLength = logBatchBytes(records)): Buffer {
   const batch = Buffer.allocUnsafe(byteLength)
   batch.writeUInt8(FRAME_BATCH, 0)
   batch.writeUInt32LE(4, 1)
   batch.writeUInt32LE(seq >>> 0, 5)
-  let offset = 9
-  let outputIndex = 0
+  let offset = LOG_BATCH_HEADER_BYTES
   for (const record of records) {
     if (record.kind === 'output') {
       batch.writeUInt8(FRAME_OUTPUT, offset)
-      const payload = outputPayloads[outputIndex++]
-      batch.writeUInt32LE(payload.length, offset + 1)
-      payload.copy(batch, offset + 5)
-      offset += 5 + payload.length
+      const written = batch.write(record.data, offset + LOG_FRAME_HEADER_BYTES, 'utf8')
+      batch.writeUInt32LE(written, offset + 1)
+      offset += LOG_FRAME_HEADER_BYTES + written
     } else if (record.kind === 'resize') {
       batch.writeUInt8(FRAME_RESIZE, offset)
       batch.writeUInt32LE(4, offset + 1)
@@ -86,6 +84,7 @@ export function encodeLogBatch(seq: number, records: PendingOutputRecord[]): Buf
       offset += 5
     }
   }
+  if (offset !== byteLength) throw new Error('History log batch size mismatch')
   return batch
 }
 

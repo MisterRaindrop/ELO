@@ -23,6 +23,7 @@ export interface RemoteMcpInstallerOptions {
   profile: string;
   knownHostedUrl?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 /** Ephemeral input for additional inspections. Never store these file contents in a snapshot. */
@@ -388,12 +389,13 @@ function frame(stdout: string, marker: string, end: string, length: number): str
 
 async function runScript(
   host: HostRecord,
-  options: Pick<RemoteMcpInstallerOptions, "runner" | "timeoutMs">,
+  options: Pick<RemoteMcpInstallerOptions, "runner" | "timeoutMs" | "signal">,
   script: string,
   args: readonly string[],
   stdin?: string,
 ): Promise<string> {
   const result = await options.runner.run(host, ["sh", "-c", script, "moshi-remote-mcp", ...args], {
+    signal: options.signal,
     timeoutMs: options.timeoutMs ?? 20_000,
     stdin,
   });
@@ -415,7 +417,7 @@ function parseSnapshot(path: string, hash: string, data: string): ConfigSnapshot
   }
 }
 
-async function probe(host: HostRecord, options: Pick<RemoteMcpInstallerOptions, "runner" | "timeoutMs">, selection: readonly AgentHubClientId[]) {
+async function probe(host: HostRecord, options: Pick<RemoteMcpInstallerOptions, "runner" | "timeoutMs" | "signal">, selection: readonly AgentHubClientId[]) {
   const stdout = await runScript(host, options, probeScript,
     selection.flatMap((client) => [client, editors[client].relativePath]));
   const [encodedHome, ...lines] = frame(stdout, "MOSHI_MCP_PROBE_V1", "MOSHI_MCP_PROBE_END", selection.length + 1);
@@ -541,10 +543,12 @@ async function editRemoteMcp(
 export async function withRemoteMcpConfig<T>(
   host: HostRecord, client: AgentHubClientId, runner: RemoteCommandRunner,
   edit: (raw: string | null, detected: boolean, path: string) => Promise<{ result: T; text?: string }>,
+  signal?: AbortSignal,
 ): Promise<T> {
   const { relativePath } = editors[client];
   return withFileLock(`${host.id}\0${relativePath}`, async () => {
-    const options = { runner, timeoutMs: 8_000 };
+    signal?.throwIfAborted();
+    const options = { runner, timeoutMs: 8_000, signal };
     const { remoteHome, configs: [{ config, detected }] } = await probe(host, options, [client]);
     if (config.state !== "read") throw new Error(configReadError);
     const { result, text } = await edit(config.text, detected, underPath(remoteHome, relativePath));

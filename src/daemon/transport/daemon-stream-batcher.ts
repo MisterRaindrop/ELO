@@ -3,16 +3,13 @@
  * daemon-stream-data-batcher.ts (with daemon-stream-data-batch.ts and daemon-stream-held-refill.ts).
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  *
- * Moshi keeps Orca's order guarantees and batches ordinary output every 2 ms per client;
- * a session's entries never overtake each other, floods are written in 64K slices while the
- * socket stays shallow (128K), and DaemonStreamBackpressure pauses the PTY of a session whose
- * stream backs up. Dropped: binary framing (NDJSON only), background-terminal keep-tail dropping
- * and query salvage. A stalled reader's session (no progress past Orca's stall watchdog) has its
- * queued output dropped and gets one `dataGap` event; the client re-attaches for a snapshot.
+ * Batch ordinary NDJSON output every 2 ms per client, preserving each session's stream order.
+ * A sole reader can pause its PTY until the stall watchdog fires. A slow observer of a shared
+ * PTY gets an ordered dataGap instead, so it can re-attach without stopping other readers.
  */
 import type { Socket } from 'node:net'
 import { encodeNdjson } from '../shared/ndjson-framer'
-import { DaemonStreamBackpressure } from './daemon-stream-backpressure'
+import { DaemonStreamBackpressure, STREAM_ENTRY_OVERHEAD_BYTES } from './daemon-stream-backpressure'
 import { TerminalTextQueue } from './terminal-text-queue'
 import type { DaemonEvent } from '../protocol/daemon-protocol'
 
@@ -22,6 +19,10 @@ const BULK_SOCKET_WRITE_GATE_BYTES = 128 * 1024
 const BULK_WRITE_SLICE_CHARS = 64 * 1024
 const FAST_PATH_MAX_CHARS = 512
 const FAST_PATH_COOLDOWN_MS = 4
+const SHARED_READER_HIGH_WATER_BYTES = 2 * 1024 * 1024
+// Leave room above the 4 MiB producer pause threshold for output already in transit.
+const CLIENT_HARD_LIMIT_BYTES = 8 * 1024 * 1024
+const SHARED_FRAME_CACHE_BYTES = 1024 * 1024
 
 function endsWithHighSurrogate(data: string): boolean {
   const last = data.charCodeAt(data.length - 1)
@@ -29,20 +30,25 @@ function endsWithHighSurrogate(data: string): boolean {
 }
 
 class Entry extends TerminalTextQueue {
-  constructor(readonly sessionId: string, data: string, readonly control?: DaemonEvent) {
+  constructor(readonly sessionId: string, data: string, readonly control?: string, readonly onComplete?: () => void) {
     super(data)
+  }
+
+  get bytes(): number {
+    return STREAM_ENTRY_OVERHEAD_BYTES + 2 * (this.control?.length ?? this.length)
   }
 }
 
 type PendingBatch = {
   queue: Entry[]
-  queuedCharsBySession: Map<string, number>
+  waitingForDrain: boolean
   timer: ReturnType<typeof setTimeout> | null
   immediate: NodeJS.Immediate | null
 }
 
 export type StreamBatcherOptions = {
   now?: () => number
+  isOnlyReader?: (clientId: string, sessionId: string) => boolean
   onProducerBackpressureChanged?: (
     sessionId: string,
     paused: boolean,
@@ -52,54 +58,61 @@ export type StreamBatcherOptions = {
 
 export class DaemonStreamBatcher {
   private readonly pending = new Map<string, PendingBatch>()
-  // A completed batch is deleted, so the cooldown belongs to the client.
   private readonly lastImmediateFlushAt = new Map<string, number>()
   private readonly now: () => number
-  private readonly backpressure: DaemonStreamBackpressure | undefined
-  /** Sessions whose stalled output was dropped; their next data goes out after one dataGap. */
-  private readonly gapped = new Set<string>()
+  private readonly isOnlyReader: (clientId: string, sessionId: string) => boolean
+  private readonly backpressure: DaemonStreamBackpressure
+  private readonly gaps = new Map<string, Map<string, { pending: boolean }>>()
+  private readonly controlLines = new WeakMap<DaemonEvent, string>()
+  // Readers with different queue boundaries may need different frames for the same PTY output.
+  // Share only identical slices of a shared session during the current flush turn.
+  private readonly sharedLines = new Map<string, Map<string, string>>()
+  private sharedLineBytes = 0
+  private clearLines?: NodeJS.Immediate
 
   constructor(
     private readonly getStreamSocket: (clientId: string) => Socket | null | undefined,
     options: StreamBatcherOptions = {}
   ) {
     this.now = options.now ?? (() => performance.now())
-    this.backpressure = options.onProducerBackpressureChanged
-      ? new DaemonStreamBackpressure(
-          options.onProducerBackpressureChanged,
-          (sessionId) => this.backpressure?.isStallReleased(sessionId) === true,
-          () => true,
-          (sessionId) => this.dropStalled(sessionId)
-        )
-      : undefined
+    this.isOnlyReader = options.isOnlyReader ?? (() => true)
+    this.backpressure = new DaemonStreamBackpressure(
+      options.onProducerBackpressureChanged ?? (() => {}),
+      (clientId, sessionId) => this.isOnlyReader(clientId, sessionId) && !this.gaps.get(clientId)?.get(sessionId)?.pending,
+      (clientId, sessionId) => this.markGap(clientId, sessionId)
+    )
+  }
+
+  /** A new reader must be able to unpause a terminal before the next PTY output arrives. */
+  readersChanged(): void {
+    this.backpressure.refresh()
   }
 
   enqueue(clientId: string, sessionId: string, data: string): void {
     const socket = this.streamOf(clientId)
-    if (!socket) {
-      return
-    }
+    if (!socket || !data.length) return
+    const gap = this.gaps.get(clientId)?.get(sessionId)
+    if (gap?.pending) return
+    if (gap) this.forgetGap(clientId, sessionId)
     const batch = this.batchFor(clientId)
-    if (this.backpressure?.isStallReleased(sessionId)) {
-      // The reader stopped draining; keep the producer running and let it re-snapshot later.
-      this.markGap(clientId, batch, sessionId)
-      return
-    }
-    // Once its backlog is gone the session is no longer released; a later stall gaps again.
-    const wasGapped = this.gapped.size > 0 && this.gapped.delete(`${clientId}\u0000${sessionId}`)
     const wasEmpty = batch.queue.length === 0
     const last = batch.queue.at(-1)
-    if (last && !last.control && last.sessionId === sessionId) {
-      last.append(data)
-    } else {
-      batch.queue.push(new Entry(sessionId, data))
+    const append = last && !last.control && last.sessionId === sessionId
+    const bytes = data.length * 2 + (append ? 0 : STREAM_ENTRY_OVERHEAD_BYTES)
+    const total = this.backpressure.bytesForClient(clientId) + bytes
+    if (total > CLIENT_HARD_LIMIT_BYTES || (
+      total > SHARED_READER_HIGH_WATER_BYTES && !this.isOnlyReader(clientId, sessionId) &&
+      (batch.waitingForDrain || socket.writableNeedDrain || socket.writableLength >= BULK_SOCKET_WRITE_GATE_BYTES)
+    )) {
+      this.markGap(clientId, sessionId)
+      return
     }
-    const chars = (batch.queuedCharsBySession.get(sessionId) ?? 0) + data.length
-    batch.queuedCharsBySession.set(sessionId, chars)
-    this.backpressure?.setQueuedChars(clientId, sessionId, chars)
+    if (append) last.append(data)
+    else batch.queue.push(new Entry(sessionId, data))
+    this.backpressure.adjustQueuedBytes(clientId, sessionId, bytes)
     // Give a trailing high surrogate the usual window to join the next data event.
     if (
-      wasEmpty && batch.timer === null && batch.immediate === null && !wasGapped &&
+      wasEmpty && batch.timer === null && batch.immediate === null && !gap && !batch.waitingForDrain &&
       data.length <= FAST_PATH_MAX_CHARS && !endsWithHighSurrogate(data) &&
       socket.writableLength < SHALLOW_SOCKET_WRITE_GATE_BYTES &&
       process.env.MOSHI_DISABLE_FASTPATH !== '1' &&
@@ -116,41 +129,56 @@ export class DaemonStreamBatcher {
 
   /** Keep control events at their position in the session stream (exit after the last output). */
   enqueueControl(clientId: string, sessionId: string, control: DaemonEvent): void {
-    if (!this.streamOf(clientId)) {
+    if (control.event === 'attached' || control.event === 'exit' || control.event === 'closed') {
+      this.forgetGap(clientId, sessionId)
+    }
+    let line = this.controlLines.get(control)
+    if (!line) {
+      line = encodeNdjson(control)
+      this.controlLines.set(control, line)
+    }
+    this.queueControl(clientId, new Entry(sessionId, '', line))
+  }
+
+  private queueControl(clientId: string, entry: Entry): void {
+    const socket = this.streamOf(clientId)
+    if (!socket) return
+    if (this.backpressure.bytesForClient(clientId) + entry.bytes > CLIENT_HARD_LIMIT_BYTES) {
+      // Controls include barriers and exits. Never drop one silently or let them grow unbounded.
+      this.clear(clientId)
+      socket.destroy()
       return
     }
     const batch = this.batchFor(clientId)
-    batch.queue.push(new Entry(sessionId, '', control))
+    batch.queue.push(entry)
+    this.backpressure.adjustQueuedBytes(clientId, entry.sessionId, entry.bytes)
     this.schedule(clientId, batch)
   }
 
   queuedCharsForClient(clientId: string): number {
     let total = 0
-    for (const chars of this.pending.get(clientId)?.queuedCharsBySession.values() ?? []) {
-      total += chars
-    }
+    for (const entry of this.pending.get(clientId)?.queue ?? []) total += entry.length
     return total
   }
 
   flush(clientId: string): void {
     const batch = this.pending.get(clientId)
-    if (!batch) {
-      return
-    }
+    if (!batch) return
     this.cancelScheduledFlush(batch)
     const socket = this.streamOf(clientId)
     if (!socket) {
-      // Reconnection restores from the daemon model, so the disconnected stream copy can go.
       this.clear(clientId)
       return
     }
+    // After write(false) only the owning stream's drain callback invokes flush again.
+    batch.waitingForDrain = socket.writableNeedDrain
     let held: Set<string> | undefined
     let retained = 0
     let read = 0
     while (read < batch.queue.length) {
       const entry = batch.queue[read]
       const deep = socket.writableLength >= BULK_SOCKET_WRITE_GATE_BYTES
-      if (held?.has(entry.sessionId) || (deep && !entry.control)) {
+      if (batch.waitingForDrain || held?.has(entry.sessionId) || (deep && !entry.control)) {
         // Holding one entry holds that session's later entries, preserving byte order.
         held ??= new Set()
         held.add(entry.sessionId)
@@ -158,56 +186,56 @@ export class DaemonStreamBatcher {
         read++
         continue
       }
-      if (entry.control) {
-        read++
-        this.write(clientId, entry.sessionId, socket, encodeNdjson(entry.control))
-        continue
+      const before = entry.bytes
+      const line = entry.control ?? this.dataLine(clientId, entry.sessionId, entry.take(BULK_WRITE_SLICE_CHARS))
+      if (!entry.length) read++
+      const consumed = before - (entry.length ? entry.bytes : 0)
+      try {
+        batch.waitingForDrain = this.backpressure.write(
+          clientId, entry.sessionId, socket, line, consumed, entry.onComplete
+        ) === false
+      } catch {
+        this.clear(clientId)
+        socket.destroy()
+        return
       }
-      const slice = entry.take(BULK_WRITE_SLICE_CHARS)
-      this.debit(batch, entry.sessionId, slice.length)
-      const event: DaemonEvent = { type: 'event', event: 'data', sessionId: entry.sessionId, data: slice }
-      this.write(clientId, entry.sessionId, socket, encodeNdjson(event))
-      if (entry.length === 0) read++
     }
     batch.queue.length = retained
-    this.updateBackpressure(clientId, batch)
-    if (retained === 0) {
-      this.pending.delete(clientId)
-    }
-    // Held entries go out from the socket's 'drain' (DaemonClientConnections calls flush).
+    if (!retained && !batch.waitingForDrain) this.pending.delete(clientId)
   }
 
   /** Forget a client's queued output (disconnect, replaced stream). */
   clear(clientId?: string): void {
-    const ids = clientId === undefined ? [...this.pending.keys()] : [clientId]
+    const ids = clientId === undefined ? this.pending.keys() : [clientId]
     for (const id of ids) {
       const batch = this.pending.get(id)
-      if (batch) {
-        this.cancelScheduledFlush(batch)
-      }
+      if (batch) this.cancelScheduledFlush(batch)
       this.pending.delete(id)
     }
     if (clientId === undefined) {
       this.lastImmediateFlushAt.clear()
+      this.gaps.clear()
     } else {
       this.lastImmediateFlushAt.delete(clientId)
+      this.gaps.delete(clientId)
     }
-    this.backpressure?.clear(clientId)
+    this.clearSharedLines()
+    this.backpressure.clear(clientId)
   }
 
   /** Drop a client's queued output for one session (detach). */
   clearSession(clientId: string, sessionId: string): void {
+    this.forgetGap(clientId, sessionId)
+    if (this.sharedLines.has(sessionId)) this.clearSharedLines()
     const batch = this.pending.get(clientId)
-    if (!batch) {
-      return
+    if (batch) {
+      batch.queue = batch.queue.filter((entry) => entry.sessionId !== sessionId)
+      if (!batch.queue.length) {
+        this.cancelScheduledFlush(batch)
+        if (!batch.waitingForDrain) this.pending.delete(clientId)
+      }
     }
-    batch.queue = batch.queue.filter((entry) => entry.sessionId !== sessionId)
-    batch.queuedCharsBySession.delete(sessionId)
-    this.updateBackpressure(clientId, batch)
-    if (batch.queue.length === 0) {
-      this.cancelScheduledFlush(batch)
-      this.pending.delete(clientId)
-    }
+    this.backpressure.clearSession(clientId, sessionId)
   }
 
   private streamOf(clientId: string): Socket | null {
@@ -218,14 +246,14 @@ export class DaemonStreamBatcher {
   private batchFor(clientId: string): PendingBatch {
     let batch = this.pending.get(clientId)
     if (!batch) {
-      batch = { queue: [], queuedCharsBySession: new Map(), timer: null, immediate: null }
+      batch = { queue: [], waitingForDrain: false, timer: null, immediate: null }
       this.pending.set(clientId, batch)
     }
     return batch
   }
 
   private schedule(clientId: string, batch: PendingBatch): void {
-    if (!batch.timer) {
+    if (!batch.timer && !batch.waitingForDrain) {
       // More data or a control event joined the queue. Use the normal batching window.
       this.cancelScheduledFlush(batch)
       batch.timer = setTimeout(() => this.flush(clientId), STREAM_DATA_BATCH_INTERVAL_MS)
@@ -243,45 +271,54 @@ export class DaemonStreamBatcher {
     }
   }
 
-  private debit(batch: PendingBatch, sessionId: string, chars: number): void {
-    const remaining = (batch.queuedCharsBySession.get(sessionId) ?? 0) - chars
-    if (remaining > 0) {
-      batch.queuedCharsBySession.set(sessionId, remaining)
-    } else {
-      batch.queuedCharsBySession.delete(sessionId)
-    }
+  private forgetGap(clientId: string, sessionId: string): void {
+    const gaps = this.gaps.get(clientId)
+    if (gaps?.delete(sessionId) && !gaps.size) this.gaps.delete(clientId)
   }
 
-  private markGap(clientId: string, batch: PendingBatch, sessionId: string): void {
-    const key = `${clientId}\u0000${sessionId}`
-    if (this.gapped.has(key)) {
+  private markGap(clientId: string, sessionId: string): void {
+    if (!this.streamOf(clientId)) {
+      this.clear(clientId)
       return
     }
-    this.gapped.add(key)
-    batch.queue = batch.queue.filter((entry) => entry.sessionId !== sessionId || entry.control)
-    batch.queuedCharsBySession.delete(sessionId)
-    batch.queue.push(new Entry(sessionId, '', { type: 'event', event: 'dataGap', sessionId }))
-    this.updateBackpressure(clientId, batch)
-    this.schedule(clientId, batch)
+    const batch = this.batchFor(clientId)
+    const gaps = this.gaps.get(clientId) ?? new Map()
+    const gap = { pending: true }
+    gaps.set(sessionId, gap)
+    this.gaps.set(clientId, gaps)
+    let dropped = 0
+    batch.queue = batch.queue.filter((entry) => {
+      if (entry.sessionId !== sessionId || entry.control) return true
+      dropped += entry.bytes
+      return false
+    })
+    this.backpressure.adjustQueuedBytes(clientId, sessionId, -dropped)
+    const line = encodeNdjson({ type: 'event', event: 'dataGap', sessionId })
+    this.queueControl(clientId, new Entry(sessionId, '', line, () => { gap.pending = false }))
   }
 
-  private dropStalled(sessionId: string): void {
-    for (const [clientId, batch] of this.pending) {
-      if (batch.queuedCharsBySession.has(sessionId)) {
-        this.markGap(clientId, batch, sessionId)
+  private dataLine(clientId: string, sessionId: string, data: string): string {
+    const shared = !this.isOnlyReader(clientId, sessionId)
+    const hit = shared && this.sharedLines.get(sessionId)?.get(data)
+    if (hit) return hit
+    const line = encodeNdjson({ type: 'event', event: 'data', sessionId, data })
+    if (shared) {
+      const bytes = STREAM_ENTRY_OVERHEAD_BYTES + 2 * (line.length + data.length)
+      if (this.sharedLineBytes + bytes <= SHARED_FRAME_CACHE_BYTES) {
+        const lines = this.sharedLines.get(sessionId) ?? new Map()
+        lines.set(data, line)
+        this.sharedLines.set(sessionId, lines)
+        this.sharedLineBytes += bytes
+        this.clearLines ??= setImmediate(() => this.clearSharedLines())
       }
     }
+    return line
   }
 
-  private write(clientId: string, sessionId: string, socket: Socket, line: string): void {
-    if (this.backpressure) {
-      this.backpressure.write(clientId, sessionId, socket, line)
-    } else {
-      socket.write(line)
-    }
-  }
-
-  private updateBackpressure(clientId: string, batch: PendingBatch): void {
-    this.backpressure?.setQueued(clientId, batch.queuedCharsBySession)
+  private clearSharedLines(): void {
+    if (this.clearLines) clearImmediate(this.clearLines)
+    this.clearLines = undefined
+    this.sharedLineBytes = 0
+    this.sharedLines.clear()
   }
 }

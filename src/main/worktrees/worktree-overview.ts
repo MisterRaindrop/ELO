@@ -24,7 +24,7 @@ const TIMEOUT_MS = 45_000;
  * stdin: `D <directory>` and `S <shown worktree>` lines. Prints MOSHI_WORKTREES and the resolved
  * Moshi worktree root, then records of fixed line counts: `D` dir, top level, common dir, the
  * directory with symlinks resolved (each directory inside a worktree); `R` common dir (a repository, followed by its worktrees); `W` path,
- * main, branch ref, head, bare, locked, prunable, moshi; optional `A` activity epoch seconds; `S` dirty (1, 0 or ?), upstream, the
+ * main, branch ref, head, bare, locked, prunable, moshi; `P` selects a path for deferred probes, `A` activity epoch seconds; `S` dirty (1, 0 or ?), upstream, the
  * `behind<TAB>ahead` counts (the status of the worktree just before). No user text reaches the
  * script body: directories come on stdin and are only ever quoted.
  */
@@ -32,19 +32,9 @@ export const WORKTREE_OVERVIEW_SCRIPT = String.raw`
 root="${SHELL_MOSHI_HOME}/worktrees"
 if [ -d "$root" ]; then root=$(cd "$root" 2>/dev/null && pwd -P) || root="${SHELL_MOSHI_HOME}/worktrees"; fi
 if stat -f %m / >/dev/null 2>&1; then stat_fmt=bsd; elif stat -c %Y / >/dev/null 2>&1; then stat_fmt=gnu; else stat_fmt=; fi
-stat_max() {
-  [ -n "$stat_fmt" ] && [ -e "$1" ] || return 0
-  if [ "$stat_fmt" = bsd ]; then
-    t=$(stat -f %m "$1" 2>/dev/null) || return 0
-  else
-    t=$(stat -c %Y "$1" 2>/dev/null) || return 0
-  fi
-  case "$t" in ''|*[!0-9]*) return 0 ;; esac
-  [ "$t" -gt "$best" ] && best=$t
-}
 wt_activity() {
   best=0
-  stat_max "$1"
+  [ -n "$stat_fmt" ] || return 0
   adm=
   if [ -f "$1/.git" ]; then
     IFS= read -r gline < "$1/.git" 2>/dev/null || gline=
@@ -58,12 +48,31 @@ wt_activity() {
     adm="$1/.git"
   fi
   if [ -n "$adm" ]; then
-    stat_max "$adm/index"
-    stat_max "$adm/HEAD"
-    stat_max "$adm/logs/HEAD"
-    stat_max "$adm/commondir"
+    set -- "$1" "$adm/index" "$adm/HEAD" "$adm/logs/HEAD" "$adm/commondir"
   fi
+  # Missing metadata files are normal (e.g. an unborn branch).
+  if [ "$stat_fmt" = bsd ]; then times=$(stat -f %m "$@" 2>/dev/null)
+  else times=$(stat -c %Y "$@" 2>/dev/null); fi
+  for t in $times; do
+    case "$t" in ''|*[!0-9]*) continue ;; esac
+    [ "$t" -gt "$best" ] && best=$t
+  done
   [ "$best" -gt 0 ] && printf 'A\n%s\n' "$best"
+}
+probe() {
+  [ -d "$1" ] || return 0
+  printf 'P\n%s\n' "$1"
+  wt_activity "$1"
+  # Stream the paths away instead of retaining a large dirty tree in a shell variable.
+  { GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain=v2 --branch --ahead-behind --untracked-files=normal --ignore-submodules=dirty 2>/dev/null && printf 'OK\n'; } |
+  awk '
+    /^# branch.upstream / { up = $3; next }
+    /^# branch.ab / { counts = substr($4,2) " " substr($3,2); next }
+    /^#/ { next }
+    /^OK$/ { ok=1; next }
+    { dirty=1 }
+    END { printf "S\n%s\n%s\n%s\n", (ok ? dirty+0 : "?"), up, counts }
+  '
 }
 input=$(cat)
 nl='
@@ -84,37 +93,18 @@ resolved=$(printf '%s\n' "$input" | while IFS= read -r line; do
 done)
 [ -n "$resolved" ] && printf '%s\n' "$resolved"
 tops=$(printf '%s\n' "$resolved" | awk 'NR % 5 == 3')
+list_worktrees() {
 printf '%s\n' "$resolved" | awk 'NR % 5 == 3 { top = $0 } NR % 5 == 4 { if (!seen[$0]++) { print top; print $0 } }' |
 while IFS= read -r top && IFS= read -r common; do
   [ -n "$top" ] || continue
   printf 'R\n%s\n' "$common"
   git -C "$top" worktree list --porcelain 2>/dev/null | {
-    wt=; main=1; branch=; head=; bare=0; locked=0; prunable=0; reads=0
+    wt=; main=1; branch=; head=; bare=0; locked=0; prunable=0
     flush() {
       [ -n "$wt" ] || return 0
       moshi=0
       case "$wt/" in "$root"/*) moshi=1 ;; esac
-      want=$main
-      [ "$moshi" = 1 ] && want=1
-      case "$nl$shown$nl" in *"$nl$wt$nl"*) want=1 ;; esac
-      case "$nl$tops$nl" in *"$nl$wt$nl"*) want=1 ;; esac
-      [ "$bare" = 1 ] || [ "$prunable" = 1 ] || [ ! -d "$wt" ] || [ "$reads" -ge 40 ] && want=0
       printf 'W\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$wt" "$main" "$branch" "$head" "$bare" "$locked" "$prunable" "$moshi"
-      if [ "$bare" != 1 ] && [ "$prunable" != 1 ] && [ -d "$wt" ]; then
-        wt_activity "$wt"
-      fi
-      if [ "$want" = 1 ]; then
-        reads=$((reads + 1))
-        if changes=$(cd "$wt" && GIT_OPTIONAL_LOCKS=0 git status --porcelain --untracked-files=normal --ignore-submodules=dirty 2>/dev/null); then
-          [ -n "$changes" ] && dirty=1 || dirty=0
-        else
-          dirty='?'
-        fi
-        up=$(cd "$wt" && git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null) || up=
-        counts=
-        [ -n "$up" ] && counts=$(cd "$wt" && git rev-list --left-right --count '@{upstream}...HEAD' 2>/dev/null)
-        printf 'S\n%s\n%s\n%s\n' "$dirty" "$up" "$counts"
-      fi
       wt=; main=0; branch=; head=; bare=0; locked=0; prunable=0
     }
     while IFS= read -r line; do
@@ -130,6 +120,38 @@ while IFS= read -r top && IFS= read -r common; do
     done
     flush
   }
+done
+}
+listing=$(list_worktrees)
+printf '%s\n' "$listing"
+# A single status budget across repositories. Prefer session roots in request
+# order, then explicitly shown paths, then main and managed worktrees.
+printf '%s\n' "$tops" "$shown" LIST "$listing" | awk '
+  !listing && $0 == "LIST" { listing=1; next }
+  !listing { if ($0 != "") priority[++n]=$0; next }
+  $0 == "R" { getline; next }
+  $0 == "W" {
+    getline path; getline main; getline branch; getline head
+    getline bare; getline locked; getline prunable; getline managed
+    if (bare == 0 && prunable == 0) {
+      valid[path]=1
+      if (main == 1 || managed == 1) priority[++n]=path
+    }
+  }
+  END {
+    for (i=1; i<=n && count<40; ++i) {
+      path=priority[i]
+      if (valid[path] && !seen[path]++) { print path; count++ }
+    }
+  }
+' | while IFS= read -r first; do
+  # Two probes in parallel. A pipe keeps their multi-line answers separate
+  # without temp files, job-control extensions or a dependency on Python.
+  if IFS= read -r second; then
+    probe "$first" </dev/null | { probe "$second" </dev/null; cat; }
+  else
+    probe "$first" </dev/null
+  fi
 done
 exit 0
 `;
@@ -169,6 +191,7 @@ export function parseWorktreeOverview(hostId: string, stdout: string, checkedAt:
   const repos = new Map<string, WorktreeEntry[]>();
   let current: WorktreeEntry[] | undefined;
   let last: WorktreeEntry | undefined;
+  const byPath = new Map<string, WorktreeEntry>();
   while (index < lines.length) {
     const kind = lines[index++];
     if (kind === "") continue;
@@ -197,6 +220,9 @@ export function parseWorktreeOverview(hostId: string, stdout: string, checkedAt:
         moshi: moshi === "1",
       };
       current.push(last);
+      byPath.set(path, last);
+    } else if (kind === "P") {
+      last = byPath.get(lines[index++]);
     } else if (kind === "A") {
       const fields = take(1);
       if (!fields) break;
@@ -336,6 +362,7 @@ export class WorktreeOverviewService {
     if (!state) return;
     state.cache = [];
     state.validFrom = state.seq + 1;
+    if (!state.running && !state.waiting.length) this.hosts.delete(hostId);
   }
 
   private now(): number {
@@ -370,6 +397,7 @@ export class WorktreeOverviewService {
       delete state.running;
       const next = state.waiting.shift();
       if (next) void this.run(hostId, state, next);
+      else if (!state.cache.length) this.hosts.delete(hostId);
     }
   }
 
@@ -383,7 +411,16 @@ export class WorktreeOverviewService {
       return { ok: false, result: previous ? { ...previous, error: "主机未连接" } : empty("主机未连接") };
     }
     if (!need.directories.size) return { ok: false, result: empty() };
-    const stdin = [...Array.from(need.directories, (directory) => `D ${directory}`), ...Array.from(need.shown, (path) => `S ${path}`)].join("\n") + "\n";
+    const priorities = new Map<string, number>();
+    const active = entry.sessions.filter(session => session.runtimeState === "working" || session.runtimeState === "waiting")
+      .sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? ""));
+    for (const session of active) {
+      for (const path of [session.worktree?.path, session.cwd]) {
+        if (path && !priorities.has(path)) priorities.set(path, priorities.size);
+      }
+    }
+    const directories = [...need.directories].sort((a, b) => (priorities.get(a) ?? priorities.size) - (priorities.get(b) ?? priorities.size));
+    const stdin = [...Array.from(directories, (directory) => `D ${directory}`), ...Array.from(need.shown, (path) => `S ${path}`)].join("\n") + "\n";
     try {
       const answer = await this.options.runner.run(host, ["sh", "-c", WORKTREE_OVERVIEW_SCRIPT, "moshi-worktrees"], { stdin, timeoutMs: TIMEOUT_MS });
       return { ok: true, result: parseWorktreeOverview(hostId, answer.stdout, now) };

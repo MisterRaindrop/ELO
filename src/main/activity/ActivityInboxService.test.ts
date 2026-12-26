@@ -26,6 +26,16 @@ describe("authoritative Inbox", () => {
   beforeEach(async () => { dataDirectory = await mkdtemp(join(tmpdir(), "moshi-inbox-")); });
   afterEach(async () => { await rm(dataDirectory, { recursive: true, force: true }); });
 
+  it("reads all sources once per action even when reconciliation commits marks", async () => {
+    const sources = vi.fn(() => ({
+      hosts: [host(session("one", { runtimeState: "failed", lastActivityAt: iso }))],
+      botRows: [], language: "en" as const,
+    }));
+    const service = new ActivityInboxService({ dataDirectory, sources, now: () => now, publish: vi.fn() });
+    await service.action({ action: "markAllRead" });
+    expect(sources).toHaveBeenCalledTimes(1);
+  });
+
   it("uses the current source language for search text on snapshots and actions", async () => {
     let language: Language = "zh-CN";
     const service = new ActivityInboxService({

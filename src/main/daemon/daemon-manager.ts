@@ -415,7 +415,14 @@ export class DaemonManager {
   async attach(id: string, handlers: ViewHandlers, scrollbackRows?: number): Promise<AttachResult> {
     const observer = screenAttachmentObserver.getStore();
     const connected = await this.ownerOf(id);
-    if (!observer) return this.attachTo(connected, id, handlers, { scrollbackRows });
+    // The authoritative daemon keeps earlier rows at this cut for screenHistoryPage.
+    // A legacy daemon must still seed the whole local mirror or those rows would be lost.
+    const options = {
+      scrollbackRows,
+      layered: scrollbackRows === undefined && connected.client.authoritativeScreen &&
+        process.env.MOSHI_DISABLE_LAYERED_RESTORE !== "1",
+    };
+    if (!observer) return this.attachTo(connected, id, handlers, options);
 
     // Keep the old subscription through recovery so an exit racing the new attach can still
     // reach the PTY. If the new cut succeeds, it gets its own ordered stream exit.
@@ -466,7 +473,7 @@ export class DaemonManager {
       const result = await this.attachTo(connected, id, {
         onData: handlers.onData, onExit, onDisconnect, onGap: recover,
         onShell: (event) => { for (const listener of listeners) callDaemonListener(listener, event); },
-      }, { scrollbackRows });
+      }, options);
       const screenAttachment: ScreenAttachment = { snapshot: result.snapshot, screen: result.screen };
       if (result.screen && result.barrier && connected.client.authoritativeScreen) {
         screenAttachment.authority = this.authorityScreen(connected, id, (listener) => {
@@ -582,8 +589,7 @@ export class DaemonManager {
     const current = this.subscriptions.get(key);
     if (current && current.connected === connected) return current;
     const subscription: Subscription = { key, id, connected, views: new Map(), off: () => undefined };
-    const offEvents = connected.client.onEvent((event) => {
-      if (event.sessionId !== id) return;
+    const offEvents = connected.client.onSessionEvent(id, (event) => {
       if (event.event === "attached") {
         const view = subscription.views.get(event.attachmentId);
         if (view && !view.marker) {

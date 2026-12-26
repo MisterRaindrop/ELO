@@ -129,12 +129,19 @@ CREATE TABLE IF NOT EXISTS autopilot_runs (
 CREATE INDEX IF NOT EXISTS autopilot_runs_by_state
   ON autopilot_runs (state, updated_at DESC);
 
+CREATE INDEX IF NOT EXISTS autopilot_runs_state_created
+  ON autopilot_runs (state, created_at);
+
 CREATE INDEX IF NOT EXISTS autopilot_runs_by_project
   ON autopilot_runs (project_id, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS autopilot_runs_by_task
   ON autopilot_runs (task_id, updated_at DESC)
   WHERE task_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS autopilot_runs_by_loop_finish
+  ON autopilot_runs (loop_id, finished_at DESC)
+  WHERE loop_id IS NOT NULL AND finished_at IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS autopilot_runs_by_fingerprint
   ON autopilot_runs (loop_id, fingerprint, created_at DESC)
