@@ -231,6 +231,8 @@ struct HomeNavigationShell: View {
             AppDestination(route: .chat(id))
         case .dailyChat(let id):
             DailyChatConversationView(chatID: id, chats: dailyChats, coordinator: coordinator)
+        case .workArchived:
+            WorkArchivedListView(coordinator: coordinator)
         case .workbench(let tool):
             switch tool {
             case .reviews: WorkbenchPRMRView()
@@ -388,6 +390,8 @@ private struct HomeTabContent: View, Equatable {
             AppDestination(route: .chat(id))
         case .dailyChat(let id):
             DailyChatConversationView(chatID: id, chats: dailyChats, coordinator: coordinator)
+        case .workArchived:
+            WorkArchivedListView(coordinator: coordinator)
         case .workbench(let tool):
             workbenchDestination(tool)
         }

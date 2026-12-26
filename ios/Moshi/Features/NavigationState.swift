@@ -35,6 +35,7 @@ enum PrimaryRoute: Hashable {
     case terminal(sessionID: String, siblingIDs: [String], messageID: String? = nil, openChat: Bool = false)
     case chat(conversationID: String)
     case dailyChat(chatID: String?)
+    case workArchived
     case workbench(WorkbenchTool)
 }
 

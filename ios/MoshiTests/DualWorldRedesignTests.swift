@@ -321,6 +321,116 @@ import XCTest
         }
     }
 
+    func testWorkInboxSeparatesInboxWorkingAndArchivedAndFiltersDailyChat() throws {
+        let store = makeStore()
+        let baseMs = now.timeIntervalSince1970 * 1_000
+        let inboxJSON: JSONValue = [
+            "badgeCount": .number(4),
+            "updatedAt": .string(now.ISO8601Format()),
+            "items": .array([
+                [
+                    "threadKey": .string("session:done-1"), "eventId": .string("ev-done"),
+                    "bucket": .string("inbox"), "source": .string("session"),
+                    "hostId": .string("mac"), "hostName": .string("My Mac"),
+                    "sessionId": .string("done-1"), "title": .string("ui-polish"),
+                    "directory": .string("/Users/me/ELO"), "state": .string("completed"),
+                    "priority": .number(3), "timestamp": .number(baseMs - 30_000),
+                    "unread": .bool(true), "bell": .bool(false), "archived": .bool(false),
+                    "actions": .array([.string("open"), .string("markRead"), .string("archive")])
+                ],
+                [
+                    "threadKey": .string("session:fail-1"), "eventId": .string("ev-fail"),
+                    "bucket": .string("inbox"), "source": .string("session"),
+                    "hostId": .string("cloud"), "hostName": .string("Build Cloud"),
+                    "sessionId": .string("fail-1"), "title": .string("db-migrate"),
+                    "directory": .string("/srv/database"), "state": .string("failed"),
+                    "priority": .number(2), "timestamp": .number(baseMs - 600_000),
+                    "unread": .bool(true), "bell": .bool(false), "archived": .bool(false),
+                    "actions": .array([.string("open"), .string("archive")])
+                ],
+                [
+                    "threadKey": .string("session:approval"), "eventId": .string("ev-wait"),
+                    "bucket": .string("inbox"), "source": .string("session"),
+                    "hostId": .string("mac"), "hostName": .string("My Mac"),
+                    "sessionId": .string("approval"), "title": .string("release-check"),
+                    "directory": .string("/Users/me/ELO"), "state": .string("waiting"),
+                    "waitingKind": .string("permission"), "priority": .number(0),
+                    "timestamp": .number(baseMs - 120_000), "unread": .bool(false),
+                    "bell": .bool(false), "archived": .bool(false),
+                    "actions": .array([.string("open")])
+                ],
+                [
+                    "threadKey": .string("daily-chat:day-1"), "eventId": .string("ev-chat"),
+                    "bucket": .string("inbox"), "source": .string("daily_chat"),
+                    "chatId": .string("day-1"), "title": .string("Daily Chat Must Not Leak"),
+                    "state": .string("waiting"), "waitingKind": .string("permission"),
+                    "priority": .number(0), "timestamp": .number(baseMs),
+                    "unread": .bool(false), "bell": .bool(false), "archived": .bool(false),
+                    "actions": .array([.string("open")])
+                ],
+                [
+                    "threadKey": .string("session:publish"), "eventId": .string("ev-work"),
+                    "bucket": .string("working"), "source": .string("session"),
+                    "hostId": .string("cloud"), "hostName": .string("Build Cloud"),
+                    "sessionId": .string("publish"), "title": .string("publish"),
+                    "directory": .string("/Users/me/ELO"), "state": .string("running"),
+                    "priority": .number(0), "timestamp": .number(baseMs - 60_000),
+                    "unread": .bool(false), "bell": .bool(false), "archived": .bool(false),
+                    "actions": .array([.string("open")])
+                ],
+                [
+                    "threadKey": .string("session:settled-1"), "eventId": .string("ev-settled"),
+                    "bucket": .string("settled"), "source": .string("session"),
+                    "hostId": .string("mac"), "hostName": .string("My Mac"),
+                    "sessionId": .string("settled-1"), "title": .string("old-fix"),
+                    "directory": .string("/Users/me/ELO"), "state": .string("completed"),
+                    "priority": .number(4), "timestamp": .number(baseMs - 90_000_000),
+                    "unread": .bool(false), "bell": .bool(false), "archived": .bool(true),
+                    "actions": .array([.string("open"), .string("unarchive")])
+                ]
+            ])
+        ]
+        let snapshot = try MobileInboxSnapshot.parse(inboxJSON)
+        let projection = WorkHomeEngine.buildInbox(
+            inboxSnapshot: snapshot, topology: store.topology, isRemote: true, macName: store.macName,
+            botSnapshot: botSnapshot, localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
+            now: now
+        )
+
+        // Daily Chat is strictly filtered out of Work world.
+        XCTAssertFalse(projection.inbox.contains { $0.id == "daily-chat:day-1" })
+        // Inbox sorted by priority: waiting approval -> failed -> completed.
+        XCTAssertEqual(projection.inbox.map(\.id), ["session:approval", "session:fail-1", "session:done-1"])
+        XCTAssertEqual(projection.inbox.map(\.statusLabel), ["等批准", "失败", "已完成"])
+        XCTAssertEqual(projection.inbox.map(\.tone), [.waiting, .failed, .completed])
+        XCTAssertTrue(projection.inbox.allSatisfy(\.canArchive))
+
+        // Working holds running workers only (never archiveable while running).
+        XCTAssertTrue(projection.working.contains { $0.id == "session:publish" && $0.statusLabel == "工作中" && !$0.canArchive })
+        XCTAssertTrue(projection.working.contains { $0.id == "bot:review" && $0.statusLabel == "工作中" })
+
+        // Settled / archived items land in archived and expose unarchive when supported.
+        let settled = try XCTUnwrap(projection.archived.first { $0.id == "session:settled-1" })
+        XCTAssertEqual(settled.statusLabel, "已归档")
+        XCTAssertTrue(settled.canUnarchive)
+
+        // Local archive mark moves an inbox item to archived; a newer eventId resurfaces it automatically.
+        let archivedLocally = WorkHomeEngine.buildInbox(
+            inboxSnapshot: snapshot, topology: store.topology, isRemote: true, macName: store.macName,
+            botSnapshot: botSnapshot, localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
+            localArchivedEvents: ["session:done-1": "ev-done"], now: now
+        )
+        XCTAssertFalse(archivedLocally.inbox.contains { $0.id == "session:done-1" })
+        XCTAssertTrue(archivedLocally.archived.contains { $0.id == "session:done-1" && $0.canUnarchive })
+
+        let resurfaced = WorkHomeEngine.buildInbox(
+            inboxSnapshot: snapshot, topology: store.topology, isRemote: true, macName: store.macName,
+            botSnapshot: botSnapshot, localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
+            localArchivedEvents: ["session:done-1": "ev-older"], now: now
+        )
+        XCTAssertTrue(resurfaced.inbox.contains { $0.id == "session:done-1" })
+    }
+
     // MARK: - Dual quota rings
 
     func testQuotaRingsPreferActiveAccountAndFiveHourThenWeeklyWindows() throws {
