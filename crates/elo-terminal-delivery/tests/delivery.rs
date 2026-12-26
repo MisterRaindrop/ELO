@@ -9,7 +9,7 @@ use elo_terminal_delivery::delivery::{
     AuthorityVersion, RESTORE_CAPTURE_TIMEOUT_MS, RESTORE_QUEUE_LIMIT_CHARS, ReconnectAction,
     ResetReason, TerminalPty, ViewerHandle,
 };
-use elo_terminal_delivery::scheduler::{ACK_SILENCE_MS, utf16_chars};
+use elo_terminal_delivery::scheduler::{ACK_SILENCE_MS, PRODUCER_HIGH_WATER_CHARS, utf16_chars};
 use elo_terminal_delivery::{
     AuthorityScreen, DeliveryEvent, ScreenSize, TerminalDelivery, TerminalDeliveryModule,
 };
@@ -279,7 +279,14 @@ async fn silent_viewer_recovers_without_replaying_a_tail_already_in_its_snapshot
     assert!(slow.drain(10).await.is_empty());
 
     advance(&delivery, ACK_SILENCE_MS - 2).await;
-    let events = slow.drain(10).await;
+    // Timer-triggered redraws run off the scheduler so another terminal's
+    // work cannot block a healthy reader. Wait for the actual delivery barrier.
+    let first = tokio::time::timeout(Duration::from_secs(1), slow.recv())
+        .await
+        .expect("recovery timed out")
+        .expect("reader closed");
+    let mut events = vec![first];
+    events.extend(slow.drain(10).await);
     let [
         DeliveryEvent::ResetEpoch {
             reason: ResetReason::DataGap,
@@ -296,6 +303,58 @@ async fn silent_viewer_recovers_without_replaying_a_tail_already_in_its_snapshot
     assert!(
         matches!(slow.drain(10).await.as_slice(), [DeliveryEvent::Data { data, .. }] if data == "three")
     );
+}
+
+#[tokio::test]
+async fn stalled_resume_callback_does_not_park_the_output_timer() {
+    struct SlowResume {
+        entered: tokio::sync::Notify,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl TerminalPty for SlowResume {
+        fn write(&self, _: &[u8]) -> CoreResult<()> {
+            Ok(())
+        }
+        fn resize(&self, _: ScreenSize) -> CoreResult<()> {
+            Ok(())
+        }
+        fn set_paused(&self, paused: bool) {
+            if !paused {
+                self.entered.notify_one();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+        }
+    }
+    let delivery = TerminalDelivery::new();
+    let (release, rx) = std::sync::mpsc::channel();
+    let pty = Arc::new(SlowResume {
+        entered: tokio::sync::Notify::new(),
+        release: Mutex::new(rx),
+    });
+    delivery
+        .register_terminal("shell", SIZE, 0, Some(pty.clone()))
+        .unwrap();
+    let slow = open(&delivery, "slow");
+    ready(&delivery, &slow);
+    let live = delivery.open("other", "live", SIZE).unwrap();
+    delivery
+        .ready("other", live.subscription().generation)
+        .unwrap();
+    live.recv().await.unwrap();
+    delivery
+        .feed_output("shell", &vec![b'\r'; PRODUCER_HIGH_WATER_CHARS + 1])
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), pty.entered.notified())
+        .await
+        .unwrap();
+    delivery.feed_output("other", b"alive").unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(2), live.recv()).await;
+    release.send(()).unwrap();
+    assert!(matches!(event.unwrap(), Some(DeliveryEvent::Data {data, ..}) if data == "alive"));
 }
 
 #[tokio::test]
@@ -592,4 +651,34 @@ async fn authority_reconnect_retries_a_timed_out_capture_at_a_fresh_cut() {
         delivery.snapshot("shell", 10).unwrap().snapshot.text,
         "second cut"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn exit_while_lagging_delivers_a_final_cut_before_exit() {
+    let delivery = TerminalDelivery::new();
+    let slow = open(&delivery, "slow");
+    ready(&delivery, &slow);
+    slow.drain(10).await;
+    delivery.feed_output("shell", b"first").unwrap();
+    advance(&delivery, 2).await;
+    let first = slow.drain(10).await;
+    let epoch = first[0].stamp().epoch;
+    advance(&delivery, ACK_SILENCE_MS).await;
+    delivery.feed_output("shell", b"-last").unwrap();
+    delivery.exit("shell", Some(0), None).unwrap();
+    let events = slow.drain(10).await;
+    let [
+        DeliveryEvent::ResetEpoch {
+            stamp,
+            reason: ResetReason::DataGap,
+        },
+        snapshot,
+        DeliveryEvent::Exit { stamp: end, .. },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    assert!(stamp.epoch > epoch);
+    assert_eq!(stamp, end);
+    assert_snapshot(snapshot, "first-last", 10);
 }

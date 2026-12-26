@@ -5,20 +5,22 @@ import base64
 import gc
 import json
 import os
+import secrets
 import subprocess
 import sys
 import threading
 import time
+import wave
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 os.environ.setdefault("HF_HOME", str(HERE / "hf-cache"))
 
 import numpy as np
-from scipy.io import wavfile
 from mlx_audio.tts.utils import load_model
 
-from live_control import BUILTIN_SPEAKERS, read_custom_voices
+from live_control import BUILTIN_SPEAKERS, read_custom_voices, write_event
 from sentence_buffer import SentenceBuffer
 
 
@@ -28,76 +30,160 @@ CUSTOM_MANIFEST = HERE / "output/base-live/custom-voices.json"
 CUSTOM_DIR = HERE / "output/base-live/custom-voices"
 
 
+OUTPUT_LOCK = threading.Lock()
+
+
 def emit(kind, **fields):
-    print(json.dumps({"type": kind, **fields}, ensure_ascii=False,
-                     separators=(",", ":")), flush=True)
+    # Never let control messages interleave with a binary payload.
+    with OUTPUT_LOCK:
+        write_event(sys.__stdout__.buffer, {"type": kind, **fields})
 
 
 class CancelledRun(Exception):
     """Internal control flow for a browser-requested interruption."""
 
 
+@contextmanager
+def recording(enabled, sample_rate):
+    if not enabled:
+        yield None, ""
+        return
+    # Never use the caller's request identifier as a file name.
+    path = HERE / "output/base-live" / f"{secrets.token_hex(8)}.wav"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_suffix(".tmp")
+    try:
+        with wave.open(str(staging), "wb") as writer:
+            writer.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
+            yield writer, f"/audio/{path.name}"
+        staging.replace(path)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def turn_fields(request):
+    return {"requestId": request["id"], "workerGeneration": request.get("workerGeneration")}
+
+
 class Pipeline:
     def __init__(self):
-        started = time.perf_counter()
+        self.state = "unloaded"
         self.model = None
         self.model_kind = None
         self.target = None
         self.reference = None
         self.reference_text = None
+        self.reference_version = None
         self.state_lock = threading.Lock()
         self.run_thread = None
         self.cancel_event = None
         self.active_id = None
+        self.active_generation = None
         self.active_reply_process = None
-        emit("ready", model_load_s=round(time.perf_counter() - started, 3))
+        emit("ready", state=self.state, ready=False)  # Transport only.
 
-    def prepare(self, target, steps):
+    def _reset(self, state):
+        self.target = self.reference = self.reference_text = self.reference_version = None
+        self.model = self.model_kind = None
+        self.state = state
+        gc.collect()
+        if "mlx.core" in sys.modules:
+            sys.modules["mlx.core"].clear_cache()
+
+    def _usable(self, kind, target, version):
+        method = "generate_custom_voice" if kind == "custom" else "generate"
+        return (self.state == "ready" and self.target == target and self.model_kind == kind
+                and self.model is not None and callable(getattr(self.model, method, None))
+                and getattr(self.model, "sample_rate", 0) > 0 and self.reference_version == version)
+
+    def prepare(self, target, steps, generation=None):
         with self.state_lock:
             if self.run_thread and self.run_thread.is_alive():
                 raise RuntimeError("请先打断当前回答")
-        custom = read_custom_voices(CUSTOM_MANIFEST, CUSTOM_DIR)
-        if (target not in BUILTIN_SPEAKERS and target not in custom) or steps != 0:
-            raise ValueError("请选择有效音色")
-        if self.target == target:
-            emit("prepared", target=target, steps=0, reused=True, warmup_s=0)
-            return
-        kind = "custom" if target in BUILTIN_SPEAKERS else "base"
-        if kind != self.model_kind:
-            self.model = None
-            gc.collect()
-            self.model = load_model(CUSTOM_MODEL if kind == "custom" else BASE_MODEL)
-            self.model_kind = kind
+        try:
+            self._prepare(target, steps, generation)
+        except Exception:
+            self._reset("failed")
+            raise
+
+    def _prepare(self, target, steps, generation):
         started = time.perf_counter()
-        if kind == "custom":
-            reference = None
-            reference_text = None
-            for _ in self.model.generate_custom_voice(text="你好。", speaker=BUILTIN_SPEAKERS[target],
-                                                       language="auto", max_tokens=160,
-                                                       stream=True, streaming_interval=0.32):
-                pass
-        else:
+
+        def transition(state):
+            self.state = state
+            emit("model_state", state=state, target=target, workerGeneration=generation)
+
+        kind = "custom" if target in BUILTIN_SPEAKERS else "base"
+        reference = reference_text = version = None
+        if steps != 0:
+            raise ValueError("请选择有效音色")
+        if kind == "base":
+            custom = read_custom_voices(CUSTOM_MANIFEST, CUSTOM_DIR)
+            if target not in custom:
+                raise ValueError("请选择有效音色")
             reference = CUSTOM_DIR / f"{target}.wav"
-            if not reference.is_file():
-                raise RuntimeError("参考声音文件缺失")
             reference_text = custom[target]["source_text"]
-            for _ in self.model.generate(text="你好。", lang_code="auto",
-                                         ref_audio=str(reference), ref_text=reference_text,
-                                         max_tokens=160, stream=True, streaming_interval=0.32):
-                pass
-        self.target = target
-        self.reference = reference
-        self.reference_text = reference_text
-        emit("prepared", target=target, steps=0, reused=False,
-             warmup_s=round(time.perf_counter() - started, 3))
+            stat = reference.stat()
+            version = (stat.st_ino, stat.st_mtime_ns, stat.st_size, reference_text)
+
+        reused = self._usable(kind, target, version)
+        load_ms = warmup_ms = first_chunk_ms = 0
+        if not reused:
+            self.target = None
+            if kind != self.model_kind or self.model is None:
+                if self.model is not None:
+                    transition("evicting")
+                    self._reset("unloaded")
+                transition("loading")
+                load_start = time.perf_counter()
+                self.model = load_model(CUSTOM_MODEL if kind == "custom" else BASE_MODEL)
+                load_ms = round((time.perf_counter() - load_start) * 1000, 2)
+                self.model_kind = kind
+            transition("warming")
+            if getattr(self.model, "sample_rate", 0) <= 0:
+                raise RuntimeError("Qwen 模型采样率无效")
+            warm_start = time.perf_counter()
+            options = dict(text="你好。", max_tokens=160, stream=True, streaming_interval=0.32)
+            results = (self.model.generate_custom_voice(
+                speaker=BUILTIN_SPEAKERS[target], language="auto", **options)
+                if kind == "custom" else self.model.generate(
+                    lang_code="auto", ref_audio=str(reference), ref_text=reference_text, **options))
+            first_chunk_ms = None
+            for result in results:
+                # Materialize lazy MLX output. A generator returning no samples
+                # or only silence does not demonstrate a usable model.
+                chunk = np.asarray(result.audio, dtype=np.float32)
+                if chunk.size and not np.isfinite(chunk).all():
+                    raise RuntimeError("Qwen 预热产生无效音频")
+                if first_chunk_ms is None and np.any(chunk):
+                    first_chunk_ms = round((time.perf_counter() - warm_start) * 1000, 2)
+            if first_chunk_ms is None:
+                raise RuntimeError("Qwen 预热未产生有效音频")
+            warmup_ms = round((time.perf_counter() - warm_start) * 1000, 2)
+            self.target = target
+            self.reference = reference
+            self.reference_text = reference_text
+            self.reference_version = version
+            self.state = "ready"
+
+        emit("prepared", state=self.state, ready=True, target=target, modelKind=kind,
+             steps=0, reused=reused, model_load_ms=load_ms, warmup_ms=warmup_ms,
+             warmup_s=round(warmup_ms / 1000, 3), warmup_first_chunk_ms=first_chunk_ms,
+             prepare_ms=round((time.perf_counter() - started) * 1000, 2),
+             workerGeneration=generation)
 
     def start(self, request):
         with self.state_lock:
             if self.run_thread and self.run_thread.is_alive():
                 raise RuntimeError("已有回答正在生成")
+            kind = "custom" if request["target"] in BUILTIN_SPEAKERS else "base"
+            if not self._usable(kind, request["target"], self.reference_version):
+                raise RuntimeError("请先预热所选音色")
+            self.state = "running"
             cancel_event = threading.Event()
             self.cancel_event = cancel_event
             self.active_id = request["id"]
+            self.active_generation = request.get("workerGeneration")
             self.run_thread = threading.Thread(
                 target=self._run_guarded, args=(request, cancel_event), daemon=True)
             self.run_thread.start()
@@ -114,20 +200,26 @@ class Pipeline:
             else:
                 terminal = ("error", {"message": f"{type(exc).__name__}: {exc}"})
         finally:
+            if terminal and terminal[0] == "error":
+                self._reset("failed")
+            else:
+                self.state = "ready"
             with self.state_lock:
                 if self.active_id == request["id"]:
                     self.active_id = None
+                    self.active_generation = None
                     self.cancel_event = None
                     self.active_reply_process = None
                     self.run_thread = None
         # A terminal event is emitted only after the worker has marked the turn
         # inactive, so the browser can safely begin the next turn immediately.
-        emit(terminal[0], **terminal[1])
+        emit(terminal[0], **turn_fields(request), **terminal[1])
 
-    def cancel(self, request_id=None):
+    def cancel(self, request_id=None, generation=None):
         with self.state_lock:
             if (not self.cancel_event or
-                    (request_id and request_id != self.active_id)):
+                    (request_id is not None and request_id != self.active_id) or
+                    (generation is not None and generation != self.active_generation)):
                 return False
             self.cancel_event.set()
             reply_process = self.active_reply_process
@@ -185,20 +277,27 @@ class Pipeline:
     def run(self, request, cancel_event):
         if request["target"] != self.target or request["steps"] != 0:
             raise RuntimeError("请先预热所选音色")
+        with recording(request.get("record") is True, self.model.sample_rate) as (writer, url):
+            result = self._synthesize(request, cancel_event, writer)
+            return {**result, "recording": url}
+
+    def _synthesize(self, request, cancel_event, writer):
         started = time.perf_counter()
         first_sentence_s = None
         first_audio_s = None
         full_text = ""
-        audio_chunks = []
+        samples = blocks = 0
+        pcm16 = request.get("audioFormat") == "pcm16"
+        fields = turn_fields(request)
         sentence_count = 0
 
         def speak(sentence):
-            nonlocal first_sentence_s, first_audio_s, sentence_count
+            nonlocal first_sentence_s, first_audio_s, sentence_count, samples, blocks
             self._check_cancelled(cancel_event)
             sentence_count += 1
             if first_sentence_s is None:
                 first_sentence_s = round(time.perf_counter() - started, 3)
-            emit("sentence", text=sentence)
+            emit("sentence", text=sentence, **fields)
             results = (self.model.generate_custom_voice(
                 text=sentence, speaker=BUILTIN_SPEAKERS[request["target"]],
                 language="auto", max_tokens=2048, stream=True, streaming_interval=0.32)
@@ -213,14 +312,22 @@ class Pipeline:
                     continue
                 if first_audio_s is None:
                     first_audio_s = round(time.perf_counter() - started, 3)
-                audio_chunks.append(chunk)
-                emit("audio", pcm=base64.b64encode(chunk.astype("<f4").tobytes()).decode(),
-                     samples=len(chunk), sample_rate=self.model.sample_rate)
+                samples += len(chunk)
+                blocks += 1
+                if pcm16 or writer is not None:
+                    encoded = (np.clip(chunk, -1, 1) * 32767).astype("<i2").tobytes()
+                    if writer is not None:
+                        writer.writeframesraw(encoded)
+                if not pcm16:
+                    encoded = chunk.astype("<f4", copy=False).tobytes()
+                emit("audio", pcm=encoded if request.get("binary") and pcm16 else base64.b64encode(encoded).decode(),
+                     audioFormat="pcm16" if pcm16 else "float32",
+                     samples=len(chunk), sample_rate=self.model.sample_rate, **fields)
 
         if request["mode"] == "direct":
             self._check_cancelled(cancel_event)
             full_text = request["text"]
-            emit("text", delta=full_text)
+            emit("text", delta=full_text, **fields)
             speak(full_text)
         else:
             buffer = SentenceBuffer()
@@ -229,7 +336,7 @@ class Pipeline:
                 for delta in fragments:
                     self._check_cancelled(cancel_event)
                     full_text += delta
-                    emit("text", delta=delta)
+                    emit("text", delta=delta, **fields)
                     for sentence in buffer.feed(delta):
                         speak(sentence)
             finally:
@@ -238,37 +345,35 @@ class Pipeline:
                 speak(sentence)
 
         self._check_cancelled(cancel_event)
-        if not audio_chunks:
+        if not samples:
             raise RuntimeError("Qwen Base 没有生成音频")
-        audio = np.concatenate(audio_chunks)
-        recording = HERE / "output/base-live" / f"{request['id']}.wav"
-        recording.parent.mkdir(parents=True, exist_ok=True)
-        wavfile.write(recording, self.model.sample_rate,
-                      np.int16(np.clip(audio, -1, 1) * 32767))
         return {"text": full_text, "first_sentence_s": first_sentence_s,
                 "first_tts_chunk_s": first_audio_s,
-                "audio_duration_s": round(len(audio) / self.model.sample_rate, 3),
+                "audio_duration_s": round(samples / self.model.sample_rate, 3),
                 "total_wall_s": round(time.perf_counter() - started, 3),
-                "sentences": sentence_count, "blocks": len(audio_chunks),
-                "recording": f"/audio/{request['id']}.wav"}
+                "sentences": sentence_count, "blocks": blocks}
 
 
 def main():
+    # Reserve stdout for framed events, including during model loading.
+    sys.stdout = sys.stderr
     pipeline = Pipeline()
     for line in sys.stdin:
+        message = {}
         try:
             message = json.loads(line)
             if message["op"] == "prepare":
-                pipeline.prepare(message["target"], message["steps"])
+                pipeline.prepare(message["target"], message["steps"], message.get("workerGeneration"))
             elif message["op"] == "run":
                 pipeline.start(message)
             elif message["op"] == "cancel":
-                pipeline.cancel(message.get("id"))
+                pipeline.cancel(message.get("id"), message.get("workerGeneration"))
             elif message["op"] == "shutdown":
                 pipeline.cancel()
                 break
         except Exception as exc:
-            emit("error", message=f"{type(exc).__name__}: {exc}")
+            emit("error", message=f"{type(exc).__name__}: {exc}",
+                 requestId=message.get("id"), workerGeneration=message.get("workerGeneration"))
 
 
 if __name__ == "__main__":

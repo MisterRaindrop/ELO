@@ -2,10 +2,11 @@
 
 use std::io;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use elo_protocol::error::CoreResult;
-use elo_protocol::traits::CommandOutput;
+use elo_protocol::traits::{CommandOutput, StdoutSink};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
@@ -21,7 +22,7 @@ pub(crate) async fn run(
     input: Option<&[u8]>,
     timeout: Option<Duration>,
 ) -> CoreResult<CommandOutput> {
-    run_with_child_guard(command, input, timeout, ()).await
+    run_with_child_guard(command, input, timeout, (), None).await
 }
 
 pub(crate) async fn run_with_child_guard(
@@ -29,6 +30,7 @@ pub(crate) async fn run_with_child_guard(
     input: Option<&[u8]>,
     timeout: Option<Duration>,
     guard: impl Send,
+    sink: Option<StdoutSink<'_>>,
 ) -> CoreResult<CommandOutput> {
     command
         .kill_on_drop(true)
@@ -73,6 +75,7 @@ pub(crate) async fn run_with_child_guard(
         Ok(())
     };
 
+    let remaining = AtomicUsize::new(MAX_OUTPUT_BYTES);
     let exchange = async {
         let child = &mut child;
         let wait = async move {
@@ -83,8 +86,8 @@ pub(crate) async fn run_with_child_guard(
         };
         tokio::try_join!(
             wait,
-            read_output(&mut stdout, &mut output.stdout),
-            read_output(&mut stderr, &mut output.stderr),
+            read_output(&mut stdout, &mut output.stdout, &remaining, sink),
+            read_output(&mut stderr, &mut output.stderr, &remaining, None),
             write_input,
         )
         .map(|(status, (), (), ())| status)
@@ -124,15 +127,92 @@ pub(crate) async fn run_with_child_guard(
     Ok(output)
 }
 
-async fn read_output(reader: &mut (impl AsyncRead + Unpin), bytes: &mut Vec<u8>) -> io::Result<()> {
-    reader
-        .take(MAX_OUTPUT_BYTES as u64 + 1)
-        .read_to_end(bytes)
-        .await?;
-    if bytes.len() > MAX_OUTPUT_BYTES {
-        return Err(io::Error::other("Command output exceeded 16 MiB"));
+async fn read_output(
+    reader: &mut (impl AsyncRead + Unpin),
+    bytes: &mut Vec<u8>,
+    remaining: &AtomicUsize,
+    mut sink: Option<StdoutSink<'_>>,
+) -> io::Result<()> {
+    let mut chunk = vec![0; 16 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(n)
+            })
+            .map_err(|_| io::Error::other("Command output exceeded 16 MiB"))?;
+        if let Some(consume) = sink.as_mut() {
+            consume(&chunk[..n]);
+        } else {
+            bytes.extend_from_slice(&chunk[..n]);
+        }
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_child_can_wait_for_its_stdout_consumer() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("ack");
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(dir.path()).arg("-c").arg(
+            "printf first; while [ ! -f ack ]; do sleep 0.01; done; printf last; printf diagnostic >&2"
+        );
+        let mut seen = Vec::new();
+        let mut consume = |chunk: &[u8]| {
+            seen.extend_from_slice(chunk);
+            if seen == b"first" {
+                std::fs::write(&gate, b"ok").unwrap();
+            }
+        };
+        let output = run_with_child_guard(
+            &mut command,
+            None,
+            Some(Duration::from_secs(3)),
+            (),
+            Some(&mut consume),
+        )
+        .await
+        .unwrap();
+        assert!(!output.timed_out);
+        assert_eq!(seen, b"firstlast");
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, b"diagnostic");
+    }
+
+    #[tokio::test]
+    async fn streaming_output_is_not_buffered_and_pipes_share_the_budget() {
+        let remaining = AtomicUsize::new(6);
+        let mut stdout = Vec::new();
+        let mut seen = Vec::new();
+        read_output(
+            &mut &b"abc"[..],
+            &mut stdout,
+            &remaining,
+            Some(&mut |chunk| seen.extend_from_slice(chunk)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen, b"abc");
+        assert!(stdout.is_empty());
+        let mut stderr = Vec::new();
+        read_output(&mut &b"def"[..], &mut stderr, &remaining, None)
+            .await
+            .unwrap();
+        assert!(
+            read_output(&mut &b"g"[..], &mut stderr, &remaining, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(stderr, b"def");
+    }
 }
 
 #[cfg(unix)]

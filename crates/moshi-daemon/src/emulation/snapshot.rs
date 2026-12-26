@@ -3,11 +3,12 @@ use super::{
     CellColor, CellState, FeedEvents, FeedSource, GridMetadata, GridRegisters, LinkRange, Modes,
     MouseMode, Screen, ScreenLine, Snapshot, TerminalEmulator, TerminalState,
 };
-use alacritty_terminal::grid::{Dimensions, Grid, Row};
+use alacritty_terminal::grid::{Cursor, Dimensions, Grid, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
+use std::collections::VecDeque;
 use std::fmt::Write;
 use std::io;
 
@@ -40,7 +41,7 @@ pub(super) fn state(emulator: &AlacrittyEmulator) -> TerminalState {
         last_title: emulator.osc.title.clone(),
         pending_escape_tail_ansi: emulator.tail.clone(),
         pending_utf8_base64: emulator.utf8.pending_base64(),
-        osc_links: links(grid, usize::MAX, usize::MAX).unwrap(),
+        osc_links: links(&GridCut::borrow(grid), usize::MAX, usize::MAX).unwrap(),
     }
 }
 
@@ -166,7 +167,7 @@ pub(super) fn line_text(row: &Row<Cell>, cols: usize) -> String {
     cell_text(row, cols, true)
 }
 
-fn links(grid: &Grid<Cell>, history: usize, limit: usize) -> Option<Vec<LinkRange>> {
+fn links(grid: &GridCut<'_>, history: usize, limit: usize) -> Option<Vec<LinkRange>> {
     let mut ranges = Vec::new();
     let mut bytes = 0;
     let first = -(history.min(grid.history_size()) as i32);
@@ -236,14 +237,78 @@ pub(super) fn export_bounded(
     history: usize,
     limit: usize,
 ) -> Option<Snapshot> {
-    Export::capture(emulator, |grid| grid).render(history, limit)
+    Export::capture(emulator, GridCut::borrow).render(history, limit)
 }
 
-// Wire snapshots borrow the grids. A disk checkpoint owns a point-in-time
-// copy, so ANSI serialization and hyperlink traversal run outside Server.state.
-struct Export<G> {
-    active: G,
-    normal: Option<G>,
+// Copy only the selected rows. A short-lived Alacritty Grid would itself grow
+// in 1,000-row increments, and cloning it would also copy its unused capacity.
+enum Rows<'a> {
+    Live(&'a Grid<Cell>),
+    Captured(Vec<Row<Cell>>),
+}
+
+struct GridCut<'a> {
+    rows: Rows<'a>,
+    cursor: Cursor<Cell>,
+    saved_cursor: Cursor<Cell>,
+    columns: usize,
+    visible: usize,
+    original_history: usize,
+}
+
+impl<'a> GridCut<'a> {
+    fn borrow(grid: &'a Grid<Cell>) -> Self {
+        Self::new(grid, Rows::Live(grid))
+    }
+
+    fn new(grid: &Grid<Cell>, rows: Rows<'a>) -> Self {
+        Self {
+            rows,
+            cursor: grid.cursor.clone(),
+            saved_cursor: grid.saved_cursor.clone(),
+            columns: grid.columns(),
+            visible: grid.screen_lines(),
+            original_history: grid.history_size(),
+        }
+    }
+
+    fn capture(grid: &Grid<Cell>, history: usize) -> GridCut<'static> {
+        let first = -(history.min(grid.history_size()) as i32);
+        let rows = (first..grid.screen_lines() as i32)
+            .map(|line| grid[Line(line)].clone())
+            .collect();
+        GridCut::new(grid, Rows::Captured(rows))
+    }
+}
+
+impl Dimensions for GridCut<'_> {
+    fn total_lines(&self) -> usize {
+        match &self.rows {
+            Rows::Live(grid) => grid.total_lines(),
+            Rows::Captured(rows) => rows.len(),
+        }
+    }
+    fn screen_lines(&self) -> usize {
+        self.visible
+    }
+    fn columns(&self) -> usize {
+        self.columns
+    }
+}
+
+impl std::ops::Index<Line> for GridCut<'_> {
+    type Output = Row<Cell>;
+    fn index(&self, line: Line) -> &Self::Output {
+        match &self.rows {
+            Rows::Live(grid) => &grid[line],
+            Rows::Captured(rows) => &rows[(line.0 - self.topmost_line().0) as usize],
+        }
+    }
+}
+
+struct Export<'a> {
+    active: GridCut<'a>,
+    normal: Option<GridCut<'a>>,
     saved: SavedModes,
     normal_saved: SavedModes,
     scroll_region: (usize, usize),
@@ -254,8 +319,11 @@ struct Export<G> {
     snapshot: Snapshot,
 }
 
-impl<G: std::borrow::Borrow<Grid<Cell>>> Export<G> {
-    fn capture<'a>(emulator: &'a AlacrittyEmulator, take: impl Fn(&'a Grid<Cell>) -> G) -> Self {
+impl<'cut> Export<'cut> {
+    fn capture<'a>(
+        emulator: &'a AlacrittyEmulator,
+        take: impl Fn(&'a Grid<Cell>) -> GridCut<'cut>,
+    ) -> Self {
         let backend = &emulator.backend;
         let mut snapshot = snapshot_with_ansi(emulator, String::new(), String::new());
         snapshot.scrollback_lines = emulator.history_rows();
@@ -276,7 +344,7 @@ impl<G: std::borrow::Borrow<Grid<Cell>>> Export<G> {
     }
 
     fn render(&self, history: usize, limit: usize) -> Option<Snapshot> {
-        let active = self.active.borrow();
+        let active = &self.active;
         let mut snapshot = self.snapshot.clone();
         let (ansi, has_extras) = serialize_grid(
             active,
@@ -295,7 +363,7 @@ impl<G: std::borrow::Borrow<Grid<Cell>>> Export<G> {
         let mut remaining = limit.checked_sub(snapshot.snapshot_ansi.len())?;
         if let Some(grid) = &self.normal {
             snapshot.scrollback_ansi = serialize_grid(
-                grid.borrow(),
+                grid,
                 self.normal_saved,
                 self.normal_region,
                 self.normal_saved.origin,
@@ -314,7 +382,7 @@ impl<G: std::borrow::Borrow<Grid<Cell>>> Export<G> {
         snapshot.scrollback_lines = snapshot.scrollback_lines.min(history);
         snapshot.grid_metadata = (history == usize::MAX).then(|| match &self.normal {
             Some(normal) => GridMetadata {
-                normal: registers(normal.borrow(), self.normal_saved),
+                normal: registers(normal, self.normal_saved),
                 alternate: Some(registers(active, self.saved)),
             },
             None => GridMetadata {
@@ -327,7 +395,7 @@ impl<G: std::borrow::Borrow<Grid<Cell>>> Export<G> {
 
     fn plain_viewport(&self) -> Snapshot {
         fn plain_grid(
-            grid: &Grid<Cell>,
+            grid: &GridCut<'_>,
             region: (usize, usize),
             origin: bool,
             wrap: bool,
@@ -358,12 +426,12 @@ impl<G: std::borrow::Borrow<Grid<Cell>>> Export<G> {
             ansi
         }
 
-        let active = self.active.borrow();
+        let active = &self.active;
         let mut snapshot = self.snapshot.clone();
         snapshot.snapshot_ansi = plain_grid(active, self.scroll_region, self.origin, self.wrap);
         snapshot.scrollback_ansi = self.normal.as_ref().map_or_else(String::new, |grid| {
             plain_grid(
-                grid.borrow(),
+                grid,
                 self.normal_region,
                 self.normal_saved.origin,
                 self.normal_saved.wrap,
@@ -378,15 +446,15 @@ impl<G: std::borrow::Borrow<Grid<Cell>>> Export<G> {
 /// A point-in-time terminal snapshot. Grid cells and lightweight metadata are copied while the
 /// caller owns its terminal lock. ANSI rendering and JSON budgeting can then run independently.
 pub(crate) struct SnapshotCapture {
-    export: Export<Grid<Cell>>,
+    export: Export<'static>,
     total_history: usize,
     frame_restore: Option<String>,
 }
 
 impl SnapshotCapture {
-    pub(crate) fn capture(emulator: &AlacrittyEmulator) -> Self {
+    pub(crate) fn capture(emulator: &AlacrittyEmulator, history: usize) -> Self {
         Self {
-            export: Export::capture(emulator, Grid::clone),
+            export: Export::capture(emulator, |grid| GridCut::capture(grid, history)),
             total_history: emulator.history_rows(),
             frame_restore: frame_restore(emulator),
         }
@@ -409,21 +477,67 @@ impl SnapshotCapture {
     }
 }
 
-pub(crate) fn history_export(
-    emulator: &AlacrittyEmulator,
-    lines: usize,
-) -> impl FnOnce() -> Snapshot + use<> {
-    // A bounded checkpoint retry should not duplicate a large backing grid
-    // just to render its last few lines. Keep large exports off the PTY lock.
-    let grid = emulator.backend.term.grid();
-    let cells =
-        (grid.screen_lines() + lines.min(emulator.history_rows())).saturating_mul(grid.columns());
-    let captured = if lines < emulator.history_rows() && cells <= 64 * 1024 {
-        Ok(export_with_history(emulator, lines))
-    } else {
-        Err(Export::capture(emulator, Grid::clone))
-    };
-    move || captured.unwrap_or_else(|export| export.render(lines, usize::MAX).unwrap())
+/// Immutable prefix assembled in short critical sections. Keep the newest
+/// scrollback row with the viewport because its wrap flag can still change.
+/// Absolute offsets survive scrolling, while resize invalidates the whole prefix.
+#[derive(Default)]
+pub(crate) struct HistoryRows {
+    start: u64,
+    resize: u64,
+    rows: VecDeque<Row<Cell>>,
+}
+
+impl HistoryRows {
+    pub(crate) fn collect(
+        &mut self,
+        emulator: &AlacrittyEmulator,
+        resize: u64,
+        lines: usize,
+    ) -> bool {
+        let grid = emulator
+            .backend
+            .normal
+            .as_ref()
+            .unwrap_or(emulator.backend.term.grid());
+        let history = lines.min(grid.history_size());
+        let start = emulator.history_start() + (grid.history_size() - history) as u64;
+        if resize != self.resize || start < self.start {
+            self.rows.clear();
+        } else {
+            let skip = (start - self.start).min(self.rows.len() as u64) as usize;
+            self.rows.drain(..skip);
+        }
+        self.start = start;
+        self.resize = resize;
+        let block = (32 * 1024 / grid.columns()).clamp(32, 256);
+        let before = self.rows.len();
+        let end = (before + block).min(history.saturating_sub(1));
+        self.rows
+            .extend((before..end).map(|index| grid[Line(index as i32 - history as i32)].clone()));
+        end + 1 >= history
+    }
+
+    pub(crate) fn export(
+        self,
+        emulator: &AlacrittyEmulator,
+        lines: usize,
+    ) -> impl FnOnce() -> Snapshot + use<> {
+        let remaining = lines
+            .min(emulator.history_rows())
+            .saturating_sub(self.rows.len());
+        let mut export = Export::capture(emulator, |grid| GridCut::capture(grid, remaining));
+        move || {
+            let primary = export.normal.as_mut().unwrap_or(&mut export.active);
+            if let Rows::Captured(tail) = &mut primary.rows
+                && !self.rows.is_empty()
+            {
+                let mut rows = Vec::from(self.rows);
+                rows.append(tail);
+                *tail = rows;
+            }
+            export.render(lines, usize::MAX).unwrap()
+        }
+    }
 }
 
 fn snapshot_with_ansi(
@@ -455,54 +569,7 @@ fn snapshot_with_ansi(
 // combining characters. Keep base glyphs and the parser state for subsequent output.
 #[cfg(test)]
 pub(super) fn plain_viewport(emulator: &AlacrittyEmulator) -> Snapshot {
-    fn plain_grid(grid: &Grid<Cell>, region: (usize, usize), origin: bool, wrap: bool) -> String {
-        let mut ansi = String::from("\x1b[?6l\x1b[?7h\x1b[r");
-        for line in 0..grid.screen_lines() {
-            let text = cell_text(&grid[Line(line as i32)], grid.columns(), false);
-            if !text.is_empty() {
-                cup(&mut ansi, 0, line);
-                ansi.push_str(&text);
-            }
-        }
-        let y = restore_margins(&mut ansi, grid, region, origin, wrap);
-        let x = grid.cursor.point.column.0;
-        if grid.cursor.input_needs_wrap {
-            let (base, cell) = pending_wrap_cell(grid);
-            cup(&mut ansi, base, y);
-            ansi.push(
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) || cell.c == '\t' {
-                    ' '
-                } else {
-                    cell.c
-                },
-            );
-        } else {
-            cup(&mut ansi, x, y);
-        }
-        ansi
-    }
-    let backend = &emulator.backend;
-    let mut snapshot = snapshot_with_ansi(
-        emulator,
-        plain_grid(
-            backend.term.grid(),
-            backend.scroll_region,
-            backend.term.mode().contains(TermMode::ORIGIN),
-            backend.wrap(),
-        ),
-        backend.normal.as_ref().map_or_else(String::new, |grid| {
-            plain_grid(
-                grid,
-                backend.normal_region,
-                backend.normal_saved.origin,
-                backend.normal_saved.wrap,
-            )
-        }),
-    );
-    snapshot.cwd = None;
-    snapshot.last_title = None;
-    snapshot.pending_escape_tail_ansi.clone_from(&emulator.tail);
-    snapshot
+    Export::capture(emulator, GridCut::borrow).plain_viewport()
 }
 
 pub(super) fn frame_restore(emulator: &AlacrittyEmulator) -> Option<String> {
@@ -559,7 +626,7 @@ pub(super) fn frame_restore(emulator: &AlacrittyEmulator) -> Option<String> {
     Some(out)
 }
 
-fn registers(grid: &Grid<Cell>, saved: SavedModes) -> GridRegisters {
+fn registers(grid: &GridCut<'_>, saved: SavedModes) -> GridRegisters {
     let mut detached_spacers = Vec::new();
     for (y, line) in (grid.topmost_line().0..grid.screen_lines() as i32).enumerate() {
         let row = &grid[Line(line)];
@@ -625,7 +692,7 @@ fn rehydrate(modes: &Modes) -> String {
 }
 
 fn serialize_grid(
-    grid: &Grid<Cell>,
+    grid: &GridCut<'_>,
     saved: SavedModes,
     region: (usize, usize),
     origin: bool,
@@ -677,7 +744,11 @@ fn serialize_grid(
     }
 
     let saved_x = grid.saved_cursor.point.column.0;
-    let saved_y = saved_row(grid, saved);
+    // Saved cursor coordinates are absolute within the original scrollback.
+    let saved_y = saved
+        .absolute_y
+        .saturating_sub(grid.original_history)
+        .min(grid.screen_lines() - 1);
     if saved_x != 0
         || saved_y != 0
         || saved.origin
@@ -710,7 +781,7 @@ fn serialize_grid(
 
 fn restore_margins(
     ansi: &mut String,
-    grid: &Grid<Cell>,
+    grid: &GridCut<'_>,
     region: (usize, usize),
     origin: bool,
     wrap: bool,
@@ -723,7 +794,7 @@ fn restore_margins(
     (grid.cursor.point.line.0.max(0) as usize).saturating_sub(if origin { region.0 - 1 } else { 0 })
 }
 
-fn pending_wrap_cell(grid: &Grid<Cell>) -> (usize, &Cell) {
+fn pending_wrap_cell<'a>(grid: &'a GridCut<'_>) -> (usize, &'a Cell) {
     let x = grid.cursor.point.column.0;
     let row = &grid[grid.cursor.point.line];
     let base = if x > 0
@@ -1009,6 +1080,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checkpoint_blocks_track_trimming_reflow_clear_and_alternate_screen() {
+        let mut emulator = AlacrittyEmulator::new(24, 8).unwrap();
+        for index in 0..10_050 {
+            emulator.feed(format!("before-{index}\r\n").as_bytes(), FeedSource::Live);
+        }
+        let mut rows = HistoryRows::default();
+        assert!(!rows.collect(&emulator, 0, usize::MAX));
+        assert!(rows.rows.len() <= 256);
+        emulator.feed(&b"more\r\n".repeat(100), FeedSource::Live);
+        assert!(!rows.collect(&emulator, 0, usize::MAX));
+        assert_eq!(
+            rows.export(&emulator, usize::MAX)(),
+            emulator.export_snapshot()
+        );
+
+        let mut rows = HistoryRows::default();
+        assert!(!rows.collect(&emulator, 0, usize::MAX));
+        emulator.resize(16, 4).unwrap();
+        assert!(!rows.collect(&emulator, 1, usize::MAX));
+        emulator.feed(b"\x1b[3J", FeedSource::Live);
+        emulator.feed(&b"fresh\r\n".repeat(800), FeedSource::Live);
+        emulator.feed(b"\x1b[?1049hOTHER", FeedSource::Live);
+        while !rows.collect(&emulator, 1, usize::MAX) {}
+        let original = emulator.export_snapshot();
+        let export = rows.export(&emulator, usize::MAX);
+        emulator.feed(b"post-cut", FeedSource::Live);
+        assert_eq!(export(), original);
+    }
+
+    #[test]
+    fn viewport_and_recent_copy_only_the_selected_rows_in_both_buffers() {
+        let mut emulator = AlacrittyEmulator::new(120, 40).unwrap();
+        emulator.feed(&b"same line\r\n".repeat(10_100), FeedSource::Live);
+        emulator.feed(
+            b"\x1b[10;4H\x1b7\x1b[30;1H\x1b[31mvisible",
+            FeedSource::Live,
+        );
+        for alternate in [false, true] {
+            if alternate {
+                emulator.feed(b"\x1b[?1049hother buffer", FeedSource::Live);
+            }
+            for history in [0, 310] {
+                let cut = emulator.snapshot_capture(history);
+                assert_eq!(cut.history_rows(), 10_000);
+                let export = &cut.export;
+                let normal = export.normal.as_ref().unwrap_or(&export.active);
+                assert_eq!(normal.total_lines(), 40 + history);
+                if alternate {
+                    assert_eq!(export.active.total_lines(), 40);
+                }
+                assert_eq!(
+                    cut.bounded_snapshot(history, usize::MAX).unwrap(),
+                    emulator.wire_snapshot(history),
+                    "saved cursor, modes and content must match the live export"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bounded_exports_keep_only_requested_rows_and_their_links_at_the_cut() {
         let mut emulator = AlacrittyEmulator::new(80, 6).unwrap();
         emulator.feed(b"discarded history\r\n", FeedSource::Live);
@@ -1020,7 +1151,7 @@ mod tests {
         let viewport = export_bounded(&emulator, 0, 4096).unwrap();
         assert!(!viewport.snapshot_ansi.contains("link"));
         assert!(viewport.osc_links.is_empty());
-        let cut = history_export(&emulator, 1);
+        let cut = HistoryRows::default().export(&emulator, 1);
         emulator.feed(b"after-cut", FeedSource::Live);
         let snapshot = cut();
         assert!(snapshot.snapshot_ansi.contains("link"));

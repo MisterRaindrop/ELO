@@ -293,7 +293,7 @@ impl Record {
         Some(record)
     }
 
-    fn write(&self, home: &Path, id: &str) -> io::Result<()> {
+    pub(crate) fn write(&self, home: &Path, id: &str) -> io::Result<()> {
         state_dir(home)?;
         let path = state_path(home, id, "resume")
             .ok_or_else(|| io::Error::other("invalid hook state ID"))?;
@@ -331,17 +331,14 @@ impl Record {
             .cloned()
     }
 
-    pub fn check_process(&mut self, home: &Path, id: &str) {
-        if self.running
-            && self.claim.is_none()
-            && self.launched_at.is_none()
-            && self.pid > 1
-            && !process::alive(self.pid)
-        {
-            self.running = false;
-            self.updated_at = now_ms();
-            let _ = self.write(home, id);
-        }
+    pub(crate) fn probe_pid(&self) -> Option<u32> {
+        (self.running && self.claim.is_none() && self.launched_at.is_none() && self.pid > 1)
+            .then_some(self.pid)
+    }
+
+    pub(crate) fn mark_exited(&mut self) {
+        self.running = false;
+        self.updated_at = now_ms();
     }
 }
 

@@ -1,6 +1,8 @@
 //! One pair, two independent flow-controlled directions and one Noise state.
 //! No session lock is held across an await, including under backpressure.
-use elo_relay_transport::ik::{FLAG_MUX_SSH, Frame, IkInitiator, Key, MAX_PAYLOAD, Session};
+use elo_relay_transport::ik::{
+    FLAG_MUX_SSH, Frame, IkInitiator, Key, MAX_PAYLOAD, Session, TunnelFrame,
+};
 use futures_util::{SinkExt, StreamExt};
 use std::{sync::Mutex, time::Duration};
 use tokio::{
@@ -55,23 +57,45 @@ pub async fn bridge(socket: Socket, session: Session, local: impl Stream) -> Res
     let session = Mutex::new(session);
     let (mut tx, mut rx) = socket.split();
     let (mut reader, mut writer) = io::split(local);
+    // A mobile peer need not echo encrypted keepalives. Probe the relay
+    // WebSocket independently, including during one-way uploads and after
+    // local FIN. A dead socket still expires after 65s without a response.
+    let (finished, mut remote_fin) = tokio::sync::oneshot::channel();
     let send = async {
-        let mut data = vec![0; MAX_PAYLOAD];
-        loop {
-            let frame = match timeout(Duration::from_secs(20), reader.read(&mut data)).await {
-                Ok(Ok(0)) => Frame::Fin,
-                Ok(Ok(n)) => Frame::Data(data[..n].to_vec()),
-                Ok(Err(err)) => return Err(err.into()),
-                Err(_) => Frame::Keepalive,
+        let mut data = vec![0; 1 + MAX_PAYLOAD];
+        let period = Duration::from_secs(25);
+        let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut idle = Box::pin(tokio::time::sleep(Duration::from_secs(20)));
+        let mut local_fin = false;
+        let mut received_fin = false;
+        while !local_fin || !received_fin {
+            let packet = tokio::select! {
+                _ = &mut remote_fin, if !received_fin => {
+                    received_fin = true;
+                    continue;
+                }
+                _ = heartbeat.tick(), if !received_fin => {
+                    timeout(WRITE, tx.send(Message::Ping(Default::default()))).await??;
+                    continue;
+                }
+                _ = &mut idle, if !local_fin => session.lock().unwrap().seal(&Frame::Keepalive)?,
+                n = reader.read(&mut data[1..]), if !local_fin => match n? {
+                    0 => {
+                        local_fin = true;
+                        session.lock().unwrap().seal(&Frame::Fin)?
+                    }
+                    n => session.lock().unwrap().seal_data(&mut data[..=n])?,
+                },
             };
-            let packet = session.lock().unwrap().seal(&frame)?;
             timeout(WRITE, tx.send(Message::binary(packet))).await??;
-            if frame == Frame::Fin {
-                return Ok::<_, crate::Error>(());
-            }
+            idle.as_mut()
+                .reset(tokio::time::Instant::now() + Duration::from_secs(20));
         }
+        Ok::<_, crate::Error>(())
     };
     let receive = async {
+        let mut plain = Vec::new();
         loop {
             let packet = match timeout(Duration::from_secs(65), rx.next())
                 .await?
@@ -81,15 +105,15 @@ pub async fn bridge(socket: Socket, session: Session, local: impl Stream) -> Res
                 Message::Ping(_) | Message::Pong(_) => continue,
                 _ => return Err("pair closed before Fin".into()),
             };
-            let frame = session.lock().unwrap().open(&packet)?;
+            let frame = session.lock().unwrap().open_tunnel(&packet, &mut plain)?;
             match frame {
-                Frame::Data(bytes) => timeout(WRITE, writer.write_all(&bytes)).await??,
-                Frame::Keepalive => (),
-                Frame::Fin => {
+                TunnelFrame::Data(bytes) => timeout(WRITE, writer.write_all(bytes)).await??,
+                TunnelFrame::Keepalive => (),
+                TunnelFrame::Fin => {
                     writer.shutdown().await?;
+                    let _ = finished.send(());
                     return Ok::<_, crate::Error>(());
                 }
-                _ => return Err("unexpected handshake frame".into()),
             }
         }
     };

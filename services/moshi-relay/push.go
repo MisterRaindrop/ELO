@@ -58,8 +58,8 @@ func newAPNSSender(cfg apnsSettings) (*apnsSender, error) {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	client := &http.Client{
-		Transport:     &http.Transport{Protocols: protocols, IdleConnTimeout: 90 * time.Second},
-		Timeout:       5 * time.Second,
+		Transport:     &http.Transport{Protocols: protocols, IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 8},
+		Timeout:       4 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return &apnsSender{cfg: cfg, key: key, client: client, slots: make(chan struct{}, 8)}, nil
@@ -245,6 +245,11 @@ func (u *uplink) pushTargets(ctx context.Context, token string, req wakeRequest)
 }
 
 func (u *uplink) pushWake(w http.ResponseWriter, r *http.Request, token string) {
+	// The host allows 6s including a cold 1s capability probe. Reserve 1s
+	// for the POST handshake and response; include auth and slot waits.
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	r = r.WithContext(ctx)
 	raw := readRequest(w, r, 4096)
 	if raw == nil {
 		return
@@ -283,10 +288,6 @@ func (u *uplink) deliverWake(ctx context.Context, host, event string, targets []
 		"elo_uplink": map[string]string{"space_id": u.store.space, "host_id": host, "event": event},
 	})
 	collapse := "elo-uplink-" + host + "-" + event
-	// Limit the whole fan-out as well as individual requests. No membership
-	// lock or SQLite cursor is held while waiting on Apple.
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 dispatch:
@@ -354,6 +355,7 @@ func (a *apnsSender) send(ctx context.Context, p pushTarget, collapse string, pa
 		return false, false
 	}
 	defer res.Body.Close()
+	defer io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 	switch res.StatusCode {
 	case http.StatusOK:
 		return true, false

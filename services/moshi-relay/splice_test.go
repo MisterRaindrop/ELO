@@ -149,3 +149,26 @@ func TestReserveWaitWakesAllWaitersAndHonorsCancellation(t *testing.T) {
 	}
 	budget.release(2)
 }
+
+func TestPooledPacketBoundaries(t *testing.T) {
+	for _, size := range []int{0, 1, 255, 256, 257, 1024, 4096, 4097, 8192, 32768, 65535} {
+		payload := bytes.Repeat([]byte{byte(size + 3)}, size)
+		budget := &memoryBudget{limit: maxMessage}
+		p, err := readPacket(bytes.NewReader(payload), maxMessage, [3]*memoryBudget{budget})
+		check(t, err)
+		got, err := io.ReadAll(p.reader())
+		check(t, err)
+		var allocated int64
+		for _, chunk := range p.chunks {
+			allocated += int64(cap(*chunk))
+		}
+		if !bytes.Equal(got, payload) || budget.used != allocated || (size == 4096 && allocated != 4096) {
+			t.Fatalf("size=%d allocated=%d used=%d", size, allocated, budget.used)
+		}
+		p.release()
+		p.release()
+		if budget.used != 0 {
+			t.Fatal("leaked budget")
+		}
+	}
+}

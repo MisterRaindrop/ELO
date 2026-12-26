@@ -502,12 +502,15 @@ impl Transcript {
             }
         }
         let cursor = json!({"identity":identity,"offset":offset}).to_string();
-        Ok(
-            json!({"available":true,"identity":identity,"agent":self.agent,"agentSessionID":self.native,
+        let mut result = json!({"available":true,"identity":identity,"agent":self.agent,"agentSessionID":self.native,
             "cursor":cursor,"sequence":size,"reset":resume.is_none(),"truncated":resume.is_none() && start>0,
-            "hasMore":offset<size && offset>start,"state":state,
-            "events":events, "turns":events}),
-        )
+            "hasMore":offset<size && offset>start,"state":state});
+        // Old clients use either alias. New readers can request a single copy.
+        if input["eventsOnly"] != true {
+            result["turns"] = Value::Array(events.clone());
+        }
+        result["events"] = Value::Array(events);
+        Ok(result)
     }
 }
 

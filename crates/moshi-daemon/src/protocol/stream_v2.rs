@@ -62,16 +62,28 @@ pub fn encode(
     payload: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
-    if sid.len() > MAX_SID_BYTES || payload.len() > kind.max_payload() {
+    encode_header(kind, sid, seq, payload.len(), out)?;
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+pub(crate) fn encode_header(
+    kind: Kind,
+    sid: &str,
+    seq: u64,
+    payload_len: usize,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    if sid.len() > MAX_SID_BYTES || payload_len > kind.max_payload() {
         return Err(invalid("Binary stream frame exceeds its limit"));
     }
-    let len = (HEADER_BYTES + sid.len() + payload.len()) as u32;
+    let len = (HEADER_BYTES + sid.len() + payload_len) as u32;
+    out.reserve(len as usize + 4);
     out.extend_from_slice(&len.to_be_bytes());
     out.push(kind as u8);
     out.extend_from_slice(&(sid.len() as u16).to_be_bytes());
     out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(sid.as_bytes());
-    out.extend_from_slice(payload);
     Ok(())
 }
 

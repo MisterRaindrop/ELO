@@ -322,3 +322,133 @@ fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 pub(crate) mod owner;
+
+const VIEWPORT: &str = "viewport.json";
+const MAX_VIEWPORT_BYTES: usize = 512 * 1024;
+
+// This cache never drives the live emulator. Both files must still describe
+// the exact cut before a read-only viewport can be served during cold replay.
+#[derive(Serialize, Deserialize, PartialEq)]
+struct DiskCut {
+    generation: u32,
+    checkpoint: (u64, std::time::SystemTime),
+    log: (u64, std::time::SystemTime),
+}
+
+impl DiskCut {
+    fn read(dir: &Path) -> Option<Self> {
+        let stamp = |name| {
+            let meta = fs::symlink_metadata(dir.join(name)).ok()?;
+            meta.is_file()
+                .then_some((meta.len(), meta.modified().ok()?))
+        };
+        Some(Self {
+            checkpoint: stamp(CHECKPOINT)?,
+            log: stamp(OUTPUT_LOG)?,
+            generation: read_log_generation(dir).ok()??,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Viewport {
+    cut: DiskCut,
+    pub snapshot: Snapshot,
+    pub frame_restore: Option<String>,
+}
+
+impl Viewport {
+    pub(crate) fn read(dir: &Path) -> Option<Self> {
+        let path = dir.join(VIEWPORT);
+        if !fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let bytes = read_bounded(&path, MAX_VIEWPORT_BYTES).ok()?;
+        let viewport: Self = serde_json::from_slice(&bytes).ok()?;
+        (valid_size(viewport.snapshot.cols, viewport.snapshot.rows)
+            && viewport.cut == DiskCut::read(dir)?)
+        .then_some(viewport)
+    }
+}
+
+impl Journal {
+    pub(crate) fn cache_viewport(&self, capture: Option<crate::emulation::SnapshotCapture>) {
+        let Some(capture) = capture else { return };
+        let Some(mut snapshot) = capture.bounded_snapshot(0, MAX_VIEWPORT_BYTES) else {
+            return;
+        };
+        snapshot.scrollback_lines = capture.history_rows();
+        snapshot.pending_utf8_base64.clear();
+        let Some(cut) = DiskCut::read(&self.dir) else {
+            return;
+        };
+        if cut.generation != self.generation || cut.log.0 != self.len as u64 {
+            return;
+        }
+        let viewport = Viewport {
+            cut,
+            snapshot,
+            frame_restore: capture.frame_restore().map(str::to_owned),
+        };
+        // An optional cache miss only delays the first preview. The authoritative
+        // checkpoint and OCKL publication retain their durability guarantees.
+        let Ok(bytes) = serde_json::to_vec(&viewport) else {
+            return;
+        };
+        if bytes.len() <= MAX_VIEWPORT_BYTES
+            && let Ok(mut temp) = tempfile::NamedTempFile::new_in(&self.dir)
+            && temp.write_all(&bytes).is_ok()
+        {
+            let _ = temp.persist(self.dir.join(VIEWPORT));
+        }
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::*;
+    use crate::emulation::FeedSource;
+
+    #[test]
+    fn stale_preview_is_rejected_across_append_rotation_and_corruption() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let mut emulator = AlacrittyEmulator::new(80, 4).unwrap();
+        emulator.feed(b"start", FeedSource::Live);
+        let mut journal =
+            Journal::checkpoint(dir, emulator.export_snapshot(), "first".into()).unwrap();
+        journal.cache_viewport(Some(emulator.snapshot_capture(0)));
+        assert!(
+            Viewport::read(dir)
+                .unwrap()
+                .snapshot
+                .snapshot_ansi
+                .contains("start")
+        );
+        journal.append(&[Record::Output(" tail".into())]).unwrap();
+        assert!(Viewport::read(dir).is_none());
+        emulator.feed(b" tail", FeedSource::Live);
+        journal.cache_viewport(Some(emulator.snapshot_capture(0)));
+        assert!(
+            Viewport::read(dir)
+                .unwrap()
+                .snapshot
+                .snapshot_ansi
+                .contains("start tail")
+        );
+        let _rotated = journal
+            .rotate(emulator.export_snapshot(), "next".into())
+            .unwrap();
+        assert!(Viewport::read(dir).is_none());
+        fs::write(dir.join(VIEWPORT), b"corrupt").unwrap();
+        assert!(Viewport::read(dir).is_none());
+        assert!(
+            restore(dir)
+                .unwrap()
+                .emulator
+                .export_snapshot()
+                .snapshot_ansi
+                .contains("start tail")
+        );
+    }
+}

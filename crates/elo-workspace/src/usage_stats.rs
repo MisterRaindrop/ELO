@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -613,7 +613,7 @@ fn deduplicate(events: Vec<UsageEvent>) -> Vec<UsageEvent> {
     unique
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageTotals {
     pub tokens: Tokens,
@@ -623,6 +623,15 @@ pub struct UsageTotals {
 }
 
 impl UsageTotals {
+    fn merge(&mut self, part: &Self) {
+        self.tokens = self.tokens.add(part.tokens);
+        self.requests += part.requests;
+        self.priced_requests += part.priced_requests;
+        if let Some(cost) = part.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or_default() + cost);
+        }
+    }
+
     fn add(&mut self, event: &UsageEvent, cost: Option<f64>) {
         self.tokens = self.tokens.add(event.tokens);
         self.requests += 1;
@@ -673,6 +682,31 @@ pub fn aggregate_usage(
     events: impl IntoIterator<Item = UsageEvent>,
     query: &UsageQuery,
 ) -> CoreResult<UsageReport> {
+    report_daily(group_usage(events).iter(), query)
+}
+
+type DailyTotals = BTreeMap<(Date, Provider, String), UsageTotals>;
+
+fn group_usage(events: impl IntoIterator<Item = UsageEvent>) -> DailyTotals {
+    let mut daily = DailyTotals::new();
+    // Deduplicate across all transcripts for each provider before bucketing by day.
+    for event in deduplicate(events.into_iter().collect()) {
+        let model = pricing::model_name(event.provider, &event.model);
+        let cost = event
+            .recorded_cost_usd
+            .or_else(|| pricing::estimate(&event, &model));
+        daily
+            .entry((event.day, event.provider, model))
+            .or_default()
+            .add(&event, cost);
+    }
+    daily
+}
+
+fn report_daily<'a>(
+    daily: impl Iterator<Item = (&'a (Date, Provider, String), &'a UsageTotals)>,
+    query: &UsageQuery,
+) -> CoreResult<UsageReport> {
     let dates = |value: Option<&str>| {
         value
             .map(|text| {
@@ -690,46 +724,38 @@ pub fn aggregate_usage(
         return Err(CoreError::invalid_argument("Usage date range is reversed"));
     }
     let mut report = UsageReport::default();
-    let mut daily = BTreeMap::<_, UsageTotals>::new();
     let mut models = BTreeMap::<_, UsageTotals>::new();
-    for event in deduplicate(events.into_iter().collect()) {
-        if from.is_some_and(|from| event.day < from)
-            || through.is_some_and(|through| event.day > through)
+    for ((day, provider, model), totals) in daily {
+        if from.is_some_and(|from| *day < from)
+            || through.is_some_and(|through| *day > through)
             || query
                 .providers
                 .as_ref()
-                .is_some_and(|providers| !providers.contains(&event.provider))
+                .is_some_and(|providers| !providers.contains(provider))
         {
             continue;
         }
-        let model = pricing::model_name(event.provider, &event.model);
-        let cost = event
-            .recorded_cost_usd
-            .or_else(|| pricing::estimate(&event, &model));
-        daily
-            .entry((event.day, event.provider, model.clone()))
-            .or_default()
-            .add(&event, cost);
         models
-            .entry((event.provider, model))
+            .entry((*provider, model.clone()))
             .or_default()
-            .add(&event, cost);
+            .merge(totals);
         report
             .by_provider
-            .entry(event.provider)
+            .entry(*provider)
             .or_default()
-            .add(&event, cost);
-        report.totals.add(&event, cost);
-    }
-    report.daily = daily
-        .into_iter()
-        .map(|((day, provider, model), totals)| DailyUsage {
+            .merge(totals);
+        report.totals.merge(totals);
+        report.daily.push(DailyUsage {
             day: day.to_string(),
-            provider,
-            model,
-            totals,
-        })
-        .collect();
+            provider: *provider,
+            model: model.clone(),
+            totals: totals.clone(),
+        });
+    }
+    // Provider indexes are kept separately, but report order is chronological.
+    report
+        .daily
+        .sort_by(|a, b| (&a.day, a.provider, &a.model).cmp(&(&b.day, b.provider, &b.model)));
     report.by_model = models
         .into_iter()
         .map(|((provider, model), totals)| ModelUsage {
@@ -831,34 +857,105 @@ struct CachedFile {
     parsed: ParsedUsage,
 }
 
+struct ProviderIndex {
+    checked: Instant,
+    directories: Vec<(PathBuf, Option<FileStamp>)>,
+    totals: DailyTotals,
+    skipped: usize,
+    unreadable: usize,
+}
+
 #[derive(Default)]
 pub struct UsageStats {
     roots: Vec<UsageRoot>,
     cache: BTreeMap<(Provider, PathBuf), CachedFile>,
+    indexes: BTreeMap<Provider, ProviderIndex>,
 }
 
 impl UsageStats {
     pub fn new(roots: Vec<UsageRoot>) -> Self {
         Self {
             roots,
-            cache: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
+    /// Direct callers require read-after-write consistency, including same-size rewrites.
     pub fn report(&mut self, query: &UsageQuery) -> CoreResult<UsageReport> {
+        self.report_with_age(query, Duration::ZERO)
+    }
+
+    /// Burst queries from the panel/mobile UI can change filters without touching disk.
+    pub(crate) fn report_cached(&mut self, query: &UsageQuery) -> CoreResult<UsageReport> {
+        self.report_with_age(query, Duration::from_secs(2))
+    }
+
+    fn report_with_age(&mut self, query: &UsageQuery, age: Duration) -> CoreResult<UsageReport> {
+        let providers: BTreeSet<_> = self
+            .roots
+            .iter()
+            .map(|root| root.provider)
+            .filter(|p| {
+                query
+                    .providers
+                    .as_ref()
+                    .is_none_or(|wanted| wanted.contains(p))
+            })
+            .collect();
+        for &provider in &providers {
+            if let Some(index) = self.indexes.get_mut(&provider)
+                && index.unreadable == 0
+            {
+                if index.checked.elapsed() < age {
+                    continue;
+                }
+                // Directory stamps catch creates, moves, and deletes. File stamps
+                // catch appends and in-place rewrites without reopening every file.
+                let unchanged =
+                    index
+                        .directories
+                        .iter()
+                        .all(|(path, stamp)| match std::fs::metadata(path) {
+                            Ok(meta) => FileStamp::read(meta)
+                                .is_ok_and(|current| stamp.as_ref() == Some(&current)),
+                            Err(err) => stamp.is_none() && err.kind() == io::ErrorKind::NotFound,
+                        })
+                        && self.cache.iter().all(|((p, path), file)| {
+                            *p != provider
+                                || std::fs::symlink_metadata(path)
+                                    .and_then(FileStamp::read)
+                                    .is_ok_and(|stamp| stamp == file.stamp)
+                        });
+                if unchanged {
+                    index.checked = Instant::now();
+                    continue;
+                }
+            }
+            let index = self.scan(provider);
+            self.indexes.insert(provider, index);
+        }
+        let indexes = providers.iter().map(|p| &self.indexes[p]);
+        let mut report =
+            report_daily(indexes.clone().flat_map(|index| index.totals.iter()), query)?;
+        for index in indexes {
+            report.skipped_lines += index.skipped;
+            report.unreadable_files += index.unreadable;
+        }
+        Ok(report)
+    }
+
+    fn scan(&mut self, provider: Provider) -> ProviderIndex {
         let mut keys = BTreeSet::new();
+        let mut directories = Vec::new();
         let mut unreadable = 0;
         let mut skipped = 0;
         let mut events = Vec::new();
-        let roots = self.roots.clone();
-        for root in roots {
-            if query
-                .providers
-                .as_ref()
-                .is_some_and(|providers| !providers.contains(&root.provider))
-            {
-                continue;
-            }
+        for root in self
+            .roots
+            .clone()
+            .into_iter()
+            .filter(|root| root.provider == provider)
+        {
             let scanner = WalkDir::new(&root.path)
                 .follow_links(false)
                 .sort_by_file_name();
@@ -868,17 +965,27 @@ impl UsageStats {
                     Err(error) => {
                         if error
                             .io_error()
-                            .is_none_or(|err| err.kind() != io::ErrorKind::NotFound)
+                            .is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
                         {
+                            if error.depth() == 0 {
+                                directories.push((root.path.clone(), None));
+                            }
+                        } else {
                             unreadable += 1;
                         }
                         continue;
                     }
                 };
-                if !entry.file_type().is_file() || !usage_file(root.provider, entry.path()) {
+                if entry.file_type().is_dir() || entry.depth() == 0 {
+                    match std::fs::metadata(entry.path()).and_then(FileStamp::read) {
+                        Ok(stamp) => directories.push((entry.path().to_owned(), Some(stamp))),
+                        Err(_) => unreadable += 1,
+                    }
+                }
+                if !entry.file_type().is_file() || !usage_file(provider, entry.path()) {
                     continue;
                 }
-                let key = (root.provider, entry.into_path());
+                let key = (provider, entry.into_path());
                 if !keys.insert(key.clone()) {
                     continue;
                 }
@@ -892,18 +999,16 @@ impl UsageStats {
             }
         }
         if unreadable == 0 {
-            self.cache.retain(|(provider, path), _| {
-                query
-                    .providers
-                    .as_ref()
-                    .is_some_and(|providers| !providers.contains(provider))
-                    || keys.contains(&(*provider, path.clone()))
-            });
+            self.cache
+                .retain(|key, _| key.0 != provider || keys.contains(key));
         }
-        let mut report = aggregate_usage(events, query)?;
-        report.skipped_lines = skipped;
-        report.unreadable_files = unreadable;
-        Ok(report)
+        ProviderIndex {
+            checked: Instant::now(),
+            directories,
+            totals: group_usage(events),
+            skipped,
+            unreadable,
+        }
     }
 
     fn file(&mut self, key: &(Provider, PathBuf)) -> io::Result<&ParsedUsage> {
@@ -960,4 +1065,45 @@ fn usage_file(provider: Provider, path: &Path) -> bool {
 
 pub(crate) fn report_task_error() -> CoreError {
     CoreError::new(ErrorCode::Internal, "Usage stats task failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_reuse_provider_totals_across_filters_and_revalidate_nested_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("nested");
+        let root = UsageRoot {
+            provider: Provider::Claude,
+            path: dir.path().into(),
+        };
+        let mut stats = UsageStats::new(vec![root]);
+        let all = UsageQuery::default();
+        let day = UsageQuery {
+            from_day: Some("2026-10-01".into()),
+            providers: Some(vec![Provider::Claude]),
+            ..Default::default()
+        };
+        let record = |day, tokens| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"{day}T00:00:00Z","message":{{"model":"test","usage":{{"input_tokens":{tokens}}}}}}}"#
+            )
+        };
+        std::fs::create_dir(&subdir).unwrap();
+        let path = subdir.join("usage.jsonl");
+        std::fs::write(
+            &path,
+            format!("{}\n{}", record("2026-09-30", 10), record("2026-10-01", 12)),
+        )
+        .unwrap();
+        assert_eq!(stats.report_cached(&all).unwrap().totals.tokens.input, 22);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(stats.report_cached(&day).unwrap().totals.tokens.input, 12);
+        stats.indexes.get_mut(&Provider::Claude).unwrap().checked -= Duration::from_secs(3);
+        assert_eq!(stats.report_cached(&all).unwrap().totals.requests, 0);
+        std::fs::write(&path, record("2026-10-02", 18)).unwrap();
+        assert_eq!(stats.report(&day).unwrap().totals.tokens.input, 18);
+    }
 }

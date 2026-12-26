@@ -125,7 +125,7 @@ impl UsageStatsModule {
                     params(input)?
                 };
                 let mut stats = self.stats.clone().lock_owned().await;
-                let report = tokio::task::spawn_blocking(move || stats.report(&query))
+                let report = tokio::task::spawn_blocking(move || stats.report_cached(&query))
                     .await
                     .map_err(|_| report_task_error())??;
                 encoded(report)

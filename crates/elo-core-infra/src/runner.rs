@@ -9,7 +9,7 @@ use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use elo_protocol::snapshot::{HostKind, HostRecord};
 use elo_protocol::traits::{
     CommandOutput, CommandRequest, CredentialStoreApi, HostStoreApi, RemoteCommandRunnerApi,
-    RemoteEntry, RemoteReadResult,
+    RemoteEntry, RemoteReadResult, StdoutSink,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::process::Command;
@@ -124,6 +124,7 @@ impl RemoteCommandRunner {
         host: &HostRecord,
         reference: Option<&str>,
         req: CommandRequest,
+        sink: Option<StdoutSink<'_>>,
     ) -> CoreResult<CommandOutput> {
         let remote_command = serialize_remote_command(&req)?;
         let lease = self.route(host).await?;
@@ -217,8 +218,14 @@ impl RemoteCommandRunner {
             }
         }
         let mut command = ssh(Some(remote_command));
-        process::run_with_child_guard(&mut command, req.stdin.as_deref(), command_timeout, askpass)
-            .await
+        process::run_with_child_guard(
+            &mut command,
+            req.stdin.as_deref(),
+            command_timeout,
+            askpass,
+            sink,
+        )
+        .await
     }
 
     /// Explicit teardown only after the direct master itself failed or drained.
@@ -318,7 +325,7 @@ impl RemoteCommandRunner {
             stdin: None,
             timeout_ms: Some(timeout_ms),
         };
-        let output = self.run_ssh(host, reference, req).await?;
+        let output = self.run_ssh(host, reference, req, None).await?;
         if output.timed_out {
             return Err(CoreError::retryable(
                 ErrorCode::Timeout,
@@ -341,20 +348,44 @@ fn duration(timeout_ms: Option<u64>) -> Option<Duration> {
     (timeout_ms != 0).then(|| Duration::from_millis(timeout_ms))
 }
 
-#[async_trait]
-impl RemoteCommandRunnerApi for RemoteCommandRunner {
-    async fn exec_command(&self, req: CommandRequest) -> CoreResult<CommandOutput> {
+impl RemoteCommandRunner {
+    async fn execute(
+        &self,
+        req: CommandRequest,
+        sink: Option<StdoutSink<'_>>,
+    ) -> CoreResult<CommandOutput> {
         validate_request(&req)?;
         let (host, reference) = self.resolve(&req.host_id).await?;
         if host.kind == HostKind::Ssh {
-            return self.run_ssh(&host, reference.as_deref(), req).await;
+            return self.run_ssh(&host, reference.as_deref(), req, sink).await;
         }
         let mut command = Command::new(req.executable);
         command.args(req.args).envs(req.env);
         if let Some(cwd) = req.cwd {
             command.current_dir(cwd);
         }
-        process::run(&mut command, req.stdin.as_deref(), duration(req.timeout_ms)).await
+        process::run_with_child_guard(
+            &mut command,
+            req.stdin.as_deref(),
+            duration(req.timeout_ms),
+            (),
+            sink,
+        )
+        .await
+    }
+}
+#[async_trait]
+impl RemoteCommandRunnerApi for RemoteCommandRunner {
+    async fn exec_command(&self, req: CommandRequest) -> CoreResult<CommandOutput> {
+        self.execute(req, None).await
+    }
+
+    async fn exec_command_stream(
+        &self,
+        req: CommandRequest,
+        sink: StdoutSink<'_>,
+    ) -> CoreResult<CommandOutput> {
+        self.execute(req, Some(sink)).await
     }
 
     async fn list_directory(

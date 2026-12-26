@@ -1,5 +1,6 @@
 #[cfg(unix)]
 mod direct_exec;
+pub(crate) mod input;
 pub mod keys;
 pub mod process;
 #[cfg(unix)]
@@ -65,12 +66,12 @@ pub struct Session {
     pub pending_launch: Option<resume::Noted>,
     pub resume: Option<resume::Resume>,
     pub stream_seq: u64,
-    snapshot_generation: u64,
+    resize_generation: u64,
     pub(crate) journal: Arc<Mutex<Option<Journal>>>,
     pending_output: Vec<Record>,
     pending_bytes: usize,
     checkpoint: bool,
-    last_agent_check: u64,
+    pub(crate) agent_check_pending: bool,
 }
 
 pub(crate) enum HistoryBatch {
@@ -92,6 +93,7 @@ pub struct Launch {
     pub record: Option<resume::Record>,
 }
 
+const FLUSH_BYTES: usize = 256 * 1024;
 const PENDING_BYTES: usize = 2 * 1024 * 1024;
 const RESUME_PROMPT_TIMEOUT_MS: u64 = 20_000;
 
@@ -246,12 +248,12 @@ impl Session {
                 pending_launch: None,
                 resume: None,
                 stream_seq: 0,
-                snapshot_generation: 0,
+                resize_generation: 0,
                 journal: Arc::default(),
                 pending_output: Vec::new(),
                 pending_bytes: 0,
                 checkpoint: true,
-                last_agent_check: 0,
+                agent_check_pending: false,
             },
             reader,
         ))
@@ -313,14 +315,15 @@ impl Session {
     }
 
     pub fn write(&mut self, bytes: Vec<u8>) -> bool {
-        if self.pty.write(bytes) {
-            self.activity_seq += 1;
-            self.input_seq = self.activity_seq;
-            self.input_at = now_ms();
-            true
-        } else {
-            false
-        }
+        self.enqueue(bytes).is_ok()
+    }
+
+    pub(crate) fn enqueue(&mut self, bytes: Vec<u8>) -> Result<input::Credit, Vec<u8>> {
+        let credit = self.pty.input().try_write(bytes)?;
+        self.activity_seq += 1;
+        self.input_seq = self.activity_seq;
+        self.input_at = now_ms();
+        Ok(credit)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> io::Result<bool> {
@@ -330,7 +333,7 @@ impl Session {
         }
         self.pty.resize(cols, rows)?;
         self.emulator.resize(cols, rows)?;
-        self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
+        self.resize_generation = self.resize_generation.wrapping_add(1);
         self.meta.cols = cols;
         self.meta.rows = rows;
         if self.reserve_journal(8) {
@@ -341,7 +344,7 @@ impl Session {
 
     pub fn output(&mut self, data: &[u8], deliver: bool) -> (String, FeedEvents, bool, bool) {
         let (mut text, events) = self.emulator.feed_live(data);
-        self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
+        self.agent_check_pending = self.record.is_some() || !self.subagents.is_empty();
         self.activity_at = now_ms();
         self.activity_seq += 1;
         let mut roster_changed = false;
@@ -399,29 +402,8 @@ impl Session {
             .unwrap_or(0)
     }
 
-    pub(crate) fn snapshot_generation(&self) -> u64 {
-        self.snapshot_generation
-    }
-
-    pub fn check_agent(&mut self, home: &Path, urgent: bool) -> bool {
-        let now = now_ms();
-        if !urgent && now.saturating_sub(self.last_agent_check) < 250 {
-            return false;
-        }
-        self.last_agent_check = now;
-        if self.record.is_some()
-            && self.owns_history()
-            && let Some(record) = self.record.as_mut()
-        {
-            record.check_process(home, &self.id);
-        }
-        let before = self.subagents.len();
-        self.subagents.retain(|_, entry| {
-            entry["pid"]
-                .as_u64()
-                .is_none_or(|pid| process::alive(pid as u32))
-        });
-        before != self.subagents.len()
+    pub(crate) fn resize_generation(&self) -> u64 {
+        self.resize_generation
     }
 
     pub fn owns_history(&self) -> bool {
@@ -515,14 +497,16 @@ impl Session {
         if self.checkpoint {
             return false;
         }
-        if self.pending_bytes + bytes > PENDING_BYTES {
-            self.pending_output.clear();
-            self.pending_bytes = 0;
-            self.checkpoint = true;
-            return false;
-        }
         self.pending_bytes += bytes;
         true
+    }
+
+    pub(crate) fn history_due(&self) -> bool {
+        self.pending_bytes >= FLUSH_BYTES
+    }
+
+    pub(crate) fn history_full(&self) -> bool {
+        self.pending_bytes >= PENDING_BYTES
     }
 
     pub(crate) fn history_dirty(&self) -> bool {
@@ -531,7 +515,16 @@ impl Session {
 
     // Called with the per-terminal writer locked. Output arriving while the
     // batch is on disk belongs to the next batch, including after a rotation.
-    pub(crate) fn take_history(&mut self, force: bool, lines: usize) -> Option<HistoryBatch> {
+    pub(crate) fn needs_checkpoint(&self) -> bool {
+        self.checkpoint
+    }
+
+    pub(crate) fn take_history(
+        &mut self,
+        force: bool,
+        lines: usize,
+        rows: crate::emulation::HistoryRows,
+    ) -> Option<HistoryBatch> {
         if self.meta.ended_at.is_some() || (!force && !self.history_dirty()) {
             return None;
         }
@@ -543,7 +536,7 @@ impl Session {
         }
         self.checkpoint = false;
         self.pending_output.clear();
-        let export = crate::emulation::history_export(&self.emulator, lines);
+        let export = rows.export(&self.emulator, lines);
         let cwd = self.meta.cwd.clone();
         Some(HistoryBatch::Checkpoint(Box::new(move || {
             let mut snapshot = export();

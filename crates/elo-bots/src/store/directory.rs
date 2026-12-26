@@ -187,6 +187,56 @@ const MESSAGE_CEILING: &str = "SELECT seq FROM messages WHERE conversation_id=?1
 const RECENT_MESSAGES: &str = "SELECT * FROM messages
     WHERE conversation_id=?1 AND seq>0 AND seq<=?2 ORDER BY seq DESC LIMIT ?3";
 
+// Materialize one ceiling per root, then use the covering index to locate
+// only its newest visible rowids. A window over all message bodies would
+// decode/sort unbounded history. seq is global, so rooms can have gaps.
+const ROOT_MESSAGES: &str = "WITH roots AS MATERIALIZED (
+    SELECT c.id,
+        CASE WHEN (SELECT seq FROM messages WHERE conversation_id=c.id ORDER BY seq DESC LIMIT 1)
+                - (SELECT seq FROM messages WHERE conversation_id=c.id AND seq>0 ORDER BY seq LIMIT 1) >= ?1
+             THEN (SELECT seq FROM messages WHERE conversation_id=c.id AND seq>0
+                   ORDER BY seq LIMIT 1 OFFSET (?1-1))
+        END AS ceiling
+    FROM conversations c WHERE c.archived_at IS NULL AND c.parent_id IS NULL
+)
+SELECT m.* FROM roots r CROSS JOIN messages m
+WHERE m.seq IN (
+    SELECT seq FROM messages WHERE conversation_id=r.id AND seq>0
+        AND seq<=COALESCE(r.ceiling,9223372036854775807)
+    ORDER BY seq DESC LIMIT ?2
+)";
+
+fn root_conversations(db: &Connection) -> CoreResult<Vec<ConversationRecord>> {
+    let mut rooms = query_many(
+        db,
+        "SELECT * FROM conversations WHERE archived_at IS NULL AND parent_id IS NULL ORDER BY created_at, id",
+        [],
+        conversation_row,
+    )?;
+    let mut members = BTreeMap::<String, Vec<String>>::new();
+    let mut statement = db
+        .prepare(
+            "SELECT cm.conversation_id, cm.bot_id FROM conversation_members cm
+         JOIN bots b ON b.id=cm.bot_id JOIN conversations c ON c.id=cm.conversation_id
+         WHERE b.archived_at IS NULL AND c.archived_at IS NULL AND c.parent_id IS NULL
+         ORDER BY cm.conversation_id, cm.position, cm.bot_id",
+        )
+        .map_err(db_error)?;
+    let mut rows = statement.query([]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        members
+            .entry(row.get(0).map_err(db_error)?)
+            .or_default()
+            .push(row.get(1).map_err(db_error)?);
+    }
+    for room in &mut rooms {
+        if let Some(id) = &room.draft.id {
+            room.draft.bot_ids = members.remove(id).unwrap_or_default();
+        }
+    }
+    Ok(rooms)
+}
+
 #[derive(Default)]
 pub(super) struct MessageCeilings {
     revision: (u64, i64),
@@ -372,13 +422,29 @@ impl SqliteBotStore {
     }
 
     pub(super) fn list_conversations(&self) -> CoreResult<Vec<ConversationRecord>> {
-        self.read(|db| {
-            let mut records = query_many(db, "SELECT * FROM conversations WHERE archived_at IS NULL AND parent_id IS NULL ORDER BY created_at, id", [], conversation_row)?;
-            for record in &mut records {
-                if let Some(key) = &record.draft.id { record.draft.bot_ids = members(db, key)?; }
-            }
-            Ok(records)
-        })
+        self.read(root_conversations)
+    }
+
+    /// Rooms, ordered members and the last visible page of each room in a
+    /// single read transaction. Preserve the global sequence order for mobile.
+    pub fn root_history(
+        &self,
+        limit: usize,
+    ) -> CoreResult<(Vec<ConversationRecord>, Vec<MessageRecord>)> {
+        let limit = limit.min(MESSAGE_HISTORY_LIMIT as usize) as i64;
+        let (rooms, mut messages) = self.read(|db| {
+            let rooms = root_conversations(db)?;
+            let messages = db
+                .prepare_cached(ROOT_MESSAGES)
+                .map_err(db_error)?
+                .query_map((MESSAGE_HISTORY_LIMIT, limit), message_row)
+                .map_err(db_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_error)?;
+            Ok((rooms, messages))
+        })?;
+        messages.sort_unstable_by_key(|message| message.seq);
+        Ok((rooms, messages))
     }
 
     pub(super) fn save_conversation(
@@ -568,6 +634,54 @@ mod tests {
     use rusqlite::StatementStatus;
 
     #[test]
+    fn root_history_batches_rooms_and_skips_archived_and_child_records() -> CoreResult<()> {
+        let store = SqliteBotStore::in_memory()?;
+        store.write(|db| db.execute_batch(
+            "INSERT INTO bots(id,name,avatar,created_at,updated_at,archived_at)
+               VALUES ('a','A','','','',NULL),('b','B','','','',NULL),('z','Z','','','','archived');
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
+             INSERT INTO conversations(id,kind,name,created_at,updated_at)
+                 SELECT printf('room%03d',i),'group','Test','','' FROM n;
+             INSERT INTO conversations(id,kind,name,created_at,updated_at,parent_id,archived_at)
+                 VALUES ('child','group','C','','','room001',NULL), ('old','group','O','','',NULL,'gone');
+             INSERT INTO conversation_members SELECT c.id,b.id,CASE WHEN b.id='b' THEN 0 ELSE 1 END
+                 FROM conversations c CROSS JOIN bots b;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3)
+             INSERT INTO messages(id,conversation_id,sender,text,created_at)
+                 SELECT c.id||i,c.id,'me','body','' FROM n CROSS JOIN conversations c;"
+        ).map_err(db_error))?;
+        let (rooms, messages) = store.root_history(2)?;
+        assert_eq!(rooms.len(), 100);
+        assert!(rooms.iter().all(|room| room.draft.bot_ids == ["b", "a"]));
+        assert_eq!(messages.len(), 200);
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.draft.conversation_id.starts_with("room")
+                    && !m.draft.id.as_ref().unwrap().ends_with('1'))
+        );
+        assert!(
+            messages
+                .windows(2)
+                .all(|window| window[0].seq < window[1].seq)
+        );
+        store.read(|db| {
+            let stmt = db.prepare_cached(ROOT_MESSAGES).map_err(db_error)?;
+            assert_eq!(stmt.get_status(StatementStatus::Run), 1);
+            assert!(stmt.get_status(StatementStatus::FullscanStep) < 500);
+            for sql in [
+                "SELECT * FROM elo_bot_tasks ORDER BY position,rowid",
+                "SELECT cm.bot_id FROM conversation_members cm JOIN bots b ON b.id=cm.bot_id
+                 WHERE cm.conversation_id='room001' AND b.archived_at IS NULL ORDER BY cm.position,cm.bot_id",
+            ] {
+                let plan = query_many(db, &format!("EXPLAIN QUERY PLAN {sql}"), [], |row| row.get::<_,String>(3))?;
+                assert!(!plan.iter().any(|line| line.contains("TEMP B-TREE")), "{plan:?}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn recent_page_seeks_to_the_end_of_a_full_room() -> CoreResult<()> {
         let store = SqliteBotStore::in_memory()?;
         store.write(|db| db.execute_batch(
@@ -620,6 +734,11 @@ mod tests {
             )
             .map_err(db_error)
         })?;
+        let (_, batch) = store.root_history(2)?;
+        assert_eq!(
+            batch.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [19998, 19999, 20000]
+        );
         let page = store.recent_messages("a", None, 2)?;
         assert_eq!((page[0].seq, page[1].seq), (19998, 20000));
         let page = store.recent_messages("a", Some("m10000"), 2)?;

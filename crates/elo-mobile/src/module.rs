@@ -41,8 +41,8 @@ impl MobileModule {
             .ok_or_else(|| CoreError::new(ErrorCode::Unauthorized, "missing device token"))?;
         let device = self
             .server
-            .auth()
-            .authenticate(&token, None)
+            .authenticate_device(token, None)
+            .await
             .map_err(|error| ApiError::from(error).0)?;
         if method == "snapshot" {
             return self.server.snapshot_value(&device, true).await;

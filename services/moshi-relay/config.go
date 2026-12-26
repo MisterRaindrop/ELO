@@ -119,6 +119,10 @@ type limits struct {
 	IPPerMinute  int   `yaml:"ip_rate_limit_per_min"`
 }
 
+// Each v1 control reader can hold one complete allowlist. This reserve is
+// independent of the shared v1/v2 data budgets, and bounded by the TCP cap.
+func (l limits) controlBytes() int64 { return int64(l.TCP) * l.WSBytes }
+
 type serverSpec struct {
 	ID   string `yaml:"server_id"`
 	Hash string `yaml:"server_secret_hash"`

@@ -262,3 +262,51 @@ func TestV2ArtifactRevokedDuringUpload(t *testing.T) {
 	}
 	artifactRequest(f, "GET", "/dl/"+hash, "", nil, 404)
 }
+
+func TestArtifactConcurrentHitsCoalesceTouchesAndPreserveLRU(t *testing.T) {
+	c, err := openArtifacts(uplinkSettings{ArtifactsDir: t.TempDir()})
+	check(t, err)
+	defer c.root.Close()
+	put := func(body string) {
+		check(t, os.WriteFile(filepath.Join(c.root.Name(), ".new"), []byte(body), 0600))
+		check(t, c.publish(".new", digest(body), int64(len(body))))
+	}
+	for i := range cacheFiles {
+		put(strconv.Itoa(i))
+	}
+	h := digest("0")
+	read := func() {
+		f, _, err := c.open(h)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer f.Close()
+		b, err := io.ReadAll(f)
+		if err != nil || string(b) != "0" {
+			t.Errorf("read %q: %v", b, err)
+		}
+	}
+	read()
+	first := c.access[h].persisted
+	if first.IsZero() {
+		t.Fatal("no initial touch")
+	}
+	for i := 1; i < cacheFiles; i++ {
+		f, _, err := c.open(digest(strconv.Itoa(i)))
+		check(t, err)
+		f.Close()
+	}
+	var group sync.WaitGroup
+	for range 64 {
+		group.Go(read)
+	}
+	group.Wait()
+	if a := c.access[h]; a.persisted != first || !a.last.After(first) {
+		t.Fatal("expected coalesced disk touch and refreshed in-memory timestamp")
+	}
+	put("new")
+	if c.access[h] == nil || c.access[digest("1")] != nil || len(c.access) != cacheFiles {
+		t.Fatal("eviction ignored recent reads")
+	}
+}

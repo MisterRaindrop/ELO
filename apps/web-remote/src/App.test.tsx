@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import {
+  EloRemoteClient,
   SESSION_STORAGE_KEY,
   clearSavedSession,
   loadSavedSession,
@@ -422,6 +423,65 @@ describe("ELO Web Remote PWA", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it("loads only primary data and coalesces changes during an in-flight read", async () => {
+    seedPairedSession();
+    const state = createMockGatewayState();
+    installFetchMock(state);
+    let publish!: (event: { type: string }) => void;
+    vi.spyOn(EloRemoteClient.prototype, "subscribeEvents").mockImplementation((options) => {
+      publish = options.onEvent;
+      return () => {};
+    });
+    let release!: () => void;
+    let pending!: AbortSignal;
+    const inbox = vi.spyOn(EloRemoteClient.prototype, "getInbox").mockImplementationOnce((signal) => {
+      pending = signal!;
+      return new Promise((resolve) => {
+        release = () => resolve({ result: state.inbox });
+      });
+    });
+    const view = render(<App />);
+    await waitFor(() => expect(state.commands).toHaveLength(3));
+    expect(state.commands.map(({ command }) => command).sort()).toEqual([
+      "mobile:approvals", "mobile:secret-requests", "mobile:sessions",
+    ]);
+    for (const command of state.commands) expect(command).toMatchObject({ resultOnly: true });
+    await act(async () => {
+      for (let i = 0; i < 50; i++) publish({ type: "daily-chat" });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    expect(inbox).toHaveBeenCalledTimes(1);
+    await act(async () => release());
+    await waitFor(() => expect(inbox).toHaveBeenCalledTimes(2));
+    expect(state.commands.slice(3).map(({ command }) => command)).toEqual(["mobile:inbox"]);
+    view.unmount();
+    expect(pending.aborted).toBe(true);
+  });
+
+  it("ignores a late Inbox read after a successful local archive", async () => {
+    seedPairedSession();
+    const state = createMockGatewayState();
+    installFetchMock(state);
+    render(<App />);
+    const card = await screen.findByTestId("inbox-item-bot:exec-1");
+    const previous = state.inbox;
+    let release!: () => void;
+    const read = vi.spyOn(EloRemoteClient.prototype, "getInbox").mockImplementationOnce(
+      () => new Promise((resolve) => {
+        release = () => resolve({ result: previous });
+      }),
+    );
+    const sync = screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement;
+    await waitFor(() => expect(sync.disabled).toBe(false));
+    fireEvent.click(sync);
+    expect(read).toHaveBeenCalledOnce();
+    fireEvent.click(within(card).getByRole("button", { name: "Settle" }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-item-bot:exec-1")).toBeNull());
+    await act(async () => release());
+    await waitFor(() => expect(sync.disabled).toBe(false));
+    expect(screen.queryByTestId("inbox-item-bot:exec-1")).toBeNull();
   });
 
   it("pairs via ?pair= query param, stores device token, and supports 1-click sign-out", async () => {

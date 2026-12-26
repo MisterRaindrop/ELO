@@ -107,6 +107,7 @@ pub(crate) struct Inner {
     quiet_ms: i64,
     disk_cap_bytes: u64,
     pub(crate) report_utc_offset: time::UtcOffset,
+    storage: Arc<AsyncMutex<()>>,
     collecting: AsyncMutex<()>,
     jobs: Mutex<Jobs>,
     stop: watch::Sender<bool>,
@@ -134,6 +135,18 @@ struct Job {
 struct Jobs {
     states: Vec<Job>,
     handles: BTreeMap<String, JoinHandle<()>>,
+}
+
+enum DraftPreparation {
+    Merged(Box<PendingItem>),
+    Evidence(String),
+}
+
+enum SummaryOutcome {
+    Saved,
+    Stale,
+    Failed,
+    Stop(&'static str),
 }
 
 impl KnowledgeModule {
@@ -179,6 +192,7 @@ impl KnowledgeModule {
                 quiet_ms: i64::try_from(options.quiet_period.as_millis()).unwrap_or(i64::MAX),
                 disk_cap_bytes: options.raw_disk_cap_bytes,
                 report_utc_offset: options.report_utc_offset,
+                storage: Arc::new(AsyncMutex::new(())),
                 collecting: AsyncMutex::new(()),
                 jobs: Mutex::new(Jobs::default()),
                 stop,
@@ -234,7 +248,7 @@ impl KnowledgeModule {
     pub async fn collect(&self, hosts: Option<HashSet<String>>) -> Result<Value> {
         let _collection = self.inner.collecting.lock().await;
         let collector = Collector {
-            engine: &self.inner.engine,
+            module: self,
             runner: self.inner.runner.as_deref(),
             documents: self.inner.written_files.as_deref(),
             quiet_ms: self.inner.quiet_ms,
@@ -262,8 +276,9 @@ impl KnowledgeModule {
     }
 
     pub(crate) async fn review_changed(&self, notify: bool) {
-        let count = lock(&self.inner.engine)
-            .and_then(|engine| engine.queue.list().map(|items| items.len() as u32));
+        let count = self
+            .with_engine(|engine| Ok(engine.queue.list()?.len() as u32))
+            .await;
         if let (Some(shell), Ok(count)) = (&self.inner.shell, count) {
             let _ = shell.set_badge("knowledge", count).await;
             if notify {
@@ -277,18 +292,19 @@ impl KnowledgeModule {
     }
 
     pub(crate) async fn add_pending(&self, item: PendingItem) -> Result<ProposeResult> {
-        let result = {
-            let mut engine = lock(&self.inner.engine)?;
-            let Engine {
-                queue,
-                redactor,
-                db,
-                ..
-            } = &mut *engine;
-            queue.add_with_sources(item, redactor, |id| {
-                Ok(store::session(db.connection(), id, None, None)?.is_some())
-            })?
-        };
+        let result = self
+            .with_engine(move |engine| {
+                let Engine {
+                    queue,
+                    redactor,
+                    db,
+                    ..
+                } = engine;
+                queue.add_with_sources(item, redactor, |id| {
+                    Ok(store::session(db.connection(), id, None, None)?.is_some())
+                })
+            })
+            .await?;
         self.review_changed(matches!(result, ProposeResult::Added { .. }))
             .await;
         Ok(result)
@@ -305,52 +321,56 @@ impl KnowledgeModule {
             ));
         }
         let model = self.inner.model.as_ref().ok_or_else(no_model)?;
-        let mut report = {
-            let engine = lock(&self.inner.engine)?;
-            let sessions = engine.summaries(
-                &SessionFilter {
-                    from: Some(from),
-                    to: Some(to),
-                    limit: Some(1000),
-                    ..SessionFilter::default()
-                },
-                &DocumentFilter::default(),
-            )?;
-            knowledge::prepare_report_with_offset(from, to, sessions, self.inner.report_utc_offset)?
-        };
+        let offset = self.inner.report_utc_offset;
+        let mut report = self
+            .with_engine(move |engine| {
+                let sessions = engine.summaries(
+                    &SessionFilter {
+                        from: Some(from),
+                        to: Some(to),
+                        limit: Some(1000),
+                        ..SessionFilter::default()
+                    },
+                    &DocumentFilter::default(),
+                )?;
+                knowledge::prepare_report_with_offset(from, to, sessions, offset)
+            })
+            .await?;
         let answer = model.complete(report.request.clone()).await?;
-        let outcome = {
-            let mut engine = lock(&self.inner.engine)?;
-            report
-                .entry
-                .body
-                .push_str(&knowledge::report_body(&answer, &engine.redactor)?);
-            report.entry.body.push('\n');
-            if let Some(previous) = engine.repo.get(&report.entry.id)? {
-                report.entry.created = previous.created;
-                report.entry.updated = report.entry.updated.max(previous.updated.saturating_add(1));
-            }
-            let (entry, mut outcome) =
-                engine.repo.write(report.entry.clone(), false, None, None)?;
-            report.entry = entry;
-            if outcome.committed {
-                let pushed = engine.repo.push(&engine.knowledge_remote);
-                persist_push(&engine, &pushed)?;
-                outcome.pushed = pushed.pushed;
-                outcome.push_error = pushed.push_error;
-            }
-            outcome
-        };
+        let saved = self
+            .with_engine(move |engine| {
+                report
+                    .entry
+                    .body
+                    .push_str(&knowledge::report_body(&answer, &engine.redactor)?);
+                report.entry.body.push('\n');
+                if let Some(previous) = engine.repo.get(&report.entry.id)? {
+                    report.entry.created = previous.created;
+                    report.entry.updated =
+                        report.entry.updated.max(previous.updated.saturating_add(1));
+                }
+                let (entry, mut outcome) =
+                    engine.repo.write(report.entry.clone(), false, None, None)?;
+                report.entry = entry;
+                if outcome.committed {
+                    let pushed = engine.repo.push(&engine.knowledge_remote);
+                    persist_push(engine, &pushed)?;
+                    outcome.pushed = pushed.pushed;
+                    outcome.push_error = pushed.push_error;
+                }
+                Ok((report, outcome))
+            })
+            .await?;
         self.post("status.changed", Value::Null).await;
-        Ok((report, outcome))
+        Ok(saved)
     }
 
-    pub(crate) async fn draft_session(
+    fn prepare_draft(
         &self,
         id: &str,
-        mut item: PendingItem,
+        item: &mut PendingItem,
         force: bool,
-    ) -> Result<Option<ProposeResult>> {
+    ) -> Result<Option<DraftPreparation>> {
         let (summary, records, rules, target) = {
             let mut engine = lock(&self.inner.engine)?;
             let row = store::session(engine.db.connection(), id, None, None)?
@@ -509,11 +529,7 @@ impl KnowledgeModule {
                 }
             };
             if let Some(merged) = merged {
-                self.review_changed(false).await;
-                return Ok(Some(ProposeResult::Duplicate {
-                    item: Box::new(merged),
-                    message: "Merged into a similar draft pending review".into(),
-                }));
+                return Ok(Some(DraftPreparation::Merged(Box::new(merged))));
             }
         }
         if lock(&self.inner.engine)?.queue.list()?.len() >= 500 {
@@ -521,6 +537,33 @@ impl KnowledgeModule {
                 "The review queue is full (500 drafts)".into(),
             ));
         }
+        Ok(Some(DraftPreparation::Evidence(evidence)))
+    }
+
+    pub(crate) async fn draft_session(
+        &self,
+        id: &str,
+        mut item: PendingItem,
+        force: bool,
+    ) -> Result<Option<ProposeResult>> {
+        let id = id.to_owned();
+        let (mut item, prepared) = self
+            .storage_task(move |module| {
+                let prepared = module.prepare_draft(&id, &mut item, force)?;
+                Ok((item, prepared))
+            })
+            .await?;
+        let evidence = match prepared {
+            None => return Ok(None),
+            Some(DraftPreparation::Merged(item)) => {
+                self.review_changed(false).await;
+                return Ok(Some(ProposeResult::Duplicate {
+                    item,
+                    message: "Merged into a similar draft pending review".into(),
+                }));
+            }
+            Some(DraftPreparation::Evidence(evidence)) => evidence,
+        };
         let model = self.inner.model.as_ref().ok_or_else(no_model)?;
         let keywords = item.keywords.take();
         let answer = model
@@ -533,32 +576,41 @@ impl KnowledgeModule {
             item.keywords = Some(keywords);
         }
         if !force && item.target_id.is_none() {
-            let mut engine = lock(&self.inner.engine)?;
-            if let Some(target) = engine
-                .repo
-                .list()?
-                .iter()
-                .filter(|entry| entry.kind == item.kind && entry.project == item.project)
-                .find(|entry| knowledge::title_similarity(&entry.title, &item.title) >= 0.7)
-            {
-                item.action = "update".into();
-                item.target_id = Some(target.id.clone());
-                item.target_updated_at = Some(target.updated);
-            }
+            item = self
+                .with_engine(move |engine| {
+                    if let Some(target) = engine
+                        .repo
+                        .list()?
+                        .iter()
+                        .filter(|entry| entry.kind == item.kind && entry.project == item.project)
+                        .find(|entry| knowledge::title_similarity(&entry.title, &item.title) >= 0.7)
+                    {
+                        item.action = "update".into();
+                        item.target_id = Some(target.id.clone());
+                        item.target_updated_at = Some(target.updated);
+                    }
+                    Ok(item)
+                })
+                .await?;
         }
         Ok(Some(self.add_pending(item).await?))
     }
 
     async fn draft_backlog(&self) -> Result<()> {
-        let queued = {
-            let engine = lock(&self.inner.engine)?;
-            if !engine.rules()?.auto_draft_enabled {
-                return Ok(());
-            }
-            store::queued_sessions(engine.db.connection(), i64::MIN, 10, true)?
-        };
+        let queued = self
+            .with_engine(|engine| {
+                if !engine.rules()?.auto_draft_enabled {
+                    return Ok(Vec::new());
+                }
+                store::queued_sessions(engine.db.connection(), i64::MIN, 10, true)
+            })
+            .await?;
         for row in queued {
-            if lock(&self.inner.engine)?.queue.list()?.len() >= 500 {
+            if self
+                .with_engine(|engine| Ok(engine.queue.list()?.len()))
+                .await?
+                >= 500
+            {
                 break;
             }
             let draft = PendingItem {
@@ -566,9 +618,7 @@ impl KnowledgeModule {
                 ..PendingItem::default()
             };
             let result = self.draft_session(&row.id, draft, false).await;
-            let engine = lock(&self.inner.engine)?;
-            let db = engine.db.connection();
-            match result {
+            let update = match result {
                 Err(Error::Unavailable(_) | Error::BudgetExhausted) => break,
                 Err(Error::Core(ref error))
                     if matches!(
@@ -578,14 +628,18 @@ impl KnowledgeModule {
                 {
                     break;
                 }
-                Err(_) => {
-                    db.execute("UPDATE sessions SET draft_failures=draft_failures+1,
-                        needs_draft=CASE WHEN draft_failures+1>=3 THEN 0 ELSE needs_draft END WHERE id=?1 AND updated_at=?2",params![row.id,row.updated_at])?;
-                }
-                Ok(_) => {
-                    db.execute("UPDATE sessions SET needs_draft=0,draft_failures=0 WHERE id=?1 AND updated_at=?2",params![row.id,row.updated_at])?;
-                }
-            }
+                Err(_) => "UPDATE sessions SET draft_failures=draft_failures+1,
+                        needs_draft=CASE WHEN draft_failures+1>=3 THEN 0 ELSE needs_draft END WHERE id=?1 AND updated_at=?2",
+                Ok(_) => "UPDATE sessions SET needs_draft=0,draft_failures=0 WHERE id=?1 AND updated_at=?2",
+            };
+            self.with_engine(move |engine| {
+                engine
+                    .db
+                    .connection()
+                    .execute(update, params![row.id, row.updated_at])?;
+                Ok(())
+            })
+            .await?;
         }
         Ok(())
     }
@@ -596,74 +650,54 @@ impl KnowledgeModule {
                 json!({"attempted":0,"succeeded":0,"failed":0,"skipped":0,"errorCount":0,"stoppedReason":"unavailable"}),
             );
         };
-        let queued = {
-            let engine = lock(&self.inner.engine)?;
+        let queued = self.with_engine(move |engine| {
             let db = engine.db.connection();
             if reset {
                 db.execute("UPDATE sessions SET needs_summary=1,summary_failures=0 WHERE ended=1 AND raw_evicted=0
                     AND summary_failures>0 AND COALESCE(ended_at,last_activity)>=?1",[since])?;
             }
-            store::queued_sessions(db, since, max, false)?
-        };
+            store::queued_sessions(db, since, max, false)
+        }).await?;
         let (mut attempted, mut succeeded, mut failed, mut skipped) = (0, 0, 0, 0);
         let mut stop = "completed";
         for row in queued {
-            let (path, previous) = {
-                let engine = lock(&self.inner.engine)?;
-                let path = files::inside(&engine.root, &row.raw_path)?;
-                let previous = if row.evicted_before {
-                    store::summary(engine.db.connection(), &row.id)?
-                } else {
-                    None
-                };
-                (path, previous)
-            };
             let snapshot = row.clone();
-            let request = tokio::task::spawn_blocking(move || {
-                let records = rawfiles::iter_records(&path, Some(snapshot.raw_bytes))?;
-                knowledge::summary_request(&snapshot, records, previous.as_ref())
-            })
-            .await
-            .map_err(|error| Error::Unavailable(error.to_string()))?;
+            let request = self
+                .storage_task(move |module| {
+                    let row = &snapshot;
+                    let (path, previous) = {
+                        let engine = lock(&module.inner.engine)?;
+                        let path = files::inside(&engine.root, &row.raw_path)?;
+                        let previous = if row.evicted_before {
+                            store::summary(engine.db.connection(), &row.id)?
+                        } else {
+                            None
+                        };
+                        (path, previous)
+                    };
+                    Ok(
+                        rawfiles::iter_records(&path, Some(row.raw_bytes)).and_then(|records| {
+                            knowledge::summary_request(row, records, previous.as_ref())
+                        }),
+                    )
+                })
+                .await?;
             attempted += 1;
             let answer = match request {
                 Ok(request) => model.complete(request).await,
                 Err(error) => Err(error),
             };
-            let mut engine = lock(&self.inner.engine)?;
-            let result =
-                answer.and_then(|answer| knowledge::parse_summary(&answer, &row, &engine.redactor));
-            match result {
-                Ok(summary)=>{
-                    if engine.db.transaction(|tx| {
-                        let changed=tx.execute("UPDATE sessions SET needs_summary=0,summary_failures=0,needs_draft=1,draft_failures=0
-                            WHERE id=?1 AND updated_at=?2 AND record_count=?3 AND needs_summary=1 AND ended=1 AND raw_evicted=0",
-                            params![row.id,row.updated_at,row.record_count])?;
-                        if changed==0 {return Ok(false);}
-                        let searchable=format!("{}\n{}\n{}\n{}",summary.title,summary.did,summary.problems,summary.key_commands);
-                        store::save_summary(tx,&summary,&searchable)?;
-                        Ok(true)
-                    })? {succeeded+=1;} else {skipped+=1;}
-                }
-                Err(Error::BudgetExhausted)=>{stop="budget_exhausted";skipped+=1;break;}
-                Err(Error::Unavailable(_))=>{stop="unavailable";skipped+=1;break;}
-                Err(Error::Core(error)) if matches!(error.code,ErrorCode::Unavailable|ErrorCode::Timeout|ErrorCode::Cancelled|ErrorCode::Unauthorized)=>{
-                    stop=match error.code {ErrorCode::Cancelled=>"cancelled",ErrorCode::Unauthorized=>"config_error",_=>"unavailable"};
-                    skipped+=1;break;
-                }
-                Err(_)=>{
-                    failed+=1;
-                    engine.db.transaction(|tx| {
-                        let changed=tx.execute("UPDATE sessions SET summary_failures=summary_failures+1 WHERE id=?1 AND updated_at=?2",params![row.id,row.updated_at])?;
-                        if changed>0 && row.summary_failures>=2 && store::summary(tx,&row.id)?.is_none() {
-                            let title=row.title.clone().or(row.first_user.clone()).unwrap_or_else(||row.agent_session_id.clone());
-                            let summary=store::SummaryRow{session_id:row.id.clone(),title:title.clone(),did:"[]".into(),outcome:"unknown".into(),
-                                problems:json!(["The model repeatedly failed to summarize this session. The original record is available."]).to_string(),
-                                key_commands:"[]".into(),created_at:now_ms()};
-                            store::save_summary(tx,&summary,&title)?;
-                        }
-                        Ok(())
-                    })?;
+            let outcome = self
+                .with_engine(move |engine| Self::save_summary(engine, row, answer))
+                .await?;
+            match outcome {
+                SummaryOutcome::Saved => succeeded += 1,
+                SummaryOutcome::Stale => skipped += 1,
+                SummaryOutcome::Failed => failed += 1,
+                SummaryOutcome::Stop(reason) => {
+                    stop = reason;
+                    skipped += 1;
+                    break;
                 }
             }
         }
@@ -672,58 +706,112 @@ impl KnowledgeModule {
         )
     }
 
+    fn save_summary(
+        engine: &mut Engine,
+        row: store::SessionRow,
+        answer: Result<String>,
+    ) -> Result<SummaryOutcome> {
+        let result =
+            answer.and_then(|answer| knowledge::parse_summary(&answer, &row, &engine.redactor));
+        match result {
+            Ok(summary) => engine.db.transaction(|tx| {
+                let changed = tx.execute(
+                    "UPDATE sessions SET needs_summary=0,summary_failures=0,needs_draft=1,draft_failures=0
+                     WHERE id=?1 AND updated_at=?2 AND record_count=?3 AND needs_summary=1 AND ended=1 AND raw_evicted=0",
+                     params![row.id, row.updated_at, row.record_count],
+                )?;
+                if changed == 0 {
+                    return Ok(SummaryOutcome::Stale);
+                }
+                let searchable = format!("{}\n{}\n{}\n{}", summary.title, summary.did, summary.problems, summary.key_commands);
+                store::save_summary(tx, &summary, &searchable)?;
+                Ok(SummaryOutcome::Saved)
+            }),
+            Err(Error::BudgetExhausted) => Ok(SummaryOutcome::Stop("budget_exhausted")),
+            Err(Error::Unavailable(_)) => Ok(SummaryOutcome::Stop("unavailable")),
+            Err(Error::Core(error)) if matches!(error.code, ErrorCode::Unavailable | ErrorCode::Timeout | ErrorCode::Cancelled | ErrorCode::Unauthorized) => {
+                Ok(SummaryOutcome::Stop(match error.code {
+                    ErrorCode::Cancelled => "cancelled",
+                    ErrorCode::Unauthorized => "config_error",
+                    _ => "unavailable",
+                }))
+            }
+            Err(_) => engine.db.transaction(|tx| {
+                let changed = tx.execute(
+                    "UPDATE sessions SET summary_failures=summary_failures+1 WHERE id=?1 AND updated_at=?2",
+                    params![row.id, row.updated_at],
+                )?;
+                if changed > 0 && row.summary_failures >= 2 && store::summary(tx, &row.id)?.is_none() {
+                    let title = row.title.or(row.first_user).unwrap_or(row.agent_session_id);
+                    let summary = store::SummaryRow {
+                        session_id: row.id,
+                        title: title.clone(),
+                        did: "[]".into(),
+                        outcome: "unknown".into(),
+                        problems: json!(["The model repeatedly failed to summarize this session. The original record is available."]).to_string(),
+                        key_commands: "[]".into(),
+                        created_at: now_ms(),
+                    };
+                    store::save_summary(tx, &summary, &title)?;
+                }
+                Ok(SummaryOutcome::Failed)
+            }),
+        }
+    }
+
     async fn discover_skills(&self, input: &Value) -> Result<Value> {
         let days = integer(input, "days", 28, 1, 90)? as i64;
         let top = integer(input, "top", 3, 1, 10)?;
-        let candidates = {
-            let engine = lock(&self.inner.engine)?;
-            let rules = engine.rules()?;
-            let filter = SessionFilter {
-                from: Some(now_ms() - days * DAY_MS),
-                to: Some(now_ms()),
-                limit: Some(300),
-                ..SessionFilter::default()
-            };
-            let mut sessions = Vec::new();
-            for row in store::list_sessions(engine.db.connection(), &filter)? {
-                if rules.ignored_bot(
-                    row.title
-                        .as_deref()
-                        .or(row.first_user.as_deref())
-                        .unwrap_or(""),
-                    row.cwd.as_deref(),
-                    row.project.as_deref(),
-                ) {
-                    continue;
-                }
-                let records = engine.excerpt(&row, None, 200_000)?.0;
-                let mut templates: Vec<_> = records
-                    .iter()
-                    .filter_map(|record| record.command.as_deref())
-                    .take(400)
-                    .map(knowledge::template_command)
-                    .collect();
-                if templates.is_empty()
-                    && let Some(summary) = store::summary(engine.db.connection(), &row.id)?
-                {
-                    templates = store::parse_list(&summary.key_commands)
+        let candidates = self
+            .with_engine(move |engine| {
+                let rules = engine.rules()?;
+                let filter = SessionFilter {
+                    from: Some(now_ms() - days * DAY_MS),
+                    to: Some(now_ms()),
+                    limit: Some(300),
+                    ..SessionFilter::default()
+                };
+                let mut sessions = Vec::new();
+                for row in store::list_sessions(engine.db.connection(), &filter)? {
+                    if rules.ignored_bot(
+                        row.title
+                            .as_deref()
+                            .or(row.first_user.as_deref())
+                            .unwrap_or(""),
+                        row.cwd.as_deref(),
+                        row.project.as_deref(),
+                    ) {
+                        continue;
+                    }
+                    let records = engine.excerpt(&row, None, 200_000)?.0;
+                    let mut templates: Vec<_> = records
                         .iter()
+                        .filter_map(|record| record.command.as_deref())
                         .take(400)
-                        .map(|command| knowledge::template_command(command))
+                        .map(knowledge::template_command)
                         .collect();
+                    if templates.is_empty()
+                        && let Some(summary) = store::summary(engine.db.connection(), &row.id)?
+                    {
+                        templates = store::parse_list(&summary.key_commands)
+                            .iter()
+                            .take(400)
+                            .map(|command| knowledge::template_command(command))
+                            .collect();
+                    }
+                    templates.retain(|command| !command.is_empty());
+                    templates.dedup();
+                    if templates.len() >= 3 {
+                        sessions.push(SessionCommands {
+                            id: row.id,
+                            day: date_label(row.started_at.unwrap_or(row.last_activity)),
+                            templates,
+                        });
+                    }
                 }
-                templates.retain(|command| !command.is_empty());
-                templates.dedup();
-                if templates.len() >= 3 {
-                    sessions.push(SessionCommands {
-                        id: row.id,
-                        day: date_label(row.started_at.unwrap_or(row.last_activity)),
-                        templates,
-                    });
-                }
-            }
-            repeated_sequences(&sessions)
-        };
+                Ok(repeated_sequences(&sessions))
+            })
+            .await?;
         let total = candidates.len();
         let mut added = 0usize;
         let mut calls = 0usize;
@@ -731,24 +819,30 @@ impl KnowledgeModule {
             if added >= top || calls >= 10 {
                 break;
             }
-            {
-                let mut engine = lock(&self.inner.engine)?;
-                let pending = engine.queue.list()?;
-                if pending.len() >= 500 {
-                    break;
-                }
-                if pending
-                    .iter()
-                    .any(|item| item.signature.as_deref() == Some(&candidate.signature))
-                    || engine.queue.dismissed_signature(&candidate.signature)?
-                    || engine
-                        .repo
-                        .list()?
-                        .iter()
-                        .any(|entry| entry.signature.as_deref() == Some(&candidate.signature))
-                {
-                    continue;
-                }
+            let signature = candidate.signature.clone();
+            let duplicate = self
+                .with_engine(move |engine| {
+                    let pending = engine.queue.list()?;
+                    if pending.len() >= 500 {
+                        return Ok(None);
+                    }
+                    Ok(Some(
+                        pending
+                            .iter()
+                            .any(|item| item.signature.as_deref() == Some(&signature))
+                            || engine.queue.dismissed_signature(&signature)?
+                            || engine
+                                .repo
+                                .list()?
+                                .iter()
+                                .any(|entry| entry.signature.as_deref() == Some(&signature)),
+                    ))
+                })
+                .await?;
+            match duplicate {
+                None => break,
+                Some(true) => continue,
+                Some(false) => {}
             }
             let model = self.inner.model.as_ref().ok_or_else(no_model)?;
             let evidence = format!(
@@ -855,8 +949,13 @@ impl KnowledgeModule {
             }
             "skills.discover" => self.discover_skills(args).await,
             "pending.approveBatch" | "pending.rejectBatch" => {
-                self.batch_review(kind == "pending.approveBatch", args)
-                    .await
+                let approve = kind == "pending.approveBatch";
+                let items = review_items(approve, args)?;
+                let result = self
+                    .storage_task(move |module| module.batch_review(approve, items))
+                    .await?;
+                self.review_changed(false).await;
+                Ok(result)
             }
             "report.generate" => {
                 let (from, to) = report_range(args, self.inner.report_utc_offset)?;
@@ -867,9 +966,7 @@ impl KnowledgeModule {
                 )
             }
             "repo.retryPush" => {
-                let engine = lock(&self.inner.engine)?;
-                let outcome = engine.repo.push(&engine.knowledge_remote);
-                persist_push(&engine, &outcome)?;
+                let outcome = self.storage_task(Self::push_approved).await?;
                 Ok(json!({"pushed":outcome.pushed,"pushError":outcome.push_error}))
             }
             _ => Err(Error::NotFound("Unknown Knowledge Base job".into())),
@@ -912,8 +1009,7 @@ impl KnowledgeModule {
         Ok(outcome)
     }
 
-    async fn batch_review(&self, approve: bool, args: &Value) -> Result<Value> {
-        let items = review_items(approve, args)?;
+    fn batch_review(&self, approve: bool, items: Vec<Value>) -> Result<Value> {
         let mut succeeded = Vec::new();
         let mut failed = Vec::new();
         let mut committed = false;
@@ -936,24 +1032,34 @@ impl KnowledgeModule {
         } else {
             CommitOutcome::default()
         };
-        self.review_changed(false).await;
         Ok(
             json!({"succeeded":succeeded,"failed":failed,"pushed":outcome.pushed,"pushError":outcome.push_error}),
         )
+    }
+
+    // Acquire the synchronous engine mutex *inside* the blocking pool. Async
+    // callers must not park a runtime worker behind a gzip/fsync or SQLite writer.
+    pub(crate) async fn with_engine<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Engine) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.storage_task(move |module| work(&mut *lock(&module.inner.engine)?))
+            .await
     }
 
     pub(crate) async fn storage_task<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Self) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return work(self);
-        };
+        // There is one engine. Wait asynchronously before occupying a
+        // blocking thread, including when a previous caller was cancelled.
+        let permit = self.inner.storage.clone().lock_owned().await;
         let module = self.clone();
-        runtime
-            .spawn_blocking(move || work(&module))
-            .await
-            .map_err(|error| Error::Unavailable(error.to_string()))?
+        run_blocking(move || {
+            let _permit = permit;
+            work(&module)
+        })
+        .await
     }
 
     pub async fn panel_request(&self, name: &str, input: &Value) -> Result<Value> {
@@ -977,57 +1083,6 @@ impl KnowledgeModule {
                 self.start_job(name, input.clone())
             }
             "jobs.list" => Ok(json!({"jobs":lock(&self.inner.jobs)?.states})),
-            "pending.approve" => {
-                let (id, path, mut outcome) = self.approve(input)?;
-                if outcome.committed {
-                    let pushed = self.push_approved()?;
-                    outcome.pushed = pushed.pushed;
-                    outcome.push_error = pushed.push_error;
-                }
-                self.review_changed(false).await;
-                Ok(
-                    json!({"id":id,"path":path,"committed":outcome.committed,"pushed":outcome.pushed,"pushError":outcome.push_error}),
-                )
-            }
-            "pending.reject" => {
-                self.reject(input)?;
-                self.review_changed(false).await;
-                Ok(json!({"ok":true}))
-            }
-            "pending.update" => {
-                let item = {
-                    let mut engine = lock(&self.inner.engine)?;
-                    let Engine {
-                        queue, redactor, ..
-                    } = &mut *engine;
-                    queue.update(
-                        required(input, "id", 64)?,
-                        parse_edits(input)?.unwrap_or_default(),
-                        expected_revision(input)?,
-                        redactor,
-                    )?
-                };
-                self.review_changed(false).await;
-                Ok(json!({"item":item}))
-            }
-            "document.delete" => {
-                if !lock(&self.inner.engine)?.delete_document(required(input, "id", 400)?)? {
-                    return Err(Error::NotFound("Document not found".into()));
-                }
-                self.post("status.changed", Value::Null).await;
-                Ok(json!({"ok":true}))
-            }
-            "draftRules.set" => {
-                let rules = DraftRules::normalized(input);
-                let stats = {
-                    let mut engine = lock(&self.inner.engine)?;
-                    engine.db.transaction(|tx| {
-                        store::set_meta(tx, "knowledge.draftRules", &serde_json::to_string(&rules)?)
-                    })?;
-                    engine.draft_stats()?
-                };
-                Ok(json!({"rules":rules,"stats":stats}))
-            }
             "skill.fromSession" | "experience.fromSession" => {
                 let skill = name == "skill.fromSession";
                 let draft = PendingItem {
@@ -1047,10 +1102,15 @@ impl KnowledgeModule {
                 let id = required(input, "sessionId", 400)?;
                 let result = self.draft_session(id, draft, true).await?;
                 if !skill {
-                    lock(&self.inner.engine)?.db.connection().execute(
-                        "UPDATE sessions SET needs_draft=0,draft_failures=0 WHERE id=?1",
-                        [id],
-                    )?;
+                    let id = id.to_owned();
+                    self.with_engine(move |engine| {
+                        engine.db.connection().execute(
+                            "UPDATE sessions SET needs_draft=0,draft_failures=0 WHERE id=?1",
+                            [id],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
                 }
                 Ok(match result {
                     Some(ProposeResult::Added { .. }) => {
@@ -1066,11 +1126,73 @@ impl KnowledgeModule {
                 })
             }
             _ => {
-                let name = name.to_owned();
+                let method = name.to_owned();
                 let input = input.clone();
-                self.storage_task(move |module| module.panel_read(&name, &input))
-                    .await
+                let result = self
+                    .storage_task(move |module| module.panel_storage(&method, &input))
+                    .await?;
+                match name {
+                    "pending.approve" | "pending.reject" | "pending.update" => {
+                        self.review_changed(false).await
+                    }
+                    "document.delete" => self.post("status.changed", Value::Null).await,
+                    _ => {}
+                }
+                Ok(result)
             }
+        }
+    }
+
+    fn panel_storage(&self, name: &str, input: &Value) -> Result<Value> {
+        match name {
+            "pending.approve" => {
+                let (id, path, mut outcome) = self.approve(input)?;
+                if outcome.committed {
+                    let pushed = self.push_approved()?;
+                    outcome.pushed = pushed.pushed;
+                    outcome.push_error = pushed.push_error;
+                }
+                Ok(
+                    json!({"id":id,"path":path,"committed":outcome.committed,"pushed":outcome.pushed,"pushError":outcome.push_error}),
+                )
+            }
+            "pending.reject" => {
+                self.reject(input)?;
+                Ok(json!({"ok":true}))
+            }
+            "pending.update" => {
+                let item = {
+                    let mut engine = lock(&self.inner.engine)?;
+                    let Engine {
+                        queue, redactor, ..
+                    } = &mut *engine;
+                    queue.update(
+                        required(input, "id", 64)?,
+                        parse_edits(input)?.unwrap_or_default(),
+                        expected_revision(input)?,
+                        redactor,
+                    )?
+                };
+                Ok(json!({"item":item}))
+            }
+            "document.delete" => {
+                if !lock(&self.inner.engine)?.delete_document(required(input, "id", 400)?)? {
+                    return Err(Error::NotFound("Document not found".into()));
+                }
+                Ok(json!({"ok":true}))
+            }
+            "draftRules.set" => {
+                let rules = DraftRules::normalized(input);
+                let stats = {
+                    let mut engine = lock(&self.inner.engine)?;
+                    engine.db.transaction(|tx| {
+                        store::set_meta(tx, "knowledge.draftRules", &serde_json::to_string(&rules)?)
+                    })?;
+                    engine.draft_stats()?
+                };
+                Ok(json!({"rules":rules,"stats":stats}))
+            }
+            _ => self.panel_read(name, input),
         }
     }
 
@@ -1325,7 +1447,7 @@ impl KnowledgeModule {
             .map_or(id, |host| &host.label)
     }
 
-    async fn dashboard(&self, section: Option<&str>) -> Result<Value> {
+    fn dashboard_storage(&self, section: Option<&str>) -> Result<Value> {
         let only = |name| section.is_none_or(|section| section == name);
         let mut dashboard = json!({"assets":{}});
         {
@@ -1395,6 +1517,15 @@ impl KnowledgeModule {
                 "unrecoverable":raw["unrecoverableSummaryCount"]});
             }
         }
+        Ok(dashboard)
+    }
+
+    async fn dashboard(&self, section: Option<&str>) -> Result<Value> {
+        let only = |name| section.is_none_or(|section| section == name);
+        let requested = section.map(str::to_owned);
+        let mut dashboard = self
+            .storage_task(move |module| module.dashboard_storage(requested.as_deref()))
+            .await?;
         if only("model") {
             dashboard["model"]["value"] = if let Some(model) = &self.inner.model {
                 model.status().await?
@@ -1412,11 +1543,10 @@ impl KnowledgeModule {
         match name {
             "collect.now" => self.collect(selected_hosts(input)).await,
             "review.open" => {
-                store::set_meta(
-                    lock(&self.inner.engine)?.db.connection(),
-                    "knowledge.openTab",
-                    "pending",
-                )?;
+                self.with_engine(|engine| {
+                    store::set_meta(engine.db.connection(), "knowledge.openTab", "pending")
+                })
+                .await?;
                 Ok(json!({"panel":"wiki","tab":"pending"}))
             }
             "report.generate" | "skills.discover" => self.run_job(name, input).await,
@@ -1442,7 +1572,9 @@ impl KnowledgeModule {
             }
             "recall" => {
                 let query = serde_json::from_value(input.clone())?;
-                let lessons = recall_lessons_for_context(self, &query)?;
+                let lessons = self
+                    .storage_task(move |module| recall_lessons_for_context(module, &query))
+                    .await?;
                 let prompt = format_recalled_lessons_prompt(&lessons);
                 Ok(json!({ "lessons": lessons, "promptMarkdown": prompt }))
             }
@@ -1465,6 +1597,18 @@ impl KnowledgeModule {
             _ => self.panel_request(method, input).await,
         }
     }
+}
+
+pub(crate) async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return work();
+    };
+    runtime
+        .spawn_blocking(work)
+        .await
+        .map_err(|error| Error::Unavailable(error.to_string()))?
 }
 
 async fn background(module: Weak<Inner>, mut stop: watch::Receiver<bool>, interval: Duration) {
@@ -1528,10 +1672,11 @@ impl CoreModule for KnowledgeModule {
                 error: None,
             },
             Err(error) => {
-                let message = lock(&self.inner.engine).map_or_else(
-                    |_| error.to_string(),
-                    |engine| engine.redactor.redact(&error.to_string()),
-                );
+                let detail = error.to_string();
+                let message = self
+                    .with_engine(move |engine| Ok(engine.redactor.redact(&detail)))
+                    .await
+                    .unwrap_or_else(|_| "Knowledge request failed".into());
                 RpcResponse {
                     id: req.id,
                     ok: false,
@@ -1555,12 +1700,15 @@ impl CoreModule for KnowledgeModule {
             let _ = task.await;
         }
         let _collection = self.inner.collecting.lock().await;
-        lock(&self.inner.engine)
-            .map_err(to_core)?
-            .db
-            .connection()
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-            .map_err(|error| to_core(error.into()))?;
+        self.with_engine(|engine| {
+            engine
+                .db
+                .connection()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            Ok(())
+        })
+        .await
+        .map_err(to_core)?;
         Ok(())
     }
 }

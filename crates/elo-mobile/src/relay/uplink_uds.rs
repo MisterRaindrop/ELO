@@ -6,9 +6,9 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::path::Path;
 use std::time::Duration;
 
-use elo_relay_transport::mux::{MuxFrame, Role};
+use elo_relay_transport::mux::Role;
 use elo_relay_transport::uds_preamble::{
-    MUX_RECORD_MAX_LEN, MUX_RECORD_MIN_LEN, UDS_PREAMBLE_HEADER_LEN, UdsPreamble, encode_mux_record,
+    MUX_RECORD_MAX_LEN, MUX_RECORD_MIN_LEN, UDS_PREAMBLE_HEADER_LEN, UdsPreamble,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -233,23 +233,24 @@ impl UdsMuxSession {
         // EOF also wins over a blocked write. Dropping the bridge resets all
         // MuxIo wakers and dropping the sender cancels detached subscriptions.
         let read = async {
+            let mut record = Vec::new();
             loop {
                 let len = rx.read_u16().await? as usize;
                 if !(MUX_RECORD_MIN_LEN..=MUX_RECORD_MAX_LEN).contains(&len) {
                     return Err(invalid("invalid mux record length"));
                 }
-                let mut record = vec![0; len];
+                record.resize(len, 0);
                 rx.read_exact(&mut record).await?;
-                bridge
-                    .receive(MuxFrame::decode(&record).map_err(invalid)?)
-                    .map_err(invalid)?;
+                bridge.receive(&record).map_err(invalid)?;
             }
         };
         let write = async {
+            let mut wire = Vec::new();
             loop {
-                if let Some(frame) = bridge.next_frame().map_err(invalid)? {
-                    tx.write_all(&encode_mux_record(&frame).map_err(invalid)?)
-                        .await?;
+                if bridge.encode_next(&mut wire, 2).map_err(invalid)? {
+                    let size = u16::try_from(wire.len() - 2).map_err(invalid)?;
+                    wire[..2].copy_from_slice(&size.to_be_bytes());
+                    tx.write_all(&wire).await?;
                 } else {
                     bridge.notified().await;
                 }

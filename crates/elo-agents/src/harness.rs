@@ -24,7 +24,7 @@ pub struct Harness {
 struct State {
     closed: bool,
     threads: BTreeMap<String, Thread>,
-    turns: BTreeMap<String, Turn>,
+    turns: BTreeMap<String, Arc<Turn>>,
     running: BTreeMap<String, watch::Sender<bool>>,
     approvals: BTreeMap<String, ApprovalRequest>,
     pending: BTreeMap<String, Pending>,
@@ -72,6 +72,23 @@ fn json_size(value: &impl Serialize, budget: usize) -> Option<usize> {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn completed_turns_share_storage_and_skip_live_turns() {
+        let harness = Harness::default();
+        let thread = harness
+            .create_thread(ThreadBackend::DailyChat, "test".into(), None, None)
+            .unwrap();
+        let (_, run) = harness.begin(&thread.id, Prompt::text("first")).unwrap();
+        run.append_text("answer", "response", false);
+        run.finish(Ok(()));
+        let before = harness.completed(&thread.id).unwrap();
+        let (_, next) = harness.begin(&thread.id, Prompt::text("second")).unwrap();
+        let after = harness.completed(&thread.id).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(Arc::ptr_eq(&before[0], &after[0]));
+        next.finish(Ok(()));
+    }
 
     #[test]
     fn oversized_turn_returns_bounded_page_and_cursor() {
@@ -161,6 +178,11 @@ impl Harness {
     }
 
     pub fn snapshot(&self, thread_id: &str) -> CoreResult<(Thread, Vec<Turn>)> {
+        let (thread, turns) = self.shared_snapshot(thread_id)?;
+        Ok((thread, turns.iter().map(|turn| (**turn).clone()).collect()))
+    }
+
+    fn shared_snapshot(&self, thread_id: &str) -> CoreResult<(Thread, Vec<Arc<Turn>>)> {
         let state = self.state.lock().unwrap();
         let thread = state
             .threads
@@ -172,6 +194,31 @@ impl Harness {
             .map(|id| state.turns[id].clone())
             .collect();
         Ok((thread.clone(), turns))
+    }
+
+    pub(crate) fn needs_title(&self, thread_id: &str) -> CoreResult<bool> {
+        self.state
+            .lock()
+            .unwrap()
+            .threads
+            .get(thread_id)
+            .map(|thread| thread.title.is_none())
+            .ok_or_else(|| CoreError::not_found("Thread not found"))
+    }
+
+    pub(crate) fn completed(&self, thread_id: &str) -> CoreResult<Vec<Arc<Turn>>> {
+        let state = self.state.lock().unwrap();
+        let thread = state
+            .threads
+            .get(thread_id)
+            .ok_or_else(|| CoreError::not_found("Thread not found"))?;
+        Ok(thread
+            .turn_ids
+            .iter()
+            .map(|id| &state.turns[id])
+            .filter(|turn| turn.status == TurnStatus::Completed)
+            .cloned()
+            .collect())
     }
 
     pub(crate) fn snapshot_page(
@@ -235,7 +282,7 @@ impl Harness {
                 0
             };
             let remaining = budget.saturating_sub(used + id_bytes + cursor_bytes);
-            let turn = &state.turns[id];
+            let turn = state.turns[id].as_ref();
             let Some(turn_bytes) = json_size(turn, remaining) else {
                 if page.turns.is_empty() {
                     // A single turn may exceed even the default budget. Report its ID
@@ -267,7 +314,7 @@ impl Harness {
             .unwrap()
             .turns
             .get(id)
-            .cloned()
+            .map(|turn| turn.as_ref().clone())
             .ok_or_else(|| CoreError::not_found("Turn not found"))
     }
 
@@ -320,7 +367,7 @@ impl Harness {
         };
         let (cancel, cancellation) = watch::channel(false);
         state.running.insert(turn.id.clone(), cancel);
-        state.turns.insert(turn.id.clone(), turn.clone());
+        state.turns.insert(turn.id.clone(), Arc::new(turn.clone()));
         state
             .threads
             .get_mut(thread_id)
@@ -347,7 +394,8 @@ impl Harness {
             signal.send_replace(true);
             state.cancel_approvals(turn_id);
         }
-        Ok(turn)
+        drop(state);
+        Ok(turn.as_ref().clone())
     }
 
     pub fn approval(&self, id: &str) -> CoreResult<ApprovalRequest> {
@@ -402,7 +450,7 @@ impl Harness {
         state.closed = true;
         for (id, signal) in std::mem::take(&mut state.running) {
             signal.send_replace(true);
-            let turn = state.turns.get_mut(&id).unwrap();
+            let turn = Arc::make_mut(state.turns.get_mut(&id).unwrap());
             turn.finished_at_ms = Some(now_ms());
             turn.status = TurnStatus::Cancelled;
         }
@@ -428,7 +476,7 @@ impl State {
         if *self.running.get(id)?.borrow() {
             return None;
         }
-        self.turns.get_mut(id)
+        self.turns.get_mut(id).map(Arc::make_mut)
     }
 
     fn settle(&mut self, id: &str, status: ApprovalState) {
@@ -437,7 +485,7 @@ impl State {
         };
         let request = self.approvals.get_mut(id).unwrap();
         request.state = status;
-        let turn = self.turns.get_mut(&request.turn_id).unwrap();
+        let turn = Arc::make_mut(self.turns.get_mut(&request.turn_id).unwrap());
         if let Some(TurnItem::ApprovalRequest { request, .. }) =
             turn.items.iter_mut().find(|item| item.id() == id)
         {
@@ -548,7 +596,7 @@ impl TurnRun {
             return;
         };
         state.cancel_approvals(&self.id);
-        let turn = state.turns.get_mut(&self.id).unwrap();
+        let turn = Arc::make_mut(state.turns.get_mut(&self.id).unwrap());
         turn.finished_at_ms = Some(now_ms());
         turn.status = match result {
             _ if *signal.borrow() => TurnStatus::Cancelled,

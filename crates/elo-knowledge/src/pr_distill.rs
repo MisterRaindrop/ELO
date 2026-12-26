@@ -195,8 +195,14 @@ pub(crate) async fn distill_pr_review_with_count(
     knowledge: &KnowledgeModule,
     input: &PrDistillInput,
 ) -> Result<(Vec<DistilledLessonDraft>, usize)> {
-    let mut drafts = Vec::new();
-    let result = enqueue_pr_lessons(&mut *lock(&knowledge.inner.engine)?, input, &mut drafts);
+    let input = input.clone();
+    let (drafts, result) = knowledge
+        .with_engine(move |engine| {
+            let mut drafts = Vec::new();
+            let result = enqueue_pr_lessons(engine, &input, &mut drafts);
+            Ok((drafts, result))
+        })
+        .await?;
     if !drafts.is_empty() {
         knowledge.review_changed(true).await;
     }

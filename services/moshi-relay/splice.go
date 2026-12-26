@@ -115,10 +115,25 @@ func waitForBudget(notify <-chan struct{}, deadline time.Time, done <-chan struc
 	return false
 }
 
+// Cumulative sizes hit the common frame boundaries exactly. Even the last
+// block of a maximum-size message fits the minimum legal 65535-byte budget.
+var chunkSizes = [...]int64{256, 768, 3072, 4096, 8192, 8192, 8192, 8192, 8192, 8192, 8191}
+var chunkPools [len(chunkSizes)]sync.Pool
+
+func acquireChunk(index int, capacity int64) *[]byte {
+	if capacity == chunkSizes[index] {
+		if b := chunkPools[index].Get(); b != nil {
+			return b.(*[]byte)
+		}
+	}
+	b := make([]byte, capacity)
+	return &b
+}
+
 type packet struct {
 	v1Headroom int64
 	budgets    [3]*memoryBudget
-	chunks     [][]byte
+	chunks     []*[]byte
 	size       int64
 	charged    int64
 	once       sync.Once
@@ -157,6 +172,12 @@ func (p *packet) tryReserve(n int64) (bool, <-chan struct{}) {
 
 func (p *packet) release() {
 	p.once.Do(func() {
+		for i, chunk := range p.chunks {
+			if int64(cap(*chunk)) == chunkSizes[i] {
+				*chunk = (*chunk)[:cap(*chunk)]
+				chunkPools[i].Put(chunk)
+			}
+		}
 		p.chunks = nil
 		for _, b := range p.budgets {
 			if b != nil {
@@ -169,7 +190,7 @@ func (p *packet) release() {
 func (p *packet) reader() io.Reader {
 	readers := make([]io.Reader, 0, len(p.chunks))
 	for _, chunk := range p.chunks {
-		readers = append(readers, bytes.NewReader(chunk))
+		readers = append(readers, bytes.NewReader(*chunk))
 	}
 	return io.MultiReader(readers...)
 }
@@ -185,6 +206,9 @@ func readPacket(reader io.Reader, limit int64, budgets [3]*memoryBudget) (*packe
 }
 
 func readPacketWithHeadroom(reader io.Reader, limit int64, budgets [3]*memoryBudget, headroom int64) (result *packet, err error) {
+	if limit > maxMessage {
+		return nil, errOversized
+	}
 	var done <-chan struct{}
 	wait := budgetWait
 	if source, ok := reader.(packetReader); ok {
@@ -200,12 +224,22 @@ func readPacketWithHeadroom(reader io.Reader, limit int64, budgets [3]*memoryBud
 		}
 	}()
 	var deadline time.Time
+	var probe [1]byte
 	for p.size < limit {
-		capacity := min(4096, limit-p.size)
+		index := len(p.chunks)
+		capacity := min(chunkSizes[index], limit-p.size)
 		select {
 		case <-done:
 			return nil, io.ErrClosedPipe
 		default:
+		}
+		// Check EOF without waiting for more credit at an exact block boundary.
+		if index > 0 {
+			if _, err := io.ReadFull(reader, probe[:]); err == io.EOF {
+				return p, nil
+			} else if err != nil {
+				return nil, err
+			}
 		}
 		if ok, notify := p.tryReserve(capacity); !ok {
 			if deadline.IsZero() {
@@ -222,12 +256,16 @@ func readPacketWithHeadroom(reader io.Reader, limit int64, budgets [3]*memoryBud
 				}
 			}
 		}
-		buf := make([]byte, capacity)
-		n, err := io.ReadFull(reader, buf)
-		if n > 0 {
-			p.chunks = append(p.chunks, buf[:n])
-			p.size += int64(n)
+		chunk := acquireChunk(index, capacity)
+		start := 0
+		if index > 0 {
+			(*chunk)[0] = probe[0]
+			start = 1
 		}
+		n, err := io.ReadFull(reader, (*chunk)[start:])
+		*chunk = (*chunk)[:start+n]
+		p.chunks = append(p.chunks, chunk)
+		p.size += int64(start + n)
 		switch err {
 		case nil:
 		case io.EOF, io.ErrUnexpectedEOF:
@@ -273,28 +311,43 @@ var (
 )
 
 type peerSocket struct {
-	wait time.Duration
+	wait     time.Duration
+	assembly time.Duration
 	*websocket.Conn
 	done <-chan struct{}
 }
 
 func (ws peerSocket) NextReader() (int, io.Reader, error) {
+	// Idle data sockets have no application deadline. Once a message starts,
+	// bound the time a partial payload can pin its buffers and reservations.
+	if ws.assembly != 0 {
+		if err := ws.SetReadDeadline(time.Time{}); err != nil {
+			return 0, nil, err
+		}
+	}
 	kind, reader, err := ws.Conn.NextReader()
 	if err != nil {
 		return kind, nil, err
+	}
+	if ws.assembly != 0 {
+		if err := ws.SetReadDeadline(time.Now().Add(ws.assembly + ws.wait)); err != nil {
+			return 0, nil, err
+		}
 	}
 	return kind, packetReader{Reader: reader, done: ws.done, budgetWait: ws.wait}, nil
 }
 
 type peer struct {
-	ws       peerSocket
-	queue    chan outgoing
-	pongs    chan string
-	stop     chan struct{}
-	finished chan struct{}
-	reason   closeReason
-	once     sync.Once
-	timeout  time.Duration
+	lifecycle sync.Mutex
+	ws        peerSocket
+	queue     chan outgoing
+	dataSlots chan struct{}
+	pongs     chan string
+	stop      chan struct{}
+	finished  chan struct{}
+	reason    closeReason
+	once      sync.Once
+	timeout   time.Duration
 }
 
 func controlQueueSize(clientLimit int) int { return max(64, clientLimit+8) }
@@ -308,6 +361,12 @@ func newPeer(ws *websocket.Conn, kind string, limit int64, queueSize int) *peer 
 	stop := make(chan struct{})
 	p := &peer{ws: peerSocket{Conn: ws, done: stop}, queue: make(chan outgoing, queueSize), pongs: make(chan string, 4),
 		stop: stop, finished: make(chan struct{}), timeout: timeout}
+	if kind == "uplink" {
+		p.dataSlots = make(chan struct{}, queueSize-1)
+	}
+	if kind != "control" {
+		p.ws.assembly = 15 * time.Second
+	}
 	ws.SetCloseHandler(func(int, string) error { return nil })
 	ws.SetPingHandler(func(payload string) error {
 		select {
@@ -328,6 +387,8 @@ func writeClose(ws *websocket.Conn, reason closeReason) error {
 func (p *peer) close(reason closeReason) {
 	if p != nil {
 		p.once.Do(func() {
+			p.lifecycle.Lock()
+			defer p.lifecycle.Unlock()
 			p.reason = reason
 			close(p.stop)
 			// A v2 writer may be blocked in a 20s network write. Bound
@@ -345,8 +406,10 @@ func (p *peer) close(reason closeReason) {
 	}
 }
 
-// All application enqueue/close operations are serialized by hub.mu.
+// Serialize enqueue with shutdown so no packet arrives after the final drain.
 func (p *peer) enqueue(item outgoing) bool {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
 	select {
 	case <-p.stop:
 		return false
@@ -357,6 +420,35 @@ func (p *peer) enqueue(item outgoing) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// Small packets may fill the queue well before the byte budget. Backpressure
+// the single tunnel reader outside hub.mu and leave a slot for the FIN barrier.
+func (p *peer) enqueueData(body *packet) bool {
+	select {
+	case p.dataSlots <- struct{}{}:
+	default:
+		timer := time.NewTimer(p.ws.wait)
+		defer timer.Stop()
+		select {
+		case p.dataSlots <- struct{}{}:
+		case <-p.stop:
+			return false
+		case <-timer.C:
+			return false
+		}
+	}
+	if p.enqueue(outgoing{data: body}) {
+		return true
+	}
+	<-p.dataSlots
+	return false
+}
+
+func (p *peer) dequeued(item outgoing) {
+	if p.dataSlots != nil && item.data != nil {
+		<-p.dataSlots
 	}
 }
 
@@ -383,7 +475,7 @@ func (p *peer) write(item outgoing) error {
 		return err
 	}
 	for _, chunk := range item.data.chunks {
-		if _, err := writer.Write(chunk); err != nil {
+		if _, err := writer.Write(*chunk); err != nil {
 			return err
 		}
 	}
@@ -421,6 +513,7 @@ func (p *peer) runWriter(control bool, interval time.Duration) {
 				return
 			}
 		case item := <-p.queue:
+			p.dequeued(item)
 			select {
 			case <-p.stop:
 				if item.data != nil {
@@ -443,6 +536,7 @@ func (p *peer) wait() {
 	for {
 		select {
 		case item := <-p.queue:
+			p.dequeued(item)
 			if item.data != nil {
 				item.data.release()
 			}

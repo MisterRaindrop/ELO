@@ -207,7 +207,8 @@ async fn socket_pair_live_pty_websocket_and_reattach() {
             &tmux,
             r#"#!/bin/sh
 case "$1" in
-  list-sessions) [ "$2" = "-F" ] && printf 'Mac SSH\t/home/demo\n' ;;
+  fixture-ready) exit 0 ;;
+  list-sessions) echo listing >> "$TMUX_TMPDIR/tmux.calls"; [ "$2" = "-F" ] && printf 'Mac SSH\t/home/demo\n' ;;
   attach-session) [ "$2" = "-t" ] && [ "$3" = "=Mac SSH" ] && echo attached && exec cat ;;
   *) exit 1 ;;
 esac
@@ -215,6 +216,17 @@ esac
         )
         .unwrap();
         std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // First execution of a newly created script can spend more than the
+        // discovery timeout in macOS executable validation. Start the fixture
+        // once before counting actual list-sessions calls.
+        assert!(
+            Command::new(&tmux)
+                .arg("fixture-ready")
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         isolated(&mut cmd, root.path());
         cmd.env("PATH", format!("{}:/usr/bin:/bin", root.path().display()));
@@ -239,6 +251,21 @@ esac
     let connect = || connected_pair(server.clone());
     let mut peer = Peer::connect(connect(), preamble("terminal-only")).await;
     let snapshot = peer.request("/v1/snapshot", None, 200).await;
+    let sessions = peer
+        .request(
+            "/v1/command",
+            Some(json!({"command":"mobile:sessions"})),
+            200,
+        )
+        .await;
+    assert_eq!(sessions["result"], snapshot["workspace"]["sessions"]);
+    let calls =
+        std::path::PathBuf::from(std::env::var_os("TMUX_TMPDIR").unwrap()).join("tmux.calls");
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap_or_default(),
+        "listing\n",
+        "{calls:?} {snapshot}"
+    );
     let tmux = &snapshot["workspace"]["sessions"][0];
     assert_eq!(tmux["name"], "Mac SSH");
     assert_eq!(tmux["directory"], "/home/demo");

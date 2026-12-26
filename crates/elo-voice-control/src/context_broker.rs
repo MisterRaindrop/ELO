@@ -300,7 +300,7 @@ impl ContextBroker {
         } else {
             Err(CoreError::invalid_argument("Invalid voice context request"))
         };
-        self.audit.context_audit(&json!({
+        self.audit.context_audit(json!({
             "at": now_ms(), "tool": request.tool.name(), "scope": scope.as_ref().map(ContextScope::kind),
             "sessionHash": hash(&principal.session_id), "providerId": principal.provider_id,
             "sources": result.as_ref().ok().map(|r| &r.source),
@@ -308,7 +308,7 @@ impl ContextBroker {
             "truncated": result.as_ref().ok().map(|r| r.truncated),
             "reason": result.as_ref().ok().and_then(|r| r.unavailable_reason),
             "error": result.as_ref().err().map(|e| &e.code),
-        }))?;
+        })).await?;
         result
     }
 

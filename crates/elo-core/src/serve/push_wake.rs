@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use elo_core_net::{DualHttpClientPool, DualProxyConfig, NetworkProxyConfig, ProxyMode};
@@ -11,11 +12,15 @@ use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::time::{Instant, timeout_at};
 
 const PATH: &str = "/api/v2/hosts/push-wake";
 const DEADLINE: Duration = Duration::from_secs(6);
+// Allow 4s at the relay plus 1s for the POST handshake and response.
+// Cached sends have the entire deadline for the POST.
+const POST_BUDGET: Duration = Duration::from_secs(5);
+const CAPABILITY_TTL: Duration = Duration::from_secs(30);
 const MAX_RESPONSE: usize = 16 * 1024;
 
 #[derive(Clone, Copy)]
@@ -46,6 +51,13 @@ struct Relay {
     pin: Option<String>,
     secret: String,
     slots: Arc<Semaphore>,
+    // A new relay, host secret or pin always starts with a fresh cache.
+    capability: Mutex<Option<Arc<Capability>>>,
+}
+
+struct Capability {
+    until: Instant,
+    invalidated: AtomicBool,
 }
 
 fn unavailable() -> CoreError {
@@ -117,6 +129,7 @@ impl PushWake {
             pin,
             secret: host_secret.to_owned(),
             slots: Arc::new(Semaphore::new(4)),
+            capability: Mutex::new(None),
         })))
     }
 
@@ -146,24 +159,61 @@ impl PushWake {
     }
 
     pub async fn send(&self, event: WakeEvent) -> CoreResult<()> {
-        timeout(DEADLINE, async {
-            let health = self.0.exchange(None).await?;
-            let health: Value = serde_json::from_slice(&health).map_err(|_| unavailable())?;
-            if !health["capabilities"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|c| c == "push_v1"))
-            {
-                return Err(unavailable());
-            }
-            self.0.exchange(Some(event)).await?;
-            Ok(())
-        })
-        .await
-        .map_err(|_| unavailable())?
+        let deadline = Instant::now() + DEADLINE;
+        let generation = timeout_at(deadline - POST_BUDGET, self.0.check_capability())
+            .await
+            .map_err(|_| unavailable())??;
+        let result = timeout_at(deadline, self.0.exchange(Some(event)))
+            .await
+            .map_err(|_| unavailable())
+            .and_then(|result| result);
+        if result.is_err() {
+            // A failed POST (including 401/403 or an unsupported endpoint)
+            // forces a fresh check. Never retry a possibly accepted wake.
+            // A newer probe may already have replaced the failed generation.
+            generation.invalidated.store(true, Ordering::Release);
+        }
+        let body = result?;
+        // A legacy 204 acknowledges acceptance without delivery counters.
+        if let Ok(receipt) = serde_json::from_slice::<Value>(&body) {
+            tracing::debug!(
+                attempted = receipt["attempted"].as_u64(),
+                delivered = receipt["delivered"].as_u64(),
+                pruned = receipt["pruned"].as_u64(),
+                configured = receipt["apns_configured"].as_bool(),
+                "relay accepted push wake"
+            );
+        }
+        Ok(())
     }
 }
 
 impl Relay {
+    async fn check_capability(&self) -> CoreResult<Arc<Capability>> {
+        // Hold only the probe lock across healthz. All POSTs remain concurrent.
+        let mut cache = self.capability.lock().await;
+        if let Some(current) = cache.as_ref()
+            && current.until > Instant::now()
+            && !current.invalidated.load(Ordering::Acquire)
+        {
+            return Ok(current.clone());
+        }
+        let health = self.exchange(None).await?;
+        let health: Value = serde_json::from_slice(&health).map_err(|_| unavailable())?;
+        if !health["capabilities"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "push_v1"))
+        {
+            return Err(unavailable());
+        }
+        let current = Arc::new(Capability {
+            until: Instant::now() + CAPABILITY_TTL,
+            invalidated: AtomicBool::new(false),
+        });
+        *cache = Some(current.clone());
+        Ok(current)
+    }
+
     async fn exchange(&self, event: Option<WakeEvent>) -> CoreResult<Vec<u8>> {
         let client = self.pool.app_client();
         let request = match event {

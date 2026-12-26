@@ -1,5 +1,6 @@
 use super::{
-    Server, State,
+    Server,
+    runtime::{Runtime, Terminal},
     terminal_host::{dimensions, end_history},
 };
 use crate::agent::{hook, resume};
@@ -9,12 +10,44 @@ use crate::protocol::{
     Error, Lineage, MAX_LINE, Request, Result, encoded_len, integer, matches_options, object,
     string_map, strings, text,
 };
-use crate::session::{Session, keys, process};
+use crate::session::{
+    Session,
+    input::{Credit, Input},
+    keys, process,
+};
 use serde_json::{Map, Value, json};
 use std::io;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, atomic::Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub(super) struct WriteReceipt {
+    input: Arc<Input>,
+    accepted: Credit,
+    deadline: Instant,
+}
+
+impl WriteReceipt {
+    pub fn rejected() -> Value {
+        json!({"written":false, "accepted":false, "availableBytes":0})
+    }
+
+    pub fn reply(self, wait_for_write: bool) -> Value {
+        let credit = if wait_for_write {
+            self.input
+                .wait_for_write(self.accepted.accepted, self.deadline)
+        } else {
+            self.accepted
+        };
+        // V1 written means enqueued. The byte watermark only advances after
+        // the complete chunk reaches the OS. A timeout must not trigger a retry.
+        json!({
+            "written":true, "accepted":true, "acceptedThrough":self.accepted.accepted,
+            "writtenThrough":credit.written, "availableBytes":credit.available,
+            "flushed":credit.written >= self.accepted.accepted,
+        })
+    }
+}
 
 impl Server {
     pub(super) fn queue_process_info(
@@ -35,12 +68,15 @@ impl Server {
             .filter(|c| c.generation == generation && state.stopping.is_none())
             .ok_or_else(|| Error::new("Daemon temporarily unavailable; reconnect"))?;
         let leased = Arc::clone(&owner.leased);
-        let session = state.session(id)?;
+        let state = self.await_restore(state, id)?;
+        let terminal = state.session(id)?;
+        drop(state);
+        let session = terminal.lock();
         let probe_started = std::time::Instant::now();
         let lineage = session.identity.clone();
         let pid = session.pty.pid;
         let group = session.pty.foreground();
-        drop(state);
+        drop(session);
 
         let flight = self.process_cache.flight(pid, group);
         let server = Arc::downgrade(self);
@@ -56,15 +92,15 @@ impl Server {
                     return;
                 };
                 let info = flight.get_or_init(|| server.process_cache.read(pid, group));
-                let current = server
-                    .state
-                    .lock()
-                    .unwrap()
-                    .sessions
-                    .get(&id)
-                    .filter(|s| s.identity == lineage)
-                    .inspect(|s| s.observe_process_info(info, probe_started))
-                    .is_some();
+                let current = {
+                    let session = terminal.lock();
+                    if !session.closed && session.identity == lineage {
+                        session.observe_process_info(info, probe_started);
+                        true
+                    } else {
+                        false
+                    }
+                };
                 if leased.load(Ordering::Acquire)
                     && let Some(writer) = writer.upgrade()
                 {
@@ -90,6 +126,12 @@ impl Server {
     ) -> Result<Value> {
         let method = request.method.as_str();
         let payload = request.payload.as_ref().unwrap_or(&Value::Null);
+        if method == "write" && !self.config.relay_only {
+            let receipt = self.write_request(client, generation, payload)?;
+            return Ok(receipt.map_or_else(WriteReceipt::rejected, |r| {
+                r.reply(payload["waitForWrite"] == true)
+            }));
+        }
         let mut state = self.state.lock().unwrap();
         if !state
             .clients
@@ -114,20 +156,44 @@ impl Server {
         match method {
             "ping" => {
                 let mut response = serde_json::to_value(&self.config.identity).unwrap();
-                response["terminals"] = json!(state.sessions.len());
+                response["terminals"] = json!(state.sessions.len() + state.restoring.len());
+                if !state.restoring.is_empty() {
+                    response["restoring"] = json!(state.restoring.len());
+                }
                 response["acceptingTerminals"] =
                     json!(state.accepting() && !self.config.relay_only);
                 return Ok(response);
             }
             "list" => {
-                let mut sessions: Vec<_> = state.sessions.values().collect();
-                sessions.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-                let infos = sessions
+                let pending: Vec<_> = state.restoring.values().cloned().collect();
+                let sessions: Vec<_> = state
+                    .sessions
                     .iter()
-                    .map(|session| state.info(session))
-                    .collect::<Vec<_>>();
+                    .map(|(id, terminal)| (terminal.clone(), state.attachments(id)))
+                    .collect();
                 drop(state);
-                return Ok(Value::Array(infos));
+                let mut infos: Vec<_> = sessions
+                    .into_iter()
+                    .filter_map(|(terminal, attached)| {
+                        let session = terminal.lock();
+                        (!session.closed).then(|| {
+                            (
+                                session.created_at,
+                                session.id.clone(),
+                                session.info(attached),
+                            )
+                        })
+                    })
+                    .collect();
+                infos.extend(
+                    pending
+                        .into_iter()
+                        .map(|p| (p.created_at, p.id.clone(), p.info())),
+                );
+                infos.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+                return Ok(Value::Array(
+                    infos.into_iter().map(|(_, _, info)| info).collect(),
+                ));
             }
             "retire" => {
                 state.retired = true;
@@ -164,7 +230,6 @@ impl Server {
             "info"
                 | "attach"
                 | "detach"
-                | "write"
                 | "resize"
                 | "kill"
                 | "rename"
@@ -190,79 +255,152 @@ impl Server {
         if method == "findByOption" {
             let key = text(&payload["key"], "key")?;
             let value = text(&payload["value"], "value")?;
-            let mut sessions: Vec<_> = state
-                .sessions
-                .values()
-                .filter(|session| session.options.get(key).is_some_and(|v| v == value))
-                .collect();
-            sessions.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-            let ids = sessions
-                .iter()
-                .map(|session| Value::String(session.id.clone()))
-                .collect();
+            let terminals: Vec<_> = state.sessions.values().cloned().collect();
             drop(state);
-            return Ok(Value::Array(ids));
+            let mut ids: Vec<_> = terminals
+                .iter()
+                .filter_map(|terminal| {
+                    let session = terminal.lock();
+                    (!session.closed && session.options.get(key).is_some_and(|v| v == value))
+                        .then(|| (session.created_at, session.id.clone()))
+                })
+                .collect();
+            ids.sort();
+            return Ok(Value::Array(
+                ids.into_iter().map(|(_, id)| Value::String(id)).collect(),
+            ));
         }
         let id = text(&payload["id"], "id")?;
+        if let Some(pending) = state.restoring.get(id).cloned() {
+            if method == "info" {
+                drop(state);
+                return Ok(pending.info());
+            }
+            if method == "snapshot"
+                && scrollback_rows(params)? == 0
+                && let Some(viewport) = &pending.viewport
+            {
+                drop(state);
+                let mut value =
+                    serde_json::to_value(&viewport.snapshot).map_err(io::Error::from)?;
+                value["restoring"] = json!(true);
+                if let Some(frame) = &viewport.frame_restore {
+                    value["frameRestoreAnsi"] = json!(frame);
+                }
+                return Ok(value);
+            }
+            state = self.await_restore(state, id)?;
+        }
+        let terminal = state.sessions.get(id).cloned();
+        drop(state);
+        if method == "readPayload" {
+            let kind = payload["kind"]
+                .as_str()
+                .filter(|kind| matches!(*kind, "stop" | "permission"))
+                .ok_or_else(|| Error::new("readPayload: kind must be stop or permission"))?;
+            let session = terminal.as_ref().map(|terminal| terminal.lock());
+            if let Some(payload) = session
+                .as_ref()
+                .and_then(|session| session.hook_payloads.get(kind))
+            {
+                return Ok(json!({"payload":payload}));
+            }
+            let created = session.map(|session| session.created_at);
+
+            let file = resume::state_path(&self.config.home, id, kind).and_then(|path| {
+                let (bytes, info) = read_owned(&path, 16 * 1024 * 1024 - 1024, 0o077).ok()?;
+                let ms = info
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_millis() as u64;
+                created
+                    .is_none_or(|created| ms.saturating_add(1000) >= created)
+                    .then(|| String::from_utf8_lossy(&bytes).into_owned())
+            });
+            return Ok(json!({"payload":file}));
+        }
+        let Some(terminal) = terminal else {
+            return match method {
+                "guardedWrite" => Ok(gone()),
+                "kill" => Ok(json!({"killed":false})),
+                "detach" => Ok(json!({"detached":false})),
+                "screenHistoryPage" => Ok(super::screen::stale(text(
+                    &payload["snapshotId"],
+                    "snapshotId",
+                )?)),
+                _ => Err(Error::missing(id)),
+            };
+        };
         match method {
             "guardedWrite" => {
                 let expect = object(&payload["expect"], "expect")?;
                 let steps = guard_steps(payload, expect)?;
-                let Some(session) = state.sessions.get(id) else {
-                    return Ok(json!({"result":"gone", "options":{}, "foreground":""}));
-                };
+                let session = terminal.lock();
                 let lineage = session.identity.clone();
                 let lock = Arc::clone(&session.guarded);
-                drop(state);
+                drop(session);
                 let _guard = lock.lock().unwrap();
-                self.guarded(client, generation, id, &lineage, expect, steps)
+                return self.guarded(client, generation, &terminal, &lineage, expect, steps);
             }
-            "detach" => {
-                // Only clients that negotiated terminal.pause-output.v1 send
-                // this extension. A regular detach still releases the view.
-                if let Some(paused) = params.get("pauseOutput").and_then(Value::as_bool) {
-                    let current = state.clients.get_mut(client).unwrap();
-                    if let Some(enabled) = current.attached.get_mut(id) {
-                        *enabled = !paused;
-                        if paused && let Some((_, stream)) = &current.stream {
-                            stream.detach(id);
-                        }
-                    }
-                    return Ok(json!({"detached": false}));
+            "attach" => return self.attach_request(client, generation, &terminal, params),
+            "snapshot" => return self.snapshot_request(client, generation, &terminal, params),
+            "hookEvent" => {
+                let rows = hook::process_table(payload);
+                let _record = terminal.resume_io.lock().unwrap();
+                let mut session = self.ready(client, generation, &terminal)?;
+                let applied = hook::apply(&mut session, payload, &self.config.home, &rows)?;
+                if applied.options_changed {
+                    session.broadcast_options(self);
                 }
-                let (detached, stream) = {
-                    let current = state.clients.get_mut(client).unwrap();
-                    (
-                        current.attached.remove(id).is_some(),
-                        current
-                            .stream
-                            .as_ref()
-                            .map(|(_, stream)| Arc::clone(stream)),
-                    )
-                };
-                if detached {
+                if applied.roster_changed {
+                    session.broadcast_roster(self);
+                }
+                return Ok(applied.reply);
+            }
+            _ => {}
+        }
+        let mut session = self.ready(client, generation, &terminal)?;
+        match method {
+            "detach" => {
+                let paused = params.get("pauseOutput").and_then(Value::as_bool);
+                let mut state = self.state.lock().unwrap();
+                let current = state
+                    .clients
+                    .get_mut(client)
+                    .filter(|c| c.generation == generation)
+                    .ok_or_else(|| Error::missing(id))?;
+                if !current.attached.contains_key(id) {
+                    return Ok(json!({"detached":false}));
+                }
+                let stream = current.stream.as_ref().map(|(_, stream)| stream.clone());
+                if let Some(paused) = paused {
+                    current.attached.insert(id.to_owned(), !paused);
+                } else {
+                    current.attached.remove(id);
                     state.remove_attachment(id);
                 }
-                if detached && let Some(stream) = stream {
+                drop(state);
+                session.set_subscriber(
+                    generation,
+                    paused.and(stream.clone()),
+                    paused == Some(false),
+                );
+                if paused != Some(false)
+                    && let Some(stream) = stream
+                {
                     stream.detach(id);
                 }
-                Ok(json!({"detached": detached}))
+                Ok(json!({"detached":paused.is_none()}))
             }
             "kill" => {
-                let Some(session) = state.sessions.get_mut(id) else {
-                    return Ok(json!({"killed":false}));
-                };
-                end_history(session, None)?;
+                end_history(&mut session, None)?;
                 session.kill();
                 Ok(json!({"killed":true}))
             }
-            "attach" => {
-                drop(state);
-                self.attach_request(client, generation, id, params)
-            }
-            "info" => Ok(state.info(state.session(id)?)),
+            "info" => Ok(self.terminal_info(&session)),
             "rename" => {
-                let session = state.session_mut(id)?;
                 let name = text(&payload["name"], "name")?.to_owned();
                 if session.claim.as_ref().is_some_and(|claim| !claim.holds())
                     && session.meta.ended_at.is_none()
@@ -273,11 +411,7 @@ impl Server {
                 meta.name = name;
                 meta.write(&session.dir)?;
                 session.meta = meta;
-                Ok(state.info(state.session(id)?))
-            }
-            "snapshot" => {
-                drop(state);
-                self.snapshot_request(client, generation, id, params)
+                Ok(self.terminal_info(&session))
             }
             "screenText" => {
                 let history = params
@@ -286,17 +420,15 @@ impl Server {
                     .transpose()?
                     .unwrap_or(0)
                     .clamp(0, 2_000) as usize;
-                Ok(json!({"text": super::screen::screen_text(state.session(id)?, history)}))
+                Ok(json!({"text": super::screen::screen_text(&session, history)}))
             }
-            "screenModes" => Ok(json!(state.session(id)?.emulator.modes())),
-            "screenHistoryPage" => state.screen_page(
-                id,
+            "screenModes" => Ok(json!(session.emulator.modes())),
+            "screenHistoryPage" => session.screen_page(
                 generation,
                 text(&payload["snapshotId"], "snapshotId")?,
                 params,
             ),
             "capture" => {
-                let session = state.session(id)?;
                 let history = params
                     .get("historyLines")
                     .map(|v| integer(v, "historyLines"))
@@ -305,21 +437,7 @@ impl Server {
                     .max(0) as usize;
                 Ok(json!({"text": session.emulator.capture(history, payload["escapes"] == true)}))
             }
-            "write" => {
-                let session = state.session_mut(id)?;
-                let data = text(&payload["data"], "data")?;
-                let bytes = if payload["binary"] == true {
-                    data.encode_utf16().map(|unit| unit as u8).collect()
-                } else {
-                    data.as_bytes().to_vec()
-                };
-                Ok(json!({"written": session.write(bytes)}))
-            }
             "resize" => {
-                let State {
-                    sessions, screens, ..
-                } = &mut *state;
-                let session = sessions.get_mut(id).ok_or_else(|| Error::missing(id))?;
                 let cols = integer(&payload["cols"], "cols")?;
                 let rows = integer(&payload["rows"], "rows")?;
                 if cols < 1 || rows < 1 {
@@ -328,16 +446,19 @@ impl Server {
                 let (cols, rows) = dimensions(cols, rows);
                 let (old_cols, old_rows) = (session.meta.cols, session.meta.rows);
                 let resized = session.resize(cols, rows)?;
-                if resized
-                    && (old_cols, old_rows) != (cols, rows)
-                    && let Some(screen) = screens.get_mut(id)
-                {
+                if resized && (old_cols, old_rows) != (cols, rows) {
+                    session.invalidate_cuts();
+                    let Runtime {
+                        session, screen, ..
+                    } = &mut *session;
                     screen.resized(old_cols != cols, &session.emulator, rows);
+                }
+                if session.history_due() {
+                    self.schedule_history(&terminal, &mut session);
                 }
                 Ok(json!({"resized":resized}))
             }
             "sendText" | "sendKeys" => {
-                let session = state.session_mut(id)?;
                 let key_list = if method == "sendKeys" {
                     Some(
                         strings(&payload["keys"])
@@ -367,9 +488,8 @@ impl Server {
                 }
                 Ok(json!({"result":"sent"}))
             }
-            "getOptions" => Ok(json!(state.session(id)?.options)),
+            "getOptions" => Ok(json!(session.options)),
             "setOptions" => {
-                let session = state.session_mut(id)?;
                 let set = string_map(&payload["set"], "set", true)?;
                 let ok = expectation(params)?
                     .is_none_or(|expect| matches_options(&session.options, expect));
@@ -384,35 +504,18 @@ impl Server {
                 }
                 let response = json!({"ok":ok, "options":session.options});
                 if ok {
-                    state.broadcast_options(id);
+                    session.broadcast_options(self);
                 }
                 Ok(response)
             }
-            "hookEvent" => {
-                let lineage = state.session(id)?.identity.clone();
-                drop(state);
-                let rows = hook::process_table(payload);
-                let mut state = self.state.lock().unwrap();
-                let session = ready_session(&mut state, client, generation, id, &lineage)
-                    .ok_or_else(|| Error::missing(id))?;
-                let applied = hook::apply(session, payload, &self.config.home, &rows)?;
-                if applied.options_changed {
-                    state.broadcast_options(id);
-                }
-                if applied.roster_changed {
-                    state.broadcast_roster(id);
-                }
-                Ok(applied.reply)
-            }
             "markState" => {
-                let marked = hook::mark(state.session_mut(id)?, payload)?;
+                let marked = hook::mark(&mut session, payload)?;
                 if marked {
-                    state.broadcast_options(id);
+                    session.broadcast_options(self);
                 }
                 Ok(json!({"marked":marked}))
             }
             "noteAgentLaunch" => {
-                let session = state.session_mut(id)?;
                 if params.get("launch").is_some_and(Value::is_null) {
                     session.pending_launch = None;
                     return Ok(json!({"noted":true}));
@@ -429,219 +532,254 @@ impl Server {
                 session.pending_launch = Some(resume::Noted::new(recipe, launch_id.to_owned()));
                 Ok(json!({"noted":true}))
             }
-            "readPayload" => {
-                let kind = payload["kind"]
-                    .as_str()
-                    .filter(|kind| matches!(*kind, "stop" | "permission"))
-                    .ok_or_else(|| Error::new("readPayload: kind must be stop or permission"))?;
-                let session = state.sessions.get(id);
-                if let Some(payload) = session.and_then(|session| session.hook_payloads.get(kind)) {
-                    return Ok(json!({"payload":payload}));
-                }
-                let created = session.map(|session| session.created_at);
-                drop(state);
-                let file = resume::state_path(&self.config.home, id, kind).and_then(|path| {
-                    let (bytes, info) = read_owned(&path, 16 * 1024 * 1024 - 1024, 0o077).ok()?;
-                    let ms = info
-                        .modified()
-                        .ok()?
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()?
-                        .as_millis() as u64;
-                    created
-                        .is_none_or(|created| ms.saturating_add(1000) >= created)
-                        .then(|| String::from_utf8_lossy(&bytes).into_owned())
-                });
-                Ok(json!({"payload":file}))
-            }
             _ => unreachable!("method validated above"),
         }
+    }
+
+    fn terminal_info(&self, session: &Session) -> Value {
+        let count = self.state.lock().unwrap().attachments(&session.id);
+        session.info(count)
+    }
+
+    fn ready<'a>(
+        &self,
+        client: &str,
+        generation: u64,
+        terminal: &'a Arc<Terminal>,
+    ) -> Result<std::sync::MutexGuard<'a, Runtime>> {
+        let session = terminal.lock();
+        let state = self.state.lock().unwrap();
+        if session.closed
+            || !state
+                .sessions
+                .get(&session.id)
+                .is_some_and(|s| Arc::ptr_eq(s, terminal))
+        {
+            return Err(Error::missing(&session.id));
+        }
+        if state.stopping.is_some()
+            || !state
+                .clients
+                .get(client)
+                .is_some_and(|c| c.generation == generation)
+        {
+            return Err(Error::new("Daemon temporarily unavailable; reconnect"));
+        }
+        Ok(session)
+    }
+
+    pub(super) fn write_request(
+        &self,
+        client: &str,
+        generation: u64,
+        payload: &Value,
+    ) -> Result<Option<WriteReceipt>> {
+        object(payload, "write")?;
+        let id = text(&payload["id"], "id")?;
+        let terminal = self
+            .await_restore(self.state.lock().unwrap(), id)?
+            .session(id)?;
+        let data = text(&payload["data"], "data")?;
+        let mut bytes = if payload["binary"] == true {
+            data.encode_utf16().map(|unit| unit as u8).collect()
+        } else {
+            data.as_bytes().to_vec()
+        };
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut session = self.ready(client, generation, &terminal)?;
+        let input = Arc::clone(session.pty.input());
+        let accepted = loop {
+            if session.killing.is_some() {
+                return Ok(None);
+            }
+            match session.enqueue(bytes) {
+                Ok(credit) => break credit,
+                Err(pending) => {
+                    drop(session);
+                    // The control socket is ordered. Pausing this reader pushes
+                    // pressure back to legacy notify writers without dropping
+                    // an intermediate fragment or holding up the PTY reader.
+                    if Instant::now() >= deadline || !input.wait_for_credit(pending.len(), deadline)
+                    {
+                        return Ok(None);
+                    }
+                    bytes = pending;
+                    session = self.ready(client, generation, &terminal)?;
+                }
+            }
+        };
+        drop(session);
+        Ok(Some(WriteReceipt {
+            input,
+            accepted,
+            deadline,
+        }))
     }
 
     fn snapshot_request(
         &self,
         client: &str,
         generation: u64,
-        id: &str,
+        terminal: &Arc<Terminal>,
         params: &Map<String, Value>,
     ) -> Result<Value> {
-        let requested = scrollback_rows(params)?;
-        loop {
-            let (capture, lineage, stream_seq, snapshot_generation) = {
-                let state = self.state.lock().unwrap();
-                if state.stopping.is_some()
-                    || !state
-                        .clients
-                        .get(client)
-                        .is_some_and(|client| client.generation == generation)
-                {
-                    return Err(Error::new("Daemon temporarily unavailable; reconnect"));
+        let rows = scrollback_rows(params)?;
+        // This RPC is a point-in-time read without a subscription. New PTY
+        // output cannot invalidate its cut. Only a resize requires a retry.
+        for attempt in 0..=MAX_CUT_RETRIES {
+            let fallback = attempt == MAX_CUT_RETRIES;
+            let requested = if fallback { 0 } else { rows };
+            let session = self.ready(client, generation, terminal)?;
+            let cut = session.resize_generation();
+            let capture = session.emulator.snapshot_capture(requested);
+            drop(session);
+            let (mut value, _, _) = snapshot(&capture, requested, SNAPSHOT_BUDGET)?;
+            let session = self.ready(client, generation, terminal)?;
+            if fallback || session.resize_generation() == cut {
+                if fallback && rows > 0 && capture.history_rows() > 0 {
+                    value["scrollbackTruncated"] = json!(true);
                 }
-                let session = state.session(id)?;
-                (
-                    session.emulator.snapshot_capture(),
-                    session.identity.clone(),
-                    session.stream_seq,
-                    session.snapshot_generation(),
-                )
-            };
-            let (snapshot, _, _) = snapshot(&capture, requested, SNAPSHOT_BUDGET)?;
-            let state = self.state.lock().unwrap();
-            if state.stopping.is_none()
-                && state
-                    .clients
-                    .get(client)
-                    .is_some_and(|client| client.generation == generation)
-                && state.sessions.get(id).is_some_and(|session| {
-                    session.identity == lineage
-                        && session.stream_seq == stream_seq
-                        && session.snapshot_generation() == snapshot_generation
-                })
-            {
-                return Ok(snapshot);
+                return Ok(value);
             }
         }
+        unreachable!()
     }
 
     fn attach_request(
         &self,
         client: &str,
         generation: u64,
-        id: &str,
+        terminal: &Arc<Terminal>,
         params: &Map<String, Value>,
     ) -> Result<Value> {
         let attachment = params
             .get("attachmentId")
             .map(|value| text(value, "attachmentId"))
-            .transpose()?
-            .map(str::to_owned);
-        if attachment
-            .as_deref()
-            .is_some_and(|id| !crate::protocol::named_id(id, false))
-        {
+            .transpose()?;
+        if attachment.is_some_and(|id| !crate::protocol::named_id(id, false)) {
             return Err(Error::new(
                 "attachmentId: expected 1-64 letters, digits, _ or -",
             ));
         }
         let scrollback = scrollback_rows(params)?;
-        loop {
-            let (
-                capture,
-                lineage,
-                stream_seq,
-                snapshot_generation,
-                stream,
-                sequenced,
-                authority,
-                layered,
-                requested,
-                info,
-            ) = {
-                let state = self.state.lock().unwrap();
-                if state.stopping.is_some()
-                    || !state
-                        .clients
-                        .get(client)
-                        .is_some_and(|client| client.generation == generation)
-                {
-                    return Err(Error::new("Daemon temporarily unavailable; reconnect"));
-                }
-                let stream = state.clients[client]
-                    .stream
-                    .as_ref()
-                    .map(|(_, stream)| Arc::clone(stream));
-                let sequenced = stream
-                    .as_ref()
-                    .is_some_and(|stream| stream.binary || stream.authority);
-                if sequenced && attachment.is_none() {
-                    return Err(Error::new("attachmentId required for negotiated attach"));
-                }
-                let authority = stream.as_ref().is_some_and(|stream| stream.authority);
-                let session = state.session(id)?;
-                let layered = authority
-                    && params.get("screenViewport") == Some(&json!(true))
-                    && !session.emulator.screen_position().alternate;
-                let requested = if layered {
-                    let rows = usize::from(session.meta.rows);
-                    350.max(rows * 3) - rows
-                } else {
-                    scrollback
-                };
-                (
-                    session.emulator.snapshot_capture(),
-                    session.identity.clone(),
-                    session.stream_seq,
-                    session.snapshot_generation(),
-                    stream,
-                    sequenced,
-                    authority,
-                    layered,
-                    requested,
-                    state.info(session),
-                )
-            };
-            // Leave room for the request id, barrier fields and command marks. Both the
-            // envelope sizing and the JSON snapshot budget run outside Server.state.
-            let envelope = encoded_len(&info).map_err(io::Error::from)? + 256 * 1024;
-            let (snapshot, history, truncated) = snapshot(
-                &capture,
-                requested,
-                SNAPSHOT_BUDGET.min(MAX_LINE.saturating_sub(envelope)),
-            )?;
-
-            let mut state = self.state.lock().unwrap();
-            let current_stream = state
+        for attempt in 0..=MAX_CUT_RETRIES {
+            let fallback = attempt == MAX_CUT_RETRIES;
+            let mut session = self.ready(client, generation, terminal)?;
+            let id = session.id.clone();
+            let stream = self
+                .state
+                .lock()
+                .unwrap()
                 .clients
                 .get(client)
-                .and_then(|client| client.stream.as_ref().map(|(_, stream)| Arc::clone(stream)));
-            let stream_unchanged = match (&stream, &current_stream) {
-                (None, None) => true,
-                (Some(old), Some(current)) => Arc::ptr_eq(old, current),
-                _ => false,
+                .filter(|c| c.generation == generation)
+                .and_then(|c| c.stream.as_ref().map(|(_, stream)| stream.clone()));
+            let sequenced = stream.as_ref().is_some_and(|s| s.binary || s.authority);
+            if sequenced && attachment.is_none() {
+                return Err(Error::new("attachmentId required for negotiated attach"));
+            }
+            let authority = stream.as_ref().is_some_and(|stream| stream.authority);
+            // In alternate mode the active grid has no scrollback. Bound the
+            // saved normal grid as well and page its older rows by the same cut.
+            let layered = authority && params.get("screenViewport") == Some(&Value::Bool(true));
+            let requested = if fallback {
+                0
+            } else if layered {
+                let rows = usize::from(session.meta.rows);
+                350.max(rows * 3) - rows
+            } else {
+                scrollback
             };
-            let unchanged = state.stopping.is_none()
-                && state
+
+            let mut info = self.terminal_info(&session);
+            let resize = session.resize_generation();
+            let cut = session.next_seq();
+            let screen_cut = session.screen_cut();
+            let capture = session.emulator.snapshot_capture(requested);
+            let encode = || -> Result<_> {
+                let envelope = encoded_len(&info).map_err(io::Error::from)? + 256 * 1024;
+                snapshot(
+                    &capture,
+                    requested,
+                    SNAPSHOT_BUDGET.min(MAX_LINE.saturating_sub(envelope)),
+                )
+            };
+            // A final small viewport is committed synchronously under just
+            // this terminal's lock, even under continuous resize or output.
+            let encoded = if fallback {
+                encode()
+            } else {
+                if let Some(stream) = &stream {
+                    session.start_replay(generation, stream.clone(), cut);
+                }
+                drop(session);
+                let encoded = encode();
+                session = terminal.lock();
+                encoded
+            };
+            let (mut snapshot, history, mut truncated) = match encoded {
+                Ok(value) => value,
+                Err(error) => {
+                    session.finish_replay(cut, false);
+                    return Err(error);
+                }
+            };
+            if fallback && scrollback > 0 && capture.history_rows() > 0 {
+                truncated = true;
+                snapshot["scrollbackTruncated"] = json!(true);
+            }
+            let mut state = self.state.lock().unwrap();
+            if session.closed
+                || state.stopping.is_some()
+                || !state
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|t| Arc::ptr_eq(t, terminal))
+                || !state
                     .clients
                     .get(client)
-                    .is_some_and(|client| client.generation == generation)
-                && state.sessions.get(id).is_some_and(|session| {
-                    session.identity == lineage
-                        && session.stream_seq == stream_seq
-                        && session.snapshot_generation() == snapshot_generation
-                })
-                && stream_unchanged;
-            if !unchanged {
+                    .is_some_and(|c| c.generation == generation)
+            {
+                drop(state);
+                session.finish_replay(cut, false);
+                return Err(Error::new("Daemon temporarily unavailable; reconnect"));
+            }
+            let current = state.clients.get_mut(client).unwrap();
+            let same_stream = match (&stream, &current.stream) {
+                (None, None) => true,
+                (Some(a), Some((_, b))) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if !same_stream
+                || resize != session.resize_generation()
+                || !fallback && stream.is_some() && !session.replay_ready(cut)
+            {
+                drop(state);
+                session.finish_replay(cut, false);
                 continue;
             }
-            let screen = if let Some(attachment) = attachment.as_deref()
-                && (authority || truncated)
-            {
-                Some(state.screen_metadata(
-                    id,
-                    generation,
-                    attachment,
-                    history,
-                    layered || truncated,
-                )?)
-            } else {
-                None
-            };
-            let seq = state.next_seq(id);
-            let newly_attached = state
-                .clients
-                .get_mut(client)
-                .expect("validated client")
-                .attached
-                .insert(id.to_owned(), true)
-                .is_none();
-            if newly_attached {
-                state.add_attachment(id);
+            if current.attached.insert(id.clone(), true).is_none() {
+                state.add_attachment(&id);
             }
-            if let Some(stream) = current_stream {
-                stream.attach(id, seq, attachment.as_deref(), generation);
-            }
-            let info = state.info(state.session(id)?);
+            info["attachedClients"] = json!(state.attachments(&id));
             drop(state);
+            let screen = attachment
+                .filter(|_| authority || truncated)
+                .map(|attachment| {
+                    session.screen_metadata(
+                        screen_cut,
+                        generation,
+                        attachment,
+                        history,
+                        layered || truncated,
+                    )
+                });
+            if let Some(stream) = stream {
+                stream.attach(&id, cut, attachment, generation);
+                session.finish_replay(cut, true);
+                session.set_subscriber(generation, Some(stream), true);
+            }
+            drop(session);
 
             let mut response = json!({"info":info, "snapshot":snapshot});
             if let Some(attachment) = attachment {
@@ -651,35 +789,39 @@ impl Server {
                 response["screen"] = screen;
             }
             if sequenced {
-                response["snapshotSeq"] = json!(seq);
+                response["snapshotSeq"] = json!(cut);
                 response["generation"] = json!(generation);
             }
             return Ok(response);
         }
+        Err(Error::new("Stream changed during attach; reconnect"))
     }
 
     fn guarded(
         &self,
         client: &str,
         generation: u64,
-        id: &str,
+        terminal: &Arc<Terminal>,
         lineage: &Lineage,
         expect: &Map<String, Value>,
         steps: Vec<Step<'_>>,
     ) -> Result<Value> {
-        let mut state = self.state.lock().unwrap();
-        let Some(session) = ready_session(&mut state, client, generation, id, lineage) else {
+        let ready = || {
+            self.ready(client, generation, terminal)
+                .ok()
+                .filter(|s| &s.identity == lineage)
+        };
+        let Some(session) = ready() else {
             return Ok(gone());
         };
         let original_group = session.pty.foreground();
-        drop(state);
+        drop(session);
         let mut foreground = foreground_name(original_group);
-        let mut state = self.state.lock().unwrap();
-        let Some(session) = ready_session(&mut state, client, generation, id, lineage) else {
+        let Some(mut session) = ready() else {
             return Ok(gone());
         };
         if session.pty.foreground() != original_group {
-            return Ok(fail(session, "stale", &foreground));
+            return Ok(fail(&session, "stale", &foreground));
         }
         let empty = Value::Null;
         let expected = |key: &str| expect.get(key).unwrap_or(&empty);
@@ -687,48 +829,47 @@ impl Server {
             && (expected("identity")["lineageId"] != lineage.lineage_id
                 || expected("identity")["generation"].as_f64() != Some(lineage.generation as f64))
         {
-            return Ok(fail(session, "stale", &foreground));
+            return Ok(fail(&session, "stale", &foreground));
         }
-        let mut verdict = check_expectations(session, expect, &foreground, None);
+        let mut verdict = check_expectations(&session, expect, &foreground, None);
         if let Some(failure) = verdict.filter(|v| *v != "needs_tree") {
-            return Ok(fail(session, failure, &foreground));
+            return Ok(fail(&session, failure, &foreground));
         }
         let check_tree = verdict == Some("needs_tree");
         let command = expect.get("command");
         if command.is_some() || check_tree {
             let pid = session.pty.pid;
-            drop(state);
+            drop(session);
             let available = command.is_none_or(command_available);
             let tree = available && check_tree && process::agent_in_tree(&process::table(), pid);
-            state = self.state.lock().unwrap();
-            let Some(session) = ready_session(&mut state, client, generation, id, lineage) else {
-                return Ok(gone());
+            session = match ready() {
+                Some(s) => s,
+                None => return Ok(gone()),
             };
             if !available {
-                return Ok(fail(session, "unavailable", &foreground));
+                return Ok(fail(&session, "unavailable", &foreground));
             }
             let group = session.pty.foreground();
-            drop(state);
+            drop(session);
             let current = foreground_name(group);
-            state = self.state.lock().unwrap();
-            let Some(session) = ready_session(&mut state, client, generation, id, lineage) else {
-                return Ok(gone());
+            session = match ready() {
+                Some(s) => s,
+                None => return Ok(gone()),
             };
             if session.pty.foreground() != group {
-                return Ok(fail(session, "stale", &current));
+                return Ok(fail(&session, "stale", &current));
             }
             verdict = check_expectations(
-                session,
+                &session,
                 expect,
                 &current,
                 Some(tree && current == foreground && group == original_group),
             );
             foreground = current;
             if let Some(failure) = verdict {
-                return Ok(fail(session, failure, &foreground));
+                return Ok(fail(&session, failure, &foreground));
             }
         }
-        let session = state.session_mut(id)?;
         let mut bind = session.options.get(hook::BIND).cloned().unwrap_or_default();
         if steps
             .iter()
@@ -737,18 +878,18 @@ impl Server {
         {
             bind = random_hex(6)?;
             session.options.insert(hook::BIND.into(), bind.clone());
-            state.broadcast_options(id);
+            session.broadcast_options(self);
         }
         for step in steps {
             if let Step::Delay(delay) = step {
-                drop(state);
+                drop(session);
                 std::thread::sleep(delay);
-                state = self.state.lock().unwrap();
+                session = match ready() {
+                    Some(s) => s,
+                    None => return Ok(gone()),
+                };
                 continue;
             }
-            let Some(session) = ready_session(&mut state, client, generation, id, lineage) else {
-                return Ok(gone());
-            };
             let modes = session.emulator.modes();
             let bytes = match step {
                 Step::Paste(body, true) => {
@@ -761,12 +902,9 @@ impl Server {
                 Step::Delay(_) => unreachable!(),
             };
             if !session.write(bytes) {
-                return Ok(fail(session, "gone", &foreground));
+                return Ok(fail(&session, "gone", &foreground));
             }
         }
-        let Some(session) = state.sessions.get(id).filter(|s| &s.identity == lineage) else {
-            return Ok(gone());
-        };
         Ok(json!({"result":"sent", "options":session.options}))
     }
 }
@@ -783,6 +921,7 @@ fn scrollback_rows(params: &Map<String, Value>) -> Result<usize> {
         .map_or(usize::MAX, |count| count.max(0) as usize))
 }
 
+const MAX_CUT_RETRIES: usize = 2;
 const SNAPSHOT_BUDGET: usize = 12 * 1024 * 1024;
 
 fn snapshot(
@@ -921,27 +1060,6 @@ fn guard_steps<'a>(payload: &'a Value, expect: &Map<String, Value>) -> Result<Ve
         .collect()
 }
 
-fn ready_session<'a>(
-    state: &'a mut State,
-    client: &str,
-    generation: u64,
-    id: &str,
-    lineage: &Lineage,
-) -> Option<&'a mut Session> {
-    if state.stopping.is_some()
-        || !state
-            .clients
-            .get(client)
-            .is_some_and(|client| client.generation == generation)
-    {
-        return None;
-    }
-    state
-        .sessions
-        .get_mut(id)
-        .filter(|session| &session.identity == lineage)
-}
-
 fn check_expectations(
     session: &Session,
     expect: &Map<String, Value>,
@@ -1055,7 +1173,7 @@ mod tests {
         frame.push_str("\x1b[");
         emulator.feed(frame.as_bytes(), FeedSource::Live);
         let budget = 1_000;
-        let capture = emulator.snapshot_capture();
+        let capture = emulator.snapshot_capture(usize::MAX);
         assert!(capture.bounded_snapshot(0, budget).is_none());
         let (snapshot, history, truncated) = snapshot(&capture, 0, budget)
             .map_err(|error| error.reply("snapshot"))
@@ -1079,7 +1197,7 @@ mod tests {
     fn snapshot_capture_renders_after_the_emulator_lock_is_released() {
         let mut emulator = AlacrittyEmulator::new(20, 5).unwrap();
         emulator.feed(b"before", FeedSource::Live);
-        let capture = emulator.snapshot_capture();
+        let capture = emulator.snapshot_capture(usize::MAX);
         emulator.feed(b" after", FeedSource::Live);
         let (snapshot, _, _) = snapshot(&capture, 0, SNAPSHOT_BUDGET)
             .unwrap_or_else(|error| panic!("snapshot failed: {}", error.reply("test")));

@@ -8,7 +8,7 @@ use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use rusqlite::Connection;
 
 #[derive(Clone)]
-pub(crate) struct Database(Arc<Mutex<Connection>>);
+pub(crate) struct Database(Arc<Mutex<Connection>>, Arc<tokio::sync::Semaphore>);
 
 impl Database {
     pub(crate) fn open(path: &Path) -> CoreResult<Self> {
@@ -24,7 +24,10 @@ impl Database {
             .map_err(db_error)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(db_error)?;
-        Ok(Self(Arc::new(Mutex::new(conn))))
+        Ok(Self(
+            Arc::new(Mutex::new(conn)),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ))
     }
 
     pub(crate) fn init(&self, schema: &str) -> CoreResult<()> {
@@ -50,8 +53,17 @@ impl Database {
         &self,
         operation: impl FnOnce(&mut Connection) -> CoreResult<T> + Send + 'static,
     ) -> CoreResult<T> {
+        // Wait on the async side. A cancelled RPC cannot release this slot
+        // until its SQLite operation has really left the blocking pool.
+        let slot = self
+            .1
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::internal("Database is closed"))?;
         let conn = self.0.clone();
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let mut conn = conn
                 .lock()
                 .map_err(|_| CoreError::internal("Database lock failed"))?;

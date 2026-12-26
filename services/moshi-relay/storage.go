@@ -20,6 +20,10 @@ import (
 
 // One Space per instance. Legacy timestamps are UTC Unix milliseconds.
 // The marker holds the Space ID, so swapping two valid databases fails closed.
+// Include revoked hosts: push authentication rejects ambiguous historical
+// secrets. This is a non-unique, additive index on all v4 installations.
+const pushAuthIndex = `CREATE INDEX IF NOT EXISTS hosts_by_space_secret ON hosts(space_id,secret_hash);`
+
 const schema = `
 CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);
 INSERT INTO schema_migrations VALUES (4);
@@ -50,7 +54,7 @@ CREATE TABLE join_tokens (
   consumed_noise_pub TEXT, consumed_secret_hash TEXT
 );
 CREATE INDEX token_expiry ON join_tokens(expires_at);
-` + ownerSchema + pushSchema
+` + ownerSchema + pushSchema + pushAuthIndex
 
 // Shared by fresh installs and live upgrades.
 const ownerSchema = `

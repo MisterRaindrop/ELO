@@ -44,6 +44,73 @@ fn new_run(engine: &AutopilotEngine, goal: &str) -> String {
         .to_owned()
 }
 
+#[test]
+fn mobile_summary_counts_findings_filters_closed_items_and_projects_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(
+        dir.path(),
+        Arc::new(TestShell::default()),
+        Arc::new(StubDriver),
+        Language::En,
+    );
+    project(&engine, dir.path());
+    let active = new_run(&engine, "Active");
+    let ready = new_run(&engine, "Review");
+    let empty = new_run(&engine, "No findings");
+    let closed = new_run(&engine, "Done");
+    let store = engine.store();
+    for id in [&ready, &empty] {
+        store
+            .update(
+                Entity::Run,
+                id,
+                json!({"state":"inbox_ready","summary":"Ready","unread":true}),
+            )
+            .unwrap();
+    }
+    store
+        .update(Entity::Run, &closed, json!({"state":"silent_done"}))
+        .unwrap();
+    for id in [&ready, &ready, &closed] {
+        store
+            .create(
+                Entity::Finding,
+                json!({"runId":id,"severity":"high","title":"Issue","evidence":"private"}),
+            )
+            .unwrap();
+    }
+    for status in ["open", "approved"] {
+        store.create(Entity::Approval, json!({"runId":active,"title":"Approval","detail":"Check","risk":"low","status":status})).unwrap();
+    }
+    for status in ["open", "answered"] {
+        store
+            .create(
+                Entity::Decision,
+                json!({"runId":closed,"title":"Decision","question":"Check","status":status}),
+            )
+            .unwrap();
+    }
+    let summary = store.summary().unwrap();
+    assert_eq!(summary["activeRuns"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["activeRuns"][0]["id"], active);
+    assert!(summary["activeRuns"][0].get("goal").is_none());
+    let inbox = summary["inboxRuns"].as_array().unwrap();
+    assert_eq!(inbox.len(), 2);
+    for record in inbox {
+        assert_eq!(
+            record["findingsCount"],
+            if record["id"] == ready { 2 } else { 0 }
+        );
+        assert_eq!(record["unread"], true);
+        assert_eq!(record["projectName"], "Project");
+    }
+    for key in ["openDecisions", "openApprovals"] {
+        assert_eq!(summary[key].as_array().unwrap().len(), 1);
+        assert_eq!(summary[key][0]["projectName"], "Project");
+        assert!(summary[key][0]["runTitle"].is_string());
+    }
+}
+
 #[tokio::test]
 async fn browser_uses_one_reverse_rpc_for_each_action_and_drops_pending_requests() {
     let shell = Arc::new(TestShell::default());

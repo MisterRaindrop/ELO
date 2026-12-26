@@ -10,7 +10,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{RelayError, socket::Socket};
-use crate::relay::mux::{MAX_STREAMS, MuxEvent, MuxFrame, Role, StreamMux};
+use crate::relay::mux::{MAX_STREAMS, MuxEvent, Role, StreamMux};
 use crate::relay::noise::NoiseTransport;
 
 #[derive(Default)]
@@ -71,14 +71,14 @@ impl AsyncRead for MuxIo {
             Some(signal) if !signal.reset => signal.remote_fin,
             _ => return Poll::Ready(Err(broken())),
         };
-        if let Ok(data) = state.mux.take(self.id, buffer.remaining())
-            && !data.is_empty()
+        if let Ok(count) = state.mux.read_into(self.id, buffer.initialize_unfilled())
+            && count > 0
         {
             state
                 .mux
-                .acknowledge(self.id, data.len())
+                .acknowledge(self.id, count)
                 .map_err(|_| broken())?;
-            buffer.put_slice(&data);
+            buffer.advance(count);
             self.shared.work.notify_one();
             return Poll::Ready(Ok(()));
         }
@@ -170,7 +170,7 @@ pub struct RelaySession {
 
 impl RelaySession {
     pub(crate) fn start(socket: Socket, noise: NoiseTransport, role: Role) -> Self {
-        let (bridge, MuxListener(receive)) = MuxBridge::new(role);
+        let (bridge, MuxListener(receive)) = MuxBridge::negotiated(role, noise.wide_mux());
         let shared = bridge.shared.clone();
         let driver = tokio::spawn(async move { drive(socket, noise, bridge).await });
         Self {
@@ -247,9 +247,12 @@ pub(in crate::relay) struct MuxBridge {
 
 impl MuxBridge {
     pub(in crate::relay) fn new(role: Role) -> (Self, MuxListener) {
+        Self::negotiated(role, false)
+    }
+    fn negotiated(role: Role, wide: bool) -> (Self, MuxListener) {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                mux: StreamMux::new(role),
+                mux: StreamMux::negotiated(role, wide),
                 streams: HashMap::new(),
                 closed: false,
             }),
@@ -269,24 +272,28 @@ impl MuxBridge {
         self.shared.work.notified().await;
     }
 
-    pub(in crate::relay) fn next_frame(&self) -> Result<Option<MuxFrame>, RelayError> {
+    pub(in crate::relay) fn encode_next(
+        &self,
+        wire: &mut Vec<u8>,
+        prefix: usize,
+    ) -> Result<bool, RelayError> {
         let mut state = self.shared.state.lock().unwrap();
         if state.closed {
             return Err(RelayError::Closed);
         }
-        let frame = state.mux.next_frame();
-        if let Some(frame) = &frame
-            && let Some(signal) = state.streams.get_mut(&frame.stream_id)
-        {
+        let Some(id) = state.mux.encode_next(wire, prefix) else {
+            return Ok(false);
+        };
+        if let Some(signal) = state.streams.get_mut(&id) {
             wake(&mut signal.write);
         }
-        Ok(frame)
+        Ok(true)
     }
 
-    pub(in crate::relay) fn receive(&self, frame: MuxFrame) -> Result<(), RelayError> {
+    pub(in crate::relay) fn receive(&self, wire: &[u8]) -> Result<(), RelayError> {
         let opened = {
             let mut state = self.shared.state.lock().unwrap();
-            match state.mux.receive(frame)? {
+            match state.mux.receive_wire(wire)? {
                 Some(MuxEvent::Opened(id)) => {
                     state.streams.insert(id, StreamWake::default());
                     Some(id)
@@ -342,15 +349,17 @@ async fn drive(
 ) -> Result<(), RelayError> {
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
     let mut last_receive = tokio::time::Instant::now();
+    let mut plain = Vec::new();
     loop {
-        let outgoing = bridge.next_frame()?;
-        if let Some(frame) = outgoing {
-            let packet = noise.seal(&frame.encode()?)?;
+        let mut burst = 0;
+        while burst < 4 && bridge.encode_next(&mut plain, 0)? {
+            let packet = noise.seal(&plain)?;
             socket.send(Message::Binary(packet.into())).await?;
-            continue;
+            burst += 1;
         }
         tokio::select! {
             _ = bridge.notified() => {},
+            _ = tokio::task::yield_now(), if burst == 4 => {},
             _ = heartbeat.tick() => {
                 if last_receive.elapsed() >= std::time::Duration::from_secs(40) { return Err(RelayError::Timeout); }
                 bridge.shared.state.lock().unwrap().mux.ping(0)?;
@@ -361,8 +370,8 @@ async fn drive(
                     Message::Ping(payload) => socket.send(Message::Pong(payload)).await?,
                     Message::Pong(_) => {},
                     Message::Binary(bytes) => {
-                        let frame = MuxFrame::decode(&noise.open(&bytes)?)?;
-                        bridge.receive(frame)?;
+                        noise.open_into(&bytes, &mut plain)?;
+                        bridge.receive(&plain)?;
                     }
                     Message::Close(_) => return Ok(()),
                     _ => return Err(RelayError::Invalid),
@@ -375,6 +384,7 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::mux::MuxFrame;
     use crate::relay::noise::{self, Initiator, RelayKind};
     use axum::Router;
     use axum::extract::ws::{Message as ServerMessage, WebSocketUpgrade};

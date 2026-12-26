@@ -505,7 +505,23 @@ async fn idle_bridge_sends_encrypted_keepalive() {
     let packet = tunnel::binary(&mut peer).await.unwrap();
     assert_eq!(client.open(&packet).unwrap(), Frame::Keepalive);
     assert_eq!(start.elapsed(), Duration::from_secs(20));
-    task.abort();
+    // binary() services WebSocket pings like a relay, without sending
+    // application data or encrypted keepalive acknowledgements.
+    for _ in 0..4 {
+        let packet = tunnel::binary(&mut peer).await.unwrap();
+        assert_eq!(client.open(&packet).unwrap(), Frame::Keepalive);
+    }
+    assert_eq!(start.elapsed(), Duration::from_secs(100));
+    assert!(!task.is_finished());
+    // Stop servicing pings. The last Pong was at 75 or 100s, depending
+    // on whether the heartbeat or encrypted keepalive was polled first.
+    assert!(
+        task.await
+            .unwrap()
+            .unwrap_err()
+            .is::<tokio::time::error::Elapsed>()
+    );
+    assert!((140..=165).contains(&start.elapsed().as_secs()));
 }
 
 #[tokio::test(start_paused = true)]

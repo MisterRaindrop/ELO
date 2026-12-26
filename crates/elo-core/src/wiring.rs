@@ -184,13 +184,19 @@ pub(crate) async fn build(
             ..Default::default()
         })
         .collect();
-    let knowledge = KnowledgeModule::open(knowledge, Some(runner.clone()), Some(shell.clone()))
-        .map_err(|error| match error {
-            elo_knowledge::Error::Io(error) => crate::io_error(error),
-            elo_knowledge::Error::Database(error) => CoreDbError::from(error).into(),
-            elo_knowledge::Error::Core(error) => error,
-            error => CoreError::internal(error.to_string()),
-        })?;
+    let knowledge_runner = runner.clone();
+    let knowledge_shell = shell.clone();
+    let knowledge = tokio::task::spawn_blocking(move || {
+        KnowledgeModule::open(knowledge, Some(knowledge_runner), Some(knowledge_shell))
+    })
+    .await
+    .map_err(|_| CoreError::internal("Knowledge storage initialization failed"))?
+    .map_err(|error| match error {
+        elo_knowledge::Error::Io(error) => crate::io_error(error),
+        elo_knowledge::Error::Database(error) => CoreDbError::from(error).into(),
+        elo_knowledge::Error::Core(error) => error,
+        error => CoreError::internal(error.to_string()),
+    })?;
     mounts.mount(knowledge, routes::knowledge())?;
 
     let worktrees = Arc::new(WorktreesModule(
@@ -254,7 +260,8 @@ pub(crate) async fn build(
     let terminals = CoreTerminals::new(instance_id);
     mounts.desktop(CoreTerminalModule::new(terminals.clone()), routes::TERMINAL)?;
 
-    let agents = Arc::new(AgentsModule::new());
+    let ai_pool = http.clone();
+    let agents = Arc::new(AgentsModule::with_ai_client(move || ai_pool.ai_client()));
     let command_runner: Arc<dyn elo_protocol::traits::RemoteCommandRunnerApi> = runner.clone();
     #[cfg(test)]
     let command_runner = config.agent_command_runner.unwrap_or(command_runner);
@@ -321,6 +328,8 @@ pub(crate) async fn build(
         },
         mobile_auth.clone(),
         Arc::new(CoreMobileWorkspace {
+            hosts_path: profile.join("hosts.json"),
+            reads: Default::default(),
             hosts,
             bots: bots.clone(),
             bot_store: bot_store.clone(),
@@ -365,14 +374,18 @@ pub(crate) async fn build(
         )?;
     }
 
-    let audit = Arc::new(AuditStore::open(&core_db_path)?);
-    let service = Arc::new(VoiceService::new(
-        profile,
-        audit.clone(),
-        config
-            .voice_dispatcher
-            .unwrap_or_else(|| Arc::new(CoreDiscussionDispatcher::new(agent_runner, home))),
-    )?);
+    let dispatcher = config
+        .voice_dispatcher
+        .unwrap_or_else(|| Arc::new(CoreDiscussionDispatcher::new(agent_runner, home)));
+    let voice_dir = profile.to_path_buf();
+    let voice_db = core_db_path.clone();
+    let (audit, service) = tokio::task::spawn_blocking(move || {
+        let audit = Arc::new(AuditStore::open(&voice_db)?);
+        let service = Arc::new(VoiceService::new(voice_dir, audit.clone(), dispatcher)?);
+        Ok::<_, CoreError>((audit, service))
+    })
+    .await
+    .map_err(|_| CoreError::internal("Voice database initialization failed"))??;
     let actions = Arc::new(match config.voice_actions {
         Some(port) => ActionBroker::new(audit.clone(), port),
         None => ActionBroker::new(

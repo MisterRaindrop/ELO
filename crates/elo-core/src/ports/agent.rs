@@ -42,6 +42,14 @@ impl CoreAgentRunner {
     }
 
     pub(super) async fn codex(&self, turn: CodexTurn<'_>) -> CoreResult<AgentReply> {
+        self.codex_stream(turn, None).await
+    }
+
+    pub(super) async fn codex_stream(
+        &self,
+        turn: CodexTurn<'_>,
+        on_message: Option<&mut (dyn FnMut(&str) + Send)>,
+    ) -> CoreResult<AgentReply> {
         let previous = turn.previous_session.filter(|id| valid_session_id(id));
         let thread = self.agents.harness().create_thread(
             ThreadBackend::Codex,
@@ -98,7 +106,7 @@ impl CoreAgentRunner {
         let result = tokio::select! {
             biased;
             () = run.cancelled() => Err(cancelled()),
-            reply = self.run_codex(command) => reply,
+            reply = self.run_codex(command, on_message) => reply,
         };
         let run = active.0.take().expect("active turn");
         if let Ok(reply) = &result {
@@ -108,36 +116,26 @@ impl CoreAgentRunner {
         result
     }
 
-    async fn run_codex(&self, request: CommandRequest) -> CoreResult<AgentReply> {
-        let output = self.runner.exec_command(request).await?;
+    async fn run_codex(
+        &self,
+        request: CommandRequest,
+        on_message: Option<&mut (dyn FnMut(&str) + Send)>,
+    ) -> CoreResult<AgentReply> {
+        let mut events = CodexEvents {
+            voice: on_message.is_some(),
+            ..Default::default()
+        };
+        let mut discard = |_: &str| {};
+        let on_message = on_message.unwrap_or(&mut discard);
+        let output = self
+            .runner
+            .exec_command_stream(request, &mut |chunk| events.consume(chunk, on_message))
+            .await?;
         if output.timed_out {
             return Err(CoreError::new(ErrorCode::Timeout, "Codex turn timed out"));
         }
-        let mut session_id = None;
-        let mut messages = Vec::new();
-        let mut completed = false;
-        for event in output.stdout.split(|byte| *byte == b'\n') {
-            let Ok(event) = serde_json::from_slice::<Value>(event) else {
-                continue;
-            };
-            match event["type"].as_str() {
-                Some("thread.started") => {
-                    session_id = event["thread_id"]
-                        .as_str()
-                        .filter(|id| valid_session_id(id))
-                        .map(str::to_owned);
-                }
-                Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                    if let Some(text) = event["item"]["text"]
-                        .as_str()
-                        .filter(|text| !text.trim().is_empty())
-                    {
-                        messages.push(text.to_owned());
-                    }
-                }
-                Some("turn.completed") => completed = true,
-                _ => {}
-            }
+        if !events.line.is_empty() {
+            events.consume(b"\n", on_message);
         }
         if output.exit_code != Some(0) {
             return Err(CoreError::new(
@@ -145,16 +143,67 @@ impl CoreAgentRunner {
                 "Codex turn failed. Check the CLI installation and sign-in on the execution host.",
             ));
         }
-        if !completed || messages.is_empty() {
+        if !events.completed || events.messages.is_empty() {
             return Err(CoreError::new(
                 ErrorCode::ProtocolError,
                 "Codex exited without a completed reply",
             ));
         }
         Ok(AgentReply {
-            text: messages.join("\n\n"),
-            session_id,
+            text: events.messages.join("\n\n"),
+            session_id: events.session_id,
         })
+    }
+}
+
+#[derive(Default)]
+struct CodexEvents {
+    voice: bool,
+    line: Vec<u8>,
+    messages: Vec<String>,
+    session_id: Option<String>,
+    completed: bool,
+}
+
+impl CodexEvents {
+    fn consume(&mut self, chunk: &[u8], on_message: &mut dyn FnMut(&str)) {
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            self.line.extend_from_slice(part);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let event = serde_json::from_slice::<Value>(&self.line);
+            self.line.clear();
+            let Ok(mut event) = event else {
+                continue;
+            };
+            match event["type"].as_str() {
+                Some("thread.started") => {
+                    self.session_id = event["thread_id"]
+                        .as_str()
+                        .filter(|id| valid_session_id(id))
+                        .map(str::to_owned);
+                }
+                Some("item.updated" | "item.completed")
+                    if event["item"]["type"] == "agent_message" =>
+                {
+                    let complete = event["type"] == "item.completed";
+                    let commentary = event["item"]["phase"] == "commentary";
+                    if let Value::String(text) = event["item"]["text"].take()
+                        && !text.trim().is_empty()
+                    {
+                        if !commentary {
+                            on_message(&text);
+                        }
+                        if complete && (!commentary || !self.voice) {
+                            self.messages.push(text);
+                        }
+                    }
+                }
+                Some("turn.completed") => self.completed = true,
+                _ => {}
+            }
+        }
     }
 }
 
@@ -411,5 +460,30 @@ impl AutopilotDriver for CoreAutopilotDriver {
             )
             .await
         })
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_answer_precedes_turn_completion_and_filters_tool_output() {
+        let mut events = CodexEvents {
+            voice: true,
+            ..Default::default()
+        };
+        let mut messages = Vec::new();
+        for event in [
+            json!({"type":"item.completed","item":{"type":"command_execution","text":"tool"}}),
+            json!({"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"<spoken_reply>draft</spoken_reply>"}}),
+            json!({"type":"item.updated","item":{"type":"agent_message","text":"这里是第一句。"}}),
+        ] {
+            for chunk in format!("{event}\n").as_bytes().chunks(2) {
+                events.consume(chunk, &mut |s| messages.push(s.to_owned()));
+            }
+        }
+        assert_eq!(messages, ["这里是第一句。"]);
+        assert!(events.messages.is_empty() && !events.completed);
     }
 }

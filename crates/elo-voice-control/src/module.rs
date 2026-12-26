@@ -135,6 +135,26 @@ impl VoiceControlModule {
             .ok_or_else(|| CoreError::not_found("Gemini Live session not found"))
     }
 
+    async fn discussion(&self, id: &str) -> CoreResult<crate::service::VoiceDiscussion> {
+        let owner = self.principal.actor.session_id.clone();
+        let id = id.to_owned();
+        self.service
+            .database(move |svc| svc.discussion(&owner, &id))
+            .await
+    }
+
+    async fn begin_call(&self, discussion: &str, id: &str) -> CoreResult<RunLease> {
+        let owner = self.principal.actor.session_id.clone();
+        let (discussion, id) = (discussion.to_owned(), id.to_owned());
+        self.service
+            .database(move |svc| svc.begin_call(&owner, &discussion, &id))
+            .await
+    }
+
+    async fn settings(&self) -> CoreResult<crate::service::VoiceFeatureSettings> {
+        self.service.database(VoiceService::settings).await
+    }
+
     async fn dispatch(&self, request: RpcRequest) -> CoreResult<Value> {
         if self.state().closed {
             return Err(CoreError::new(
@@ -147,8 +167,8 @@ impl VoiceControlModule {
         match request.method.as_str() {
             "voice.token.create" => {
                 let input: LocalLiveKitTokenRequest = decode(params)?;
-                self.service.discussion(owner, input.discussion_id.trim())?;
-                let settings = self.service.settings()?;
+                self.discussion(input.discussion_id.trim()).await?;
+                let settings = self.settings().await?;
                 if !settings.realtime_voice_enabled || !settings.local_voice_enabled {
                     return Err(CoreError::forbidden("Local realtime voice is disabled"));
                 }
@@ -164,12 +184,14 @@ impl VoiceControlModule {
                 options.language = Some(settings.language);
                 encode(create_local_livekit_token(&input, &connection, &options)?)
             }
-            "voice.settings.get" => encode(self.service.settings()?),
+            "voice.settings.get" => encode(self.settings().await?),
             "voice.settings.set" => {
                 self.manage()?;
+                let patch = decode::<VoiceSettingsPatch>(params)?;
                 encode(
                     self.service
-                        .update_settings(decode::<VoiceSettingsPatch>(params)?)?,
+                        .database(move |svc| svc.update_settings(patch))
+                        .await?,
                 )
             }
             "voice.settings.migrateLegacyToggle" => {
@@ -178,9 +200,11 @@ impl VoiceControlModule {
                 struct Input {
                     enabled: bool,
                 }
+                let enabled = decode::<Input>(params)?.enabled;
                 encode(
                     self.service
-                        .migrate_legacy_toggle(decode::<Input>(params)?.enabled)?,
+                        .database(move |svc| svc.migrate_legacy_toggle(enabled))
+                        .await?,
                 )
             }
             "voice.discussion.create" => {
@@ -200,15 +224,26 @@ impl VoiceControlModule {
                         "Voice discussion project is outside the authorized scope",
                     ));
                 }
+                let owner = owner.clone();
                 encode(
                     self.service
-                        .create_discussion(owner, &input.title, input.project_id)?,
+                        .database(move |svc| {
+                            svc.create_discussion(&owner, &input.title, input.project_id)
+                        })
+                        .await?,
                 )
             }
-            "voice.discussion.list" => encode(self.service.list_discussions(owner)?),
+            "voice.discussion.list" => {
+                let owner = owner.clone();
+                encode(
+                    self.service
+                        .database(move |svc| svc.list_discussions(&owner))
+                        .await?,
+                )
+            }
             "voice.discussion.get" => {
                 let input = decode::<DiscussionId>(params)?;
-                encode(self.service.discussion(owner, &input.discussion_id)?)
+                encode(self.discussion(&input.discussion_id).await?)
             }
             "voice.discussion.enqueue" | "voice.discussion.run" => {
                 #[derive(Deserialize)]
@@ -219,7 +254,7 @@ impl VoiceControlModule {
                     text: String,
                 }
                 let input = decode::<Input>(params)?;
-                self.service.discussion(owner, &input.discussion_id)?;
+                self.discussion(&input.discussion_id).await?;
                 let kind = if self.principal.actor.source == ActorSource::Mobile {
                     RunKind::Mobile
                 } else if request.method == "voice.discussion.run" {
@@ -231,7 +266,7 @@ impl VoiceControlModule {
                     id: input.run_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
                     discussion_id: input.discussion_id,
                     kind,
-                    language: self.service.settings()?.language,
+                    language: self.settings().await?.language,
                     text: input.text,
                 })?;
                 let id = run.id.clone();
@@ -244,13 +279,24 @@ impl VoiceControlModule {
             }
             "voice.discussion.runStatus" => {
                 let input = decode::<RunInput>(params)?;
-                self.service.discussion(owner, &input.discussion_id)?;
+                self.discussion(&input.discussion_id).await?;
                 let run = self
                     .service
                     .queue()
                     .get(&input.run_id)
                     .filter(|run| run.discussion_id == input.discussion_id)
                     .ok_or_else(|| CoreError::not_found("Voice discussion run not found"))?;
+                if let Some(from) = input.speech_from {
+                    let page = run
+                        .speech_from(from, Duration::from_millis(input.wait_ms))
+                        .await;
+                    let status = if page.finished {
+                        run.clone().wait().await
+                    } else {
+                        run.status()
+                    };
+                    return Ok(json!({"runId": run.id, "speech": page, "outcome": status}));
+                }
                 encode(run.status())
             }
             "voice.discussion.cancel" => {
@@ -261,7 +307,7 @@ impl VoiceControlModule {
                     run_id: Option<String>,
                 }
                 let input = decode::<Input>(params)?;
-                self.service.discussion(owner, &input.discussion_id)?;
+                self.discussion(&input.discussion_id).await?;
                 let queue = self.service.queue();
                 let cancelled = match input.run_id {
                     Some(id) => queue.cancel_run(&input.discussion_id, &id),
@@ -278,11 +324,13 @@ impl VoiceControlModule {
             }
             "voice.discussion.isCallActive" => {
                 let input = decode::<DiscussionId>(params)?;
-                self.service.discussion(owner, &input.discussion_id)?;
+                self.discussion(&input.discussion_id).await?;
                 Ok(json!({"active": self.service.is_call_active(&input.discussion_id)}))
             }
             "voice.discussion.startCall" => {
                 let input = decode::<DiscussionId>(params)?;
+                let id = Uuid::new_v4().to_string();
+                let lease = self.begin_call(&input.discussion_id, &id).await?;
                 let mut state = self.state();
                 if state.closed {
                     return Err(CoreError::new(
@@ -290,8 +338,6 @@ impl VoiceControlModule {
                         "Voice control is closed",
                     ));
                 }
-                let id = Uuid::new_v4().to_string();
-                let lease = self.service.begin_call(owner, &input.discussion_id, &id)?;
                 state.calls.insert(id.clone(), (input.discussion_id, lease));
                 Ok(json!({"callId": id}))
             }
@@ -305,8 +351,7 @@ impl VoiceControlModule {
                 Ok(json!({"ended": self.state().calls.remove(&id).is_some()}))
             }
             "voice.action.propose" => {
-                if !self.principal.proposes_actions
-                    || !self.service.settings()?.write_actions_enabled
+                if !self.principal.proposes_actions || !self.settings().await?.write_actions_enabled
                 {
                     return Err(CoreError::forbidden("Voice action proposals are disabled"));
                 }
@@ -320,9 +365,16 @@ impl VoiceControlModule {
                         .await?,
                 )
             }
-            "voice.action.listProposals" => encode(self.actions.list_proposals(owner)?),
+            "voice.action.listProposals" => {
+                let owner = owner.clone();
+                encode(
+                    self.actions
+                        .read(move |actions| actions.list_proposals(&owner))
+                        .await?,
+                )
+            }
             "voice.action.approve" => {
-                if !self.service.settings()?.write_actions_enabled {
+                if !self.settings().await?.write_actions_enabled {
                     return Err(CoreError::forbidden("Voice action approvals are disabled"));
                 }
                 encode(
@@ -345,9 +397,12 @@ impl VoiceControlModule {
                 struct Input {
                     idempotency_key: String,
                 }
+                let key = decode::<Input>(params)?.idempotency_key;
+                let owner = owner.clone();
                 encode(
                     self.actions
-                        .get_receipt(owner, &decode::<Input>(params)?.idempotency_key)?,
+                        .read(move |actions| actions.get_receipt(&owner, &key))
+                        .await?,
                 )
             }
             "voice.context.query" => {
@@ -358,7 +413,7 @@ impl VoiceControlModule {
                     request: ContextRequest,
                 }
                 let input = decode::<Input>(params)?;
-                let discussion = self.service.discussion(owner, &input.discussion_id)?;
+                let discussion = self.discussion(&input.discussion_id).await?;
                 let principal = ContextPrincipal {
                     session_id: owner.clone(),
                     provider_id: self.principal.provider_id.clone(),
@@ -368,8 +423,8 @@ impl VoiceControlModule {
                         .filter(|id| self.principal.project_id.as_ref() == Some(id)),
                 };
                 let broader = self
-                    .service
-                    .settings()?
+                    .settings()
+                    .await?
                     .can_read_across_sessions(&principal.provider_id);
                 encode(
                     self.context
@@ -379,7 +434,7 @@ impl VoiceControlModule {
             }
             "voice.gemini.start" => {
                 let input = decode::<DiscussionId>(params)?;
-                let settings = self.service.settings()?;
+                let settings = self.settings().await?;
                 if !settings.can_use_gemini_live() {
                     return Err(CoreError::forbidden("Gemini Live is disabled"));
                 }
@@ -387,6 +442,8 @@ impl VoiceControlModule {
                     CoreError::new(ErrorCode::Unavailable, "Gemini Live is not configured")
                 })?;
                 config.language = settings.language;
+                let id = Uuid::new_v4().to_string();
+                let lease = self.begin_call(&input.discussion_id, &id).await?;
                 let mut state = self.state();
                 if state.closed {
                     return Err(CoreError::new(
@@ -402,8 +459,6 @@ impl VoiceControlModule {
                 if state.gemini.len() >= 32 {
                     return Err(crate::conflict("Too many Gemini Live sessions"));
                 }
-                let id = Uuid::new_v4().to_string();
-                let lease = self.service.begin_call(owner, &input.discussion_id, &id)?;
                 let client = Arc::new(GeminiLiveClient::start_for_call(config, lease)?);
                 state.gemini.insert(
                     id.clone(),
@@ -526,7 +581,7 @@ impl VoiceControlModule {
             }
             "voice.runtime.start" => {
                 self.manage()?;
-                if !self.service.settings()?.local_voice_enabled {
+                if !self.settings().await?.local_voice_enabled {
                     return Err(CoreError::forbidden("Local voice is disabled"));
                 }
                 encode(
@@ -586,6 +641,9 @@ struct DiscussionId {
 struct RunInput {
     discussion_id: String,
     run_id: String,
+    speech_from: Option<u64>,
+    #[serde(default)]
+    wait_ms: u64,
 }
 
 #[derive(Deserialize)]

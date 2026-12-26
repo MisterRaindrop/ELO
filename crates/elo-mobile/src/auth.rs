@@ -296,7 +296,7 @@ impl AuthService {
         }
         let digest = token_hash(token);
         let mut matched = None;
-        for device in self.active_devices()? {
+        for device in self.active_devices()?.iter() {
             let valid_transport = match (relay_owner, device.identity_scope.as_deref()) {
                 (None, None) => true,
                 (None, Some(identity)) => self.relay_identity.as_deref() == Some(identity),
@@ -306,7 +306,7 @@ impl AuthService {
                 (Some(_), None) => false,
             };
             if bool::from(device.digest.ct_eq(&digest) & Choice::from(u8::from(valid_transport))) {
-                matched = Some(device);
+                matched = Some(device.clone());
             }
         }
         self.ensure_open()?;
@@ -315,13 +315,16 @@ impl AuthService {
 
     pub fn is_active(&self, device: &Device) -> bool {
         self.active_devices().is_ok_and(|devices| {
-            devices.into_iter().any(|candidate| {
-                candidate.id == device.id && bool::from(candidate.digest.ct_eq(&device.digest))
+            devices.iter().any(|candidate| {
+                candidate.id == device.id
+                    && candidate.scope == device.scope
+                    && candidate.identity_scope == device.identity_scope
+                    && bool::from(candidate.digest.ct_eq(&device.digest))
             })
         })
     }
 
-    pub(crate) fn active_devices(&self) -> Result<Vec<Device>, AuthError> {
+    pub(crate) fn active_devices(&self) -> Result<Arc<[Device]>, AuthError> {
         self.ensure_open()?;
         self.store
             .active(self.now())

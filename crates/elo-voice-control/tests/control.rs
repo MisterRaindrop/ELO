@@ -25,6 +25,7 @@ use elo_voice_control::{
         SpeakerControl, SpeakerProfileStore, VoiceService, parse_spoken_reply,
         spoken_reply_instructions,
     },
+    speech::SpeechStream,
     supervisor::SidecarSupervisor,
 };
 use serde_json::{Value, json};
@@ -688,7 +689,22 @@ async fn core_module_dispatches_voice_routes_with_a_trusted_principal() {
         json!({"discussionId": id, "text": "<spoken_reply>Bonjour</spoken_reply>Un résultat."}),
     )
     .await;
-    assert_eq!(run.result.unwrap()["outcome"]["reply"]["speech"], "Bonjour");
+    let result = run.result.unwrap();
+    assert_eq!(result["outcome"]["reply"]["speech"], "Bonjour");
+    let page = rpc(
+        &module,
+        "voice.discussion.runStatus",
+        json!({"discussionId": id, "runId": result["runId"], "speechFrom": 0, "waitMs": 100}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(
+        page["speech"]["segments"],
+        json!([{"sequence": 0, "speech":"Bonjour"}])
+    );
+    assert_eq!(page["speech"]["finished"], true);
+    assert_eq!(page["outcome"], result["outcome"]);
     let p = rpc(
         &module,
         "voice.action.propose",
@@ -834,4 +850,69 @@ fn imports_flat_legacy_voice_settings_and_persists_updates() {
     )
     .unwrap();
     assert!(service.settings().unwrap().can_use_gemini_live());
+}
+
+#[tokio::test]
+async fn a_subscriber_can_speak_before_the_answer_finishes() {
+    struct Streaming(Notify);
+
+    #[async_trait]
+    impl DiscussionDispatcher for Streaming {
+        async fn dispatch(&self, _: DiscussionJob, _: Cancellation) -> CoreResult<DiscussionReply> {
+            unreachable!()
+        }
+        async fn dispatch_stream(
+            &self,
+            _: DiscussionJob,
+            _: Cancellation,
+            stream: SpeechStream,
+        ) -> CoreResult<DiscussionReply> {
+            stream.push("先告诉你第一个结果，这次测试已经通过。");
+            self.0.notified().await;
+            stream.push("后续说明");
+            Ok(DiscussionReply {
+                text: "完整回答".into(),
+                speech: None,
+            })
+        }
+    }
+    let dispatcher = Arc::new(Streaming(Notify::new()));
+    let runner = DiscussionQueueRunner::new(Arc::new(RunRegistry::default()), dispatcher.clone());
+    let run = runner.enqueue(job("stream", "discussion")).unwrap();
+    let first = run.speech_from(0, Duration::from_secs(2)).await;
+    assert_eq!(
+        first.segments[0].speech,
+        "先告诉你第一个结果，这次测试已经通过。"
+    );
+    assert!(matches!(run.status(), RunStatus::Running));
+    assert!(!first.gap && !first.finished);
+    dispatcher.0.notify_one();
+    let last = run
+        .speech_from(first.next_sequence, Duration::from_secs(2))
+        .await;
+    assert_eq!(last.segments[0].speech, "后续说明");
+    assert!(last.finished);
+    assert!(matches!(run.wait().await, RunStatus::Completed { .. }));
+    runner.shutdown().await;
+}
+
+#[test]
+fn live_call_keeps_admission_when_background_work_is_saturated() {
+    let registry = Arc::new(RunRegistry::default());
+    let _runs: Vec<_> = (0..15)
+        .map(|i| {
+            registry
+                .try_register(&format!("d{i}"), &format!("r{i}"), RunKind::Queue)
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        registry
+            .try_register("extra", "extra", RunKind::Queue)
+            .is_err()
+    );
+    let _live = registry
+        .try_register("call", "call", RunKind::Live)
+        .unwrap();
+    assert_eq!(registry.active_count(), 16);
 }

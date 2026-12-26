@@ -52,6 +52,38 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string }> = [
   { id: "settings", label: "Settings" },
 ];
 
+const Domain = {
+  Inbox: 1, Approvals: 2, Secrets: 4, Sessions: 8,
+  Hosts: 16, Worktrees: 32, Usage: 64, Info: 128,
+} as const;
+const urgent = Domain.Approvals | Domain.Secrets;
+const primary = Domain.Inbox | Domain.Sessions | urgent;
+const sessionDetails = Domain.Hosts | Domain.Worktrees | Domain.Usage;
+
+function visibleDomains(tab: NavTab) {
+  if (tab === "sessions") return primary | sessionDetails;
+  if (tab === "settings") return primary | Domain.Info;
+  return primary;
+}
+
+function changedDomains(type: string) {
+  switch (type) {
+    case "hello":
+    case "ping": return 0;
+    case "daily-chat": return Domain.Inbox;
+    case "bot": return Domain.Inbox | urgent;
+    case "inbox": return Domain.Inbox;
+    case "approvals": return Domain.Approvals;
+    case "secret-requests": return Domain.Secrets;
+    case "sessions": return Domain.Sessions;
+    case "hosts": return Domain.Hosts;
+    case "usage": return Domain.Usage;
+    case "worktrees": return Domain.Worktrees;
+    // Older servers only send a generic workspace invalidation.
+    default: return primary | Domain.Hosts;
+  }
+}
+
 function getDefaultOrigin(): string {
   if (typeof window !== "undefined" && /^https?:/.test(window.location.origin)) {
     return window.location.origin;
@@ -150,118 +182,128 @@ function RemoteOwnerApp() {
     setAuthNotice("Device authorization expired or was revoked. Pair again to continue.");
   }, []);
 
-  const syncAll = useCallback(async () => {
-    if (!client) return;
-    setSyncing(true);
-    try {
-      const results = await Promise.allSettled([
-        client.getServerInfo(),
-        client.getHosts(),
-        client.getSessions(),
-        client.getWorktrees(),
-        client.getInbox(),
-        client.getApprovals(),
-        client.getSecretRequests(),
-        client.getUsage(),
-      ]);
+  const refresh = useRef<((mask: number, invalidate?: number) => void) | null>(null);
+  const visible = useRef(primary);
+  const syncAll = useCallback(() => refresh.current?.(visible.current), []);
 
-      for (const res of results) {
-        if (res.status === "rejected" && res.reason instanceof EloApiError && res.reason.status === 401) {
-          handleUnauthorized();
-          return;
-        }
-      }
-
-      const [infoRes, hostsRes, sessionsRes, worktreesRes, inboxRes, approvalsRes, secretsRes, usageRes] =
-        results;
-
-      if (infoRes.status === "fulfilled") {
-        setServerInfo(infoRes.value.result);
-      }
-      if (hostsRes.status === "fulfilled" && Array.isArray(hostsRes.value.result)) {
-        setHosts(hostsRes.value.result);
-      }
-      if (sessionsRes.status === "fulfilled" && Array.isArray(sessionsRes.value.result)) {
-        setSessions(sessionsRes.value.result);
-      }
-      if (worktreesRes.status === "fulfilled" && Array.isArray(worktreesRes.value.result)) {
-        setWorktrees(worktreesRes.value.result);
-      }
-      if (inboxRes.status === "fulfilled" && inboxRes.value.result) {
-        setInboxItems(inboxRes.value.result.items ?? []);
-        setInboxBadge(inboxRes.value.result.badgeCount ?? 0);
-      }
-      if (approvalsRes.status === "fulfilled" && Array.isArray(approvalsRes.value.result)) {
-        setApprovals(approvalsRes.value.result);
-      }
-      if (secretsRes.status === "fulfilled" && Array.isArray(secretsRes.value.result)) {
-        setSecretRequests(secretsRes.value.result);
-      }
-      if (usageRes.status === "fulfilled" && usageRes.value.result) {
-        setUsage(usageRes.value.result);
-      }
-    } finally {
-      setSyncing(false);
-    }
-  }, [client, handleUnauthorized]);
-
-  const pollUrgentQueues = useCallback(async () => {
-    if (!client) return;
-    if (typeof document !== "undefined" && document.hidden) return;
-    const [secretsRes, approvalsRes] = await Promise.allSettled([
-      client.getSecretRequests(),
-      client.getApprovals(),
-    ]);
-    for (const res of [secretsRes, approvalsRes]) {
-      if (res.status === "rejected" && res.reason instanceof EloApiError && res.reason.status === 401) {
-        handleUnauthorized();
-        return;
-      }
-    }
-    if (secretsRes.status === "fulfilled" && Array.isArray(secretsRes.value.result)) {
-      setSecretRequests(secretsRes.value.result);
-    }
-    if (approvalsRes.status === "fulfilled" && Array.isArray(approvalsRes.value.result)) {
-      setApprovals(approvalsRes.value.result);
-    }
-  }, [client, handleUnauthorized]);
-
-  // Initial sync + /v1/events NDJSON subscription + urgent queue poll
   useEffect(() => {
     if (!client) return;
-    void syncAll();
+    const lifetime = new AbortController();
+    const { signal } = lifetime;
+    let running = 0;
+    let dirty = 0;
+    let pendingEvents = 0;
+    let invalidated = 0;
+    let reconnecting = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
-    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleSync = () => {
-      if (refreshTimer !== null) return;
-      refreshTimer = setTimeout(() => {
-        refreshTimer = null;
-        void syncAll();
-      }, 200);
+    const unauthorized = () => {
+      if (signal.aborted) return;
+      lifetime.abort();
+      handleUnauthorized();
     };
 
-    const unsubscribe = client.subscribeEvents({
-      onStateChange: setStreamState,
-      onUnauthorized: handleUnauthorized,
-      onEvent: (event) => {
-        if (event.type !== "hello" && event.type !== "ping") {
-          scheduleSync();
+    // Results become visible individually. A slow request cannot start a
+    // second round, and repeated invalidations cost at most one follow-up.
+    const run = async () => {
+      if (running || !dirty || signal.aborted) return;
+      setSyncing(true);
+      while (dirty && !signal.aborted) {
+        // A tab may have closed while the previous round was in flight.
+        running = dirty & visible.current;
+        dirty = 0;
+        if (!running) break;
+        invalidated = 0;
+        const jobs: Promise<void>[] = [];
+        const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+        function load<T>(domain: number, get: () => Promise<{ result: T }>, apply: (value: T) => void) {
+          if (!(running & domain)) return;
+          jobs.push(get().then(({ result }) => {
+            if (!requestSignal.aborted && !(invalidated & domain) && result != null) apply(result);
+          }).catch((err) => {
+            if (err instanceof EloApiError && err.status === 401) unauthorized();
+          }));
         }
+        load(Domain.Inbox, () => client.getInbox(requestSignal), (inbox) => {
+          setInboxItems(inbox.items ?? []);
+          setInboxBadge(inbox.badgeCount ?? 0);
+        });
+        load(Domain.Approvals, () => client.getApprovals(requestSignal), setApprovals);
+        load(Domain.Secrets, () => client.getSecretRequests(requestSignal), setSecretRequests);
+        load(Domain.Sessions, () => client.getSessions(requestSignal), setSessions);
+        load(Domain.Hosts, () => client.getHosts(requestSignal), setHosts);
+        load(Domain.Worktrees, () => client.getWorktrees({}, requestSignal), setWorktrees);
+        load(Domain.Usage, () => client.getUsage({}, requestSignal), setUsage);
+        load(Domain.Info, () => client.getServerInfo(requestSignal), setServerInfo);
+        await Promise.all(jobs);
+        running = 0;
+      }
+      if (!signal.aborted) setSyncing(false);
+    };
+    const request = (mask: number, invalidate = 0) => {
+      // A local mutation outranks reads started before it completed.
+      invalidated |= invalidate;
+      dirty |= mask & visible.current;
+      void run();
+    };
+    refresh.current = request;
+    request(primary);
+    const unsubscribe = client.subscribeEvents({
+      onStateChange: (state) => {
+        if (signal.aborted) return;
+        setStreamState(state);
+        if (state === "reconnecting") reconnecting = true;
+        if (state === "live" && reconnecting) {
+          reconnecting = false;
+          request(primary | Domain.Hosts);
+        }
+      },
+      onUnauthorized: unauthorized,
+      onEvent: (event) => {
+        if (signal.aborted) return;
+        pendingEvents |= changedDomains(event.type) & visible.current;
+        if (!pendingEvents || timer !== undefined) return;
+        timer = setTimeout(() => {
+          timer = undefined;
+          request(pendingEvents);
+          pendingEvents = 0;
+        }, 200);
       },
     });
 
-    const urgentTimer = setInterval(() => {
-      void pollUrgentQueues();
-    }, 4000);
-
+    // Legacy event streams have no dedicated urgent-queue notifications.
+    const poll = () => {
+      if (!document.hidden) request(urgent & ~running);
+    };
+    const urgentTimer = setInterval(poll, 4000);
+    document.addEventListener("visibilitychange", poll);
     return () => {
+      refresh.current = null;
+      lifetime.abort();
       unsubscribe();
       clearInterval(urgentTimer);
-      if (refreshTimer !== null) {
-        clearTimeout(refreshTimer);
-      }
+      document.removeEventListener("visibilitychange", poll);
+      clearTimeout(timer);
+      setServerInfo(null);
+      setHosts([]);
+      setSessions([]);
+      setWorktrees([]);
+      setUsage(null);
+      setInboxItems([]);
+      setInboxBadge(0);
+      setSecretRequests([]);
+      setApprovals([]);
+      setInboxBusyKey(null);
+      setResolvingApprovalId(null);
+      setSelectedSessionId(null);
+      setCheckpointsOpen(false);
     };
-  }, [client, handleUnauthorized, pollUrgentQueues, syncAll]);
+  }, [client, handleUnauthorized]);
+
+  useEffect(() => {
+    visible.current = visibleDomains(activeTab);
+    refresh.current?.(visible.current & ~primary);
+  }, [activeTab, client]);
 
   const handlePaired = useCallback(
     (session: SavedSession) => {
@@ -310,22 +352,26 @@ function RemoteOwnerApp() {
   const handleInboxAction = useCallback(
     async (input: InboxActionInput) => {
       if (!client) return;
+      const current = refresh.current;
       const key = input.threadKey ?? input.action;
       setInboxBusyKey(key);
       try {
         const res = await client.inboxAction(input);
+        if (current !== refresh.current) return;
+        current?.(0, Domain.Inbox);
         if (res.result) {
           setInboxItems(res.result.items ?? []);
           setInboxBadge(res.result.badgeCount ?? 0);
         }
       } catch (err) {
+        if (current !== refresh.current) return;
         if (err instanceof EloApiError && err.status === 401) {
           handleUnauthorized();
           return;
         }
         notify(err instanceof Error ? err.message : "Inbox action failed");
       } finally {
-        setInboxBusyKey(null);
+        if (current === refresh.current) setInboxBusyKey(null);
       }
     },
     [client, handleUnauthorized, notify],
@@ -334,29 +380,35 @@ function RemoteOwnerApp() {
   const handleResolveApproval = useCallback(
     async (id: string, allowed: boolean) => {
       if (!client) return;
+      const current = refresh.current;
       setResolvingApprovalId(id);
       try {
         await client.resolveApproval(id, allowed);
+        if (current !== refresh.current) return;
         setApprovals((prev) => prev.filter((item) => item.id !== id));
         notify(allowed ? "Approval granted" : "Approval denied");
-        void syncAll();
+        current?.(Domain.Approvals | Domain.Inbox, Domain.Approvals);
       } catch (err) {
+        if (current !== refresh.current) return;
         if (err instanceof EloApiError && err.status === 401) {
           handleUnauthorized();
           return;
         }
         notify(err instanceof Error ? err.message : "Failed to resolve approval");
       } finally {
-        setResolvingApprovalId(null);
+        if (current === refresh.current) setResolvingApprovalId(null);
       }
     },
-    [client, handleUnauthorized, notify, syncAll],
+    [client, handleUnauthorized, notify],
   );
 
   const handleSubmitSecret = useCallback(
     async (id: string, value: string) => {
       if (!client) return;
+      const current = refresh.current;
       await client.submitSecret(id, value);
+      if (current !== refresh.current) return;
+      current?.(0, Domain.Secrets);
       setSecretRequests((prev) => prev.filter((req) => req.id !== id));
       notify("Secret delivered securely to ephemeral broker");
     },
@@ -366,7 +418,10 @@ function RemoteOwnerApp() {
   const handleDeclineSecret = useCallback(
     async (id: string, reason?: string) => {
       if (!client) return;
+      const current = refresh.current;
       await client.cancelSecret(id, reason);
+      if (current !== refresh.current) return;
+      current?.(0, Domain.Secrets);
       setSecretRequests((prev) => prev.filter((req) => req.id !== id));
       notify("Secret request declined");
     },

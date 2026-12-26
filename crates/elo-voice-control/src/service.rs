@@ -175,6 +175,14 @@ impl VoiceService {
         })
     }
 
+    pub(crate) async fn database<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> CoreResult<T> + Send + 'static,
+    ) -> CoreResult<T> {
+        let service = self.clone();
+        self.store.offload(move || work(&service)).await
+    }
+
     pub fn queue(&self) -> &Arc<DiscussionQueueRunner> {
         &self.queue
     }

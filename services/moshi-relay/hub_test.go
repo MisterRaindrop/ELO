@@ -1075,3 +1075,22 @@ func TestRelayProcessHelper(t *testing.T) {
 		os.Exit(1)
 	}
 }
+
+func TestControlSurvivesExhaustedDataBudgets(t *testing.T) {
+	f := setup(t, testConfig(t), nil)
+	ws, gen := f.control("a")
+	for _, budget := range []*memoryBudget{&f.h.global, f.h.macs["a"].budget} {
+		if !budget.reserve(budget.limit) {
+			t.Fatal("unable to fill data budget")
+		}
+		defer budget.release(budget.limit)
+	}
+	rev := uint64(1)
+	b, err := json.Marshal(allowlistUpdate{"allowlist_set", gen, &rev, []allowlistDevice{}, nil})
+	check(t, err)
+	check(t, ws.WriteMessage(websocket.TextMessage, append(b, bytes.Repeat([]byte(" "), maxMessage-len(b))...)))
+	if readEvent(t, ws, "allowlist_ack").Rev != rev {
+		t.Fatal("lost control generation")
+	}
+	setAllowlist(t, ws, gen, 2, nil, nil)
+}

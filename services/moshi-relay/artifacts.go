@@ -18,17 +18,50 @@ import (
 )
 
 const (
-	maxArtifactSize = 32 << 20
-	cacheBytes      = 128 << 20
-	cacheFiles      = 8
-	transferTimeout = 120 * time.Second
+	maxArtifactSize       = 32 << 20
+	cacheBytes            = 128 << 20
+	cacheFiles            = 8
+	transferTimeout       = 120 * time.Second
+	artifactTouchInterval = 30 * time.Second
 )
 
 type artifactCache struct {
 	root      *os.Root
-	mu        sync.Mutex // Serializes LRU updates, eviction and publication, never network I/O.
+	mu        sync.RWMutex               // Only publication and eviction require exclusive access.
+	access    map[string]*artifactAccess // At most cacheFiles entries, rebuilt at eviction.
 	downloads chan struct{}
 	uploads   chan struct{}
+}
+
+// Readers hold the cache read lock until the file identity is checked and
+// the touch recorded. Slow clients keep only their own file descriptor.
+type artifactAccess struct {
+	mu              sync.Mutex
+	info            os.FileInfo
+	last, persisted time.Time
+}
+
+func (a *artifactAccess) matches(info os.FileInfo) bool {
+	return a != nil && a.info != nil && os.SameFile(a.info, info) && a.info.Size() == info.Size()
+}
+
+func (c *artifactCache) touch(hash string, info os.FileInfo) error {
+	a := c.access[hash]
+	if a == nil { // A file added externally, accounted for at the next eviction.
+		now := time.Now()
+		return c.root.Chtimes(hash, now, now)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	if !a.matches(info) || now.Sub(a.persisted) >= artifactTouchInterval {
+		if err := c.root.Chtimes(hash, now, now); err != nil {
+			return err
+		}
+		a.info, a.persisted = info, now
+	}
+	a.last = now
+	return nil
 }
 
 func artifactHash(name string) bool {
@@ -107,7 +140,13 @@ func (c *artifactCache) makeRoom(hash string, size int64) error {
 		files = append(files, info)
 		size += info.Size()
 	}
-	sort.SliceStable(files, func(i, j int) bool { return files[i].ModTime().Before(files[j].ModTime()) })
+	lastUse := func(info os.FileInfo) time.Time {
+		if a := c.access[info.Name()]; a.matches(info) && a.last.After(info.ModTime()) {
+			return a.last
+		}
+		return info.ModTime()
+	}
+	sort.SliceStable(files, func(i, j int) bool { return lastUse(files[i]).Before(lastUse(files[j])) })
 	for len(files) > limit || size > cacheBytes {
 		if err := c.root.Remove(files[0].Name()); err != nil {
 			return err
@@ -115,12 +154,21 @@ func (c *artifactCache) makeRoom(hash string, size int64) error {
 		size -= files[0].Size()
 		files = files[1:]
 	}
+	next := make(map[string]*artifactAccess, cacheFiles)
+	for _, info := range files {
+		a := c.access[info.Name()]
+		if !a.matches(info) {
+			a = &artifactAccess{}
+		}
+		next[info.Name()] = a
+	}
+	c.access = next
 	return nil
 }
 
 func (c *artifactCache) open(hash string) (*os.File, int64, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	info, err := c.root.Lstat(hash)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, 0, err
@@ -139,8 +187,7 @@ func (c *artifactCache) open(hash string) (*os.File, int64, error) {
 		f.Close()
 		return nil, 0, errMissing
 	}
-	now := time.Now()
-	if err := c.root.Chtimes(hash, now, now); err != nil {
+	if err := c.touch(hash, actual); err != nil {
 		f.Close()
 		return nil, 0, err
 	}
@@ -160,7 +207,11 @@ func (c *artifactCache) publish(tmp, hash string, size int64) error {
 	if err := c.makeRoom(hash, size); err != nil {
 		return err
 	}
-	return c.root.Rename(tmp, hash)
+	if err := c.root.Rename(tmp, hash); err != nil {
+		return err
+	}
+	c.access[hash] = &artifactAccess{}
+	return nil
 }
 
 func (u *uplink) artifactAPI(w http.ResponseWriter, r *http.Request, token, hash string) {

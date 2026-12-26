@@ -7,6 +7,11 @@ pub const MAX_STREAMS: usize = 16;
 pub const MAX_PAYLOAD: usize = 65_509;
 pub const MAX_SESSION_BUFFER: usize = 2 * 1024 * 1024;
 pub const CHUNK: usize = 32 * 1024;
+// The default relay pair budget is 256 KiB, including record overhead.
+// Leave room for the reverse direction. Never advertise this to legacy peers.
+const WIDE_SESSION: usize = 192 * 1024;
+const WIDE_WINDOW: u32 = 160 * 1024;
+const INTERACTIVE_RESERVE: usize = 8 * 1024;
 const MAX_CONTROL: usize = 256;
 const HEADER: usize = 9;
 
@@ -51,35 +56,51 @@ impl MuxFrame {
         }
     }
 
-    fn validate(&self) -> Result<(), MuxError> {
+    fn validate(&self, payload_len: usize) -> Result<(), MuxError> {
         use FrameType::*;
         let valid = match self.kind {
-            Ping | Pong => self.stream_id == 0 && self.payload.is_empty(),
+            Ping | Pong => self.stream_id == 0 && payload_len == 0,
             Data => {
-                self.stream_id != 0
-                    && self.value == 0
-                    && (1..=MAX_PAYLOAD).contains(&self.payload.len())
+                self.stream_id != 0 && self.value == 0 && (1..=MAX_PAYLOAD).contains(&payload_len)
             }
             Open | OpenAck | Window => {
-                self.stream_id != 0 && (1..=WINDOW).contains(&self.value) && self.payload.is_empty()
+                self.stream_id != 0 && (1..=WIDE_WINDOW).contains(&self.value) && payload_len == 0
             }
-            Fin => self.stream_id != 0 && self.value == 0 && self.payload.is_empty(),
-            Reset => self.stream_id != 0 && self.payload.is_empty(),
+            Fin => self.stream_id != 0 && self.value == 0 && payload_len == 0,
+            Reset => self.stream_id != 0 && payload_len == 0,
         };
         valid.then_some(()).ok_or(MuxError::Protocol)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, MuxError> {
-        self.validate()?;
-        let mut wire = Vec::with_capacity(HEADER + self.payload.len());
-        wire.push(self.kind as u8);
-        wire.extend_from_slice(&self.stream_id.to_be_bytes());
-        wire.extend_from_slice(&self.value.to_be_bytes());
-        wire.extend_from_slice(&self.payload);
+        let mut wire = Vec::new();
+        self.encode_into(&mut wire)?;
         Ok(wire)
     }
 
+    pub fn encode_into(&self, wire: &mut Vec<u8>) -> Result<(), MuxError> {
+        self.validate(self.payload.len())?;
+        wire.clear();
+        wire.reserve(HEADER + self.payload.len());
+        self.write_header(wire);
+        wire.extend_from_slice(&self.payload);
+        Ok(())
+    }
+
+    fn write_header(&self, wire: &mut Vec<u8>) {
+        wire.push(self.kind as u8);
+        wire.extend_from_slice(&self.stream_id.to_be_bytes());
+        wire.extend_from_slice(&self.value.to_be_bytes());
+    }
+
     pub fn decode(wire: &[u8]) -> Result<Self, MuxError> {
+        let mut frame = Self::header(wire)?;
+        frame.validate(wire.len() - HEADER)?;
+        frame.payload.extend_from_slice(&wire[HEADER..]);
+        Ok(frame)
+    }
+
+    fn header(wire: &[u8]) -> Result<Self, MuxError> {
         if !(HEADER..=HEADER + MAX_PAYLOAD).contains(&wire.len()) {
             return Err(MuxError::Protocol);
         }
@@ -98,9 +119,8 @@ impl MuxFrame {
             kind,
             stream_id: u32::from_be_bytes(wire[1..5].try_into().unwrap()),
             value: u32::from_be_bytes(wire[5..9].try_into().unwrap()),
-            payload: wire[9..].to_vec(),
+            payload: Vec::new(),
         };
-        frame.validate()?;
         Ok(frame)
     }
 }
@@ -149,10 +169,17 @@ pub struct StreamMux {
     last_id: u32,
     last_sent: u32,
     inflight: usize,
+    session_limit: usize,
+    window: u32,
 }
 
 impl StreamMux {
     pub fn new(role: Role) -> Self {
+        Self::negotiated(role, false)
+    }
+
+    /// Only use the wider limits after both NK peers select FLAG_WIDE_MUX.
+    pub fn negotiated(role: Role, wide: bool) -> Self {
         Self {
             role,
             streams: BTreeMap::new(),
@@ -160,6 +187,12 @@ impl StreamMux {
             last_id: 0,
             last_sent: 0,
             inflight: 0,
+            session_limit: if wide {
+                WIDE_SESSION
+            } else {
+                MAX_SESSION_INFLIGHT
+            },
+            window: if wide { WIDE_WINDOW } else { WINDOW },
         }
     }
 
@@ -172,7 +205,7 @@ impl StreamMux {
         } else {
             self.last_id.checked_add(2).ok_or(MuxError::Capacity)?
         };
-        self.queue(MuxFrame::control(FrameType::Open, id, WINDOW))?;
+        self.queue(MuxFrame::control(FrameType::Open, id, self.window))?;
         self.last_id = id;
         self.streams.insert(id, Stream::default());
         Ok(id)
@@ -217,6 +250,19 @@ impl StreamMux {
         Ok(stream.received.drain(..count).collect())
     }
 
+    /// Copy directly into an adapter's read buffer, preserving ACK semantics.
+    pub fn read_into(&mut self, id: u32, out: &mut [u8]) -> Result<usize, MuxError> {
+        let stream = self.streams.get_mut(&id).ok_or(MuxError::UnknownStream)?;
+        let count = stream.received.len().min(out.len());
+        let (a, b) = stream.received.as_slices();
+        let first = count.min(a.len());
+        out[..first].copy_from_slice(&a[..first]);
+        out[first..count].copy_from_slice(&b[..count - first]);
+        stream.received.drain(..count);
+        stream.delivered += count;
+        Ok(count)
+    }
+
     pub fn acknowledge(&mut self, id: u32, count: usize) -> Result<(), MuxError> {
         let stream = self.streams.get(&id).ok_or(MuxError::UnknownStream)?;
         if count == 0 || count > stream.delivered {
@@ -238,6 +284,33 @@ impl StreamMux {
     }
 
     pub fn next_frame(&mut self) -> Option<MuxFrame> {
+        self.pop_frame(|mut frame, bytes| {
+            if let Some(data) = bytes {
+                frame.payload.extend(data);
+            }
+            frame
+        })
+    }
+
+    /// Drain the selected stream straight into the reusable plaintext buffer.
+    /// Prefix space can hold a local UDS record length.
+    pub fn encode_next(&mut self, wire: &mut Vec<u8>, prefix: usize) -> Option<u32> {
+        self.pop_frame(|frame, bytes| {
+            wire.clear();
+            wire.reserve(prefix + HEADER + bytes.as_ref().map_or(0, ExactSizeIterator::len));
+            wire.resize(prefix, 0);
+            frame.write_header(wire);
+            if let Some(data) = bytes {
+                wire.extend(data);
+            }
+            frame.stream_id
+        })
+    }
+
+    fn pop_frame<R>(
+        &mut self,
+        emit: impl FnOnce(MuxFrame, Option<std::collections::vec_deque::Drain<'_, u8>>) -> R,
+    ) -> Option<R> {
         if let Some(frame) = self.control.pop_front() {
             if matches!(
                 frame.kind,
@@ -246,7 +319,7 @@ impl StreamMux {
             {
                 stream.receive_credit += frame.value;
             }
-            return Some(frame);
+            return Some(emit(frame, None));
         }
         if let Some((&id, stream)) = self.streams.iter_mut().find(|(_, stream)| {
             stream.send_window != 0
@@ -256,13 +329,24 @@ impl StreamMux {
         }) {
             stream.fin_sent = true;
             self.retire_finished(id);
-            return Some(MuxFrame::control(FrameType::Fin, id, 0));
+            return Some(emit(MuxFrame::control(FrameType::Fin, id, 0), None));
         }
-        let available = MAX_SESSION_INFLIGHT - self.inflight;
+        let available = self.session_limit - self.inflight;
         if available == 0 {
             return None;
         }
-        let runnable = |stream: &Stream| stream.send_credit > 0 && !stream.pending.is_empty();
+        // Keep a small tail for a short RPC or input burst on a different
+        // stream. A long transfer split into small writes cannot claim it.
+        let credit = |stream: &Stream| {
+            if stream.pending.len() + stream.outstanding() as usize <= INTERACTIVE_RESERVE {
+                available
+            } else {
+                available.saturating_sub(INTERACTIVE_RESERVE)
+            }
+        };
+        let runnable = |stream: &Stream| {
+            stream.send_credit > 0 && !stream.pending.is_empty() && credit(stream) > 0
+        };
         let id = *self
             .streams
             .range((Excluded(self.last_sent), Unbounded))
@@ -271,25 +355,55 @@ impl StreamMux {
             .0;
         let stream = self.streams.get_mut(&id).unwrap();
         let length = CHUNK
-            .min(available)
+            .min(credit(stream))
             .min(stream.send_credit as usize)
             .min(stream.pending.len());
-        let payload = stream.pending.drain(..length).collect();
         self.last_sent = id;
         stream.send_credit -= length as u32;
         self.inflight += length;
-        Some(MuxFrame {
-            kind: FrameType::Data,
-            stream_id: id,
-            value: 0,
-            payload,
-        })
+        Some(emit(
+            MuxFrame::control(FrameType::Data, id, 0),
+            Some(stream.pending.drain(..length)),
+        ))
     }
 
     pub fn receive(&mut self, frame: MuxFrame) -> Result<Option<MuxEvent>, MuxError> {
-        frame.validate()?;
+        self.receive_parts(&frame, &frame.payload)
+    }
+
+    pub fn receive_wire(&mut self, wire: &[u8]) -> Result<Option<MuxEvent>, MuxError> {
+        self.receive_parts(&MuxFrame::header(wire)?, &wire[HEADER..])
+    }
+
+    fn receive_parts(
+        &mut self,
+        frame: &MuxFrame,
+        payload: &[u8],
+    ) -> Result<Option<MuxEvent>, MuxError> {
+        frame.validate(payload.len())?;
+        if matches!(
+            frame.kind,
+            FrameType::Open | FrameType::OpenAck | FrameType::Window
+        ) && frame.value > self.window
+        {
+            return Err(MuxError::Protocol);
+        }
         let id = frame.stream_id;
-        let count = frame.payload.len();
+        let count = payload.len();
+        // Legacy stream windows already sum to MAX_SESSION_BUFFER. Keep the
+        // same receive bound even if a wide peer ignores session-level credit.
+        if count > 0
+            && self.window > WINDOW
+            && self
+                .streams
+                .values()
+                .map(|s| s.delivered + s.received.len())
+                .sum::<usize>()
+                + count
+                > MAX_SESSION_BUFFER
+        {
+            return Err(MuxError::Capacity);
+        }
         let value = frame.value;
         match frame.kind {
             FrameType::Ping => {
@@ -306,7 +420,7 @@ impl StreamMux {
                     self.queue(MuxFrame::control(FrameType::Reset, id, 1))?;
                     return Ok(None);
                 }
-                self.queue(MuxFrame::control(FrameType::OpenAck, id, WINDOW))?;
+                self.queue(MuxFrame::control(FrameType::OpenAck, id, self.window))?;
                 self.streams.insert(
                     id,
                     Stream {
@@ -338,7 +452,7 @@ impl StreamMux {
                     && count <= stream.receive_credit as usize =>
             {
                 stream.receive_credit -= count as u32;
-                stream.received.extend(frame.payload);
+                stream.received.extend(payload);
                 MuxEvent::Readable(id)
             }
             FrameType::Window if value <= stream.outstanding() => {
@@ -412,13 +526,13 @@ mod tests {
         pump(&mut sender, &mut receiver);
         pump(&mut receiver, &mut sender);
 
-        let data = vec![1; 128 * 1024];
+        let data = vec![1; MAX_SESSION_INFLIGHT - INTERACTIVE_RESERVE];
         assert_eq!(sender.write(a, &data).unwrap(), data.len());
         sender.finish(a).unwrap();
         pump(&mut sender, &mut receiver);
         assert!(receiver.streams[&a].remote_fin);
-        assert_eq!(sender.inflight, MAX_SESSION_INFLIGHT);
-        sender.write(b, b"next").unwrap();
+        assert_eq!(sender.inflight, data.len());
+        sender.write(b, &vec![2; CHUNK]).unwrap();
         assert!(sender.next_frame().is_none());
 
         assert_eq!(receiver.take(a, usize::MAX).unwrap(), data);
@@ -428,14 +542,14 @@ mod tests {
         pump(&mut receiver, &mut sender);
         assert_eq!(sender.inflight, 0);
         pump(&mut sender, &mut receiver);
-        assert_eq!(receiver.take(b, usize::MAX).unwrap(), b"next");
+        assert_eq!(receiver.take(b, usize::MAX).unwrap(), vec![2; CHUNK]);
 
         // Closing A must leave B's outstanding bytes charged to the session.
         receiver.finish(a).unwrap();
         pump(&mut receiver, &mut sender);
         assert_eq!(sender.pending_bytes(a), None);
-        assert_eq!(sender.inflight, 4);
-        receiver.acknowledge(b, 4).unwrap();
+        assert_eq!(sender.inflight, CHUNK);
+        receiver.acknowledge(b, CHUNK).unwrap();
         pump(&mut receiver, &mut sender);
         assert_eq!(sender.inflight, 0);
     }
@@ -470,6 +584,43 @@ mod tests {
     }
 
     #[test]
+    fn legacy_bulk_cannot_block_input_and_wider_credit_requires_negotiation() {
+        for wide in [false, true] {
+            let mut tx = StreamMux::negotiated(Role::Initiator, wide);
+            let mut rx = StreamMux::negotiated(Role::Responder, wide);
+            let bulk = tx.open().unwrap();
+            let keys = tx.open().unwrap();
+            pump(&mut tx, &mut rx);
+            pump(&mut rx, &mut tx);
+            tx.write(bulk, &vec![7; WINDOW as usize]).unwrap();
+            pump(&mut tx, &mut rx);
+            tx.write(bulk, &vec![8; CHUNK]).unwrap();
+            pump(&mut tx, &mut rx);
+            assert_eq!(
+                tx.inflight,
+                if wide {
+                    WIDE_WINDOW as usize
+                } else {
+                    MAX_SESSION_INFLIGHT - INTERACTIVE_RESERVE
+                }
+            );
+            tx.write(keys, b"key").unwrap();
+            pump(&mut tx, &mut rx);
+            let mut out = [0; 3];
+            assert_eq!(rx.read_into(keys, &mut out).unwrap(), 3);
+            assert_eq!(&out, b"key");
+        }
+        assert_eq!(
+            StreamMux::new(Role::Responder).receive(MuxFrame::control(
+                FrameType::Open,
+                1,
+                WIDE_WINDOW
+            )),
+            Err(MuxError::Protocol)
+        );
+    }
+
+    #[test]
     fn concurrent_streams_share_session_credit_fairly() {
         let mut phone = StreamMux::new(Role::Initiator);
         let mut mac = StreamMux::new(Role::Responder);
@@ -484,7 +635,7 @@ mod tests {
         let first_data = mac.take(first, usize::MAX).unwrap();
         let second_data = mac.take(second, usize::MAX).unwrap();
         assert_eq!(first_data, vec![1; 2 * CHUNK]);
-        assert_eq!(second_data, vec![2; 2 * CHUNK]);
+        assert_eq!(second_data, vec![2; 2 * CHUNK - INTERACTIVE_RESERVE]);
         assert!(mac.next_frame().is_none());
         assert!(phone.next_frame().is_none());
         mac.acknowledge(first, first_data.len()).unwrap();
@@ -493,6 +644,13 @@ mod tests {
         pump(&mut phone, &mut mac);
         assert_eq!(mac.take(first, usize::MAX).unwrap(), first_data);
         assert_eq!(mac.take(second, usize::MAX).unwrap(), second_data);
+        mac.acknowledge(first, first_data.len()).unwrap();
+        pump(&mut mac, &mut phone);
+        pump(&mut phone, &mut mac);
+        assert_eq!(
+            mac.take(second, usize::MAX).unwrap(),
+            vec![2; 2 * INTERACTIVE_RESERVE]
+        );
         phone.finish(first).unwrap();
         assert_eq!(phone.next_frame().unwrap().kind, FrameType::Fin);
         phone.ping(42).unwrap();

@@ -645,14 +645,23 @@ impl AgentHubModule {
     }
 
     async fn relay_status(&self, host: &HostRecord, cached: &RemoteSnapshot) -> RelayStatus {
-        if let Some(bridge) = &self.bridge {
+        let enabled = self.bridge.is_some()
+            && self
+                .shares
+                .active_grant(host)
+                .is_ok_and(|grant| grant.is_some());
+        self.project_relay(host, cached, enabled).await
+    }
+
+    async fn project_relay(
+        &self,
+        host: &HostRecord,
+        cached: &RemoteSnapshot,
+        enabled: bool,
+    ) -> RelayStatus {
+        if enabled && let Some(bridge) = &self.bridge {
             let status = bridge.status(&host.id).await;
-            if status.relay_state != RelayState::Disabled
-                && self
-                    .shares
-                    .active_grant(host)
-                    .is_ok_and(|grant| grant.is_some())
-            {
+            if status.relay_state != RelayState::Disabled {
                 return status;
             }
         }
@@ -703,19 +712,27 @@ impl AgentHubModule {
         }
 
         let hosts = self.hosts().await?;
-        let mut remote_hosts = Vec::new();
+        let mut remote_hosts = Vec::with_capacity(hosts.len());
+        let shares = if hosts.is_empty() {
+            Default::default()
+        } else {
+            self.shares.snapshot()?
+        };
         let mut active_targets = BTreeMap::new();
-        for host in &hosts {
-            if let Some(grant) = self.shares.active_grant(host)? {
-                active_targets.insert(grant.target_key, host);
-            }
-        }
+        let mut projections = Vec::with_capacity(hosts.len());
         for host in &hosts {
             let key = host_target_key(host)?;
-            let record = self.shares.for_host(host)?;
-            let enabled = record.as_ref().is_some_and(|grant| grant.enabled);
+            let record = shares.get(&host.id);
+            let same_target = record.filter(|grant| grant.target_key == key);
+            let enabled = same_target.is_some_and(|grant| grant.enabled);
+            if let Some(grant) = same_target.filter(|grant| grant.enabled) {
+                active_targets.insert(&grant.target_key, host);
+            }
+            projections.push((host, key, record, same_target, enabled));
+        }
+        for (host, key, record, same_target, enabled) in projections {
             let cached = self.cached(host);
-            let relay = self.relay_status(host, &cached).await;
+            let relay = self.project_relay(host, &cached, enabled).await;
             let mut item = wire(relay.clone())?;
             item["hostId"] = json!(host.id);
             item["hostName"] = json!(host.name);
@@ -725,11 +742,8 @@ impl AgentHubModule {
             item["sessionKeeper"] = json!("daemon");
             item["enabled"] = json!(enabled);
             item["grantEpoch"] = json!(record.as_ref().map_or(0, |grant| grant.grant_epoch));
-            item["policy"] = json!(
-                record
-                    .as_ref()
-                    .map_or_else(SharePolicy::default, |grant| grant.policy)
-            );
+            item["policy"] =
+                json!(same_target.map_or_else(SharePolicy::default, |grant| grant.policy));
             item["mcpTargets"] = wire(cached.mcp)?;
             if let Some(other) = active_targets.get(&key).filter(|other| other.id != host.id) {
                 item["duplicateTargetHostName"] = json!(other.name);
@@ -748,7 +762,7 @@ impl AgentHubModule {
             }
             remote_hosts.push(item);
         }
-        result["remoteHosts"] = json!(remote_hosts);
+        result["remoteHosts"] = Value::Array(remote_hosts);
         Ok(result)
     }
 
@@ -1274,10 +1288,14 @@ impl AgentHubModule {
         let cached = self.cached(host);
         let key = host_target_key(host)?;
         let config = self.instructions.get()?;
-        let relay = self.relay_status(host, &cached).await;
+        let shares = self.shares.snapshot()?;
+        let enabled = shares
+            .get(&host.id)
+            .is_some_and(|grant| grant.enabled && grant.target_key == key);
+        let relay = self.project_relay(host, &cached, enabled).await;
         let mut plan = json!({"ok":result.is_ok(),"hostId":host.id,"hostName":host.name,"targetKey":key,
             "connected":result.is_ok() || relay.relay_state == RelayState::Connected,
-            "sharingEnabled":self.shares.active_grant(host)?.is_some(),"relayState":relay.relay_state,
+            "sharingEnabled":enabled,"relayState":relay.relay_state,
             "mcpTargets":cached.mcp,"skills":cached.skills.unwrap_or_default(),"instructions":cached.instructions.unwrap_or_default(),
             "hasInstructionsContent":AgentClient::INSTRUCTIONS.iter().any(|&client| !config.compose(client, &host.id).is_empty())});
         if let Err(error) = result {
@@ -1288,10 +1306,10 @@ impl AgentHubModule {
         }
         for other in self.hosts().await? {
             if other.id != host.id
-                && self
-                    .shares
-                    .active_grant(&other)?
-                    .is_some_and(|grant| grant.target_key == key)
+                && shares
+                    .get(&other.id)
+                    .is_some_and(|grant| grant.enabled && grant.target_key == key)
+                && host_target_key(&other)? == key
             {
                 plan["duplicateTargetHostName"] = json!(other.name);
                 break;
@@ -1315,7 +1333,7 @@ impl AgentHubModule {
         &self,
         host: &HostRecord,
         request: ProvisionRequest,
-    ) -> CoreResult<Value> {
+    ) -> CoreResult<(Action, Vec<Value>)> {
         let expected = request
             .expected_target_key
             .clone()
@@ -1371,9 +1389,7 @@ impl AgentHubModule {
                 action.message = Some(format!("{failures} provision item(s) failed"));
             }
         }
-        let mut response = action.response(self.snapshot().await?);
-        response["items"] = json!(items);
-        Ok(response)
+        Ok((action, items))
     }
 
     fn sync_local_instructions(&self) -> CoreResult<Action> {
@@ -1717,10 +1733,11 @@ impl AgentHubModule {
     async fn dispatch_remote(&self, method: &str, params: Value) -> CoreResult<Value> {
         let request: HostRequest = parameters(params.clone())?;
         let lock = self.host_lock(&request.host_id);
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
         if method == "agent-hub:remote-disable" {
-            return Ok(Action::from_result(self.disable(&request.host_id).await)
-                .response(self.snapshot().await?));
+            let action = Action::from_result(self.disable(&request.host_id).await);
+            drop(guard);
+            return Ok(action.response(self.snapshot().await?));
         }
         let host = match self.host(&request.host_id).await {
             Ok(host) => host,
@@ -1731,6 +1748,7 @@ impl AgentHubModule {
                 }));
             }
             Err(error) => {
+                drop(guard);
                 let mut result =
                     Action::from_result(Err::<(), _>(error)).response(self.snapshot().await?);
                 if method == REMOTE_PROVISION_APPLY {
@@ -1783,10 +1801,15 @@ impl AgentHubModule {
             REMOTE_PROVISION_APPLY => {
                 let request: ProvisionRequest = parameters(params)?;
                 debug_assert_eq!(request.host_id, host.id);
-                return self.provision_apply(&host, request).await;
+                let (action, items) = self.provision_apply(&host, request).await?;
+                drop(guard);
+                let mut response = action.response(self.snapshot().await?);
+                response["items"] = Value::Array(items);
+                return Ok(response);
             }
             _ => return Err(CoreError::not_found("Unknown remote Agent Hub method")),
         };
+        drop(guard);
         Ok(action.response(self.snapshot().await?))
     }
 }
@@ -1850,5 +1873,69 @@ impl CoreModule for AgentHubModule {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    struct Hosts(Vec<HostRecord>);
+
+    #[async_trait]
+    impl HostStoreApi for Hosts {
+        async fn list_hosts(&self) -> CoreResult<Vec<HostRecord>> {
+            Ok(self.0.clone())
+        }
+        async fn get_host(&self, _: &str) -> CoreResult<Option<HostRecord>> {
+            unreachable!()
+        }
+        async fn save_host(&self, _: HostRecord) -> CoreResult<HostRecord> {
+            unreachable!()
+        }
+        async fn remove_host(&self, _: &str) -> CoreResult<bool> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn fifty_hosts_read_one_ledger_per_snapshot_and_see_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = AgentHubOptions::new(dir.path(), dir.path(), "test");
+        let hosts = Arc::new(Hosts(
+            (0..50)
+                .map(|id| HostRecord {
+                    id: id.to_string(),
+                    name: format!("host{id}"),
+                    kind: HostKind::Ssh,
+                    hostname: Some(format!("server{}", id % 49)),
+                    port: None,
+                    username: None,
+                    identity_file: None,
+                    ssh_config_alias: None,
+                })
+                .collect(),
+        ));
+        options.host_store = Some(hosts.clone());
+        let hub = AgentHubModule::new(options).unwrap();
+        hub.shares
+            .enable(&hosts.0[0], SharePolicyPatch::default())
+            .unwrap();
+        let snapshot = hub.snapshot().await.unwrap();
+        assert_eq!(hub.shares.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(snapshot["remoteHosts"][0]["enabled"], true);
+        assert_eq!(
+            snapshot["remoteHosts"][49]["duplicateTargetHostName"],
+            "host0"
+        );
+        hub.shares.disable("0").unwrap();
+        let snapshot = hub.snapshot().await.unwrap();
+        assert_eq!(hub.shares.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(snapshot["remoteHosts"][0]["enabled"], false);
+        assert!(
+            snapshot["remoteHosts"][49]
+                .get("duplicateTargetHostName")
+                .is_none()
+        );
     }
 }

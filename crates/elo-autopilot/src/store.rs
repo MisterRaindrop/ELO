@@ -172,6 +172,80 @@ impl AutopilotStore {
         self.read(|records| records.list(entity, owner_id))
     }
 
+    /// All four mobile lists share one read snapshot. Only inbox runs
+    /// contribute to the grouped count, and no finding bodies are decoded.
+    pub fn summary(&self) -> CoreResult<Value> {
+        self.read(|records| {
+            let mut active = Vec::new();
+            let mut inbox = Vec::new();
+            let mut query = records.0.prepare_cached(
+                "WITH counts AS (
+                    SELECT f.run_id, COUNT(*) AS n
+                    FROM autopilot_runs i JOIN autopilot_findings f ON f.run_id=i.id
+                    WHERE i.state='inbox_ready' GROUP BY f.run_id
+                 )
+                 SELECT r.id, r.project_id, p.name, r.title, r.kind, r.state, r.updated_at,
+                        r.rounds, r.max_rounds, r.summary, r.unread, COALESCE(counts.n,0)
+                 FROM autopilot_runs r JOIN autopilot_projects p ON p.id=r.project_id
+                 LEFT JOIN counts ON counts.run_id=r.id
+                 WHERE r.state IN ('inbox_ready','queued','preparing','running','verifying',
+                    'cross_reviewing','waiting_decision','waiting_approval','rate_limited','paused')
+                 ORDER BY r.created_at DESC, r.rowid ASC"
+            ).map_err(db_error)?;
+            let runs = query.query_map([], |row| {
+                let state = row.get::<_, String>(5)?;
+                let mut run = json!({
+                    "id": row.get::<_, String>(0)?, "projectId": row.get::<_, String>(1)?,
+                    "projectName": row.get::<_, String>(2)?, "title": row.get::<_, String>(3)?,
+                    "kind": row.get::<_, String>(4)?, "state": state, "updatedAt": row.get::<_, String>(6)?,
+                });
+                if state == "inbox_ready" {
+                    if let Some(summary) = row.get::<_, Option<String>>(9)? {
+                        run["summary"] = summary.into();
+                    }
+                    run["unread"] = row.get::<_, bool>(10)?.into();
+                    run["findingsCount"] = row.get::<_, i64>(11)?.into();
+                } else {
+                    run["rounds"] = row.get::<_, i64>(7)?.into();
+                    run["maxRounds"] = row.get::<_, i64>(8)?.into();
+                }
+                Ok(run)
+            }).map_err(db_error)?;
+            for run in runs {
+                let run = run.map_err(db_error)?;
+                if run["state"] == "inbox_ready" {
+                    inbox.push(run);
+                } else {
+                    active.push(run);
+                }
+            }
+            let open = |entity: Entity| -> CoreResult<Vec<Value>> {
+                let table = entity.table();
+                records.0.prepare_cached(&format!(
+                    "SELECT e.*,r.title AS run_title,p.name AS project_name FROM {} e
+                     JOIN autopilot_runs r ON r.id=e.run_id
+                     JOIN autopilot_projects p ON p.id=r.project_id
+                     WHERE e.status='open' ORDER BY e.created_at ASC,e.rowid ASC", table.name
+                )).map_err(db_error)?.query_map([], |row| {
+                    let mut entry = decode(&table, row)?;
+                    entry["runTitle"] = row.get::<_, String>("run_title")?.into();
+                    entry["projectName"] = row.get::<_, String>("project_name")?.into();
+                    Ok(entry)
+                }).map_err(db_error)?.collect::<rusqlite::Result<_>>().map_err(db_error)
+            };
+            Ok(json!({"activeRuns":active, "inboxRuns":inbox,
+                "openDecisions":open(Entity::Decision)?, "openApprovals":open(Entity::Approval)?}))
+        })
+    }
+
+    pub fn content_version(&self) -> CoreResult<(u64, i64)> {
+        let db = self.database.connection()?;
+        let version = db
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(db_error)?;
+        Ok((db.total_changes(), version))
+    }
+
     pub fn create(&self, entity: Entity, record: Value) -> CoreResult<Value> {
         self.transaction(|records| records.create(entity, record))
     }

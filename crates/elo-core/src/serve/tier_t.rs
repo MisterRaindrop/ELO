@@ -9,7 +9,7 @@ use std::future::Future;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
     push_wake::{PushWake, WakeEvent},
@@ -146,6 +146,7 @@ impl UplinkHost {
                 host_id,
                 always_on,
                 terminals: Mutex::default(),
+                discovery: tokio::sync::Mutex::default(),
                 files: Files::new(roots, &home)?,
                 agents: Agents::new(home, approvals.clone()),
             }),
@@ -169,7 +170,14 @@ impl UplinkHost {
     }
 }
 
+struct Discovery {
+    completed: Instant,
+    tmux: Vec<Value>,
+    daemons: Vec<daemon::Target>,
+}
+
 struct HostHandlers {
+    discovery: tokio::sync::Mutex<Option<Arc<Discovery>>>,
     host_id: String,
     always_on: bool,
     terminals: Mutex<BTreeMap<String, Terminal>>,
@@ -222,10 +230,29 @@ async fn tmux_sessions() -> Vec<Value> {
 }
 
 impl HostHandlers {
+    // Keep only discovery results. Live shells and pending approvals must be
+    // projected on every response; Agents already caches its transcript index.
+    async fn discover(&self) -> Arc<Discovery> {
+        let mut cache = self.discovery.lock().await;
+        if let Some(found) = &*cache
+            && found.completed.elapsed() < Duration::from_secs(2)
+        {
+            return Arc::clone(found);
+        }
+        let (tmux, daemons) = tokio::join!(tmux_sessions(), daemon::discover());
+        let found = Arc::new(Discovery {
+            completed: Instant::now(),
+            tmux,
+            daemons,
+        });
+        *cache = Some(Arc::clone(&found));
+        found
+    }
+
     async fn sessions(&self) -> Vec<Value> {
-        let (mut sessions, daemons, agents) =
-            tokio::join!(tmux_sessions(), daemon::discover(), self.agents.sessions());
-        sessions.extend(daemons.into_iter().map(|target| target.session));
+        let (found, agents) = tokio::join!(self.discover(), self.agents.sessions());
+        let mut sessions = found.tmux.clone();
+        sessions.extend(found.daemons.iter().map(|target| target.session.clone()));
         sessions.extend(agents);
         let terminals = self.terminals.lock().unwrap();
         for term in terminals.values() {
@@ -340,13 +367,14 @@ impl HostHandlers {
         };
         if let Some(term) = existing {
             term.send(Action::Resize(size)).await?;
-            return term.opened(&input, true);
+            return term.opened(&input, true).await;
         }
         let id = random_id().map_err(io_error)?;
         let (source, transport, backend) = if source.starts_with("daemon:") {
-            let target = daemon::discover()
-                .await
-                .into_iter()
+            let found = self.discover().await;
+            let target = found
+                .daemons
+                .iter()
                 .find(|t| t.session["id"] == source)
                 .ok_or_else(missing)?;
             (
@@ -372,17 +400,19 @@ impl HostHandlers {
                 terminal::Backend::Pty(pty::Pty::open(name, size).map_err(io_error)?),
             )
         };
-        let mut terminals = self.terminals.lock().unwrap();
-        if terminals.len() >= 32 {
-            return Err(CoreError::new(
-                ErrorCode::Unavailable,
-                "terminal limit reached",
-            ));
-        }
-        let term = Terminal::start(id.clone(), owner.into(), source, transport, size, backend)?;
-        let result = term.opened(&input, false)?;
-        terminals.insert(id, term);
-        Ok(result)
+        let term = {
+            let mut terminals = self.terminals.lock().unwrap();
+            if terminals.len() >= 32 {
+                return Err(CoreError::new(
+                    ErrorCode::Unavailable,
+                    "terminal limit reached",
+                ));
+            }
+            let term = Terminal::start(id.clone(), owner.into(), source, transport, size, backend)?;
+            terminals.insert(id, term.clone());
+            term
+        };
+        term.opened(&input, false).await
     }
 
     async fn handle(&self, owner: &str, route: Endpoint, input: Value) -> CoreResult<Value> {
@@ -393,7 +423,7 @@ impl HostHandlers {
         let term = self.owned(owner, id)?;
         match route {
             Endpoint::TerminalPoll => return term.poll(&input).await,
-            Endpoint::TerminalScreen => return Ok(term.screen()),
+            Endpoint::TerminalScreen => return term.screen().await,
             Endpoint::TerminalResize => term.send(Action::Resize(dimensions(&input)?)).await?,
             Endpoint::TerminalWrite => {
                 let data = input["data"]

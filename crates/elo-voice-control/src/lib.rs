@@ -7,6 +7,7 @@ pub mod gemini_live;
 pub mod livekit_token;
 pub mod module;
 pub mod service;
+pub mod speech;
 pub mod supervisor;
 
 pub use module::{VoiceControlModule, VoicePrincipal};

@@ -201,8 +201,10 @@ pub async fn invoke(
         },
         Err(error) => {
             let message = error.to_string();
-            let clean = lock(&module.inner.engine)
-                .map_or(message.clone(), |engine| engine.redactor.redact(&message));
+            let clean = module
+                .with_engine(move |engine| Ok(engine.redactor.redact(&message)))
+                .await
+                .unwrap_or_else(|_| "Knowledge request failed".into());
             McpToolResult {
                 text: format!("{tool} failed: {}", prefix(&clean, 1000)),
                 is_error: true,
@@ -249,7 +251,6 @@ async fn dispatch(
             ))
         }
         "kb_propose_entry" => propose(module, args, caller, &scope).await,
-        "kb_save_document" => dispatch_storage(module, tool, args, &scope),
         _ => {
             let tool = tool.to_owned();
             let args = args.clone();
@@ -701,33 +702,38 @@ async fn propose(
         )),
         ..PendingItem::default()
     };
-    {
-        let mut engine = lock(&module.inner.engine)?;
-        if let Some(id) = target_id {
-            let target = engine
-                .repo
-                .get(id)?
-                .filter(|target| target.kind == kind)
-                .ok_or_else(|| Error::NotFound("No matching entry found to update".into()))?;
-            draft.action = "update".into();
-            draft.target_id = Some(target.id);
-            draft.target_updated_at = Some(target.updated);
-        }
-        if let Some(host) = scope.remote.as_deref() {
-            for source in &draft.sources {
-                if store::session(engine.db.connection(), source, Some(host), scope.write_min)?
-                    .is_none()
-                {
-                    return Err(Error::NotFound("Source session not found".into()));
+    let target_id = target_id.map(str::to_owned);
+    let remote = scope.remote.clone();
+    let write_min = scope.write_min;
+    let draft = module
+        .with_engine(move |engine| {
+            if let Some(id) = target_id.as_deref() {
+                let target = engine
+                    .repo
+                    .get(id)?
+                    .filter(|target| target.kind == kind)
+                    .ok_or_else(|| Error::NotFound("No matching entry found to update".into()))?;
+                draft.action = "update".into();
+                draft.target_id = Some(target.id);
+                draft.target_updated_at = Some(target.updated);
+            }
+            if let Some(host) = remote.as_deref() {
+                for source in &draft.sources {
+                    if store::session(engine.db.connection(), source, Some(host), write_min)?
+                        .is_none()
+                    {
+                        return Err(Error::NotFound("Source session not found".into()));
+                    }
                 }
             }
+            Ok(draft)
+        })
+        .await?;
+    if body.is_some() {
+        if draft.title.trim().is_empty() {
+            return Err(Error::Invalid("Missing parameter: title".into()));
         }
-        if body.is_some() {
-            if draft.title.trim().is_empty() {
-                return Err(Error::Invalid("Missing parameter: title".into()));
-            }
-            take_write(module, scope.remote.as_deref(), "kb_propose_entry")?;
-        }
+        take_write(module, scope.remote.as_deref(), "kb_propose_entry")?;
     }
     let result = if body.is_none() {
         let session = session.ok_or_else(|| {

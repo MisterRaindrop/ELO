@@ -165,8 +165,8 @@ impl AlacrittyEmulator {
         super::snapshot::export_with_history(self, history)
     }
 
-    pub(crate) fn snapshot_capture(&self) -> SnapshotCapture {
-        SnapshotCapture::capture(self)
+    pub(crate) fn snapshot_capture(&self, history: usize) -> SnapshotCapture {
+        SnapshotCapture::capture(self, history)
     }
 
     pub(crate) fn capture(&self, history: usize, escapes: bool) -> String {

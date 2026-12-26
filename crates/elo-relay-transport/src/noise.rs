@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use snow::{Builder, HandshakeState, TransportState};
 
+/// NK only. Both parties must select this bit before raising mux limits.
+pub const FLAG_WIDE_MUX: u8 = 0x04;
 pub const MAX_MESSAGE: usize = 65_535;
 const MAX_PLAINTEXT: usize = MAX_MESSAGE - 17;
 const PROTOCOL: &str = "Noise_NK_25519_ChaChaPoly_SHA256";
@@ -142,39 +144,85 @@ fn finish(state: HandshakeState, selected_flags: u8) -> Result<Handshake, NoiseE
         .try_into()
         .map_err(|_| NoiseError::InvalidMessage)?;
     Ok(Handshake {
-        transport: NoiseTransport(state.into_transport_mode()?),
+        transport: NoiseTransport(state.into_transport_mode()?, selected_flags),
         handshake_hash,
         selected_flags,
     })
 }
 
-pub struct NoiseTransport(TransportState);
+pub struct NoiseTransport(TransportState, u8);
 
 impl NoiseTransport {
+    pub fn wide_mux(&self) -> bool {
+        self.1 & FLAG_WIDE_MUX != 0
+    }
+
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, NoiseError> {
-        if plaintext.len() > MAX_PLAINTEXT {
-            return Err(NoiseError::InvalidMessage);
-        }
-        let mut wire = vec![0; plaintext.len() + 17];
-        wire[0] = 3;
-        self.0.write_message(plaintext, &mut wire[1..])?;
+        let mut wire = Vec::new();
+        self.seal_into(plaintext, &mut wire)?;
         Ok(wire)
     }
 
+    pub fn seal_into(&mut self, plaintext: &[u8], wire: &mut Vec<u8>) -> Result<(), NoiseError> {
+        if plaintext.len() > MAX_PLAINTEXT {
+            return Err(NoiseError::InvalidMessage);
+        }
+        wire.resize(plaintext.len() + 17, 0);
+        wire[0] = 3;
+        self.0.write_message(plaintext, &mut wire[1..])?;
+        Ok(())
+    }
+
     pub fn open(&mut self, wire: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        let mut plaintext = Vec::new();
+        self.open_into(wire, &mut plaintext)?;
+        Ok(plaintext)
+    }
+
+    pub fn open_into(&mut self, wire: &[u8], plaintext: &mut Vec<u8>) -> Result<(), NoiseError> {
         if !(17..=MAX_MESSAGE).contains(&wire.len()) || wire[0] != 3 {
             return Err(NoiseError::InvalidMessage);
         }
-        let mut plaintext = vec![0; wire.len() - 17];
-        let length = self.0.read_message(&wire[1..], &mut plaintext)?;
+        plaintext.resize(wire.len() - 17, 0);
+        let length = self.0.read_message(&wire[1..], plaintext)?;
         plaintext.truncate(length);
-        Ok(plaintext)
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wider_windows_require_both_peers_and_reuse_transport_buffers() {
+        let keys = generate_keypair().unwrap();
+        let private = keys.private.try_into().unwrap();
+        let public = keys.public.try_into().unwrap();
+        let mut wire = Vec::with_capacity(MAX_MESSAGE);
+        let mut clear = Vec::with_capacity(MAX_PLAINTEXT);
+        let buffers = (wire.as_ptr(), clear.as_ptr());
+        for (offer, support) in [
+            (0, FLAG_WIDE_MUX),
+            (FLAG_WIDE_MUX, 0),
+            (FLAG_WIDE_MUX, FLAG_WIDE_MUX),
+        ] {
+            let (start, first) =
+                Initiator::start(&public, "mac", RelayKind::Interactive, offer).unwrap();
+            let (second, mut server) =
+                respond(&private, "mac", RelayKind::Interactive, &first, support).unwrap();
+            let mut client = start.finish(&second).unwrap();
+            assert_eq!(client.transport.wide_mux(), offer & support != 0);
+            assert_eq!(server.transport.wide_mux(), client.transport.wide_mux());
+            for size in [MAX_PLAINTEXT, 1, 4096] {
+                let data = vec![42; size];
+                client.transport.seal_into(&data, &mut wire).unwrap();
+                server.transport.open_into(&wire, &mut clear).unwrap();
+                assert_eq!(clear, data);
+                assert_eq!((wire.as_ptr(), clear.as_ptr()), buffers);
+            }
+        }
+    }
 
     #[test]
     fn matches_shared_ios_and_typescript_wire_fixture() {

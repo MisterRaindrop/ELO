@@ -1,5 +1,6 @@
 //! REST providers for text and image conversations. Authentication comes from the supplied API key.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -53,18 +54,18 @@ pub struct ProviderConfig {
 }
 
 #[derive(Debug, Clone)]
-pub struct ProviderMessage {
+pub struct ProviderMessage<'a> {
     pub role: MessageRole,
-    pub text: String,
-    pub images: Vec<Image>,
+    pub text: Cow<'a, str>,
+    pub images: Cow<'a, [Image]>,
 }
 
-impl ProviderMessage {
-    pub fn text(role: MessageRole, text: impl Into<String>) -> Self {
+impl<'a> ProviderMessage<'a> {
+    pub fn text(role: MessageRole, text: impl Into<Cow<'a, str>>) -> Self {
         Self {
             role,
             text: text.into(),
-            images: Vec::new(),
+            images: Cow::Borrowed(&[]),
         }
     }
 }
@@ -169,7 +170,7 @@ impl HttpProvider {
 
     pub async fn stream(
         &self,
-        messages: &[ProviderMessage],
+        messages: &[ProviderMessage<'_>],
         mut emit: impl FnMut(ProviderEvent) -> CoreResult<()>,
     ) -> CoreResult<()> {
         let mut response = self.send(messages, true).await?;
@@ -202,7 +203,7 @@ impl HttpProvider {
 
     /// The unary Gemini endpoint is useful for short responses such as titles.
     /// Other providers reuse the SSE path to collect their complete answer.
-    pub async fn generate(&self, messages: &[ProviderMessage]) -> CoreResult<String> {
+    pub async fn generate(&self, messages: &[ProviderMessage<'_>]) -> CoreResult<String> {
         let mut text = String::new();
         if self.config.provider == ProviderKind::Gemini {
             let mut response = self.send(messages, false).await?;
@@ -231,7 +232,11 @@ impl HttpProvider {
         Ok(text)
     }
 
-    async fn send(&self, messages: &[ProviderMessage], stream: bool) -> CoreResult<HttpResponse> {
+    async fn send(
+        &self,
+        messages: &[ProviderMessage<'_>],
+        stream: bool,
+    ) -> CoreResult<HttpResponse> {
         let (url, body) = self.request(messages, stream);
         let mut request = self.client.post(url).json(&body).header(
             ACCEPT,
@@ -280,13 +285,13 @@ impl HttpProvider {
             .map_err(http_error)
     }
 
-    fn request(&self, messages: &[ProviderMessage], stream: bool) -> (Url, Value) {
+    fn request(&self, messages: &[ProviderMessage<'_>], stream: bool) -> (Url, Value) {
         let model = &self.config.model;
         let max = self.config.max_tokens;
         let systems = messages
             .iter()
             .filter(|m| m.role == MessageRole::System)
-            .map(|m| m.text.as_str())
+            .map(|m| m.text.as_ref())
             .collect::<Vec<_>>()
             .join("\n\n");
         let conversation = || {
@@ -303,7 +308,8 @@ impl HttpProvider {
                 ProviderKind::OpenaiChatCompletions => {
                     path.extend(["chat", "completions"]);
                     let messages: Vec<_> = messages.iter().map(openai_chat_message).collect();
-                    body = json!({"model":model,"stream":stream,"messages":messages});
+                    body = json!({"model":model,"stream":stream,"messages":null});
+                    body["messages"] = Value::Array(messages);
                     if let Some(max) = max {
                         body["max_completion_tokens"] = json!(max);
                     }
@@ -311,7 +317,8 @@ impl HttpProvider {
                 ProviderKind::OpenaiResponses => {
                     path.push("responses");
                     let messages: Vec<_> = conversation().map(openai_responses_message).collect();
-                    body = json!({"model":model,"stream":stream,"store":false,"input":messages});
+                    body = json!({"model":model,"stream":stream,"store":false,"input":null});
+                    body["input"] = Value::Array(messages);
                     if !systems.is_empty() {
                         body["instructions"] = json!(systems);
                     }
@@ -322,7 +329,8 @@ impl HttpProvider {
                 ProviderKind::Anthropic => {
                     path.push("messages");
                     let messages: Vec<_> = conversation().map(anthropic_message).collect();
-                    body = json!({"model":model,"stream":stream,"max_tokens":max.unwrap_or(4096),"messages":messages});
+                    body = json!({"model":model,"stream":stream,"max_tokens":max.unwrap_or(4096),"messages":null});
+                    body["messages"] = Value::Array(messages);
                     if !systems.is_empty() {
                         body["system"] = json!(systems);
                     }
@@ -336,7 +344,8 @@ impl HttpProvider {
                     };
                     path.extend(["models", &format!("{model}:{method}")]);
                     let contents: Vec<_> = conversation().map(gemini_message).collect();
-                    body = json!({"contents":contents});
+                    body = json!({"contents":null});
+                    body["contents"] = Value::Array(contents);
                     if !systems.is_empty() {
                         body["systemInstruction"] = json!({"parts":[{"text":systems}]});
                     }
@@ -434,7 +443,7 @@ fn role(role: MessageRole) -> &'static str {
     }
 }
 
-fn openai_chat_message(message: &ProviderMessage) -> Value {
+fn openai_chat_message(message: &ProviderMessage<'_>) -> Value {
     let content = if message.images.is_empty() {
         json!(message.text)
     } else {
@@ -450,7 +459,7 @@ fn openai_chat_message(message: &ProviderMessage) -> Value {
     json!({"role": role(message.role), "content": content})
 }
 
-fn openai_responses_message(message: &ProviderMessage) -> Value {
+fn openai_responses_message(message: &ProviderMessage<'_>) -> Value {
     let mut content = Vec::new();
     if !message.text.is_empty() {
         let kind = if message.role == MessageRole::Assistant {
@@ -466,7 +475,7 @@ fn openai_responses_message(message: &ProviderMessage) -> Value {
     json!({"role":role(message.role),"content":content})
 }
 
-fn anthropic_message(message: &ProviderMessage) -> Value {
+fn anthropic_message(message: &ProviderMessage<'_>) -> Value {
     let mut content = Vec::new();
     if !message.text.is_empty() {
         content.push(json!({"type":"text","text":message.text}));
@@ -479,7 +488,7 @@ fn anthropic_message(message: &ProviderMessage) -> Value {
     json!({"role":role(message.role),"content":content})
 }
 
-fn gemini_message(message: &ProviderMessage) -> Value {
+fn gemini_message(message: &ProviderMessage<'_>) -> Value {
     let mut parts = Vec::new();
     if !message.text.is_empty() {
         parts.push(json!({"text":message.text}));

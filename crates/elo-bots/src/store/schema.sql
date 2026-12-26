@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS conversation_members (
     PRIMARY KEY (conversation_id, bot_id)
   );
 
+CREATE INDEX IF NOT EXISTS conversation_members_by_position
+    ON conversation_members (conversation_id, position, bot_id);
+
 CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
@@ -229,3 +232,4 @@ CREATE TABLE IF NOT EXISTS elo_bot_tasks (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS elo_bot_tasks_by_stage ON elo_bot_tasks (stage, position);
+CREATE INDEX IF NOT EXISTS elo_bot_tasks_by_position ON elo_bot_tasks (position);

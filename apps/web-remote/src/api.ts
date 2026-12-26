@@ -422,14 +422,17 @@ export class EloRemoteClient {
     command: string,
     input: Record<string, unknown> = {},
     requestId?: string,
+    options?: { signal?: AbortSignal; resultOnly?: boolean },
   ): Promise<CommandResponse<T>> {
     return this.requestJson<CommandResponse<T>>(
       "/v1/command",
       {
         method: "POST",
+        signal: options?.signal,
         body: JSON.stringify({
           command,
           input,
+          resultOnly: options?.resultOnly,
           requestId: requestId ?? createRequestId(command.replace(/[^a-zA-Z0-9]/g, "_").slice(0, 16)),
         }),
       },
@@ -448,16 +451,16 @@ export class EloRemoteClient {
     );
   }
 
-  getServerInfo(): Promise<CommandResponse<ServerInfo>> {
-    return this.command<ServerInfo>("mobile:server-info", {});
+  getServerInfo(signal?: AbortSignal): Promise<CommandResponse<ServerInfo>> {
+    return this.command<ServerInfo>("mobile:server-info", {}, undefined, { signal, resultOnly: true });
   }
 
-  getHosts(): Promise<CommandResponse<HostRecord[]>> {
-    return this.command<HostRecord[]>("mobile:hosts", {});
+  getHosts(signal?: AbortSignal): Promise<CommandResponse<HostRecord[]>> {
+    return this.command<HostRecord[]>("mobile:hosts", {}, undefined, { signal, resultOnly: true });
   }
 
-  getSessions(): Promise<CommandResponse<SessionRecord[]>> {
-    return this.command<SessionRecord[]>("mobile:sessions", {});
+  getSessions(signal?: AbortSignal): Promise<CommandResponse<SessionRecord[]>> {
+    return this.command<SessionRecord[]>("mobile:sessions", {}, undefined, { signal, resultOnly: true });
   }
 
   getWorktrees(input: {
@@ -465,34 +468,34 @@ export class EloRemoteClient {
     repository?: string;
     directories?: string[];
     shownWorktrees?: string[];
-  } = {}): Promise<CommandResponse<RepositoryOverview[]>> {
-    return this.command<RepositoryOverview[]>("mobile:worktrees", input);
+  } = {}, signal?: AbortSignal): Promise<CommandResponse<RepositoryOverview[]>> {
+    return this.command<RepositoryOverview[]>("mobile:worktrees", input, undefined, { signal, resultOnly: true });
   }
 
-  getUsage(input: { fromDay?: string; throughDay?: string; providers?: string[] } = {}): Promise<
+  getUsage(input: { fromDay?: string; throughDay?: string; providers?: string[] } = {}, signal?: AbortSignal): Promise<
     CommandResponse<UsageResponse>
   > {
-    return this.command<UsageResponse>("mobile:usage", input);
+    return this.command<UsageResponse>("mobile:usage", input, undefined, { signal, resultOnly: true });
   }
 
-  getInbox(): Promise<CommandResponse<InboxResponse>> {
-    return this.command<InboxResponse>("mobile:inbox", {});
+  getInbox(signal?: AbortSignal): Promise<CommandResponse<InboxResponse>> {
+    return this.command<InboxResponse>("mobile:inbox", {}, undefined, { signal, resultOnly: true });
   }
 
   inboxAction(input: InboxActionInput): Promise<CommandResponse<InboxResponse>> {
     return this.command<InboxResponse>("mobile:inbox-action", input as unknown as Record<string, unknown>);
   }
 
-  getApprovals(): Promise<CommandResponse<ApprovalRequest[]>> {
-    return this.command<ApprovalRequest[]>("mobile:approvals", {});
+  getApprovals(signal?: AbortSignal): Promise<CommandResponse<ApprovalRequest[]>> {
+    return this.command<ApprovalRequest[]>("mobile:approvals", {}, undefined, { signal, resultOnly: true });
   }
 
   resolveApproval(id: string, allowed: boolean): Promise<CommandResponse<{ resolved: boolean }>> {
     return this.command<{ resolved: boolean }>("mobile:approval-resolve", { id, allowed });
   }
 
-  getSecretRequests(): Promise<CommandResponse<SecretRequestItem[]>> {
-    return this.command<SecretRequestItem[]>("mobile:secret-requests", {});
+  getSecretRequests(signal?: AbortSignal): Promise<CommandResponse<SecretRequestItem[]>> {
+    return this.command<SecretRequestItem[]>("mobile:secret-requests", {}, undefined, { signal, resultOnly: true });
   }
 
   submitSecret(id: string, value: string): Promise<CommandResponse<{ resolved: boolean }>> {
@@ -643,6 +646,7 @@ export class EloRemoteClient {
           signal: controller.signal,
         });
 
+        if (closed) return;
         if (response.status === 401 || response.status === 403) {
           options.onStateChange?.("offline");
           options.onUnauthorized?.();
@@ -669,7 +673,7 @@ export class EloRemoteClient {
 
         while (!closed) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (closed || done) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
           buffer = lines.pop() ?? "";

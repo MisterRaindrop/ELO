@@ -259,7 +259,7 @@ fn serve(args: &[String]) -> io::Result<u8> {
             })?
     };
     if !relay_only {
-        server.restore();
+        server.restore_startup()?;
     }
     let readiness = if endpoint.owned() {
         let mut message = serde_json::to_value(&identity)?;

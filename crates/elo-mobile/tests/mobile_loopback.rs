@@ -30,12 +30,19 @@ use url::Url;
 struct Backend {
     root: String,
     calls: AtomicUsize,
+    builds: AtomicUsize,
+    version: AtomicUsize,
     terminal_owner: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait]
 impl MobileHandlers for Backend {
+    async fn workspace_version(&self) -> CoreResult<Option<[u8; 32]>> {
+        Ok(Some([self.version.load(Ordering::SeqCst) as u8; 32]))
+    }
+
     async fn workspace(&self) -> CoreResult<Value> {
+        self.builds.fetch_add(1, Ordering::SeqCst);
         Ok(json!({
             "hosts":[{"id":"local","isLocal":true,"authRef":"local-token"}],
             "sessions":[{"id":"inside","hostID":"local","directory":self.root},
@@ -180,6 +187,8 @@ impl TestServer {
         let backend = Arc::new(Backend {
             root: root.path().to_str().unwrap().to_owned(),
             calls: AtomicUsize::new(0),
+            builds: AtomicUsize::new(0),
+            version: AtomicUsize::new(0),
             terminal_owner: Default::default(),
         });
         let (listener, memory) = match TcpListener::bind(("127.0.0.1", 0)).await {
@@ -401,6 +410,118 @@ impl RawResponse {
     async fn json(self) -> Value {
         serde_json::from_slice(&self.bytes().await).unwrap()
     }
+}
+
+#[tokio::test]
+async fn result_only_and_versioned_snapshots_skip_workspace_builds() {
+    let test = TestServer::start().await;
+    let device = test.pair(PermissionScope::FullControl).await;
+    let token = Some(device.token.as_str());
+    let builds = || test.backend.builds.load(Ordering::SeqCst);
+    let result = test
+        .raw(
+            "POST",
+            "/v1/command",
+            token,
+            &[],
+            Some(json!({"command":"mobile:bot-snapshot", "resultOnly":true})),
+        )
+        .await
+        .json()
+        .await;
+    assert_eq!(result["result"]["command"], "mobile:bot-snapshot");
+    assert_eq!(result.as_object().unwrap().len(), 1);
+    assert_eq!(builds(), 0);
+
+    let first = test
+        .raw(
+            "GET",
+            "/v1/snapshot",
+            token,
+            &[("Accept-Encoding", "gzip")],
+            None,
+        )
+        .await;
+    let etag = first.headers["etag"].clone();
+    let first = first.json().await;
+    assert!(
+        first["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mobile:result-only"))
+    );
+    let same = test
+        .raw("GET", "/v1/snapshot", token, &[], None)
+        .await
+        .json()
+        .await;
+    assert_eq!(same["workspace"], first["workspace"]);
+    let conditional = [("If-None-Match", etag.as_str())];
+    assert_eq!(
+        test.raw("GET", "/v1/snapshot", token, &conditional, None)
+            .await
+            .status,
+        304
+    );
+    assert_eq!(builds(), 1);
+
+    let legacy = test
+        .command(&device.token, "mobile:bot-snapshot", json!({}))
+        .await
+        .json()
+        .await;
+    assert_eq!(legacy["workspace"], first["workspace"]);
+    assert!(legacy["sync"]["revision"].as_u64() > first["sync"]["revision"].as_u64());
+    assert_eq!(
+        test.raw("GET", "/v1/snapshot", token, &conditional, None)
+            .await
+            .status,
+        304
+    );
+    assert_eq!(builds(), 2);
+
+    let scoped = test
+        .pair(PermissionScope::ProjectReadOnly(vec!["repo".into()]))
+        .await;
+    let scoped_response = test
+        .raw(
+            "GET",
+            "/v1/snapshot",
+            Some(&scoped.token),
+            &conditional,
+            None,
+        )
+        .await;
+    assert_eq!(scoped_response.status, 200);
+    assert_ne!(scoped_response.headers["etag"], etag);
+    assert_eq!(
+        scoped_response.json().await["workspace"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    test.backend.version.fetch_add(1, Ordering::SeqCst);
+    let changed = test
+        .raw("GET", "/v1/snapshot", token, &conditional, None)
+        .await;
+    assert_eq!(changed.status, 200);
+    assert_ne!(changed.headers["etag"], etag);
+    assert_eq!(builds(), 4);
+    let current = changed.headers["etag"].clone();
+    test.server.revoke(Some(&device.device_id)).await.unwrap();
+    assert_eq!(
+        test.raw(
+            "GET",
+            "/v1/snapshot",
+            token,
+            &[("If-None-Match", &current)],
+            None
+        )
+        .await
+        .status,
+        401
+    );
 }
 
 #[tokio::test]

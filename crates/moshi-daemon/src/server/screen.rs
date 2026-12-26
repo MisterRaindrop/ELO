@@ -1,4 +1,4 @@
-use super::State;
+use super::runtime::Runtime;
 use crate::emulation::{AlacrittyEmulator, MAX_OSC7_URI_BYTES};
 use crate::protocol::{Error, Result, encoded_len, integer};
 use crate::session::Session;
@@ -7,7 +7,6 @@ use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::time::Instant;
 
-const MAX_HISTORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HISTORY_SNAPSHOTS: usize = 32;
 const MAX_COMMAND_MARKS: usize = 2_000;
 // One page must fit the control line even with the worst JSON escaping.
@@ -17,6 +16,7 @@ const MAX_PAGE_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub(super) struct ScreenState {
     marks: VecDeque<(u64, char)>,
     started: Option<Instant>,
+    pages: VecDeque<HistorySnapshot>,
 }
 
 impl ScreenState {
@@ -36,6 +36,7 @@ impl ScreenState {
     }
 
     pub(super) fn resized(&mut self, width_changed: bool, emulator: &AlacrittyEmulator, rows: u16) {
+        self.pages.clear();
         if width_changed {
             self.marks.clear();
         } else {
@@ -123,31 +124,24 @@ impl Perform for ShellObserver {
     }
 }
 
-impl State {
-    pub(super) fn shell_action(
-        &mut self,
-        id: &str,
-        action: ShellAction,
-        deliver: bool,
-    ) -> Option<Value> {
-        let session = self.sessions.get(id)?;
+impl Runtime {
+    pub(super) fn shell_action(&mut self, action: ShellAction, deliver: bool) -> Option<Value> {
+        let session = &self.session;
         match action {
             ShellAction::Bell => deliver.then(|| json!({ "kind": "bell" })),
             ShellAction::Cwd(path) => deliver.then(|| json!({ "kind": "cwd", "path": path })),
             ShellAction::Clear(reset) => {
                 if reset || !session.emulator.screen_position().alternate {
-                    self.screen_history.retain(|page| page.session != id);
-                    if reset && let Some(screen) = self.screens.get_mut(id) {
-                        *screen = ScreenState::default();
+                    self.invalidate_cuts();
+                    self.screen.pages.clear();
+                    if reset {
+                        self.screen = ScreenState::default();
                     }
                 }
                 None
             }
             ShellAction::Mark(mark, exit_code) => {
-                let screen = match self.screens.get_mut(id) {
-                    Some(screen) => screen,
-                    None => self.screens.entry(id.to_owned()).or_default(),
-                };
+                let screen = &mut self.screen;
                 screen.record_mark(&session.emulator, mark);
                 if mark == 'C' {
                     screen.started = Some(Instant::now());
@@ -167,115 +161,127 @@ impl State {
         }
     }
 
+    pub(super) fn screen_cut(&self) -> ScreenCut {
+        ScreenCut {
+            rows: usize::from(self.meta.rows),
+            history: self.emulator.history_rows(),
+            start: self.emulator.history_start(),
+            marks: if self.emulator.screen_position().alternate {
+                VecDeque::new()
+            } else {
+                self.screen.marks.clone()
+            },
+        }
+    }
+
     pub(super) fn screen_metadata(
         &mut self,
-        id: &str,
+        cut: ScreenCut,
         generation: u64,
         attachment: &str,
         scrollback: usize,
         pageable: bool,
-    ) -> Result<Value> {
-        let session = self.session(id)?;
-        let rows = usize::from(session.meta.rows);
-        let total = rows + session.emulator.history_rows();
-        let position = session.emulator.screen_position();
-        let tail = rows + scrollback;
+    ) -> Value {
+        let tail = cut.rows + scrollback;
         let mut snapshot = json!({});
-        let mut history = None;
-        if pageable && total > tail {
-            let mut lines = VecDeque::new();
-            let mut bytes = 0;
-            for mut line in session.emulator.history_lines(0..total - tail).rev() {
-                // Keep the newest pageable rows within the cache budget. Even a
-                // pathological single row must leave room for normal history.
-                line.truncate(line.floor_char_boundary(MAX_PAGE_TEXT_BYTES));
-                line.shrink_to_fit();
-                let size = line.len() * 2 + 24;
-                if bytes + size > MAX_HISTORY_BYTES {
-                    break;
-                }
-                bytes += size;
-                lines.push_front(line);
-            }
-            history = Some(HistorySnapshot {
-                session: id.to_owned(),
+        if pageable && cut.history > scrollback {
+            self.screen
+                .pages
+                .retain(|page| page.generation != generation || page.id != attachment);
+            self.screen.pages.push_back(HistorySnapshot {
                 generation,
                 id: attachment.to_owned(),
-                lines: lines.into(),
-                bytes,
+                first: cut.start,
+                count: cut.history - scrollback,
             });
+            while self.screen.pages.len() > MAX_HISTORY_SNAPSHOTS {
+                self.screen.pages.pop_front();
+            }
             snapshot = json!({ "snapshotId": attachment, "snapshotTailLines": tail });
         }
-        if !position.alternate
-            && let Some(screen) = self.screens.get(id)
-        {
-            let marks = screen.snapshot_marks(position.trimmed, total, tail);
-            if !marks.is_empty() {
-                snapshot["snapshotCommandMarks"] = json!(marks);
-            }
+        let marks = ScreenState {
+            marks: cut.marks,
+            ..Default::default()
         }
-        if let Some(history) = history {
-            self.screen_history.retain(|page| {
-                page.session != id || page.generation != generation || page.id != attachment
-            });
-            self.screen_history.push_back(history);
-            while self.screen_history.len() > MAX_HISTORY_SNAPSHOTS
-                || self
-                    .screen_history
-                    .iter()
-                    .map(|page| page.bytes)
-                    .sum::<usize>()
-                    > MAX_HISTORY_BYTES
-            {
-                self.screen_history.pop_front();
-            }
+        .snapshot_marks(cut.start, cut.rows + cut.history, tail);
+        if !marks.is_empty() {
+            snapshot["snapshotCommandMarks"] = json!(marks);
         }
-        Ok(snapshot)
+        snapshot
+    }
+
+    pub(super) fn forget_pages(&mut self, generation: u64) {
+        self.screen.pages.retain(|p| p.generation != generation);
     }
 
     pub(super) fn screen_page(
         &self,
-        id: &str,
         generation: u64,
         snapshot_id: &str,
         params: &Map<String, Value>,
     ) -> Result<Value> {
-        let Some(page) = self.screen_history.iter().find(|page| {
-            page.generation == generation && page.session == id && page.id == snapshot_id
-        }) else {
-            return Ok(json!({
-                "snapshotId": snapshot_id, "lines": [], "startLine": 0, "nextCursor": null,
-                "done": true, "staleSnapshot": true,
-            }));
+        let Some(page) = self
+            .screen
+            .pages
+            .iter()
+            .find(|page| page.generation == generation && page.id == snapshot_id)
+        else {
+            return Ok(stale(snapshot_id));
         };
-        page.read_page(params)
+        let start = self.emulator.history_start();
+        page.read_page(params, |index| {
+            let absolute = page.first + index as u64;
+            let offset = absolute.checked_sub(start)? as usize;
+            if offset >= self.emulator.history_rows() {
+                return None;
+            }
+            self.emulator.history_lines(offset..offset + 1).next()
+        })
     }
 }
 
-pub(super) struct HistorySnapshot {
-    pub session: String,
-    pub generation: u64,
+// Only scrollback lines, never mutable viewport cells, are indexed. Reflow
+// and clear invalidate the index. Trimming is checked at page read time.
+pub(super) struct ScreenCut {
+    rows: usize,
+    history: usize,
+    start: u64,
+    marks: VecDeque<(u64, char)>,
+}
+
+struct HistorySnapshot {
+    generation: u64,
     id: String,
-    lines: Vec<String>,
-    bytes: usize,
+    first: u64,
+    count: usize,
+}
+
+pub(super) fn stale(snapshot_id: &str) -> Value {
+    json!({
+        "snapshotId": snapshot_id, "lines": [], "startLine": 0, "nextCursor": null,
+        "done": true, "staleSnapshot": true,
+    })
 }
 
 impl HistorySnapshot {
-    fn read_page(&self, params: &Map<String, Value>) -> Result<Value> {
+    fn read_page(
+        &self,
+        params: &Map<String, Value>,
+        mut read: impl FnMut(usize) -> Option<String>,
+    ) -> Result<Value> {
         let snapshot_id = &self.id;
         let end = if let Some(cursor) = params.get("cursor") {
             let cursor = cursor.as_str().unwrap_or_default();
-            let position = cursor
+            cursor
                 .strip_prefix(snapshot_id)
                 .and_then(|s| s.strip_prefix(':'))
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|end| {
-                    *end > 0 && *end <= self.lines.len() && cursor == format!("{snapshot_id}:{end}")
+                    *end > 0 && *end <= self.count && cursor == format!("{snapshot_id}:{end}")
                 })
-                .ok_or_else(|| Error::new("Invalid terminal history cursor"))?;
-            position
+                .ok_or_else(|| Error::new("Invalid terminal history cursor"))?
         } else {
-            self.lines.len()
+            self.count
         };
         let count = params
             .get("lines")
@@ -284,18 +290,25 @@ impl HistorySnapshot {
             .unwrap_or(1)
             .clamp(1, 5_000) as usize;
         let mut bytes = 0;
-        let mut start = end;
-        for line in self.lines[end.saturating_sub(count)..end].iter().rev() {
-            bytes += encoded_len(line).map_err(std::io::Error::from)? + 1;
-            // A cached row can exceed the target page size after JSON escaping.
-            // Its raw size is capped at insertion, so it fits on the wire by itself.
-            if start < end && bytes > MAX_PAGE_TEXT_BYTES {
+        let mut lines = Vec::new();
+        for index in (end.saturating_sub(count)..end).rev() {
+            let Some(mut line) = read(index) else {
+                if lines.is_empty() {
+                    return Ok(stale(snapshot_id));
+                }
+                break;
+            };
+            line.truncate(line.floor_char_boundary(MAX_PAGE_TEXT_BYTES));
+            bytes += encoded_len(&line).map_err(std::io::Error::from)? + 1;
+            if !lines.is_empty() && bytes > MAX_PAGE_TEXT_BYTES {
                 break;
             }
-            start -= 1;
+            lines.push(line);
         }
+        lines.reverse();
+        let start = end - lines.len();
         Ok(json!({
-            "snapshotId": snapshot_id, "lines": &self.lines[start..end], "startLine": start,
+            "snapshotId": snapshot_id, "lines": lines, "startLine": start,
             "nextCursor": (start > 0).then(|| format!("{snapshot_id}:{start}")), "done": start == 0,
         }))
     }
@@ -397,14 +410,15 @@ mod tests {
     #[test]
     fn one_oversized_history_row_advances_the_cursor() {
         let page = HistorySnapshot {
-            session: "session".into(),
+            first: 0,
             generation: 1,
             id: "snap".into(),
-            lines: vec!["  older  中".into(), "\"".repeat(MAX_PAGE_TEXT_BYTES)],
-            bytes: 0,
+            count: 2,
         };
+        let lines = ["  older  中".into(), "\"".repeat(MAX_PAGE_TEXT_BYTES)];
+        let read = |index: usize| lines.get(index).cloned();
         let result = page
-            .read_page(json!({"lines": 10}).as_object().unwrap())
+            .read_page(json!({"lines": 10}).as_object().unwrap(), read)
             .map_err(|error| error.reply("test"))
             .unwrap();
         assert_eq!(result["lines"].as_array().unwrap().len(), 1);
@@ -415,7 +429,7 @@ mod tests {
         assert_eq!(result["nextCursor"], "snap:1");
         assert!(crate::protocol::encode(&result).is_ok());
         let result = page
-            .read_page(json!({"cursor": "snap:1"}).as_object().unwrap())
+            .read_page(json!({"cursor": "snap:1"}).as_object().unwrap(), read)
             .map_err(|error| error.reply("test"))
             .unwrap();
         assert_eq!(result["lines"], json!(["  older  中"]));

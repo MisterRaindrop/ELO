@@ -1,9 +1,9 @@
 //! Persistent grants keyed by both the saved host ID and its SSH identity.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use elo_protocol::{
@@ -113,12 +113,26 @@ fn now_ms() -> u64 {
 #[derive(Clone)]
 pub struct RemoteShareStore {
     data: PathBuf,
+    #[cfg(test)]
+    pub(crate) reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Scoped to one UI projection. Authorization always re-reads the live ledger.
+#[derive(Default)]
+pub(crate) struct ShareSnapshot(HashMap<String, RemoteShareRecord>);
+
+impl ShareSnapshot {
+    pub(crate) fn get(&self, host_id: &str) -> Option<&RemoteShareRecord> {
+        self.0.get(host_id)
+    }
 }
 
 impl RemoteShareStore {
     pub fn new(data_directory: impl Into<PathBuf>) -> Self {
         Self {
             data: data_directory.into(),
+            #[cfg(test)]
+            reads: Default::default(),
         }
     }
 
@@ -126,8 +140,21 @@ impl RemoteShareStore {
         Ok(files::physical_path(&self.data)?.join("agent-hub-remote-shares.json"))
     }
 
-    fn read(path: &Path) -> CoreResult<Ledger> {
-        let file = files::snapshot(path, TEXT_LIMIT)?;
+    pub(crate) fn snapshot(&self) -> CoreResult<ShareSnapshot> {
+        Ok(ShareSnapshot(
+            self.read()?
+                .records
+                .into_iter()
+                .map(|record| (record.host_id.clone(), record))
+                .collect(),
+        ))
+    }
+
+    fn read(&self) -> CoreResult<Ledger> {
+        #[cfg(test)]
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = files::snapshot(&self.path()?, TEXT_LIMIT)?;
         Self::parse(file.as_ref())
     }
 
@@ -188,16 +215,13 @@ impl RemoteShareStore {
 
     pub fn for_host(&self, host: &HostRecord) -> CoreResult<Option<RemoteShareRecord>> {
         let key = host_target_key(host)?;
-        Ok(Self::read(&self.path()?)?
-            .get(&host.id)
-            .cloned()
-            .map(|mut record| {
-                if record.target_key != key {
-                    record.enabled = false;
-                    record.policy = SharePolicy::default();
-                }
-                record
-            }))
+        Ok(self.read()?.get(&host.id).cloned().map(|mut record| {
+            if record.target_key != key {
+                record.enabled = false;
+                record.policy = SharePolicy::default();
+            }
+            record
+        }))
     }
 
     pub fn active_grant(&self, host: &HostRecord) -> CoreResult<Option<RemoteShareRecord>> {
@@ -205,13 +229,11 @@ impl RemoteShareStore {
     }
 
     pub fn valid(&self, grant: &RemoteShareRecord) -> CoreResult<bool> {
-        Ok(Self::read(&self.path()?)?
-            .get(&grant.host_id)
-            .is_some_and(|stored| {
-                stored.enabled
-                    && stored.target_key == grant.target_key
-                    && stored.grant_epoch == grant.grant_epoch
-            }))
+        Ok(self.read()?.get(&grant.host_id).is_some_and(|stored| {
+            stored.enabled
+                && stored.target_key == grant.target_key
+                && stored.grant_epoch == grant.grant_epoch
+        }))
     }
 
     pub fn enable(

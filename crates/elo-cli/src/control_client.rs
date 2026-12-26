@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::{Client, Method, header};
@@ -44,14 +45,45 @@ pub struct Response {
     status_fields: Option<String>,
 }
 
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+static CONTROL_CLIENT: OnceLock<Client> = OnceLock::new();
+
+enum SendError {
+    Transport(reqwest::Error),
+    Oversized,
+}
+impl From<reqwest::Error> for SendError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+fn append_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> Result<(), SendError> {
+    if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
+        return Err(SendError::Oversized);
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
 pub async fn call(request: &Request, env: &Environment) -> Result<Response, String> {
     call_with(
         request,
         env,
         async |client: Client, request: reqwest::Request| {
-            let response = client.execute(request).await?;
+            let mut response = client.execute(request).await?;
             let status = response.status();
-            Ok((status, response.text().await?))
+            let length = response.content_length().unwrap_or_default();
+            if length > MAX_RESPONSE_BYTES as u64 {
+                return Err(SendError::Oversized);
+            }
+            let mut bytes = Vec::with_capacity(length as usize);
+            while let Some(chunk) = response.chunk().await? {
+                append_chunk(&mut bytes, &chunk)?;
+            }
+            let text = String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            Ok((status, text))
         },
     )
     .await
@@ -59,10 +91,7 @@ pub async fn call(request: &Request, env: &Environment) -> Result<Response, Stri
 
 async fn call_with<F>(request: &Request, env: &Environment, send: F) -> Result<Response, String>
 where
-    F: AsyncFnOnce(
-        Client,
-        reqwest::Request,
-    ) -> Result<(reqwest::StatusCode, String), reqwest::Error>,
+    F: AsyncFnOnce(Client, reqwest::Request) -> Result<(reqwest::StatusCode, String), SendError>,
 {
     let required = |key| {
         env.text(key)
@@ -86,11 +115,18 @@ where
         message
     };
     // Decisions, verification and worker waits can legitimately block indefinitely.
-    let client = Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(&transport_error)?;
+    let client = match CONTROL_CLIENT.get() {
+        Some(client) => client.clone(),
+        None => {
+            let client = Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(4)
+                .build()
+                .map_err(&transport_error)?;
+            CONTROL_CLIENT.get_or_init(|| client).clone()
+        }
+    };
     let method = if request.body.is_some() {
         Method::POST
     } else {
@@ -106,7 +142,10 @@ where
             .json(body);
     }
     let wire = builder.build().map_err(&transport_error)?;
-    let (status, text) = send(client, wire).await.map_err(transport_error)?;
+    let (status, text) = send(client, wire).await.map_err(|error| match error {
+        SendError::Transport(error) => transport_error(error),
+        SendError::Oversized => "ControlServer response exceeds 8 MiB".to_string(),
+    })?;
     decode(request.action, status, text)
 }
 
@@ -673,4 +712,15 @@ mod tests {
             assert_eq!(response.human(action), expected);
         }
     }
+}
+
+#[test]
+fn chunked_control_body_cannot_exceed_the_limit() {
+    let mut body = vec![0; MAX_RESPONSE_BYTES - 1];
+    assert!(append_chunk(&mut body, b"a").is_ok());
+    assert!(matches!(
+        append_chunk(&mut body, b"b"),
+        Err(SendError::Oversized)
+    ));
+    assert_eq!(body.len(), MAX_RESPONSE_BYTES);
 }

@@ -431,12 +431,13 @@ async fn claude_and_codex_jsonl_and_incremental_cursor() {
     let next = call(
         &mut peer,
         "mobile:session-chat",
-        json!({"sessionId":"claude:c1","cursor":a["cursor"]}),
+        json!({"sessionId":"claude:c1","cursor":a["cursor"],"eventsOnly":true}),
         200,
     )
     .await;
     assert_eq!(next["events"].as_array().unwrap().len(), 1);
     assert_eq!(next["events"][0]["text"], "next");
+    assert!(next.get("turns").is_none());
     let b = call(
         &mut peer,
         "mobile:session-chat",
@@ -550,12 +551,12 @@ async fn approval_wakes_local_relay_without_card_or_session_data() {
             if let Some(event) = event {
                 host.push_wake(event);
             }
-            let mut health = rx.recv().await.unwrap();
-            let mut wire = String::new();
-            health.read_to_string(&mut wire).await.unwrap();
-            assert!(wire.starts_with("GET /healthz "));
-            assert!(!wire.contains("mock-host-secret"));
             if event.is_none() {
+                let mut health = rx.recv().await.unwrap();
+                let mut wire = String::new();
+                health.read_to_string(&mut wire).await.unwrap();
+                assert!(wire.starts_with("GET /healthz "));
+                assert!(!wire.contains("mock-host-secret"));
                 // A stalled Relay must never delay a decision.
                 let cards = call(&mut peer, "mobile:approvals", json!({}), 200).await;
                 call(
@@ -565,12 +566,11 @@ async fn approval_wakes_local_relay_without_card_or_session_data() {
                     200,
                 )
                 .await;
+                health
+                    .write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"capabilities\":[\"push_v1\"]}")
+                    .await
+                    .unwrap();
             }
-            health
-                .write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"capabilities\":[\"push_v1\"]}")
-                .await
-                .unwrap();
-            drop(health);
             let mut post = rx.recv().await.unwrap();
             let mut bytes = String::new();
             post.read_to_string(&mut bytes).await.unwrap();
@@ -591,6 +591,103 @@ async fn approval_wakes_local_relay_without_card_or_session_data() {
     .await
     .unwrap();
     assert!(!request.await.unwrap());
+}
+
+#[tokio::test]
+async fn push_wake_rechecks_capability_after_auth_failure_and_never_retries_post() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let client = PushWake::local_socket("mock-host-secret", move || {
+        let (client, server) = UnixStream::pair()?;
+        tx.try_send(server).unwrap();
+        Ok(client)
+    })
+    .unwrap();
+    let relay = async {
+        for (method, response) in [
+            ("GET", "200 OK\r\n\r\n{\"capabilities\":[\"push_v1\"]}"),
+            ("POST", "401 Unauthorized\r\n\r\n"),
+            ("GET", "200 OK\r\n\r\n{\"capabilities\":[]}"),
+        ] {
+            let mut socket = rx.recv().await.unwrap();
+            let mut wire = String::new();
+            socket.read_to_string(&mut wire).await.unwrap();
+            assert!(wire.starts_with(method));
+            assert_eq!(wire.contains("mock-host-secret"), method == "POST");
+            socket
+                .write_all(format!("HTTP/1.0 {response}").as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    let wakes = async {
+        assert!(client.send(WakeEvent::AgentCompleted).await.is_err());
+        assert!(client.send(WakeEvent::AgentError).await.is_err());
+    };
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(relay, wakes);
+    })
+    .await
+    .unwrap();
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn push_wake_reuses_the_http_connection_and_probes_once_per_instance() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let relay = async {
+        for _ in 0..2 {
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            for method in ["GET", "POST", "POST"] {
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert!(socket.read_line(&mut head).await.unwrap() > 0);
+                }
+                assert!(head.starts_with(method));
+                assert_eq!(head.contains("mock-host-secret"), method == "POST");
+                let len = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(0, |length| length.parse::<usize>().unwrap());
+                let mut bytes = vec![0; len];
+                socket.read_exact(&mut bytes).await.unwrap();
+                let payload = if method == "GET" {
+                    r#"{"capabilities":["push_v1"]}"#
+                } else {
+                    r#"{"ok":true,"apns_configured":true,"attempted":2,"delivered":1,"pruned":1}"#
+                };
+                socket
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}",
+                            payload.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let wakes = async {
+        for _ in 0..2 {
+            let client = PushWake::new(&origin, None, "mock-host-secret").unwrap();
+            client.send(WakeEvent::AgentCompleted).await.unwrap();
+            client.clone().send(WakeEvent::AgentError).await.unwrap();
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(relay, wakes);
+    })
+    .await
+    .unwrap();
 }
 
 #[test]

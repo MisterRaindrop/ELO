@@ -3,7 +3,7 @@ use std::io;
 use std::time::Duration;
 
 use elo_mobile::handlers::TerminalSubscription;
-use elo_mobile::terminal_stream::{FrameKind, TerminalFrame};
+use elo_mobile::terminal_stream::{FrameKind, MAX_PAYLOAD, TerminalFrame};
 use elo_protocol::error::{CoreError, CoreResult};
 use elo_terminal_delivery::AuthorityScreen;
 use serde_json::{Value, json};
@@ -23,13 +23,45 @@ pub(super) enum Action {
     Resize((u16, u16)),
 }
 
-pub(super) struct Request {
-    action: Action,
-    reply: oneshot::Sender<io::Result<()>>,
+pub(super) enum Request {
+    Input(Action, oneshot::Sender<io::Result<()>>),
+    Screen(oneshot::Sender<io::Result<Value>>),
+    Viewport(u64, oneshot::Sender<Delta>),
 }
 
 pub(super) trait Control {
     async fn apply(&mut self, action: &Action) -> io::Result<()>;
+}
+
+pub(super) async fn apply_input(
+    control: &mut impl Control,
+    output: &watch::Sender<Output>,
+    action: Action,
+    reply: oneshot::Sender<io::Result<()>>,
+) -> io::Result<()> {
+    if reply.is_closed() {
+        return Ok(());
+    }
+    let result = timeout(Duration::from_secs(5), control.apply(&action)).await?;
+    if result.is_ok()
+        && let Action::Resize(size) = action
+    {
+        output.send_modify(|out| {
+            if out.size != size {
+                out.size = size;
+                out.viewport = None;
+                if let Some(screen) = &mut out.screen {
+                    let _ = screen.resize(size.0, size.1);
+                }
+            }
+        });
+    }
+    let failed = result.is_err();
+    let _ = reply.send(result);
+    if failed {
+        return Err(io::Error::other("terminal input failed"));
+    }
+    Ok(())
 }
 
 pub(super) async fn process_input(
@@ -37,94 +69,153 @@ pub(super) async fn process_input(
     mut input: mpsc::Receiver<Request>,
     output: &watch::Sender<Output>,
 ) -> io::Result<i32> {
-    while let Some(request) = input.recv().await {
-        if request.reply.is_closed() {
-            continue;
-        }
-        let result = timeout(Duration::from_secs(5), control.apply(&request.action)).await?;
-        if result.is_ok()
-            && let Action::Resize((cols, rows)) = request.action
-        {
-            // Dimensions were validated before sending the resize.
-            output.send_modify(|out| {
-                let _ = out.screen.resize(cols, rows);
-            });
-        }
-        let failed = result.is_err();
-        let _ = request.reply.send(result);
-        if failed {
-            break;
-        }
+    while let Some(Request::Input(action, reply)) = input.recv().await {
+        apply_input(&mut control, output, action, reply).await?;
     }
     Ok(-1)
 }
 
-// Cursor counts complete UTF-8 chunks. Slow clients replay from a bounded
-// history or get a screen reset without applying backpressure to the PTY.
+const HISTORY_BYTES: usize = 256 * 1024;
+const HISTORY_CHUNKS: usize = 4096;
+
+// Cursor counts complete UTF-8 chunks, independently of daemon stream sequences.
+// Only a PTY owned here needs a VT parser. Daemon sessions retain a viewport
+// at one cursor plus bounded UTF-8 deltas, never a second terminal grid.
 pub(super) struct Output {
-    screen: AuthorityScreen,
+    screen: Option<Box<AuthorityScreen>>,
+    size: (u16, u16),
+    viewport: Option<(u64, String)>,
     chunks: VecDeque<String>,
     bytes: usize,
     cursor: u64,
     exit: Option<i32>,
 }
 
-impl Output {
-    pub(super) fn push(&mut self, bytes: &[u8]) {
-        let text = self.screen.feed(bytes).text;
-        if !text.is_empty() {
-            self.cursor += 1;
-            self.bytes += text.len();
-            self.chunks.push_back(text);
-            while self.bytes > 256 * 1024 || self.chunks.len() > 4096 {
-                self.bytes -= self.chunks.pop_front().unwrap().len();
-            }
-        }
+pub(super) struct Delta {
+    data: String,
+    reset: bool,
+    cursor: u64,
+    exit: Option<i32>,
+}
+
+impl Delta {
+    fn json(self) -> Value {
+        json!({"cursor":self.cursor,"data":self.data,"exitCode":self.exit,"reset":self.reset,"truncated":self.reset})
     }
 
-    fn delta(&self, cursor: u64) -> CoreResult<(String, bool)> {
-        let count = self
-            .cursor
-            .checked_sub(cursor)
-            .ok_or_else(|| CoreError::invalid_argument("invalid terminal cursor"))?;
-        if count > self.chunks.len() as u64 {
-            return Ok((self.screen.snapshot_ansi(0), true));
-        }
-        Ok((
-            self.chunks
-                .range(self.chunks.len() - count as usize..)
-                .map(String::as_str)
-                .collect(),
-            false,
-        ))
-    }
-
-    fn json(&self, cursor: u64) -> CoreResult<Value> {
-        let (data, reset) = self.delta(cursor)?;
-        Ok(
-            json!({"cursor":self.cursor,"data":data,"exitCode":self.exit,"reset":reset,"truncated":reset}),
-        )
-    }
-
-    fn frame(&self, cursor: u64, resync: bool) -> Option<TerminalFrame> {
-        if cursor == self.cursor {
-            return self.exit.map(|code| TerminalFrame::exit(cursor, code));
-        }
-        let (data, reset) = self.delta(cursor).ok()?;
-        let kind = match (reset, resync) {
+    fn frame(self, resync: bool) -> TerminalFrame {
+        let kind = match (self.reset, resync) {
             (false, _) => FrameKind::Data,
             (true, true) => FrameKind::Reset,
             (true, false) => FrameKind::GapError,
         };
-        Some(TerminalFrame {
+        TerminalFrame {
             kind,
             cursor: self.cursor,
             truncated: kind == FrameKind::Reset,
-            payload: if kind == FrameKind::GapError {
-                Vec::new()
+            payload: self.data.into_bytes(),
+        }
+    }
+}
+
+impl Output {
+    fn new(size: (u16, u16), local: bool) -> CoreResult<Self> {
+        Ok(Self {
+            screen: if local {
+                Some(Box::new(AuthorityScreen::new(size.0, size.1, 200)?))
             } else {
-                data.into_bytes()
+                None
             },
+            size,
+            viewport: None,
+            chunks: VecDeque::new(),
+            bytes: 0,
+            cursor: 0,
+            exit: None,
+        })
+    }
+
+    pub(super) fn push(&mut self, bytes: &[u8]) {
+        let text = self.screen.as_mut().expect("local PTY").feed(bytes).text;
+        self.push_text(text);
+    }
+
+    pub(super) fn initialize_daemon(&mut self, ansi: String) {
+        if ansi.len() > HISTORY_BYTES {
+            self.set_viewport(ansi, true);
+        } else {
+            self.push_text(ansi);
+        }
+    }
+
+    pub(super) fn push_text(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.cursor += 1;
+        self.bytes += text.len();
+        self.chunks.push_back(text);
+        while self.bytes > HISTORY_BYTES || self.chunks.len() > HISTORY_CHUNKS {
+            self.bytes -= self.chunks.pop_front().unwrap().len();
+        }
+        if self
+            .viewport
+            .as_ref()
+            .is_some_and(|(cut, _)| self.cursor - cut > self.chunks.len() as u64)
+        {
+            self.viewport = None;
+        }
+    }
+
+    pub(super) fn set_viewport(&mut self, ansi: String, upstream_gap: bool) {
+        if upstream_gap {
+            // A daemon gap invalidates every older mobile cursor. An ordinary
+            // subscriber recovery must leave other clients' deltas untouched.
+            self.chunks.clear();
+            self.bytes = 0;
+            self.cursor += 1;
+        }
+        self.viewport = Some((self.cursor, ansi));
+    }
+
+    pub(super) fn screen_response(&self, text: &str) -> Value {
+        json!({"ok":true, "cursor":self.cursor, "text":text,
+            "columns":self.size.0, "rows":self.size.1})
+    }
+
+    // None means a daemon viewport is required. Strict subscribers take the
+    // empty GapError branch before any rendering, IPC or payload allocation.
+    pub(super) fn delta(&self, cursor: u64, resync: bool) -> Option<Delta> {
+        let count = self.cursor.checked_sub(cursor)?;
+        let reset = count > self.chunks.len() as u64;
+        let (mut data, replay) = if !reset {
+            (String::new(), count)
+        } else if !resync {
+            (String::new(), 0)
+        } else if let Some(screen) = &self.screen {
+            let mut ansi = screen.snapshot_ansi(0);
+            if ansi.len() > MAX_PAYLOAD {
+                // Pathologically dense cell styling can exceed the mobile wire
+                // limit. Preserve the visible text without splitting an escape.
+                ansi = format!("\x1bc{}", screen.screen_text(0).replace('\n', "\r\n"));
+                ansi.truncate(ansi.floor_char_boundary(MAX_PAYLOAD));
+            }
+            (ansi, 0)
+        } else {
+            let (cut, viewport) = self.viewport.as_ref()?;
+            (viewport.clone(), self.cursor - cut)
+        };
+        for chunk in self.chunks.range(self.chunks.len() - replay as usize..) {
+            if data.len() + chunk.len() > MAX_PAYLOAD {
+                return None;
+            }
+            data.push_str(chunk);
+        }
+        Some(Delta {
+            data,
+            reset,
+            cursor: self.cursor,
+            exit: self.exit,
         })
     }
 }
@@ -150,13 +241,12 @@ impl Terminal {
         backend: Backend,
     ) -> CoreResult<Self> {
         let (input, requests) = mpsc::channel(16);
-        let (tx, output) = watch::channel(Output {
-            screen: AuthorityScreen::new(cols, rows, 200)?,
-            chunks: VecDeque::new(),
-            bytes: 0,
-            cursor: 0,
-            exit: None,
-        });
+        let mut backend = backend;
+        let mut state = Output::new((cols, rows), matches!(backend, Backend::Pty(_)))?;
+        if let Backend::Daemon(daemon) = &mut backend {
+            daemon.initialize(&mut state);
+        }
+        let (tx, output) = watch::channel(state);
         let task = tokio::spawn(async move {
             let status = match backend {
                 Backend::Pty(pty) => pty.run(requests, &tx).await,
@@ -184,11 +274,11 @@ impl Terminal {
         self.task.abort();
     }
 
-    pub fn opened(&self, input: &Value, reused: bool) -> CoreResult<Value> {
-        let state = self.output.borrow();
+    pub async fn opened(&self, input: &Value, reused: bool) -> CoreResult<Value> {
+        let current = self.output.borrow().cursor;
         let cursor = input["lastCursor"]
             .as_u64()
-            .filter(|&cursor| reused && input["generation"] == self.id && cursor <= state.cursor);
+            .filter(|&cursor| reused && input["generation"] == self.id && cursor <= current);
         let mut result = json!({
             "connectionId":self.id, "transport":self.transport, "sessionID":self.source,
             "generation":self.id, "resumed":cursor.is_some()
@@ -197,21 +287,48 @@ impl Terminal {
             result["attachmentId"] = json!(attachment);
         }
         if reused || input["initialOutput"] == 1 {
-            result["initialOutput"] = state.json(cursor.unwrap_or(0))?;
+            result["initialOutput"] = self.delta(cursor.unwrap_or(0), true).await?.json();
         }
         Ok(result)
     }
 
-    pub fn screen(&self) -> Value {
-        let out = self.output.borrow();
-        json!({"ok":true, "cursor":out.cursor, "text":out.screen.screen_text(0),
-            "columns":out.screen.size().columns, "rows":out.screen.size().rows})
+    async fn delta(&self, cursor: u64, resync: bool) -> CoreResult<Delta> {
+        {
+            let out = self.output.borrow();
+            if cursor > out.cursor {
+                return Err(CoreError::invalid_argument("invalid terminal cursor"));
+            }
+            if let Some(delta) = out.delta(cursor, resync) {
+                return Ok(delta);
+            }
+        }
+        let (reply, done) = oneshot::channel();
+        self.input
+            .send(Request::Viewport(cursor, reply))
+            .await
+            .map_err(|_| missing())?;
+        done.await.map_err(|_| missing())
+    }
+
+    pub async fn screen(&self) -> CoreResult<Value> {
+        {
+            let out = self.output.borrow();
+            if let Some(screen) = &out.screen {
+                return Ok(out.screen_response(&screen.screen_text(0)));
+            }
+        }
+        let (reply, done) = oneshot::channel();
+        self.input
+            .send(Request::Screen(reply))
+            .await
+            .map_err(|_| missing())?;
+        done.await.map_err(|_| missing())?.map_err(io_error)
     }
 
     pub async fn send(&self, action: Action) -> CoreResult<()> {
         let (reply, done) = oneshot::channel();
         self.input
-            .send(Request { action, reply })
+            .send(Request::Input(action, reply))
             .await
             .map_err(|_| missing())?;
         done.await.map_err(|_| missing())?.map_err(io_error)
@@ -229,7 +346,7 @@ impl Terminal {
             )
             .await;
         }
-        self.output.borrow().json(cursor)
+        Ok(self.delta(cursor, true).await?.json())
     }
 
     pub fn subscribe(&self, mut cursor: u64, resync: bool) -> CoreResult<TerminalSubscription> {
@@ -239,9 +356,21 @@ impl Terminal {
         }
         let initial_cursor = cursor;
         let (tx, frames) = mpsc::channel(2);
+        let terminal = self.clone();
         tokio::spawn(async move {
             loop {
-                let frame = output.borrow_and_update().frame(cursor, resync);
+                let (current, exit) = {
+                    let state = output.borrow_and_update();
+                    (state.cursor, state.exit)
+                };
+                let frame = if current == cursor {
+                    exit.map(|code| TerminalFrame::exit(cursor, code))
+                } else {
+                    match terminal.delta(cursor, resync).await {
+                        Ok(delta) => Some(delta.frame(resync)),
+                        Err(_) => break,
+                    }
+                };
                 if let Some(frame) = frame {
                     cursor = frame.cursor;
                     let last = matches!(frame.kind, FrameKind::GapError | FrameKind::Exit);
@@ -260,5 +389,53 @@ impl Terminal {
             initial_cursor,
             frames,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_history_handles_strict_gaps_and_replays_from_a_daemon_viewport() {
+        let mut out = Output::new((80, 24), false).unwrap();
+        assert!(out.screen.is_none());
+        for _ in 0..=HISTORY_CHUNKS {
+            out.push_text("x".into());
+        }
+        assert_eq!(out.chunks.len(), HISTORY_CHUNKS);
+        let strict = out.delta(0, false).unwrap().frame(false);
+        assert_eq!(strict.kind, FrameKind::GapError);
+        assert!(strict.payload.is_empty());
+        assert!(out.delta(0, true).is_none());
+        let cut = out.cursor;
+        out.set_viewport("viewport".into(), false);
+        out.push_text("后".into());
+        assert_eq!(out.delta(cut, true).unwrap().data, "后");
+        let reset = out.delta(0, true).unwrap().frame(true);
+        assert_eq!(reset.kind, FrameKind::Reset);
+        assert_eq!(reset.payload, "viewport后".as_bytes());
+        out.push_text("y".repeat(HISTORY_BYTES + 1));
+        assert!(out.viewport.is_none());
+        assert!(out.chunks.is_empty());
+    }
+
+    #[test]
+    fn local_pty_retains_split_utf8_and_only_restores_the_visible_grid() {
+        let mut out = Output::new((12, 2), true).unwrap();
+        out.push(b"old\r\nsecond\r\n");
+        for _ in 0..HISTORY_CHUNKS {
+            out.push(b"\r");
+        }
+        let cursor = out.cursor;
+        out.push(&"新".as_bytes()[..1]);
+        assert_eq!(out.cursor, cursor);
+        out.push(&"新".as_bytes()[1..]);
+        assert_eq!(out.delta(cursor, true).unwrap().data, "新");
+        let reset = out.delta(0, true).unwrap();
+        assert!(reset.reset);
+        assert!(reset.data.contains('新'));
+        assert!(!reset.data.contains("old"));
+        assert!(out.delta(0, false).unwrap().data.is_empty());
     }
 }

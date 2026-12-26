@@ -89,6 +89,27 @@ fn pairing_expiry_legacy_import_and_durable_revocation() {
         auth.authenticate("scoped-token", None).unwrap().scope,
         PermissionScope::ProjectReadOnly(vec!["repo".to_owned()])
     );
+    // A second connection can revoke or narrow a scope inside the cache TTL.
+    let old = auth.authenticate(legacy_token, None).unwrap();
+    let other = rusqlite::Connection::open(&database).unwrap();
+    other
+        .execute(
+            "UPDATE mobile_devices SET scope=?1 WHERE id='full'",
+            [r#""read-only""#],
+        )
+        .unwrap();
+    assert!(!auth.is_active(&old));
+    assert_eq!(
+        auth.authenticate(legacy_token, None).unwrap().scope,
+        PermissionScope::ReadOnly
+    );
+    other
+        .execute("UPDATE mobile_devices SET revoked=1 WHERE id='full'", [])
+        .unwrap();
+    assert!(auth.authenticate(legacy_token, None).is_err());
+    other
+        .execute("UPDATE mobile_devices SET revoked=0 WHERE id='full'", [])
+        .unwrap();
     assert_eq!(auth.revoke(Some("full")).unwrap(), 1);
     let reopened = Arc::new(DeviceStore::open(&database).unwrap());
     assert_eq!(reopened.import_legacy(folder.path()).unwrap(), 0);
