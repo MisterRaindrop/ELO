@@ -25,8 +25,8 @@
 
   /* Foreground Hierarchy */
   --elo-fg: rgba(255, 255, 255, 0.94);
-  --elo-secondary: rgba(235, 235, 245, 0.74);
-  --elo-muted: rgba(235, 235, 245, 0.48);
+  --elo-secondary: #c5c5ce;
+  --elo-muted: #a6a6b1;
 
   /* Interactive States */
   --elo-hover: rgba(255, 255, 255, 0.06);
@@ -139,7 +139,7 @@
   --elo-card: var(--skin-card, #1d1d20);
   --elo-border: var(--skin-border, rgba(255, 255, 255, 0.075));
   --elo-fg: var(--skin-text, rgba(255, 255, 255, 0.94));
-  --elo-muted: var(--skin-muted, rgba(235, 235, 245, 0.48));
+  --elo-muted: var(--skin-muted, #a6a6b1);
 }
 
 [data-theme="light"] .hub-layout[data-skin] {
@@ -149,6 +149,15 @@
   --elo-border: var(--skin-border, rgba(20, 20, 19, 0.08));
   --elo-fg: var(--skin-text, #141413);
   --elo-muted: var(--skin-muted, #73726c);
+}
+
+/* Preserve the token contrast on hints that otherwise multiply text alpha. */
+:root:not([data-theme="light"]) .daily-chat-draft__shortcut,
+:root:not([data-theme="light"]) .new-session__composer.daily-chat-draft__composer > textarea::placeholder,
+:root:not([data-theme="light"]) .fast-composer-card__input::placeholder,
+:root:not([data-theme="light"]) .command-palette__input::placeholder {
+  color: var(--elo-muted);
+  opacity: 1;
 }
 
 @keyframes elo-dot-pulse {

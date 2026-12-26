@@ -175,10 +175,31 @@ function conflictsWithTarget(activeBinding: DailyChatTargetBinding, target: Dail
     : activeBinding.kind === "cli" && activeBinding.accountId === target.accountId;
 }
 
+// Floating Chat sends a one-line workspace header over the existing text-only IPC field.
+// Keep it separate in the local transcript and restore it only for the model (including retries).
+type WorkspaceUserEntry = DailyChatTranscriptUserEntry & { workspaceContext?: string };
+
+function splitWorkspacePrompt(text: string): { text: string; workspaceContext?: string } {
+  const workspaceContext = /^\[(?:Current )?workspace context: [^\r\n]+\]\r?\n\r?\n/iu.exec(text)?.[0];
+  if (!workspaceContext) return { text };
+  const prompt = text.slice(workspaceContext.length);
+  return prompt.trim() ? { text: prompt, workspaceContext } : { text };
+}
+
+function adapterUser({ workspaceContext, ...user }: WorkspaceUserEntry): DailyChatTranscriptUserEntry {
+  return workspaceContext ? { ...user, text: workspaceContext + user.text } : user;
+}
+
+function promptText(user: WorkspaceUserEntry): string {
+  // Older transcripts stored the header as part of the first user row.
+  return user.draftId && !user.workspaceContext ? splitWorkspacePrompt(user.text).text : user.text;
+}
+
 function userEvent(user: DailyChatTranscriptUserEntry, includeImageCount = true, language?: Language): ChatEvent {
   const count = includeImageCount ? user.images?.length ?? 0 : 0;
   const imageLabel = language === "en" ? `(images attached: ${count})` : `（附图 ${count} 张）`;
-  const text = count ? `${user.text}${user.text.trim() ? "\n\n" : ""}${imageLabel}` : user.text;
+  const prompt = promptText(user);
+  const text = count ? `${prompt}${prompt.trim() ? "\n\n" : ""}${imageLabel}` : prompt;
   return { id: `user:${user.turnId}`, kind: "user", text, at: user.at };
 }
 
@@ -302,6 +323,10 @@ export class DailyChatService implements DailyChatOperations {
       const local = useNative && cursor ? undefined : await this.store.readTranscript(chat.record.id, useNative ? { limit: 1 } : page);
       const language = this.deps.getLanguage?.();
       let events = useNative ? nativeHistory?.events ?? [] : transcriptEvents(local?.entries ?? [], true, language);
+      if (useNative && !nativeHistory?.earlierCursor) {
+        const first = events.find((event) => event.kind === "user");
+        if (first) events = events.map((event) => event === first ? { ...event, text: splitWorkspacePrompt(event.text).text } : event);
+      }
       let displayEntries = local?.entries ?? [];
       let next = useNative ? nativeHistory?.earlierCursor : local?.earlierCursor;
       // Transcript bookkeeping can occupy a whole small page. Keep looking for display rows.
@@ -381,7 +406,8 @@ export class DailyChatService implements DailyChatOperations {
       await this.makeRoomForRecord();
       this.requireOpen();
       const at = this.now();
-      const firstLine = message.text.split(/\r?\n/u).find((line) => line.trim())?.trim()
+      const prompt = splitWorkspacePrompt(message.text);
+      const firstLine = prompt.text.split(/\r?\n/u).find((line) => line.trim())?.trim()
         ?? (this.deps.getLanguage?.() === "en" ? "Image conversation" : "图片对话");
       const record: DailyChatRecord = {
         id: randomUUID(), driver: binding.kind === "api" ? "api" : binding.provider, binding, draftId: req.draftId,
@@ -389,7 +415,7 @@ export class DailyChatService implements DailyChatOperations {
         createdAt: at, updatedAt: at, lastReplySeq: 0, readReplySeq: 0, autoTitlePending: true,
         ...(binding.kind === "cli" ? { permission: req.permission ?? "read-only" } : {}),
       };
-      const user = this.newUser(req.clientMessageId, at, message, req.draftId);
+      const user: WorkspaceUserEntry = { ...this.newUser(req.clientMessageId, at, message, req.draftId), ...prompt };
       const saved = await this.store.createRecord(record, user);
       const chat = this.adopt(saved);
       if (saved.id !== record.id) return this.turnResponse(chat, (await this.firstUser(saved.id)).turnId);
@@ -762,9 +788,10 @@ export class DailyChatService implements DailyChatOperations {
         outcome = { state: turn.cancel ?? "interrupted" };
       } else {
         turn.started = true;
-        const { at: _at, kind: _kind, state: _state, draftId: _draftId, ...user } = turn.user;
+        const { at: _at, kind: _kind, state: _state, draftId: _draftId, ...user } = adapterUser(turn.user);
         const input: LocalizedDailyChatTurn = {
-          ...user, chatId: chat.record.id, attempt: turn.attempt, history,
+          ...user, chatId: chat.record.id, attempt: turn.attempt,
+          history: history.map((entry) => entry.kind === "user" ? adapterUser(entry) : entry),
           ...(turn.language === undefined ? {} : { language: turn.language }),
         };
         outcome = await slot.adapter.sendTurn(input, (update) => this.onUpdate(chat, turn, update));
@@ -817,7 +844,7 @@ export class DailyChatService implements DailyChatOperations {
 
   private enqueueAutoTitle(chatId: string, { user, binding, authFingerprint, language }: ActiveTurn, assistantText: string): void {
     if (this.closing || !this.deps.generateTitle || !isAutoTitleTarget(binding) || !this.isAutoNameEnabled()) return;
-    const input = prepareAutoTitleInput({ userText: user.text, userImageCount: user.images?.length ?? 0, assistantText, language });
+    const input = prepareAutoTitleInput({ userText: promptText(user), userImageCount: user.images?.length ?? 0, assistantText, language });
     if (!input) return;
     const job: AutoTitleJob = {
       token: Symbol(), chatId, controller: new AbortController(), target: binding,

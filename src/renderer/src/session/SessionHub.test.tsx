@@ -312,9 +312,48 @@ describe("SessionHub navigation", () => {
     expect(screen.getByRole("tab", { name: "Chat", selected: true })).toBeInTheDocument();
   });
 
+  it("tracks both history boundaries and lets explicit capabilities take precedence", () => {
+    const navigation = Object.assign(new EventTarget(), { canGoBack: false, canGoForward: false });
+    vi.stubGlobal("navigation", navigation);
+    const { rerender } = renderHub();
+    expect(button(/后退/)).toBeDisabled();
+    expect(button(/前进/)).toBeDisabled();
+    const navigate = (canGoBack: boolean, canGoForward: boolean) => act(() => {
+      Object.assign(navigation, { canGoBack, canGoForward });
+      navigation.dispatchEvent(new Event("currententrychange"));
+    });
+    navigate(true, false);
+    expect(button(/后退/)).toBeEnabled();
+    expect(button(/前进/)).toBeDisabled();
+    navigate(false, true);
+    expect(button(/后退/)).toBeDisabled();
+    expect(button(/前进/)).toBeEnabled();
+    rerender({ canGoBack: true, canGoForward: false });
+    expect(button(/后退/)).toBeEnabled();
+    expect(button(/前进/)).toBeDisabled();
+  });
+
+  it("opens automation directly through the existing settings callback", () => {
+    const onOpenSettings = vi.fn();
+    renderHub({ onOpenSettings });
+    fireEvent.click(button("自动化"));
+    expect(onOpenSettings).toHaveBeenCalledWith("automation");
+  });
+
+  it("keeps conversation history and automation separate from the global search entry", () => {
+    const onSearch = vi.fn(), onOpenSearch = vi.fn(), onOpenAutomation = vi.fn();
+    renderHub({ onSearch, onOpenSearch, onOpenAutomation, searchActive: true });
+    expect(button("对话搜索")).toHaveAttribute("aria-current", "page");
+    fireEvent.click(button("对话搜索"));
+    fireEvent.click(button("自动化"));
+    expect(onSearch).not.toHaveBeenCalled();
+    expect(onOpenSearch).toHaveBeenCalledOnce();
+    expect(onOpenAutomation).toHaveBeenCalledOnce();
+  });
+
   it("routes history and collapse controls and hides collapse with the sidebar", () => {
     const onHistoryBack = vi.fn(), onHistoryForward = vi.fn(), onCollapseSidebar = vi.fn();
-    const { rerender } = renderHub({ onHistoryBack, onHistoryForward, onCollapseSidebar, canGoForward: false });
+    const { rerender } = renderHub({ onHistoryBack, onHistoryForward, onCollapseSidebar, canGoBack: true, canGoForward: false });
     fireEvent.click(button(/后退/));
     expect(onHistoryBack).toHaveBeenCalledOnce();
     expect(button(/前进/)).toBeDisabled();
@@ -430,7 +469,20 @@ describe("SessionHub workspace quick create", () => {
     expect(onProjectsChange).toHaveBeenLastCalledWith(expect.objectContaining({
       folders: [saved, { ...folder, name: "Review" }],
     }));
-    expect(contextMenu(row("1"), "会话操作").getByRole("menuitem", { name: "移到「Review」" })).toBeInTheDocument();
+    const section = screen.getByRole("region", { name: "Review" });
+    expect(section.querySelector(".flat-project-row")).toBeNull();
+    fireEvent.click(within(section).getByRole("button", { name: "文件夹操作 · Review" }));
+    expect(menuItem("重命名")).toBeEnabled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(within(section).getByRole("button", { expanded: true }));
+    fireEvent.click(contextMenu(row("1"), "会话操作").getByRole("menuitem", { name: "移到「Review」" }));
+    expect(section).toContainElement(row("1"));
+    expect(section.querySelector(".flat-folder__toggle")).toHaveAttribute("aria-expanded", "true");
+    expect(document.querySelectorAll("[data-session-id='manual-1']")).toHaveLength(1);
+    fireEvent.click(button("文件夹操作 · Review"));
+    fireEvent.click(menuItem("删除文件夹"));
+    expect(screen.queryByRole("region", { name: "Review" })).toBeNull();
+    expect(titles()).toEqual(["1"]);
   });
 
   it("closes on Escape, outside pointerdown, window blur, a second click or sidebar collapse", () => {
@@ -465,7 +517,8 @@ describe("SessionHub workspace quick create", () => {
     const onAddLocalFolder = vi.fn();
     renderHub({ hosts: [], onAddLocalFolder });
     const projects = within(screen.getByRole("region", { name: "项目" }));
-    expect(projects.getByText("暂无项目")).toBeInTheDocument();
+    expect(projects.getByText("暂无项目")).toHaveTextContent(/^暂无项目$/);
+    expect(projects.getByText(/上方「\+」添加工作区/)).toBeVisible();
     expect(projects.queryByRole("button")).toBeNull();
     fireEvent.click(button("添加项目或任务"));
     fireEvent.click(menuItem("打开 / 添加本地文件夹…"));
@@ -474,6 +527,54 @@ describe("SessionHub workspace quick create", () => {
 });
 
 describe("SessionHub flat projects", () => {
+  it("switches between workflow status, flat and project views without duplicating filed rows", () => {
+    const onSelectSession = vi.fn();
+    renderHub({
+      hosts: [host, mac], chats: projectChats(), onSelectSession,
+      projects: {
+        directories: [], expanded: [], worktreeStatuses: { [projectKey("mac", "/Users/me/app")]: "todo" },
+        folders: [{ id: "audit", name: "AuditGroup", items: ["chat:c"] }],
+      },
+    });
+    fireEvent.click(button("侧栏视图设置"));
+    const modes = within(screen.getByRole("group", { name: "分组依据" }));
+    const choose = (name: string) => fireEvent.click(modes.getByRole("button", { name }));
+    choose("状态");
+    expect(document.querySelector(".flat-project-group__header, .flat-folder__state")).toBeNull();
+    expect(screen.getByText("Todo").parentElement?.parentElement).toContainElement(row("Local shell"));
+    expect(screen.getByText("In progress").parentElement?.parentElement).toContainElement(row("1"));
+    expect(screen.getByRole("region", { name: "AuditGroup" })).toContainElement(row(chat.title));
+    choose("无分组");
+    expect(document.querySelector(".flat-project-group__header, .sidebar-status-group__header, .flat-folder__state")).toBeNull();
+    expect(document.querySelectorAll(".flat-project-row")).toHaveLength(3);
+    expect(row("1").parentElement).toBe(row("Local shell").parentElement);
+    expect(row("1")).toHaveTextContent("app · host-b");
+    fireEvent.click(row("1"));
+    expect(onSelectSession).toHaveBeenCalledExactlyOnceWith(manual);
+    choose("项目");
+    expect(titles()).toEqual(["1"]);
+    expect(screen.getByRole("region", { name: "AuditGroup" })).toContainElement(row(chat.title));
+  });
+
+  it("displays the final path segment and full tooltip under long SSH labels in either fold state", () => {
+    const displayName = "production-".repeat(16);
+    const cwd = "/prefix/shared/team/for-ui-overflow-check";
+    renderHub({
+      hosts: [{ ...host, host: { ...host.host, displayName }, sessions: [{ ...manual, cwd }] }],
+      projects: { directories: [], expanded: [], sidebarViewSettings: { directoryPathDepth: 3 } },
+    });
+    const leaf = screen.getByText("for-ui-overflow-check");
+    const repo = leaf.closest(".flat-project-group__repo")!;
+    expect(repo).toHaveTextContent("shared/team/for-ui-overflow-check");
+    expect(repo).toHaveAttribute("data-tooltip", cwd);
+    const project = leaf.closest("button")!;
+    expect(project).toHaveAttribute("aria-expanded", "true");
+    expect(project.querySelector(".flat-project-group__host")).toHaveAttribute("title", displayName);
+    fireEvent.click(project);
+    expect(project).toHaveAttribute("aria-expanded", "false");
+    expect(repo).toHaveAttribute("data-tooltip", cwd);
+  });
+
   it("keeps same-name local and remote projects separate and selects the right session", () => {
     const onSelectSession = vi.fn(), onAcknowledgeSession = vi.fn(), onNewSession = vi.fn();
     const { rerender } = renderHub({ hosts: [mac, host], localUser: "me", onSelectSession, onAcknowledgeSession, onNewSession });
@@ -515,6 +616,15 @@ describe("SessionHub flat projects", () => {
     rerender({ selectedSessionId: past.id });
     expect(row("Past run")).toHaveAttribute("aria-current", "true");
     expect(button(/展开其余 1 个静默项目/)).toBeInTheDocument();
+  });
+
+  it("expands a host with only silent projects from its own header", () => {
+    renderHub({ hosts: [mac, { ...host, sessions: [{ ...manual, runtimeState: "completed" }] }] });
+    const machine = button(/host-b 在线 1/);
+    expect(machine).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(machine);
+    expect(machine).toHaveAttribute("aria-expanded", "true");
+    expect(group()).toContainElement(row("1"));
   });
 
   it("persists a collapse per host, then reopens the group for an external selection", () => {
@@ -944,25 +1054,54 @@ describe("SessionHub ordering and filing", () => {
     expect(labels()).toEqual(["app", "other", "app"]);
   });
 
-  it("keeps filed sessions and chats in their project and exposes saved folders through row menus", () => {
+  it("moves sessions and chats out of their project and keeps folder actions available", () => {
     const onProjectsChange = vi.fn(), onNewSession = vi.fn();
     const saved = { id: "saved", name: "Saved", items: [manual.id] };
     renderHub({
       projects: { directories: [], expanded: [], folders: [saved] }, chats: projectChats(), onProjectsChange, onNewSession,
     });
-    expect(titles()).toEqual([chat.title, "1"]);
+    const filed = screen.getByRole("region", { name: "Saved" });
+    expect(filed).toContainElement(row("1"));
+    expect(titles()).toEqual([chat.title]);
     fireEvent.click(contextMenu(row(chat.title), "聊天操作").getByRole("menuitem", { name: "移到「Saved」" }));
     expect(onProjectsChange).toHaveBeenLastCalledWith(expect.objectContaining({ folders: [{ ...saved, items: [manual.id, "chat:c"] }] }));
-    expect(titles()).toEqual([chat.title, "1"]);
+    expect(filed).toContainElement(row(chat.title));
+    expect(document.querySelector(".flat-project-group")).toBeNull();
     fireEvent.click(contextMenu(row("1"), "会话操作").getByRole("menuitem", { name: /文件夹操作 · Saved/ }));
     fireEvent.click(menuItem("在这里新建会话"));
     expect(onNewSession).toHaveBeenCalledWith({ folderId: saved.id });
     fireEvent.click(contextMenu(row(chat.title), "聊天操作").getByRole("menuitem", { name: "移回「host-b」" }));
     expect(onProjectsChange).toHaveBeenLastCalledWith(expect.objectContaining({ folders: [saved] }));
+    expect(titles()).toEqual([chat.title]);
+    expect(filed).not.toContainElement(row(chat.title));
   });
 });
 
 describe("SessionHub host menus", () => {
+  it("provides host status, a direct menu, drag reorder and manual reveal through both collapsed levels", () => {
+    const onMoveHost = vi.fn(), onSyncHost = vi.fn();
+    renderHub({ hosts: [host, mac], onMoveHost, onSyncHost, selectedSessionId: manual.id, revealSessions: false });
+    const machine = button(/host-b 在线 1/);
+    expect(row("1")).toHaveAccessibleDescription("可连接");
+    fireEvent.click(button("主机操作 · host-b"));
+    fireEvent.click(menuItem("同步"));
+    expect(onSyncHost).toHaveBeenCalledExactlyOnceWith(host.host.id);
+    const [first, second] = document.querySelectorAll<HTMLElement>(".flat-folder__header");
+    const dataTransfer = { setData: vi.fn() };
+    fireEvent.dragStart(first.querySelector(".flat-folder__grip")!, { dataTransfer });
+    fireEvent.dragOver(second, { dataTransfer });
+    fireEvent.drop(second, { dataTransfer });
+    expect(onMoveHost).toHaveBeenCalledExactlyOnceWith(host.host.id, undefined);
+    fireEvent.click(toggle());
+    fireEvent.click(machine);
+    expect(screen.queryByText("app ☁ host-b")).toBeNull();
+    expect(machine).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(button("在侧栏定位当前会话"));
+    expect(machine).toHaveAttribute("aria-expanded", "true");
+    expect(toggle()).toHaveAttribute("aria-expanded", "true");
+    expect(row("1")).toHaveAttribute("aria-current", "true");
+  });
+
   it("offers host-level creation and sync, or connect for a manually disconnected destination", () => {
     const onSyncHost = vi.fn(), onConnectHost = vi.fn(), onNewSession = vi.fn();
     const { rerender } = renderHub({ onSyncHost, onConnectHost, onNewSession });

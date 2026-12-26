@@ -34,6 +34,7 @@ import {
   CheckIcon,
   ChevronDownIcon,
   CloseIcon,
+  FolderIcon,
   PencilIcon,
   PeopleIcon,
   PlusIcon,
@@ -52,6 +53,7 @@ export interface NewChatDialogProps {
   selectedContacts: readonly string[];
   onToggleContact(botId: string): void;
   onOpenNewBot(): void;
+  onImportBot(): void;
   onOpenBotSettings(bot: BotContact): void;
   groupName: string;
   onGroupNameChange(value: string): void;
@@ -72,6 +74,7 @@ export function NewChatDialog({
   selectedContacts,
   onToggleContact,
   onOpenNewBot,
+  onImportBot,
   onOpenBotSettings,
   groupName,
   onGroupNameChange,
@@ -99,7 +102,10 @@ export function NewChatDialog({
                 onChange={(event) => onContactSearchChange(event.target.value)}
               />
             </div>
-            <button type="button" className="bot-create-bot" onClick={onOpenNewBot}><PlusIcon />{en ? "Create Bot" : "创建 Bot"}</button>
+            <div className="bot-contact-modal__actions">
+              <button type="button" className="bot-create-bot" onClick={onOpenNewBot}><PlusIcon />{en ? "Create Bot" : "创建 Bot"}</button>
+              <button type="button" className="bot-create-bot" onClick={onImportBot}><FolderIcon />{en ? "Import Bot" : "导入 Bot"}</button>
+            </div>
           </header>
           <div className="bot-contact-list">
             {filteredBots.map((bot) => (
@@ -230,6 +236,13 @@ export function BotEditorDialog({
   onDelete,
   onSave,
 }: BotEditorDialogProps): React.JSX.Element {
+  // Catalogue models have their own availability (e.g. API vs local CLI). Only use
+  // native backend status for the fallback entries actually shown in this picker.
+  const fallbackBackends = botRunsOnBackends(nativeBackends, botDraft.defaultAgent)
+    .filter((backend) => !modelGroups.some(({ provider }) => provider === backend.id));
+  const selectedBackend = fallbackBackends.find((backend) => backend.id === botDraft.defaultAgent);
+  const selectedModel = brainModel(modelOptions, botDraft.defaultAgent, botDraft.model);
+  const unavailable = Boolean(selectedModel?.unavailableReason || (selectedBackend && !selectedBackend.availability.ok));
   return (
     <div className="bot-modal-backdrop" role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget && canDismiss()) onClose();
@@ -394,7 +407,8 @@ export function BotEditorDialog({
             <div className="bot-form-row">
               <label>
                 <span>{en ? "Model" : "模型"}</span>
-                <select aria-label={en ? "Model" : "模型"} value={`${botDraft.defaultAgent}|${botDraft.model}`} onChange={(event) => {
+                <select aria-label={en ? "Model" : "模型"} aria-invalid={unavailable} value={`${botDraft.defaultAgent}|${botDraft.model}`} onChange={(event) => {
+                  if (event.target.selectedOptions[0]?.disabled) return;
                   const [defaultAgent, selectedModel = ""] = event.target.value.split("|");
                   setBotDraft((current) => {
                     const agentModels = { ...current.agentModels, ...(current.defaultAgent ? { [current.defaultAgent]: current.model } : {}) };
@@ -417,19 +431,31 @@ export function BotEditorDialog({
                       </optgroup>
                     );
                   })}
-                  {botRunsOnBackends(nativeBackends, botDraft.defaultAgent).filter((backend) => !modelGroups.some(({ provider }) => provider === backend.id)).map((backend) => (
-                    <option key={backend.id} value={`${backend.id}|`}>{backend.label}{backend.availability.ok ? "" : (en ? " (unavailable)" : "（暂不可用）")}</option>
+                  {fallbackBackends.map((backend) => (
+                    <option key={backend.id} value={`${backend.id}|`} disabled={!backend.availability.ok}>
+                      {backend.label}{backend.availability.ok ? "" : (en ? " (unavailable)" : "（暂不可用）")}
+                    </option>
                   ))}
+                  {selectedBackend && botDraft.model && (
+                    <option value={`${selectedBackend.id}|${botDraft.model}`} disabled={unavailable}>
+                      {selectedBackend.label} · {botDraft.model}{unavailable ? (en ? " (unavailable)" : "（暂不可用）") : ""}
+                    </option>
+                  )}
                 </select>
               </label>
               <label>
                 <span>{en ? "Reasoning effort" : "思考深度"}</span>
                 <select aria-label={en ? "Reasoning effort" : "思考深度"} value={botDraft.reasoningEffort} onChange={(event) => setBotDraft((current) => ({ ...current, reasoningEffort: event.target.value }))}>
                   <option value="">{en ? "Follow chat" : "跟随对话"}</option>
-                  {botEfforts(modelOptions, botDraft.defaultAgent, botDraft.model).map((effort) => <option key={effort} value={effort}>{effortLabels[effort] ?? effort}</option>)}
+                  {botEfforts(modelOptions, botDraft.defaultAgent, botDraft.model).map((effort) => <option key={effort} value={effort}>{effortLabels[lang][effort]}</option>)}
                 </select>
               </label>
             </div>
+            {unavailable && (
+              <p className="bot-form-warning" role="alert">
+                {en ? "This model or Agent is unavailable. Choose another model or Follow chat to save." : "当前模型或 Agent 暂不可用，请改选可用模型或「跟随对话」后再保存。"}
+              </p>
+            )}
             <small className="bot-form-hint">{en ? "Supports Claude Code, Codex, Antigravity (AGY), and more. Switching to an Agent's default option restores its last chosen model, or pick any specific model directly. “Follow chat” uses the composer's model and reasoning effort." : "支持 Claude Code、Codex、Antigravity (AGY) 等 Agent。切换 Agent 的默认选项时，会恢复它上次选定的默认模型；也可以直接选择其他模型。“跟随对话”使用输入框里的模型和思考深度。"}</small>
             <fieldset className="bot-host-picker">
               <legend>{en ? "Default hosts" : "默认主机"}</legend>
@@ -462,7 +488,7 @@ export function BotEditorDialog({
           {editingBotId ? <button type="button" className="danger" disabled={savingBot} onClick={onDelete}>{en ? "Delete Bot" : "删除 Bot"}</button> : <span />}
           <div>
             <button type="button" disabled={savingBot} onClick={onClose}>{en ? "Cancel" : "取消"}</button>
-            <button type="button" className="primary" disabled={savingBot || !botDraft.name.trim() || (botDraft.avatarKind === "image" && !botDraft.avatar)} onClick={onSave}>{editingBotId ? (en ? "Save" : "保存") : (en ? "Create" : "创建")}</button>
+            <button type="button" className="primary" disabled={savingBot || unavailable || !botDraft.name.trim() || (botDraft.avatarKind === "image" && !botDraft.avatar)} onClick={onSave}>{editingBotId ? (en ? "Save" : "保存") : (en ? "Create" : "创建")}</button>
           </div>
         </footer>
       </section>

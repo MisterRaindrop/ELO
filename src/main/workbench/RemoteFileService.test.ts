@@ -1,3 +1,7 @@
+import { realpath, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { userInfo } from "node:os";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 import type { HostRecord } from "../../shared/contracts";
@@ -27,6 +31,46 @@ function b64(value: string): string {
 }
 
 describe("RemoteFileService", () => {
+  it.each(["127.0.0.1", "localhost", "[::1]"])("lists, stats, reads and resolves links on %s without SSH", async (address) => {
+    const run = vi.fn();
+    const service = new RemoteFileService({ run });
+    const local = { ...host, address, username: userInfo().username };
+    const root = await realpath(fileURLToPath(new URL(".", import.meta.url)));
+    const path = join(root, "RemoteFileService.ts");
+    const listing = await service.list(local, root + "/git-actions/../");
+    expect(listing.path).toBe(root);
+    expect(listing.entries[0].kind).toBe("directory");
+    const content = await readFile(path, "utf8");
+    expect(listing.entries).toContainEqual(expect.objectContaining({
+      path, kind: "file", symbolicLink: false, size: Buffer.byteLength(content), modifiedAt: expect.any(String),
+    }));
+    await expect(service.read(local, path)).resolves.toMatchObject({ path, kind: "text", content });
+    await expect(service.resolveFiles(local, root, ["RemoteFileService.ts", "git-actions", "missing", "bad\nname"]))
+      .resolves.toEqual({ "RemoteFileService.ts": path });
+    await expect(service.read(local, root)).rejects.toThrow("regular file");
+    await expect(service.list(local, root + "\0")).rejects.toThrow("Invalid");
+    await expect(service.read(local, join(root, "missing.ts"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("applies the same preview classifications and byte limit to local files", async () => {
+    const local = { ...host, address: "localhost", username: "dev" };
+    const service = new RemoteFileService({ run: vi.fn() }, "dev");
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    await expect(service.read(local, join(root, "build/icon.ico"))).resolves.toMatchObject({ kind: "binary" });
+    await expect(service.read(local, join(root, "node_modules/typescript/lib/typescript.js")))
+      .resolves.toMatchObject({ kind: "too-large", limitBytes: REMOTE_TEXT_FILE_LIMIT_BYTES });
+  });
+
+  it("keeps forwarded loopback ports and other accounts on SSH", async () => {
+    const run = vi.fn().mockResolvedValue({ stdout: `OK\t${b64("/remote")}\n`, stderr: "", exitCode: 0 });
+    const service = new RemoteFileService({ run }, "dev");
+    const loopback = { ...host, address: "localhost", username: "dev" };
+    await expect(service.list({ ...loopback, sshPort: 2222 })).resolves.toMatchObject({ path: "/remote" });
+    await expect(service.list({ ...loopback, username: "other" })).resolves.toMatchObject({ path: "/remote" });
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
   it("lists directories with arbitrary names through an encoded protocol", async () => {
     const run = vi.fn().mockResolvedValue({
       stdout: [

@@ -1,75 +1,55 @@
+/* A fixed flex track keeps the entire hit target outside panes, even on hover. */
 .right-surface-edge-handle {
-  position: absolute;
-  z-index: 28;
+  position: relative;
+  z-index: 1;
+  align-self: center;
+  flex: none;
   display: grid;
   place-items: center;
   padding: 0;
   border: 1px solid var(--mac-separator-strong);
   color: var(--mac-secondary);
   background: var(--mac-menu);
-  box-shadow: var(--mac-shadow-popover);
-  backdrop-filter: saturate(180%) blur(20px);
-  transition: width 130ms var(--ease-out), height 130ms var(--ease-out), color 120ms;
+  transition: background 130ms var(--ease-out), color 120ms;
+}
+
+.workspace__workbench[inert] .right-surface-edge-handle {
+  visibility: hidden;
 }
 
 .right-surface-edge-handle:hover {
   color: var(--mac-text);
+  background: var(--mac-control-hover);
+}
+
+.right-surface-edge-handle--right, .right-surface-edge-handle--left {
+  width: 20px;
+  height: 48px;
 }
 
 .right-surface-edge-handle--right {
-  top: 50%;
-  right: 0;
-  width: 20px;
-  height: 48px;
-  transform: translateY(-50%);
   border-right: 0;
   border-radius: 8px 0 0 8px;
 }
 
-.right-surface-edge-handle--right:hover {
-  width: 26px;
-}
-
 .right-surface-edge-handle--left {
-  top: 50%;
-  left: 0;
-  width: 20px;
-  height: 48px;
-  transform: translateY(-50%);
   border-left: 0;
   border-radius: 0 8px 8px 0;
 }
 
-.right-surface-edge-handle--left:hover {
-  width: 26px;
+.right-surface-edge-handle--bottom, .right-surface-edge-handle--top {
+  width: 48px;
+  height: 20px;
 }
 
 .right-surface-edge-handle--bottom {
-  bottom: 0;
-  left: 50%;
-  width: 48px;
-  height: 20px;
-  transform: translateX(-50%);
   border-bottom: 0;
   border-radius: 8px 8px 0 0;
 }
 
-.right-surface-edge-handle--bottom:hover {
-  height: 26px;
-}
-
 .right-surface-edge-handle--top {
-  top: 0;
-  left: 50%;
-  width: 48px;
-  height: 20px;
-  transform: translateX(-50%);
   border-top: 0;
   border-radius: 0 0 8px 8px;
-}
-
-.right-surface-edge-handle--top:hover {
-  height: 26px;
 }
 
 .right-surface-edge-handle svg {
@@ -202,17 +182,17 @@
   overflow: hidden;
 }
 
-.right-surface-panel--dock-right {
-  min-width: 340px;
-  max-width: 88%;
+.right-surface-panel--dock-right, .right-surface-panel--dock-left {
+  /* Enforce the same limit before ResizeObserver runs so xterm never fits a transient sliver. */
+  max-width: max(0px, min(65%, 100% - 260px));
   height: 100%;
+}
+
+.right-surface-panel--dock-right {
   border-left: 1px solid var(--elo-border, var(--mac-separator));
 }
 
 .right-surface-panel--dock-left {
-  min-width: 340px;
-  max-width: 88%;
-  height: 100%;
   border-right: 1px solid var(--mac-separator);
 }
 
@@ -298,6 +278,7 @@
 }
 
 .right-surface-tabs {
+  container: surface-tabs / inline-size;
   display: flex;
   flex: 1;
   min-width: 0;
@@ -316,7 +297,7 @@
   align-items: center;
   gap: 6px;
   height: 26px;
-  max-width: 185px;
+  max-width: min(185px, 100%);
   flex: 0 0 auto;
   padding: 0 6px 0 8px;
   border-radius: 6px;
@@ -347,7 +328,13 @@
   white-space: nowrap;
 }
 
+@container surface-tabs (max-width: 170px) {
+  .right-surface-tab { gap: 3px; padding: 0 4px 0 6px; }
+  .right-surface-tab > svg { display: none; }
+}
+
 .right-surface-tab__close {
+  flex: none;
   display: inline-grid;
   place-items: center;
   width: 16px;
@@ -626,9 +613,11 @@
 .right-surface-launcher {
   display: flex;
   flex: 1;
-  align-items: center;
   justify-content: center;
-  padding: 28px 22px;
+  padding: 18px 14px;
+  min-height: 0;
+  overflow: auto;
+  align-items: safe center;
 }
 
 .right-surface-launcher__box {
@@ -636,6 +625,7 @@
   flex-direction: column;
   gap: 5px;
   width: min(352px, 100%);
+  min-width: 0;
 }
 
 .right-surface-launcher__title {
@@ -1063,6 +1053,18 @@
   font-weight: 500;
   box-shadow: var(--mac-shadow-card);
 }
+
+.remote-browser__retry {
+  border: 0;
+  border-radius: 6px;
+  padding: 4px 10px;
+  background: var(--mac-control);
+  color: var(--mac-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.remote-browser__retry:hover { background: var(--mac-control-hover); }
 
 .right-surface-files-wrap,
 .right-surface-monaco-host {

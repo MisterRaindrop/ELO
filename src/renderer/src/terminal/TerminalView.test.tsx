@@ -65,6 +65,7 @@ const terminalMock = vi.hoisted(() => ({
   binaryListener: undefined as ((data: string) => void) | undefined,
   wheelEventHandler: undefined as ((event: WheelEvent) => boolean) | undefined,
   parsedListener: undefined as (() => void) | undefined,
+  renderListener: undefined as (() => void) | undefined,
   /** When set, xterm "draws" a write only when the test runs its callback. */
   deferWrites: false,
   pendingWrites: [] as (() => void)[],
@@ -225,12 +226,13 @@ vi.mock("@xterm/xterm", () => ({
       terminalMock.scrollListener = listener;
       return { dispose: () => undefined };
     }
+    onRender(listener: () => void): { dispose(): void } {
+      terminalMock.renderListener = listener;
+      return { dispose: () => { terminalMock.renderListener = undefined; } };
+    }
     onWriteParsed(listener: () => void): { dispose(): void } {
       terminalMock.parsedListener = listener;
       return { dispose: () => { terminalMock.parsedListener = undefined; } };
-    }
-    onRender(): { dispose(): void } {
-      return { dispose: () => undefined };
     }
     attachCustomWheelEventHandler(listener: (event: WheelEvent) => boolean): void {
       terminalMock.wheelEventHandler = listener;
@@ -247,9 +249,9 @@ vi.mock("@xterm/addon-fit", () => ({
   },
 }));
 
-const gpuMock = vi.hoisted(() => ({ calls: [] as string[], claim: vi.fn(), hide: vi.fn() }));
+const gpuMock = vi.hoisted(() => ({ calls: [] as string[], claim: vi.fn(), hide: vi.fn(), attach: vi.fn() }));
 vi.mock("./terminal-gpu", () => ({
-  showGpuRenderer: () => { gpuMock.calls.push("show"); },
+  showGpuRenderer: () => { gpuMock.calls.push("show"); gpuMock.attach(); },
   hideGpuRenderer: () => { gpuMock.calls.push("hide"); gpuMock.hide(); },
   dropGpuRenderer: () => { gpuMock.calls.push("drop"); },
   markGpuRendererShown: gpuMock.claim,
@@ -1333,6 +1335,72 @@ describe("TerminalView latest-output control", () => {
     expect(terminal.scrollToLine).toHaveBeenLastCalledWith(0);
   });
 
+  it("refits and invalidates cached glyphs on DPR changes without a CSS resize", () => {
+    vi.useFakeTimers();
+    const queries: EventTarget[] = [];
+    const match = vi.fn(() => {
+      const query = new EventTarget();
+      queries.push(query);
+      return query;
+    });
+    vi.stubGlobal("devicePixelRatio", 2);
+    vi.stubGlobal("matchMedia", match);
+    const onResize = vi.fn();
+    const view = render(<TerminalView connectionId="c" subscribeData={() => () => undefined} onInput={vi.fn()} onResize={onResize} />);
+    mockTerminalBounds(screen.getByLabelText("Terminal"), 720, 480);
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+      vi.advanceTimersByTime(200);
+    });
+    terminalMock.fit.mockClear();
+    onResize.mockClear();
+    const clearTextureAtlas = vi.fn();
+    Object.assign(terminalMock.instance!, { clearTextureAtlas });
+    for (const scale of [1, 2]) {
+      vi.stubGlobal("devicePixelRatio", scale);
+      act(() => {
+        queries.at(-1)!.dispatchEvent(new Event("change"));
+        vi.advanceTimersByTime(120);
+      });
+      expect(match).toHaveBeenLastCalledWith(`(resolution: ${scale}dppx)`);
+    }
+    // A viewport override may not deliver a resize or a matchMedia change.
+    vi.stubGlobal("devicePixelRatio", 1.5);
+    act(() => {
+      terminalMock.renderListener!();
+      vi.advanceTimersByTime(120);
+      terminalMock.renderListener!();
+      vi.advanceTimersByTime(120);
+    });
+    expect(clearTextureAtlas).toHaveBeenCalledTimes(3);
+    expect(terminalMock.fit).toHaveBeenCalledTimes(3);
+    expect(onResize).not.toHaveBeenCalled();
+    view.unmount();
+    expect(terminalMock.renderListener).toBeUndefined();
+    act(() => {
+      queries.at(-1)!.dispatchEvent(new Event("change"));
+      vi.advanceTimersByTime(200);
+    });
+    expect(clearTextureAtlas).toHaveBeenCalledTimes(3);
+  });
+
+  it("repairs late backing-store resizes at the previous display scale without a redraw loop", async () => {
+    const canvas = document.createElement("canvas");
+    const dimensions = { device: { canvas: { width: 800, height: 480 } } };
+    const handleResize = vi.fn(() => Object.assign(canvas, dimensions.device.canvas));
+    gpuMock.attach.mockImplementationOnce(() => {
+      Object.assign(canvas, dimensions.device.canvas);
+      terminalMock.instance!.screenElement!.append(canvas);
+      Object.assign(terminalMock.instance!, { _core: { _renderService: { dimensions, handleResize } } });
+    });
+    render(<TerminalView active connectionId="c" subscribeData={() => () => undefined} onInput={vi.fn()} onResize={vi.fn()} />);
+    canvas.width = 400;
+    canvas.height = 240;
+    await waitFor(() => expect(canvas.width).toBe(800));
+    expect(canvas.height).toBe(480);
+    expect(handleResize).toHaveBeenCalledExactlyOnceWith(80, 24);
+  });
+
   it("refits after viewport changes settle and reports only a changed grid", () => {
     vi.useFakeTimers();
     const onResize = vi.fn();
@@ -1750,6 +1818,19 @@ describe("TerminalView latest-output control", () => {
     expect(terminal.scrollLines).toHaveBeenLastCalledWith(-1);
     fireEvent.mouseUp(document, { button: 0 });
     document.removeEventListener("mousemove", selectionOnScroll);
+  });
+
+  it("places history in the owning pane toolbar outside xterm and still opens that session", async () => {
+    render(<section className="terminal-workspace">
+      <header><span data-terminal-history-slot="" /></header>
+      <TerminalView connectionId="c" historySource={{ hostId: "host", sessionId: "lower" }} language="en"
+        subscribeData={() => () => undefined} onInput={vi.fn()} onResize={vi.fn()} />
+    </section>);
+    const button = screen.getByRole("button", { name: "Copy history" });
+    expect(button.closest("header")).toBeInTheDocument();
+    expect(button.closest(".terminal-view-shell")).toBeNull();
+    await act(async () => { fireEvent.click(button); });
+    expect(window.moshi.invoke).toHaveBeenCalledWith(ipcChannels.tmuxCaptureHistory, { hostId: "host", sessionId: "lower" });
   });
 
   it("copies a selected span of retained tmux history", async () => {

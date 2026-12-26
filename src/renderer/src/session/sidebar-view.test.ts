@@ -90,6 +90,15 @@ describe("sidebar view", () => {
     expect(groups.map((group) => [group.key, group.entries.length])).toEqual([["todo", 2], ["in-progress", 1]]);
   });
 
+  it("uses the board status for a single checkout without nested worktree rows", () => {
+    const projects = {
+      directories: [], expanded: [],
+      worktreeStatuses: { "h\0/repo": "todo", [worktreeKey("h", "/repo")]: "review" },
+    };
+    const groups = groupSidebarView([folder([directory("/repo")])], { groupBy: "status" }, projects, new Set());
+    expect(groups.map((group) => group.key)).toEqual(["in-review"]);
+  });
+
   it("does not assign the main checkout's status to a linked worktree", () => {
     const main = tree("main", { workflowStatus: "review" });
     main.entry = { ...main.entry, main: true, path: "/repo" };

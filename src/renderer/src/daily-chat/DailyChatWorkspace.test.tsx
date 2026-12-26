@@ -191,11 +191,13 @@ describe("DailyChatWorkspace", () => {
   it("offers full access on a read-only draft and sends the selected permission", async () => {
     const client = renderDraftPicker([native]);
     const trigger = await screen.findByRole("button", { name: "权限 · 只读" });
+    expect(trigger.querySelector("svg")).toHaveAttribute("data-permission", "read-only");
     fireEvent.click(trigger);
     const full = screen.getByRole("menuitemradio", { name: /完全访问/u, checked: false });
     expect(full).toHaveTextContent("不经沙箱和审批，允许直接读写文件与执行命令。");
     fireEvent.click(full);
     expect(trigger).toHaveAccessibleName("权限 · 完全访问");
+    expect(trigger.querySelector("svg")).toHaveAttribute("data-permission", "full");
     fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "写入文件" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     await waitFor(() => expect(client.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
@@ -223,6 +225,51 @@ describe("DailyChatWorkspace", () => {
     await act(async () => finish(created));
     expect(onDraftSent).toHaveBeenCalledWith("first", created);
     expect(screen.getByRole("textbox", { name: "Write a message" })).toHaveValue("second");
+  });
+
+  it("offers the thread tools on the landing card and sends a picked image, a window capture and dictated text", async () => {
+    mockPreviewUrls();
+    const captureFrontmost = vi.fn().mockResolvedValue({
+      id: "window-1", appName: "Notes", windowTitle: "Example", width: 500, height: 320,
+      imageDataUrl: "data:image/png;base64,AA==", capturedAt: 1, accessibilityText: "Captured content",
+    });
+    vi.stubGlobal("electronAPI", { windowSnapshots: { captureFrontmost } });
+    const stop = vi.fn();
+    vi.stubGlobal("SpeechRecognition", class {
+      onresult?: (event: unknown) => void;
+      start() { this.onresult?.({ results: [{ isFinal: true, 0: { transcript: "听写成功" } }] }); }
+      stop = stop;
+    });
+    const client = renderDraftPicker([native]);
+    const plus = await screen.findByRole("button", { name: "附件与工具" });
+    fireEvent.click(plus);
+    const image = screen.getByRole("button", { name: "添加图片" });
+    expect(image).toHaveAttribute("title", "也可直接粘贴图片");
+    fireEvent.keyDown(image, { key: "Escape" });
+    expect(plus).toHaveFocus();
+    expect(plus).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(plus);
+    const file = document.querySelector<HTMLInputElement>('.daily-chat-draft input[type="file"]')!;
+    const pick = vi.spyOn(file, "click");
+    fireEvent.click(image);
+    expect(pick).toHaveBeenCalledOnce();
+    fireEvent.change(file, { target: { files: [new File(["image"], "picked.png", { type: "image/png" })] } });
+    expect(screen.getByRole("img", { name: "picked.png" })).toBeInTheDocument();
+    fireEvent.click(plus);
+    fireEvent.click(screen.getByRole("button", { name: "捕获前台窗口" }));
+    await screen.findByText("Notes");
+    fireEvent.click(plus);
+    fireEvent.click(screen.getByRole("button", { name: "语音听写" }));
+    expect(screen.getByRole("textbox", { name: "输入消息" })).toHaveValue("听写成功");
+    fireEvent.click(screen.getByRole("button", { name: "停止语音听写" }));
+    expect(stop).toHaveBeenCalledOnce();
+    expect(client.createAndSend).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledOnce());
+    expect(client.createAndSend.mock.calls[0][0]).toMatchObject({
+      text: expect.stringMatching(/^听写成功\n\n### Window SnapShot[\s\S]*Captured content/u),
+      images: [expect.objectContaining({ name: "picked.png" })],
+    });
   });
 
   it("limits image paste and removes an attachment from the draft", async () => {
@@ -463,27 +510,34 @@ describe("DailyChatWorkspace", () => {
     expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: model.id, effort: "high" });
   });
 
-  it("opens both model views below the trigger and flips only when the upper side has more usable space", async () => {
-    vi.stubGlobal("innerWidth", 960);
-    vi.stubGlobal("innerHeight", 680);
+  it("clamps both picker widths on each viewport edge and always opens on the taller side", async () => {
+    vi.stubGlobal("innerWidth", 920);
+    vi.stubGlobal("innerHeight", 640);
     renderDraftPicker([native]);
     const picker = await screen.findByRole("button", { name: "选择模型 · GPT · 思考深度 自动" });
-    const triggerBounds = vi.spyOn(picker, "getBoundingClientRect").mockReturnValue(new DOMRect(680, 365, 155, 32));
+    const triggerBounds = vi.spyOn(picker, "getBoundingClientRect").mockReturnValue(new DOMRect(67, 100, 155, 32));
     fireEvent.click(picker);
 
     const popover = screen.getByRole("dialog", { name: "选择模型" });
     const panelBounds = vi.spyOn(popover, "getBoundingClientRect").mockReturnValue(new DOMRect(603, 403, 232, 74));
     fireEvent(window, new Event("resize"));
-    expect(popover).toHaveStyle({ top: "403px", bottom: "auto", right: "125px" });
+    expect(popover).toHaveStyle({ top: "138px", bottom: "auto", left: "8px" });
 
     panelBounds.mockReturnValue(new DOMRect(535, 403, 300, 300));
     fireEvent.click(screen.getByRole("button", { name: "自动 GPT" }));
-    expect(popover).toHaveStyle({ top: "403px", bottom: "auto", right: "125px" });
-    expect(popover.style.getPropertyValue("--daily-chat-model-picker-available-height")).toBe("277px");
+    expect(popover).toHaveStyle({ top: "138px", bottom: "auto", left: "8px" });
+    expect(screen.getByRole("button", { name: "返回思考深度" })).toBeEnabled();
 
-    triggerBounds.mockReturnValue(new DOMRect(680, 620, 155, 32));
+    triggerBounds.mockReturnValue(new DOMRect(682, 417, 155, 32));
     fireEvent(window, new Event("resize"));
-    expect(popover).toHaveStyle({ top: "auto", bottom: "66px", right: "125px" });
+    expect(popover).toHaveStyle({ top: "auto", bottom: "229px", left: "537px" });
+    expect(popover.style.getPropertyValue("--daily-chat-model-picker-available-height")).toBe("411px");
+    vi.stubGlobal("innerWidth", 720);
+    fireEvent(window, new Event("resize"));
+    expect(popover.style.left).toBe("412px");
+    panelBounds.mockReturnValue(new DOMRect(0, 0, 232, 100));
+    fireEvent.click(screen.getByRole("button", { name: "返回思考深度" }));
+    expect(popover).toHaveStyle({ top: "auto", bottom: "229px", left: "480px" });
   });
 
   it("keeps flagship Codex models visible and finds auxiliary models through disclosure or search", async () => {

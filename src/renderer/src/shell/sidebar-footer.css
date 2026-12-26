@@ -193,6 +193,29 @@
   stroke-opacity: 0.16;
 }
 
+.sidebar-footer__quota-ring[data-quota-ring-count="0"] .sidebar-footer__quota-ring-track {
+  stroke-dasharray: 2.5 2;
+  stroke-opacity: 0.4;
+}
+
+.usage-quota__host-health {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  padding: 10px 14px;
+  border: 0;
+  border-top: 1px solid var(--mac-separator);
+  background: transparent;
+  font: inherit;
+  color: var(--mac-secondary);
+  cursor: pointer;
+}
+
+.usage-quota__host-health:hover { background: var(--mac-hover); }
+.usage-quota__host-health span:last-of-type { margin-left: auto; color: var(--mac-blue-text); }
+.usage-quota__host-warning { color: var(--mac-orange-text); }
+
 /* ==================== Account Menu Popover (Portal) ==================== */
 
 .account-popover {

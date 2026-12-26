@@ -56,6 +56,19 @@ describe("useAppShortcuts", () => {
 
   const handled = { prevented: true, reachedTarget: false };
   const ignored = { prevented: false, reachedTarget: true };
+  it("opens settings on command-comma from the main view, with no other mode actions registered", () => {
+    const onOpenSettings = vi.fn();
+    mountShortcuts({ onSwitchMode: undefined, onToggleFloatingChat: undefined, onOpenSettings });
+    expect(press({ metaKey: true, key: "," })).toEqual(handled);
+    expect(press({ metaKey: true, code: "Comma", key: "，" })).toEqual(handled);
+    for (const extra of [{ repeat: true }, { shiftKey: true }, { altKey: true }, { ctrlKey: true }, { isComposing: true }]) {
+      expect(press({ metaKey: true, code: "Comma", ...extra })).toEqual(ignored);
+    }
+    document.body.innerHTML = '<div aria-modal="true"></div>';
+    expect(press({ metaKey: true, code: "Comma" })).toEqual(ignored);
+    expect(onOpenSettings).toHaveBeenCalledTimes(2);
+  });
+
   const shortcuts = [
     { metaKey: true, code: "Digit1" },
     { metaKey: true, code: "Digit2" },

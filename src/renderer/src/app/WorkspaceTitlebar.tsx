@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import type {
   HostRecord,
   Language,
@@ -8,7 +8,7 @@ import type {
 } from "../../../shared/contracts";
 import { getRuntimePathBasename } from "../../../shared/orca/file-access/cross-platform-path";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
-import { ChatModeIcon, EloBrandIcon, FloatingChatIcon, PanelRightIcon, SplitIcon, TerminalPromptIcon } from "../shell/icons";
+import { ChatModeIcon, CloseIcon, EloBrandIcon, FloatingChatIcon, PanelRightIcon, SplitIcon, TerminalPromptIcon } from "../shell/icons";
 import type { AppCopyStrings, WorkspaceMode } from "./workspace-helpers";
 import "../shell/app-shell.css";
 
@@ -17,6 +17,9 @@ export interface WorkspaceTitlebarProps {
   copy: AppCopyStrings;
   showSidebarToggle: boolean;
   sidebarToggle?: ReactNode;
+  sidebarVisible?: boolean;
+  activeSessionName?: string;
+  onCloseActiveSession?(sessionId: string): void;
   voiceButton?: ReactNode;
   sessionsById: ReadonlyMap<string, SessionRecord>;
   sessionNames: ReadonlyMap<string, string>;
@@ -63,6 +66,9 @@ export function WorkspaceTitlebar({
   copy: t,
   showSidebarToggle,
   sidebarToggle,
+  sidebarVisible = !sidebarToggle,
+  activeSessionName,
+  onCloseActiveSession,
   voiceButton,
   sessionsById,
   sessionNames,
@@ -88,14 +94,21 @@ export function WorkspaceTitlebar({
   splitActive,
 }: WorkspaceTitlebarProps): React.JSX.Element {
   const chat = activeChatId ? structuredChats.find((item) => item.id === activeChatId) : undefined;
-  const context = chat ?? (selectedSessionId ? sessionsById.get(selectedSessionId) : undefined);
+  const session = selectedSessionId ? sessionsById.get(selectedSessionId) : undefined;
+  const context = chat ?? session;
   const hostLabel = activeHostName ?? (context && hostsById.get(context.hostId)?.displayName);
-  const fallbackName = chat ? chat.title : selectedSessionId && sessionNames.get(selectedSessionId);
-  const repoLabel = activeRepoName ?? (context && (getRuntimePathBasename(context.cwd?.trim() ?? "") || fallbackName));
+  const repoLabel = activeRepoName ?? (context && (getRuntimePathBasename(context.cwd?.trim() ?? "") || chat?.title));
+  const rawSessionLabel = chat || splitActive || !selectedSessionId ? undefined
+    : activeSessionName ?? sessionNames.get(selectedSessionId) ?? session?.displayName ?? session?.remoteSessionId;
+  const sessionLabel = rawSessionLabel && rawSessionLabel !== repoLabel ? rawSessionLabel : undefined;
   const separator = <span className="workspace-breadcrumb__sep" aria-hidden="true">/</span>;
   const zh = language === "zh-CN";
   const isChatView = surfaceViewMode ? surfaceViewMode === "chat" : Boolean(activeChatId);
   const flipLabel = isChatView ? (zh ? "切到终端" : "Switch to terminal") : (zh ? "切回对话" : "Switch to chat");
+  const floatingLabelId = useId();
+  const floatingLabel = zh ? "浮动 Chat 窗口" : "Floating Chat window";
+  const closeLabel = zh ? "关闭会话视图" : "Close session view";
+  const closeHint = zh ? "关闭视图，保留会话 (⌘W)" : "Close view and keep session running (⌘W)";
   const surfaceLabel = zh ? "右侧 Surface 工作台" : "Right Surface Workbench";
 
   return (
@@ -108,7 +121,9 @@ export function WorkspaceTitlebar({
           {repoLabel ? <span className="workspace-breadcrumb__repo" title={repoLabel}>{repoLabel}</span> : null}
           {(hostLabel || repoLabel) && activeBranch ? separator : null}
           {activeBranch ? <span className="workspace-breadcrumb__branch" title={activeBranch}>⎇ {activeBranch}</span> : null}
-          {!hostLabel && !repoLabel && !activeBranch ? (
+          {sessionLabel && (hostLabel || repoLabel || activeBranch) ? separator : null}
+          {sessionLabel && <span className="workspace-breadcrumb__session" title={sessionLabel}>{sessionLabel}</span>}
+          {!sidebarVisible && !hostLabel && !repoLabel && !activeBranch && !sessionLabel ? (
             <span className="workspace-breadcrumb__placeholder">
               <EloBrandIcon size={16} />
               <span>ELO</span>
@@ -119,7 +134,14 @@ export function WorkspaceTitlebar({
           ) : null}
         </div>
       </div>
+      <span id={floatingLabelId} hidden>{floatingLabel}</span>
       <div className="workspace__titlebar-actions">
+        {onCloseActiveSession && activeTerminalSessionId && !splitActive && !isChatView && !boardShown && (
+          <button type="button" className={buttonClass()} aria-label={closeLabel} title={closeHint}
+            onClick={() => onCloseActiveSession(activeTerminalSessionId)}>
+            <CloseIcon size={15} />
+          </button>
+        )}
         <button
           type="button"
           className="workspace__titlebar-button"
@@ -131,12 +153,14 @@ export function WorkspaceTitlebar({
         >
           {isChatView ? <TerminalPromptIcon size={15} /> : <ChatModeIcon size={15} />}
         </button>
+        {/* Keep the legacy Chat selector while giving the floating window its own accessible name. */}
         <button
           type="button"
           className={buttonClass(floatingChatOpen)}
           aria-pressed={Boolean(floatingChatOpen)}
           aria-label="Chat"
-          title="Chat (⌘;)"
+          aria-labelledby={floatingLabelId}
+          title={`${floatingLabel} (⌘;)`}
           onClick={() => onToggleFloatingChat?.()}
         >
           <FloatingChatIcon size={15} />

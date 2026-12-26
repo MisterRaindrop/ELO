@@ -8,13 +8,15 @@ import {
   type DailyChatPermission, type DailyChatPromotedTarget, type DailyChatSummary, type DailyChatTargetBinding,
 } from "../../../shared/daily-chat";
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
-import { ChatView, type ChatViewProps } from "../chat/ChatView";
+import { formatSnapShotForPrompt, type CapturedWindowSnapShot } from "../../../shared/window-snapshots";
+import { ChatView, ComposerTools, type ChatViewProps } from "../chat/ChatView";
+import { SnapShotCaptureChip } from "../chat/SnapShotCaptureChip";
 import { chatDraft } from "../chat/chat-draft";
 import type { ChatImage } from "../chat/chat-feed";
 import { fitStructuredChatImage } from "../chat/structured-chat-feed";
 import type { SettingsPage } from "../forms/settings-catalog";
 import { InlineTextEdit } from "../InlineTextEdit";
-import { MenuItem } from "../session/new-session-menu";
+import { MenuItem, PermissionIcon } from "../session/new-session-menu";
 import { ChevronIcon, CloseIcon, MoreIcon } from "../shell/icons";
 import { createDailyChatFeed } from "./daily-chat-feed";
 import { dailyChatAccountLabels, dailyChatModelLabel, DailyChatModelPicker, DailyChatPopover, isSelectableDailyChatModel } from "./DailyChatModelPicker";
@@ -196,19 +198,22 @@ function PermissionPicker({ language, permission, disabled, onSelect }: {
     <DailyChatPopover kind="permission" label={t.permission}
       triggerLabel={`${t.permission} · ${t.permissions[permission]}`} disabled={disabled}
       trigger={<>
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
-          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z" /></svg>
+        <PermissionIcon value={permission} />
         <span>{t.permissions[permission]}</span>
         <ChevronIcon size={12} open />
       </>}>
       {(close) => permissions.map((value) => (
-        <MenuItem key={value} checked={permission === value} sub={t.permissionNotes[value]}
+        <MenuItem key={value} checked={permission === value} icon={<PermissionIcon value={value} />} sub={t.permissionNotes[value]}
           onSelect={() => { onSelect(value); close(); }}>
           {t.permissions[value]}
         </MenuItem>
       ))}
     </DailyChatPopover>
   );
+}
+
+interface ComposerDraft extends DailyChatDraft {
+  snapshots?: readonly CapturedWindowSnapShot[];
 }
 
 function Draft({
@@ -220,8 +225,9 @@ function Draft({
   const [initialDraft] = useState<DailyChatDraft>(() => ({
     draftText: "", images: [], modelId: defaults.modelId, effort: defaults.effort, permission: "read-only", sending: false,
   }));
-  const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(draftId) ?? initialDraft);
-  const [imageError, setImageError] = useState("");
+  const getDraft = (): ComposerDraft => drafts.get(draftId) ?? initialDraft;
+  const draft = useSyncExternalStore(drafts.subscribe, getDraft);
+  const [toolError, setToolError] = useState("");
 
   useLayoutEffect(() => {
     if (!drafts.get(draftId)) drafts.set(draftId, initialDraft);
@@ -240,10 +246,19 @@ function Draft({
   const account = model && accountLabels.get(model.id);
   const imagesUnsupported = Boolean(model && draft.images.length && !model.capabilities.supportsImages);
   const canSend = Boolean(model && isSelectableDailyChatModel(model) && !draft.sending && !imagesUnsupported
-    && (draft.draftText.trim() || draft.images.length));
-  const update = (changes: Partial<DailyChatDraft>): void => {
-    const latest = drafts.get(draftId) ?? initialDraft;
+    && (draft.draftText.trim() || draft.images.length || draft.snapshots?.length));
+  const update = (changes: Partial<ComposerDraft>): void => {
+    const latest = getDraft();
     if (!latest.sending) drafts.set(draftId, { ...latest, clientMessageId: undefined, error: undefined, ...changes });
+  };
+  const attach = (files: File[]): void => {
+    const { images } = getDraft();
+    const fitting = files.filter((file) => file.size <= MAX_IMAGE_BYTES);
+    const room = MAX_ATTACHED_IMAGES - images.length;
+    setToolError(fitting.length > room ? t.imageLimit : fitting.length < files.length ? t.imageLarge : "");
+    const added = fitting.slice(0, room).map((file) => ({ id: crypto.randomUUID(), file }));
+    if (added.length) update({ images: [...images, ...added] });
+    textarea.current?.focus({ preventScroll: true });
   };
   const selectModel = (selected: DailyChatModelOption, preferred: ReasoningEffort): void => {
     const next = { modelId: selected.id, effort: effortFor(selected, preferred) };
@@ -253,19 +268,20 @@ function Draft({
 
   const send = async (): Promise<void> => {
     if (!canSend || !model) return;
-    const current = drafts.get(draftId) ?? draft;
+    const current = getDraft();
     if (current.sending) return;
     const clientMessageId = current.clientMessageId ?? crypto.randomUUID();
     const binding = bindingWithEffort(model, effort);
-    setImageError("");
+    setToolError("");
     drafts.set(draftId, { ...current, sending: true, error: undefined, clientMessageId });
     let result: DailyChatCreateAndSendResponse;
     try {
       const images = await Promise.all(current.images.map(async ({ file }) => (
         fitStructuredChatImage(await readImage(file, t.image, t.imageFailed))
       )));
+      const snapshots = current.snapshots?.map((snapshot) => formatSnapShotForPrompt(snapshot)) ?? [];
       result = await createAndSend({
-        draftId, clientMessageId, binding, text: current.draftText,
+        draftId, clientMessageId, binding, text: [current.draftText, ...snapshots].filter(Boolean).join("\n\n"),
         ...(native ? { permission: current.permission } : {}),
         ...(images.length ? { images } : {}),
       });
@@ -284,11 +300,19 @@ function Draft({
         <div className="daily-chat-draft__content">
           <h2 className="new-session__heading">{t.welcome}</h2>
           <form className="new-session__composer daily-chat-draft__composer" onSubmit={(event) => { event.preventDefault(); void send(); }}>
+            {draft.snapshots?.length ? (
+              <div className="chat-composer__snapshots">
+                {draft.snapshots.map((snapshot) => (
+                  <SnapShotCaptureChip key={snapshot.id} snapshot={snapshot} language={language} compact
+                    onRemove={draft.sending ? undefined : (id) => update({ snapshots: draft.snapshots?.filter((item) => item.id !== id) })} />
+                ))}
+              </div>
+            ) : null}
             {draft.images.length ? (
               <div className="daily-chat-draft__images">
                 {draft.images.map(({ id, file }) => (
                   <DraftImage key={id} file={file} name={file.name || t.image} remove={t.removeImage} disabled={draft.sending}
-                    onRemove={() => { setImageError(""); update({ images: draft.images.filter((image) => image.id !== id) }); }} />
+                    onRemove={() => { setToolError(""); update({ images: draft.images.filter((image) => image.id !== id) }); }} />
                 ))}
               </div>
             ) : null}
@@ -300,12 +324,7 @@ function Draft({
                 const files = Array.from(event.clipboardData.files).filter((file) => IMAGE_TYPES.test(file.type));
                 if (!files.length) return;
                 event.preventDefault();
-                const images = (drafts.get(draftId) ?? draft).images;
-                const fitting = files.filter((file) => file.size <= MAX_IMAGE_BYTES);
-                const room = MAX_ATTACHED_IMAGES - images.length;
-                setImageError(fitting.length > room ? t.imageLimit : fitting.length < files.length ? t.imageLarge : "");
-                const added = fitting.slice(0, room).map((file) => ({ id: crypto.randomUUID(), file }));
-                if (added.length) update({ images: [...images, ...added] });
+                attach(files);
               }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter" || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey || event.nativeEvent.isComposing) return;
@@ -313,6 +332,19 @@ function Draft({
                 void send();
               }} />
             <div className="new-session__composer-bar daily-chat-draft__toolbar">
+              <ComposerTools language={language} disabled={draft.sending || !visible} onAttach={attach}
+                onCaptured={(snapshot) => {
+                  if (!drafts.get(draftId)) return;
+                  const snapshots = getDraft().snapshots ?? [];
+                  if (!snapshots.some((item) => item.id === snapshot.id)) update({ snapshots: [...snapshots, snapshot] });
+                  textarea.current?.focus({ preventScroll: true });
+                }}
+                onTranscript={(spoken) => {
+                  const text = getDraft().draftText;
+                  update({ draftText: text.trim() ? `${text.trimEnd()} ${spoken}` : spoken });
+                  textarea.current?.focus({ preventScroll: true });
+                }}
+                onError={setToolError} />
               <DailyChatModelPicker language={language} models={models} accountLabels={accountLabels} selected={model}
                 effort={effort} loading={modelsLoading} error={modelsError}
                 disabled={draft.sending || !visible} onOpenSettings={onOpenSettings} onRefresh={() => { void loadModels(true).catch(() => {}); }}
@@ -327,8 +359,8 @@ function Draft({
               </button>
               <span className="daily-chat-draft__send-status" role="status">{draft.sending ? t.sending : ""}</span>
             </div>
-            {draft.error || imageError || imagesUnsupported ? (
-              <p className="daily-chat__error" role="alert">{draft.error || imageError || t.imagesUnsupported}</p>
+            {draft.error || toolError || imagesUnsupported ? (
+              <p className="daily-chat__error" role="alert">{draft.error || toolError || t.imagesUnsupported}</p>
             ) : null}
           </form>
           <div className="new-session__options daily-chat-draft__options">

@@ -643,3 +643,41 @@ it("exports bilingual settings with a native directory picker and status-bar pla
   fireEvent.click(screen.getByRole("switch", { name: "Enable floating workspace" }));
   await waitFor(() => expect(snapshot.settings.enabled).toBe(false));
 });
+
+it("stays clear of bottom controls when the preferred status bar is hidden at 820px", async () => {
+  const flushLayout = controlLayoutFrames();
+  vi.stubGlobal("innerWidth", 820);
+  vi.stubGlobal("innerHeight", 620);
+  snapshot.settings.triggerLocation = "status-bar";
+  const view = render(<><FloatingWorkspace language="en" /><footer hidden data-floating-workspace-status-slot="" />
+    <div className="monaco-code__footer" data-testid="footer" /></>);
+  vi.spyOn(screen.getByTestId("footer"), "getBoundingClientRect").mockReturnValue(new DOMRect(520, 510, 300, 110));
+  fireEvent.resize(window);
+  await flushLayout();
+  const trigger = screen.getByRole("button", { name: "Toggle floating workspace" });
+  expect(trigger).toHaveClass("floating-workspace-toggle");
+  expect(Number.parseFloat(trigger.style.top) + 36).toBeLessThanOrEqual(510);
+  view.rerender(<><FloatingWorkspace language="en" /><footer data-floating-workspace-status-slot="" /></>);
+  await flushLayout();
+  expect(screen.getByRole("button", { name: "Toggle floating workspace" })).toHaveClass("floating-workspace-toggle--status");
+});
+
+it("moves the launcher into the board toolbar at 820px, then restores its floating placement", async () => {
+  const flushLayout = controlLayoutFrames();
+  vi.stubGlobal("innerWidth", 820);
+  vi.stubGlobal("innerHeight", 620);
+  const view = render(<><FloatingWorkspace language="en" /><div data-workspace-board-root="">
+    <header className="wb-header__actions" data-testid="board-tools" />
+    <div data-workspace-board-lanes-scroller=""><button>Card</button></div>
+  </div></>);
+  const tools = screen.getByTestId("board-tools");
+  const button = await within(tools).findByRole("button", { name: "Toggle floating workspace" });
+  expect(button).toHaveClass("floating-workspace-toggle--board");
+  expect(button.style.left).toBe("");
+  fireEvent.click(button);
+  expect(button).toHaveAttribute("aria-expanded", "true");
+  fireEvent.click(button);
+  view.rerender(<><FloatingWorkspace language="en" /></>);
+  await flushLayout();
+  expect(screen.getByRole("button", { name: "Toggle floating workspace" })).toHaveClass("floating-workspace-toggle");
+});

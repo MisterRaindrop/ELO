@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActionProposal } from "../../../main/voice/action-broker";
 import { ipcChannels } from "../../../shared/contracts";
@@ -16,6 +16,7 @@ import {
   voiceFeatureChannels,
 } from "../../../shared/voice-settings";
 
+import { DISPLAY_SETTINGS_STORAGE_KEY } from "../display-settings";
 import { VoiceCompanionWindow } from "./VoiceCompanionWindow";
 
 vi.mock("./livekit-local-client", () => ({
@@ -68,6 +69,52 @@ const sampleProposal: ActionProposal = {
 };
 
 describe("VoiceCompanionWindow", () => {
+  it("resyncs appearance on storage, focus, visibility and reopen, and accepts skin changes in orb mode", async () => {
+    let update!: (next: VoiceCompanionState) => void;
+    const state: VoiceCompanionState = { open: true, mode: "orb", alwaysOnTop: true, pendingApprovalCount: 0, callActive: false, shortcut: "" };
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === voiceChannels.list) return [discussion];
+      if (channel === voiceCompanionChannels.getState) return state;
+      if (channel === voiceFeatureChannels.get) return defaultVoiceFeatureSettings;
+      return undefined;
+    });
+    vi.stubGlobal("moshi", { invoke, onVoiceCompanionChanged: (fn: typeof update) => { update = fn; } });
+    const close = vi.fn();
+    let appearance!: { onmessage: (event: { data: unknown }) => void };
+    vi.stubGlobal("BroadcastChannel", class {
+      close = close;
+      postMessage = vi.fn();
+      onmessage = vi.fn();
+      constructor() { appearance = this; }
+    });
+    const set = (appearance: string) => localStorage.setItem(DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify({ appearance }));
+    set("light");
+    const { container, unmount } = render(<VoiceCompanionWindow />);
+    await screen.findByRole("button", { name: "展开 ELO 语音助手" });
+    expect(document.documentElement.dataset.theme).toBe("light");
+    set("dark");
+    fireEvent(window, new StorageEvent("storage", { key: DISPLAY_SETTINGS_STORAGE_KEY }));
+    expect(document.documentElement.style.colorScheme).toBe("dark");
+    set("light");
+    fireEvent.focus(window);
+    expect(document.documentElement.dataset.theme).toBe("light");
+    set("dark");
+    fireEvent(document, new Event("visibilitychange"));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    act(() => appearance.onmessage({ data: { theme: "dark", skin: "aurora", palette: { "--skin-base": "#042837" } } }));
+    expect(container.firstChild).toHaveAttribute("data-skin", "aurora");
+    expect(container.firstElementChild?.getAttribute("style")).toContain("#042837");
+    act(() => update({ ...state, open: false }));
+    set("light");
+    act(() => update({ ...state, mode: "expanded" }));
+    expect(document.documentElement.style.colorScheme).toBe("light");
+    unmount();
+    expect(close).toHaveBeenCalled();
+    set("dark");
+    fireEvent.focus(window);
+    expect(document.documentElement.dataset.theme).toBe("light");
+  });
+
   it("controls permissions from the composer and keeps the sidebar mounted through an orb round trip", async () => {
     let companionState: VoiceCompanionState = {
       open: true,
@@ -196,6 +243,7 @@ describe("VoiceCompanionWindow", () => {
     dispatchPointer("pointerup", 1, 145, 162);
     fireEvent.click(orb);
     expect(send).toHaveBeenCalledWith(voiceCompanionChannels.moveBy, { dx: 45, dy: 62 });
+    expect(send).toHaveBeenLastCalledWith(voiceCompanionChannels.moveBy, { dx: 0, dy: 0 });
     expect(invoke).not.toHaveBeenCalledWith(voiceCompanionChannels.setMode, expect.anything());
 
     // A plain click expands the companion window.

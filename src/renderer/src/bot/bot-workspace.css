@@ -1401,6 +1401,12 @@ button.bot-send--stop {
   padding: 16px 14px 10px;
 }
 
+.bot-contact-modal__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .bot-search-field {
   display: flex;
   height: 30px;
@@ -1691,7 +1697,7 @@ button.bot-send--stop {
 }
 
 .bot-contact-modal__right footer label > span,
-.bot-editor label > span,
+.bot-editor :is(.bot-form-group, .bot-form-row) > label > span,
 .bot-editor legend {
   color: var(--bot-secondary);
   font-size: 11px;
@@ -1700,6 +1706,7 @@ button.bot-send--stop {
 
 .bot-contact-modal__right footer input,
 .bot-editor input,
+.bot-editor .bot-form-row select,
 .bot-editor textarea,
 .bot-small-dialog input {
   width: 100%;
@@ -1714,6 +1721,7 @@ button.bot-send--stop {
 
 .bot-contact-modal__right footer input:focus,
 .bot-editor input:focus,
+.bot-editor .bot-form-row select:focus,
 .bot-editor textarea:focus,
 .bot-small-dialog input:focus {
   border-color: color-mix(in srgb, var(--bot-accent) 70%, transparent);
@@ -2032,11 +2040,13 @@ button.bot-send--stop {
 
 .bot-form-group {
   display: grid;
+  min-width: 0;
   gap: 14px;
 }
 
-.bot-editor label {
+.bot-editor :is(.bot-form-group, .bot-form-row) > label {
   display: grid;
+  min-width: 0;
   gap: 5px;
 }
 
@@ -2047,7 +2057,18 @@ button.bot-send--stop {
 }
 
 .bot-form-row select {
+  box-sizing: border-box;
   min-width: 0;
+  height: 34px;
+  padding: 0 9px;
+  text-overflow: ellipsis;
+}
+
+.bot-form-warning {
+  margin: -6px 0 0;
+  color: var(--bot-danger);
+  font-size: 12px;
+  line-height: 1.45;
 }
 
 .bot-form-hint {
@@ -2903,17 +2924,11 @@ button.bot-send--stop {
 }
 
 .bot-composer__model-mark {
-  width: 13px;
-  height: 13px;
+  display: grid;
+  width: 16px;
+  height: 16px;
   flex: 0 0 auto;
-  border: 3px solid var(--bot-fill-hover);
-  border-top-color: var(--bot-secondary);
-  border-radius: 50%;
-}
-
-.bot-composer__model-mark--claude {
-  border-color: color-mix(in srgb, #d97757 30%, transparent);
-  border-top-color: #d97757;
+  place-items: center;
 }
 
 .bot-composer__choice {

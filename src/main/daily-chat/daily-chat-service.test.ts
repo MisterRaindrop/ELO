@@ -874,6 +874,45 @@ describe("DailyChatService", () => {
   });
 
   describe("automatic titles", () => {
+    it.each(["Current workspace context", "Workspace context"])("keeps %s out of titles and bubbles but available to the model", async (header) => {
+      const f = autoTitleFixture();
+      const context = `[${header}: 本机 / ${"超长项目".repeat(20)} [dev] (branch: main)]\n\n`;
+      const prompt = "  只回复 QA-OK，不要用工具。\n第二行";
+      const { chat } = await f.service.createAndSend(f.request(api, context + prompt));
+      expect(chat.title).toBe("只回复 QA-OK，不要用工具。");
+      const chatId = chat.id;
+      const adapter = await f.adapterFor(chatId);
+      expect(adapter.sendTurn.mock.calls[0][0].text).toBe(context + prompt);
+      expect(f.store.transcripts.get(chatId)?.[0]).toMatchObject({ text: prompt, workspaceContext: context });
+      expect((await f.service.snapshot({ chatId })).snapshot.events[0].text).toBe(prompt);
+      await completeReply(f, chatId);
+      await vi.waitFor(() => expect(f.generateTitle).toHaveBeenCalledWith(
+        expect.objectContaining({ userText: prompt.trim() }), api, expect.any(AbortSignal),
+      ));
+      f.titleResults[0].resolve(undefined);
+      await f.service.send({ chatId, clientMessageId: "next", text: "Follow-up" });
+      await f.adapterFor(chatId, 2);
+      expect(adapter.sendTurn.mock.calls[1][0].history[0]).toMatchObject({ text: context + prompt });
+      await f.service.closeAll();
+    });
+
+    it("keeps the clean title after stopping and projects the same prompt from native history", async () => {
+      const text = "[Current workspace context: Mac / ELO]\n\nWhy did the build fail?";
+      const f = fixture({ readNativeHistory: async () => ({ events: [{ id: "native", kind: "user", text }] }) });
+      const { chat } = await f.service.createAndSend(f.request(codex, text));
+      const adapter = await f.adapterFor(chat.id);
+      adapter.update({ kind: "native-session", nativeSessionId: "thread" });
+      await f.service.stop({ chatId: chat.id });
+      await status(f.service, chat.id, "stopped");
+      await f.service.closeAll();
+      const restarted = new DailyChatService(f.deps);
+      expect((await restarted.list()).chats[0].title).toBe("Why did the build fail?");
+      expect((await restarted.snapshot({ chatId: chat.id })).snapshot.events[0]).toMatchObject({
+        id: "native", text: "Why did the build fail?",
+      });
+      await restarted.closeAll();
+    });
+
     it.each([
       { language: "en", title: "Image conversation", imageLabel: "(images attached: 1)", role: "Assistant" },
       { language: "zh-CN", title: "图片对话", imageLabel: "（附图 1 张）", role: "助手" },

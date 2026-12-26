@@ -14,6 +14,15 @@ describe("HostUplinkPanel", () => {
     expect(screen.queryByRole("button", { name: "一键开启中继备份" })).toBeNull();
   });
 
+  it.each([[false, undefined, false], [true, "not-bound", false], [true, "target-changed", true]] as const)(
+    "only warns for a previously bound changed target (%s, %s)", async (spaceConfigured, bindingInvalidReason, warning) => {
+      const invoke = vi.fn(async () => ({ spaceConfigured, runtime: { bindingValid: false, bindingInvalidReason } }));
+      render(<HostUplinkPanel hostId="h1" language="zh-CN" invoke={invoke as never} />);
+      await screen.findByText(warning ? "目标已变更" : spaceConfigured ? "未开启" : "未配置中继空间");
+      expect(Boolean(screen.queryByText(/旧中继绑定/))).toBe(warning);
+    },
+  );
+
   it("renders capabilities, linger warning, and allows switching route policy", async () => {
     const response: HostUplinkStatusResponse = {
       spaceConfigured: true,

@@ -144,6 +144,94 @@ function createStubClient(): AutopilotClient {
 }
 
 describe("AutopilotTaskDialog", () => {
+  it("preserves an explicit sandbox choice across task types and passes it to runCreate", async () => {
+    const client = createStubClient();
+    const onClose = vi.fn();
+    const props = { projects: [makeProject()], backends: BACKENDS, client, onClose };
+    const { rerender } = render(<AutopilotTaskDialog {...props} open />);
+    const changeKind = (value: string) => fireEvent.change(screen.getByLabelText("任务类型"), { target: { value } });
+    const sandbox = () => screen.getByLabelText(/只读沙盒模式/);
+    changeKind("audit");
+    expect(sandbox()).toBeChecked();
+    changeKind("fix_review");
+    expect(sandbox()).not.toBeChecked();
+    fireEvent.click(sandbox());
+    fireEvent.change(screen.getByLabelText("任务目标"), { target: { value: "仅审查差异" } });
+    changeKind("fix_ci");
+    expect(sandbox()).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "启动自治任务" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(client.runCreate).toHaveBeenCalledWith(expect.objectContaining({ kind: "fix_ci", readOnly: true }));
+
+    rerender(<AutopilotTaskDialog {...props} open={false} />);
+    rerender(<AutopilotTaskDialog {...props} open />);
+    expect(sandbox()).not.toBeChecked();
+    changeKind("audit");
+    expect(sandbox()).toBeChecked();
+  });
+
+  it("disables dispatch for empty, unchecked and removed board tasks and preserves read-only dispatch", async () => {
+    const client = createStubClient();
+    const onClose = vi.fn();
+    const dialog = (tasks: TaskRecord[]) => (
+      <AutopilotTaskDialog open projects={[makeProject()]} backends={BACKENDS} tasks={tasks} client={client} onClose={onClose} />
+    );
+    const { rerender } = render(dialog([]));
+    fireEvent.click(screen.getByRole("tab", { name: /从看板派发/ }));
+    const dispatch = () => screen.getByRole("button", { name: /派发 .* 个任务到 Autopilot/ });
+    expect(dispatch()).toBeDisabled();
+    const tasks = [makeTask("one", "任务一"), makeTask("two", "任务二")];
+    rerender(dialog(tasks));
+    expect(dispatch()).toBeDisabled();
+    fireEvent.click(screen.getAllByRole("checkbox")[0]);
+    expect(dispatch()).toBeEnabled();
+    rerender(dialog([tasks[1]]));
+    expect(dispatch()).toBeDisabled();
+    fireEvent.click(screen.getAllByRole("checkbox")[0]);
+    fireEvent.click(screen.getByLabelText(/只读沙盒模式/));
+    fireEvent.change(screen.getByLabelText("任务类型"), { target: { value: "fix_ci" } });
+    fireEvent.click(dispatch());
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(client.taskDispatch).toHaveBeenCalledWith(expect.objectContaining({ taskIds: ["two"], readOnly: true }));
+  });
+
+  it("cycles through enabled controls, keeps focus off Bot and returns it to the opener on Escape", () => {
+    const client = createStubClient();
+    const onClose = vi.fn();
+    const view = (open: boolean) => (
+      <>
+        <button type="button">新建 Autopilot 任务</button>
+        <button type="button">Bot</button>
+        <AutopilotTaskDialog open={open} projects={[makeProject()]} backends={BACKENDS} client={client} onClose={onClose} />
+      </>
+    );
+    const { rerender } = render(view(false));
+    const trigger = screen.getByText("新建 Autopilot 任务");
+    trigger.focus();
+    rerender(view(true));
+    const close = screen.getByRole("button", { name: "关闭" });
+    expect(close).toHaveFocus();
+    fireEvent.keyDown(close, { key: "Tab" });
+    expect(screen.getByRole("tab", { name: "新建自治任务" })).toHaveFocus();
+    screen.getByText("Bot").focus();
+    expect(close).toHaveFocus();
+    fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+    const submit = screen.getByRole("button", { name: "启动自治任务" });
+    expect(submit).toHaveFocus();
+    fireEvent.keyDown(submit, { key: "Tab" });
+    expect(close).toHaveFocus();
+    fireEvent.click(screen.getByRole("tab", { name: /从看板派发/ }));
+    fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+    const cancel = screen.getByRole("button", { name: "取消" });
+    expect(cancel).toHaveFocus();
+    fireEvent.keyDown(cancel, { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(cancel, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+    rerender(view(false));
+    expect(trigger).toHaveFocus();
+  });
+
   it("preserves user draft (title, goal, kind, readOnly) when projects and tasks array references update while open", () => {
     const client = createStubClient();
     const initialProjects = [makeProject({ id: "proj-1", name: "moshihub" })];

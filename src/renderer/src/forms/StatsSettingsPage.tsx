@@ -81,6 +81,7 @@ function sourceName(t: Copy, source: UsageSourceState | undefined, key: string):
 function sourceError(t: Copy, source: UsageSourceState): string | null {
   if (!source.error) return null;
   const text = t.errors[source.error.code] ?? t.errors.failed;
+  if (source.lastScanAt && (source.error.code === "offline" || source.error.code === "disconnected")) return t.cached(text);
   return source.error.code === "failed" && source.error.detail ? `${text}${t.locale === "zh-CN" ? "：" : ": "}${source.error.detail}` : text;
 }
 
@@ -193,7 +194,8 @@ export function StatsSettingsPage({
   const anyEnabled = usageProviders.some((item) => report.providers[item].enabled);
   const anyFailed = report.sources.some((source) => source.error && (shownHost === "all" || source.key === shownHost));
   const date = new Date(report.trackedSince).toLocaleDateString(locale, { year: "numeric", month: language === "zh-CN" ? "long" : "short", day: "numeric" });
-  const updated = report.lastScanAt ? t.updated(new Date(report.lastScanAt).toLocaleString(locale)) : t.notScanned;
+  const lastScan = shownHost === "all" ? report.lastScanAt : sources.get(shownHost)?.lastScanAt;
+  const updated = lastScan ? t.updated(new Date(lastScan).toLocaleString(locale)) : t.notScanned;
   const totals = model.totals;
   const overview = shown === "overview";
   const provider = overview ? undefined : shown as UsageProvider;

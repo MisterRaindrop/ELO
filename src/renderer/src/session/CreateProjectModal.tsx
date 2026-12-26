@@ -115,7 +115,7 @@ function ProjectDialog({
                     className={`create-project-modal__host-chip${active ? " create-project-modal__host-chip--active" : ""}`}
                     onClick={() => setSelectedHostId(host.id)}
                   >
-                    <ServerIcon size={14} /><span>{host.displayName}</span>
+                    <ServerIcon size={14} /><span title={host.displayName}>{host.displayName}</span>
                   </button>
                 );
               })}
@@ -124,7 +124,7 @@ function ProjectDialog({
             <RemoteDirectoryBrowser
               key={selectedHost.host.id}
               zh={zh}
-              hostId={selectedHost.host.id}
+              host={selectedHost.host}
               onListRemoteDirectory={onListRemoteDirectory}
               onChoose={(path) => { onSelectRemoteFolder(selectedHost.host, path); onClose(); }}
             />
@@ -177,15 +177,24 @@ function LocalFolderPicker({ zh, onPickLocalFolder, onClose }: Pick<CreateProjec
   );
 }
 
-function RemoteDirectoryBrowser({ zh, hostId, onListRemoteDirectory, onChoose }: {
+function directoryErrorDetail(reason: unknown): string {
+  const message = reason instanceof Error ? reason.message : String(reason);
+  return message.replace(/^Error invoking remote method ['"][^'"]+['"]:\s*/iu, "")
+    .replace(/^(?:\w*Error:\s*)+/u, "").split(/[\r\n]/u, 1)[0].trim();
+}
+
+function RemoteDirectoryBrowser({ zh, host, onListRemoteDirectory, onChoose }: {
   zh: boolean;
-  hostId: string;
+  host: HostRecord;
   onListRemoteDirectory: CreateProjectModalProps["onListRemoteDirectory"];
   onChoose(path: string): void;
 }): React.JSX.Element {
   const pathLabel = zh ? "主机上的绝对路径" : "Absolute path on the host";
   const [typed, setTyped] = useState("");
-  const [{ listing, error }, setResult] = useState<{ listing?: RemoteDirectoryListing; error?: string }>({});
+  const [{ listing, error }, setResult] = useState<{
+    listing?: RemoteDirectoryListing;
+    error?: { path?: string; detail: string };
+  }>({});
   const request = useRef(0);
 
   const load = async (path?: string): Promise<void> => {
@@ -194,12 +203,12 @@ function RemoteDirectoryBrowser({ zh, hostId, onListRemoteDirectory, onChoose }:
     setResult({});
     setTyped(requestedPath);
     try {
-      const next = path === undefined ? await onListRemoteDirectory(hostId) : await onListRemoteDirectory(hostId, path);
+      const next = path === undefined ? await onListRemoteDirectory(host.id) : await onListRemoteDirectory(host.id, path);
       if (current !== request.current) return;
       setResult({ listing: next });
       setTyped((value) => value === requestedPath ? next.path : value);
     } catch (reason) {
-      if (current === request.current) setResult({ error: reason instanceof Error ? reason.message : String(reason) });
+      if (current === request.current) setResult({ error: { path, detail: directoryErrorDetail(reason) } });
     }
   };
 
@@ -233,7 +242,14 @@ function RemoteDirectoryBrowser({ zh, hostId, onListRemoteDirectory, onChoose }:
       </form>
       <div className="new-session__browse-list">
         {error !== undefined ? (
-          <div className="new-session__menu-note new-session__menu-note--error" role="alert">{error}</div>
+          <div className="create-project-modal__browse-error" role="alert">
+            <strong>{zh ? `无法读取「${host.displayName}」上的目录` : `Could not list folders on ${host.displayName}`}</strong>
+            <span>{zh ? "请检查 SSH 连接和目录权限后重试，或选择其他主机。" : "Check the SSH connection and folder permissions, then retry or choose another host."}</span>
+            {error.detail && <details><summary>{zh ? "错误详情" : "Error details"}</summary>{error.detail}</details>}
+            <button type="button" className="new-session__small-button" onClick={() => void load(error.path)}>
+              {zh ? "重试" : "Retry"}
+            </button>
+          </div>
         ) : !folders ? (
           <div className="new-session__menu-note" role="status">{zh ? "正在读取…" : "Loading…"}</div>
         ) : folders.length === 0 ? (

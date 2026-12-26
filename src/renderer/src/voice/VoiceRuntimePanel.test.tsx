@@ -109,7 +109,10 @@ describe("VoiceRuntimePanel", () => {
     expect(within(engines).getByRole("switch", { name: "Gemini Live（灰度）" })).toHaveAccessibleDescription("在通话引擎中开放 Gemini Live。");
     expect(within(engines).getByRole("switch", { name: "本地语音（LiveKit + Qwen）" })).toBeChecked();
     expect(within(permissions).getAllByRole("switch")).toHaveLength(3);
-    expect(within(permissions).getByRole("combobox", { name: "跨会话推进审批策略" })).toHaveValue("auto-low-risk");
+    const approval = within(permissions).getByRole("combobox", { name: "跨会话推进审批策略" });
+    expect(approval).toHaveValue("auto-low-risk");
+    expect(approval).toHaveDisplayValue("自动");
+    expect(within(permissions).getByText(/跨会话派发前询问你/)).toBeVisible();
     expect(within(runtime).getByText("基础运行时（uv + LiveKit）")).toBeVisible();
     expect(within(runtime).queryByRole("button", { name: "导入离线包" })).toBeNull();
     const service = within(runtime).getByRole("region", { name: "本地语音服务" });

@@ -1,10 +1,11 @@
-import type { Language, SessionRecord } from "../../../shared/contracts";
+import type { Language, SessionRecord, SidebarProjectsState } from "../../../shared/contracts";
 import { isLocalHost } from "../../../shared/session-keeper";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import { subagentAggregateState } from "../../../shared/subagent-roster";
 import type { WorktreeEntry } from "../../../shared/worktrees";
 import { chatRowState } from "../chat/structured-chats";
-import type { SidebarDirectoryView, SidebarFolderView } from "./folders";
+import { chatItem, userFolderKey, type SidebarDirectoryView, type SidebarFolderView } from "./folders";
+import type { SidebarViewGroup } from "./sidebar-view";
 import { formatDirectoryLabel, projectKey } from "./projects";
 import { orderByKeys } from "./sidebar-order";
 import type { WorktreeOverviews } from "./useWorktreeOverviews";
@@ -22,11 +23,12 @@ const FLAT_STATUS_RANK: Record<FlatItemStatus, number> = {
 
 export interface FlatProjectItem {
   id: string;
-  kind: "session" | "chat" | "worktree";
+  kind: "session" | "chat" | "worktree" | "directory";
   title: string;
   /** Optional tooltip showing both semantic title and raw session name when they differ. */
   tooltip?: string;
   branch?: string;
+  checkout?: WorktreeEntry;
   status: FlatItemStatus;
   hostId: string;
   directoryPath: string;
@@ -46,6 +48,9 @@ export interface FlatProjectGroup {
   isLocal: boolean;
   directoryPath: string;
   active: boolean;
+  checkout?: WorktreeEntry;
+  repoKey?: string;
+  pinned?: boolean;
   items: FlatProjectItem[];
 }
 
@@ -80,13 +85,17 @@ function isLive(item: FlatProjectItem): boolean {
   return state === "ready" || state === "connecting" || state === "idle";
 }
 
+function isActive(items: readonly FlatProjectItem[], selection: Pick<FlatProjectGroupsInput, "selectedSessionId" | "activeChatId">): boolean {
+  return items.some((item) => item.status !== "idle" || isFlatItemSelected(item, selection) || isLive(item));
+}
+
 function branchOf(entry: WorktreeEntry): string | undefined {
   return entry.branch || entry.head?.slice(0, 8);
 }
 
 function directoryItems(
   directory: SidebarDirectoryView,
-  directoryBranch: string | undefined,
+  directoryCheckout: WorktreeEntry | undefined,
   input: FlatProjectGroupsInput,
 ): FlatProjectItem[] {
   const items: FlatProjectItem[] = [];
@@ -95,7 +104,7 @@ function directoryItems(
 
   function append(source: SidebarDirectoryView | SidebarWorktreeView, branch: string | undefined): void {
     const worktree = "entry" in source ? source : undefined;
-    const context = { ...location, branch, worktree };
+    const context = { ...location, branch, worktree, checkout: worktree?.entry ?? directoryCheckout };
     for (const session of source.sessions) {
       const key = `session:${session.id}`;
       if (input.paneParents?.[session.id] || seen.has(key)) continue;
@@ -167,7 +176,7 @@ function directoryItems(
 
   // Directory arrays can contain all their worktrees' rows. Keep the most specific checkout first.
   for (const worktree of directory.worktrees?.worktrees ?? []) append(worktree, branchOf(worktree.entry));
-  append(directory, directoryBranch);
+  append(directory, directoryCheckout && branchOf(directoryCheckout));
   return items;
 }
 
@@ -186,23 +195,27 @@ export function buildFlatProjectGroups(input: FlatProjectGroupsInput): FlatProje
     const isLocal = isLocalHost(host, input.localUser);
     const overview = overviews?.[host.id];
     // The directory index resolves aliases and subdirectories. Only the checkout entry carries its branch.
-    const branches = new Map<string, string | undefined>();
+    const checkouts = new Map<string, WorktreeEntry>();
     for (const repo of overview?.repos ?? []) {
-      for (const entry of repo.worktrees) branches.set(entry.path, branchOf(entry));
+      for (const entry of repo.worktrees) checkouts.set(entry.path, entry);
     }
     for (const directory of folder.directories) {
       const label = formatDirectoryLabel(directory.path, host);
       const checkout = overview?.directories[directory.path]?.worktree ?? directory.worktrees?.path ?? directory.path;
-      const items = directoryItems(directory, branches.get(checkout), input);
+      const entry = checkouts.get(checkout) ?? directory.worktrees?.worktrees.find((tree) => tree.entry.main)?.entry;
+      const items = directoryItems(directory, entry, input);
       groups.push({
         key: projectKey(host.id, directory.path),
         directoryKey: directory.key,
+        checkout: entry,
+        repoKey: projectKey(host.id, directory.worktrees?.path ?? overview?.directories[directory.path]?.repo ?? directory.path),
+        pinned: directory.pinned,
         repo: !label || label === "~" ? folder.name || host.displayName : label,
         hostId: host.id,
         hostName: host.displayName,
         isLocal,
         directoryPath: directory.path,
-        active: items.some((item) => item.status !== "idle" || isFlatItemSelected(item, input) || isLive(item)),
+        active: isActive(items, input),
         items,
       });
     }
@@ -241,4 +254,105 @@ export function sortFlatProjectItems(
     b.activityMs - a.activityMs
     || FLAT_STATUS_RANK[b.status] - FLAT_STATUS_RANK[a.status],
   );
+}
+
+export interface FlatFolder {
+  key: string;
+  name: string;
+  items: FlatProjectItem[];
+  groups: FlatProjectGroup[];
+}
+
+export interface FlatSection {
+  key: string;
+  label?: string;
+  items: FlatProjectItem[];
+}
+
+/** File visible rows once, retaining checkout metadata for actions, badges and selection. */
+export function projectSidebarRows(
+  groups: readonly FlatProjectGroup[],
+  projects: SidebarProjectsState,
+  workflow: readonly SidebarViewGroup[],
+  selection: { selectedSessionId?: string; activeChatId?: string },
+): { groups: FlatProjectGroup[]; folders: FlatFolder[]; sections?: FlatSection[] } {
+  const folders = new Map<string, FlatFolder>();
+  const rows = new Map<string, FlatProjectItem>();
+  const filed = new Set<string>();
+  const remaining: FlatProjectGroup[] = [];
+  for (const folder of projects.folders ?? []) {
+    folders.set(folder.id, { key: userFolderKey(folder.id), name: folder.name, items: [], groups: [] });
+    for (const id of folder.items) filed.add(id);
+  }
+  const byCheckout = new Map<string, FlatProjectItem[]>();
+  const byDirectory = new Map<string, { group: FlatProjectGroup; folder?: FlatFolder }>();
+  const projectMode = (projects.sidebarViewSettings?.groupBy ?? "project") === "project";
+  for (const group of groups) {
+    const items = filed.size ? group.items.filter((item) => {
+      if (item.kind === "worktree") return true;
+      const id = item.chat ? chatItem(item.id) : item.id;
+      if (!filed.has(id)) return true;
+      rows.set(id, item);
+      return false;
+    }) : group.items;
+    const assigned = projects.worktreeGroups?.[group.repoKey ?? group.key];
+    const folder = assigned ? folders.get(assigned) : undefined;
+    if (!items.length && group.items.length && !group.pinned && !folder) continue;
+    const visible = items.length === group.items.length ? group : {
+      ...group, items, active: isActive(items, selection),
+    };
+    if (projectMode) {
+      (folder ? folder.groups : remaining).push(visible);
+      continue;
+    }
+    byDirectory.set(group.key, { group: visible, folder });
+    for (const item of items) {
+      const key = item.worktree?.key ?? group.key;
+      const bucket = byCheckout.get(key);
+      if (bucket) bucket.push(item);
+      else byCheckout.set(key, [item]);
+    }
+  }
+  for (const folder of projects.folders ?? []) {
+    const target = folders.get(folder.id)!;
+    for (const id of folder.items) {
+      const item = rows.get(id);
+      if (item) target.items.push(item);
+      rows.delete(id);
+    }
+  }
+  const result = { groups: remaining, folders: [...folders.values()] };
+  if (projectMode) return result;
+
+  // groupSidebarView owns checkout ordering and workflow status resolution. In the
+  // hide-main view a main checkout is represented by its directory instead.
+  const sections = workflow.map(({ key, status, entries }) => {
+    const sectionItems: FlatProjectItem[] = [];
+    for (const { directory, worktree } of entries) {
+      const source = byDirectory.get(directory.key);
+      if (!source) continue;
+      const { group, folder } = source;
+      const items = folder?.items ?? sectionItems;
+      const main = worktree ? undefined : directory.worktrees?.worktrees.find((tree) => tree.entry.main);
+      const members = byCheckout.get(worktree?.key ?? main?.key ?? directory.key);
+      if (members) {
+        items.push(...members);
+      } else if (worktree?.entry.main && !worktree.sessions.length && !worktree.chats.length && !worktree.sleeping) {
+        items.push({
+          kind: "worktree", id: worktree.key, title: group.repo, status: "idle", activityMs: worktree.entry.activityAt ?? 0,
+          hostId: group.hostId, directoryPath: group.directoryPath, directoryKey: group.directoryKey,
+          worktree, checkout: worktree.entry, branch: branchOf(worktree.entry),
+        });
+      } else if (!worktree && !group.items.length && directory.path && !(projects.sidebarViewSettings?.hideMainCheckout && group.checkout?.main)) {
+        // A pinned, empty directory must remain a usable launch target without its header.
+        items.push({
+          kind: "directory", id: group.key, title: group.repo, status: "idle", activityMs: 0,
+          hostId: group.hostId, directoryPath: group.directoryPath, directoryKey: group.directoryKey,
+          checkout: group.checkout, branch: group.checkout && branchOf(group.checkout),
+        });
+      }
+    }
+    return { key, label: status?.label, items: sectionItems };
+  }).filter((section) => section.items.length);
+  return { ...result, sections };
 }

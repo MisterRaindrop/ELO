@@ -72,6 +72,48 @@ function mount(view: React.ReactNode): void {
   ReactDOM.createRoot(document.getElementById("root")!).render(<React.StrictMode>{view}</React.StrictMode>);
 }
 
+// Skins live in the main window's plugin state. Share only the resolved palette,
+// including the plugin-disabled case, never wallpaper data or the skin library.
+function publishCompanionAppearance(): void {
+  if (!window.BroadcastChannel) return;
+  const channel = new BroadcastChannel("elo.voice-companion.appearance");
+  const root = document.getElementById("root")!;
+  let workspace: HTMLElement | null = null;
+  let lastAppearance = "";
+  const publish = (force = false): void => {
+    if (!workspace) return;
+    const { style } = workspace;
+    const palette = Object.fromEntries(Array.from(style)
+      .filter((key) => key.startsWith("--skin-"))
+      .map((key) => [key, style.getPropertyValue(key)]));
+    const data = { theme: document.documentElement.dataset.theme, skin: workspace.dataset.skin, palette };
+    const signature = JSON.stringify(data);
+    if (!force && signature === lastAppearance) return;
+    lastAppearance = signature;
+    channel.postMessage(data);
+  };
+  const appearance = new MutationObserver(() => publish());
+  const attach = (): void => {
+    const next = root.querySelector<HTMLElement>(".hub-layout");
+    if (next === workspace) return;
+    workspace = next;
+    appearance.disconnect();
+    if (!workspace) return;
+    appearance.observe(workspace, { attributeFilter: ["data-skin", "style"] });
+    appearance.observe(document.documentElement, { attributeFilter: ["data-theme"] });
+    publish();
+  };
+  const layout = new MutationObserver(attach);
+  layout.observe(root, { childList: true });
+  attach();
+  channel.onmessage = ({ data }) => { if (data === "sync") publish(true); };
+  window.addEventListener("pagehide", () => {
+    layout.disconnect();
+    appearance.disconnect();
+    channel.close();
+  }, { once: true });
+}
+
 if (isCodePopout) {
   mount(
     <React.Suspense fallback={<div className="standalone-code-popout" aria-busy="true" />}>
@@ -86,7 +128,10 @@ if (isCodePopout) {
   );
 } else {
   void import("./App")
-    .then(({ App }) => mount(<App />))
+    .then(({ App }) => {
+      publishCompanionAppearance();
+      mount(<App />);
+    })
     .catch((error: unknown) => {
       console.error("Failed to load workspace", error);
       mount(<WorkspaceLoadRecovery />);

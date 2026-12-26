@@ -80,7 +80,7 @@
 .agent-open-mode__preview {
   display: grid;
   grid-template-rows: auto 1fr auto;
-  height: 118px;
+  min-height: 140px;
   overflow: hidden;
   border-radius: 7px;
   background: color-mix(in srgb, var(--mac-window) 88%, #000 12%);

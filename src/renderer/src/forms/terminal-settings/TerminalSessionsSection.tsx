@@ -68,11 +68,15 @@ export function TerminalSessionsSection({
   const context = useContext(TerminalSettingsContext);
   const t = copy[language];
   const d = diagnosticCopy[language];
-  const [hostId, setHostId] = useState(context?.hosts[0]?.host.id ?? "");
-  const [backend, setBackend] = useState<TerminalSettingsBackend>("tmux");
+  const [chosenHostId, setHostId] = useState(context?.hosts[0]?.host.id);
+  const host = (context?.hosts.find((entry) => entry.host.id === chosenHostId) ?? context?.hosts[0])?.host;
+  const hostId = host?.id ?? "";
+  const [override, setOverride] = useState<TerminalSettingsBackend>();
+  const backend = (chosenHostId === hostId ? override : undefined) ?? (host?.sessionKeeper === "daemon" ? "moshi" : "tmux");
   const [rows, setRows] = useState<TerminalSettingsSession[]>([]);
   const [diagnostics, setDiagnostics] = useState<TerminalDaemonDiagnostic[] | null>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [listFailed, setListFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const [pending, setPending] = useState<{ action: "close" | "end-tmux" | "restart-daemon"; row?: TerminalSettingsSession }>();
@@ -83,6 +87,7 @@ export function TerminalSessionsSection({
     setRows([]);
     setDiagnostics([]);
     setError(false);
+    setListFailed(false);
     if (!invoke || !hostId) {
       setLoading(false);
       return;
@@ -92,7 +97,7 @@ export function TerminalSessionsSection({
     try {
       const result = await invoke(channels.sessionsList, scope) as TerminalSettingsSession[];
       if (request === sequence.current) setRows(result.filter((row) => row.hostId === hostId && row.backend === backend));
-    } catch { if (request === sequence.current) setError(true); }
+    } catch { if (request === sequence.current) setListFailed(true); }
     if (request !== sequence.current) return;
     setLoading(false);
 
@@ -109,8 +114,11 @@ export function TerminalSessionsSection({
   }, [diagnostics, onDiagnosticsChange]);
   useEffect(() => { setPending(undefined); void refresh(); return () => { sequence.current += 1; }; }, [hostId, backend, invoke]);
   useEffect(() => {
-    if (context && !context.hosts.some((h) => h.host.id === hostId)) setHostId(context.hosts[0]?.host.id ?? "");
-  }, [context?.hosts, hostId]);
+    if (hostId !== chosenHostId) {
+      setHostId(hostId);
+      setOverride(undefined);
+    }
+  }, [chosenHostId, hostId]);
   const run = async (): Promise<void> => {
     if (!pending || busy || !context) return;
     const request = sequence.current;
@@ -139,13 +147,13 @@ export function TerminalSessionsSection({
             <div className="terminal-settings-sessions__controls">
               <label>
                 <span>{t.host}</span>
-                <select aria-label={t.host} disabled={busy} value={hostId} onChange={(e) => { sequence.current += 1; setRows([]); setDiagnostics([]); setPending(undefined); setHostId(e.currentTarget.value); }}>
+                <select aria-label={t.host} disabled={busy} value={hostId} onChange={(e) => { setOverride(undefined); setHostId(e.currentTarget.value); }}>
                   {context.hosts.map(({ host }) => <option key={host.id} value={host.id}>{host.displayName}</option>)}
                 </select>
               </label>
               <label>
                 <span>{t.backend}</span>
-                <select aria-label={t.backend} disabled={busy} value={backend} onChange={(e) => { sequence.current += 1; setRows([]); setDiagnostics([]); setPending(undefined); setBackend(e.currentTarget.value as TerminalSettingsBackend); }}>
+                <select aria-label={t.backend} disabled={busy} value={backend} onChange={(e) => setOverride(e.currentTarget.value as TerminalSettingsBackend)}>
                   <option value="tmux">tmux</option>
                   <option value="moshi">{t.daemon}</option>
                   <option value="plain">{t.plain}</option>
@@ -154,12 +162,15 @@ export function TerminalSessionsSection({
             </div>
             <div className="terminal-settings-sessions__actions">
               <button type="button" className="settings-button settings-button--small" disabled={busy || loading || !hostId} onClick={() => void refresh()}>{loading ? t.loading : t.refresh}</button>
-              {backend === "moshi" && <button type="button" className="settings-button settings-button--small" disabled={busy || loading || !hostId} onClick={() => setPending({ action: "restart-daemon" })}>{t.restart}</button>}
+              {backend === "moshi" && <button type="button" className="settings-button settings-button--small" disabled={busy || loading || listFailed || !hostId} onClick={() => setPending({ action: "restart-daemon" })}>{t.restart}</button>}
               <span className="settings-hint" style={{ marginLeft: "auto" }}>
                 {context.hosts.find((h) => h.host.id === hostId)?.host.displayName} · {backend === "moshi" ? t.daemon : backend === "plain" ? t.plain : "tmux"}
               </span>
             </div>
-            {!loading && rows.length === 0 && <p className="settings-hint">{t.empty}</p>}
+            {listFailed && <p className="orca-settings-error" role="alert">{language === "zh-CN"
+              ? "无法读取会话列表。请检查主机连接和所选后端，然后刷新。"
+              : "Could not load sessions. Check the host connection and selected backend, then refresh."}</p>}
+            {hostId && !loading && !listFailed && !error && rows.length === 0 && <p className="settings-hint">{t.empty}</p>}
             {error && <p className="orca-settings-error" role="alert">{t.error}</p>}
             {diagnostics === null && <p className="orca-settings-error" role="alert">{d.error}</p>}
           </div>

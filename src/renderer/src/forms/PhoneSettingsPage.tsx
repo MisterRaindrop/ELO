@@ -50,6 +50,8 @@ const copy = {
     waiting: "已开启，正在等 Tailscale",
     off: "未开启",
     unavailable: "这个窗口没有手机连接服务。",
+    recovery: "请在 ELO 主窗口打开「设置 → 手机端配对与共享」重试。如果服务仍不可用，请重新启动 ELO。",
+    retry: "重试",
     mode: "连接方式",
     modeTailscale: "Tailscale 直连",
     modeRelay: "自建中继",
@@ -122,6 +124,8 @@ const copy = {
     waiting: "On, waiting for Tailscale",
     off: "Off",
     unavailable: "This window has no phone service.",
+    recovery: "Open phone pairing in Settings in the main ELO window and retry. If the service is still unavailable, restart ELO.",
+    retry: "Retry",
     mode: "Connection mode",
     modeTailscale: "Tailscale direct",
     modeRelay: "Self-hosted relay",
@@ -199,6 +203,9 @@ export function PhoneSettingsPage({
 }: PhoneSettingsPageProps): React.JSX.Element {
   const t = copy[language];
   const [status, setStatus] = useState<MobileSettingsStatus>();
+  const [retry, setRetry] = useState(0);
+  const [readError, setReadError] = useState("");
+  const [retrying, setRetrying] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
@@ -250,10 +257,17 @@ export function PhoneSettingsPage({
 
   useEffect(() => {
     let cancelled = false;
+    let pending = false;
     const read = (): void => {
+      if (pending) return;
+      pending = true;
       void invoke<MobileSettingsStatus>(mobileSettingsChannels.status).then((next) => {
-        if (!cancelled && next && Array.isArray(next.devices)) setStatus(next);
-      }).catch((reason: unknown) => { if (!cancelled) setError(errorText(reason)); });
+        if (cancelled) return;
+        if (!next || !Array.isArray(next.devices)) { setReadError(t.unavailable); return; }
+        setReadError("");
+        setStatus(next);
+      }).catch((reason: unknown) => { if (!cancelled) setReadError(errorText(reason)); })
+        .finally(() => { pending = false; if (!cancelled) setRetrying(false); });
     };
     read();
     // A phone pairs on its side; keep the count current while the page is open.
@@ -262,7 +276,7 @@ export function PhoneSettingsPage({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [invoke]);
+  }, [invoke, retry, t]);
 
   const act = (channel: string, payload?: unknown, successFeedback?: string): void => {
     setBusy(true);
@@ -279,8 +293,16 @@ export function PhoneSettingsPage({
     }).catch((reason: unknown) => setError(errorText(reason))).finally(() => setBusy(false));
   };
 
-  if (!status) return <p className="settings-hint">{error || t.reading}</p>;
-  if (!status.available) return <p className="settings-hint">{t.unavailable}</p>;
+  if (!status && !readError) return <p className="settings-hint">{t.reading}</p>;
+  if (!status?.available) return (
+    <div className="settings-box">
+      <div className="settings-row">
+        <span role="status" title={readError || undefined}><strong>{t.unavailable}</strong><small>{t.recovery}</small></span>
+        <button type="button" className="settings-button" disabled={retrying}
+          onClick={() => { setRetrying(true); setRetry((value) => value + 1); }}>{retrying ? t.reading : t.retry}</button>
+      </div>
+    </div>
+  );
 
   const relay = status.relay;
   const activeMode: ConnectionMode = relay?.enabled ? "relay" : "tailscale";
@@ -630,7 +652,7 @@ export function PhoneSettingsPage({
             onClick={() => { if (window.confirm(t.revokeConfirm)) act(mobileSettingsChannels.revoke); }}>{status.authorizationBlocked ? t.retryRevoke : t.revoke}</button>
         </div>
       </div>
-      {error ? <p className="dialog-error" role="alert">{error}</p> : null}
+      {error || readError ? <p className="dialog-error" role="alert">{error || readError}</p> : null}
     </>
   );
 }

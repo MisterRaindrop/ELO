@@ -266,7 +266,7 @@ describe("SessionHub worktrees", () => {
     const openMenu = () => within(openSessionWorktree(sessionId, name));
     const before = stored;
 
-    fireEvent.click(openMenu().getByRole("menuitem", { name: "加入工作区板" }));
+    fireEvent.click(openMenu().getByRole("menuitem", { name: "加入工作区看板" }));
     expect(stored).toEqual({ ...before, workspaceBoardKeys: [otherKey, key] });
     expect(stored.worktreeStatuses).toBe(statuses);
 
@@ -279,7 +279,7 @@ describe("SessionHub worktrees", () => {
     expect(stored.worktreeStatuses).toBe(statuses);
 
     rerender(hub(props));
-    expect(openMenu().getByRole("menuitem", { name: "加入工作区板" })).toBeInTheDocument();
+    expect(openMenu().getByRole("menuitem", { name: "加入工作区看板" })).toBeInTheDocument();
     expect(row(sessionId)).toHaveAttribute("data-worktree-key", key);
     expect(onDeleteSession).not.toHaveBeenCalled();
     expect(onSleepWorktrees).not.toHaveBeenCalled();
@@ -295,7 +295,7 @@ describe("SessionHub worktrees", () => {
     const openMenu = () => within(openDirectoryMenu("plain ☁ dev"));
     const before = stored;
 
-    fireEvent.click(openMenu().getByRole("menuitem", { name: "加入工作区板" }));
+    fireEvent.click(openMenu().getByRole("menuitem", { name: "加入工作区看板" }));
     expect(stored.workspaceBoardKeys).toEqual([key]);
     stored = { ...stored, workspaceBoardKeys: [key, directoryKey] };
     rerender(hub(props, sessions));
@@ -340,8 +340,9 @@ describe("SessionHub worktrees", () => {
     };
     const sessions = [session("main", alias)];
     const { rerender } = render(hub(props, sessions));
-    expect(rowTitles(projectGroup("project-alias ☁ dev"))).toEqual(["Filed chat", "main"]);
-    fireEvent.click(menuItem(openDirectoryMenu("project-alias ☁ dev"), "加入工作区板"));
+    expect(rowTitles(projectGroup("project-alias ☁ dev"))).toEqual(["main"]);
+    expect(screen.getByRole("region", { name: "Filed" })).toContainElement(row("Filed chat"));
+    fireEvent.click(menuItem(openDirectoryMenu("project-alias ☁ dev"), "加入工作区看板"));
     expect(stored.workspaceBoardKeys).toEqual([MAIN_KEY]);
 
     rerender(hub(props, sessions));
@@ -349,7 +350,7 @@ describe("SessionHub worktrees", () => {
     const chatMenu = screen.getByRole("menu", { name: "聊天操作" });
     expect(menuItem(chatMenu, "文件夹操作 · Filed →")).toBeInTheDocument();
     fireEvent.click(menuItem(chatMenu, `worktree 操作 · ${BRANCH} →`));
-    fireEvent.click(menuItem(screen.getByRole("menu", { name: "worktree 操作" }), "加入工作区板"));
+    fireEvent.click(menuItem(screen.getByRole("menu", { name: "worktree 操作" }), "加入工作区看板"));
     expect(stored.workspaceBoardKeys).toEqual([MAIN_KEY, WT_KEY]);
   });
 
@@ -535,7 +536,7 @@ describe("SessionHub worktrees", () => {
     rerender(hub(props));
     const menu = openDirectoryMenu();
     expect(menuItem(menu, "取消固定")).toBeEnabled();
-    expect(menuItem(menu, "加入工作区板")).toBeEnabled();
+    expect(menuItem(menu, "加入工作区看板")).toBeEnabled();
     fireEvent.click(menuItem(menu, "清理 worktree…"));
     expect(onCleanupWorktrees).toHaveBeenCalledWith({ hostId: "host-1", directory: REPO });
     fireEvent.click(menuItem(openDirectoryMenu(), "交给 Bot…"));
@@ -925,6 +926,13 @@ describe("SessionHub worktrees", () => {
     const groupId = stored.worktreeGroups?.[projectKey("host-1", REPO)];
     expect(groupId).toBeDefined();
     expect(stored.folders).toContainEqual(expect.objectContaining({ id: groupId, name: "核心业务" }));
+    for (const groupBy of ["none", "status"] as const) {
+      stored.sidebarViewSettings = { groupBy };
+      rerender(hub(props));
+      expect(rowTitles(screen.getByRole("region", { name: "核心业务" }))).toEqual(["s-main", "s-wt"]);
+      expect(document.querySelector(".flat-project-group__header")).toBeNull();
+    }
+    stored.sidebarViewSettings = { groupBy: "project" };
     rerender(hub(props));
     expect(rowTitles(projectGroup())).toEqual(["s-wt", "s-main"]);
     fireEvent.click(menuItem(openSubmenu(main(), "父级与子级"), "新建子工作树…"));
@@ -1156,6 +1164,24 @@ describe("sidebar view settings", () => {
     expect(trigger).toHaveFocus();
   });
 
+  it("separates status by checkout, preserving the main rows when its label is hidden", () => {
+    stored.worktreeStatuses = { [MAIN_KEY]: "review", [WT_KEY]: "todo" };
+    stored.sidebarViewSettings = { groupBy: "status" };
+    const { rerender } = render(hub());
+    expect(row("s-main").parentElement).toHaveTextContent("In review");
+    expect(row("s-wt").parentElement).toHaveTextContent("Todo");
+    expect(within(row("s-main")).getByLabelText("主 checkout")).toBeVisible();
+    stored.sidebarViewSettings = { groupBy: "status", hideMainCheckout: true };
+    rerender(hub());
+    expect(row("s-main").parentElement).toHaveTextContent("In review");
+    expect(row("s-main")).not.toHaveTextContent("⎇ main");
+    expect(row("s-wt")).toHaveTextContent(`⎇ ${BRANCH}`);
+    stored.sidebarViewSettings = { groupBy: "none" };
+    rerender(hub());
+    expect(rowTitles()).toEqual(["s-main", "s-wt"]);
+    expect(document.querySelector(".sidebar-status-group__header, .flat-project-group__header")).toBeNull();
+  });
+
   it("filters sleeping worktrees without losing main sessions or structured chats", () => {
     stored.sleepingWorktrees = [WT_KEY];
     const chat = { id: "main-chat", hostId: "host-1", cwd: REPO, agent: "codex" as const, title: "Main chat", createdAt: "2026-11-30T00:00:00Z", status: "working" as const };
@@ -1166,7 +1192,10 @@ describe("sidebar view settings", () => {
     fireEvent.click(screen.getByRole("switch", { name: "隐藏默认分支" }));
     rerender(hub(props));
     expect(stored.sidebarViewSettings).toEqual({ hideMainCheckout: true });
-    expect(within(row("Main chat")).getByText("⎇ main")).toBeInTheDocument();
+    expect(within(row("Main chat")).queryByText("⎇ main")).toBeNull();
+    expect(row("s-main").querySelector(".flat-project-row__main")).toBeNull();
+    expect(within(row("s-main")).getByLabelText("有未提交的改动")).toBeVisible();
+    expect(within(row("s-wt")).getByText(`⎇ ${BRANCH}`)).toBeVisible();
     expect(within(row("Main chat")).getByRole("img", { name: "工作中" })).toHaveClass("elo-status-dot--working");
     fireEvent.click(screen.getByRole("switch", { name: "隐藏休眠项" }));
     rerender(hub(props));

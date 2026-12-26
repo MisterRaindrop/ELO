@@ -1,8 +1,9 @@
 /* Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
-   Workspace Board (工作区板): full-bleed sliding sheet over the main area with Orca's status lanes,
+   Workspace Board (工作区看板): full-bleed sliding sheet over the main area with Orca's status lanes,
    pinned drop bar, nested agent cards, pointer drag preview, drop insertion line, and marquee select. */
 
 .wb-root {
+  container-type: inline-size;
   display: flex;
   min-width: 0;
   min-height: 0;
@@ -99,6 +100,7 @@
 
 .wb-search__input {
   width: 100%;
+  min-width: 0;
   height: 28px;
   padding: 0 72px 0 28px;
   border: 1px solid var(--mac-separator);
@@ -162,6 +164,46 @@
   flex: 0 0 auto;
   align-items: center;
   gap: 4px;
+}
+
+.wb-header__add-column,
+.wb-empty-guide button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--mac-separator);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--mac-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.wb-header__add-column:hover:not(:disabled) {
+  background: var(--mac-control);
+  color: var(--mac-text);
+}
+
+.wb-header__add-column:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@container (max-width: 640px) {
+  .wb-header__add-column {
+    width: 28px;
+    padding: 0;
+  }
+
+  .wb-header__add-column span {
+    display: none;
+  }
 }
 
 .wb-icon-btn {
@@ -229,6 +271,7 @@
 
 .wb-popover__section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
 }
 
@@ -399,20 +442,39 @@
 
 .wb-repo-filter-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   max-height: 180px;
   overflow-y: auto;
   gap: 2px;
 }
 
-.wb-repo-filter__name {
+.wb-repo-filter-list .wb-toggle-row {
   min-width: 0;
+}
+
+.wb-repo-filter-list input,
+.wb-repo-filter__count {
+  flex: none;
+}
+
+.wb-repo-filter__name,
+.wb-card__repo {
   flex: 1;
+}
+
+.wb-repo-filter__name,
+.wb-repo-filter__host,
+.wb-card__repo,
+.wb-card__host {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .wb-repo-filter__host {
+  max-width: 40%;
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--mac-control);
@@ -614,6 +676,36 @@
 }
 
 /* Board body */
+.wb-empty-guide {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 12px 12px 0;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--mac-accent) 22%, var(--mac-separator));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--mac-accent) 6%, transparent);
+  color: var(--mac-secondary);
+  font-size: 12px;
+}
+
+.wb-empty-guide strong {
+  font-weight: 600;
+  color: var(--mac-text);
+}
+
+.wb-empty-guide button {
+  border-color: transparent;
+  background: var(--mac-primary);
+  color: var(--mac-on-primary);
+}
+
+.wb-empty-guide button:hover {
+  background: var(--mac-primary-hover);
+}
+
 .wb-body {
   position: relative;
   display: flex;
@@ -651,7 +743,6 @@
   min-height: 0;
   min-width: max-content;
   align-items: stretch;
-  gap: 12px;
 }
 
 /* Individual status column */
@@ -1057,6 +1148,7 @@
 
 .wb-card__meta {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 6px;
   padding-left: 19px;
@@ -1064,19 +1156,16 @@
   color: var(--mac-tertiary);
 }
 
-.wb-card__repo {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .wb-card__host {
-  flex: 0 0 auto;
+  max-width: 100%;
   padding: 0 5px;
   border-radius: 4px;
   background: var(--mac-control);
   font-size: 10px;
+}
+
+.wb-card__repo + .wb-card__host {
+  max-width: 45%;
 }
 
 .wb-card__notes {

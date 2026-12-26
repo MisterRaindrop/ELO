@@ -146,3 +146,30 @@ describe("RemoteExplorer history", () => {
     expect(readDirectory).toHaveBeenCalledTimes(2);
   });
 });
+
+it("retries the failed path from either action without showing stale files, raw IPC errors or empty hints", () => {
+  const navigate = vi.fn();
+  const error = "Error invoking remote method 'remote-directory:list': RemoteCommandError: The remote SSH command failed";
+  const state = { loading: false, requestedPath: "/missing", error };
+  const { rerender } = render(explorer(state, navigate));
+  expect(screen.getByRole("alert").textContent).toContain("检查主机连接");
+  expect(screen.queryByText(/双击|RemoteCommandError/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "重试" }));
+  rerender(explorer({ ...state, listing: listing("/previous") }, navigate));
+  expect((screen.getByRole("textbox") as HTMLInputElement).value).toBe("/missing");
+  expect(screen.queryByText(/这个目录是空的/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+  expect(navigate.mock.calls).toEqual([["/missing"], ["/missing"]]);
+});
+
+it("offers a refresh for the initial local directory before the first successful listing", () => {
+  const navigate = vi.fn();
+  const refresh = vi.fn();
+  render(<RemoteExplorer language="en" state={{ loading: false, error: "ENOENT" }} initialPath="/work" isLocalHost
+    onNavigate={navigate} onOpenFile={vi.fn()} onUploadFiles={vi.fn()} onDownloadFile={vi.fn()}
+    onPrepareFileDrag={vi.fn()} onStartFileDrag={vi.fn()} onRefresh={refresh} />);
+  expect(screen.getByRole("alert").textContent).toContain("Directory not found");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(navigate).toHaveBeenCalledExactlyOnceWith("/work");
+  expect(refresh).not.toHaveBeenCalled();
+});

@@ -6,7 +6,7 @@ import { updaterChannels, type UpdateState } from "../../../shared/updater-contr
 import { useAppUpdater } from "./useAppUpdater";
 import { UpdateSettingsPanel } from "./UpdateSettingsPanel";
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 const baseState: UpdateState = {
   phase: "idle", currentVersion: "0.11.1", channel: "latest", autoDownload: true,
@@ -21,6 +21,58 @@ function mockBridge(invoke: (channel: string, input?: unknown) => Promise<Update
 }
 
 describe("useAppUpdater", () => {
+  it.each(["no response", "checking response"])("recovers after 15s with %s and ignores obsolete replies", async (mode) => {
+    vi.useFakeTimers();
+    let attempt = 0;
+    let release!: (value: UpdateState) => void;
+    const checking: UpdateState = { ...baseState, phase: "checking", manualCheck: true };
+    const changed = mockBridge(async (channel) => {
+      if (channel !== updaterChannels.check) return baseState;
+      if (++attempt > 1) return { ...baseState, phase: "up_to_date", manualCheck: true };
+      if (mode === "checking response") return checking;
+      return new Promise<UpdateState>((resolve) => { release = resolve; });
+    });
+    const { result } = renderHook(() => useAppUpdater({ settingsOpen: true }));
+    await act(async () => {});
+    let pending!: Promise<void>;
+    await act(async () => { pending = result.current.checkForUpdates(); });
+    expect(result.current.state?.phase).toBe("checking");
+    act(() => vi.advanceTimersByTime(14_999));
+    act(() => changed(checking));
+    expect(result.current.state?.phase).toBe("checking");
+    await act(async () => { vi.advanceTimersByTime(1); await pending; });
+    expect(result.current.state).toMatchObject({ phase: "error", errorStage: "check", manualCheck: true });
+    act(() => changed({ ...checking, autoDownload: false }));
+    expect(result.current.state).toMatchObject({ phase: "error", errorStage: "check", autoDownload: false });
+    const updater = result.current;
+    render(<UpdateSettingsPanel language="en" state={updater.state} onCheck={updater.checkForUpdates}
+      onDownload={updater.downloadUpdate} onPause={updater.pauseDownload} onResume={updater.resumeDownload}
+      onCancel={updater.cancelDownload} onOpenInstallDialog={updater.openDialog} onOpenReleases={updater.openReleases}
+      onChangeAutoDownload={vi.fn()} />);
+    const retry = screen.getByRole("button", { name: "Retry" });
+    expect(retry).toBeEnabled();
+    await act(async () => { fireEvent.click(retry); });
+    expect(result.current.state?.phase).toBe("up_to_date");
+    await act(async () => { release?.(checking); });
+    act(() => vi.advanceTimersByTime(16_000));
+    expect(result.current.state?.phase).toBe("up_to_date");
+    expect(attempt).toBe(2);
+  });
+
+  it("clears the deadline when a driver result arrives before the manual IPC resolves", async () => {
+    vi.useFakeTimers();
+    const changed = mockBridge(async (channel) => channel === updaterChannels.check ? new Promise<UpdateState>(() => {}) : baseState);
+    const { result } = renderHook(() => useAppUpdater({ settingsOpen: true }));
+    await act(async () => {});
+    await act(async () => {
+      const pending = result.current.checkForUpdates();
+      changed({ ...baseState, phase: "available", manualCheck: true, available: { version: "2" } });
+      await pending;
+    });
+    act(() => vi.advanceTimersByTime(20_000));
+    expect(result.current.state?.phase).toBe("available");
+  });
+
   it("routes download controls over IPC and retains paused state when closed", async () => {
     let state: UpdateState = {
       ...baseState, phase: "downloading",

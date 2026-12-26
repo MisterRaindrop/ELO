@@ -30,7 +30,7 @@
   --vc-card: #25252b;
   --vc-ink: var(--elo-fg, rgba(255, 255, 255, 0.94));
   --vc-ink-2: var(--elo-secondary, rgba(235, 235, 245, 0.74));
-  --vc-ink-3: var(--elo-muted, rgba(235, 235, 245, 0.5));
+  --vc-ink-3: #b1b1bb;
   --vc-hairline: rgba(255, 255, 255, 0.07);
   --vc-rim: rgba(255, 255, 255, 0.115);
   --vc-hover: rgba(255, 255, 255, 0.065);
@@ -73,7 +73,7 @@
   --vc-card: #ffffff;
   --vc-ink: var(--elo-fg, #141413);
   --vc-ink-2: var(--elo-secondary, #3d3c38);
-  --vc-ink-3: var(--elo-muted, #73726c);
+  --vc-ink-3: #686760;
   --vc-hairline: rgba(20, 20, 19, 0.07);
   --vc-rim: rgba(20, 20, 19, 0.1);
   --vc-hover: rgba(20, 20, 19, 0.055);
@@ -97,6 +97,20 @@
     0 1px 2px rgba(20, 20, 19, 0.16),
     0 4px 10px -3px rgba(20, 20, 19, 0.24);
   --vc-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23141413' stroke-opacity='.58' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2 3.75 3 3 3-3'/%3E%3C/svg%3E");
+}
+
+[data-theme] .voice-companion[data-skin] {
+  --vc-surface: var(--skin-base);
+  --vc-titlebar: color-mix(in srgb, var(--skin-base) 94%, var(--skin-accent));
+  --vc-card: color-mix(in srgb, var(--skin-base) 94%, var(--skin-text));
+  --vc-ink: var(--skin-text);
+  --vc-ink-2: var(--skin-muted);
+  --vc-ink-3: var(--skin-muted);
+  --vc-rim: var(--skin-border);
+  --vc-primary: var(--skin-accent);
+  --vc-primary-hover: color-mix(in srgb, var(--skin-accent) 90%, var(--skin-text));
+  --vc-on-primary: var(--skin-on-accent);
+  --vc-warm: var(--skin-accent);
 }
 
 /* The breathing room the panel's shadow fades out in. */
@@ -319,6 +333,14 @@
   background: transparent;
 }
 
+[data-theme="light"] .voice-companion__orb-shell {
+  --vc-glass-body: linear-gradient(162deg, #faf9ff, #e7eafa 56%, #daddf0);
+}
+
+.voice-companion[data-skin] .voice-companion__orb-shell {
+  --vc-glass-body: linear-gradient(162deg, color-mix(in srgb, var(--skin-accent) 18%, var(--skin-base)), var(--skin-base));
+}
+
 /* The orb itself handles pointer drag with a 4px click-vs-drag threshold so the user can grab
    anywhere on the sphere to move it across any monitor, or click to expand. */
 .voice-companion__orb-frame {
@@ -366,6 +388,10 @@
   cursor: grabbing;
   transform: scale(1.02);
   transition: none;
+}
+
+:is([data-theme="light"] .voice-companion, .voice-companion[data-skin]) :is(.voice-companion__orb, .voice-companion__pill) {
+  color: var(--vc-ink);
 }
 
 /* A soft window of light across the top of the sphere. */

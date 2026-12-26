@@ -41,12 +41,16 @@ const copy = {
     empty: "借用当前上下文临时提问，不打断主执行流。",
     hint: "按住顶部标题栏可任意拖动位置，右下角可自由拉伸大小。",
     message: "输入消息", placeholder: "借用当前上下文提问…", send: "发送",
+    sending: "正在发送…", working: "正在工作…", waiting: "等待你在 Chat 中回答", stop: "停止",
+    stopping: "正在停止…", stopped: "已中断这一轮",
   },
   en: {
     newChat: "New chat", expand: "Expand / Restore", close: "Close (⌘;)", resize: "Drag to resize",
     empty: "Ask a quick side question with current workspace context without interrupting the main flow.",
     hint: "Drag the header to move anywhere, or resize from the bottom-right corner.",
     message: "Write a message", placeholder: "Ask a question…", send: "Send",
+    sending: "Sending…", working: "Working…", waiting: "Waiting for your reply in Chat", stop: "Stop",
+    stopping: "Stopping…", stopped: "Turn stopped",
   },
 };
 
@@ -144,6 +148,7 @@ interface FloatingThread {
   draftId: string;
   draft: string;
   sending: boolean;
+  stopping?: boolean;
   clientMessageId?: string;
   error?: string;
   first?: { chatId: string; prefix: string; prompt: string };
@@ -210,6 +215,7 @@ export function FloatingChatWindow({
   const [thread, setThread] = useState(freshThread);
   const [snapshot, setSnapshot] = useState<ChatSnapshot>();
   const input = useRef<HTMLTextAreaElement>(null);
+  const stopAfterSend = useRef(new Set<string>());
   const bindingOverride = useRef<DailyChatTargetBinding>(undefined);
   const chatId = thread.first?.chatId;
   const feed = useMemo(() => chatId ? createDailyChatFeed(chatId, client, () => bindingOverride.current) : undefined,
@@ -220,7 +226,7 @@ export function FloatingChatWindow({
     ?? models?.find((option) => option.status === "ready")
     ?? models?.find(isSelectableDailyChatModel);
   const effort = model && model.id === selection.modelId ? supportedEffort(model, selection.effort) : "auto";
-  const busy = thread.sending || (feed && !snapshot) || snapshot?.status === "starting"
+  const busy = thread.sending || thread.stopping || (feed && !snapshot) || snapshot?.status === "starting"
     || snapshot?.status === "working" || snapshot?.status === "waiting";
   const error = thread.error || snapshot?.cannotSend || snapshot?.reason;
   const canSend = !busy && !snapshot?.cannotSend && snapshot?.status !== "unavailable"
@@ -245,8 +251,25 @@ export function FloatingChatWindow({
     updateDefaults(next);
   };
   const newChat = (): void => {
-    setThread(freshThread());
+    // Carry unsent text verbatim, but never copy an in-flight delivery into the next draft.
+    setThread({ ...freshThread(), draft: !thread.sending && thread.draft.trim() ? thread.draft : "" });
     setSnapshot(undefined);
+  };
+  const update = (changes: Partial<FloatingThread>): void => setThread((current) =>
+    current.draftId === thread.draftId ? { ...current, ...changes } : current);
+  const stop = async (interrupt: () => Promise<void>): Promise<void> => {
+    try {
+      await interrupt();
+      update({ stopping: false });
+    } catch (reason) {
+      update({ stopping: false, error: dailyChatError(reason) });
+    }
+  };
+  const requestStop = (): void => {
+    update({ stopping: true, error: undefined });
+    // The first chat ID only exists after acceptance. Do not interrupt the previous turn.
+    if (thread.sending) stopAfterSend.current.add(thread.draftId);
+    else if (feed) void stop(() => feed.stop());
   };
   const send = async (): Promise<void> => {
     if (!canSend || !model) return;
@@ -255,31 +278,34 @@ export function FloatingChatWindow({
     const binding = model.binding.kind === "cli"
       ? { ...model.binding, effort: model.capabilities.supportsEffort ? effort : undefined }
       : model.binding;
-    // A new chat can be started while the previous IPC request is still in flight.
-    const update = (changes: Partial<FloatingThread>): void => setThread((current) =>
-      current.draftId === thread.draftId ? { ...current, ...changes } : current);
     update({ sending: true, error: undefined });
     try {
       if (feed) {
         bindingOverride.current = binding;
         await feed.send(prompt);
+        if (stopAfterSend.current.has(thread.draftId)) void stop(() => feed.stop());
       } else {
         const prefix = contextPrefix(workContext);
         const clientMessageId = thread.clientMessageId ?? crypto.randomUUID();
         update({ clientMessageId });
-        const { chat } = await createAndSend({
+        const { chat, turnId } = await createAndSend({
           draftId: thread.draftId, clientMessageId, binding, text: prefix + prompt,
           ...(isNativeDailyChatDriver(model.driver) ? { permission: "read-only" } : {}),
         });
         update({ first: { chatId: chat.id, prefix, prompt } });
+        if (stopAfterSend.current.has(thread.draftId)) void stop(() => client.stop({ chatId: chat.id, turnId }));
       }
       update({ draft: "", sending: false, clientMessageId: undefined });
     } catch (reason) {
-      update({ sending: false, error: dailyChatError(reason) });
+      update({ sending: false, stopping: false, error: dailyChatError(reason) });
+    } finally {
+      stopAfterSend.current.delete(thread.draftId);
     }
   };
 
   const context = [workContext?.repo, workContext?.branch && `⎇ ${workContext.branch}`].filter(Boolean).join(" · ");
+  const status = thread.stopping ? t.stopping : thread.sending ? t.sending
+    : snapshot?.status === "waiting" ? t.waiting : t.working;
   return createPortal(
     <div className={className} role="dialog" aria-modal="false" aria-label="Chat" style={bounds}
       onKeyDown={(event) => {
@@ -288,7 +314,7 @@ export function FloatingChatWindow({
         event.stopPropagation();
         onClose();
       }}>
-      <div className="floating-chat__header" style={{ touchAction: "none" }}
+      <div className="floating-chat__header" data-floating-chat-handle="" style={{ touchAction: "none" }}
         onPointerDown={(event) => begin(event, "move")}
         onDoubleClick={(event) => { if (!(event.target as Element).closest("[data-no-drag]")) toggleExpand(); }}>
         <div className="floating-chat__title-group">
@@ -326,13 +352,30 @@ export function FloatingChatWindow({
                 onSelect={(selected) => selectModel(selected, effort)}
                 onEffort={(next) => { if (model) selectModel(model, next); }} />
             </div>
-            <button type="submit" className="floating-chat__send" title={t.send} aria-label={t.send}
-              disabled={!canSend} aria-busy={busy}><ArrowUpIcon size={14} /></button>
+            {busy ? (
+              <>
+                <span className="floating-chat__status" role="status">
+                  <span className="new-session__spinner" aria-hidden="true" />{status}
+                </span>
+                <button key="stop" type="button" className="floating-chat__stop" disabled={thread.stopping} onClick={requestStop}>
+                  <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                    <rect width="10" height="10" rx="2" fill="currentColor" />
+                  </svg>
+                  {t.stop}
+                </button>
+              </>
+            ) : (
+              <>
+                {snapshot?.status === "stopped" && !error ? <span className="floating-chat__status" role="status">{t.stopped}</span> : null}
+                <button key="send" type="submit" className="floating-chat__send" title={t.send} aria-label={t.send}
+                  disabled={!canSend}><ArrowUpIcon size={14} /></button>
+              </>
+            )}
           </div>
         </div>
       </form>
       {(["e", "s", "se"] as const).map((edge) => (
-        <div key={edge} className={`floating-chat__resize-${edge}`} style={{ touchAction: "none" }}
+        <div key={edge} className={`floating-chat__resize-${edge}`} data-floating-chat-handle="" style={{ touchAction: "none" }}
           title={edge === "se" ? t.resize : undefined} onPointerDown={(event) => begin(event, edge)}>
           {edge === "se" ? (
             <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"

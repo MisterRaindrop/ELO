@@ -16,11 +16,11 @@ type RuntimeAction = Exclude<keyof typeof voiceRuntimeChannels, "status" | "impo
 type LocalizedText = Record<Language, string>;
 type FeatureSwitch = Exclude<keyof VoiceFeatureSettings, "providerCrossSessionConsent" | "actionApprovalMode">;
 
-const approvalModeOptions: readonly { value: VoiceActionApprovalMode; label: LocalizedText }[] = [
-  { value: "approve-each", label: { "zh-CN": "默认（写入或派发前询问你）", en: "Default (ask before writes or dispatches)" } },
-  { value: "read-only", label: { "zh-CN": "只读（禁止写入与派发）", en: "Read-only (no writes or dispatches)" } },
-  { value: "auto-low-risk", label: { "zh-CN": "自动（任务自动，跨会话派发前询问你）", en: "Auto (tasks auto, ask before cross-session dispatches)" } },
-  { value: "full-auto", label: { "zh-CN": "完全访问（自动执行并记审计）", en: "Full access (auto-execute with audit)" } },
+const approvalModeOptions: readonly { value: VoiceActionApprovalMode; label: LocalizedText; help: LocalizedText }[] = [
+  { value: "approve-each", label: { "zh-CN": "默认", en: "Default" }, help: { "zh-CN": "默认（写入或派发前询问你）", en: "Default (ask before writes or dispatches)" } },
+  { value: "read-only", label: { "zh-CN": "只读", en: "Read-only" }, help: { "zh-CN": "只读（禁止写入与派发）", en: "Read-only (no writes or dispatches)" } },
+  { value: "auto-low-risk", label: { "zh-CN": "自动", en: "Auto" }, help: { "zh-CN": "自动（任务自动，跨会话派发前询问你）", en: "Auto (tasks auto, ask before cross-session dispatches)" } },
+  { value: "full-auto", label: { "zh-CN": "完全访问", en: "Full access" }, help: { "zh-CN": "完全访问（自动执行并记审计）", en: "Full access (auto-execute with audit)" } },
 ];
 
 const featureLabels: Record<FeatureSwitch, LocalizedText> = {
@@ -91,6 +91,8 @@ export function VoiceRuntimePanel({
   const [featureError, setFeatureError] = useState("");
   const t = (zh: string, en: string): string => lang === "en" ? en : zh;
   const featureDisabled = disabled || saving;
+  const approvalHintId = useId();
+  const approvalHint = approvalModeOptions.find((option) => option.value === settings.actionApprovalMode)?.help[lang];
   const consent = settings.providerCrossSessionConsent;
   const providerNames = new Map(providers.map(({ id, name }) => [id, name]));
   for (const id of Object.keys(consent)) {
@@ -157,13 +159,15 @@ export function VoiceRuntimePanel({
         {renderSwitch("nativeToolsWriteEnabled")}
         {renderSwitch("writeActionsEnabled")}
         {settings.writeActionsEnabled && (
-          <label className="settings-row voice-runtime-panel__switch">
+          <label className="settings-row settings-row--stack voice-runtime-panel__switch voice-runtime-panel__approval">
             <span>
               <strong>{t("跨会话推进审批策略", "Cross-session approval mode")}</strong>
-              <small>{t("控制语音助手对任务板和其他会话执行修改或推送时的确认方式。", "Controls how writes and cross-session dispatches are approved.")}</small>
+              <small id={approvalHintId}>{approvalHint}</small>
             </span>
             <select
               aria-label={t("跨会话推进审批策略", "Cross-session approval mode")}
+              aria-describedby={approvalHintId}
+              title={approvalHint}
               value={settings.actionApprovalMode}
               disabled={featureDisabled}
               onChange={(event) => {
@@ -172,7 +176,7 @@ export function VoiceRuntimePanel({
               }}
             >
               {approvalModeOptions.map((option) => (
-                <option key={option.value} value={option.value}>{option.label[lang]}</option>
+                <option key={option.value} value={option.value} title={option.help[lang]}>{option.label[lang]}</option>
               ))}
             </select>
           </label>

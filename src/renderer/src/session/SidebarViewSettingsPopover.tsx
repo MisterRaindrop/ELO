@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { HostRecord, Language } from "../../../shared/contracts";
 import type { SidebarViewSettings } from "../../../shared/worktrees";
@@ -54,15 +54,15 @@ export function SidebarViewSettingsPopover({ language, value, hosts, projects, o
   language: Language; value: SidebarViewSettings; hosts: readonly HostRecord[]; projects: readonly { key: string; label: string; detail?: string }[]; onChange(value: SidebarViewSettings): void;
 }): React.JSX.Element {
   const t = copy[language];
-  const [position, setPosition] = useState<{ top: number; left: number }>();
+  const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const active = hasActiveSidebarViewSettings(value);
-  const close = (): void => { setPosition(undefined); trigger.current?.focus(); };
+  const close = (): void => { setOpen(false); trigger.current?.focus(); };
   useEffect(() => {
-    if (!position) return;
+    if (!open) return;
     const outside = (event: Event): void => {
-      if (event.target instanceof Node && !panel.current?.contains(event.target) && !trigger.current?.contains(event.target)) setPosition(undefined);
+      if (event.target instanceof Node && !panel.current?.contains(event.target) && !trigger.current?.contains(event.target)) setOpen(false);
     };
     const escape = (event: KeyboardEvent): void => { if (event.key === "Escape" && !event.isComposing) { event.preventDefault(); event.stopPropagation(); close(); } };
     document.addEventListener("pointerdown", outside, true);
@@ -74,19 +74,41 @@ export function SidebarViewSettingsPopover({ language, value, hosts, projects, o
       document.removeEventListener("mousedown", outside, true);
       document.removeEventListener("keydown", escape, true);
     };
-  }, [position]);
+  }, [open]);
+  useLayoutEffect(() => {
+    const element = panel.current;
+    if (!open || !element) return;
+    const positionPanel = () => {
+      const rect = trigger.current?.getBoundingClientRect();
+      if (!rect) return;
+      const top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - element.offsetHeight - 8));
+      const anchor = top < rect.bottom ? rect.right + 6 : rect.left;
+      const left = Math.max(8, Math.min(anchor, window.innerWidth - element.offsetWidth - 8));
+      element.style.top = `${top}px`;
+      element.style.left = `${left}px`;
+    };
+    positionPanel();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(positionPanel);
+    observer?.observe(element);
+    const header = trigger.current?.closest(".sidebar-workspaces-head");
+    if (header) observer?.observe(header);
+    window.addEventListener("resize", positionPanel);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", positionPanel);
+    };
+  }, [open]);
+
   const patch = (next: Partial<SidebarViewSettings>): void => onChange(normalizePatch({ ...value, ...next }));
   const scope = (key: "hostIds" | "repoKeys", options: readonly { key: string; label: string; detail?: string }[], label: string, all: string): React.JSX.Element => <details className="sidebar-view__scope">
     <summary>{label}<span className="sidebar-view__scope-value">{value[key]?.length ? t.selected(value[key]!.length) : all}</span></summary>
     <div className="sidebar-view__options"><button type="button" onClick={() => patch({ [key]: undefined })}>{all}</button>{options.map((option) => <label key={option.key} title={option.detail}><input type="checkbox" checked={value[key]?.includes(option.key) ?? false} onChange={(event) => patch({ [key]: event.target.checked ? [...(value[key] ?? []), option.key] : value[key]?.filter((id) => id !== option.key) })} /><span>{option.label}</span></label>)}</div>
   </details>;
   return <>
-    <button ref={trigger} type="button" className={`sidebar-icon-button sidebar-view-trigger${active || position ? " sidebar-icon-button--on" : ""}`} aria-label={t.title} title={t.title} aria-expanded={Boolean(position)} aria-haspopup="dialog" onClick={() => {
-      if (position) { close(); return; }
-      const rect = trigger.current!.getBoundingClientRect();
-      setPosition({ top: rect.bottom + 6, left: Math.max(8, Math.min(rect.left, window.innerWidth - 336)) });
-    }}><SlidersIcon size={15} />{active ? <i className="sidebar-view-trigger__dot" /> : null}</button>
-    {position ? createPortal(<div ref={panel} className="sidebar-menu sidebar-menu--popover sidebar-view" role="dialog" aria-label={t.title} tabIndex={-1} style={{ ...position, maxHeight: Math.max(120, window.innerHeight - position.top - 8) }}>
+    <button ref={trigger} type="button" className={`sidebar-icon-button sidebar-view-trigger${active || open ? " sidebar-icon-button--on" : ""}`} aria-label={t.title} title={t.title} aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(!open)}>
+      <SlidersIcon size={15} />{active ? <i className="sidebar-view-trigger__dot" /> : null}
+    </button>
+    {open ? createPortal(<div ref={panel} className="sidebar-menu sidebar-menu--popover sidebar-view" role="dialog" aria-label={t.title} tabIndex={-1} style={{ maxHeight: "calc(100vh - 16px)" }}>
       <div className="sidebar-view__heading">{t.scope}</div>
       {hosts.length ? scope("hostIds", hosts.map((host) => ({ key: host.id, label: host.displayName })), t.hosts, t.allHosts) : null}
       {scope("repoKeys", projects, t.projects, t.allProjects)}
@@ -96,7 +118,15 @@ export function SidebarViewSettingsPopover({ language, value, hosts, projects, o
       <Segments label={t.depth} values={["auto", 1, 2, 3] as const} labels={t.depths} value={value.directoryPathDepth ?? 1} onChange={(directoryPathDepth) => patch({ directoryPathDepth })} />
       <hr className="sidebar-view__sep" />
       <div className="sidebar-view__heading">{t.filters}</div>
-      {([["hideSleeping", t.sleeping], ["hideMainCheckout", t.main], ["hideDetachedHead", t.detached], ["hideHiddenWorktreesSection", t.hidden]] as const).map(([key, label]) => <label key={key} className="sidebar-view__switch"><span className="sidebar-view__switch-icon">{FilterIcons[key]}</span><span>{label}</span><input type="checkbox" role="switch" aria-label={label} checked={value[key] === true} onChange={(event) => patch({ [key]: event.target.checked })} /></label>)}
+      {([["hideSleeping", t.sleeping], ["hideMainCheckout", t.main], ["hideDetachedHead", t.detached], ["hideHiddenWorktreesSection", t.hidden]] as const).map(([key, label]) => (
+        <label key={key} className="sidebar-view__switch"
+          title={key === "hideMainCheckout" ? (language === "zh-CN" ? "隐藏主 checkout 的分支标签，保留会话" : "Hide the main checkout label and branch, keeping its sessions") : undefined}>
+          <span className="sidebar-view__switch-icon">{FilterIcons[key]}</span>
+          <span>{label}</span>
+          <input type="checkbox" role="switch" aria-label={label} checked={value[key] === true}
+            onChange={(event) => patch({ [key]: event.target.checked })} />
+        </label>
+      ))}
       <Segments label={t.emptyWorktrees} values={[0, 3, 7, 14, 30] as const} labels={[t.off, ...[3, 7, 14, 30].map(t.days)]} value={value.hideEmptyWorktreesDays ?? 0} onChange={(days) => patch({ hideEmptyWorktreesDays: days === 0 ? undefined : days })} />
       <Segments label={t.inactive} values={[0, 3, 7, 14, 30] as const} labels={[t.off, ...[3, 7, 14, 30].map(t.days)]} value={value.hideInactiveDays ?? 0} onChange={(days) => patch({ hideInactiveDays: days === 0 ? undefined : days })} />
       {active ? <button className="sidebar-view__reset" type="button" onClick={() => onChange({})}>{t.reset}</button> : null}

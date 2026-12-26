@@ -803,6 +803,10 @@ export class AutopilotStore {
     const id = input.id?.trim() || `loop-${randomUUID()}`;
     const existing = this.getLoop(id);
     const intervalMinutes = Math.max(1, Math.floor(input.intervalMinutes ?? existing?.intervalMinutes ?? 15));
+    const dailyTime = input.dailyTime?.trim();
+    if (dailyTime !== undefined && dailyTime !== "" && !/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(dailyTime)) {
+      throw new Error(`Invalid dailyTime "${input.dailyTime}": expected 24-hour HH:MM (00:00-23:59)`);
+    }
 
     const lastTriggeredAt =
       "lastTriggeredAt" in input ? input.lastTriggeredAt : existing?.lastTriggeredAt;

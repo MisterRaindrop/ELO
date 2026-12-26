@@ -171,22 +171,53 @@
   pointer-events: none;
 }
 
-.terminal-view__history-open {
-  position: absolute;
-  z-index: 3;
-  top: 12px;
-  right: 20px;
-  padding: 5px 9px;
-  border: 1px solid color-mix(in srgb, var(--mh-terminal-foreground) 24%, transparent);
-  border-radius: 6px;
-  color: var(--mh-terminal-foreground);
-  background: color-mix(in srgb, var(--mh-terminal-background) 88%, transparent);
-  opacity: 0.7;
-  cursor: pointer;
+/* Standalone terminals reserve a row. Workspace terminals portal into their pane toolbar. */
+.terminal-view-shell:has(> .terminal-view__history-open) {
+  display: flex;
+  flex-direction: column;
+  background: var(--mh-terminal-background);
 }
 
-.terminal-view__history-open:hover,
-.terminal-view__history-open:focus-visible { opacity: 1; }
+.terminal-view-shell > .terminal-view__history-open,
+.terminal-workspace__pane-actions button.terminal-view__history-open {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 22px;
+  width: auto;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--mac-secondary, var(--mh-terminal-foreground));
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.terminal-view-shell > .terminal-view__history-open {
+  order: -1;
+  align-self: flex-end;
+  max-width: 100%;
+  margin: 3px 0;
+  color: var(--mh-terminal-foreground);
+}
+
+.terminal-view__history-open span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.terminal-view-shell > .terminal-view__history-open:is(:hover, :focus-visible),
+.terminal-workspace__pane-actions button.terminal-view__history-open:is(:hover, :focus-visible) {
+  background: var(--mac-hover, #8882);
+}
+
+@container terminal-pane (max-width: 520px) {
+  .terminal-workspace__pane-actions button.terminal-view__history-open { width: 22px; padding: 0; }
+  .terminal-workspace__pane-actions .terminal-view__history-open span { display: none; }
+}
 
 .terminal-view__history {
   position: absolute;

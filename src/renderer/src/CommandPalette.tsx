@@ -198,7 +198,7 @@ function PaletteBody({
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => runAt(at)}
             >
-              <span className="command-palette__label">{command.label}</span>
+              <span className="command-palette__label" title={command.label}>{command.label}</span>
               {command.detail ? <small className="command-palette__detail" title={command.detail}>{command.detail}</small> : null}
               {command.shortcut ? <kbd>{command.shortcut}</kbd> : null}
             </div>

@@ -316,7 +316,32 @@
   background: var(--mac-control-hover);
 }
 
-/* A terminal pane's head: session, host, directory, linked task, then its actions. */
+/* Only metadata can give up space to a pane's controls. */
+.terminal-workspace {
+  min-width: 0;
+  container: terminal-pane / inline-size;
+}
+
+.terminal-workspace > header.terminal-workspace__tools,
+.terminal-workspace > header.pane-head.pane-head--split {
+  flex: none;
+  height: 32px;
+  padding: 0 8px 0 10px;
+  gap: 8px;
+  background: var(--elo-sidebar, var(--mac-card));
+  border-bottom: 1px solid var(--elo-border, var(--mac-separator));
+}
+
+.terminal-workspace > header.terminal-workspace__tools {
+  height: 28px;
+  background: transparent;
+}
+
+.terminal-workspace > header .pane-head__details {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
 .terminal-workspace > header.pane-head {
   display: flex;
   min-width: 0;
@@ -334,7 +359,7 @@
 .terminal-workspace > header.pane-head .pane-head__name {
   overflow: hidden;
   flex: 0 1 auto;
-  min-width: 40px;
+  min-width: 0;
   color: var(--mac-text);
   font-size: 12.5px;
   font-weight: 600;
@@ -343,17 +368,26 @@
 
 .terminal-workspace > header.pane-head .pane-head__host {
   display: inline-flex;
-  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 36%;
+  flex: 0 2 auto;
+  overflow: hidden;
   align-items: center;
   gap: 4px;
   color: var(--mac-tertiary);
   font: 500 11px/1 var(--mac-mono);
 }
 
-.terminal-workspace > header.pane-head .pane-head__path {
+.pane-head__host > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.terminal-workspace > header .pane-head__path {
   overflow: hidden;
   min-width: 0;
-  flex: 0 1 auto;
+  flex: 0 3 auto;
   color: var(--mac-tertiary);
   font: 11.5px var(--mac-mono);
   text-overflow: ellipsis;
@@ -386,25 +420,42 @@
   background: var(--mac-tertiary);
 }
 
-/* Split-pane lightweight head (single-pane terminals omit pane-head in v6) */
-.terminal-workspace > header.pane-head--split {
-  height: 32px;
-  padding: 0 8px 0 10px;
-  background: var(--elo-sidebar, var(--mac-card));
-  border-bottom: 1px solid var(--elo-border, var(--mac-separator));
-}
-
 .terminal-workspace > header.pane-head small {
+  min-width: 0;
+  max-width: 24%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--mac-tertiary);
   font-size: 11px;
 }
 
-.terminal-workspace > header.pane-head .terminal-workspace__pane-actions {
-  flex: 0 0 auto;
+@container terminal-pane (max-width: 440px) {
+  .pane-head--split .pane-head__path { display: none; }
 }
 
-.terminal-workspace > header.pane-head .terminal-workspace__pane-actions small {
-  margin-right: 4px;
+@container terminal-pane (max-width: 320px) {
+  .terminal-workspace > header.pane-head .pane-head__host { display: none; }
+}
+
+@container terminal-pane (max-width: 240px) {
+  .pane-head--split > small, .pane-head__details > .agent-glyph { display: none; }
+}
+
+@container terminal-pane (max-width: 160px) {
+  .terminal-workspace > header.pane-head.pane-head--split {
+    height: auto;
+    min-height: 32px;
+    padding: 5px 8px;
+    justify-content: flex-end;
+  }
+  .terminal-workspace > header .pane-head__details { display: none; }
+  .terminal-workspace > header .terminal-workspace__pane-actions {
+    max-width: 100%;
+    gap: 1px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .terminal-workspace > header .terminal-workspace__pane-actions button { width: 20px; }
 }
 
 /* The board: a sheet over the main area, sliding out from the sidebar's edge. */

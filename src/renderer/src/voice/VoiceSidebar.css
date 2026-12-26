@@ -71,6 +71,7 @@
 .local-voice-history,
 .local-voice-settings,
 .local-voice-review { display: flex; min-height: 0; height: 100%; flex-direction: column; }
+.local-voice-live { overflow-y: auto; }
 
 /* Call status */
 
@@ -84,7 +85,7 @@
 .local-voice-context-refresh svg { width: 14px; height: 14px; }
 .local-voice-context-notice { display: block; color: var(--mac-secondary); font-size: 11px; }
 .local-voice-project-path { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--mac-tertiary); font-size: 10px; }
-.local-voice-state { display: flex; min-width: 0; align-items: center; gap: 7px; color: var(--mac-secondary); font-size: 11px; }
+.local-voice-state { display: flex; min-width: 0; align-items: center; gap: 7px; color: var(--mac-secondary); font-size: 11px; overflow-wrap: anywhere; }
 .local-voice-wave { display: inline-flex; height: 12px; align-items: center; gap: 2px; color: var(--mac-accent); }
 .local-voice-wave i { width: 2px; height: 3px; border-radius: 2px; background: currentColor; }
 .local-voice-wave.active i { animation: local-voice-wave 1s ease-in-out infinite; }
@@ -197,8 +198,8 @@
 .local-voice-queue__editor button { padding: 2px 6px; border-radius: 5px; color: var(--mac-accent-strong); font-size: 11px; }
 .local-voice-queue__actions button:hover:not(:disabled),
 .local-voice-queue__editor button:hover:not(:disabled) { background: var(--mac-accent-soft); }
-.local-voice-queue__editor input { min-width: 0; height: 24px; flex: 1; padding: 0 7px; border: 1px solid var(--mac-field-border); border-radius: 6px; outline: none; color: var(--mac-text); background: var(--mac-window); font-size: 12px; }
-.local-voice-queue__editor input:focus { border-color: var(--mac-accent); box-shadow: var(--mac-focus-ring); }
+.local-voice-queue__editor textarea { min-width: 0; flex: 1; padding: 0 7px; border: 1px solid var(--mac-field-border); border-radius: 6px; outline: none; color: var(--mac-text); background: var(--mac-window); font-size: 12px; }
+.local-voice-queue__editor textarea:focus { border-color: var(--mac-accent); box-shadow: var(--mac-focus-ring); }
 .local-voice-composer {
   display: flex;
   min-width: 0;
@@ -211,8 +212,22 @@
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 .local-voice-composer:focus-within { border-color: var(--mac-accent); box-shadow: var(--mac-focus-ring); }
-.local-voice-composer input { min-width: 0; height: 30px; flex: 1; padding: 0; border: 0; outline: 0; color: var(--mac-text); background: transparent; font-size: 13px; }
-.local-voice-composer input::placeholder { color: var(--mac-tertiary); }
+.local-voice-queue__editor textarea,
+.local-voice-composer textarea {
+  field-sizing: content;
+  resize: none;
+  max-height: 120px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.local-voice-queue__editor textarea { min-height: 26px; max-height: 84px; line-height: 22px; }
+.local-voice-queue__editor small,
+.local-voice-counter { color: var(--lv-ink-3, var(--mac-secondary)); font-size: 11px; font-variant-numeric: tabular-nums; }
+.local-voice-counter { flex: none; margin-inline-start: auto; white-space: nowrap; }
+.local-voice-counter[data-over="true"],
+.local-voice-queue__editor textarea[aria-invalid="true"] + small { color: var(--lv-crimson, var(--mac-danger)); }
+.local-voice-composer textarea { min-width: 0; min-height: 30px; line-height: 24px; flex: 1; padding: 0; border: 0; outline: 0; color: var(--mac-text); background: transparent; font-size: 13px; }
+.local-voice-composer textarea::placeholder { color: var(--mac-secondary); opacity: 1; }
 .local-voice-composer > div { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; }
 .local-voice-composer svg { width: 14px; height: 14px; }
 .local-voice-mic,
@@ -269,6 +284,10 @@
 .local-voice-history__entry:hover { background: var(--mac-control); }
 .local-voice-history__entry:has(.local-voice-history__open[aria-current="true"]) { background: var(--mac-selection); }
 .local-voice-history__open { display: grid; min-width: 0; flex: 1; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; padding: 7px 4px 7px 8px; text-align: left; }
+.local-voice-history__delete-actions { display: flex; flex: none; gap: 4px; margin-right: 4px; }
+.local-voice-history__delete-actions button { padding: 6px 8px; border-radius: 8px; font-size: 12px; cursor: pointer; }
+.local-voice-history__delete-actions button:hover { background: var(--lv-hover, var(--mac-control-hover)); }
+.local-voice-history__delete-actions button:first-child { color: var(--lv-crimson, var(--mac-danger)); background: color-mix(in srgb, currentColor 10%, transparent); }
 .local-voice-history__delete { display: grid; width: 26px; height: 26px; flex: 0 0 auto; place-items: center; margin-right: 4px; padding: 0; border-radius: 6px; color: var(--mac-tertiary) !important; opacity: 0; }
 .local-voice-history__entry:hover .local-voice-history__delete,
 .local-voice-history__delete:focus-visible { opacity: 1; }
@@ -1100,6 +1119,20 @@
   border-top: 0;
 }
 
+/* Leave room for the send button when both text editors are open at minimum height. */
+@media (max-height: 560px) {
+  .local-voice-live:has(.local-voice-queue, .local-voice-error) .local-voice-composer textarea {
+    max-height: clamp(48px, calc(100vh - 390px), 120px);
+  }
+  .local-voice-live:has(.local-voice-queue__editor) .local-voice-composer textarea {
+    max-height: clamp(24px, calc(100vh - 420px), 120px);
+  }
+  .local-voice-live .local-voice-queue { max-height: clamp(64px, calc(100vh - 360px), 144px); }
+  .local-voice-live .local-voice-queue__editor textarea { max-height: 48px; }
+  .local-voice-sidebar .local-voice-live .local-voice-transcript { padding-block: 6px 10px; }
+  .local-voice-live .local-voice-compose-area { gap: 4px; }
+}
+
 /* The edge is a hairline border the pane shows through, because the fill stops at the padding
    box. It stays an edge in forced-colours modes and is the border a focused card warms. */
 .local-voice-composer.local-voice-composer--card {
@@ -1139,10 +1172,10 @@
   padding: 11px 14px 5px;
 }
 
-.local-voice-composer--card .local-voice-composer__input-row > input {
+.local-voice-composer--card .local-voice-composer__input-row > textarea {
   width: 100%;
   min-width: 0;
-  height: 24px;
+  min-height: 24px;
   flex: 1 1 auto;
   padding: 0;
   border: 0;
@@ -1151,12 +1184,11 @@
   background: transparent;
   font-size: 13.5px;
   line-height: 24px;
-  text-overflow: ellipsis;
 }
 
-.local-voice-composer--card .local-voice-composer__input-row > input::placeholder {
+.local-voice-composer--card .local-voice-composer__input-row > textarea::placeholder {
   color: var(--lv-ink-3);
-  opacity: 0.82;
+  opacity: 1;
 }
 
 /* Row 2: settings capsules on the left, the call and send controls on the right. When the
@@ -1860,8 +1892,8 @@
   background: var(--lv-press);
 }
 
-.local-voice-sidebar--companion .local-voice-queue__editor input {
-  height: 26px;
+.local-voice-sidebar--companion .local-voice-queue__editor textarea {
+  min-height: 26px;
   padding: 0 9px;
   border-color: var(--lv-ring-strong);
   border-radius: 8px;
@@ -1869,7 +1901,7 @@
   background: var(--lv-card);
 }
 
-.local-voice-sidebar--companion .local-voice-queue__editor input:focus {
+.local-voice-sidebar--companion .local-voice-queue__editor textarea:focus {
   border-color: var(--lv-field-edge);
   box-shadow: var(--lv-field-halo);
 }
@@ -2178,7 +2210,7 @@
 .local-voice-sidebar--companion .local-voice-settings label > textarea::placeholder,
 .local-voice-sidebar--companion .local-voice-subscription-account > input::placeholder {
   color: var(--lv-ink-3);
-  opacity: 0.8;
+  opacity: 1;
 }
 
 .local-voice-sidebar--companion .local-voice-settings select:hover:not(:disabled, :focus) {

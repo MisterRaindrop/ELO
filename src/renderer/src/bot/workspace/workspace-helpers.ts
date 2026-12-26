@@ -6,7 +6,6 @@ import {
   type BrainModelOption,
   type BrainProvider,
   type ConversationWorkspace,
-  type LeadLevel,
   type MessageAttachment,
   type ReasoningEffort,
   type ThreadSummary,
@@ -98,17 +97,11 @@ export const attachmentLabelEn: Record<MessageAttachment["kind"], string> = {
 };
 export const PASTED_IMAGE_TYPES = /^image\/(?:png|jpeg|gif|webp)$/u;
 
-export const effortLabels: Record<string, string> = {
-  auto: "Auto",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "XHigh",
-  max: "Max",
+export const effortLabels: Record<Language, Record<ReasoningEffort, string>> = {
+  "zh-CN": { auto: "自动", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" },
+  en: { auto: "Auto", low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max" },
 };
 
-export const composerApprovalLabelsZh: Record<LeadLevel, string> = { readonly: "只读", auto: "Auto", full: "完全访问" };
-export const composerApprovalLabelsEn: Record<LeadLevel, string> = { readonly: "Read-only", auto: "Auto", full: "Full access" };
 export const threadStatusLabelsZh: Record<ThreadSummary["status"], string> = { waiting: "等你决定", running: "运行中", idle: "空闲", closed: "已收尾" };
 export const threadStatusLabelsEn: Record<ThreadSummary["status"], string> = { waiting: "Needs you", running: "Running", idle: "Idle", closed: "Closed" };
 export const handoffStateLabelsEn: Record<keyof typeof handoffStateLabels, string> = {

@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import type { Language } from "../../../shared/contracts";
 import type { SettingsPage } from "../forms/settings-catalog";
 import {
-  BotCompanionIcon, FloatingOrbIcon, GearIcon, LifebuoyIcon, LogOutIcon, PaperPlaneIcon, SmileCircleIcon, UserCircleIcon,
+  BotCompanionIcon, CalendarClockIcon, CommandIcon, FloatingOrbIcon, GearIcon, KeyboardIcon, LogOutIcon, PaperPlaneIcon, SmileCircleIcon, UserCircleIcon,
 } from "./icons";
 
 export interface AccountMenuPopoverProps {
@@ -15,6 +15,7 @@ export interface AccountMenuPopoverProps {
   onlineHostsCount: number;
   triggerRef: RefObject<HTMLElement | null>;
   onOpenFloatingChat(): void;
+  onOpenCommandPalette?(): void;
   onToggleVoiceCompanionOrb?(): void;
   voiceOrbActive?: boolean;
   onOpenSettings(page?: SettingsPage): void;
@@ -38,7 +39,7 @@ const menuBounds: CSSProperties = {
 
 export function AccountMenuPopover({
   id, language, userName, avatarDataUrl, avatarColor, onlineHostsCount, triggerRef,
-  onOpenFloatingChat, onToggleVoiceCompanionOrb, voiceOrbActive, onOpenSettings, onDisconnectAllRemoteHosts, onClose,
+  onOpenFloatingChat, onOpenCommandPalette, onToggleVoiceCompanionOrb, voiceOrbActive, onOpenSettings, onDisconnectAllRemoteHosts, onClose,
 }: AccountMenuPopoverProps): React.JSX.Element {
   const zh = language === "zh-CN";
   const menuRef = useRef<HTMLDivElement>(null);
@@ -148,6 +149,7 @@ export function AccountMenuPopover({
           zh ? (voiceOrbActive ? "隐藏桌面悬浮语音球" : "桌面悬浮语音球") : (voiceOrbActive ? "Hide floating voice orb" : "Floating voice orb"),
           onToggleVoiceCompanionOrb,
         )}
+        {item(<CalendarClockIcon size={16} />, zh ? "自动化" : "Automations", () => onOpenSettings("automation"))}
         {item(<PaperPlaneIcon size={16} />, zh ? "手机端配对与共享" : "Mobile pairing & sharing", () => onOpenSettings("phone"))}
         {item(<SmileCircleIcon size={16} />, zh ? "个性化" : "Personalization", () => onOpenSettings("appearance"))}
         {item(<UserCircleIcon size={16} />, zh ? "个人资料与账户" : "Profile & accounts", () => onOpenSettings("profile"))}
@@ -156,8 +158,9 @@ export function AccountMenuPopover({
       </div>
       <hr className="account-popover__sep" />
       <div className="account-popover__group">
-        {item(<LifebuoyIcon size={16} />, zh ? "帮助" : "Help", () => onOpenSettings("shortcuts"),
-          <span className="account-popover__arrow" aria-hidden="true">›</span>)}
+        {onOpenCommandPalette && item(<CommandIcon size={16} />, zh ? "命令面板" : "Command palette", onOpenCommandPalette,
+          <kbd className="account-popover__shortcut">⌘K</kbd>)}
+        {item(<KeyboardIcon size={16} />, zh ? "键盘快捷键" : "Keyboard shortcuts", () => onOpenSettings("shortcuts"))}
         {item(<LogOutIcon size={16} />, zh ? "断开全部远端连接" : "Disconnect remote hosts", onDisconnectAllRemoteHosts)}
       </div>
     </div>,

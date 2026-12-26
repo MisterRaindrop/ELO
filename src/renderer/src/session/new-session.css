@@ -5,11 +5,11 @@
   position: relative;
 }
 
-/* Above the workbench's own layers (up to 40), under dialogs (60+), the error banner and toasts. */
+/* Above workbench layers (up to 40), below FloatingWorkspace and its toggle (45/46). */
 .new-session {
   position: absolute;
   inset: 0;
-  z-index: 50;
+  z-index: 44;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -600,6 +600,26 @@
   text-overflow: ellipsis;
 }
 
+.new-session__item > .new-session__permission-icon,
+.new-session__item-label > svg,
+.create-project-modal__host-chip > svg {
+  flex-shrink: 0;
+}
+
+button > svg.new-session__permission-icon[data-permission="full"] {
+  color: var(--mac-danger-text);
+}
+
+.new-session__item:has(.new-session__permission-icon) {
+  gap: 8px;
+  padding-block: 8px;
+}
+
+.new-session__item:has(.new-session__permission-icon) .new-session__item-text {
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
 .new-session__item small {
   overflow: hidden;
   color: var(--mac-tertiary);
@@ -1075,8 +1095,12 @@
 
 .fast-composer-card__input {
   width: 100%;
+  field-sizing: content;
+  height: auto;
   min-height: 78px;
   max-height: 220px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0;
   border: 0;
   resize: none;
@@ -1090,6 +1114,14 @@
 .fast-composer-card__input::placeholder {
   color: var(--elo-muted, var(--mac-tertiary));
   opacity: 0.85;
+}
+
+:root:not([data-theme="light"]) :is(.new-session--composer, .create-project-modal) :is(textarea, input)::placeholder,
+:root:not([data-theme="light"]) .new-session--composer :is(.new-session__item small, .env-menu__sub),
+:root:not([data-theme="light"]) .new-session--composer .new-session__menu-note:not(.new-session__menu-note--error),
+:root:not([data-theme="light"]) .fast-composer-trigger--footer:not(:hover, :disabled, [aria-expanded="true"]) {
+  color: var(--elo-secondary, var(--mac-secondary));
+  opacity: 1;
 }
 
 .fast-composer-card__input:focus {
@@ -1370,6 +1402,81 @@
   bottom: calc(100% + 6px);
 }
 
+.fast-composer-popover[data-ns-menu="agent"] {
+  display: flex;
+  flex-direction: column;
+}
+
+.new-session__agent-list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.new-session__agent-list .new-session__item:has(.new-session__item-label > strong),
+.new-session__agent-list .new-session__item-label > strong {
+  font-weight: 700;
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.new-session__agent-list .new-session__item small { font-weight: 400; }
+.new-session__agent-list .new-session__item > .new-session__mark { margin-right: 0; }
+
+.new-session__thinking {
+  flex: none;
+  margin-top: 5px;
+  border-top: 1px solid var(--elo-border, var(--mac-separator));
+}
+
+.new-session__thinking-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 9px 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.new-session__thinking-head > button {
+  display: flex;
+  min-width: 0;
+  gap: 3px;
+  align-items: center;
+  color: var(--mac-accent-text);
+  cursor: pointer;
+  font-size: inherit;
+}
+
+.new-session__thinking-head > button svg { flex: none; }
+
+.new-session__thinking-head > button span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.new-session__thinking .new-session__efforts button {
+  flex: 1 0 auto;
+  padding-inline: 6px;
+}
+
+.fast-composer-popover[data-ns-menu="checkout"] .new-session__option {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.fast-composer-popover[data-ns-menu="checkout"] .new-session__option > svg { flex-shrink: 0; }
+
+.fast-composer-popover[data-ns-menu="checkout"] .new-session__mono {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fast-composer-popover[data-ns-menu="checkout"] .new-session__menu-note { overflow-wrap: anywhere; }
+
 .fast-composer-popover__section {
   padding: 6px 8px 4px;
   font-size: 11px;
@@ -1550,6 +1657,28 @@
   display: flex;
   align-items: center;
   gap: 2px;
+}
+
+.env-menu__submenu:has(.env-menu__host-row) {
+  width: min(300px, calc(100vw - 32px));
+}
+
+.env-menu__host-row .new-session__item {
+  min-width: 0;
+  gap: 6px;
+}
+
+.env-menu__host-row .new-session__item small {
+  white-space: nowrap;
+}
+
+.env-menu__host-name {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 /* The host row's gear matches the project menu's: one small circle for both. */
@@ -1811,6 +1940,7 @@
 }
 
 .create-project-modal__host-chip {
+  max-width: 100%;
   height: 30px;
   padding: 0 11px;
   border: 1px solid var(--elo-border, var(--mac-separator));
@@ -1824,6 +1954,29 @@
   gap: 6px;
   cursor: pointer;
 }
+
+.create-project-modal__host-chip > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.create-project-modal__browse-error {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--mac-danger-soft);
+  color: var(--mac-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.create-project-modal__browse-error strong { color: var(--mac-danger-text); }
+.create-project-modal__browse-error summary { cursor: pointer; }
+.create-project-modal__browse-error details { user-select: text; }
 
 .create-project-modal__host-chip--active {
   background: var(--elo-active, var(--mac-control-hover));

@@ -100,6 +100,8 @@ export interface WorkspaceBoardRepoOption {
 export interface WorkspaceBoardProjection {
   statuses: readonly WorkspaceStatusDefinition[];
   allItems: readonly WorkspaceBoardItem[];
+  /** Eligible for explicit opt-in only when the board has no members, before text search. */
+  emptyBoardCandidateKeys: readonly string[];
   filteredItems: readonly WorkspaceBoardItem[];
   renderedItems: readonly WorkspaceBoardItem[];
   itemsByStatus: ReadonlyMap<WorkspaceStatus, readonly WorkspaceBoardItem[]>;
@@ -673,6 +675,9 @@ export function buildWorkspaceBoardIndex(params: WorkspaceBoardInputs, orderItem
   return {
     statuses,
     allItems,
+    emptyBoardCandidateKeys: boardItems.length === 0
+      ? allItems.filter(passesFilters).map((item) => item.key)
+      : [],
     filteredItems: orderedBoardItems,
     itemsByStatus,
     laneFullIds,

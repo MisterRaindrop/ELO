@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { screen } from "electron";
 import { voiceCompanionChannels } from "../../shared/voice-companion";
 
 const electronState = vi.hoisted(() => {
@@ -244,6 +245,26 @@ describe("VoiceCompanionWindowManager", () => {
     await manager.setMode("expanded");
     await manager.setMode("orb");
     expect(win.getBounds()).toMatchObject({ x: start.x - 180, y: start.y - 240, width: 84, height: 84 });
+    manager.dispose();
+  });
+
+  it("clamps every drag step and rechecks native bounds at release on the pointer display", async () => {
+    const { manager } = createManager();
+    await manager.open({ mode: "orb" });
+    const win = electronState.createdWindows[1]!;
+    manager.moveBy(1000, 1000);
+    expect(win.getBounds()).toMatchObject({ x: 1356, y: 816 });
+    manager.moveBy(-3000, -3000);
+    expect(win.getBounds()).toMatchObject({ x: 0, y: 0 });
+    const workArea = { x: -1512, y: 25, width: 1512, height: 820 };
+    vi.spyOn(screen, "getDisplayNearestPoint").mockReturnValue({ workArea } as Electron.Display);
+    manager.moveBy(-80, -80);
+    expect(win.getBounds()).toMatchObject({ x: -84, y: 25 });
+    win.setPosition(-35, 835);
+    manager.moveBy(0, 0);
+    expect(win.getBounds()).toMatchObject({ x: -84, y: 761 });
+    manager.moveBy(-3000, 70);
+    expect(win.getBounds()).toMatchObject({ x: -1512, y: 761 });
     manager.dispose();
   });
 

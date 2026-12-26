@@ -52,7 +52,7 @@ function mockClient(models = [api, native]) {
       return () => { listeners.delete(listener); };
     },
     rename: unused, pin: unused, markRead: unused, delete: unused, promotePreview: unused, promoteExecute: unused,
-    stop: unused, recover: unused, answer: unused,
+    stop: vi.fn<DailyChatClient["stop"]>().mockResolvedValue(undefined), recover: unused, answer: unused,
   } satisfies DailyChatClient;
   return {
     ...client, listeners,
@@ -250,26 +250,96 @@ describe("FloatingChatWindow", () => {
     expect(client.createAndSend).toHaveBeenCalledOnce();
   });
 
-  it("starts a clean thread with a new draft ID and the latest context on +", async () => {
+  it("carries the exact unsent multiline draft to a new thread with the latest context on +", async () => {
     const { client, show } = await mount();
     type("First");
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
     const first = client.createAndSend.mock.calls[0][0];
     expect(first.text).toBe("First");
     await show({ workContext: { repo: "second" } });
-    type("Discard me");
+    const draft = "QA 浮窗\n  line two\n第三行长文本过渡\nlast line  ";
+    type(draft);
     fireEvent.click(screen.getByTitle("New chat"));
-    expect(input()).toHaveValue("");
+    expect(input()).toHaveValue(draft);
     expect(input()).toHaveFocus();
     expect(part("empty")).toBeInTheDocument();
     expect(screen.queryByText("First")).toBeNull();
     expect(client.listeners.size).toBe(0);
-    type("Next");
     await enter();
     const second = client.createAndSend.mock.calls[1][0];
     expect(second.draftId).not.toBe(first.draftId);
-    expect(second.text).toBe("[Current workspace context: second]\n\nNext");
+    expect(second.text).toBe("[Current workspace context: second]\n\n" + draft);
     expect(client.send).not.toHaveBeenCalled();
+  });
+
+  it("starts a blank chat immediately for a whitespace-only draft", async () => {
+    await mount();
+    type("First");
+    await enter();
+    type("  \n ");
+    fireEvent.click(screen.getByTitle("New chat"));
+    expect(input()).toHaveValue("");
+    expect(part("empty")).toBeInTheDocument();
+  });
+
+  it("keeps an open model catalog on screen while the window moves", async () => {
+    await mount();
+    const trigger = screen.getByRole("button", { name: /Choose model/ });
+    vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => {
+      const { left, top } = dialog().style;
+      return new DOMRect(parseInt(left) + 25, parseInt(top) + 300, 180, 32);
+    });
+    fireEvent.click(trigger);
+    const panel = screen.getByRole("dialog", { name: "Choose model" });
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 300, 280));
+    fireEvent.click(screen.getByRole("button", { name: "Auto GPT" }));
+    expect(panel.style.left).toBe("645px");
+    drag(part("title"), -1000, -1000);
+    expect(panel.style.left).toBe("8px");
+    expect(panel.style.top).toBe("354px");
+    fireEvent.click(screen.getByRole("button", { name: "Back to thinking effort" }));
+    expect(screen.getByRole("slider")).toHaveFocus();
+  });
+
+  it("shows working and waiting states, retries a failed stop and preserves the next draft", async () => {
+    const { client } = await mount({ language: "zh-CN" });
+    type("第一轮");
+    await enter();
+    const patch = (snapshotVersion: number, status: "working" | "waiting" | "stopped") =>
+      client.push({ chatId: "floating", snapshotVersion, head: { agent: "codex", status } });
+    patch(2, "working");
+    expect(screen.getByRole("status")).toHaveTextContent("正在工作…");
+    type("下一轮");
+    patch(3, "waiting");
+    expect(screen.getByRole("status")).toHaveTextContent("等待你在 Chat 中回答");
+    client.stop.mockRejectedValueOnce(new Error("Offline"));
+    const stop = screen.getByRole("button", { name: "停止" });
+    await act(async () => { fireEvent.click(stop); });
+    expect(screen.getByRole("alert")).toHaveTextContent("Offline");
+    expect(stop).toBeEnabled();
+    await act(async () => { fireEvent.click(stop); });
+    expect(client.stop).toHaveBeenCalledTimes(2);
+    expect(client.stop).toHaveBeenLastCalledWith({ chatId: "floating" });
+    patch(4, "stopped");
+    expect(screen.getByRole("status")).toHaveTextContent("已中断这一轮");
+    expect(stop).not.toBeInTheDocument();
+    expect(input()).toHaveValue("下一轮");
+    expect(part("send")).toBeEnabled();
+  });
+
+  it("queues a single stop before the first chat ID arrives", async () => {
+    const { client } = await mount();
+    let finish!: (result: DailyChatCreateAndSendResponse) => void;
+    client.createAndSend.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    type("Question");
+    await enter();
+    expect(screen.getByRole("status")).toHaveTextContent("Sending…");
+    const stop = screen.getByRole("button", { name: "Stop" });
+    fireEvent.click(stop);
+    expect(stop).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("Stopping…");
+    await act(async () => { finish(created); });
+    expect(client.stop).toHaveBeenCalledExactlyOnceWith({ chatId: "floating", turnId: "first" });
   });
 
   it("ignores a late first send after + and keeps the replacement draft", async () => {

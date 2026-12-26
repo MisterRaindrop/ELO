@@ -31,7 +31,7 @@ import {
 } from "./NewSessionAgentMenu";
 import { resolveWorktreeLaunchMode, worktreeChannels, type WorktreeRepoSettings } from "../../../shared/worktrees";
 import { COMMIT_PATTERN, plannedBranch, startLabel, StartFromMenu, WorktreeNameMenu } from "./NewWorktreeOptions";
-import { AgentMark, MenuItem } from "./new-session-menu";
+import { AgentMark, MenuItem, PermissionIcon } from "./new-session-menu";
 import { CreateProjectModal } from "./CreateProjectModal";
 import { ImageLightbox } from "../components/ImageLightbox";
 import {
@@ -49,6 +49,8 @@ export interface NewSessionContext {
   fromWorktree?: boolean;
   /** Opened from a "New worktree" entry point: default to creating a new worktree regardless of settings. */
   forceWorktree?: boolean;
+  /** Target Workspace Board column display label when created from a lane `+` button. */
+  initialWorktreeStatusLabel?: string;
 }
 
 export interface NewSessionPageProps {
@@ -1441,8 +1443,13 @@ export function NewSessionPage({
     void run("shell", async () => {
       const target = host ?? await ensureLocalHost();
       if (!target) return;
-      if (hostSessionKeeper(target, localUser) === "daemon") {
-        await onStart({ hostId: target.id, agent: "shell", checkout: "current", ...(directory ? { directory } : {}) });
+      const sessionName = name.trim();
+      // A plain host shell has no session name. Use the normal shell launcher for named terminals.
+      if (sessionName || hostSessionKeeper(target, localUser) === "daemon") {
+        await onStart({
+          hostId: target.id, agent: "shell", checkout: "current",
+          ...(directory ? { directory } : {}), ...(sessionName ? { name: sessionName } : {}),
+        });
       } else {
         await onOpenShell(target);
       }
@@ -1581,13 +1588,13 @@ export function NewSessionPage({
               </MenuItem>
               {newWorktree ? (
                 <>
-                  <button type="button" className="new-session__option" title={t.baseBranch}
+                  <button type="button" className="new-session__option" title={`${t.baseBranch}: ${baseBranch}`}
                     aria-label={`${t.baseBranch}: ${baseBranch}`} onClick={() => setMenu("branch")}>
                     <WorktreeBoardIcon size={14} />
                     <span className="new-session__mono">{baseBranch}</span>
                     <ChevronIcon size={12} />
                   </button>
-                  <button type="button" className={`new-session__option${planned.error ? " is-invalid" : ""}`}
+                  <button type="button" className={`new-session__option${planned.error ? " is-invalid" : ""}`} title={planned.branch}
                     aria-label={`${zh ? "新分支" : "New branch"}: ${planned.branch}`} onClick={() => setMenu("worktree")}>
                     <span className="new-session__mono">{planned.branch}</span>
                     <ChevronIcon size={12} />
@@ -1680,7 +1687,8 @@ export function NewSessionPage({
                 <div key={candidate.host.id} className="env-menu__host-row">
                   <MenuItem checked={!cloudTarget && candidate.host.id === hostId} onSelect={() => chooseHost(candidate.host)}
                     sub={`${candidate.host.username}@${candidate.host.address}`} trailing={statusBadge(candidate)}>
-                    <ServerIcon size={14} />{candidate.host.displayName}
+                    <ServerIcon size={14} />
+                    <span className="env-menu__host-name" title={candidate.host.displayName}>{candidate.host.displayName}</span>
                   </MenuItem>
                   {editHostButton(candidate.host, "fast-composer-icon-btn")}
                 </div>
@@ -1734,7 +1742,7 @@ export function NewSessionPage({
     <ComposerPopover panel="permission" label={t.permission} up>
       <div className="fast-composer-popover__section">{t.permission}</div>
       {permissions.map((value) => (
-        <MenuItem key={value} checked={shownPermission === value} sub={permissionSub(value)} onSelect={() => {
+        <MenuItem key={value} checked={shownPermission === value} icon={<PermissionIcon value={value} />} sub={permissionSub(value)} onSelect={() => {
           touched.current = true;
           setPermission(value);
           closeMenu();
@@ -1767,7 +1775,7 @@ export function NewSessionPage({
       </label>
       <div className={`new-session__menu-note${nameValid ? "" : " new-session__menu-note--error"}`}>{t.nameHint}</div>
       {!cloudTarget ? (
-        <MenuItem onSelect={() => { closeMenu(); openTerminal(); }}>
+        <MenuItem disabled={!nameValid} onSelect={() => { closeMenu(); openTerminal(); }}>
           <TerminalPromptIcon size={14} />{t.openTerminal}
         </MenuItem>
       ) : null}
@@ -1883,11 +1891,7 @@ export function NewSessionPage({
                     <div className="new-session__anchor" data-ns-menu="permission">
                       <button {...triggerProps("permission")} className="fast-composer-trigger"
                         aria-label={`${t.permission} · ${t.permissions[shownPermission]}`} title={permissionSub(shownPermission)}>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
-                          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <path d="M12 3 4.5 6v5c0 4.7 3.1 8 7.5 10 4.4-2 7.5-5.3 7.5-10V6z" />
-                          <path d="m9 12 2 2 4-4" />
-                        </svg>
+                        <PermissionIcon value={shownPermission} />
                         <span>{t.permissions[shownPermission]}</span>
                         {chevron}
                       </button>
@@ -1945,6 +1949,11 @@ export function NewSessionPage({
                       {chevron}
                     </button>
                   </div>
+                ) : null}
+                {context?.initialWorktreeStatusLabel ? (
+                  <span className="new-session__tag" data-testid="new-session-target-column">
+                    {language === "zh-CN" ? "目标列" : "Column"} · {context.initialWorktreeStatusLabel}
+                  </span>
                 ) : null}
               </div>
             </div>

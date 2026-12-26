@@ -442,11 +442,15 @@ export function SessionSearchPage({
                 {(sources ?? []).map((source) => <option key={source.key} value={source.key}>{sourceName(source, language)}</option>)}
               </select>
               <div className="session-search__agents" role="radiogroup" aria-label={t.agent}>
-                {(["all", "claude", "codex"] as const).map((value) => (
-                  <button key={value} type="button" role="radio" aria-checked={agent === value} className={agent === value ? "active" : ""} onClick={() => setAgent(value)}>
-                    {value === "all" ? t.allAgents : value === "claude" ? "Claude Code" : "Codex"}
-                  </button>
-                ))}
+                {(["all", "claude", "codex"] as const).map((value) => {
+                  const label = value === "all" ? t.allAgents : value === "claude" ? "Claude Code" : "Codex";
+                  return (
+                    <button key={value} type="button" role="radio" aria-checked={agent === value} title={label}
+                      className={agent === value ? "active" : ""} onClick={() => setAgent(value)}>
+                      {label}
+                    </button>
+                  );
+                })}
               </div>
               <select aria-label={t.sort} value={sort} onChange={(event) => setSort(event.target.value as SessionSearchSort)}>
                 <option value="relevance">{t.relevance}</option>

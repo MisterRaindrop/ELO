@@ -76,12 +76,21 @@ export function computeCommandFailureFingerprint(
 }
 
 export function parseDailyTime(value: string): { hour: number; minute: number } | undefined {
-  const match = value.trim().match(/^(\d{1,2}):(\d{2})$/u);
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/u.exec(value);
   if (!match) return undefined;
-  const hour = Number.parseInt(match[1], 10);
-  const minute = Number.parseInt(match[2], 10);
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return undefined;
-  return { hour, minute };
+  return { hour: Number(match[1]), minute: Number(match[2]) };
+}
+
+function validateTiming(loop: AutopilotLoop): ReturnType<typeof parseDailyTime> {
+  if (!Number.isSafeInteger(loop.intervalMinutes) || loop.intervalMinutes < 1) {
+    throw new Error(`Invalid intervalMinutes "${loop.intervalMinutes}" (expected a whole number of at least 1)`);
+  }
+  if (loop.triggerKind !== "schedule" || loop.dailyTime === undefined || loop.dailyTime === "") return;
+  const parsed = parseDailyTime(loop.dailyTime);
+  if (!parsed) {
+    throw new Error(`Invalid dailyTime "${loop.dailyTime}" (expected HH:MM, 00:00–23:59)`);
+  }
+  return parsed;
 }
 
 function parseIsoMs(iso?: string): number | undefined {
@@ -90,10 +99,7 @@ function parseIsoMs(iso?: string): number | undefined {
   return Number.isFinite(ms) ? ms : undefined;
 }
 
-function clampIntervalMs(intervalMinutes: number): number {
-  const safeMinutes = Number.isFinite(intervalMinutes) ? Math.max(1, intervalMinutes) : 1;
-  return safeMinutes * 60_000;
-}
+const MINUTE_MS = 60_000;
 
 function truncateExcerpt(text: string, maxChars = MAX_GOAL_EXCERPT_CHARS): string {
   const trimmed = text.trim();
@@ -230,13 +236,15 @@ export class AutopilotScheduler {
   }
 
   private async evaluateLoop(loop: AutopilotLoop, now: Date, forceNow: boolean): Promise<string[]> {
+    // Validate before the first run, manual runs and watcher probes, even without a previous trigger.
+    const dailyTime = validateTiming(loop);
     const project = await this.deps.getProject(loop.projectId);
     if (!project) {
       throw new Error(`Project not found: ${loop.projectId}`);
     }
 
     if (loop.triggerKind === "schedule") {
-      return this.evaluateScheduleLoop(loop, project, now, forceNow);
+      return this.evaluateScheduleLoop(loop, project, now, forceNow, dailyTime);
     }
     if (loop.triggerKind === "continuous") {
       return this.evaluateContinuousLoop(loop, project, now, forceNow);
@@ -249,11 +257,12 @@ export class AutopilotScheduler {
     project: AutopilotProject,
     now: Date,
     forceNow: boolean,
+    dailyTime: ReturnType<typeof parseDailyTime>,
   ): Promise<string[]> {
     if (!forceNow) {
       const active = await this.deps.hasActiveLoopRun(loop.id);
       if (active) return [];
-      if (!this.isScheduleDue(loop, now)) return [];
+      if (!this.isScheduleDue(loop, now, dailyTime)) return [];
     }
 
     const currentLoop = await this.latestRunnableLoop(loop, project, now, forceNow);
@@ -278,21 +287,17 @@ export class AutopilotScheduler {
     return [runId];
   }
 
-  private isScheduleDue(loop: AutopilotLoop, now: Date): boolean {
+  private isScheduleDue(loop: AutopilotLoop, now: Date, dailyTime: ReturnType<typeof parseDailyTime>): boolean {
     const nowMs = now.getTime();
     const lastTriggeredMs = parseIsoMs(loop.lastTriggeredAt);
 
-    if (loop.dailyTime && loop.dailyTime.trim()) {
-      const parsed = parseDailyTime(loop.dailyTime);
-      if (!parsed) {
-        throw new Error(`Invalid dailyTime "${loop.dailyTime}" (expected HH:MM)`);
-      }
+    if (dailyTime) {
       const scheduledTodayMs = new Date(
         now.getFullYear(),
         now.getMonth(),
         now.getDate(),
-        parsed.hour,
-        parsed.minute,
+        dailyTime.hour,
+        dailyTime.minute,
         0,
         0,
       ).getTime();
@@ -302,7 +307,7 @@ export class AutopilotScheduler {
     }
 
     if (lastTriggeredMs === undefined) return true;
-    return nowMs - lastTriggeredMs >= clampIntervalMs(loop.intervalMinutes);
+    return nowMs - lastTriggeredMs >= loop.intervalMinutes * MINUTE_MS;
   }
 
   private async evaluateContinuousLoop(
@@ -337,7 +342,7 @@ export class AutopilotScheduler {
         observedFinishMs ?? 0,
         lastTriggeredMs ?? 0,
       );
-      if (cooldownStartMs > 0 && nowMs - cooldownStartMs < clampIntervalMs(loop.intervalMinutes)) {
+      if (cooldownStartMs > 0 && nowMs - cooldownStartMs < loop.intervalMinutes * MINUTE_MS) {
         return [];
       }
     }
@@ -379,7 +384,7 @@ export class AutopilotScheduler {
     const nowMs = now.getTime();
     if (!forceNow) {
       const lastPoll = this.lastPolledAt.get(loop.id);
-      if (lastPoll !== undefined && nowMs - lastPoll < clampIntervalMs(loop.intervalMinutes)) {
+      if (lastPoll !== undefined && nowMs - lastPoll < loop.intervalMinutes * MINUTE_MS) {
         return [];
       }
     }
@@ -407,8 +412,9 @@ export class AutopilotScheduler {
     if (current.readOnly !== snapshot.readOnly) return undefined;
     if (current.prompt !== snapshot.prompt) return undefined;
     if (JSON.stringify(current.watcher ?? null) !== JSON.stringify(snapshot.watcher ?? null)) return undefined;
+    const dailyTime = validateTiming(current);
     if (!forceNow && (current.intervalMinutes !== snapshot.intervalMinutes || current.dailyTime !== snapshot.dailyTime)) {
-      if (current.triggerKind === "schedule" && !this.isScheduleDue(current, now)) return undefined;
+      if (current.triggerKind === "schedule" && !this.isScheduleDue(current, now, dailyTime)) return undefined;
       if (current.triggerKind === "continuous") {
         const persistedFinishMs = this.deps.getLastLoopRunFinishedAt
           ? parseIsoMs(await this.deps.getLastLoopRunFinishedAt(current.id))
@@ -416,7 +422,7 @@ export class AutopilotScheduler {
         const lastTriggeredMs = parseIsoMs(current.lastTriggeredAt) ?? 0;
         const observedFinishMs = this.observedFinishedAt.get(current.id) ?? 0;
         const cooldownStartMs = Math.max(persistedFinishMs ?? 0, lastTriggeredMs, observedFinishMs);
-        if (cooldownStartMs > 0 && now.getTime() - cooldownStartMs < clampIntervalMs(current.intervalMinutes)) return undefined;
+        if (cooldownStartMs > 0 && now.getTime() - cooldownStartMs < current.intervalMinutes * MINUTE_MS) return undefined;
       }
     }
     const currentProject = await this.deps.getProject(current.projectId);

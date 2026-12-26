@@ -63,14 +63,21 @@ function persistenceNote(capabilities: UplinkCapabilityReport | undefined, en: b
 function statusBadge(data: HostUplinkStatusResponse | undefined, loading: boolean, en: boolean): { text: string; on: boolean; warn?: boolean } {
   if (loading && !data) return { text: en ? "Checking…" : "检查中…", on: false };
   if (!data?.spaceConfigured) return { text: en ? "Relay not configured" : "未配置中继空间", on: false };
-  if (!data.binding) return { text: en ? "Not enabled" : "未开启", on: false };
   const rt = data.runtime;
+  if (targetChanged(data)) return { text: en ? "Target changed" : "目标已变更", on: false, warn: true };
+  if (!data.binding) return { text: en ? "Not enabled" : "未开启", on: false };
   if (rt?.identityConflict) return { text: en ? "Identity conflict" : "身份冲突", on: false, warn: true };
-  if (rt && !rt.bindingValid) return { text: en ? "Target changed" : "目标已变更", on: false, warn: true };
   if (rt?.credentialState === "locked") return { text: en ? "Keychain locked" : "钥匙串已锁定", on: false, warn: true };
   if (rt?.activeRoute === "uplink") return { text: en ? "Active · Uplink" : "运行中 · 中继", on: true };
   if (rt?.relayHostOnline) return { text: en ? "Ready · Direct" : "就绪 · 直连", on: true };
   return { text: en ? "Offline" : "离线", on: false, warn: true };
+}
+
+// hostStatus only returns valid bindings. The resolver reports a prior binding
+// on a different target separately from the normal "not-bound" state.
+function targetChanged(data?: HostUplinkStatusResponse): boolean {
+  return !!data?.spaceConfigured && data.runtime?.bindingValid === false
+    && data.runtime.bindingInvalidReason === "target-changed";
 }
 
 /**
@@ -182,7 +189,7 @@ export function HostUplinkPanel({
         </p>
       ) : null}
 
-      {runtime && !runtime.bindingValid ? (
+      {targetChanged(data) ? (
         <p className="uplink-callout--warn" role="alert">
           {en
             ? "The host address, port, or username changed after uplink was enabled. Re-enable uplink to verify and bind the updated target."

@@ -42,7 +42,10 @@ function rectStyle(rect: Rect): CSSProperties { return { left: `${rect.left}%`, 
 const macPlatform = (): boolean => !navigator.platform || /Mac|iPhone|iPad/u.test(navigator.platform);
 
 function workspaceLayout(view: FloatingViewState, settings: FloatingSettings | undefined, preview: Bounds | undefined, size: Viewport, protectedRects: Bounds[]) {
-  const available = panelViewport(size, !view.maximized && settings?.triggerLocation !== "status-bar");
+  const status = document.querySelector<HTMLElement>("[data-floating-workspace-status-slot]");
+  const statusAvailable = status && !status.closest("[hidden],[inert],[aria-hidden=true]");
+  const prefersStatus = settings?.triggerLocation === "status-bar" && statusAvailable;
+  const available = panelViewport(size, !view.maximized && !prefersStatus);
   const bounds = preview ?? (view.maximized ? maximizeBounds(available) : view.boundsSource === "default" ? keepPanelClear(defaultBounds(available), protectedRects, available) : resolveBounds(view.bounds, available));
   const open = settings?.enabled === true && view.open;
   const triggerObstacles = open ? [bounds, ...protectedRects] : protectedRects;
@@ -51,16 +54,16 @@ function workspaceLayout(view: FloatingViewState, settings: FloatingSettings | u
   // When the panel and composer occupy the right-hand workspace, the only free
   // floating position can be inside the sidebar. Park an automatic launcher in
   // the status bar instead; explicitly dragged positions remain user-owned.
-  const docked = view.maximized || settings?.triggerLocation === "status-bar" || (
-    !view.trigger && triggerPoint.x < size.width / 2 && Boolean(document.querySelector("[data-floating-workspace-status-slot]"))
-  );
+  const statusSlot = statusAvailable && (view.maximized || prefersStatus || (!view.trigger && triggerPoint.x < size.width / 2))
+    ? status : null;
+  const docked = view.maximized || Boolean(statusSlot);
   // An unobstructed default follows the window in CSS, without publishing viewport
   // dimensions to React. Keep explicit coordinates for user and keep-clear placement.
   const triggerStyle: CSSProperties = !view.trigger && triggerPoint.x === defaultPoint.x && triggerPoint.y === defaultPoint.y
     ? { right: size.width - triggerPoint.x - panelMetrics.triggerSize, ...(size.width < 440 ? { top: triggerPoint.y } : { bottom: size.height - triggerPoint.y - panelMetrics.triggerSize }) }
     : { left: triggerPoint.x, top: triggerPoint.y };
-  const signature = JSON.stringify([open ? bounds : null, settings?.enabled && !docked ? triggerStyle : null]);
-  return { available, bounds, triggerPoint, triggerObstacles, triggerStyle, docked, signature };
+  const signature = JSON.stringify([open ? bounds : null, settings?.enabled && !docked ? triggerStyle : null, Boolean(statusSlot)]);
+  return { available, bounds, triggerPoint, triggerObstacles, triggerStyle, docked, statusSlot, signature };
 }
 
 export function FloatingWorkspace({ language, terminalSettings, colorScheme, onOpenFile, onOpenWebLink }: Props): React.JSX.Element | null {
@@ -79,7 +82,7 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
   const measurements = useRef<{ size: Viewport; protectedRects: Bounds[] }>(undefined);
   if (!measurements.current) measurements.current = { size: viewport(), protectedRects: [] };
   const layoutInputs = useRef({ view, settings: snapshot?.settings, preview }); layoutInputs.current = { view, settings: snapshot?.settings, preview };
-  const { available, bounds, triggerStyle, docked, signature } = workspaceLayout(view, snapshot?.settings, preview, measurements.current.size, measurements.current.protectedRects);
+  const { available, bounds, triggerStyle, docked, statusSlot, signature } = workspaceLayout(view, snapshot?.settings, preview, measurements.current.size, measurements.current.protectedRects);
   const layoutSignature = useRef(signature); layoutSignature.current = signature;
   const refreshViewport = useCallback((protectedRects: Bounds[]) => {
     const size = viewport(); measurements.current = { size, protectedRects };
@@ -90,7 +93,7 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
     if (next === layoutSignature.current) return;
     layoutSignature.current = next; setLayoutVersion((version) => version + 1);
   }, []);
-  useFloatingKeepClear(refreshViewport);
+  const boardSlot = useFloatingKeepClear(refreshViewport);
   const workspace = snapshot?.workspace;
   const open = snapshot?.settings.enabled === true && view.open;
   const settled = useSettledViewport();
@@ -294,15 +297,18 @@ export function FloatingWorkspace({ language, terminalSettings, colorScheme, onO
     gesture(event, (dx, dy) => { staged = edge ? resizeBounds(start, edge, dx, dy, available) : clampBounds({ ...start, left: start.left + dx, top: start.top + dy }, available); setPreview(staged); }, () => { setView((v) => ({ ...v, bounds: anchorBounds(staged, viewport()), boundsSource: "user" })); setPreview(undefined); });
   };
   if (!snapshot?.settings.enabled) return null;
-  const trigger = <button type="button" className={docked ? "status-bar__item floating-workspace-toggle--status" : "floating-workspace-toggle"} aria-label={t.toggle} aria-expanded={open} data-floating-toggle aria-controls="moshi-floating-workspace" title={`${t.title} · ${macPlatform() ? "⌘⌥A" : "Ctrl+Alt+A"}`} style={!docked ? triggerStyle : undefined} onClick={() => { if (!movedTrigger.current) toggle(); movedTrigger.current = false; }} onContextMenu={(e) => openMenu("trigger", e)} onPointerDown={(e) => {
+  const slot = statusSlot ?? (view.maximized ? null : boardSlot);
+  const inBoard = Boolean(slot && slot === boardSlot);
+  const triggerClass = inBoard ? "floating-workspace-toggle--board"
+    : docked ? "status-bar__item floating-workspace-toggle--status" : "floating-workspace-toggle";
+  const trigger = <button type="button" className={triggerClass} aria-label={t.toggle} aria-expanded={open} data-floating-toggle aria-controls="moshi-floating-workspace" title={`${t.title} · ${macPlatform() ? "⌘⌥A" : "Ctrl+Alt+A"}`} style={!docked && !slot ? triggerStyle : undefined} onClick={() => { if (!movedTrigger.current) toggle(); movedTrigger.current = false; }} onContextMenu={(e) => openMenu("trigger", e)} onPointerDown={(e) => {
     movedTrigger.current = false;
-    if (docked) { e.preventDefault(); return; }
+    if (docked || slot) { e.preventDefault(); return; }
     const size = viewport();
     const { triggerPoint, triggerObstacles } = workspaceLayout(viewRef.current, snapshotRef.current?.settings, undefined, size, measurements.current?.protectedRects ?? []);
     let staged = triggerPoint;
     gesture(e, (dx, dy) => { if (Math.hypot(dx, dy) >= 4) movedTrigger.current = true; if (movedTrigger.current) { staged = clampTrigger({ x: triggerPoint.x + dx, y: triggerPoint.y + dy }, size); setView((v) => ({ ...v, trigger: staged })); } }, () => { if (movedTrigger.current) setView((v) => ({ ...v, trigger: keepTriggerClear(staged, triggerObstacles, size) })); });
-  }}><FloatingIcon name="workspace" />{snapshot.settings.triggerLocation === "status-bar" ? <span>{t.title}</span> : null}</button>;
-  const slot = docked ? document.querySelector("[data-floating-workspace-status-slot]") : null;
+  }}><FloatingIcon name="workspace" />{statusSlot && snapshot.settings.triggerLocation === "status-bar" ? <span>{t.title}</span> : null}</button>;
   const focusPane = (paneId: string): void => { if (snapshotRef.current?.workspace.focusedPaneId !== paneId) void save((s) => ({ ...s, focusedPaneId: paneId })).catch(() => undefined); };
   const rects = workspace ? layoutRects(workspace.layout) : [];
   const mod = macPlatform() ? "⌘" : "Ctrl";

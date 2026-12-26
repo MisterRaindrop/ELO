@@ -32,14 +32,20 @@
   opacity: 1;
 }
 
-.terminal-workspace__pane-actions {
+.terminal-workspace > header .terminal-workspace__pane-actions {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 2px;
 }
 
+.terminal-workspace__pane-actions [data-terminal-history-slot] {
+  display: contents;
+}
+
 .terminal-workspace__pane-actions button {
   display: grid;
+  flex-shrink: 0;
   width: 22px;
   height: 22px;
   place-items: center;

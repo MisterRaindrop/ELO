@@ -30,6 +30,15 @@ const sampleProjects: readonly MobilePairingProjectOption[] = [
 ];
 
 describe("PhoneSettingsPage mobile pairing permissions UI", () => {
+  it("offers recovery in the main window and retries the status without changing pairing", async () => {
+    const invoke = vi.fn().mockResolvedValueOnce(makeStatus({ available: false })).mockResolvedValue(makeStatus());
+    render(<PhoneSettingsPage language="zh-CN" invoke={invoke} />);
+    expect(await screen.findByText(/ELO 主窗口/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("配对权限范围")).toBeVisible();
+    expect(invoke.mock.calls).toEqual([[mobileSettingsChannels.status], [mobileSettingsChannels.status]]);
+  });
+
   it("renders English pairing scope controls, updates state, and passes least-privilege scope on pair", async () => {
     const status = makeStatus({
       devices: [

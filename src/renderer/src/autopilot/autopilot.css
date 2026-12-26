@@ -1168,10 +1168,21 @@
   color: var(--ap-secondary);
 }
 
+.ap-btn.ap-modal__close {
+  flex: 0 0 28px;
+  height: 28px;
+  padding: 0;
+  background: transparent;
+  color: var(--ap-secondary);
+  font-size: 20px;
+  line-height: 1;
+}
+
 .ap-modal__body {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 14px 18px 18px;
 }
 
@@ -1254,6 +1265,7 @@
 
 .ap-field {
   display: flex;
+  min-width: 0;
   flex-direction: column;
   gap: 5px;
   font-size: 12px;
@@ -1298,6 +1310,15 @@
   box-shadow: 0 0 0 2px var(--ap-accent-soft);
 }
 
+.ap-input[aria-invalid="true"] {
+  border-color: var(--ap-danger);
+}
+
+.ap-field__error {
+  color: var(--ap-danger);
+  line-height: 1.4;
+}
+
 .ap-input-row {
   display: flex;
   gap: 6px;
@@ -1337,11 +1358,19 @@
 }
 
 .ap-form-actions {
+  /* Keep actions outside the scrollport even as Watcher fields expand. */
+  flex: none;
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
-  padding-top: 6px;
+  padding: 10px 18px;
   border-top: 1px solid var(--ap-separator);
+  background: var(--ap-window);
+}
+
+.ap-form-actions > .ap-btn--danger {
+  margin-right: auto;
 }
 
 .ap-task-picker {

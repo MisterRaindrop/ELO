@@ -24,6 +24,7 @@ export interface UseAppShortcutsOptions {
   togglePalette(): void;
   onSwitchMode?(mode: "chat" | "work"): void;
   onToggleFloatingChat?(): void;
+  onOpenSettings?(): void;
 }
 
 const ARROW_DIRECTIONS: Record<string, PaneDirection> = {
@@ -92,6 +93,7 @@ export function useAppShortcuts({
   togglePalette,
   onSwitchMode,
   onToggleFloatingChat,
+  onOpenSettings,
 }: UseAppShortcutsOptions): void {
   const paneActionsRef = useRef(paneActions);
   paneActionsRef.current = paneActions;
@@ -137,18 +139,19 @@ export function useAppShortcuts({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
-  // ⌘1 / ⌘2 switch modes. ⌘; (or Ctrl+;) and ⌥Space toggle floating chat.
+  // ⌘, opens Settings. ⌘1 / ⌘2 switch modes. ⌘; (or Ctrl+;) and ⌥Space toggle floating chat.
   useEffect(() => {
-    if (!onSwitchMode && !onToggleFloatingChat) return;
+    if (!onSwitchMode && !onToggleFloatingChat && !onOpenSettings) return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.repeat || event.isComposing || event.shiftKey || event.defaultPrevented) return;
+      if (event.repeat || event.isComposing || event.keyCode === 229 || event.shiftKey || event.defaultPrevented) return;
       const { metaKey, ctrlKey, altKey, code, key } = event;
       const commandOnly = metaKey && !ctrlKey && !altKey;
       const semicolon = (metaKey || ctrlKey) && !altKey && (code === "Semicolon" || key === ";");
       const optionSpace = altKey && !metaKey && !ctrlKey && code === "Space";
 
       let action: (() => void) | undefined;
-      if (onSwitchMode && commandOnly && (code === "Digit1" || key === "1")) action = () => onSwitchMode("chat");
+      if (commandOnly && (code === "Comma" || key === ",")) action = onOpenSettings;
+      else if (onSwitchMode && commandOnly && (code === "Digit1" || key === "1")) action = () => onSwitchMode("chat");
       else if (onSwitchMode && commandOnly && (code === "Digit2" || key === "2")) action = () => onSwitchMode("work");
       else if (semicolon || optionSpace) action = onToggleFloatingChat;
       if (!action || hasBlockingModal()) return;
@@ -159,7 +162,7 @@ export function useAppShortcuts({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onSwitchMode, onToggleFloatingChat]);
+  }, [onSwitchMode, onToggleFloatingChat, onOpenSettings]);
 
   // ⇧⌘B toggles the Workspace Board from anywhere except modal dialogs.
   useEffect(() => {

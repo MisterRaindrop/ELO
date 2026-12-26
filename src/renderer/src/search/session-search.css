@@ -15,7 +15,9 @@
 }
 
 .session-search__controls {
+  container-type: inline-size;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 12px 12px 10px;
   border-bottom: 1px solid var(--mac-separator);
@@ -58,8 +60,8 @@
 .session-search__agents {
   display: inline-grid;
   min-width: 0;
-  flex: 1;
-  grid-auto-columns: minmax(0, 1fr);
+  flex: 1 0 max-content;
+  grid-auto-columns: auto;
   grid-auto-flow: column;
   padding: 2px;
   border-radius: 7px;
@@ -78,6 +80,12 @@
   font: 550 11.5px var(--mac-font);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@container (max-width: 365px) {
+  .session-search__filters { flex-wrap: wrap; }
+  .session-search__filters select { flex: 1; max-width: none; }
+  .session-search__agents { order: 1; flex-basis: 100%; }
 }
 
 .session-search__agents button.active {

@@ -9,6 +9,7 @@ interface ResizeOptions {
   container: Pick<HTMLElement, "clientWidth" | "clientHeight">;
   terminal: ResizeTarget;
   fit(): void;
+  resetViewport?(): void;
   connectionId(): string | null;
   onResize(connectionId: string, columns: number, rows: number): void;
   onReady(columns: number, rows: number): void;
@@ -20,6 +21,8 @@ const resizeQuietPeriodMs = 120;
 export class TerminalResizeController {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private refreshPending = false;
+  private viewportPending = false;
+  private resettingViewport = false;
   private fittedBounds?: { width: number; height: number };
   private disposed = false;
   private replayingSnapshot = false;
@@ -61,6 +64,7 @@ export class TerminalResizeController {
     if (this.disposed) return;
     this.fittedBounds = undefined;
     this.refreshPending ||= refresh;
+    this.viewportPending ||= refresh;
     this.armTimer();
   }
 
@@ -79,7 +83,8 @@ export class TerminalResizeController {
 
   /** Switching renderers can change cell metrics during a pane transition. Keep its trailing report. */
   rendererChanged(): void {
-    if (this.disposed) return;
+    // A shared atlas rebuild synchronously reattaches the renderer. The outer sync owns its fit.
+    if (this.disposed || this.resettingViewport) return;
     if (this.timer === undefined || this.replayingSnapshot) {
       this.sync(true);
     } else if (this.canFit()) {
@@ -138,6 +143,15 @@ export class TerminalResizeController {
     refresh ||= this.refreshPending;
     this.refreshPending = false;
     const { terminal } = this.options;
+    if (this.viewportPending) {
+      this.viewportPending = false;
+      this.resettingViewport = true;
+      try {
+        this.options.resetViewport?.();
+      } finally {
+        this.resettingViewport = false;
+      }
+    }
     this.options.fit();
     if (refresh) terminal.refresh(0, Math.max(0, terminal.rows - 1));
 

@@ -198,6 +198,7 @@ describe("对话搜索", () => {
   it("filters by Agent and computer, and sorts by newest", async () => {
     const { queries } = setup();
     await waitFor(() => expect(queries()).toHaveLength(2));
+    expect(screen.getByRole("radio", { name: "Claude Code" })).toHaveAttribute("title", "Claude Code");
     fireEvent.click(screen.getByRole("radio", { name: "Codex" }));
     await waitFor(() => expect(queries().at(-1)).toMatchObject({ agents: ["codex"] }));
     fireEvent.change(screen.getByRole("combobox", { name: "电脑" }), { target: { value: "host:dev" } });
