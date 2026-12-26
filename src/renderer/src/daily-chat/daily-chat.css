@@ -342,7 +342,7 @@
   text-wrap: balance;
 }
 
-.hub-layout--sidebar-hidden .daily-chat .daily-chat__header { padding-left: 84px; }
+.hub-layout--sidebar-hidden .daily-chat .daily-chat__header { padding-left: var(--traffic-light-inset, 84px); }
 
 .daily-chat__header-start,
 .daily-chat__header-title {

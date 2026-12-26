@@ -6,6 +6,7 @@
 // than force-deleted (Orca's preserved branches). The evidence and its wording are worktree
 // cleanup's (src/shared/worktree-cleanup.ts, src/renderer/src/cleanup/worktree-cleanup-model.ts).
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useFocusScope } from "../focus-scope";
 import type { Language } from "../../../shared/contracts";
 import {
   hasWorktreeCleanupLock,
@@ -120,7 +121,6 @@ export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, on
     // A new look only for another worktree.
   }, [invoke, target.hostId, target.repo, target.path]);
   useEffect(() => { if (!initialResult) return inspect(); }, [inspect, initialResult]);
-  useEffect(() => { dialog.current?.focus(); }, []);
 
   const remove = (candidate: WorktreeCleanupCandidate): void => {
     setPhase({ kind: "removing", candidate });
@@ -148,6 +148,7 @@ export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, on
 
   const busy = phase.kind === "removing";
   const close = (): void => { if (!busy) onClose(); };
+  useFocusScope(dialog, { kind: "modal", onEscape: close });
   const candidate = phase.kind === "ready" || phase.kind === "removing" ? phase.candidate : undefined;
   const locks = candidate && hasWorktreeCleanupLock(candidate) ? candidate.flags.filter((flag) => WORKTREE_CLEANUP_LOCKS.has(flag)) : [];
   const losses = candidate ? lossLines(candidate, language) : [];
@@ -164,10 +165,6 @@ export function WorktreeDeleteDialog({ language, target, sessionCwds, invoke, on
         ref={dialog}
         onKeyDown={(event) => {
           if (event.metaKey || event.ctrlKey) event.stopPropagation();
-          if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-          event.preventDefault();
-          event.stopPropagation();
-          close();
         }}
       >
         <h2 id="wtd-title">{t.title(target.label)}</h2>

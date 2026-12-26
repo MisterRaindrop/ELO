@@ -563,14 +563,7 @@
 
 .hub-layout--sidebar-hidden .bot-chat__header:has(.bot-workspace__sidebar-toggle),
 .hub-layout--sidebar-hidden .bot-workspace__empty-header {
-  padding-left: 84px;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .bot-chat__header:has(.bot-workspace__sidebar-toggle),
-  .bot-workspace__empty-header {
-    transition: padding-left 220ms var(--ease-out, ease-out);
-  }
+  padding-left: var(--traffic-light-inset, 84px);
 }
 
 .bot-workspace__sidebar-toggle {

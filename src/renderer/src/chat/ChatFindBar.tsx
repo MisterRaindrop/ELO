@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import type { ChatEvent } from "./chat-feed";
 
@@ -46,28 +46,38 @@ export function ChatFindBar({
     }
   }, [open]);
 
+  const needle = open ? query.trim().toLowerCase() : "";
+  // The feeds replace changed events. Keep only one bit per unchanged event for this search.
+  const hits = useMemo(() => new WeakMap<ChatEvent, boolean>(), [needle]);
   const matches = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    if (!needle) return [] as string[];
     const ids: string[] = [];
+    if (!needle) return ids;
     for (const event of events) {
-      const hay = `${event.name ?? ""}\n${event.text}`.toLowerCase();
-      if (hay.includes(needle)) ids.push(event.id);
+      let hit = hits.get(event);
+      if (hit === undefined) {
+        hit = `${event.name ?? ""}\n${event.text}`.toLowerCase().includes(needle);
+        hits.set(event, hit);
+      }
+      if (hit) ids.push(event.id);
     }
     return ids;
-  }, [events, query]);
+  }, [events, needle, hits]);
 
+  const clamped = Math.min(index, Math.max(0, matches.length - 1));
+  const current = matches[clamped];
+  const jump = useEffectEvent(onJumpToEvent);
   useEffect(() => {
-    if (!open || matches.length === 0) return;
-    const clamped = Math.min(index, matches.length - 1);
-    if (clamped !== index) setIndex(clamped);
-    onJumpToEvent(matches[clamped]!);
-  }, [open, matches, index, onJumpToEvent]);
+    if (open && clamped !== index) setIndex(clamped);
+  }, [open, clamped, index]);
+  useEffect(() => {
+    if (current !== undefined) jump(current);
+  }, [current, needle]);
 
   if (!open) return null;
 
   const step = (delta: number): void => {
     if (matches.length === 0) return;
+    if (matches.length === 1) return onJumpToEvent(matches[0]!);
     setIndex((current) => (current + delta + matches.length) % matches.length);
   };
 

@@ -5,7 +5,9 @@ import type { Language } from "../../../../shared/contracts";
 import { activeLanguage } from "../../locale";
 import { AvatarContent, avatarStyle } from "../avatars";
 import type { BotClient } from "../bot-client";
-import { BotSettingsRoot } from "./BotSettingsRoot";
+import { lazyPage } from "../../app/PageBoundary";
+
+const BotSettingsRoot = lazyPage(() => import("./BotSettingsRoot").then((m) => ({ default: m.BotSettingsRoot })));
 
 export interface BotSettingsEntry {
   id: string;

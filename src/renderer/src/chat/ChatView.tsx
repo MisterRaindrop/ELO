@@ -6,6 +6,7 @@
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { agentLabel } from "./agent-label";
 import { terminalAgent } from "../../../shared/agent-catalog";
 import type { CheckpointDiffResult, CheckpointRestoreResult } from "../../../shared/checkpoints";
 import type { Language, NewSessionPermission } from "../../../shared/contracts";
@@ -307,14 +308,7 @@ const copy = {
 
 type Copy = (typeof copy)[Language];
 
-export function agentLabel(agent: string): string {
-  const catalog = terminalAgent(agent);
-  if (catalog) return catalog.label;
-  const name = agent.toLowerCase();
-  const byLower = terminalAgent(name);
-  if (byLower) return byLower.label;
-  return name.includes("claude") ? "Claude Code" : name.includes("codex") ? "Codex" : agent || "Agent";
-}
+export { agentLabel } from "./agent-label";
 
 function agentKind(agent: string): string {
   const catalog = terminalAgent(agent);
@@ -439,8 +433,11 @@ export function ChatView({
     visibleRowKeys,
     scroller,
     column,
-    !awayFromLatest,
-    pendingJumpId ?? (anchor?.key !== firstShown ? anchor?.key : undefined),
+    {
+      visible,
+      pinTail: !awayFromLatest,
+      targetKey: pendingJumpId ?? (anchor?.key !== firstShown ? anchor?.key : undefined),
+    },
   );
   const renderedRows = useMemo(
     () => (virtualWindow.virtualized ? visibleRows.slice(virtualWindow.startIndex, virtualWindow.endIndex) : visibleRows),
@@ -476,6 +473,7 @@ export function ChatView({
     }
   }, [feed, visible]);
   useLayoutEffect(() => {
+    if (!visible) return;
     const element = scroller.current;
     if (!element) return;
     if (anchor) {
@@ -496,6 +494,7 @@ export function ChatView({
     }
     if (stuck.current) pinToBottom(element);
   }, [
+    visible,
     visibleRows,
     firstShown,
     snapshot?.prompt?.id,
@@ -510,20 +509,17 @@ export function ChatView({
     onScrollMetrics,
     pinToBottom,
   ]);
-  useLayoutEffect(() => {
-    if (visible && stuck.current) toBottom();
-  }, [visible, toBottom]);
   useEffect(() => {
     // The message box growing, an image loading: stay at the bottom if that is where the reader was.
     const element = scroller.current, content = column.current;
-    if (!element || !content || typeof ResizeObserver === "undefined") return;
+    if (!visible || !element || !content || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
       if (stuck.current && !anchor) pinToBottom(element);
     });
     observer.observe(content);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [anchor, pinToBottom]);
+  }, [visible, anchor, pinToBottom]);
 
   const showEarlier = async (): Promise<void> => {
     const first = firstShown;
@@ -632,14 +628,14 @@ export function ChatView({
   }, [eventToRowKey, setRowDisclosure, focusMessageElement, rows, firstIndex]);
 
   useLayoutEffect(() => {
-    if (!pendingJumpId) return;
+    if (!visible || !pendingJumpId) return;
     // Do not animate through unmounted rows. Keep the new window after the jump.
     const element = scroller.current;
     if (element && focusMessageElement(pendingJumpId, "instant")) {
       onScrollMetrics(element.scrollTop, element.clientHeight);
     }
     setPendingJumpId(null);
-  }, [pendingJumpId, focusMessageElement, onScrollMetrics]);
+  }, [visible, pendingJumpId, focusMessageElement, onScrollMetrics]);
 
   const [headerBusy, setHeaderBusy] = useState(false);
   const runHeaderAction = useCallback(async (action: () => void | Promise<void>): Promise<void> => {
@@ -853,6 +849,7 @@ export function ChatView({
         className="chat-view__scroll"
         ref={scroller}
         onScroll={(event) => {
+          if (!visible || event.currentTarget.clientHeight <= 0) return;
           const element = event.currentTarget;
           const expectedProgrammatic = programmaticBottomTop.current;
           if (expectedProgrammatic !== null) {

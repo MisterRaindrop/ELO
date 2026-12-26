@@ -18,10 +18,8 @@ import {
 import {
   openWorkbenchItem,
   removeWorkbenchItems,
-  type GitSidebarState,
-  type RemoteExplorerState,
-  type WorkbenchDocumentState,
-} from "../workbench";
+} from "../workbench/workbench-state";
+import type { GitSidebarState, RemoteExplorerState, WorkbenchDocumentState } from "../workbench";
 import {
   activeWorkbenchHistoryView,
   errorMessage,

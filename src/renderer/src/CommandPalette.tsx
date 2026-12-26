@@ -1,4 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useFocusScope } from "./focus-scope";
 import { Presence } from "./Presence";
 
 export interface PaletteCommand {
@@ -22,12 +23,14 @@ const MAX_ROWS = 60;
 
 export function matchCommands(commands: readonly PaletteCommand[], query: string): PaletteCommand[] {
   const words = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
-  return commands
-    .filter((command) => {
-      const text = `${command.label} ${command.detail ?? ""}`.toLowerCase();
-      return words.every((word) => text.includes(word));
-    })
-    .slice(0, MAX_ROWS);
+  if (!words.length) return commands.slice(0, MAX_ROWS);
+  const matches: PaletteCommand[] = [];
+  for (const command of commands) {
+    const text = `${command.label} ${command.detail ?? ""}`.toLowerCase();
+    if (words.every((word) => text.includes(word))) matches.push(command);
+    if (matches.length === MAX_ROWS) break;
+  }
+  return matches;
 }
 
 /**
@@ -48,20 +51,11 @@ export function CommandPalette({
   onClose(): void;
   onSearchHistory?(query: string): void;
 }): React.JSX.Element | null {
-  // Focus goes back where it was, unless the command moved it on purpose.
-  const returnFocus = useRef<HTMLElement | undefined>(undefined);
-  useLayoutEffect(() => {
-    if (open) {
-      returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
-      return;
-    }
-    // Closed without close(), e.g. by ⌘K again: focus is still in the leaving palette.
-    const focused = document.activeElement;
-    if (!focused || focused === document.body || focused.closest(".command-palette")) returnFocus.current?.focus();
-  }, [open]);
+  const dialog = useRef<HTMLDivElement>(null);
+  useFocusScope(dialog, { kind: "palette", enabled: open, initialFocus: "first", onEscape: onClose });
   return (
     <Presence open={open} ms={120}>
-      <PaletteBody commands={commands} copy={copy} onClose={onClose} onSearchHistory={onSearchHistory} returnFocus={returnFocus} />
+      <PaletteBody commands={commands} copy={copy} onClose={onClose} onSearchHistory={onSearchHistory} dialog={dialog} />
     </Presence>
   );
 }
@@ -71,23 +65,19 @@ function PaletteBody({
   copy,
   onClose,
   onSearchHistory,
-  returnFocus,
+  dialog,
 }: {
   commands: readonly PaletteCommand[];
   copy: CommandPaletteCopy;
   onClose(): void;
   onSearchHistory?(query: string): void;
-  returnFocus: RefObject<HTMLElement | undefined>;
+  dialog: RefObject<HTMLDivElement | null>;
 }): React.JSX.Element {
   const [query, setQuery] = useState("");
   // The highlighted command by id, so a list refreshed underneath keeps it on the same command.
   const [activeId, setActiveId] = useState<string>();
   const listId = useId();
-  const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const highlightRef = useRef<HTMLDivElement>(null);
-  const placed = useRef(false);
-  const lastScrollTarget = useRef<{ id: string | undefined; query: string } | undefined>(undefined);
   const shown = useMemo(() => {
     const filtered = matchCommands(commands, query);
     const term = query.trim();
@@ -99,44 +89,14 @@ function PaletteBody({
   const active = Math.max(shown.findIndex((command) => command.id === activeId), 0);
   const setIndex = (at: number): void => setActiveId(shown[at]?.id);
 
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
-
   useLayoutEffect(() => {
-    const highlight = highlightRef.current;
-    const row = listRef.current?.querySelector<HTMLElement>(`[data-index="${active}"]`);
-    if (!highlight) return;
-    if (!row) {
-      highlight.style.opacity = "0";
-      lastScrollTarget.current = undefined;
-      return;
-    }
-    // The first placement and a jump after typing do not slide.
-    if (!placed.current) highlight.style.transition = "none";
-    highlight.style.transform = `translateY(${row.offsetTop}px)`;
-    highlight.style.height = `${row.offsetHeight}px`;
-    highlight.style.opacity = "1";
-    if (!placed.current) {
-      void highlight.offsetWidth;
-      highlight.style.transition = "";
-      placed.current = true;
-    }
-    const target = { id: shown[active]?.id, query };
-    if (lastScrollTarget.current?.id !== target.id || lastScrollTarget.current?.query !== query) {
-      row.scrollIntoView?.({ block: "nearest" });
-    }
-    lastScrollTarget.current = target;
-  }, [active, query, shown]);
+    listRef.current?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView?.({ block: "nearest" });
+  }, [active, query, shown[active]?.id]);
 
-  const close = (): void => {
-    onClose();
-    returnFocus.current?.focus();
-  };
   const runAt = (at: number): void => {
     const command = shown[at];
     if (!command) return;
-    close();
+    onClose();
     command.run();
   };
 
@@ -144,12 +104,11 @@ function PaletteBody({
     <div
       className="command-palette-backdrop"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) close();
+        if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="command-palette" role="dialog" aria-modal="true" aria-label={copy.title}>
+      <div ref={dialog} className="command-palette" role="dialog" aria-modal="true" aria-label={copy.title}>
         <input
-          ref={inputRef}
           className="command-palette__input"
           role="combobox"
           aria-expanded="true"
@@ -160,7 +119,6 @@ function PaletteBody({
           spellCheck={false}
           value={query}
           onChange={(event) => {
-            placed.current = false;
             setQuery(event.target.value);
             setActiveId(undefined);
           }}
@@ -172,18 +130,11 @@ function PaletteBody({
             } else if (event.key === "Enter") {
               event.preventDefault();
               runAt(active);
-            } else if (event.key === "Escape") {
-              event.preventDefault();
-              event.stopPropagation();
-              close();
-            } else if (event.key === "Tab") {
-              // Focus stays in the search box; the list is driven from it.
-              event.preventDefault();
             }
           }}
         />
         <div className="command-palette__list" role="listbox" id={listId} ref={listRef} aria-label={copy.title}>
-          {shown.length ? <div className="command-palette__highlight" ref={highlightRef} aria-hidden="true" /> : null}
+          {shown.length ? <div key={`highlight:${query}`} className="command-palette__highlight" style={{ transform: `translateY(${active * 100}%)` }} aria-hidden="true" /> : null}
           {shown.map((command, at) => (
             <div
               key={command.id}

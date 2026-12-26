@@ -29,6 +29,7 @@ export interface SynchronizedOutputGate {
 export function attachSynchronizedOutput(
   terminal: Terminal,
   onRelease?: () => void,
+  onHold?: () => void,
 ): SynchronizedOutputGate | undefined {
   const service = (terminal as Terminal & { _core?: { _renderService?: RenderService } })._core?._renderService;
   if (typeof service?._renderRows !== "function" || typeof service.setRenderer !== "function" || !service._renderer) return;
@@ -92,6 +93,7 @@ export function attachSynchronizedOutput(
 
   function holdDec2026(): void {
     if (disposed || deadline !== undefined) return;
+    onHold?.();
     deadline = setTimeout(() => {
       releaseDec2026(true);
     }, synchronizedOutputTimeoutMs);
@@ -119,6 +121,7 @@ export function attachSynchronizedOutput(
     get active() { return isHeld(); },
     holdReplay() {
       if (disposed) return () => undefined;
+      onHold?.();
       replayHolds += 1;
       ensureRendererHeld();
       let released = false;

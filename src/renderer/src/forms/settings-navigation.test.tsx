@@ -31,7 +31,7 @@ it("orders the supported pages under the plan's groups in both languages", () =>
   expect(within(nav()).getByRole("button", { name: "Bots" })).toBeInTheDocument();
 });
 
-it("redirects descriptive links and maps legacy bot sections into unified Bots subpages", () => {
+it("redirects descriptive links and maps legacy bot sections into unified Bots subpages", async () => {
   for (const id of [
     "agents",
     "agentLaunch",
@@ -83,7 +83,7 @@ it("redirects descriptive links and maps legacy bot sections into unified Bots s
   const onPageChange = vi.fn();
   const full = props({ renderCorePage: (page) => <p>core:{page}</p>, onPageChange });
   const view = render(<SettingsWindow {...full} initialPage="agentAccess" />);
-  expect(screen.getByText("core:agents")).toBeInTheDocument();
+  expect(await screen.findByText("core:agents")).toBeInTheDocument();
   expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Agent 环境与分发");
   view.rerender(<SettingsWindow {...full} initialPage="agentLaunch" />);
   // This window has no IPC bridge, so launching Agents is not offered.
@@ -131,12 +131,12 @@ it("navigates directly to Bots subpages from search Enter and re-navigates on op
   }
 
   // Repeated deep-link with same initialPage re-navigates when openRequest increments.
-  fireEvent.click(screen.getByRole("button", { name: /返回 Bots/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /返回 Bots/ }));
   expect(onPageChange).toHaveBeenLastCalledWith("bots");
   expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots");
   view.rerender(<SettingsWindow {...full} initialPage="bots:connectors" openRequest={2} />);
   expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/连接器");
-  fireEvent.click(screen.getByRole("button", { name: /返回 Bots/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /返回 Bots/ }));
   expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots");
   view.rerender(<SettingsWindow {...full} initialPage="bots:connectors" openRequest={3} />);
   expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/连接器");
@@ -163,7 +163,7 @@ it("hides the bottom Bots shortcut group and renders only the Enable Bots toggle
   expect(await within(nav()).findByRole("group", { name: "Bots" })).toBeInTheDocument();
   view.rerender(<SettingsWindow {...props({ botClient: client, renderCorePage, initialPage: "bots:runtime", value: { ...defaultDisplaySettings, botsEnabled: false } })} />);
   expect(within(nav()).queryByRole("group", { name: "Bots" })).toBeNull();
-  expect(screen.getByRole("switch", { name: "启用 Bots" })).not.toBeChecked();
+  expect(await screen.findByRole("switch", { name: "启用 Bots" })).not.toBeChecked();
   expect(screen.queryByText("core:runtime")).toBeNull();
   expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots");
 });

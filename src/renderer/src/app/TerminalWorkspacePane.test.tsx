@@ -1,23 +1,28 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Language, SessionRecord, TerminalSplitLayout } from "../../../shared/contracts";
 import { defaultDisplaySettings } from "../display-settings";
-import { splitLeaf } from "../terminal/split-layout";
+import * as layout from "../terminal/split-layout";
+import { SessionRuntimeContext, SessionRuntimeStore } from "./session-runtime";
 import { TerminalWorkspacePane, type TerminalWorkspacePaneProps } from "./TerminalWorkspacePane";
 import { appCopy } from "./workspace-helpers";
 
 vi.mock("./SessionTerminalView", () => ({
   SessionTerminalView: ({ sessionId }: { sessionId: string }) => <div data-testid={sessionId} />,
 }));
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 function fixture(language: Language, split: boolean): TerminalWorkspacePaneProps {
   const sessions: SessionRecord[] = (split ? ["main", "right", "lower"] : ["main"]).map((id) => ({
     id, hostId: "local", provider: "tmux", remoteSessionId: id, runtimeState: "idle", cwd: "/work/project",
   }));
-  const layout: TerminalSplitLayout = {
-    root: splitLeaf(splitLeaf({ type: "leaf", leafId: "main" }, "main", "right", "vertical"), "right", "lower", "horizontal"),
+  const frontLayout: TerminalSplitLayout = {
+    root: layout.splitLeaf(layout.splitLeaf({ type: "leaf", leafId: "main" }, "main", "right", "vertical"), "right", "lower", "horizontal"),
     activeLeafId: "right",
   };
   return {
@@ -25,7 +30,7 @@ function fixture(language: Language, split: boolean): TerminalWorkspacePaneProps
     sessionNames: new Map(sessions.map((s) => [s.id, "TrackA-长标题".repeat(6) + s.id])),
     hostsById: new Map(), paneTabs: { right: "main", lower: "main" }, mode: "terminal",
     activeTerminalSessionId: "main", frontTerminalSessionId: "main",
-    terminalLayouts: split ? { main: layout } : {}, frontLayout: split ? layout : undefined,
+    terminalLayouts: split ? { main: frontLayout } : {}, frontLayout: split ? frontLayout : undefined,
     setTerminalLayouts: vi.fn(), switching: new Set(), endedSessions: new Set(),
     connectionIds: {}, terminalErrors: {}, terminalNotes: {}, foundDirectories: {}, parkedTerminals: {},
     terminalsToRestore: { current: new Set() }, takeoverGuard: { takeover: () => undefined },
@@ -51,4 +56,51 @@ it("preserves full titles and addresses the lower-right pane independently of th
   fireEvent.click(within(pane).getByRole("button", { name: "关闭分格" }));
   expect(props.requestClosePane).toHaveBeenCalledExactlyOnceWith("lower");
   expect(props.splitTerminalPane).not.toHaveBeenCalled();
+});
+
+it("computes one layout per preview, isolates activity changes and commits only the final tree", () => {
+  const rects = vi.spyOn(layout, "paneRects");
+  const sessions: SessionRecord[] = ["a", "b"].map((id) => ({
+    id, remoteSessionId: id, hostId: "h", provider: "tmux", runtimeState: "idle",
+  }));
+  const frontLayout: TerminalSplitLayout = {
+    activeLeafId: "a", root: layout.splitLeaf({ type: "leaf", leafId: "a" }, "a", "b", "vertical"),
+  };
+  const setTerminalLayouts = vi.fn();
+  const props = {
+    mode: "terminal", activeTerminalSessionId: "a", frontTerminalSessionId: "a", frontLayout,
+    terminalLayouts: { a: frontLayout }, setTerminalLayouts, openedSessions: sessions,
+    sessionsById: new Map(sessions.map((session) => [session.id, session])),
+    sessionNames: new Map(), hostsById: new Map(), paneTabs: { a: "a", b: "a" },
+    endedSessions: new Set(), switching: new Set(), connectionIds: {}, terminalErrors: {}, terminalNotes: {}, foundDirectories: {},
+    displaySettings: { terminalInactivePaneDim: 0.1, terminalDividerThickness: 4 },
+    language: "en", copy: {}, takeoverGuard: { takeover: () => undefined },
+    parkedTerminals: {}, terminalsToRestore: { current: new Set() }, layoutDragging: { current: false },
+  } as unknown as TerminalWorkspacePaneProps;
+  const store = new SessionRuntimeStore();
+  const view = render(<SessionRuntimeContext.Provider value={store}><TerminalWorkspacePane {...props} /></SessionRuntimeContext.Provider>);
+  expect(rects).toHaveBeenCalledOnce();
+  act(() => store.setState("b", "working"));
+  expect(view.getByText("Working")).toBeTruthy();
+  expect(rects).toHaveBeenCalledOnce();
+
+  let draw: FrameRequestCallback | undefined;
+  vi.stubGlobal("PointerEvent", MouseEvent);
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { draw = callback; return 1; });
+  const divider = view.getByRole("separator");
+  Object.assign(divider, { setPointerCapture: vi.fn(), hasPointerCapture: () => false });
+  divider.parentElement!.getBoundingClientRect = () => new DOMRect(0, 0, 1000, 500);
+  fireEvent.pointerDown(divider, { button: 0 });
+  for (const x of [550, 650, 720]) fireEvent.pointerMove(divider, { clientX: x });
+  act(() => draw?.(0));
+  expect(rects).toHaveBeenCalledTimes(2);
+  expect(view.container.querySelector<HTMLElement>(".terminal-workspace--pane")!.style.width).toContain("72%");
+  expect(setTerminalLayouts).not.toHaveBeenCalled();
+  fireEvent.pointerUp(divider);
+  expect(setTerminalLayouts).toHaveBeenCalledOnce();
+  const commit = setTerminalLayouts.mock.calls[0][0];
+  expect(commit(props.terminalLayouts).a.root.ratio).toBe(0.72);
+  // A pane added elsewhere while dragging must survive the stale pointer-up.
+  const changed = { a: { ...frontLayout, root: layout.splitLeaf(frontLayout.root, "a", "c", "horizontal") } };
+  expect(commit(changed)).toBe(changed);
 });

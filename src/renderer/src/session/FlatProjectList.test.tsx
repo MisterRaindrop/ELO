@@ -2,11 +2,13 @@
 
 import "@testing-library/jest-dom/vitest";
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostSnapshot, SessionRecord } from "../../../shared/contracts";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorktreeEntry } from "../../../shared/worktrees";
+import { SessionRuntimeContext, SessionRuntimeStore } from "../app/session-runtime";
 import { FlatProjectList } from "./FlatProjectList";
 import { buildFlatProjectGroups, type FlatProjectGroup } from "./flat-project-groups";
 import { deriveFolders } from "./folders";
@@ -75,6 +77,115 @@ function props() {
 }
 
 const row = (title: string) => screen.getByText(title).closest("button")!;
+
+function runtimeGroups(count: number): FlatProjectGroup[] {
+  const project = groups().find((group) => group.items.some((item) => item.id === "run"))!;
+  const template = project.items.find((item) => item.id === "run")!;
+  const items = Array.from({ length: count }, (_, i) => {
+    const id = `quiet-${i}`;
+    const session: SessionRecord = { ...working, id, runtimeState: "completed" };
+    return { ...template, id, session, title: id, status: "idle" as const };
+  });
+  return [
+    { ...project, key: "quiet", repo: "Quiet", items, active: false },
+    { ...project, items: project.items.filter((item) => !item.session) },
+  ];
+}
+
+describe("FlatProjectList runtime subscriptions", () => {
+  it("checks a single folded session and repartitions only when the first or last contributor changes", () => {
+    const store = new SessionRuntimeStore();
+    const get = vi.spyOn(store, "get");
+    const collapsed = vi.fn(() => true);
+    render(<SessionRuntimeContext.Provider value={store}>
+      <FlatProjectList {...props()} groups={runtimeGroups(1000)} isGroupCollapsed={collapsed} />
+    </SessionRuntimeContext.Provider>);
+    expect(get).toHaveBeenCalledTimes(1000);
+    expect(screen.queryByText("Quiet")).toBeNull();
+    get.mockClear();
+    act(() => store.setState("quiet-999", "working"));
+    expect(new Set(get.mock.calls.map(([id]) => id))).toEqual(new Set(["quiet-999"]));
+    expect(screen.getByText("Quiet")).toBeInTheDocument();
+    collapsed.mockClear();
+    act(() => store.setUnread("quiet-998", true));
+    act(() => store.setState("quiet-999", "completed"));
+    expect(collapsed).not.toHaveBeenCalled();
+    expect(screen.getByText("Quiet")).toBeInTheDocument();
+    act(() => store.setUnread("quiet-998", false));
+    expect(screen.queryByText("Quiet")).toBeNull();
+  });
+
+  it("subscribes only terminal dots and leaves the selected project visible", () => {
+    const store = new SessionRuntimeStore();
+    const subscribe = vi.spyOn(store, "subscribeRow");
+    render(<SessionRuntimeContext.Provider value={store}>
+      <FlatProjectList {...props()} groups={runtimeGroups(1)} selectedSessionId="quiet-0" />
+    </SessionRuntimeContext.Provider>);
+    expect(subscribe.mock.calls.map(([id]) => id)).toEqual(["quiet-0"]);
+    expect(within(row("Check plan")).getByLabelText("Waiting")).toBeInTheDocument();
+    expect(row("review")).toBeInTheDocument();
+    act(() => store.setState("quiet-0", "working"));
+    expect(within(row("quiet-0")).getByLabelText("Working")).toBeInTheDocument();
+    act(() => store.remove("quiet-0"));
+    expect(within(row("quiet-0")).queryByRole("img")).toBeNull();
+  });
+
+  it("keeps the idle label and accessible description in sync with the live dot", () => {
+    const store = new SessionRuntimeStore();
+    render(<SessionRuntimeContext.Provider value={store}>
+      <FlatProjectList {...props()} groups={runtimeGroups(1)} selectedSessionId="quiet-0"
+        sessionState={(session) => session.runtimeState} />
+    </SessionRuntimeContext.Provider>);
+    const button = row("quiet-0");
+    expect(button).toHaveAttribute("aria-description", "completed");
+    act(() => store.setState("quiet-0", "working"));
+    expect(button).not.toHaveAttribute("aria-description");
+    expect(within(button).queryByText("completed")).toBeNull();
+    expect(within(button).getByLabelText("Working")).toBeInTheDocument();
+    act(() => store.setState("quiet-0", "idle"));
+    expect(button).toHaveAttribute("aria-description", "idle");
+    expect(button).toHaveAttribute("title", "quiet-0\nidle");
+    expect(within(button).queryByLabelText("Working")).toBeNull();
+  });
+
+  it.each(["project", "folder"] as const)("reveals live overflow rows in a %s without repartitioning other projects", (placement) => {
+    const store = new SessionRuntimeStore();
+    const collapsed = vi.fn(() => false);
+    const [quiet, busy] = runtimeGroups(8);
+    const filed = placement === "folder";
+    render(<SessionRuntimeContext.Provider value={store}>
+      <FlatProjectList {...props()} groups={filed ? [busy] : [quiet, busy]}
+        folders={filed ? [{ key: "folder", name: "Filed", groups: [quiet], items: [] }] : []}
+        selectedSessionId="quiet-0" isGroupCollapsed={collapsed} />
+    </SessionRuntimeContext.Provider>);
+    expect(screen.getByText("▸ Show 3 more")).toBeInTheDocument();
+    collapsed.mockClear();
+    act(() => store.setState("quiet-7", "working"));
+    expect(within(row("quiet-7")).getByLabelText("Working")).toBeInTheDocument();
+    act(() => store.setUnread("quiet-6", true));
+    expect(within(row("quiet-6")).getByLabelText("Unread")).toBeInTheDocument();
+    expect(screen.getByText("▸ Show 1 more")).toBeInTheDocument();
+    act(() => store.setState("quiet-7", "idle"));
+    act(() => store.setUnread("quiet-6", false));
+    expect(screen.queryByText("quiet-7")).toBeNull();
+    expect(screen.queryByText("quiet-6")).toBeNull();
+    expect(screen.getByText("▸ Show 3 more")).toBeInTheDocument();
+    expect(collapsed).not.toHaveBeenCalled();
+  });
+
+  it("catches a transition between rendering and attaching the subscription", () => {
+    const store = new SessionRuntimeStore();
+    function StartWork() {
+      useLayoutEffect(() => store.setState("quiet-0", "working"), []);
+      return null;
+    }
+    render(<SessionRuntimeContext.Provider value={store}>
+      <FlatProjectList {...props()} groups={runtimeGroups(2)} />
+      <StartWork />
+    </SessionRuntimeContext.Provider>);
+    expect(within(row("quiet-0")).getByLabelText("Working")).toBeInTheDocument();
+  });
+});
 
 describe("FlatProjectList", () => {
   it("disambiguates identical repos, flattens nested worktrees and renders only the appropriate status dot", () => {

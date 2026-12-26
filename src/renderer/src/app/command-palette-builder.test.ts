@@ -47,6 +47,7 @@ function createBaseInput(overrides: Partial<BuildPaletteCommandsInput> = {}): Bu
     language: "en",
     copy: appCopy.en,
     displayHosts,
+    sessionNamesById: new Map([["sess-1", "dev"]]),
     dailyChats: [{ id: "dc-1", title: "Daily Planning" }],
     structuredChats: [structuredChat],
     botsEnabled: true,
@@ -101,6 +102,22 @@ function createBaseInput(overrides: Partial<BuildPaletteCommandsInput> = {}): Bu
 }
 
 describe("buildPaletteCommands", () => {
+  it.each([100, 500, 1000, 5000])("reads the shared name index once per session (%i)", (count) => {
+    const input = createBaseInput();
+    const host = input.displayHosts[0]!;
+    const names = new Map<string, string>();
+    host.sessions = Array.from({ length: count }, (_, id) => {
+      names.set(String(id), `dev · ${id}`);
+      return { ...host.sessions[0]!, id: String(id), remoteSessionId: String(id) };
+    });
+    const lookup = vi.spyOn(names, "get");
+    const scan = vi.spyOn(host.sessions, "some");
+    const commands = buildPaletteCommands({ ...input, sessionNamesById: names });
+    expect(lookup).toHaveBeenCalledTimes(count);
+    expect(scan).not.toHaveBeenCalled();
+    expect(commands.find((cmd) => cmd.id === `session:${count - 1}`)?.label).toBe(`dev · ${count - 1}`);
+  });
+
   it("returns an empty list when the palette is closed", () => {
     expect(buildPaletteCommands(createBaseInput({ paletteOpen: false }))).toEqual([]);
   });

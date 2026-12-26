@@ -205,6 +205,62 @@ describe("createMessageChannelBridge", () => {
     bridge.dispose();
   });
 
+  it("keeps IPC live when port startup fails, without leaking a partial listener", () => {
+    const fake = createFakeIpc();
+    const bridge = createMessageChannelBridge(fake.ipc);
+    const received = vi.fn();
+    bridge.subscribe(ipcChannels.terminalData, received);
+    const failed = createFakePort();
+    failed.start.mockImplementation(() => { throw new Error("already closed"); });
+    bridge.attachPort(failed, true);
+    expect(failed.close).toHaveBeenCalledOnce();
+    failed.emit("message", { data: { channel: ipcChannels.terminalData, payload: "stale" } });
+    fake.emit(ipcChannels.terminalData, "current");
+    expect(received).toHaveBeenCalledExactlyOnceWith("current");
+    bridge.send(ipcChannels.terminalWrite, "input");
+    expect(fake.send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalWrite, "input");
+    expect(failed.postMessage).not.toHaveBeenCalled();
+    bridge.dispose();
+  });
+
+  it("ignores repeated handoffs and stops an obsolete batch when the consumer replaces the port", () => {
+    const fake = createFakeIpc();
+    const bridge = createMessageChannelBridge(fake.ipc);
+    const first = createFakePort(), next = createFakePort();
+    const seen: number[] = [];
+    bridge.subscribe<number>(ipcChannels.terminalData, value => {
+      seen.push(value);
+      if (value === 1) bridge.attachPort(next);
+    });
+    bridge.attachPort(first);
+    bridge.attachPort(first);
+    expect(first.start).toHaveBeenCalledOnce();
+    const frame = (payload: number) => ({ channel: ipcChannels.terminalData, payload });
+    first.emit("message", { data: [frame(1), frame(2)] });
+    next.emit("message", { data: frame(2) });
+    fake.emit(ipcChannels.terminalData, 3);
+    expect(seen).toEqual([1, 2, 3]);
+    bridge.dispose();
+  });
+
+  it("finishes an already received batch over IPC when the first ACK loses the port", () => {
+    const fake = createFakeIpc();
+    const bridge = createMessageChannelBridge(fake.ipc);
+    const port = createFakePort();
+    port.postMessage.mockImplementationOnce(() => { throw new Error("closed"); });
+    bridge.attachPort(port, true);
+    bridge.subscribe<number>(ipcChannels.terminalData, chars => {
+      bridge.send(ipcChannels.terminalAck, { chars, epoch: 7 });
+    });
+    port.emit("message", { data: [1, 2].map(payload => ({ channel: ipcChannels.terminalData, payload })) });
+    expect(port.postMessage).toHaveBeenCalledOnce();
+    expect(fake.send.mock.calls).toEqual([
+      [ipcChannels.terminalAck, { chars: 1, epoch: 7 }],
+      [ipcChannels.terminalAck, { chars: 2, epoch: 7 }],
+    ]);
+    bridge.dispose();
+  });
+
   it("does not retain send capability when a port is replaced by an older handoff", () => {
     const fake = createFakeIpc();
     const bridge = createMessageChannelBridge(fake.ipc);

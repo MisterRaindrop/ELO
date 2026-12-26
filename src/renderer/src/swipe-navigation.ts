@@ -30,19 +30,18 @@ export class SwipeNavigator {
   private dx = 0;
   private dy = 0;
   private lastAt = -Infinity;
+  private originBlocked?: (direction: SwipeDirection) => boolean;
+  private checkedDirection?: SwipeDirection;
 
   /**
    * One wheel event. `blocked` says whether the place it happened can itself take the sideways
-   * scroll (asked only for the first event of a gesture, in the direction of that event).
+   * scroll. Keep the starting target until the accumulated delta identifies the direction.
    */
   wheel(deltaX: number, deltaY: number, now: number, blocked: (direction: SwipeDirection) => boolean): SwipeStep {
     if (now - this.lastAt > swipeNavigationGestureEndMs) this.reset();
     this.lastAt = now;
     if (this.state === "done" || this.state === "ignored") return { kind: "none" };
-    if (this.state === "open" && this.dx === 0 && this.dy === 0 && deltaX !== 0 && blocked(deltaX < 0 ? "back" : "forward")) {
-      this.state = "ignored";
-      return { kind: "none" };
-    }
+    this.originBlocked ??= blocked;
     this.dx += deltaX;
     this.dy += deltaY;
     if (this.state === "open") {
@@ -55,6 +54,13 @@ export class SwipeNavigator {
       this.state = "tracking";
     }
     const direction: SwipeDirection = this.dx < 0 ? "back" : "forward";
+    if (direction !== this.checkedDirection && Math.abs(this.dx) >= decideAfterPx) {
+      this.checkedDirection = direction;
+      if (this.originBlocked(direction)) {
+        this.state = "ignored";
+        return { kind: "none" };
+      }
+    }
     const progress = Math.min(1, Math.abs(this.dx) / swipeNavigationThresholdPx);
     if (progress < 1) return { kind: "progress", direction, progress };
     this.state = "done";
@@ -70,6 +76,8 @@ export class SwipeNavigator {
     this.state = "open";
     this.dx = 0;
     this.dy = 0;
+    this.originBlocked = undefined;
+    this.checkedDirection = undefined;
   }
 }
 
@@ -79,7 +87,7 @@ export class SwipeNavigator {
  */
 export function swipeBlockedAt(target: EventTarget | null, direction: SwipeDirection): boolean {
   for (let element = target instanceof Element ? target : null; element; element = element.parentElement) {
-    if (element.matches("[data-swipe-id], [data-no-swipe-navigation]")) return true;
+    if (element.matches("[data-swipe-id], [data-sidebar-swipe], [data-no-swipe-navigation], .monaco-editor")) return true;
     if (element.scrollWidth <= element.clientWidth + 1) continue;
     const overflow = getComputedStyle(element).overflowX;
     if (overflow !== "auto" && overflow !== "scroll") continue;

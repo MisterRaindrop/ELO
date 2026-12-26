@@ -31,7 +31,9 @@ import {
   type WorkbenchItemRecord,
   type WorkbenchReviewComment,
 } from "../../../shared/contracts";
-import { DocumentViewer, type WorkbenchDocumentState } from "./DocumentViewer";
+import { useFocusScope } from "../focus-scope";
+import { lazyPage, PageBoundary } from "../app/PageBoundary";
+import type { WorkbenchDocumentState } from "./DocumentViewer";
 import { GitGraphViewer } from "./GitGraphViewer";
 import { GitSidebar, type GitSidebarState } from "./GitSidebar";
 import { RemoteExplorer, type RemoteExplorerState } from "./RemoteExplorer";
@@ -48,6 +50,8 @@ import {
 } from "./workbench-state";
 import { InlineTextEdit } from "../InlineTextEdit";
 import "./WorkbenchShell.css";
+
+const DocumentViewer = lazyPage(() => import("./DocumentViewer").then((m) => ({ default: m.DocumentViewer })));
 
 interface WorkbenchShellProps {
   state?: HostWorkbenchState;
@@ -199,6 +203,19 @@ export function WorkbenchShell({
   const t = labels[language];
   const [draggedItemId, setDraggedItemId] = useState<string>();
   const [menu, setMenu] = useState<MenuState>();
+  const menuRef = useRef<HTMLDivElement>(null);
+  useFocusScope(menuRef, {
+    kind: "menu", enabled: Boolean(menu), initialFocus: "first",
+    focusKey: menu?.entryId, onEscape: () => setMenu(undefined),
+  });
+  useEffect(() => {
+    if (!menu) return;
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !menuRef.current?.contains(event.target)) setMenu(undefined);
+    };
+    document.addEventListener("pointerdown", outside, true);
+    return () => document.removeEventListener("pointerdown", outside, true);
+  }, [menu]);
   // The tab stack whose name is being edited in its tab.
   const [renamingStackId, setRenamingStackId] = useState<string>();
   const [sidebarWidth, setSidebarWidth] = useState(state?.toolSidebar.width ?? 300);
@@ -737,6 +754,9 @@ export function WorkbenchShell({
                           }
                           setDraggedItemId(undefined);
                         }}
+                        onMouseDown={(event) => {
+                          if (event.button === 2 || (event.button === 0 && event.ctrlKey)) event.preventDefault();
+                        }}
                         onContextMenu={(event) => {
                           event.preventDefault();
                           event.stopPropagation();
@@ -852,26 +872,28 @@ export function WorkbenchShell({
                       onSelectBranch={onSelectGitBranch}
                     />
                   ) : activeItem.kind !== "terminal" ? (
-                    <DocumentViewer
-                      item={activeItem}
-                      state={documents[activeItem.id]}
-                      language={language}
-                      onRefresh={() => onRefreshDocument(activeItem)}
-                      reviewComments={(state.reviewComments ?? []).filter((comment) => (
-                        comment.repositoryPath === activeItem.repositoryPath
-                        && comment.path === activeItem.path
-                        && (comment.revision ?? "") === (activeItem.revision ?? "")
-                      ))}
-                      onAddReviewComment={activeItem.repositoryPath && activeItem.path
-                        ? (value) => addReviewComment({
-                            repositoryPath: activeItem.repositoryPath!,
-                            path: activeItem.path!,
-                            ...(activeItem.revision ? { revision: activeItem.revision } : {}),
-                          }, value)
-                        : undefined}
-                      onDeleteReviewComment={deleteReviewComment}
-                      onToggleReviewComment={toggleReviewComment}
-                    />
+                    <PageBoundary key={activeItem.id} language={language} label={activeItem.title}>
+                      <DocumentViewer
+                        item={activeItem}
+                        state={documents[activeItem.id]}
+                        language={language}
+                        onRefresh={() => onRefreshDocument(activeItem)}
+                        reviewComments={(state.reviewComments ?? []).filter((comment) => (
+                          comment.repositoryPath === activeItem.repositoryPath
+                          && comment.path === activeItem.path
+                          && (comment.revision ?? "") === (activeItem.revision ?? "")
+                        ))}
+                        onAddReviewComment={activeItem.repositoryPath && activeItem.path
+                          ? (value) => addReviewComment({
+                              repositoryPath: activeItem.repositoryPath!,
+                              path: activeItem.path!,
+                              ...(activeItem.revision ? { revision: activeItem.revision } : {}),
+                            }, value)
+                          : undefined}
+                        onDeleteReviewComment={deleteReviewComment}
+                        onToggleReviewComment={toggleReviewComment}
+                      />
+                    </PageBoundary>
                   ) : null}
                 </div>
               </section>
@@ -891,6 +913,8 @@ export function WorkbenchShell({
 
       {menu ? (
         <div
+          ref={menuRef}
+          tabIndex={-1}
           className="workbench-menu"
           role="menu"
           style={{ left: menu.x, top: menu.y }}
@@ -912,11 +936,12 @@ export function WorkbenchShell({
                       const item = state.items.find((candidate) => candidate.id === itemId);
                       return item ? (
                         <div className="workbench-menu__member" key={itemId}>
-                          <button type="button" onClick={() => activateStackItem(pane.id, stack.id, itemId)}>
+                          <button role="menuitem" type="button" onClick={() => activateStackItem(pane.id, stack.id, itemId)}>
                             <span><ItemIcon item={item} /> {item.title}</span>
                             {stack.activeItemId === itemId ? <b><CheckSymbol /></b> : null}
                           </button>
                           <button
+                            role="menuitem"
                             className="workbench-menu__member-close"
                             type="button"
                             title={`${t.close} ${item.title}`}
@@ -932,17 +957,18 @@ export function WorkbenchShell({
                       ) : null;
                     })}
                     <hr />
-                    <button type="button" onClick={() => unstack(pane.id, entry.id)}>{t.unstack}</button>
+                    <button role="menuitem" type="button" onClick={() => unstack(pane.id, entry.id)}>{t.unstack}</button>
                   </div>
                 ) : null}
-                <button type="button" onClick={() => closeEntries(pane.id, [entry.id])}>{t.close}</button>
+                <button role="menuitem" type="button" onClick={() => closeEntries(pane.id, [entry.id])}>{t.close}</button>
                 <button
+                  role="menuitem"
                   type="button"
                   onClick={() => closeEntries(pane.id, pane.entries.slice(pane.entries.indexOf(entry) + 1).map((candidate) => candidate.id))}
                 >
                   {t.closeRight}
                 </button>
-                <button type="button" onClick={() => closeEntries(pane.id, pane.entries.map((candidate) => candidate.id))}>{t.closeAll}</button>
+                <button role="menuitem" type="button" onClick={() => closeEntries(pane.id, pane.entries.map((candidate) => candidate.id))}>{t.closeAll}</button>
               </>
             );
           })()}

@@ -4,8 +4,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { terminalAgent } from "../../../shared/agent-catalog";
 import type { Language } from "../../../shared/contracts";
-import type { ChatStatus, StructuredChatPatch, StructuredChatSummary } from "../../../shared/structured-chat";
-import { closeStructuredChat, listStructuredChats, StructuredChatFeed, subscribeStructuredChat, type StructuredChatBridge } from "./structured-chat-feed";
+import type { ChatSnapshot, ChatStatus, QueuedChatMessage, StructuredChatPatch, StructuredChatSummary } from "../../../shared/structured-chat";
+import { closeStructuredChat, listStructuredChats, readStructuredChatQueue, StructuredChatFeed, subscribeStructuredChat, type StructuredChatBridge } from "./structured-chat-feed";
 import { forgetChatDraft, structuredDraftKey } from "./chat-draft";
 
 function bridgeOrUndefined(): StructuredChatBridge | undefined {
@@ -148,12 +148,11 @@ export function useStructuredChats(bridge: StructuredChatBridge | undefined = br
   return { chats, refresh, add, end, remove };
 }
 
-/**
- * One feed per chat open as a tab, so its rows and draft are there at once when it is shown again.
- * A feed is let go when its tab closes; the Agent keeps running.
- */
+/** Keep feeds for mounted tabs and outstanding startup confirmations. Agents run independently. */
 export class StructuredChatFeeds {
   private readonly feeds = new Map<string, StructuredChatFeed>();
+  private mounted = new Set<string>();
+  private readonly pendingStarts = new Map<string, () => void>();
 
   constructor(private readonly bridge?: StructuredChatBridge) {}
 
@@ -166,19 +165,47 @@ export class StructuredChatFeeds {
     return feed;
   }
 
-  /** Lets go of the feeds of chats no longer open. */
+  queuedMessages(chatId: string): readonly QueuedChatMessage[] | Promise<readonly QueuedChatMessage[]> {
+    return this.feeds.get(chatId)?.getSyncedQueue() ?? readStructuredChatQueue(chatId, this.bridge);
+  }
+
+  /** A deferred handoff must outlive tab eviction, but only until it settles or times out. */
+  watchStartup(chat: StructuredChatSummary, settled: (snapshot: ChatSnapshot) => void): void {
+    const { id } = chat;
+    this.pendingStarts.get(id)?.();
+    const feed = this.feed(chat);
+    let unsubscribe: (() => void) | undefined;
+    const cancel = (): void => {
+      clearTimeout(timer);
+      unsubscribe?.();
+      this.pendingStarts.delete(id);
+      this.releaseIfUnused(id);
+    };
+    const timer = setTimeout(cancel, 30_000);
+    this.pendingStarts.set(id, cancel);
+    unsubscribe = feed.subscribe((snapshot) => {
+      if (snapshot.status === "starting" || this.pendingStarts.get(id) !== cancel) return;
+      cancel();
+      settled(snapshot);
+    });
+    // subscribe delivers the cached state synchronously.
+    if (this.pendingStarts.get(id) !== cancel) unsubscribe();
+  }
+
+  private releaseIfUnused(id: string): void {
+    if (this.mounted.has(id) || this.pendingStarts.has(id)) return;
+    this.feeds.get(id)?.dispose();
+    this.feeds.delete(id);
+  }
+
   keep(open: Iterable<string>): void {
-    const kept = new Set(open);
-    for (const [id, feed] of this.feeds) {
-      if (kept.has(id)) continue;
-      feed.dispose();
-      this.feeds.delete(id);
-    }
+    this.mounted = new Set(open);
+    for (const id of this.feeds.keys()) this.releaseIfUnused(id);
   }
 
   dispose(): void {
-    for (const feed of this.feeds.values()) feed.dispose();
-    this.feeds.clear();
+    for (const cancel of this.pendingStarts.values()) cancel();
+    this.keep([]);
   }
 }
 

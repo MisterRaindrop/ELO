@@ -5,13 +5,17 @@ export interface ReviewDiffLine {
   newLine?: number;
   noNewline?: boolean;
 }
-export function parseReviewDiff(source: string): ReviewDiffLine[] {
+export function parseReviewDiff(source: string, limit = Infinity): ReviewDiffLine[] {
   let oldLine = 0;
   let newLine = 0;
   let oldRemaining = 0;
   let newRemaining = 0;
   const rows: ReviewDiffLine[] = [];
-  for (const text of source.split("\n")) {
+  // Stop at the preview boundary without allocating strings for the rest of a large patch.
+  for (let start = 0; start < source.length && rows.length < limit;) {
+    const end = source.indexOf("\n", start);
+    const text = source.slice(start, end === -1 ? source.length : end);
+    start = end === -1 ? source.length : end + 1;
     const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u.exec(text);
     if (hunk) {
       oldLine = Number(hunk[1]); newLine = Number(hunk[3]);

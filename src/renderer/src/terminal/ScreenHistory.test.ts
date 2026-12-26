@@ -23,6 +23,23 @@ describe("ScreenHistory", () => {
     expect(history.text).toBe("fixed header line here\nfixed body line here\ncomplete");
   });
 
+  it("keeps repeated separators stable on a hot redraw and follows an explicit page turn", () => {
+    const history = new ScreenHistory();
+    const rows = Array<string>(60).fill("----------------");
+    rows[59] = "progress 0";
+    history.recordTrimmed(rows);
+    for (let frame = 1; frame <= 60; frame++) {
+      rows[59] = `progress ${frame}`;
+      history.recordTrimmed(rows);
+    }
+    expect(history.lineCount).toBe(60);
+    expect(history.text.split("\n").at(-1)).toBe("progress 60");
+    history.expectMovement("down");
+    history.record([...rows.slice(9), ...Array.from({ length: 9 }, (_, i) => `next page ${i}`)]);
+    expect(history.currentPageStart).toBe(9);
+    expect(history.selectedText(59, 0, 60, 11)).toBe("progress 60\nnext page 0");
+  });
+
   it("marks discontinuities instead of fabricating missing content", () => {
     const history = new ScreenHistory();
     history.record(["first old line here", "second old line here"]);

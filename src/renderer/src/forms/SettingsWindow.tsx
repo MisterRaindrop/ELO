@@ -1,26 +1,16 @@
-import { Component, useEffect, useLayoutEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ipcChannels, type HostSnapshot, type Language } from "../../../shared/contracts";
 import { isLocalHost } from "../../../shared/session-keeper";
 import type { PluginSummary } from "../../../shared/plugins/plugin-ipc";
 import type { RateLimitsSnapshot } from "../../../shared/rate-limits";
 import { ipcBotClient, type BotClient } from "../bot/bot-client";
 import type { DisplaySettings } from "../display-settings";
-import { PluginsSettingsPage, VOICE_ASSISTANT_PLUGIN_KEY } from "../plugins/PluginsSettingsPage";
-import { AutomationSettingsPage } from "./AutomationSettingsPage";
-import { ChatSettingsPage } from "../chat/ChatSettingsPage";
-import { AppearancePage, NotificationsPage, SidebarPage, TerminalPage } from "./DisplaySettingsPages";
-import { CodeEditorSettingsPage } from "./CodeEditorSettingsPage";
-import { PhoneSettingsPage, type MobilePairingProjectOption } from "./PhoneSettingsPage";
-import { KnowledgePage, ShortcutsPage } from "./SettingsExtraPages";
-import { SshHostsPage, type HostView, type SshHostsData } from "./SshHostsPage";
-import { SessionSearchSettingsPage } from "./SessionSearchSettingsPage";
-import { StatsSettingsPage } from "./StatsSettingsPage";
-import { GitSettingsPage } from "./GitSettingsPage";
+import { VOICE_ASSISTANT_PLUGIN_KEY } from "../plugins/builtin-keys";
+import { lazyPage, PageBoundary } from "../app/PageBoundary";
+import { useFocusScope } from "../focus-scope";
+import type { MobilePairingProjectOption } from "./PhoneSettingsPage";
+import type { HostView, SshHostsData } from "./SshHostsPage";
 import { terminalAgentLabel, type TerminalAgentId, type TerminalAgentSpec } from "../../../shared/agent-catalog";
-import { AgentLaunchSettingsPage } from "./AgentLaunchSettingsPage";
-import { ProfileSettingsPage } from "./ProfileSettingsPage";
-import { ProviderAccountsSettingsPage } from "./ProviderAccountsSettingsPage";
-import { WorktreeCleanupSettingsPage } from "../cleanup/WorktreeCleanupSettingsPage";
 import {
   botsSubpageIds,
   botsSubpageInfo,
@@ -37,61 +27,67 @@ import {
   type StaticSettingsPage,
   type SettingsSearchHit,
 } from "./settings-catalog";
-import { FloatingWorkspaceSettingsPage } from "../floating-workspace/FloatingWorkspaceSettingsPage";
 import { botSettingsPageId } from "../bot/settings/bot-settings-navigation";
-import { BotsSettingsPage } from "../bot/settings/BotsSettingsPage";
 import { useSettingsBots } from "./use-settings-bots";
 import { SettingsIcon } from "./settings-icons";
 import { RuntimeProfileBadge } from "./RuntimeProfileBadge";
-import { SandboxSettingsSection } from "./SandboxSettingsSection";
-import { CustomAgentsSection } from "./CustomAgentsSection";
-import { DiagnosticsSection } from "./DiagnosticsSection";
-import { OutsideAgentsOAuthSection } from "./OutsideAgentsOAuthSection";
 import "./dialogs.css";
 import "./settings-page.css";
 
 type Invoke = <T>(channel: string, payload?: unknown) => Promise<T>;
 const bridgeInvoke: Invoke = async (channel, payload) => window.moshi.invoke(channel, payload);
 
-class SettingsPageErrorBoundary extends Component<
-  { language: Language; onReset?: () => void; children: ReactNode },
-  { error: Error | null }
-> {
-  state: { error: Error | null } = { error: null };
+const AppearancePage = lazyPage(() => import("./AppearancePage").then((m) => ({ default: m.AppearancePage })));
+const SidebarPage = lazyPage(() => import("./SidebarPage").then((m) => ({ default: m.SidebarPage })));
+const TerminalPage = lazyPage(() => import("./TerminalPage").then((m) => ({ default: m.TerminalPage })));
+const NotificationsPage = lazyPage(() => import("./NotificationsPage").then((m) => ({ default: m.NotificationsPage })));
+const ProfileSettingsPage = lazyPage(() => import("./ProfileSettingsPage").then((m) => ({ default: m.ProfileSettingsPage })));
+const ChatSettingsPage = lazyPage(() => import("../chat/ChatSettingsPage").then((m) => ({ default: m.ChatSettingsPage })));
+const ShortcutsPage = lazyPage(() => import("./ShortcutsPage").then((m) => ({ default: m.ShortcutsPage })));
+const PluginsSettingsPage = lazyPage(() => import("../plugins/PluginsSettingsPage").then((m) => ({ default: m.PluginsSettingsPage })));
+const KnowledgePage = lazyPage(() => import("./KnowledgePage").then((m) => ({ default: m.KnowledgePage })));
+const AgentLaunchSettingsPage = lazyPage(() => import("./AgentLaunchSettingsPage").then((m) => ({ default: m.AgentLaunchSettingsPage })));
+const CodeEditorSettingsPage = lazyPage(() => import("./CodeEditorSettingsPage").then((m) => ({ default: m.CodeEditorSettingsPage })));
+const AutomationSettingsPage = lazyPage(() => import("./AutomationSettingsPage").then((m) => ({ default: m.AutomationSettingsPage })));
+const SshHostsPage = lazyPage(() => import("./SshHostsPage").then((m) => ({ default: m.SshHostsPage })));
+const PhoneSettingsPage = lazyPage(() => import("./PhoneSettingsPage").then((m) => ({ default: m.PhoneSettingsPage })));
+const BotsSettingsPage = lazyPage(() => import("../bot/settings/BotsSettingsPage").then((m) => ({ default: m.BotsSettingsPage })));
+const ProviderAccountsSettingsPage = lazyPage(() => import("./ProviderAccountsSettingsPage").then((m) => ({ default: m.ProviderAccountsSettingsPage })));
+const FloatingWorkspaceSettingsPage = lazyPage(() => import("../floating-workspace/FloatingWorkspaceSettingsPage").then((m) => ({ default: m.FloatingWorkspaceSettingsPage })));
+const SessionSearchSettingsPage = lazyPage(() => import("./SessionSearchSettingsPage").then((m) => ({ default: m.SessionSearchSettingsPage })));
+const StatsSettingsPage = lazyPage(() => import("./StatsSettingsPage").then((m) => ({ default: m.StatsSettingsPage })));
+const GitSettingsPage = lazyPage(() => import("./GitSettingsPage").then((m) => ({ default: m.GitSettingsPage })));
+const WorktreeCleanupSettingsPage = lazyPage(() => import("../cleanup/WorktreeCleanupSettingsPage").then((m) => ({ default: m.WorktreeCleanupSettingsPage })));
+const OutsideAgentsOAuthSection = lazyPage(() => import("./OutsideAgentsOAuthSection").then((m) => ({ default: m.OutsideAgentsOAuthSection })));
+const DiagnosticsSection = lazyPage(() => import("./DiagnosticsSection").then((m) => ({ default: m.DiagnosticsSection })));
+const SandboxSettingsSection = lazyPage(() => import("./SandboxSettingsSection").then((m) => ({ default: m.SandboxSettingsSection })));
+const CustomAgentsSection = lazyPage(() => import("./CustomAgentsSection").then((m) => ({ default: m.CustomAgentsSection })));
 
-  static getDerivedStateFromError(error: Error): { error: Error } {
-    return { error };
-  }
-
-  componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error("[SettingsWindow] Page render failed:", error, info.componentStack);
-  }
-
-  render(): ReactNode {
-    if (this.state.error) {
-      const en = this.props.language === "en";
-      return (
-        <div className="settings-page-error" role="alert" style={{ padding: "20px", display: "grid", gap: "10px" }}>
-          <strong>{en ? "Failed to render this settings page" : "此设置页面加载失败"}</strong>
-          <small style={{ opacity: 0.72 }}>{this.state.error.message}</small>
-          <div>
-            <button
-              type="button"
-              className="secondary-btn"
-              onClick={() => {
-                this.setState({ error: null });
-                this.props.onReset?.();
-              }}
-            >
-              {en ? "Retry" : "重试"}
-            </button>
-          </div>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
+const tabPreloads: Partial<Record<StaticSettingsPage, () => void>> = {
+  appearance: AppearancePage.preload,
+  sidebar: SidebarPage.preload,
+  terminal: TerminalPage.preload,
+  notifications: NotificationsPage.preload,
+  profile: ProfileSettingsPage.preload,
+  chat: ChatSettingsPage.preload,
+  shortcuts: ShortcutsPage.preload,
+  plugins: PluginsSettingsPage.preload,
+  knowledge: KnowledgePage.preload,
+  agentLaunch: AgentLaunchSettingsPage.preload,
+  codeEditor: CodeEditorSettingsPage.preload,
+  automation: AutomationSettingsPage.preload,
+  hosts: SshHostsPage.preload,
+  phone: PhoneSettingsPage.preload,
+  bots: BotsSettingsPage.preload,
+  providerAccounts: ProviderAccountsSettingsPage.preload,
+  floatingWorkspace: FloatingWorkspaceSettingsPage.preload,
+  search: SessionSearchSettingsPage.preload,
+  stats: StatsSettingsPage.preload,
+  git: GitSettingsPage.preload,
+  worktrees: WorktreeCleanupSettingsPage.preload,
+  agents: OutsideAgentsOAuthSection.preload,
+  updates: DiagnosticsSection.preload,
+};
 
 export interface SettingsPluginsData {
   list: readonly PluginSummary[];
@@ -310,39 +306,33 @@ export function SettingsWindow({
       ?.scrollIntoView?.({ block: "nearest" });
   }, [page, openRequest, searching, visibleBotEntries.length]);
   useEffect(() => {
-    root.current?.focus();
-  }, []);
-  useEffect(() => {
     scroller.current?.scrollTo?.({ top: 0 });
   }, [page, hostView.kind, selectedAgent]);
 
   // Escape steps back (a search, a host's editor, a Bots subpage, an agent detail subpage) and then leaves; ⌘F searches. On the window, so
   // they work wherever the focus is; whatever handles a key first (a menu, a dialog) keeps it.
   const nestedDialog = (): HTMLElement | null => root.current?.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]') ?? null;
-  const keys = useRef<(event: KeyboardEvent) => void>(() => undefined);
-  keys.current = (event) => {
-    if (event.defaultPrevented || event.isComposing) return;
-    if (event.key === "Escape") {
-      if (nestedDialog()) return;
-      event.preventDefault();
+  useFocusScope(root, {
+    kind: "modal",
+    onEscape: () => {
       if (worktreeDeleting) return;
       if (document.activeElement === search.current && query) setQuery("");
       else if (page === "hosts" && hostView.kind !== "list") setHostView({ kind: "list" });
       else if (botsSubpage) choose("bots");
       else if (page === "agentLaunch" && selectedAgent) setSelectedAgent(undefined);
       else onClose();
-      return;
-    }
-    if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
-      // A dialog of a page's own (自动化's plan dialog) keeps the focus.
-      if (nestedDialog()) return;
-      event.preventDefault();
-      search.current?.focus();
-      search.current?.select();
-    }
-  };
+    },
+  });
   useEffect(() => {
-    const listener = (event: KeyboardEvent): void => keys.current(event);
+    const listener = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+        if (nestedDialog()) return;
+        event.preventDefault();
+        search.current?.focus();
+        search.current?.select();
+      }
+    };
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
   }, []);
@@ -581,26 +571,6 @@ export function SettingsWindow({
       aria-label={t.title}
       tabIndex={-1}
       ref={root}
-      onKeyDown={(event) => {
-        // Tab stays inside the page (the app behind it is covered), or inside a page's own dialog while one is open.
-        if (event.key !== "Tab" || !root.current) return;
-        const scope = nestedDialog() ?? root.current;
-        const focusable = [...scope.querySelectorAll<HTMLElement>("button, input, select, textarea, [href], [tabindex]:not([tabindex='-1'])")]
-          .filter((element) => !element.hasAttribute("disabled") && element.getClientRects().length > 0);
-        if (!focusable.length) return;
-        const first = focusable[0]!;
-        const last = focusable.at(-1)!;
-        if (!scope.contains(document.activeElement)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (event.shiftKey && (document.activeElement === first || document.activeElement === scope)) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && document.activeElement === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }}
     >
       <nav className="settings-screen__nav" aria-label={t.pages}>
         <div className="settings-screen__titlebar" />
@@ -639,7 +609,8 @@ export function SettingsWindow({
                   const active = page === id || (id === "bots" && isBotsSubpage(page));
                   const target: SettingsPage = searching && hit ? hit.page : id;
                   return (
-                    <button key={id} type="button" className={`settings-screen__item${active ? " active" : ""}`} aria-current={active ? "page" : undefined} disabled={worktreeDeleting && !active} onClick={() => choose(target)}>
+                    <button key={id} type="button" className={`settings-screen__item${active ? " active" : ""}`} aria-current={active ? "page" : undefined} disabled={worktreeDeleting && !active}
+                      onPointerEnter={tabPreloads[id]} onFocus={tabPreloads[id]} onClick={() => choose(target)}>
                       <SettingsIcon name={item.icon} />
                       <span className="settings-screen__item-label">
                         {item[language].label}
@@ -705,9 +676,9 @@ export function SettingsWindow({
               </div>
             )}
             <div className="settings-screen__page">
-              <SettingsPageErrorBoundary key={page} language={language}>
+              <PageBoundary key={page} language={language} label={info.label}>
                 {content}
-              </SettingsPageErrorBoundary>
+              </PageBoundary>
             </div>
           </div>
         </div>

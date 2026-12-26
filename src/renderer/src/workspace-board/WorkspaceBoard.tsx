@@ -4,11 +4,12 @@
 // filtering, sorting, resizable columns, and context menu actions.
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type {
-  HostSnapshot,
-  Language,
-  SessionRecord,
-  SidebarProjectsState,
+import {
+  ipcChannels,
+  type HostSnapshot,
+  type Language,
+  type SessionRecord,
+  type SidebarProjectsState,
 } from "../../../shared/contracts";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import {
@@ -24,10 +25,12 @@ import {
   type WorkspaceStatusColorId,
   type WorkspaceStatusDefinition,
   type WorkspaceStatusIconId,
+  type WorktreeOpenInResult,
   type WorktreeOpenInTarget,
   type WorktreeOverview,
 } from "../../../shared/worktrees";
 import { isLocalHost } from "../../../shared/session-keeper";
+import { useFocusScope } from "../focus-scope";
 import type { SessionWhereabouts } from "../session/folders";
 import type { NewSessionContext } from "../session/SessionHub";
 import type { WorktreeInvoke } from "../session/useWorktreeOverviews";
@@ -59,7 +62,7 @@ import {
 } from "../session/worktree-groups";
 import { createFolder, freshFolderName } from "../session/folders";
 import { projectKey } from "../session/projects";
-import { copyText } from "../session/WorktreeRows";
+import { hasSessionDrag } from "../terminal/session-drag";
 import { PinIcon, WorktreeContextMenu } from "../session/WorktreeContextMenu";
 import { WorktreeDeleteDialog, type WorktreeDeleteTarget } from "../session/WorktreeDeleteDialog";
 import { WorktreeDetailsDialog, WorktreeParentPickerDialog, WorktreeProjectGroupDialog } from "../session/WorktreeDetailsDialog";
@@ -80,8 +83,8 @@ import {
 } from "./multi-selection";
 import {
   endSidebarWorktreeDrag,
-  hasSidebarWorktreeDragPayload,
-  readSidebarWorktreeDragKeys,
+  hasSidebarWorkspaceDrag,
+  readSidebarWorkspaceKeys,
 } from "./sidebar-drag-bridge";
 import { getWorkspaceStatusVisual, WorkspaceStatusIcon } from "./status-visuals";
 import { useWorkspaceBoardAreaSelection } from "./use-board-area-selection";
@@ -90,6 +93,7 @@ import {
   useWorkspaceBoardShiftWheelScroll,
 } from "./use-board-column-resize";
 import {
+  BoardDropGeometry,
   getCardDropTarget,
   getSidebarStatusDropTarget,
   removeCardDropIndicator,
@@ -105,6 +109,16 @@ const LANE_GAP = 12;
 const copy = {
   "zh-CN": {
     empty: "空的",
+    dragWorkspace: "请拖动侧栏的项目名、分支标签或工作树到状态列。",
+    dragToLane: "请拖到下方的状态列。",
+    invalidDrop: "找不到对应的工作区，请从侧栏重新拖动。",
+    openFailed: "无法打开工作区",
+    copyFailed: "复制失败",
+    removeFailed: "移除项目失败，请重新打开项目菜单重试。",
+    sleepFailed: "休眠失败，请重新打开工作区菜单重试。",
+    unavailable: "主机服务不可用，请重新连接后重试。",
+    retry: "重试",
+    dismiss: "关闭提示",
     noMatches: "无匹配项",
     available: (count: number) => `有 ${count} 个项目工作区可加入看板`,
     addAll: "全部加入看板",
@@ -131,6 +145,16 @@ const copy = {
   },
   en: {
     empty: "Empty",
+    dragWorkspace: "Drag a project name, branch label or worktree from the sidebar to a status column.",
+    dragToLane: "Drop onto a status column below.",
+    invalidDrop: "Workspace not found. Drag it again from the sidebar.",
+    openFailed: "Could not open workspace",
+    copyFailed: "Copy failed",
+    removeFailed: "Could not remove project. Reopen the project menu to try again.",
+    sleepFailed: "Could not sleep workspaces. Reopen the workspace menu to try again.",
+    unavailable: "Host service unavailable. Reconnect and try again.",
+    retry: "Retry",
+    dismiss: "Dismiss message",
     noMatches: "No matches",
     available: (count: number) => `${count} project ${count === 1 ? "workspace is" : "workspaces are"} available to add`,
     addAll: "Add all to board",
@@ -259,6 +283,24 @@ export function WorkspaceBoard({
     }
   }, [onProjectsChange, onUpdateProjects]);
 
+  const [failure, setFailure] = useState<{ message: string; retry?(): void }>();
+  const [dropHint, setDropHint] = useState<string>();
+  const runAction = useCallback((label: string, action: () => unknown, retryable = false) => {
+    const attempt = async (): Promise<void> => {
+      try {
+        await action();
+      } catch (error) {
+        const detail = (error instanceof Error ? error.message : String(error))
+          .replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, "");
+        // Only replay non-destructive actions. Sleep and removal need a fresh selection.
+        setFailure({
+          message: [label, detail].filter(Boolean).join(" "),
+          retry: retryable ? () => { setFailure(undefined); void attempt(); } : undefined,
+        });
+      }
+    };
+    void attempt();
+  }, []);
   const [query, setQuery] = useState("");
   const [dragOverStatus, setDragOverStatus] = useState<WorkspaceStatus | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
@@ -337,6 +379,8 @@ export function WorkspaceBoard({
       setContextMenu(null);
       setDialog(null);
       setDragOverStatus(null);
+      setDropHint(undefined);
+      setFailure(undefined);
       removeCardDropIndicator();
       return;
     }
@@ -348,7 +392,15 @@ export function WorkspaceBoard({
     });
   }, [allBoardIds, open, selectionAnchorId]);
 
-  // Dismiss context menu on outside pointerdown/mousedown, Escape, or window blur.
+  const menuKey = contextMenu && (contextMenu.kind === "workspace"
+    ? `workspace:${contextMenu.primaryKey}:${contextMenu.targetKeys.join(",")}`
+    : contextMenu.kind === "session" ? `session:${contextMenu.session.id}` : `chat:${contextMenu.chat.id}`);
+  useFocusScope(contextMenuRef, {
+    kind: "menu", enabled: open && Boolean(contextMenu), initialFocus: "first",
+    focusKey: menuKey ?? undefined, onEscape: () => setContextMenu(null),
+  });
+
+  // Dismiss context menu on outside pointerdown/mousedown or window blur.
   useEffect(() => {
     if (!contextMenu) return;
     const onOutsidePointer = (event: Event): void => {
@@ -361,33 +413,20 @@ export function WorkspaceBoard({
       }
       setContextMenu(null);
     };
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape") return;
-      if (document.querySelector(".sidebar-menu--submenu")) return;
-      event.preventDefault();
-      event.stopPropagation();
-      setContextMenu(null);
-    };
     const onBlur = (): void => setContextMenu(null);
     window.addEventListener("pointerdown", onOutsidePointer, true);
     window.addEventListener("mousedown", onOutsidePointer, true);
-    window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("pointerdown", onOutsidePointer, true);
       window.removeEventListener("mousedown", onOutsidePointer, true);
-      window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("blur", onBlur);
     };
   }, [contextMenu]);
 
-  // Clamp tall context menus inside the viewport (including on resize) and move keyboard focus into the menu on open.
-  const focusedMenuKeyRef = useRef<string | null>(null);
+  // Clamp tall context menus inside the viewport, including on resize.
   useLayoutEffect(() => {
-    if (!contextMenu) {
-      focusedMenuKeyRef.current = null;
-      return;
-    }
+    if (!contextMenu) return;
     const clampMenu = (): void => {
       const el = contextMenuRef.current;
       if (!el) return;
@@ -403,16 +442,6 @@ export function WorkspaceBoard({
       });
     };
     clampMenu();
-    const menuId = contextMenu.kind === "workspace"
-      ? `workspace:${contextMenu.primaryKey}:${contextMenu.targetKeys.join(",")}`
-      : contextMenu.kind === "session" ? `session:${contextMenu.session.id}` : `chat:${contextMenu.chat.id}`;
-    if (focusedMenuKeyRef.current !== menuId) {
-      focusedMenuKeyRef.current = menuId;
-      const firstItem = contextMenuRef.current?.querySelector<HTMLElement>(
-        '[role^="menuitem"]:not([disabled]):not([aria-disabled="true"])',
-      );
-      firstItem?.focus({ preventScroll: true });
-    }
     window.addEventListener("resize", clampMenu);
     return () => window.removeEventListener("resize", clampMenu);
   }, [contextMenu]);
@@ -693,13 +722,14 @@ export function WorkspaceBoard({
       }
     };
     if (onSleepWorktrees) {
-      void Promise.resolve(onSleepWorktrees(targets))
-        .then(() => { commitIfCurrent(); })
-        .catch(() => undefined);
+      runAction(t.sleepFailed, async () => {
+        await onSleepWorktrees(targets);
+        commitIfCurrent();
+      });
       return;
     }
     commitIfCurrent();
-  }, [bumpSleepGen, commitProjects, onSleepWorktrees]);
+  }, [bumpSleepGen, commitProjects, onSleepWorktrees, runAction, t.sleepFailed]);
 
   const wakeKeysSafe = useCallback((keys: readonly string[]) => {
     if (!keys.length) return;
@@ -781,35 +811,55 @@ export function WorkspaceBoard({
     });
   }, [onNewSession, projection.allItems]);
 
+  const nativeGeometry = useRef<BoardDropGeometry | null>(null);
   const clearNativeDropTarget = useCallback(() => {
+    nativeGeometry.current?.clear();
+    nativeGeometry.current = null;
     setDragOverStatus(null);
+    setDropHint(undefined);
     removeCardDropIndicator();
   }, []);
 
   useEffect(() => {
     if (!open) return;
-    window.addEventListener("dragend", clearNativeDropTarget, true);
-    return () => window.removeEventListener("dragend", clearNativeDropTarget, true);
+    const endDrag = (): void => {
+      endSidebarWorktreeDrag();
+      clearNativeDropTarget();
+    };
+    window.addEventListener("dragend", endDrag, true);
+    return () => {
+      window.removeEventListener("dragend", endDrag, true);
+      nativeGeometry.current?.clear();
+      nativeGeometry.current = null;
+    };
   }, [clearNativeDropTarget, open]);
 
   const readNativeDropKeys = useCallback((event: React.DragEvent) => {
-    const keys = readSidebarWorktreeDragKeys(event.dataTransfer).flatMap((key) => {
+    const source = readSidebarWorkspaceKeys(event.dataTransfer);
+    const keys = source.flatMap((key) => {
       const canonicalKey = projection.resolveSidebarKey(key);
       return canonicalKey ? [canonicalKey] : [];
     });
     endSidebarWorktreeDrag();
     clearNativeDropTarget();
+    if (!keys.length || keys.length !== source.length) {
+      setFailure({ message: t.invalidDrop });
+      return [];
+    }
+    setFailure((current) => current?.message === t.invalidDrop ? undefined : current);
     return keys;
-  }, [clearNativeDropTarget, projection]);
+  }, [clearNativeDropTarget, projection, t.invalidDrop]);
 
   const handleLaneNativeDragOver = useCallback((event: React.DragEvent, statusId: WorkspaceStatus) => {
-    if (!hasSidebarWorktreeDragPayload(event.dataTransfer)) return;
+    if (!hasSidebarWorkspaceDrag(event.dataTransfer)) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
+    setDropHint(undefined);
     setDragOverStatus(statusId);
     const board = boardRef.current;
     if (board && sortBy === "manual") {
-      const target = getCardDropTarget(board, event.clientX, event.clientY);
+      nativeGeometry.current ??= new BoardDropGeometry();
+      const target = getCardDropTarget(board, event.clientX, event.clientY, nativeGeometry.current);
       if (target.status === statusId) updateCardDropIndicator(board, target);
       else removeCardDropIndicator();
     } else {
@@ -820,12 +870,11 @@ export function WorkspaceBoard({
   const handleLaneNativeDragLeave = useCallback((event: React.DragEvent) => {
     const next = event.relatedTarget;
     if (next instanceof Node && event.currentTarget.contains(next)) return;
-    setDragOverStatus(null);
-    removeCardDropIndicator();
-  }, []);
+    clearNativeDropTarget();
+  }, [clearNativeDropTarget]);
 
   const handleLaneNativeDrop = useCallback((event: React.DragEvent, statusId: WorkspaceStatus) => {
-    if (!hasSidebarWorktreeDragPayload(event.dataTransfer)) return;
+    if (!hasSidebarWorkspaceDrag(event.dataTransfer)) return;
     const keys = readNativeDropKeys(event);
     event.preventDefault();
     if (!keys.length) return;
@@ -1010,14 +1059,14 @@ export function WorkspaceBoard({
           }),
           onRemoveProject: () => {
             if (onRemoveProject) {
-              void Promise.resolve(onRemoveProject({
+              runAction(t.removeFailed, () => onRemoveProject({
                 hostId: wt.hostId,
                 repo: wt.repo,
                 name: primary.repoName,
                 worktreePaths: allRepoPaths,
                 sessions: primary.sourceDirectory?.sessions ?? wt.sessions,
                 chats: primary.sourceDirectory?.chats ?? wt.chats,
-              })).catch(() => undefined);
+              }));
             } else {
               commitProjects((current) => hideProject(current, wt.hostId, wt.repo, allRepoPaths));
             }
@@ -1032,18 +1081,21 @@ export function WorkspaceBoard({
             onHandToBot: () => onHandToBot({ label: primary.label, sessions: wt.sessions }),
           } : {}),
           onOpenIn: (target: WorktreeOpenInTarget) => {
-            if (!worktreeInvoke) return;
-            void Promise.resolve(worktreeInvoke(worktreeChannels.openIn, {
-              hostId: wt.hostId,
-              path: wt.entry.path,
-              target,
-            })).catch(() => undefined);
+            if (!worktreeInvoke) return setFailure({ message: t.unavailable });
+            const input = { hostId: wt.hostId, path: wt.entry.path, target };
+            runAction(`${t.openFailed} · ${primary.label}`, async () => {
+              const result = await worktreeInvoke<WorktreeOpenInResult>(worktreeChannels.openIn, input);
+              if (!result?.ok) throw new Error(result?.error ?? "");
+            }, true);
           },
           onNewSession: () => {
             if (wt.sleeping) commitProjects((current) => setWorktreeSleeping(current, [wt.key], false));
             onNewSession({ hostId: wt.hostId, directory: wt.entry.path, fromWorktree: primary.isWorktree });
           },
-          onCopy: (text) => { if (worktreeInvoke) copyText(worktreeInvoke, text); },
+          onCopy: (text) => {
+            if (!worktreeInvoke) return setFailure({ message: t.unavailable });
+            runAction(t.copyFailed, () => worktreeInvoke(ipcChannels.clipboardWriteText, { text }), true);
+          },
           onNewChildWorktree: () => {
             onNewSession({ hostId: wt.hostId, directory: wt.repo, parentWorktreeKey: wt.key, forceWorktree: true });
           },
@@ -1107,7 +1159,23 @@ export function WorkspaceBoard({
   const filteredOut = projection.allItems.length > 0 && candidates.length === 0;
 
   return (
-    <div className="wb-root" data-workspace-board-root="">
+    <div
+      className="wb-root"
+      data-workspace-board-root=""
+      onDragOver={(event) => {
+        if (event.defaultPrevented) return;
+        // A terminal session can split panes, but must never mutate the board.
+        const workspace = hasSidebarWorkspaceDrag(event.dataTransfer);
+        if (!workspace && !hasSessionDrag(event.dataTransfer) && !event.dataTransfer.types?.includes("Files")) return;
+        event.dataTransfer.dropEffect = "none";
+        setDropHint(workspace ? t.dragToLane : t.dragWorkspace);
+      }}
+      onDragLeave={(event) => {
+        const next = event.relatedTarget;
+        if (!(next instanceof Node && event.currentTarget.contains(next))) clearNativeDropTarget();
+      }}
+      onDrop={() => setDropHint(undefined)}
+    >
       <WorkspaceBoardHeader
         language={language}
         sidebarToggle={sidebarToggle}
@@ -1160,6 +1228,14 @@ export function WorkspaceBoard({
         </div>
       ) : null}
 
+      {failure ? (
+        <div role="alert" className="wb-action-error">
+          <span>{failure.message}</span>
+          {failure.retry ? <button type="button" onClick={failure.retry}>{t.retry}</button> : null}
+          <button type="button" onClick={() => setFailure(undefined)} aria-label={t.dismiss}>×</button>
+        </div>
+      ) : null}
+      {dropHint ? <div className="wb-drop-hint" role="status">{dropHint}</div> : null}
       <div
         ref={boardRef}
         className="wb-body"
@@ -1167,7 +1243,7 @@ export function WorkspaceBoard({
         onPointerDownCapture={onCardPointerDownCapture}
         onPointerDown={handleAreaSelectionPointerDown}
         onDragOver={(event) => {
-          if (event.defaultPrevented || !hasSidebarWorktreeDragPayload(event.dataTransfer)) return;
+          if (event.defaultPrevented || !hasSidebarWorkspaceDrag(event.dataTransfer)) return;
           const status = getSidebarStatusDropTarget(event.currentTarget, event.clientX);
           if (status) handleLaneNativeDragOver(event, status);
         }}
@@ -1176,7 +1252,7 @@ export function WorkspaceBoard({
           if (!(next instanceof Node && event.currentTarget.contains(next))) clearNativeDropTarget();
         }}
         onDrop={(event) => {
-          if (event.defaultPrevented || !hasSidebarWorktreeDragPayload(event.dataTransfer)) return;
+          if (event.defaultPrevented || !hasSidebarWorkspaceDrag(event.dataTransfer)) return;
           const status = getSidebarStatusDropTarget(event.currentTarget, event.clientX);
           if (status) handleLaneNativeDrop(event, status);
         }}
@@ -1274,6 +1350,7 @@ export function WorkspaceBoard({
         return content ? createPortal(
           <div
             ref={contextMenuRef}
+            tabIndex={-1}
             className="sidebar-menu sidebar-menu--context"
             role="menu"
             aria-label={contextMenuLabel}

@@ -90,7 +90,7 @@
   /* Warm Ink Foreground */
   --elo-fg: #141413;
   --elo-secondary: #3d3c38;
-  --elo-muted: #73726c;
+  --elo-muted: #62615b;
 
   /* Interactive States */
   --elo-hover: rgba(20, 20, 19, 0.055);
@@ -148,7 +148,7 @@
   --elo-card: var(--skin-card, #ffffff);
   --elo-border: var(--skin-border, rgba(20, 20, 19, 0.08));
   --elo-fg: var(--skin-text, #141413);
-  --elo-muted: var(--skin-muted, #73726c);
+  --elo-muted: var(--skin-muted, #62615b);
 }
 
 /* Preserve the token contrast on hints that otherwise multiply text alpha. */

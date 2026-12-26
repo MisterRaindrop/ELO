@@ -20,13 +20,7 @@ function isGapLine(line: string): boolean {
   return line === GAP_LINE_ZH || line === GAP_LINE_EN;
 }
 
-function normalizedPage(rows: readonly string[]): string[] {
-  const page = rows.map((row) => row.replace(/\s+$/u, ""));
-  while (page.length > 0 && page.at(-1) === "") page.pop();
-  return page;
-}
-
-function shiftBetween(previous: readonly string[], current: readonly string[]): number | undefined {
+function shiftBetween(previous: readonly string[], current: readonly string[], exact: boolean): number | undefined {
   // Index non-empty rows in `previous` so we only evaluate candidate shifts with >= 2 row hits
   // instead of O(R^2) brute-force scanning every possible offset on every write parse.
   const rowsByText = new Map<string, number[]>();
@@ -40,20 +34,34 @@ function shiftBetween(previous: readonly string[], current: readonly string[]): 
   if (rowsByText.size === 0) return undefined;
 
   const votes = new Map<number, number>();
+  const frequent = new Map<string, number>();
+  const vote = (shift: number): void => {
+    votes.set(shift, (votes.get(shift) ?? 0) + 1);
+  };
   for (let newRow = 0; newRow < current.length; newRow += 1) {
     const text = current[newRow];
     if (!text) continue;
     const oldRows = rowsByText.get(text);
     if (!oldRows) continue;
-    for (let i = 0; i < oldRows.length; i += 1) {
-      const shift = oldRows[i] - newRow;
-      votes.set(shift, (votes.get(shift) ?? 0) + 1);
+    // Repeated separators contribute very little evidence. On ordinary redraws use nearby
+    // matches, then verify whole candidate pages (including shifts suggested by unique rows).
+    // Paging and cross-screen selection retain exhaustive matching.
+    if (!exact && oldRows.length > 8) {
+      let index = frequent.get(text) ?? 0;
+      while (index < oldRows.length && oldRows[index] < newRow) index++;
+      frequent.set(text, index);
+      for (let i = Math.max(0, index - 2); i < Math.min(oldRows.length, index + 3); i++) vote(oldRows[i] - newRow);
+    } else {
+      for (const oldRow of oldRows) vote(oldRow - newRow);
     }
   }
 
   let best: { shift: number; matches: number; compared: number } | undefined;
-  for (const [shift, hitCount] of votes) {
-    if (hitCount < 2) continue;
+  const candidates = frequent.size && votes.size > 16
+    ? [...votes].sort((a, b) => b[1] - a[1] || Math.abs(a[0]) - Math.abs(b[0])).slice(0, 16)
+    : votes;
+  for (const [shift, hitCount] of candidates) {
+    if (hitCount < 2 && !frequent.size) continue;
     let matches = 0;
     let compared = 0;
     let characters = 0;
@@ -123,9 +131,16 @@ export class ScreenHistory {
   /** Returns the displacement of a selection in archive coordinates. On an unrequested
    * redraw an unchanged anchor row can follow the live page without joining across a gap. */
   record(rows: readonly string[], cells?: readonly (readonly string[])[], anchorRow?: number): number {
+    return this.recordTrimmed(rows.map((row) => row.trimEnd()), cells, anchorRow);
+  }
+
+  /** Input rows already have trailing whitespace removed and may be reused by the capture cache. */
+  recordTrimmed(rows: readonly string[], cells?: readonly (readonly string[])[], anchorRow?: number, full = false): number {
     let indexShift = 0;
-    const page = normalizedPage(rows);
-    if (page.length === 0 || page.every((line) => !line)) return 0;
+    let length = rows.length;
+    while (length && !rows[length - 1]) length--;
+    if (!length) return 0;
+    const page = rows.slice(0, length);
     if (page.length === this.previousPage.length && page.every((line, index) => line === this.previousPage[index])) {
       return 0;
     }
@@ -137,7 +152,7 @@ export class ScreenHistory {
       return 0;
     }
 
-    const shift = shiftBetween(this.previousPage, page);
+    const shift = shiftBetween(this.previousPage, page, full || this.pendingMovement !== "update" || anchorRow !== undefined);
     if (shift === undefined) {
       const oldStart = this.currentStart;
       const existing = existingPageStart(this.lines, page);

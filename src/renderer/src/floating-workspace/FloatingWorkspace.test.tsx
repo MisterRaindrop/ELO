@@ -7,6 +7,7 @@ import { addFloatingTab, closeFloatingTab, floatingPanes, defaultFloatingSetting
 import { floatingWorkspaceChannels as ch } from "../../../shared/settings/floating-workspace-channels";
 import { agentCatalogChannels, type AgentLaunchDefaults } from "../../../shared/agent-launch-defaults";
 import { FloatingWorkspace } from "./FloatingWorkspace";
+import { writeFloatingNote } from "./client";
 import { FloatingWorkspaceSettingsPage } from "./FloatingWorkspaceSettingsPage";
 
 vi.mock("../terminal/TerminalView", () => ({ TerminalView: () => <div data-testid="local-terminal" tabIndex={0}>local terminal</div> }));
@@ -599,6 +600,95 @@ describe("floating workspace panel", () => {
     fireEvent.click(preview); expect(preview).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("status").closest(".floating-note__footer")).not.toBeNull();
     fireEvent.click(edit); expect(await screen.findByRole("textbox")).toHaveFocus();
+  });
+  it("rechecks the final note version before a queued close is dispatched", async () => {
+    snapshot.workspace = addFloatingTab(snapshot.workspace, { id: "queued", title: "Queued", kind: "markdown" });
+    render(<FloatingWorkspace language="en" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Toggle floating workspace" }));
+    const editor = await screen.findByRole("textbox", { name: "Markdown note" });
+    let release!: () => void;
+    const pending = new Promise<FloatingSnapshot>((resolve) => { release = () => resolve(structuredClone(snapshot)); });
+    invoke.mockImplementationOnce(() => pending);
+    fireEvent.click(screen.getByRole("tab", { name: "Queued" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(ch.save, expect.anything()));
+    fireEvent.change(editor, { target: { value: "earlier" } });
+    fireEvent.click(screen.getByRole("button", { name: "Close tab: Queued" }));
+    await act(async () => {});
+    // Model an edit delivered after the first write while another tab operation owns the queue.
+    await act(async () => { writeFloatingNote("queued", "final"); release(); });
+    await waitFor(() => expect(snapshot.workspace.tabs).toHaveLength(0));
+    expect(invoke.mock.calls.filter(([channel]) => channel === ch.writeNote || channel === ch.close)).toEqual([
+      [ch.writeNote, { id: "queued", text: "earlier" }],
+      [ch.writeNote, { id: "queued", text: "final" }],
+      [ch.close, { id: "queued" }],
+    ]);
+  });
+  it("closes unrelated tabs independently while a note close is saving and offers a retry on failure", async () => {
+    for (const [id, kind] of [["Web", "browser"], ["Shell", "terminal"], ["Other", "markdown"], ["Draft", "markdown"]] as const) {
+      snapshot.workspace = addFloatingTab(snapshot.workspace, { id, title: id, kind });
+    }
+    render(<FloatingWorkspace language="en" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Toggle floating workspace" }));
+    const editor = await screen.findByRole("textbox", { name: "Markdown note" });
+    let fail!: () => void;
+    const pending = new Promise<void>((_, reject) => { fail = () => reject(new Error("disk full")); });
+    invoke.mockImplementationOnce(() => pending);
+    fireEvent.change(editor, { target: { value: "keep this draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Close tab: Draft" }));
+    expect(editor).toHaveAttribute("readonly");
+    expect(invoke).toHaveBeenCalledWith(ch.writeNote, { id: "Draft", text: "keep this draft" });
+    for (const id of ["Web", "Other", "Shell"]) {
+      fireEvent.click(screen.getByRole("button", { name: `Close tab: ${id}` }));
+      if (id === "Shell") fireEvent.click(await screen.findByRole("button", { name: "End and close" }));
+      await waitFor(() => expect(screen.queryByRole("tab", { name: id })).toBeNull());
+    }
+    expect(invoke).not.toHaveBeenCalledWith(ch.close, { id: "Draft" });
+    await act(async () => fail());
+    expect(editor).toHaveValue("keep this draft");
+    expect(editor).not.toHaveAttribute("readonly");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Saved"));
+    expect(invoke.mock.calls.filter(([channel]) => channel === ch.writeNote)).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Close tab: Draft" }));
+    await waitFor(() => expect(snapshot.workspace.tabs).toHaveLength(0));
+  });
+  it.each(["floating-button", "status-bar"] as const)("restores a hidden maximized panel without a status slot (%s)", async (triggerLocation) => {
+    snapshot.settings.triggerLocation = triggerLocation;
+    render(<FloatingWorkspace language="en" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Toggle floating workspace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Maximize" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hide" }));
+    const launcher = screen.getByRole("button", { name: "Toggle floating workspace" });
+    expect(launcher).toHaveClass("floating-workspace-toggle");
+    expect(launcher.closest("[data-floating-workspace-panel]")).toBeNull();
+    fireEvent.click(launcher);
+    expect(screen.getByRole("region")).toHaveAttribute("data-maximized", "true");
+  });
+  it("syncs pure panel moves once per frame without detaching the native browser", async () => {
+    const flushLayout = controlLayoutFrames();
+    snapshot.workspace = addFloatingTab(snapshot.workspace, { id: "web", kind: "browser", title: "Web" });
+    render(<FloatingWorkspace language="en" />);
+    const launcher = await screen.findByRole("button", { name: "Toggle floating workspace" });
+    const panel = document.querySelector<HTMLElement>("[data-floating-workspace-panel]")!;
+    const surface = panel.querySelector<HTMLElement>("[data-floating-browser-surface]")!;
+    const rect = () => new DOMRect(parseFloat(panel.style.left), parseFloat(panel.style.top) + 50, 500, 300);
+    vi.spyOn(surface, "getClientRects").mockReturnValue([rect()] as unknown as DOMRectList);
+    vi.spyOn(surface, "getBoundingClientRect").mockImplementation(rect);
+    fireEvent.click(launcher);
+    await flushLayout();
+    invoke.mockClear();
+    const initial = rect();
+    fireEvent.pointerDown(panel.querySelector(".floating-workspace__titlebar")!, { button: 0, clientX: 300, clientY: 300 });
+    fireEvent.pointerMove(window, { clientX: 295, clientY: 295 });
+    fireEvent.pointerMove(window, { clientX: 290, clientY: 290 });
+    await flushLayout();
+    expect(invoke.mock.calls.filter(([channel]) => channel === ch.browserSync)).toEqual([
+      [ch.browserSync, [{ id: "web", bounds: { x: initial.x - 10, y: initial.y - 10, width: 500, height: 300 } }]],
+    ]);
+    fireEvent.pointerMove(window, { clientX: 285, clientY: 285 });
+    fireEvent.pointerUp(window);
+    await flushLayout();
+    expect(invoke).toHaveBeenLastCalledWith(ch.browserSync, [{ id: "web", bounds: { x: initial.x - 15, y: initial.y - 15, width: 500, height: 300 } }]);
   });
   it("loads, edits, saves and previews owned Markdown notes", async () => {
     snapshot.workspace = addFloatingTab(snapshot.workspace, { id: "note", kind: "markdown", title: "Note" });

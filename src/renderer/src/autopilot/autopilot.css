@@ -90,13 +90,7 @@
 }
 
 .hub-layout--sidebar-hidden .ap-rail__header:has(.ap-rail__sidebar-toggle) {
-  padding-left: 84px;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .ap-rail__header:has(.ap-rail__sidebar-toggle) {
-    transition: padding-left 220ms var(--ease-out, ease-out);
-  }
+  padding-left: var(--traffic-light-inset, 84px);
 }
 
 .ap-rail__header button,

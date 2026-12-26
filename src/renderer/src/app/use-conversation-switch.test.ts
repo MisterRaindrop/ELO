@@ -17,7 +17,7 @@ const session = { id: "created", hostId: chat.hostId, provider: "moshi", agentTy
 const snapshot = { hosts: [{ host: { id: chat.hostId }, sessions: [session] }] };
 const id = "0f0e0d0c-1111-4222-8333-444455556666";
 
-function setup(latest = chat, extraInstructionForChat?: (chatId: string) => string | undefined) {
+function setup(latest = chat, extraInstructionForChat?: (chatId: string) => string | undefined | Promise<string | undefined>) {
   const invoke = vi.fn(async (channel: string, _input?: unknown): Promise<unknown> => {
     if (channel === ipcChannels.structuredChatList) return [latest];
     if (channel === ipcChannels.sessionStart) return { ...snapshot, startedSessionId: session.id, launch: "sent" };
@@ -33,6 +33,17 @@ function setup(latest = chat, extraInstructionForChat?: (chatId: string) => stri
 }
 
 describe("switching conversation surfaces", () => {
+  it("waits for a cold queue read and leaves the chat intact if the read fails", async () => {
+    const read = vi.fn<() => Promise<string>>().mockRejectedValueOnce(new Error("offline")).mockResolvedValue("check tests");
+    const { result, invoke, showTerminal } = setup(chat, read);
+    await act(() => result.current.continueOrHandoffChatInTerminal(chat));
+    expect(invoke).not.toHaveBeenCalled();
+    expect(showTerminal).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith(expect.any(String), "offline");
+    await act(() => result.current.continueOrHandoffChatInTerminal(chat));
+    expect(invoke).toHaveBeenCalledWith(handoffChannels.handoff, expect.objectContaining({ extraInstruction: "check tests" }));
+  });
+
   it.each(["claude", "codex"] as const)("forks %s using the refreshed conversation id and preserves permission", async (agent) => {
     const { result, invoke, showTerminal } = setup({ ...chat, agent, agentSessionId: id, permission: "read-only" });
     await act(() => result.current.continueOrHandoffChatInTerminal({ ...chat, agent }));

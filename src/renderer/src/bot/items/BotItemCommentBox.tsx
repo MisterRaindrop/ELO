@@ -4,7 +4,7 @@
 // a comment wakes the item's Bot. While the Bot asks, the box says which question it replies to; its
 // × makes the comment a plain one that answers nothing. Pictures (pasted or picked), text files and
 // board tasks go with it, as the chat's composer attaches them.
-import { forwardRef, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { MAX_IMAGE_BYTES, botChannels, type MessageAttachment } from "../../../../shared/bot-contracts";
 import { BOT_ITEM_LIMITS } from "../../../../shared/bot-items";
 import type { Language, TaskRecord } from "../../../../shared/contracts";
@@ -32,6 +32,21 @@ function readBytes(file: Blob, language?: Language): Promise<Uint8Array> {
   });
 }
 
+// The mounted image owns its URL. Duplicates, rejected files and saves that resolve
+// after unmount never create one. Removal, replacement and successful send release it.
+function AttachmentPreview({ blob }: { blob: Blob }) {
+  const [url, setUrl] = useState<string>();
+  useEffect(() => {
+    if (!URL.createObjectURL) return;
+    const next = URL.createObjectURL(blob);
+    setUrl(next);
+    return () => URL.revokeObjectURL?.(next);
+  }, [blob]);
+  return url ? <img src={url} alt="" /> : <span aria-hidden="true">▣</span>;
+}
+
+type DraftAttachment = { attachment: MessageAttachment; preview?: Blob };
+
 export const BotItemCommentBox = forwardRef<CommentBoxHandle, {
   client: ItemsClient;
   language?: Language;
@@ -43,12 +58,16 @@ export const BotItemCommentBox = forwardRef<CommentBoxHandle, {
 }>(function BotItemCommentBox({ client, language, tasks = [], replyingTo, onSend }, ref) {
   const t = copyFor(language);
   const [text, setText] = useState("");
-  const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
+  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
+  const draft = useRef<DraftAttachment[]>([]);
+  const updateDraft = (next: DraftAttachment[]) => {
+    draft.current = next;
+    setAttachments(next);
+  };
   const [plain, setPlain] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [menu, setMenu] = useState<"attach" | "task">();
-  const [previews, setPreviews] = useState<Readonly<Record<string, string>>>({});
   const box = useRef<HTMLTextAreaElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -57,23 +76,21 @@ export const BotItemCommentBox = forwardRef<CommentBoxHandle, {
     fill: (value) => { setText(value); box.current?.focus(); },
   }), []);
 
-  const add = (attachment: MessageAttachment): void => {
-    setAttachments((current) => {
-      if (current.some((entry) => entry.kind === attachment.kind && entry.id === attachment.id)) return current;
-      if (current.length >= BOT_ITEM_LIMITS.attachments) {
-        setError(t.tooManyAttachments);
-        return current;
-      }
-      return [...current, attachment];
-    });
+  const add = (attachment: MessageAttachment, preview?: Blob): void => {
+    const current = draft.current;
+    if (current.some(({ attachment: entry }) => entry.kind === attachment.kind && entry.id === attachment.id)) return;
+    if (current.length >= BOT_ITEM_LIMITS.attachments) {
+      setError(t.tooManyAttachments);
+      return;
+    }
+    updateDraft([...current, { attachment, preview }]);
   };
   const addImage = async (file: File): Promise<void> => {
     try {
       const fitted = await fitImageFile(file, MAX_IMAGE_BYTES);
       if (!fitted) throw new Error(t.fileNotText(file.name));
       const saved = await client.invoke<MessageAttachment>(botChannels.saveImage, { data: await readBytes(fitted, language) });
-      add({ ...saved, label: file.name || t.image });
-      if (typeof URL.createObjectURL === "function") setPreviews((current) => ({ ...current, [saved.id]: URL.createObjectURL(fitted) }));
+      add({ ...saved, label: file.name || t.image }, fitted);
     } catch (reason) {
       setError(errorText(reason));
     }
@@ -92,12 +109,10 @@ export const BotItemCommentBox = forwardRef<CommentBoxHandle, {
     if ((!words && attachments.length === 0) || sending) return;
     setSending(true);
     setError("");
-    void onSend(words, attachments, replyingTo !== null && !plain).then(() => {
+    void onSend(words, attachments.map(({ attachment }) => attachment), replyingTo !== null && !plain).then(() => {
       setText("");
-      setAttachments([]);
+      updateDraft(draft.current.filter((entry) => !attachments.includes(entry)));
       setPlain(false);
-      for (const url of Object.values(previews)) URL.revokeObjectURL?.(url);
-      setPreviews({});
     }, (reason: unknown) => setError(`${t.sendFailed}${activeLanguage(language) === "en" ? ": " : "："}${errorText(reason)}`)).finally(() => setSending(false));
   };
   const openTasks = tasks.filter((task) => !task.completed).slice(0, 50);
@@ -116,11 +131,11 @@ export const BotItemCommentBox = forwardRef<CommentBoxHandle, {
       ) : null}
       {attachments.length ? (
         <ul className="bot-item-comment__attachments" aria-label={t.attach}>
-          {attachments.map((attachment) => (
+          {attachments.map(({ attachment, preview }) => (
             <li key={`${attachment.kind}:${attachment.id}`}>
-              {attachment.kind === "image" && previews[attachment.id] ? <img src={previews[attachment.id]} alt="" /> : <span aria-hidden="true">{attachment.kind === "task" ? "☐" : attachment.kind === "image" ? "▣" : "▤"}</span>}
+              {preview ? <AttachmentPreview blob={preview} /> : <span aria-hidden="true">{attachment.kind === "task" ? "☐" : attachment.kind === "image" ? "▣" : "▤"}</span>}
               <span>{attachment.label}</span>
-              <button type="button" aria-label={t.removeAttachment(attachment.label)} onClick={() => setAttachments((current) => current.filter((entry) => entry !== attachment))}>×</button>
+              <button type="button" aria-label={t.removeAttachment(attachment.label)} onClick={() => updateDraft(draft.current.filter((entry) => entry.attachment !== attachment))}>×</button>
             </li>
           ))}
         </ul>

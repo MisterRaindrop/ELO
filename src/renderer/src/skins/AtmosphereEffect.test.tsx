@@ -11,6 +11,7 @@ let context: Record<string, ReturnType<typeof vi.fn>>;
 let reduced = false;
 let resizeCallback: ResizeObserverCallback | undefined;
 beforeEach(() => {
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
   callbacks.clear(); sequence = 0; reduced = false; resizeCallback = undefined;
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callbacks.set(++sequence, callback); return sequence; });
   vi.stubGlobal("cancelAnimationFrame", (id: number) => callbacks.delete(id));
@@ -24,6 +25,13 @@ beforeEach(() => {
   vi.spyOn(document, "hidden", "get").mockReturnValue(false);
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+function frame(at: number): void {
+  act(() => {
+    const pending = [...callbacks.values()];
+    callbacks.clear();
+    pending.forEach((callback) => callback(at));
+  });
+}
 const tuning = { ...defaultTuning, effect: "sakura" as const };
 describe.each(skinEffects.filter((effect) => effect !== "none"))("%s lifecycle", (effect) => {
   const settings = { ...tuning, effect };
@@ -39,9 +47,11 @@ describe.each(skinEffects.filter((effect) => effect !== "none"))("%s lifecycle",
   });
   it("adds distinct particles when density increases", () => {
     const { rerender } = render(<div><AtmosphereEffect tuning={{ ...settings, density: 0 }} /></div>);
+    frame(0);
     expect(context.translate).toHaveBeenCalledTimes(particleCount(effect, 0));
     context.translate.mockClear();
     rerender(<div><AtmosphereEffect tuning={{ ...settings, density: 100 }} /></div>);
+    frame(34);
     const positions = context.translate.mock.calls.map(([x, y]) => `${x},${y}`);
     expect(positions).toHaveLength(particleCount(effect, 100));
     expect(new Set(positions).size).toBe(positions.length);
@@ -49,7 +59,7 @@ describe.each(skinEffects.filter((effect) => effect !== "none"))("%s lifecycle",
   it("stops when the document is hidden and resumes a single loop", () => {
     const { container } = render(<div><div className="bot-messages" /><AtmosphereEffect tuning={settings} /></div>);
     act(() => container.querySelector(".bot-messages")!.dispatchEvent(new Event("scroll")));
-    expect(callbacks.size).toBe(2);
+    expect(callbacks.size).toBe(1);
     vi.spyOn(document, "hidden", "get").mockReturnValue(true);
     act(() => document.dispatchEvent(new Event("visibilitychange")));
     expect(callbacks.size).toBe(0);
@@ -73,12 +83,13 @@ describe.each(skinEffects.filter((effect) => effect !== "none"))("%s lifecycle",
       <AtmosphereEffect tuning={settings} terminalEffects={terminalEffects} />
     </div>;
     const { rerender, unmount } = render(scene(false));
+    frame(0);
     expect(context.clearRect).toHaveBeenCalledTimes(9); // two layers, seven masks
     expect(callbacks.size).toBe(1);
-    context.clearRect.mockClear(); rerender(scene(true));
+    context.clearRect.mockClear(); rerender(scene(true)); frame(34);
     expect(context.clearRect).toHaveBeenCalledTimes(8); // only the terminal mask removed
     expect(callbacks.size).toBe(1);
-    context.clearRect.mockClear(); rerender(scene(false));
+    context.clearRect.mockClear(); rerender(scene(false)); frame(68);
     expect(context.clearRect).toHaveBeenCalledTimes(9);
     expect(callbacks.size).toBe(1);
     unmount(); expect(callbacks.size).toBe(0);
@@ -86,13 +97,14 @@ describe.each(skinEffects.filter((effect) => effect !== "none"))("%s lifecycle",
 });
 it("refreshes the IME mask on composition even when only its active class changes", () => {
   const { container } = render(<div><div className="xterm"><div className="composition-view" /></div><AtmosphereEffect tuning={tuning} terminalEffects /></div>);
+  frame(0);
   const composition = container.querySelector(".composition-view")!;
   context.clearRect.mockClear();
   composition.classList.add("active");
   act(() => composition.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
-  expect(callbacks.size).toBe(2); // animation and mask refresh
-  act(() => { const pending = [...callbacks.values()]; callbacks.clear(); pending.forEach((callback) => callback(30)); });
-  expect(context.clearRect).toHaveBeenCalledTimes(5); // animation paints two layers; IME refresh adds its mask
+  expect(callbacks.size).toBe(1); // shared animation and mask refresh
+  frame(34);
+  expect(context.clearRect).toHaveBeenCalledTimes(3); // two layers, one IME mask
 });
 it("protects .mh-composition-overlay.active and refreshes masks on style or text mutations without composition events", async () => {
   const { container } = render(
@@ -103,6 +115,7 @@ it("protects .mh-composition-overlay.active and refreshes masks on style or text
       <AtmosphereEffect tuning={tuning} terminalEffects />
     </div>,
   );
+  frame(0);
   const overlay = container.querySelector<HTMLElement>(".mh-composition-overlay")!;
   const textSpan = overlay.querySelector<HTMLElement>(".mh-composition-text")!;
   context.clearRect.mockClear();
@@ -111,16 +124,16 @@ it("protects .mh-composition-overlay.active and refreshes masks on style or text
   overlay.classList.add("active");
   overlay.style.top = "120px";
   await act(async () => { await Promise.resolve(); });
-  expect(callbacks.size).toBe(2); // animation + mask refresh queued by MutationObserver
+  expect(callbacks.size).toBe(1); // the animation consumes the dirty mask
 
-  act(() => { const pending = [...callbacks.values()]; callbacks.clear(); pending.forEach((callback) => callback(30)); });
-  expect(context.clearRect).toHaveBeenCalledTimes(5); // 2 layers from animation + 2 layers + 1 overlay mask from refresh
+  frame(34);
+  expect(context.clearRect).toHaveBeenCalledTimes(3); // two layers, one overlay mask
 
   // Updating text inside the overlay also triggers a mask refresh
   context.clearRect.mockClear();
   textSpan.textContent = "继续听写";
   await act(async () => { await Promise.resolve(); });
-  expect(callbacks.size).toBe(2);
+  expect(callbacks.size).toBe(1);
 });
 it("keeps firefly positions and home areas aligned when the scene resizes", () => {
   let width = 800, height = 600;
@@ -128,10 +141,12 @@ it("keeps firefly positions and home areas aligned when the scene resizes", () =
     x: 0, y: 0, top: 0, left: 0, right: width, bottom: height, width, height, toJSON() {},
   }));
   render(<div><AtmosphereEffect tuning={{ ...tuning, effect: "fireflies" }} /></div>);
+  frame(0);
   const [firstX, firstY] = context.translate.mock.calls[0];
   context.translate.mockClear();
   width = 400; height = 300;
   act(() => resizeCallback?.([], {} as ResizeObserver));
+  frame(34);
   expect(context.translate.mock.calls[0][0]).toBeCloseTo(firstX / 2);
   expect(context.translate.mock.calls[0][1]).toBeCloseTo(firstY / 2);
 });
@@ -155,6 +170,7 @@ it("does not queue mask measurements or repaint while paused, and refreshes on r
   expect(measure).not.toHaveBeenCalled();
   expect(context.clearRect).not.toHaveBeenCalled();
   rerender(<div><div className="bot-messages" /><AtmosphereEffect tuning={tuning} /></div>);
+  frame(0);
   expect(measure).toHaveBeenCalled();
   expect(callbacks.size).toBe(1);
 });
@@ -165,6 +181,19 @@ it("measures once a frame while something inside scrolls, not once per scroll ev
   const list = container.querySelector(".bot-messages")!;
   act(() => { for (let i = 0; i < 20; i += 1) list.dispatchEvent(new Event("scroll")); window.dispatchEvent(new Event("resize")); });
   expect(measure).not.toHaveBeenCalled();
-  act(() => { const pending = [...callbacks.values()]; callbacks.clear(); pending.forEach((callback) => callback(16)); });
+  frame(0);
   expect(measure).toHaveBeenCalledTimes(1);
+  for (let i = 1; i < 120; i++) {
+    list.dispatchEvent(new Event("scroll"));
+    window.dispatchEvent(new Event("resize"));
+    frame(i * 1000 / 120);
+  }
+  expect(measure.mock.calls.length).toBeGreaterThan(20);
+  expect(measure.mock.calls.length).toBeLessThanOrEqual(30);
+  expect(context.clearRect).toHaveBeenCalledTimes(2 * measure.mock.calls.length);
+  act(() => window.dispatchEvent(new Event("blur")));
+  list.dispatchEvent(new Event("scroll"));
+  expect(callbacks.size).toBe(0);
+  act(() => window.dispatchEvent(new Event("focus")));
+  expect(callbacks.size).toBe(1);
 });

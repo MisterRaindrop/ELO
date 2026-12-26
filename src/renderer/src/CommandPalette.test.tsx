@@ -27,6 +27,15 @@ const commandsWith = (run: (id: string) => void): PaletteCommand[] => [
 ];
 
 describe("CommandPalette", () => {
+  it("stops at the 60th match and never inspects more labels for a blank query", () => {
+    const label = vi.fn(() => "match");
+    const commands = Array.from({ length: 10000 }, (_, id) => ({ id: String(id), get label() { return label(); }, run: vi.fn() }));
+    expect(matchCommands(commands, " ")).toHaveLength(60);
+    expect(label).not.toHaveBeenCalled();
+    expect(matchCommands(commands, "match")).toHaveLength(60);
+    expect(label).toHaveBeenCalledTimes(60);
+  });
+
   it("opens with the search focused, moves with the arrows (wrapping), runs on Enter and gives focus back", () => {
     const ran = vi.fn();
     render(<Harness commands={commandsWith(ran)} />);
@@ -42,6 +51,7 @@ describe("CommandPalette", () => {
 
     fireEvent.keyDown(input, { key: "ArrowUp" });
     expect(screen.getAllByRole("option")[2]).toHaveAttribute("aria-selected", "true");
+    expect(document.querySelector(".command-palette__highlight")).toHaveStyle({ transform: "translateY(200%)" });
     expect(input).toHaveAttribute("aria-activedescendant", screen.getAllByRole("option")[2].id);
     fireEvent.keyDown(input, { key: "ArrowDown" });
     fireEvent.keyDown(input, { key: "ArrowDown" });

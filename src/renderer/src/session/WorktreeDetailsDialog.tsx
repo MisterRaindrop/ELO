@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useFocusScope } from "../focus-scope";
 import type { Language } from "../../../shared/contracts";
 import type { WorktreeDetails } from "../../../shared/worktrees";
 import { worktreeLabel, type SidebarWorktreeView } from "./worktree-groups";
@@ -64,8 +65,9 @@ export function WorktreeDetailsDialog({
   const [notes, setNotes] = useState(worktree.details?.notes ?? "");
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const dialog = useRef<HTMLElement>(null);
+  useFocusScope(dialog, { kind: "modal", initialFocus: inputRef, onEscape: onClose });
   useEffect(() => {
-    inputRef.current?.focus();
     inputRef.current?.select();
   }, []);
 
@@ -80,16 +82,13 @@ export function WorktreeDetailsDialog({
   return (
     <div className="wtd-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section
+        ref={dialog}
         className="wtd-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="wtd-details-title"
         onKeyDown={(event) => {
           if (event.metaKey || event.ctrlKey) event.stopPropagation();
-          if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-          event.preventDefault();
-          event.stopPropagation();
-          onClose();
         }}
       >
         <h2 id="wtd-details-title">{t.detailsTitle}</h2>
@@ -158,7 +157,7 @@ export function WorktreeParentPickerDialog({
   const t = copy[language];
   const [selected, setSelected] = useState<string>(worktree.parentKey ?? "");
   const dialogRef = useRef<HTMLElement>(null);
-  useEffect(() => { dialogRef.current?.focus(); }, []);
+  useFocusScope(dialogRef, { kind: "modal", onEscape: onClose });
 
   return (
     <div className="wtd-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
@@ -171,10 +170,6 @@ export function WorktreeParentPickerDialog({
         aria-labelledby="wtd-parent-title"
         onKeyDown={(event) => {
           if (event.metaKey || event.ctrlKey) event.stopPropagation();
-          if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-          event.preventDefault();
-          event.stopPropagation();
-          onClose();
         }}
       >
         <h2 id="wtd-parent-title">{t.parentTitle}</h2>
@@ -232,8 +227,9 @@ export function WorktreeProjectGroupDialog({
   const [name, setName] = useState(defaultName);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const dialog = useRef<HTMLElement>(null);
+  useFocusScope(dialog, { kind: "modal", initialFocus: inputRef, onEscape: onClose });
   useEffect(() => {
-    inputRef.current?.focus();
     inputRef.current?.select();
   }, []);
 
@@ -247,16 +243,13 @@ export function WorktreeProjectGroupDialog({
   return (
     <div className="wtd-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section
+        ref={dialog}
         className="wtd-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="wtd-group-title"
         onKeyDown={(event) => {
           if (event.metaKey || event.ctrlKey) event.stopPropagation();
-          if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-          event.preventDefault();
-          event.stopPropagation();
-          onClose();
         }}
       >
         <h2 id="wtd-group-title">{t.groupTitle}</h2>

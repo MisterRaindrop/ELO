@@ -1,23 +1,105 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { builtinSkins, emptySkinLibrary, seasonalSkins } from "../../../shared/skins";
 import { effectCopy } from "./skin-copy";
 import type { SkinController } from "./useSkinLibrary";
 import { SkinStudio } from "./SkinStudio";
+import { SkinLayer } from "./SkinLayer";
+import type { ArtworkRequest } from "./skin-art";
 import { defaultDisplaySettings } from "../display-settings";
 import { animatedPack } from "../../../shared/__fixtures__/animation-fixture";
 
-vi.mock("./skin-art", async (importOriginal) => ({ ...await importOriginal<typeof import("./skin-art")>(), skinArtwork: () => "data:image/jpeg;base64,AA==" }));
 vi.mock("./AtmosphereEffect", () => ({ AtmosphereEffect: () => null, useReducedMotion: () => false }));
 vi.mock("./SkinTerminalPreview", () => ({ SkinTerminalPreview: ({ followSkin }: { followSkin: boolean }) => <div data-testid="terminal-preview" data-follow-skin={followSkin} /> }));
 vi.mock("./AnimatedWallpaper", () => ({ AnimatedWallpaper: ({ playing }: { playing: boolean }) => <canvas data-testid="animated-wallpaper" data-playing={playing} /> }));
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+const idle = new Map<number, () => void>();
+beforeEach(() => {
+  let id = 0;
+  vi.stubGlobal("requestIdleCallback", (callback: () => void) => { idle.set(++id, callback); return id; });
+  vi.stubGlobal("cancelIdleCallback", (handle: number) => { idle.delete(handle); });
+});
+afterEach(() => { cleanup(); idle.clear(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+function runNext(): void {
+  expect(idle.size).toBe(1);
+  const [id, callback] = [...idle][0];
+  idle.delete(id);
+  act(callback);
+}
 function controller(): SkinController {
   return { library: emptySkinLibrary(), ready: true, error: "", apply: vi.fn(async () => emptySkinLibrary()),
     importSkin: vi.fn(async () => emptySkinLibrary()), remove: vi.fn(async () => emptySkinLibrary()), exportSkin: vi.fn(async () => true) };
 }
 describe("Skin studio", () => {
+  it("opens on placeholders, prioritizes only the current wallpaper, and reuses small thumbnails on reopen", () => {
+    const requests: ArtworkRequest[] = [];
+    const workers: ArtworkWorker[] = [];
+    class ArtworkWorker {
+      constructor() { workers.push(this); }
+      terminate = vi.fn();
+      onmessage?: (event: { data: Blob }) => void;
+      postMessage = (message: ArtworkRequest) => requests.push(message);
+      deliver(): void { act(() => this.onmessage?.({ data: new Blob(["jpeg"]) })); }
+    }
+    vi.stubGlobal("Worker", ArtworkWorker);
+    vi.stubGlobal("OffscreenCanvas", class {});
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:skin");
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const studio = <SkinStudio controller={controller()} language="en" light onClose={vi.fn()} />;
+    const view = render(studio);
+    const spring = screen.getByRole("radio", { name: /Spring · Blossom/ });
+    expect(spring.firstElementChild?.getAttribute("style")).toContain("linear-gradient");
+    expect(workers).toHaveLength(0);
+    fireEvent.click(spring);
+    runNext();
+    expect(requests).toEqual([{ kind: "spring", width: 1440 }]);
+    expect(idle.size).toBe(0);
+    fireEvent.click(screen.getByRole("radio", { name: /Summer · Fireflies/ }));
+    expect(workers[0].terminate).toHaveBeenCalledOnce();
+    runNext();
+    expect(requests[1]).toEqual({ kind: "summer", width: 1440 });
+    workers[0].deliver();
+    expect(create).not.toHaveBeenCalled();
+    workers[1].deliver();
+    expect(view.container.querySelector(".skin-wallpaper")?.getAttribute("style")).toContain("blob:skin");
+    for (let i = 0; i < builtinSkins.length; i++) {
+      runNext();
+      expect(requests.at(-1)?.width).toBe(288);
+      expect(idle.size).toBe(0);
+      workers[1].deliver();
+    }
+    expect(spring.firstElementChild?.getAttribute("style")).toContain("blob:skin");
+    expect(workers[1].terminate).toHaveBeenCalledOnce();
+    view.unmount();
+    expect(revoke).toHaveBeenCalledTimes(builtinSkins.length + 1);
+    const reopened = render(studio);
+    expect(reopened.container.querySelectorAll('.skin-gallery span[style*="blob:skin"]')).toHaveLength(builtinSkins.length);
+    expect(idle.size).toBe(0);
+    fireEvent.click(screen.getByRole("radio", { name: /Aurora/ }));
+    expect(idle.size).toBe(1);
+    reopened.unmount();
+    expect(idle.size).toBe(0);
+  });
+
+  it("defers drawing and JPEG encoding without a worker and ignores a late blob after close", () => {
+    vi.stubGlobal("Worker", undefined);
+    const skin = builtinSkins[0];
+    const create = vi.spyOn(URL, "createObjectURL");
+    const draw = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+      return { canvas: this, scale: vi.fn(), fillRect: vi.fn() } as unknown as CanvasRenderingContext2D;
+    });
+    const encode = vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(() => {});
+    const view = render(<SkinLayer skin={skin} tuning={skin.tuning} />);
+    expect(draw).not.toHaveBeenCalled();
+    runNext();
+    expect(encode).toHaveBeenCalledWith(expect.any(Function), "image/jpeg", .9);
+    expect(encode.mock.contexts[0]).toMatchObject({ width: 1440, height: 900 });
+    view.unmount();
+    encode.mock.calls[0][0](new Blob(["late"]));
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("loads the saved skin when the library finishes loading after the studio opens", async () => {
     const state = controller();
     state.ready = false;
@@ -155,6 +237,27 @@ describe("Skin studio", () => {
     expect(confirm).toHaveBeenCalledOnce();
     expect(close).toHaveBeenCalledOnce(); expect(state.apply).not.toHaveBeenCalled();
     unmount(); expect(document.activeElement).toBe(opener); opener.remove();
+  });
+  it("keeps Tab inside the studio and gives composing text priority over discard", () => {
+    const close = vi.fn();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<SkinStudio controller={controller()} language="en" light onClose={close} />);
+    const first = screen.getByRole("button", { name: "Close skin studio" });
+    const last = screen.getByRole("button", { name: "Apply & close" });
+    expect(document.activeElement).toBe(first);
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(last);
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(document.activeElement).toBe(first);
+    fireEvent.click(screen.getByRole("radio", { name: /Aurora/ }));
+    const field = screen.getByRole("textbox", { name: "Name a custom copy" });
+    field.focus();
+    fireEvent.keyDown(field, { key: "Escape", isComposing: true });
+    expect(confirm).not.toHaveBeenCalled();
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(field);
   });
   it("asks before Escape, the close button or the backdrop discard unapplied edits", () => {
     const state = controller(), close = vi.fn();

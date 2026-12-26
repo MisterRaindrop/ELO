@@ -79,6 +79,13 @@ function defaultBridge(): StructuredChatBridge {
   return bridge;
 }
 
+/** A sidebar handoff can originate from a cold chat with no mounted feed. */
+export async function readStructuredChatQueue(chatId: string, bridge = defaultBridge()): Promise<NonNullable<ChatSnapshot["queuedMessages"]>> {
+  const { snapshot, chatId: source } = await bridge.invoke<StructuredChatSnapshotResult>(ipcChannels.structuredChatSnapshot, { chatId });
+  if (source !== chatId) throw new Error(activeLanguage() === "en" ? "Chat snapshot mismatch" : "聊天快照不匹配");
+  return snapshot.queuedMessages ?? [];
+}
+
 /** An IPC error as the user should read it (without Electron's "Error invoking remote method…"). */
 function userError(error: unknown): Error {
   const message = (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, "");
@@ -109,6 +116,12 @@ export class StructuredChatFeed implements ChatFeed {
 
   getSnapshot(): ChatSnapshot {
     return this.current;
+  }
+
+  /** During initial load or resync, an empty local queue is not authoritative. */
+  getSyncedQueue(): ChatSnapshot["queuedMessages"] {
+    if (this.version < 0 || this.refreshing || this.disposed || this.current.status === "unavailable") return undefined;
+    return this.current.queuedMessages ?? [];
   }
 
   subscribe(listener: (snapshot: ChatSnapshot) => void): () => void {

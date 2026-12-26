@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useFocusScope } from "../focus-scope";
 import { matchPaneShortcut, shouldHandleCommandPalette, useAppShortcuts, type UseAppShortcutsOptions } from "./use-app-shortcuts";
 
 function keyEvent(
@@ -77,6 +78,21 @@ describe("useAppShortcuts", () => {
     { altKey: true, code: "Space" },
   ];
 
+  it("leaves shortcuts to Monaco even if the keyboard event was retargeted", () => {
+    const options = mountShortcuts();
+    const editor = document.createElement("textarea");
+    editor.className = "inputarea";
+    document.body.append(editor);
+    const search = { metaKey: true, shiftKey: true, code: "KeyF" };
+    expect(press(search, editor)).toEqual(ignored);
+    editor.focus();
+    expect(press(search)).toEqual(ignored);
+    expect(press({ metaKey: true, key: "k" })).toEqual(ignored);
+    expect(options.openSearchPage).not.toHaveBeenCalled();
+    editor.blur();
+    expect(press(search)).toEqual(handled);
+  });
+
   it("switches to Chat and Work with ⌘1 and ⌘2 by physical key or character", () => {
     const { onSwitchMode, onToggleFloatingChat } = mountShortcuts();
     for (const init of [{ code: "Digit1", key: "&" }, { code: "Digit2", key: "é" }, { key: "1" }, { key: "2" }]) {
@@ -134,6 +150,48 @@ describe("useAppShortcuts", () => {
     expect(onToggleFloatingChat).not.toHaveBeenCalled();
     view.hidden = true;
     for (const init of shortcuts) expect(press(init)).toEqual(handled);
+  });
+
+  it("defers pane, mode and global commands to registered menus and lets only the palette toggle itself", () => {
+    const actions = mountShortcuts({ boardShown: true });
+    const terminal = document.createElement("div");
+    terminal.className = "workbench-terminal-layer";
+    const menu = document.createElement("button");
+    document.body.append(terminal, menu);
+    const root = { current: menu };
+    const escape = vi.fn();
+    const layer = renderHook(({ kind }: { kind: "menu" | "palette" }) => {
+      useFocusScope(root, { kind, onEscape: escape });
+    }, { initialProps: { kind: "menu" as "menu" | "palette" } });
+    for (const init of shortcuts) expect(press(init, menu)).toEqual(ignored);
+    expect(press({ metaKey: true, code: "KeyD" }, terminal)).toEqual(ignored);
+    expect(press({ metaKey: true, altKey: true, code: "KeyR" }, menu)).toEqual(ignored);
+    expect(press({ metaKey: true, key: "k" }, menu)).toEqual(ignored);
+    expect(press({ metaKey: true, shiftKey: true, code: "KeyB" }, menu)).toEqual(ignored);
+    press({ key: "Escape" }, menu);
+    expect(escape).toHaveBeenCalledOnce();
+    expect(actions.closeBoard).not.toHaveBeenCalled();
+    expect(actions.togglePalette).not.toHaveBeenCalled();
+    layer.rerender({ kind: "palette" });
+    expect(press({ metaKey: true, key: "k" }, menu)).toEqual(handled);
+    expect(actions.togglePalette).toHaveBeenCalledOnce();
+    layer.unmount();
+    press({ key: "Escape" });
+    expect(actions.closeBoard).toHaveBeenCalledOnce();
+  });
+
+  it("wraps Tab at the checked radio rather than an unchecked sibling", () => {
+    const dialog = document.createElement("section");
+    dialog.innerHTML = '<input type="radio" name="choice"><input type="radio" name="choice" checked><button>Close</button>';
+    document.body.append(dialog);
+    const first = dialog.querySelector<HTMLInputElement>(":checked")!;
+    const last = dialog.querySelector("button")!;
+    renderHook(() => useFocusScope({ current: dialog }, { kind: "modal", onEscape: vi.fn() }));
+    first.focus();
+    expect(press({ key: "Tab", shiftKey: true }, first).prevented).toBe(true);
+    expect(document.activeElement).toBe(last);
+    expect(press({ key: "Tab" }, last).prevented).toBe(true);
+    expect(document.activeElement).toBe(first);
   });
 
   it("leaves the keys available to callers without the optional callbacks", () => {

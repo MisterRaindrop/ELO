@@ -1,8 +1,7 @@
 import type { TerminalChunk } from "../../../shared/contracts";
+import { frameMs, minSlice, terminalFrameScheduler, type TerminalPanePriority } from "./TerminalFrameScheduler";
 
 const idleEchoChars = 512;
-const frameMs = 1000 / 120;
-const minSlice = 2 * 1024;
 const maxSlice = 128 * 1024;
 // Floating terminals have no upstream ACK window. Hand sustained overflow to xterm's own
 // bounded write buffer before queued packet objects or strings can exhaust the renderer heap.
@@ -17,6 +16,7 @@ interface Replay {
 interface Packet {
   chunk: TerminalChunk;
   replay?: Replay;
+  onResult?: (parsed: boolean) => void;
   failed?: boolean;
 }
 
@@ -32,7 +32,16 @@ export class TerminalFrameWriter {
   private queuedChars = 0;
   private flushing = false;
   private offset = 0;
-  private frame?: { id: number };
+  private readonly scheduler = terminalFrameScheduler();
+  private readonly task = {
+    priority: (): number => {
+      const pane = this.priority();
+      if (pane === "background") return 3;
+      if (this.queue[this.head]?.replay) return 2;
+      return pane === "focused" ? 0 : 1;
+    },
+    submit: (limit: number): number => this.submit(Math.min(limit, this.limit)),
+  };
   private lastWrite = -Infinity;
   private limit = 16 * 1024;
   private readonly pending = new Set<(parsed: boolean) => void>();
@@ -41,17 +50,19 @@ export class TerminalFrameWriter {
   constructor(
     private readonly write: (text: string, parsed: () => void, replay: boolean) => void,
     private readonly ack: (connectionId: string, chars: number, epoch: number) => void,
+    private readonly priority: () => TerminalPanePriority = () => "focused",
   ) {}
 
-  enqueue(chunk: TerminalChunk, replay?: Replay): void {
-    this.queue.push({ chunk, replay });
+  enqueue(chunk: TerminalChunk, replay?: Replay, onResult?: (parsed: boolean) => void): void {
+    this.queue.push({ chunk, replay, onResult });
     this.queuedChars += chunk.data.length;
     const overflow = !chunk.ack && !replay && (this.queue.length - this.head > maxUncreditedPackets || this.queuedChars > maxUncreditedChars);
     if (document.visibilityState === "hidden" || overflow) {
       // Chromium suspends rAF when the page goes into the background.
       this.flush();
-    } else if (this.pending.size === 0 && this.frame === undefined && chunk.data.length <= idleEchoChars
-      && !highSurrogate(chunk.data, chunk.data.length - 1) && performance.now() - this.lastWrite >= frameMs) {
+    } else if (!replay && this.pending.size === 0 && this.queue.length - this.head === 1 && chunk.data.length <= idleEchoChars
+      && !highSurrogate(chunk.data, chunk.data.length - 1) && performance.now() - this.lastWrite >= frameMs
+      && this.priority() === "focused" && this.scheduler.allowEcho(this.task)) {
       this.submit(this.limit);
     } else {
       this.schedule();
@@ -59,22 +70,13 @@ export class TerminalFrameWriter {
   }
 
   private schedule(): void {
-    if (this.head === this.queue.length || this.pending.size || this.frame !== undefined || this.disposed || this.flushing) return;
-    const frame = { id: 0 };
-    this.frame = frame;
-    frame.id = requestAnimationFrame((frameStart) => {
-      if (this.frame !== frame) return;
-      this.frame = undefined;
-      // Other panes may already have spent most of this display tick.
-      const remainingMs = frameMs - (performance.now() - frameStart);
-      this.submit(remainingMs < 3 ? minSlice : this.limit);
-    });
+    if (this.head === this.queue.length || this.pending.size || this.disposed || this.flushing) return;
+    this.scheduler.schedule(this.task);
   }
 
   /** Transfer pending data to xterm in FIFO order without waiting for another display tick. */
   flush(): void {
-    if (this.frame !== undefined) cancelAnimationFrame(this.frame.id);
-    this.frame = undefined;
+    this.scheduler.cancel(this.task);
     this.flushing = true;
     try {
       while (this.head < this.queue.length) this.submit(maxSlice, false);
@@ -83,7 +85,9 @@ export class TerminalFrameWriter {
     }
   }
 
-  private submit(limit: number, paced = true): void {
+  private submit(limit: number, paced = true): number {
+    const packets = this.queue;
+    const from = this.head;
     const first = this.queue[this.head];
     const { connectionId, ack } = first.chunk;
     const begin = this.offset === 0 ? first.replay?.before : undefined;
@@ -110,6 +114,8 @@ export class TerminalFrameWriter {
       // Tiny packets also cost JS time to assemble. Leave most of the 8.33 ms frame for xterm.
       if (paced && parts.length % 64 === 0 && performance.now() - start >= 1 && !highSurrogate(chunk.data, chunk.data.length - 1)) break;
     }
+    const complete = this.head;
+    const partial = this.offset > 0 ? packets[complete] : undefined;
     this.queuedChars -= length;
     if (this.head === this.queue.length || (this.head >= 512 && this.head * 2 >= this.queue.length)) {
       this.queue = this.queue.slice(this.head);
@@ -119,9 +125,25 @@ export class TerminalFrameWriter {
     this.lastWrite = start;
     const finish = (parsed: boolean): void => {
       if (!this.pending.delete(finish)) return;
-      if (!parsed) first.failed = true;
-      end?.after(parsed && !first.failed);
+      if (!parsed && partial) partial.failed = true;
+      try {
+        end?.after(parsed && !first.failed);
+      } catch {
+        parsed = false;
+      }
+      // ACK frees transport credit even when the write was rejected. Report
+      // success only after the last slice of a packet has actually parsed.
       if (ack && chars) this.ack(connectionId, chars, ack.epoch);
+      if (!this.disposed) {
+        for (let i = from; i < complete; i++) {
+          const packet = packets[i];
+          packet.onResult?.(parsed && !packet.failed);
+        }
+        if (!parsed && partial) {
+          partial.onResult?.(false);
+          partial.onResult = undefined;
+        }
+      }
       if (paced && length >= this.limit / 2) {
         const elapsed = performance.now() - start;
         // xterm starts asynchronous parses on a timer. Chromium can spend 4 ms just delivering
@@ -139,12 +161,12 @@ export class TerminalFrameWriter {
       // xterm rejects writes at its background safety watermark. Always release delivery credit.
       finish(false);
     }
+    return length;
   }
 
   dispose(): void {
     this.disposed = true;
-    if (this.frame !== undefined) cancelAnimationFrame(this.frame.id);
-    this.frame = undefined;
+    this.scheduler.cancel(this.task);
     for (const finish of this.pending) finish(false);
     for (let index = this.head; index < this.queue.length; index++) {
       const { chunk, replay } = this.queue[index];

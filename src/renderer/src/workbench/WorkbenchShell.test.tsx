@@ -225,10 +225,16 @@ describe("WorkbenchShell", () => {
     initial = openWorkbenchItem(initial, { id: "file:c", kind: "file", title: "c.sql" });
     render(<Harness initial={initial} />);
 
-    fireEvent.contextMenu(screen.getByRole("tab", { name: /a\.cpp/ }));
-    expect(screen.getByRole("menu")).toBeTruthy();
-    expect(screen.getAllByRole("button", { name: /b\.md/ })).toHaveLength(2);
-    fireEvent.click(screen.getByRole("button", { name: "关闭右侧标签" }));
+    const tab = screen.getByRole("tab", { name: /a\.cpp/ });
+    tab.focus();
+    fireEvent.contextMenu(tab);
+    expect(screen.getByRole("menu")).toContainElement(document.activeElement as HTMLElement);
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(tab).toHaveFocus();
+    fireEvent.contextMenu(tab);
+    expect(screen.getAllByRole("menuitem", { name: /b\.md/ })).toHaveLength(2);
+    fireEvent.click(screen.getByRole("menuitem", { name: "关闭右侧标签" }));
 
     expect(screen.queryByRole("tab", { name: /c\.sql/ })).toBeNull();
     expect(screen.getByRole("tab", { name: /a\.cpp/ })).toBeTruthy();

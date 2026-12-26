@@ -5,6 +5,7 @@
 // into the repository. `.worktreeinclude` (files copied into each new worktree) stays in the
 // repository, as before.
 import { useEffect, useRef, useState } from "react";
+import { useFocusScope } from "../focus-scope";
 import type { Language } from "../../../shared/contracts";
 import { normalizeSharedDirectory, worktreeChannels, type WorktreeLaunchMode, type WorktreeRepoSettings, type WorktreeSettingsSaveResult } from "../../../shared/worktrees";
 import type { WorktreeInvoke } from "./useWorktreeOverviews";
@@ -108,7 +109,6 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
     return () => { active = false; };
     // Read once per repository.
   }, [hostId, repo, invoke]);
-  useEffect(() => { dialog.current?.focus(); }, []);
 
   const lines = shared.split("\n").map((line) => line.trim()).filter(Boolean);
   const invalid = lines.filter((line) => !normalizeSharedDirectory(line));
@@ -146,6 +146,7 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
     );
   };
   const close = (): void => { if (state !== "saving") onClose(); };
+  useFocusScope(dialog, { kind: "modal", onEscape: close });
 
   return (
     <div className="wtd-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
@@ -164,10 +165,6 @@ export function WorktreeSettingsDialog({ language, hostId, repo, name, invoke, g
               save();
             }
           }
-          if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-          event.preventDefault();
-          event.stopPropagation();
-          close();
         }}
       >
         <h2 id="wts-title">{t.title(name)}</h2>

@@ -1,6 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
 import type { Language } from "../../../shared/contracts";
 import type { UpdateState } from "../../../shared/updater-contracts";
+import { useFocusScope } from "../focus-scope";
 import { CloseSymbol } from "../workbench/symbols";
 import type { UpdateConfirmationState } from "./useAppUpdater";
 import "./updater.css";
@@ -126,13 +127,21 @@ export function UpdateDialog({
 }: UpdateDialogProps): React.JSX.Element | null {
   const dialogRef = useRef<HTMLElement>(null);
 
-  useEffect(() => {
-    if (open) dialogRef.current?.focus();
-  }, [open]);
+  const deferRestart = useRef<HTMLButtonElement>(null);
+  const isInstalling = state.phase === "installing";
+  const confirming = state.phase === "downloaded" && Boolean(confirmInfo);
+  // The restart button changes into a force-install action. Never leave focus on it
+  // across confirmation or a second Enter could accept without reviewing active work.
+  useFocusScope(dialogRef, {
+    kind: "modal",
+    enabled: open,
+    initialFocus: confirming ? deferRestart : "root",
+    focusKey: isInstalling ? "installing" : confirming ? "confirm" : "update",
+    onEscape: () => { if (!isInstalling) onDismiss(); },
+  });
 
   if (!open) return null;
   const t = copy[language];
-  const isInstalling = state.phase === "installing";
   const percent = Math.round(state.progress?.percent ?? 0);
 
   return (
@@ -150,11 +159,6 @@ export function UpdateDialog({
         aria-labelledby="update-dialog-title"
         tabIndex={-1}
         ref={dialogRef}
-        onKeyDown={(event) => {
-          if (isInstalling || event.key !== "Escape" || event.nativeEvent.isComposing) return;
-          event.preventDefault();
-          onDismiss();
-        }}
       >
         <header>
           <div>
@@ -237,7 +241,7 @@ export function UpdateDialog({
           {state.phase === "downloaded" ? (
             confirmInfo ? (
               <>
-                <button type="button" className="button-secondary" onClick={onDismiss}>{t.cancelRestart}</button>
+                <button ref={deferRestart} type="button" className="button-secondary" onClick={onDismiss}>{t.cancelRestart}</button>
                 <button type="button" className="button-primary" onClick={() => onInstall(true)}>{t.saveAndRestart}</button>
               </>
             ) : (

@@ -40,7 +40,6 @@ export function skinVariables(skin: SkinResource, tuning: SkinTuning, light: boo
   } as CSSProperties;
 }
 
-const cache = new Map<SkinArt, string>();
 const scenes: Record<Exclude<SkinArt, SeasonArt>, [string, string, string]> = {
   classic: ["#101513", "#182c26", "#356854"],
   aurora: ["#04141e", "#0a3743", "#24505b"],
@@ -48,21 +47,22 @@ const scenes: Record<Exclude<SkinArt, SeasonArt>, [string, string, string]> = {
   abyss: ["#070d29", "#122a62", "#235e82"],
   rose: ["#1b1737", "#634669", "#bb889f"],
 };
-// Original procedural artwork: packaged with the app, no remote assets or licenses.
-export function skinArtwork(skin: SkinResource): string {
-  if (skin.source.kind === "animation") return skin.source.posterUrl;
-  if (skin.source.kind === "image") return skin.source.dataUrl;
-  const kind = skin.source.art;
-  if (cache.has(kind)) return cache.get(kind)!;
-  const canvas = document.createElement("canvas");
-  canvas.width = 1440; canvas.height = 900;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return "";
+// Use the original scene coordinates on both the small gallery canvas and the wallpaper.
+export interface ArtworkRequest {
+  kind: SkinArt;
+  width: 288 | 1440;
+}
+
+export function drawSkinArtwork(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, kind: SkinArt): void {
+  const w = 1440, h = 900;
+  const scale = ctx.canvas.width / w;
+  ctx.scale(scale, scale);
   if (kind === "spring" || kind === "summer" || kind === "autumn" || kind === "winter") {
-    drawSeasonArtwork(ctx, kind, canvas.width, canvas.height, seeded(8100 + ["spring", "summer", "autumn", "winter"].indexOf(kind) * 91));
-    const image = canvas.toDataURL("image/jpeg", .9); cache.set(kind, image); return image;
+    // The season artist uses only the shared 2D drawing methods.
+    drawSeasonArtwork(ctx as CanvasRenderingContext2D, kind, w, h, seeded(8100 + ["spring", "summer", "autumn", "winter"].indexOf(kind) * 91));
+    return;
   }
-  const w = canvas.width, h = canvas.height, random = seeded(9204 + Object.keys(scenes).indexOf(kind) * 91);
+  const random = seeded(9204 + Object.keys(scenes).indexOf(kind) * 91);
   const colors = scenes[kind], glow = builtinSkins.find((item) => item.id === kind)!.palette[0];
   if (kind === "classic") {
     ctx.fillStyle = "#101513"; ctx.fillRect(0, 0, w, h);
@@ -70,7 +70,7 @@ export function skinArtwork(skin: SkinResource): string {
     ctx.fillStyle = "#253029";
     for (let i = 0; i < 3; i++) ctx.fillRect(w * (.24 + i * .24), h * .22, w * .21, h * .66);
     ctx.fillStyle = "#a7f2d1"; ctx.fillRect(w * .24, h * .11, w * .14, h * .025);
-    const image = canvas.toDataURL("image/jpeg", .88); cache.set(kind, image); return image;
+    return;
   }
   const sky = ctx.createLinearGradient(0, 0, w * .2, h);
   colors.forEach((color, i) => sky.addColorStop(i / 2, color));
@@ -83,7 +83,7 @@ export function skinArtwork(skin: SkinResource): string {
     for (let j = 0; j < 6; j++) {
       const line = ctx.createLinearGradient(0, 0, w, h * .75);
       line.addColorStop(0, "#48ffd500"); line.addColorStop(.3, "#64ffdf30"); line.addColorStop(.67, "#c2acff24"); line.addColorStop(1, "#7ffff000");
-      ctx.strokeStyle = line; ctx.lineWidth = 22 + j * 19; ctx.filter = `blur(${13 + j * 4}px)`;
+      ctx.strokeStyle = line; ctx.lineWidth = 22 + j * 19; ctx.filter = `blur(${(13 + j * 4) * scale}px)`;
       ctx.beginPath(); ctx.moveTo(-80, h * .66 + j * 12);
       ctx.bezierCurveTo(w * .14, -h * .13 + j * 17, w * .59, h * .79 - j * 34, w * 1.12, -h * .21 + j * 24); ctx.stroke();
     }
@@ -133,7 +133,4 @@ export function skinArtwork(skin: SkinResource): string {
     }
     ctx.restore();
   }
-  const image = canvas.toDataURL("image/jpeg", .88);
-  cache.set(kind, image);
-  return image;
 }

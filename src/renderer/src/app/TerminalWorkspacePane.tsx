@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import {
   ipcChannels,
   type HostRecord,
@@ -20,8 +20,9 @@ import { sessionAgent, sessionDirectory, type TerminalNotes } from "../session/p
 import { runtimeLabel } from "../session/SessionHub";
 import { AgentGlyph, ChatIcon, CloseIcon, HomeIcon, PlugIcon, SplitDownIcon, SplitIcon } from "../shell/icons";
 import { SessionTerminalView } from "./SessionTerminalView";
+import { useRuntimeSession } from "./session-runtime";
 import { isTransientTerminalError } from "./terminal-reconnect";
-import { leafIds, paneRects, type PaneDirection } from "../terminal/split-layout";
+import { paneRects, type PaneDirection, type TerminalSplitNode } from "../terminal/split-layout";
 import { TerminalSessionDropLayer } from "../terminal/TerminalSessionDropLayer";
 import { paneStyle, TerminalSplitDividers } from "../terminal/TerminalSplitDividers";
 import type { TerminalSkinAppearance } from "../terminal/terminal-skin";
@@ -98,9 +99,15 @@ export interface TerminalWorkspacePaneProps {
   dropSessionOnPane: (sessionId: string, paneId: string, side: PaneDirection) => void;
 }
 
+function PaneRuntimeLabel({ session, language, connected }: { session: SessionRecord; language: Language; connected: boolean }) {
+  const liveSession = useRuntimeSession(session);
+  return <small>{runtimeLabel(liveSession, language, connected)}</small>;
+}
+
 export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.JSX.Element {
   const actions = useRef(props);
   const [retryRequest, setRetryRequest] = useState<{ sessionId: string }>();
+  const [preview, setPreview] = useState<{ base: TerminalSplitNode; root: TerminalSplitNode }>();
   useLayoutEffect(() => { actions.current = props; }, [props]);
   const {
     openedSessions, sessionsById, sessionNames, hostsById, paneTabs, terminalLayouts, setTerminalLayouts, mode, activeTerminalSessionId,
@@ -111,6 +118,10 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
     frontTerminalSessionId, frontLayout, loading,
     detachPane, canDropSessionOnPane, dropSessionOnPane,
   } = props;
+  const activeLayout = activeTerminalSessionId ? terminalLayouts[activeTerminalSessionId] : undefined;
+  const root = activeLayout && !activeLayout.expandedLeafId ? activeLayout.root : undefined;
+  const displayedRoot = preview && preview.base === root ? preview.root : root;
+  const rects = useMemo(() => displayedRoot ? paneRects(displayedRoot) : undefined, [displayedRoot]);
   return (
     <>
       {openedSessions.map((session) => {
@@ -120,7 +131,7 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
         const layout = terminalLayouts[tabId];
         const expandedPane = layout?.expandedLeafId;
         const active = mode === "terminal" && tabId === activeTerminalSessionId && (!expandedPane || expandedPane === session.id);
-        const paneRect = layout && active && !expandedPane ? paneRects(layout.root)[session.id] : undefined;
+        const paneRect = layout && active && !expandedPane ? rects?.[session.id] : undefined;
         const paneFocused = !layout || (expandedPane ?? layout.activeLeafId) === session.id;
         const takeFocus = active && paneFocused && !props.settingsOpen && frontTerminalSessionId === tabId;
         const switching = props.switching.has(`terminal:${session.id}`);
@@ -171,9 +182,9 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
                 ) : null}
                 {paneDirectory ? <span className="pane-head__path" title={paneDirectory}>{paneDirectory}</span> : null}
               </div>
-              {layout ? (
-                <small>{gone ? (language === "zh-CN" ? "已结束" : "Ended") : runtimeLabel(session, language, Boolean(connectionId))}</small>
-              ) : null}
+              {layout && (gone
+                ? <small>{language === "zh-CN" ? "已结束" : "Ended"}</small>
+                : <PaneRuntimeLabel session={session} language={language} connected={Boolean(connectionId)} />)}
               <div className="terminal-workspace__pane-actions">
                 <span data-terminal-history-slot="" />
                 {layout && canContinueInChat ? (
@@ -283,10 +294,9 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
           </section>
         );
       })}
-      {frontTerminalSessionId && frontLayout && !frontLayout.expandedLeafId ? (() => {
-        const rects = paneRects(frontLayout.root);
+      {frontTerminalSessionId && frontLayout && displayedRoot && rects ? (() => {
         // A pane whose session went before Moshi started has no record left to show.
-        const lost = loading ? [] : leafIds(frontLayout.root).filter((id) =>
+        const lost = loading ? [] : Object.keys(rects).filter((id) =>
           !sessionsById.has(id) && !sessionNames.has(id));
         return (
           <>
@@ -300,13 +310,20 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
               </section>
             ))}
             <TerminalSplitDividers
+              key={frontTerminalSessionId}
               thickness={displaySettings.terminalDividerThickness}
-              root={frontLayout.root}
-              onChange={(root, done) => {
+              root={displayedRoot}
+              onChange={(nextRoot, done) => {
                 layoutDragging.current = !done;
+                if (!done) {
+                  setPreview({ base: frontLayout.root, root: nextRoot });
+                  return;
+                }
+                setPreview(undefined);
                 setTerminalLayouts((current) => {
                   const latest = current[frontTerminalSessionId];
-                  return latest ? { ...current, [frontTerminalSessionId]: { ...latest, root } } : current;
+                  if (!latest || latest.root !== frontLayout.root || nextRoot === latest.root) return current;
+                  return { ...current, [frontTerminalSessionId]: { ...latest, root: nextRoot } };
                 });
               }}
             />
@@ -317,6 +334,7 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
         <TerminalSessionDropLayer
           tabId={frontTerminalSessionId}
           layout={frontLayout}
+          rects={rects}
           canDrop={canDropSessionOnPane}
           onDrop={dropSessionOnPane}
         />

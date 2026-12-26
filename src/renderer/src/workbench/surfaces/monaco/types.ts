@@ -40,7 +40,7 @@ export interface MonacoCodeSurfaceProps {
   openTarget?: MonacoCodeOpenTarget | null;
   gitState?: GitSidebarState;
   onRefreshGit?(): void;
-  onReadRemoteDirectory(path: string): Promise<RemoteDirectoryListing>;
+  onReadRemoteDirectory(path: string, signal?: AbortSignal): Promise<RemoteDirectoryListing>;
   onSendToSession?(prompt: string, reviewReceiptId?: string): Promise<void>;
   onOpenInVSCode?(path: string): Promise<void>;
   onOpenSettings?(page: "codeEditor" | "shortcuts"): void;

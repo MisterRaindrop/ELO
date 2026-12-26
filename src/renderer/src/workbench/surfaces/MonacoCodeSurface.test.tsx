@@ -5,7 +5,7 @@ import { StrictMode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { gitActionChannels } from "../../../../shared/git-actions";
-import { ipcChannels, type RemoteGitStatus } from "../../../../shared/contracts";
+import { ipcChannels, type RemoteDirectoryListing, type RemoteGitStatus } from "../../../../shared/contracts";
 import { surfaceWorkbenchChannels as ch, type CodeSurfaceTransfer, type SurfaceWorkbenchEvent } from "../../../../shared/surface-workbench";
 import { MonacoCodeSurface } from "./MonacoCodeSurface";
 import { CodeGitGraphTab } from "./CodeGitGraphTab";
@@ -505,7 +505,7 @@ it("recovers from a directory error and keeps footer controls outside the resiza
   expect(screen.queryByText(/remote-directory:list/)).toBeNull();
   fireEvent.click(retry);
   expect(await screen.findByText("a.ts")).toBeVisible();
-  expect(read).toHaveBeenLastCalledWith("/restricted");
+  expect(read).toHaveBeenLastCalledWith("/restricted", expect.any(AbortSignal));
   const footer = view.container.querySelector(".monaco-code > .monaco-code__footer")!;
   expect(footer.querySelectorAll(".monaco-code__index-status")).toHaveLength(2);
   expect(footer.querySelectorAll("button")[1].title).toContain(footer.querySelectorAll("button")[1].textContent);
@@ -526,5 +526,119 @@ it("retries the failed subtree without hiding its siblings", async () => {
   expect(screen.getByRole("alert")).toHaveTextContent("检查主机连接");
   fireEvent.click(retry);
   expect(await screen.findByTitle("/repo/src/test.ts")).toBeVisible();
-  expect(read).toHaveBeenLastCalledWith("/repo/src");
+  expect(read).toHaveBeenLastCalledWith("/repo/src", expect.any(AbortSignal));
+});
+
+it("keeps independent retry rows and correct keyboard offsets in a windowed tree", async () => {
+  const root = "/tree-retry";
+  const folders = ["a", "b"].map(name => ({
+    path: root + "/" + name, name, kind: "directory" as const, symbolicLink: false, size: 0,
+  }));
+  const files = Array.from({ length: 200 }, (_, i) => {
+    const name = String(i).padStart(3, "0") + ".ts";
+    return { path: root + "/" + name, name, kind: "file" as const, symbolicLink: false, size: 0 };
+  });
+  vi.stubGlobal("moshi", { invoke: vi.fn(async () => undefined), onSurfaceWorkbench: () => () => {} });
+  const read = vi.fn().mockResolvedValueOnce({ path: root, entries: [...folders, ...files] })
+    .mockRejectedValueOnce(new Error("EACCES"))
+    .mockRejectedValueOnce(new Error("ETIMEDOUT"))
+    .mockResolvedValueOnce({ path: folders[0].path, entries: [{ ...files[0], path: root + "/a/ok.ts", name: "ok.ts" }] });
+  const view = render(<MonacoCodeSurface hostId="retry" workspacePath={root} language="en" colorScheme="dark"
+    onReadRemoteDirectory={read} />);
+  fireEvent.click(await screen.findByTitle(folders[0].path));
+  fireEvent.click(screen.getByTitle(folders[1].path));
+  await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+  fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]);
+  const recovered = await screen.findByTitle(root + "/a/ok.ts");
+  expect(screen.getByRole("alert")).toHaveTextContent("Check the host connection");
+  const tree = view.container.querySelector<HTMLElement>(".monaco-code__tree")!;
+  const alertHeight = parseInt(screen.getByRole("alert").style.height, 10);
+  fireEvent.keyDown(recovered, { key: "End" });
+  const last = await screen.findByTitle(files.at(-1)!.path);
+  expect(last).toHaveFocus();
+  expect(tree.scrollTop).toBe((files.length + 3) * 23 + alertHeight + 3 - 640);
+  fireEvent.keyDown(last, { key: "Home" });
+  expect(screen.getByRole("button", { name: "Retry" })).toHaveAttribute("title", folders[1].path);
+  expect(tree.querySelectorAll("[data-entry]").length).toBeLessThan(64);
+});
+
+it("keeps workspace changes, collapse and same-path host switches from publishing stale listings", async () => {
+  const root = "/tree-queue";
+  const folder = root + "/src";
+  const directory = { path: folder, name: "src", kind: "directory" as const, symbolicLink: false, size: 0 };
+  const pending: Array<{ signal: AbortSignal; resolve(name: string): void }> = [];
+  const read = vi.fn(async (path: string, signal?: AbortSignal) => {
+    if (path === root) return { path, entries: [directory] };
+    return new Promise<RemoteDirectoryListing>(resolve => {
+      pending.push({
+        signal: signal!,
+        resolve: name => resolve({ path, entries: [{ ...directory, path: folder + "/" + name, name, kind: "file" }] }),
+      });
+    });
+  });
+  const listeners = new Set<(event: SurfaceWorkbenchEvent) => void>();
+  vi.stubGlobal("moshi", {
+    invoke: vi.fn(async () => undefined),
+    onSurfaceWorkbench: (listener: (event: SurfaceWorkbenchEvent) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  });
+  const show = (hostId: string) => (
+    <MonacoCodeSurface hostId={hostId} workspacePath={root} language="en" colorScheme="dark" onReadRemoteDirectory={read} />
+  );
+  const view = render(show("first"));
+  fireEvent.click(await screen.findByText("src"));
+  expect(pending).toHaveLength(1);
+  act(() => {
+    for (let i = 0; i < 8; i++) {
+      for (const listener of listeners) listener({
+        type: "workspace-fs-changed", hostId: "first", rootPath: root, gitChanged: true, changedPaths: [],
+      });
+    }
+  });
+  expect(pending).toHaveLength(1);
+  await act(async () => pending[0].resolve("obsolete"));
+  await waitFor(() => expect(pending).toHaveLength(2));
+  expect(screen.queryByText("obsolete")).toBeNull();
+  fireEvent.click(screen.getByText("src"));
+  expect(pending[1].signal.aborted).toBe(true);
+  fireEvent.click(screen.getByText("src"));
+  expect(pending).toHaveLength(3);
+  view.rerender(show("second"));
+  expect(pending[2].signal.aborted).toBe(true);
+  fireEvent.click(await screen.findByText("src"));
+  await act(async () => {
+    pending[3].resolve("current");
+    pending[2].resolve("wrong host");
+    pending[1].resolve("collapsed");
+  });
+  expect(await screen.findByText("current")).toBeInTheDocument();
+  expect(screen.queryByText("wrong host")).toBeNull();
+  expect(screen.queryByText("collapsed")).toBeNull();
+});
+
+it("windows a 2,000-entry tree and focuses rows outside the mounted region", async () => {
+  const root = "/tree-window";
+  const entries = Array.from({ length: 2_000 }, (_, i) => {
+    const name = `file-${String(i).padStart(4, "0")}.ts`;
+    return { path: root + "/" + name, name, kind: "file" as const, symbolicLink: false, size: 0 };
+  });
+  vi.stubGlobal("moshi", { invoke: vi.fn(async () => undefined), onSurfaceWorkbench: () => () => {} });
+  const view = render(<MonacoCodeSurface hostId="window" workspacePath={root} language="en" colorScheme="dark"
+    onReadRemoteDirectory={async path => ({ path, entries })} />);
+  const first = (await screen.findByText("file-0000.ts")).closest("button")!;
+  const tree = view.container.querySelector<HTMLElement>(".monaco-code__tree")!;
+  expect(tree.querySelectorAll("[data-entry]").length).toBeLessThan(64);
+  expect(screen.queryByText("file-1999.ts")).toBeNull();
+  first.focus();
+  fireEvent.keyDown(first, { key: "End" });
+  const last = (await screen.findByText("file-1999.ts")).closest("button")!;
+  expect(last).toHaveFocus();
+  expect(tree.scrollTop).toBeGreaterThan(40_000);
+  fireEvent.keyDown(last, { key: "Home" });
+  expect(screen.getByText("file-0000.ts").closest("button")).toHaveFocus();
+  fireEvent.scroll(tree, { target: { scrollTop: 23_000 } });
+  expect(screen.getByText("file-1000.ts")).toBeInTheDocument();
+  expect(tree.querySelectorAll("[data-entry]").length).toBeLessThan(64);
 });

@@ -13,6 +13,7 @@ import { VoiceRuntimePanel } from "../voice/VoiceRuntimePanel";
 import { updateVoiceFeatureSettings, useVoiceFeatureSettings } from "../voice/voice-plugin";
 import { PluginInstallDialog } from "./PluginInstallDialog";
 import { ThirdPartyPluginsSection } from "./ThirdPartyPluginsSection";
+import { SKIN_STUDIO_PLUGIN_KEY, VOICE_ASSISTANT_PLUGIN_KEY } from "./builtin-keys";
 import "./plugins.css";
 
 const workerStates: Record<PluginWorkerState, string> = {
@@ -68,8 +69,7 @@ const enCapabilities: Record<keyof typeof PLUGIN_CAPABILITY_LABELS, string> = {
 const message = (reason: unknown): string =>
   reason instanceof Error ? reason.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/u, "") : String(reason);
 
-export const SKIN_STUDIO_PLUGIN_KEY = "moshi.skin-studio";
-export const VOICE_ASSISTANT_PLUGIN_KEY = "moshi.voice-assistant";
+export { SKIN_STUDIO_PLUGIN_KEY, VOICE_ASSISTANT_PLUGIN_KEY } from "./builtin-keys";
 
 const voiceAssistant: Omit<PluginSummary, "enabled"> = {
   key: VOICE_ASSISTANT_PLUGIN_KEY,

@@ -480,9 +480,9 @@ export function BotWorkspace({
   // conversation itself is only a moment's stand-in, not a place to go back to.
   const threadPending = Boolean(threadSelection[parentConversationId]) && !activeThread && threads.length === 0;
   useLayoutEffect(() => {
-    if (threadPending) return;
+    if (threadPending || (!loaded && !loadError)) return;
     onConversationChange?.(activeConversationId || undefined);
-  }, [activeConversationId, onConversationChange, threadPending]);
+  }, [activeConversationId, loadError, loaded, onConversationChange, threadPending]);
   parentIdRef.current = parentConversationId;
   threadIdRef.current = activeThread?.id;
   const selectThread = useCallback((parentId: string, threadId: string | undefined): void => {

@@ -5,12 +5,19 @@ import { acknowledgeVisibleSessions } from "../activity/activity-focus";
 import { terminalAreaVisible, useOverlayOverTerminals } from "../activity/terminal-exposure";
 import { CommandPalette, type PaletteCommand } from "../CommandPalette";
 import { sessionDirectory, type TerminalNotes } from "../session/projects";
+import { useSessionTitles } from "../session/use-session-titles";
 import { isPathMuted } from "../session/worktree-groups";
 import { RightSurfacePanel, type RightSurfacePanelProps } from "../workbench/surfaces/RightSurfacePanel";
 
 const PaletteOpen = createContext(false);
 const OverlayCovers = createContext(false);
 export const SetPaletteOpen = createContext<Dispatch<SetStateAction<boolean>>>(() => {});
+
+export function useWorkspaceCovered(): boolean {
+  const open = useContext(PaletteOpen);
+  const covered = useContext(OverlayCovers);
+  return open || covered;
+}
 
 export function WorkspaceOverlayProvider({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
@@ -25,10 +32,11 @@ export function WorkspaceOverlayProvider({ children }: { children: ReactNode }) 
 }
 
 export function WorkspaceCommandPalette({ getCommands, ...props }: Omit<ComponentProps<typeof CommandPalette>, "commands" | "open"> & {
-  getCommands(): PaletteCommand[];
+  getCommands(sessionTitlesById: ReadonlyMap<string, string>): PaletteCommand[];
 }) {
   const open = useContext(PaletteOpen);
-  const commands = useMemo(() => open ? getCommands() : [], [getCommands, open]);
+  const { titlesById } = useSessionTitles(open);
+  const commands = useMemo(() => open ? getCommands(titlesById) : [], [getCommands, open, titlesById]);
   return <CommandPalette {...props} open={open} commands={commands} />;
 }
 

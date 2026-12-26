@@ -19,6 +19,7 @@ import { type AutopilotSidebarRun, AutopilotWorkspace, buildNativeResumeCommand 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -527,7 +528,69 @@ describe("AutopilotWorkspace", () => {
     expect(handled).toHaveBeenCalledTimes(2);
   });
 
+  it("does not read behind a hidden workspace, an unfocused window or a hidden document", async () => {
+    const { client } = createMockClient();
+    const props = { client, hosts: MOCK_HOSTS, tasks: MOCK_TASKS };
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const view = render(<AutopilotWorkspace {...props} active={false} />);
+    await screen.findByText("CI 失败自动修复");
+    expect(client.runDetail).not.toHaveBeenCalled();
+    expect(client.runMarkRead).not.toHaveBeenCalled();
+    view.rerender(<AutopilotWorkspace {...props} active />);
+    await screen.findByText("Token 过期边界未使用宽容窗口");
+    fireEvent.focus(window);
+    expect(client.runMarkRead).not.toHaveBeenCalled();
+    fireEvent.blur(window);
+    visibility.mockReturnValue("visible");
+    fireEvent(document, new Event("visibilitychange"));
+    expect(client.runMarkRead).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.focus(window); fireEvent.focus(window); });
+    expect(client.runMarkRead).toHaveBeenCalledExactlyOnceWith("run-inbox");
+  });
+
+  it("deduplicates stale unread snapshots but acknowledges a new revision only with its detail", async () => {
+    const { client } = createMockClient();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const onSummaryChange = vi.fn();
+    render(<AutopilotWorkspace client={client} hosts={MOCK_HOSTS} tasks={MOCK_TASKS} onSummaryChange={onSummaryChange} />);
+    await waitFor(() => expect(client.runMarkRead).toHaveBeenCalledOnce());
+    const refresh = async () => {
+      await act(async () => { vi.mocked(client.onAutopilotChanged).mock.calls[0][0]({ reason: "ready" }); });
+    };
+    await refresh();
+    expect(client.runMarkRead).toHaveBeenCalledOnce();
+    expect(onSummaryChange).toHaveBeenLastCalledWith(expect.objectContaining({ unreadInbox: 0 }));
+
+    const next = buildMockSnapshot();
+    next.runs[0] = { ...next.runs[0], updatedAt: "2026-11-26T12:00:00Z" };
+    vi.mocked(client.snapshot).mockResolvedValue(next);
+    await refresh();
+    expect(client.runMarkRead).toHaveBeenCalledOnce();
+    expect(onSummaryChange).toHaveBeenLastCalledWith(expect.objectContaining({ unreadInbox: 1 }));
+    vi.mocked(client.runDetail).mockResolvedValue(buildMockDetail(next));
+    await refresh();
+    expect(client.runMarkRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not mark a failed detail request or an obscured overview as read", async () => {
+    const { client } = createMockClient();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    vi.mocked(client.runDetail).mockRejectedValueOnce(new Error("not loaded"));
+    const props = { client, hosts: MOCK_HOSTS, tasks: MOCK_TASKS };
+    const view = render(<AutopilotWorkspace {...props} />);
+    await screen.findByText("not loaded");
+    expect(client.runMarkRead).not.toHaveBeenCalled();
+    view.rerender(<AutopilotWorkspace {...props} covered />);
+    await act(async () => { vi.mocked(client.onAutopilotChanged).mock.calls[0][0]({ reason: "ready" }); });
+    await screen.findByText("Token 过期边界未使用宽容窗口");
+    expect(client.runMarkRead).not.toHaveBeenCalled();
+    view.rerender(<AutopilotWorkspace {...props} />);
+    await waitFor(() => expect(client.runMarkRead).toHaveBeenCalledExactlyOnceWith("run-inbox"));
+  });
+
   it("reports ordered, localized sidebar runs and selection separately from the summary", async () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const { client } = createMockClient();
     const snapshot = buildMockSnapshot();
     const [inbox, running, done] = snapshot.runs;
@@ -598,6 +661,7 @@ describe("AutopilotWorkspace", () => {
   });
 
   it("loads snapshot, reports summary badges, renders 4-in-1 workbench, and handles decision/approval/ship", async () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const { client } = createMockClient();
     const onSummaryChange = vi.fn();
     const onOpenTerminalPath = vi.fn();

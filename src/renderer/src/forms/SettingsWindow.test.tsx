@@ -58,7 +58,7 @@ describe("SettingsWindow", () => {
     await act(async () => { render(<SettingsWindow {...base({ language, initialPage: "hosts", hosts, invoke: invoke as never })} />); });
     const navigation = screen.getByRole("navigation", { name: language === "en" ? "Settings pages" : "设置页面" });
     expect(within(navigation).getByText(label)).toBeInTheDocument();
-    expect(document.querySelector(".ssh-hosts .settings-page-title")).toHaveTextContent(label);
+    await waitFor(() => expect(document.querySelector(".ssh-hosts .settings-page-title")).toHaveTextContent(label));
     fireEvent.click(screen.getByRole("button", { name: language === "en" ? "Add host" : "添加主机" }));
     expect(document.querySelector(".ssh-hosts--detail .settings-page-title")).toHaveTextContent(label);
     fireEvent.click(within(navigation).getByRole("button", { name: language === "en" ? "Appearance" : "外观" }));
@@ -87,7 +87,7 @@ describe("SettingsWindow", () => {
     expect(screen.getByRole("button", { name: "从 Warp 导入" })).toBeInTheDocument();
   });
 
-  it("moves Skin Studio management to Plugins and exposes Orca Appearance controls in English", () => {
+  it("moves Skin Studio management to Plugins and exposes Orca Appearance controls in English", async () => {
     const onOpenSkinStudio = vi.fn();
     render(
       <TerminalSettingsContext.Provider value={{ hosts: [], skinName: "Spring", invoke: vi.fn(), onOpen: vi.fn(), onCloseView: vi.fn() }}>
@@ -125,17 +125,17 @@ describe("SettingsWindow", () => {
       </TerminalSettingsContext.Provider>,
     );
     expect(screen.queryByRole("button", { name: /Skin studio/i })).toBeNull();
-    expect(screen.getByRole("heading", { level: 3, name: "Interface" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 3, name: "Interface" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 3, name: "Window & sidebar" })).toBeInTheDocument();
     fireEvent.click(within(screen.getByRole("navigation", { name: "Settings pages" })).getByRole("button", { name: "Plugins" }));
-    fireEvent.click(screen.getByRole("button", { name: "Open Skin Studio" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open Skin Studio" }));
     expect(onOpenSkinStudio).toHaveBeenCalledOnce();
   });
 
-  it("sets conversation text size, line height and width inside Advanced, previews them, and resets to the defaults", () => {
+  it("sets conversation text size, line height and width inside Advanced, previews them, and resets to the defaults", async () => {
     const onChange = vi.fn();
     const view = render(<SettingsWindow {...base({ onChange })} />);
-    fireEvent.click(screen.getAllByRole("button", { name: "高级" })[0]!);
+    fireEvent.click((await screen.findAllByRole("button", { name: "高级" }))[0]!);
     expect(screen.getByRole("button", { name: "恢复默认" })).toBeDisabled();
     fireEvent.change(screen.getByRole("slider", { name: "行距" }), { target: { value: "1.85" } });
     expect(onChange).toHaveBeenLastCalledWith({ ...defaultDisplaySettings, messageLineHeight: 1.85 });
@@ -171,12 +171,12 @@ describe("SettingsWindow", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it("changes the window and terminal appearance independently", () => {
+  it("changes the window and terminal appearance independently", async () => {
     const onChange = vi.fn();
     const onLanguageChange = vi.fn();
     render(<SettingsWindow {...base({ onChange, onLanguageChange, value: { ...defaultDisplaySettings, appearance: "system", terminalTheme: "follow-window" } })} />);
 
-    const appAppearanceGroup = screen.getByRole("radiogroup", { name: "窗口外观" });
+    const appAppearanceGroup = await screen.findByRole("radiogroup", { name: "窗口外观" });
     fireEvent.click(within(appAppearanceGroup).getByRole("radio", { name: "浅色" }));
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ appearance: "light", terminalTheme: "follow-window" }));
     fireEvent.change(screen.getByRole("combobox", { name: "界面语言" }), { target: { value: "en" } });
@@ -201,7 +201,7 @@ describe("SettingsWindow", () => {
 
   it("populates font family autocomplete suggestions from installed monospace fonts", async () => {
     render(<SettingsWindow {...base({ initialPage: "appearance" })} />);
-    const fontInput = screen.getByRole("combobox", { name: "字体家族" });
+    const fontInput = await screen.findByRole("combobox", { name: "字体家族" });
     const listId = fontInput.getAttribute("list");
     expect(listId).toBeTruthy();
     const datalist = document.getElementById(listId!)!;
@@ -210,11 +210,11 @@ describe("SettingsWindow", () => {
     expect(options).toContain("SF Mono");
   });
 
-  it("turns revealing in the sidebar off for terminals and Bots separately", () => {
+  it("turns revealing in the sidebar off for terminals and Bots separately", async () => {
     const onChange = vi.fn();
     render(<SettingsWindow {...base({ onChange })} />);
     fireEvent.click(within(nav()).getByRole("button", { name: "侧边栏" }));
-    expect(screen.getByRole("switch", { name: "终端会话" })).toBeChecked();
+    expect(await screen.findByRole("switch", { name: "终端会话" })).toBeChecked();
     expect(screen.getByRole("switch", { name: "Bot 对话" })).toBeChecked();
     fireEvent.click(screen.getByRole("switch", { name: "终端会话" }));
     expect(onChange).toHaveBeenLastCalledWith({ ...defaultDisplaySettings, revealSessions: false });
@@ -222,11 +222,11 @@ describe("SettingsWindow", () => {
     expect(onChange).toHaveBeenLastCalledWith({ ...defaultDisplaySettings, revealBots: false });
   });
 
-  it("lists every way to go back and forward on 快捷键, and turns the trackpad swipe off", () => {
+  it("lists every way to go back and forward on 快捷键, and turns the trackpad swipe off", async () => {
     const onChange = vi.fn();
     render(<SettingsWindow {...base({ onChange })} />);
     fireEvent.click(within(nav()).getByRole("button", { name: "快捷键" }));
-    const section = screen.getByRole("region", { name: "后退和前进" });
+    const section = await screen.findByRole("region", { name: "后退和前进" });
     expect(within(section).getByText("⌘[ / ⌘]")).toBeInTheDocument();
     expect(within(section).getByText("后退键 / 前进键")).toBeInTheDocument();
     const swipe = within(section).getByRole("switch", { name: "触控板两指左右滑动" });
@@ -235,10 +235,10 @@ describe("SettingsWindow", () => {
     expect(onChange).toHaveBeenLastCalledWith({ ...defaultDisplaySettings, trackpadSwipeNavigation: false });
   });
 
-  it("keeps the terminal's reminders and the session notices on 通知 and says which notifications always go out", () => {
+  it("keeps the terminal's reminders and the session notices on 通知 and says which notifications always go out", async () => {
     const onChange = vi.fn();
     render(<SettingsWindow {...base({ onChange, initialPage: "notifications" })} />);
-    fireEvent.change(screen.getByRole("combobox", { name: "长命令跑完提醒" }), { target: { value: "60" } });
+    fireEvent.change(await screen.findByRole("combobox", { name: "长命令跑完提醒" }), { target: { value: "60" } });
     expect(onChange).toHaveBeenLastCalledWith({ ...defaultDisplaySettings, terminalCommandNotifySeconds: 60 });
     fireEvent.click(screen.getByRole("switch", { name: "响铃时也弹通知" }));
     expect(onChange).toHaveBeenLastCalledWith({ ...defaultDisplaySettings, terminalBellNotify: !defaultDisplaySettings.terminalBellNotify });
@@ -253,12 +253,12 @@ describe("SettingsWindow", () => {
     expect(screen.getAllByRole("switch")).toHaveLength(4);
   });
 
-  it("shows Bot Core's pages inside unified Bots and top-level AI 提供商账户, opening on the one asked for", () => {
+  it("shows Bot Core's pages inside unified Bots and top-level AI 提供商账户, opening on the one asked for", async () => {
     const renderCorePage = vi.fn((page: string) => <p>core:{page}</p>);
     const onClose = vi.fn();
     const onPageChange = vi.fn();
     render(<SettingsWindow {...base({ initialPage: "runtime", renderCorePage, onClose, onPageChange })} />);
-    expect(screen.getByText("core:runtime")).toBeInTheDocument();
+    expect(await screen.findByText("core:runtime", {}, { timeout: 4000 })).toBeInTheDocument();
     expect(within(nav()).getByRole("button", { name: "Bots" })).toHaveAttribute("aria-current", "page");
     expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/运行与恢复");
     // Escape returns from the Bots subpage to the Bots root instead of closing SettingsWindow, and reports onPageChange("bots").
@@ -270,22 +270,22 @@ describe("SettingsWindow", () => {
     expect(screen.getByText("core:progress")).toBeInTheDocument();
     expect(onPageChange).toHaveBeenLastCalledWith("bots:progress");
     fireEvent.click(within(nav()).getByRole("button", { name: /AI 提供商账户/ }));
-    expect(screen.getByText("core:models")).toBeInTheDocument();
+    expect(await screen.findByText("core:models")).toBeInTheDocument();
     fireEvent.click(within(nav()).getByRole("button", { name: "外观" }));
     expect(screen.queryByText(/^core:/u)).toBeNull();
-    expect(within(screen.getByRole("radiogroup", { name: "窗口外观" })).getByRole("radio", { name: "浅色" })).toBeInTheDocument();
+    expect(within(await screen.findByRole("radiogroup", { name: "窗口外观" })).getByRole("radio", { name: "浅色" })).toBeInTheDocument();
   });
 
-  it("has 插件 and 知识库 only when plugins are offered", () => {
+  it("has 插件 and 知识库 only when plugins are offered", async () => {
     const view = render(<SettingsWindow {...base({ initialPage: "plugins" })} />);
     expect(within(nav()).queryByRole("button", { name: "插件" })).toBeNull();
     expect(within(nav()).getByRole("button", { name: "外观" })).toHaveAttribute("aria-current", "page");
     view.unmount();
     render(<SettingsWindow {...base({ initialPage: "plugins", plugins: { list: [], hosts: [], onChange: vi.fn() } })} />);
     expect(within(nav()).getByRole("button", { name: "插件" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("region", { name: "语音助手" })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "语音助手" })).toBeInTheDocument();
     fireEvent.click(within(nav()).getByRole("button", { name: "知识库" }));
-    expect(screen.getByText("没有找到知识库插件。")).toBeInTheDocument();
+    expect(await screen.findByText("没有找到知识库插件。")).toBeInTheDocument();
   });
 
   it("groups the pages as in the design, leaving out those this window cannot offer", () => {
@@ -315,7 +315,7 @@ describe("SettingsWindow", () => {
     ]);
   });
 
-  it("finds the local profile by name or avatar, edits the display name and opens provider accounts", () => {
+  it("finds the local profile by name or avatar, edits the display name and opens provider accounts", async () => {
     const onChange = vi.fn();
     const onPageChange = vi.fn();
     render(<SettingsWindow {...base({ onChange, onPageChange, renderCorePage: () => null })} />);
@@ -327,7 +327,7 @@ describe("SettingsWindow", () => {
     fireEvent.click(navigation.getByRole("button", { name: /个人资料.*含「头像」/ }));
     expect(onPageChange).toHaveBeenLastCalledWith("profile");
     expect(screen.getByRole("heading", { level: 1, name: "个人资料" })).toBeInTheDocument();
-    fireEvent.change(screen.getByRole("textbox", { name: "用户名" }), { target: { value: "小雨" } });
+    fireEvent.change(await screen.findByRole("textbox", { name: "用户名" }), { target: { value: "小雨" } });
     expect(onChange).toHaveBeenLastCalledWith({ ...defaultDisplaySettings, profileDisplayName: "小雨" });
 
     fireEvent.click(screen.getByRole("button", { name: "管理 AI 提供商账户" }));
@@ -335,14 +335,14 @@ describe("SettingsWindow", () => {
     expect(screen.getByRole("heading", { level: 1, name: "AI 提供商账户" })).toBeInTheDocument();
   });
 
-  it("offers Profile without a bridge and hides the unavailable provider accounts link", () => {
+  it("offers Profile without a bridge and hides the unavailable provider accounts link", async () => {
     render(<SettingsWindow {...base({ language: "en", initialPage: "profile" })} />);
     expect(screen.getByRole("button", { name: "Profile" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("textbox", { name: "Display name" })).toBeInTheDocument();
+    expect(await screen.findByRole("textbox", { name: "Display name" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Manage AI provider accounts" })).toBeNull();
   });
 
-  it("finds voice under Plugins and launches the assistant from its card", () => {
+  it("finds voice under Plugins and launches the assistant from its card", async () => {
     const onOpenVoice = vi.fn();
     render(<SettingsWindow {...base({ onOpenVoice, plugins: { list: [], hosts: [], onChange: vi.fn() } })} />);
     expect(within(nav()).queryByRole("button", { name: "语音" })).not.toBeInTheDocument();
@@ -354,23 +354,23 @@ describe("SettingsWindow", () => {
     }
     fireEvent.change(search, { target: { value: "语音" } });
     fireEvent.keyDown(search, { key: "Enter" });
-    const card = screen.getByRole("region", { name: "语音助手" });
+    const card = await screen.findByRole("region", { name: "语音助手" });
     fireEvent.click(within(card).getByRole("button", { name: "打开语音助手" }));
     expect(onOpenVoice).toHaveBeenCalledOnce();
   });
 
-  it("opens the voice plugin detail from the legacy route and repeated Plugins deep links", () => {
+  it("opens the voice plugin detail from the legacy route and repeated Plugins deep links", async () => {
     const props = base({ plugins: { list: [], hosts: [], onChange: vi.fn() } });
     const view = render(<SettingsWindow {...props} initialPage="voice" />);
     expect(within(nav()).getByRole("button", { name: "插件" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("heading", { name: /^语音助手/ })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /^语音助手/ })).toBeInTheDocument();
 
     view.rerender(<SettingsWindow {...props} initialPage="plugins" initialPluginKey={VOICE_ASSISTANT_PLUGIN_KEY} openRequest={1} />);
     fireEvent.click(screen.getByRole("button", { name: "返回插件列表" }));
     expect(screen.getByRole("button", { name: "查看 语音助手 详情" })).toBeInTheDocument();
 
     view.rerender(<SettingsWindow {...props} initialPage="plugins" initialPluginKey={VOICE_ASSISTANT_PLUGIN_KEY} openRequest={2} />);
-    expect(screen.getByRole("heading", { name: /^语音助手/ })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /^语音助手/ })).toBeInTheDocument();
   });
 
   it("searches pages and the settings on them with ⌘F, opens the first hit on Enter, and clears on Escape", () => {
@@ -395,13 +395,13 @@ describe("SettingsWindow", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it("opens on the page another part of the app asks for, and turns to it while open", () => {
+  it("opens on the page another part of the app asks for, and turns to it while open", async () => {
     const onPageChange = vi.fn();
     const props = base({ renderCorePage: (page) => <p>core:{page}</p>, onPageChange });
     const view = render(<SettingsWindow {...props} initialPage="no-such-page" />);
     expect(screen.getByRole("heading", { level: 1, name: "外观" })).toBeInTheDocument();
     view.rerender(<SettingsWindow {...props} initialPage="models" />);
-    expect(screen.getByText("core:models")).toBeInTheDocument();
+    expect(await screen.findByText("core:models")).toBeInTheDocument();
     expect(within(nav()).getByRole("button", { name: /AI 提供商账户/ })).toHaveAttribute("aria-current", "page");
     fireEvent.click(within(nav()).getByRole("button", { name: "孤立 worktree 清理" }));
     expect(onPageChange).toHaveBeenLastCalledWith("cleanup");
@@ -409,11 +409,11 @@ describe("SettingsWindow", () => {
     expect(settingsPageIds).toEqual(expect.arrayContaining(["phone", "automation", "hosts", "providerAccounts", "voice", "knowledge", "terminal", "notifications", "shortcuts", "worktrees"]));
   });
 
-  it("lists the shortcuts Moshi Hub answers to, the task switcher's as the user set them, without Code Editor shortcuts", () => {
+  it("lists the shortcuts Moshi Hub answers to, the task switcher's as the user set them, without Code Editor shortcuts", async () => {
     const stored = new Map([["moshi-hub.thread-switcher", JSON.stringify({ rows: 3, keys: { next: "N" } })]]);
     vi.stubGlobal("localStorage", { getItem: (key: string) => stored.get(key) ?? null, setItem: vi.fn(), removeItem: vi.fn() });
     render(<SettingsWindow {...base({ initialPage: "shortcuts" })} />);
-    expect(screen.getByText("命令面板").closest(".settings-row")).toHaveTextContent("⌘K");
+    expect((await screen.findByText("命令面板")).closest(".settings-row")).toHaveTextContent("⌘K");
     expect(screen.getByText("下一个任务").closest(".settings-row")).toHaveTextContent(/N$/u);
     expect(screen.getByText("上一个任务").closest(".settings-row")).toHaveTextContent("⇧空格");
     expect(screen.queryByRole("region", { name: /代码编辑器/ })).toBeNull();
@@ -681,7 +681,7 @@ describe("SettingsWindow", () => {
     const props = base({ hosts, invoke: invoke as never, renderCorePage: () => null });
 
     const view = render(<SettingsWindow {...props} initialPage="hosts" openRequest={1} />);
-    fireEvent.click(screen.getByRole("button", { name: "添加主机" }));
+    fireEvent.click(await screen.findByRole("button", { name: "添加主机" }));
     expect(document.querySelector(".ssh-hosts--detail")).not.toBeNull();
 
     // Simulates openSettings() called while Settings is already open (openRequest stays unchanged).
@@ -691,14 +691,14 @@ describe("SettingsWindow", () => {
     // Explicit deep link to bots:connectors, then back to Bots root, then re-triggered with incremented openRequest.
     view.rerender(<SettingsWindow {...props} initialPage="bots:connectors" openRequest={2} />);
     expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/连接器");
-    fireEvent.click(screen.getByRole("button", { name: /返回 Bots/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /返回 Bots/ }));
     expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots");
 
     view.rerender(<SettingsWindow {...props} initialPage="bots:connectors" openRequest={3} />);
     expect(document.querySelector(".settings-screen__crumb")).toHaveTextContent("设置/准备/Bots/连接器");
   });
 
-  it("blocks Escape for modal alertdialogs but not for non-modal inline alertdialog sections", () => {
+  it("blocks Escape for modal alertdialogs but not for non-modal inline alertdialog sections", async () => {
     const onClose = vi.fn();
     const view = render(
       <SettingsWindow
@@ -709,6 +709,7 @@ describe("SettingsWindow", () => {
         })}
       />,
     );
+    await screen.findByRole("alertdialog", { name: "modal-confirm" });
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
 
@@ -725,9 +726,10 @@ describe("SettingsWindow", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it("keeps Tab inside the page", () => {
+  it("keeps Tab inside the page", async () => {
     render(<SettingsWindow {...base()} />);
     const dialog = screen.getByRole("dialog", { name: "设置" });
+    await screen.findByRole("radiogroup", { name: "窗口外观" });
     // jsdom lays nothing out, so every control counts as visible here.
     vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([{}] as unknown as DOMRectList);
     const back = screen.getByRole("button", { name: /返回应用/ });
@@ -863,7 +865,7 @@ describe("SettingsWindow", () => {
     expect(screen.getByRole("region", { name: "代码编辑器快捷键" })).toBeInTheDocument();
   });
 
-  it("records custom Code Editor shortcuts inside Code Editor settings with conflict detection and cancels on Escape without closing Settings", () => {
+  it("records custom Code Editor shortcuts inside Code Editor settings with conflict detection and cancels on Escape without closing Settings", async () => {
     const stored = new Map<string, string>();
     vi.stubGlobal("localStorage", {
       getItem: (key: string) => stored.get(key) ?? null,
@@ -873,7 +875,7 @@ describe("SettingsWindow", () => {
     const onClose = vi.fn();
     render(<SettingsWindow {...base({ initialPage: "codeEditor", onClose })} />);
 
-    const section = screen.getByRole("region", { name: "代码编辑器快捷键" });
+    const section = await screen.findByRole("region", { name: "代码编辑器快捷键" });
     const goToLineRow = within(section).getByText("跳转到指定行").closest(".settings-row") as HTMLElement;
     expect(goToLineRow).toHaveTextContent("⌥L");
     expect(within(section).getByRole("button", { name: "恢复默认" })).toBeDisabled();
@@ -933,12 +935,12 @@ describe("SettingsWindow", () => {
     // Navigate to Stats & usage to verify Diagnostics section
     const navigation = screen.getByRole("navigation", { name: "Settings pages" });
     fireEvent.click(within(navigation).getByRole("button", { name: "Stats & usage" }));
-    expect(screen.getByRole("region", { name: "Diagnostics" })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "Diagnostics" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Export diagnostic bundle" })).toBeEnabled();
 
     // Navigate to Plugins to verify third-party plugin install trigger & Escape deferral
     fireEvent.click(within(navigation).getByRole("button", { name: "Plugins" }));
-    fireEvent.click(screen.getByRole("button", { name: "Install third-party plugin…" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Install third-party plugin…" }));
     expect(screen.getByRole("dialog", { name: "Install third-party plugin" })).toBeInTheDocument();
 
     // Pressing Escape closes the nested plugin install dialog, not SettingsWindow

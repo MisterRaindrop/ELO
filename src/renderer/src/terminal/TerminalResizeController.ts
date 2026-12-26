@@ -10,6 +10,8 @@ interface ResizeOptions {
   terminal: ResizeTarget;
   fit(): void;
   resetViewport?(): void;
+  /** Renderer, cell metrics and other layout inputs independent of the container size. */
+  metricsKey?(): string;
   connectionId(): string | null;
   onResize(connectionId: string, columns: number, rows: number): void;
   onReady(columns: number, rows: number): void;
@@ -24,6 +26,7 @@ export class TerminalResizeController {
   private viewportPending = false;
   private resettingViewport = false;
   private fittedBounds?: { width: number; height: number };
+  private lastFit?: { width: number; height: number; key: string; cols: number; rows: number };
   private disposed = false;
   private replayingSnapshot = false;
   private fitAfterSnapshot = false;
@@ -38,6 +41,25 @@ export class TerminalResizeController {
   private canFit(): boolean {
     const { container } = this.options;
     return container.clientWidth > 0 && container.clientHeight > 0;
+  }
+
+  private fitIfNeeded(): void {
+    const { container, terminal } = this.options;
+    const { clientWidth: width, clientHeight: height } = container;
+    const key = this.options.metricsKey?.();
+    const last = this.lastFit;
+    if (last && width > 0 && height > 0 && last.width === width && last.height === height && last.key === key &&
+      last.cols === terminal.cols && last.rows === terminal.rows) return;
+    this.options.fit();
+    // Without a metrics provider, callers may be notifying a new font measurement.
+    this.lastFit = key === undefined ? undefined : { width, height, key, cols: terminal.cols, rows: terminal.rows };
+  }
+
+  /** Fit synchronously before activation paints, preserving the quiet period for PTY reports. */
+  activate(width: number, height: number): void {
+    if (this.disposed || this.replayingSnapshot) return;
+    this.fitIfNeeded();
+    this.reportAfterFit(width, height);
   }
 
   private hasPaneSize(): boolean {
@@ -88,7 +110,7 @@ export class TerminalResizeController {
     if (this.timer === undefined || this.replayingSnapshot) {
       this.sync(true);
     } else if (this.canFit()) {
-      this.options.fit();
+      this.fitIfNeeded();
       this.options.terminal.refresh(0, Math.max(0, this.options.terminal.rows - 1));
     }
   }
@@ -111,7 +133,7 @@ export class TerminalResizeController {
         // Fit directly from the snapshot grid. An intermediate shrink clips alternate-screen rows.
         this.sync();
       } else if (!hasPaneSize && canFit) {
-        this.options.fit();
+        this.fitIfNeeded();
         this.schedule();
       } else if (hasPaneSize) {
         if (terminal.cols !== paneColumns || terminal.rows !== paneRows) terminal.resize(paneColumns, paneRows);
@@ -152,7 +174,7 @@ export class TerminalResizeController {
         this.resettingViewport = false;
       }
     }
-    this.options.fit();
+    this.fitIfNeeded();
     if (refresh) terminal.refresh(0, Math.max(0, terminal.rows - 1));
 
     this.report(forceReport);

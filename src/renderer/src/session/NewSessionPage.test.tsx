@@ -951,6 +951,8 @@ describe("NewSessionPage", () => {
     expect(within(row).getByText("使用中")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "接入 build-old" }));
     await waitFor(() => expect(props.onAttach).toHaveBeenCalledWith(host, listed[1]));
+    // The mock is called before the async attach finishes and re-enables the menu triggers.
+    await waitFor(() => expect(attach).toBeEnabled());
 
     fireEvent.click(screen.getByRole("button", { name: "host-a" }));
     expect(screen.queryByRole("button", { name: "接入 htop" })).toBeNull();

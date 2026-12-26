@@ -5,12 +5,13 @@ import {
   packSkin, parseSkinPack, seasonalSkins, skinEffects, type SeasonArt, type SkinResource, type SkinSettings, type SkinTuning,
 } from "../../../shared/skins";
 import { imageToSkin } from "./image-palette";
-import { skinArtwork, skinVariables } from "./skin-art";
-import { SkinLayer } from "./SkinLayer";
+import { skinVariables } from "./skin-art";
+import { SkinLayer, useSkinBackground } from "./SkinLayer";
 import { useReducedMotion } from "./AtmosphereEffect";
 import { effectCopy, seasonCopy } from "./skin-copy";
 import { skinErrorMessage } from "./skin-errors";
 import type { SkinController } from "./useSkinLibrary";
+import { useFocusScope } from "../focus-scope";
 import { defaultDisplaySettings, type DisplaySettings } from "../display-settings";
 import { SkinTerminalPreview } from "./SkinTerminalPreview";
 import { animationBytes } from "../../../shared/skin-media";
@@ -34,6 +35,11 @@ const modes = {
   focus: { clarity: 10, glass: 3 },
 };
 
+function Thumbnail({ skin, children }: { skin: SkinResource; children: ReactNode }): React.JSX.Element {
+  const background = useSkinBackground(skin, true);
+  return <span style={background}><i aria-hidden="true">{children}</i></span>;
+}
+
 function PreviewBoard({ zh }: { zh: boolean }): React.JSX.Element {
   return <div className="skin-demo" aria-hidden="true">
     <aside><b>m<span>oshi</span><i>V4</i></b><small>WORKSPACE</small><strong>◈ {zh ? "我的工作台" : "My workspace"}</strong><span>⌘ {zh ? "所有任务" : "All tasks"}</span><span>◷ {zh ? "最近会话" : "Recent sessions"}</span><small>CONNECTED</small><span><i className="skin-demo__online" /> MacBook Pro</span><span><i className="skin-demo__online" /> dev-server</span><div className="skin-demo__profile">L <span>{zh ? "专注创造，保持好奇" : "Stay curious. Keep building."}</span></div></aside>
@@ -54,9 +60,8 @@ export function SkinStudio({ controller, language, light, terminalSettings = def
   const [draftTerminalFollowSkin, setDraftTerminalFollowSkin] = useState(terminalSettings.terminalFollowSkin);
   const [name, setName] = useState("");
   const panel = useRef<HTMLElement>(null), fileInput = useRef<HTMLInputElement>(null);
-  const lock = useRef(false), mounted = useRef(true), close = useRef(onClose);
+  const lock = useRef(false), mounted = useRef(true);
   const hydrated = useRef(controller.ready), draftEdited = useRef(false);
-  close.current = onClose;
   const reduced = useReducedMotion();
   const skin = findSkin(controller.library, draft.id);
   const original = skin.source.kind === "builtin" && skin.source.art === "classic";
@@ -64,13 +69,14 @@ export function SkinStudio({ controller, language, light, terminalSettings = def
   const previewTuning = compare ? defaultSkinSettings : draft;
   const dirty = JSON.stringify(draft) !== JSON.stringify(controller.library.settings) || draftTerminalFollowSkin !== terminalSettings.terminalFollowSkin;
   // Escape, the close button and the backdrop all discard the draft, so ask first.
-  const discardRef = useRef<() => void>(() => undefined);
-  discardRef.current = () => {
-    if (dirty && !window.confirm(label("放弃未应用的外观修改？", "Discard skin changes you haven’t applied?"))) return;
-    close.current();
-  };
-  const previewTerminalSkin = draftTerminalFollowSkin && !original && !compare;
   const label = (chinese: string, english: string): string => zh ? chinese : english;
+  const discard = (): void => {
+    if (lock.current) return;
+    if (dirty && !window.confirm(label("放弃未应用的外观修改？", "Discard skin changes you haven’t applied?"))) return;
+    onClose();
+  };
+  useFocusScope(panel, { kind: "modal", initialFocus: "first", onEscape: discard });
+  const previewTerminalSkin = draftTerminalFollowSkin && !original && !compare;
   const effect = draft.effect === "none" ? null : effectCopy[draft.effect];
   const animated = skin.source.kind === "animation";
   const season = previewSkin.source.kind === "builtin" ? seasonCopy[previewSkin.source.art as SeasonArt] : undefined;
@@ -83,19 +89,7 @@ export function SkinStudio({ controller, language, light, terminalSettings = def
   }, [controller.ready, controller.library.settings]);
   useEffect(() => {
     mounted.current = true;
-    const previous = document.activeElement as HTMLElement | null;
-    const target = panel.current!;
-    target.querySelector<HTMLButtonElement>("button")?.focus();
-    const key = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!lock.current) discardRef.current(); }
-      if (event.key !== "Tab") return;
-      const focusable = [...target.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled):not([hidden]),select:not(:disabled),[tabindex='0']")].filter((el) => el.getClientRects().length > 0);
-      const first = focusable[0], last = focusable[focusable.length - 1];
-      if (event.shiftKey && (document.activeElement === first || !target.contains(document.activeElement))) { event.preventDefault(); last?.focus(); }
-      else if (!event.shiftKey && (document.activeElement === last || !target.contains(document.activeElement))) { event.preventDefault(); first?.focus(); }
-    };
-    document.addEventListener("keydown", key, true);
-    return () => { mounted.current = false; document.removeEventListener("keydown", key, true); if (previous?.isConnected) previous.focus(); };
+    return () => { mounted.current = false; };
   }, []);
   const run = async (operation: () => Promise<void>): Promise<void> => {
     if (lock.current) return;
@@ -132,12 +126,13 @@ export function SkinStudio({ controller, language, light, terminalSettings = def
   const shown = (key: "clarity" | "glass" | "density" | "wind" | "imageX" | "imageY"): string => key === "wind" ? `${draft.wind}` : key === "glass" ? `${Math.round(draft.glass / 60 * 100)}%` : `${draft[key]}%`;
   const slider = (key: "clarity" | "glass" | "density" | "wind" | "imageX" | "imageY", title: string, max = 100, min = 0, note?: ReactNode): React.JSX.Element => <label className="skin-control"><span>{title}{note}<output>{shown(key)}</output></span><input aria-label={title} type="range" min={min} max={max} value={draft[key]} onChange={(event) => update({ [key]: Number(event.target.value) })} /></label>;
   const thumbnail = (item: SkinResource, seasonal = false): React.JSX.Element => <button key={item.id} type="button" role="radio" aria-checked={draft.id === item.id} disabled={busy} onClick={() => select(item.id)} className={draft.id === item.id ? "selected" : ""} data-season={seasonal ? item.id : undefined}>
-    <span style={{ backgroundImage: `url("${skinArtwork(item)}")` }}><i aria-hidden="true">{item.id === controller.library.settings.id ? <CheckSymbol size={10} /> : item.source.kind === "animation" ? <PlaySymbol size={10} /> : item.tuning.effect !== "none" ? effectCopy[item.tuning.effect].glyph : ""}</i></span><strong>{zh ? item.name : item.nameEn ?? item.name}</strong><small>{item.source.kind === "animation" ? label("动态", "Animated") : seasonal ? label(...seasonCopy[item.id as SeasonArt].scene) : item.id === "classic" ? label("原生", "Original") : item.id.startsWith("custom-") ? label("自定义", "Custom") : label("内置", "Built-in")}</small>
+    <Thumbnail skin={item}>{item.id === controller.library.settings.id ? <CheckSymbol size={10} /> : item.source.kind === "animation" ? <PlaySymbol size={10} /> : item.tuning.effect !== "none" ? effectCopy[item.tuning.effect].glyph : ""}</Thumbnail>
+    <strong>{zh ? item.name : item.nameEn ?? item.name}</strong><small>{item.source.kind === "animation" ? label("动态", "Animated") : seasonal ? label(...seasonCopy[item.id as SeasonArt].scene) : item.id === "classic" ? label("原生", "Original") : item.id.startsWith("custom-") ? label("自定义", "Custom") : label("内置", "Built-in")}</small>
   </button>;
 
-  return <div className="skin-studio-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) discardRef.current(); }}>
-    <section className={`skin-studio${expanded ? " skin-studio--expanded" : ""}`} ref={panel} role="dialog" aria-modal="true" aria-labelledby="skin-studio-title" data-testid="skin-studio">
-      <header className="skin-studio__header"><div><span>{label("个性化", "Personalize")} <i>V4</i></span><h2 id="skin-studio-title">{label("外观工作室", "Skin studio")}</h2><p>{label("把工作台，变成你的风景。", "Make your workspace feel like you.")}</p>{previewOnly && previewActions && <div className="skin-preview-tools">{previewActions}</div>}</div><button type="button" className="skin-studio__close" aria-label={label("关闭外观工作室", "Close skin studio")} disabled={busy} onClick={() => discardRef.current()}><CloseSymbol size={11} /></button></header>
+  return <div className="skin-studio-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) discard(); }}>
+    <section className={`skin-studio${expanded ? " skin-studio--expanded" : ""}`} ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="skin-studio-title" data-testid="skin-studio">
+      <header className="skin-studio__header"><div><span>{label("个性化", "Personalize")} <i>V4</i></span><h2 id="skin-studio-title">{label("外观工作室", "Skin studio")}</h2><p>{label("把工作台，变成你的风景。", "Make your workspace feel like you.")}</p>{previewOnly && previewActions && <div className="skin-preview-tools">{previewActions}</div>}</div><button type="button" className="skin-studio__close" aria-label={label("关闭外观工作室", "Close skin studio")} disabled={busy} onClick={discard}><CloseSymbol size={11} /></button></header>
       <div className="skin-studio__body">
         <div className="skin-studio__left">
           <div className="skin-studio__preview-bar"><span><i />{label("实时预览 · 示例数据", "Live preview · Sample data")}</span><div><button type="button" aria-pressed={previewSurface === "board"} onClick={() => setPreviewSurface("board")}>{label("看板", "Board")}</button><button type="button" aria-pressed={previewSurface === "terminal"} onClick={() => setPreviewSurface("terminal")}>{label("终端", "Terminal")}</button><button type="button" aria-pressed={compare} onClick={() => setCompare(!compare)}>{label(compare ? "返回皮肤效果" : "对比原生", compare ? "View skin" : "Compare original")}</button><button type="button" aria-pressed={expanded} onClick={() => setExpanded(!expanded)}>{label(expanded ? "收起" : "沉浸预览", expanded ? "Collapse" : "Expand")}</button></div></div>

@@ -24,7 +24,7 @@ export function paneStyle(rect: PaneRect, thickness = paneGapPx * 2): CSSPropert
 
 /**
  * The lines between a split tab's panes. Dragging one moves it (each side keeps 50px, as in Orca);
- * double-clicking it splits that space evenly again. `onChange` gets every step of a drag with
+ * double-clicking it splits that space evenly again. `onChange` gets one preview per frame with
  * `done` false, then the final tree with `done` true.
  */
 export function TerminalSplitDividers({ root, onChange, thickness = paneGapPx * 2 }: {
@@ -40,7 +40,7 @@ export function TerminalSplitDividers({ root, onChange, thickness = paneGapPx * 
   useEffect(() => () => endDragRef.current?.(), []);
 
   const startDrag = (event: React.PointerEvent<HTMLDivElement>, divider: SplitDivider): void => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || endDragRef.current) return;
     const layer = layerRef.current;
     if (!layer) return;
     event.preventDefault();
@@ -51,15 +51,32 @@ export function TerminalSplitDividers({ root, onChange, thickness = paneGapPx * 
     const start = vertical ? bounds.left + divider.area.left * bounds.width : bounds.top + divider.area.top * bounds.height;
     const size = vertical ? divider.area.width * bounds.width : divider.area.height * bounds.height;
     let latest = rootRef.current;
+    let ratio: number | undefined;
+    let frame: number | undefined;
+    const apply = (): boolean => {
+      if (ratio === undefined) return false;
+      const next = setRatio(latest, divider.path, ratio, size);
+      ratio = undefined;
+      if (next === latest) return false;
+      latest = next;
+      return true;
+    };
     const move = (moveEvent: PointerEvent): void => {
-      if (size <= 0) return;
+      if (size <= 0 || moveEvent.pointerId !== event.pointerId) return;
       const position = vertical ? moveEvent.clientX : moveEvent.clientY;
-      latest = setRatio(rootRef.current, divider.path, (position - start) / size, size);
-      if (latest !== rootRef.current) onChange(latest, false);
+      ratio = (position - start) / size;
+      if (frame === undefined) {
+        frame = requestAnimationFrame(() => {
+          frame = undefined;
+          if (apply()) onChange(latest, false);
+        });
+      }
     };
     const finish = (): void => {
       if (endDragRef.current !== finish) return;
       endDragRef.current = undefined;
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      apply();
       handle.removeEventListener("pointermove", move);
       handle.removeEventListener("pointerup", finish);
       handle.removeEventListener("pointercancel", finish);

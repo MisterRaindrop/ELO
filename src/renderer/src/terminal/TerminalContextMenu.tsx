@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { focusedMenu, useFocusScope } from "../focus-scope";
 import { createPortal } from "react-dom";
 import type { Language } from "../../../shared/contracts";
 import { normalizeCopiedWrappedUrl } from "./WrappedWebLinkProvider";
@@ -80,6 +81,8 @@ export function TerminalContextMenu({
 }: TerminalContextMenuProps): React.JSX.Element {
   const t = copy[language === "zh-CN" ? "zh-CN" : "en"];
   const menuRef = useRef<HTMLDivElement>(null);
+  // Xterm must restore its own input, or hand it to Find / the new split.
+  useFocusScope(menuRef, { kind: "menu", initialFocus: false, returnFocus: false, onEscape: () => onDismiss(true) });
   const [position, setPosition] = useState({ left: x, top: y });
   const selection = selectionText.trim();
   const selectedWebUrl = resolveContextMenuWebLink(selection);
@@ -114,7 +117,8 @@ export function TerminalContextMenu({
     };
     const dismiss = (): void => onDismiss(false);
     const keyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape" || event.key === "Tab") {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || focusedMenu() !== menuRef.current) return;
+      if (event.key === "Tab") {
         event.preventDefault();
         event.stopPropagation();
         onDismiss(true);
@@ -144,7 +148,7 @@ export function TerminalContextMenu({
 
   return createPortal(
     <div ref={menuRef} className="terminal-context-menu" role="menu" aria-label={t.menu} style={position}
-      onContextMenu={(event) => event.preventDefault()} onKeyDown={(event) => event.stopPropagation()}>
+      onContextMenu={(event) => event.preventDefault()} onKeyDown={(event) => { if (event.key !== "Escape") event.stopPropagation(); }}>
       {groups.filter((group) => group.length > 0).map((group, index) => <Fragment key={group[0].action}>
         {index > 0 ? <div className="terminal-context-menu__divider" role="separator" /> : null}
         {group.map(({ action, shortcut, disabled }) => (

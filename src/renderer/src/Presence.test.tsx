@@ -7,6 +7,7 @@ import { Presence } from "./Presence";
 
 afterEach(() => {
   cleanup();
+  delete document.documentElement.dataset.reduceEffects;
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -37,6 +38,14 @@ describe("Presence", () => {
     view.rerender(<Presence open={false} ms={100}>{null}</Presence>);
     act(() => { vi.advanceTimersByTime(100); });
     expect(document.querySelector("[role='menu']")).toBeNull();
+  });
+
+  it("leaves no closing modal when the app disables visual effects", () => {
+    motion(false);
+    const view = render(<Presence open><div aria-modal="true">Menu</div></Presence>);
+    document.documentElement.dataset.reduceEffects = "true";
+    view.rerender(<Presence open={false}>{null}</Presence>);
+    expect(document.querySelector("[aria-modal]")).toBeNull();
   });
 
   it("unmounts at once without a media query or when the user asked for less motion", () => {

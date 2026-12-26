@@ -1,3 +1,4 @@
+import { registerGpuControls } from "./gpu-preferences";
 import { WebglAddon } from "@xterm/addon-webgl";
 import type { Terminal } from "@xterm/xterm";
 
@@ -314,3 +315,5 @@ export function resetGpuRendererForTests(): void {
   atlasRebuildTimes = [];
   budgetMode = "standard";
 }
+
+registerGpuControls({ setGpuBudgetMode, dropAllGpuRenderers });

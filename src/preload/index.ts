@@ -11,10 +11,11 @@ import {
   autopilotFocusChannel,
   type AutopilotBrowserCommand,
   type AutopilotChangedEvent,
+  type AutopilotSnapshot,
 } from "../shared/autopilot-contracts";
 import { hookChannels, hookEventChannels, type HostHookStatus } from "../shared/hook-contracts";
 import { executionChannels } from "../shared/execution-contracts";
-import { botChangedChannel, botChannels, botFocusChannel, type BotChangedEvent } from "../shared/bot-contracts";
+import { botChangedChannel, botChannels, botFocusChannel, type BotChangedEvent, type BotWorkspaceSnapshot } from "../shared/bot-contracts";
 import { updaterChangedChannel, updaterChannels, type UpdateState } from "../shared/updater-contracts";
 import {
   agentCliUpdateEventChannels,
@@ -420,6 +421,16 @@ const bridge = {
     ipcRenderer.on(voiceCompanionChannels.openSettingsRequested, handler);
     return () => ipcRenderer.removeListener(voiceCompanionChannels.openSettingsRequested, handler);
   },
+  // Reuse the existing fixed IPC channels. Only badge inputs and palette labels cross
+  // contextBridge while the full workspaces are cold.
+  autopilotRunStates: async () => {
+    const snapshot: AutopilotSnapshot = await ipcRenderer.invoke(autopilotChannels.snapshot);
+    return snapshot.runs.map(({ state, unread }) => ({ state, unread }));
+  },
+  botConversationNames: async () => {
+    const snapshot: BotWorkspaceSnapshot = await ipcRenderer.invoke(botChannels.snapshot);
+    return snapshot.conversations.map(({ id, name }) => ({ id, name }));
+  },
   onAutopilotChanged: (listener: (event: AutopilotChangedEvent) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: AutopilotChangedEvent): void => listener(payload);
     ipcRenderer.on(autopilotChangedChannel, handler);
@@ -519,6 +530,7 @@ const bridge = {
     streamBridge.subscribe(ipcChannels.snapshotChanged, listener),
   onCoreLifecycle: (listener: (event: CoreLifecycleEvent) => void): (() => void) =>
     streamBridge.subscribe(CORE_LIFECYCLE_EVENT_CHANNEL, listener),
+  getStreamTransportStats: () => streamBridge.getStats(),
   onTerminalData: (listener: (chunk: TerminalChunk) => void): (() => void) =>
     streamBridge.subscribe(ipcChannels.terminalData, listener),
   onTerminalExit: (listener: TerminalExitListener): (() => void) =>

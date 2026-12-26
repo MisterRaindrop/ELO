@@ -15,7 +15,6 @@ import {
   type AppSnapshot,
   type Language,
   type RemoteDirectoryEntry,
-  type RemoteDirectoryListing,
   type RemoteFileContent,
   type RemoteGitChange,
   type RemoteGitCommitFile,
@@ -138,6 +137,8 @@ import {
   monacoCodeCopy as copy,
   outlineKindTag,
 } from "./monaco/copy";
+import { ExplorerTree } from "./monaco/ExplorerTree";
+import { useDirectoryTree } from "./monaco/use-directory-tree";
 import { pruneHiddenModels, touchLruKey } from "./monaco/model-lru";
 import {
   applyDiagnostics,
@@ -157,7 +158,6 @@ import {
   isFileTab,
   isPathWithinWorkspaceRoot,
   joinPosix,
-  loadPersistedWorkspaceSession,
   loadStoredGitSortMode,
   loadStoredGitViewMode,
   lspCompletionKind,
@@ -169,7 +169,6 @@ import {
   replaceBufferText,
   savePersistedWorkspaceSession,
   serverLanguageFor,
-  sortDirectoryEntries,
   sortGitChanges,
   splitGlobs,
 } from "./monaco/helpers";
@@ -273,18 +272,11 @@ export function MonacoCodeSurface({
   sidebarViewRef.current = sidebarView;
   const [sidebarViewsMenuOpen, setSidebarViewsMenuOpen] = useState(false);
   const sidebarViewsMenuRef = useRef<HTMLDivElement | null>(null);
-  const [dirListings, setDirListings] = useState<Record<string, RemoteDirectoryEntry[]>>({});
-  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
-  const expandedDirsRef = useRef<Record<string, boolean>>(expandedDirs);
-  useEffect(() => {
-    expandedDirsRef.current = expandedDirs;
-  }, [expandedDirs]);
-  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
-  const [treeErrors, setTreeErrors] = useState<Record<string, string>>({});
+  const {
+    dirListings, expandedDirs, setExpandedDirs, expandedDirsRef, loadingDirs, treeErrors, saved: savedWorkspace,
+    loadDirectory, visibleDirectories, toggleFolder, collapseAll,
+  } = useDirectoryTree(hostId, workspacePath, onReadRemoteDirectory);
 
-  // Stable callback refs & workspace key ref (prevents directory tree auto-collapse on parent re-renders!)
-  const onReadRemoteDirectoryRef = useRef(onReadRemoteDirectory);
-  onReadRemoteDirectoryRef.current = onReadRemoteDirectory;
   const onRefreshGitRef = useRef(onRefreshGit);
   onRefreshGitRef.current = onRefreshGit;
   const workspacePathRef = useRef<string | undefined>(workspacePath);
@@ -744,32 +736,6 @@ export function MonacoCodeSurface({
       cancelled = true;
     };
   }, [dirListings, hostId, workspacePath]);
-
-  // Stable loadDirectory helper (uses ref so parent re-renders never change identity!)
-  const loadDirectory = useCallback(async (dirPath: string, options?: { silent?: boolean }) => {
-    const normalized = normalizePath(dirPath);
-    const scope = lastWorkspaceKeyRef.current;
-    setLoadingDirs((prev) => ({ ...prev, [normalized]: true }));
-    try {
-      const listing = await onReadRemoteDirectoryRef.current(normalized);
-      if (scope !== lastWorkspaceKeyRef.current) return;
-      const sorted = sortDirectoryEntries(listing.entries ?? []);
-      setDirListings((prev) => ({ ...prev, [normalized]: sorted }));
-      setTreeErrors((prev) => {
-        if (!prev[normalized]) return prev;
-        const next = { ...prev };
-        delete next[normalized];
-        return next;
-      });
-    } catch (err) {
-      if (scope === lastWorkspaceKeyRef.current && !options?.silent) {
-        const reason = err instanceof Error ? err.message : String(err);
-        setTreeErrors((prev) => ({ ...prev, [normalized]: reason || "Directory read failed" }));
-      }
-    } finally {
-      if (scope === lastWorkspaceKeyRef.current) setLoadingDirs((prev) => ({ ...prev, [normalized]: false }));
-    }
-  }, []);
 
   // Stable Inspect Git helper (uses ref so parent re-renders never change identity!)
   const refreshGitStatus = useCallback(
@@ -1608,7 +1574,7 @@ export function MonacoCodeSurface({
 
   // Auto-load workspacePath, restore persisted workspace session, and inspect Git ONLY when hostId::root actually changes!
   useEffect(() => {
-    if (!workspacePath && !transfer) return;
+    if (!workspacePath && !transfer) { lastWorkspaceKeyRef.current = null; return; }
     const root = normalizePath(workspacePath ?? "/");
     const key = `${hostId ?? "local"}::${root}`;
     if (lastWorkspaceKeyRef.current === key) return;
@@ -1617,31 +1583,12 @@ export function MonacoCodeSurface({
     fileListCacheRef.current = null;
     projectRulesRef.current = null;
 
-    const saved = workspacePath ? loadPersistedWorkspaceSession(hostId, root) : null;
+    const saved = savedWorkspace;
     const recovery = transfer ?? readSurfaceTransfer(getWorkspaceSessionStorageKey(hostId, root) + "::transfer");
     const drafts = new Map(recovery?.drafts.map(draft => [getBufferKey(draft.hostId ?? hostId, draft.path), draft]));
-    const nextExpanded: Record<string, boolean> = { [root]: true };
-    const dirsToLoad = new Set<string>([root]);
-
-    if (saved) {
-      setSidebarView(saved.sidebarView);
-      for (const dir of saved.expandedDirs) {
-        const normDir = normalizePath(dir);
-        if (!isPathWithinWorkspaceRoot(normDir, root)) continue;
-        nextExpanded[normDir] = true;
-        dirsToLoad.add(normDir);
-      }
-    }
-
-    setDirListings({}); setLoadingDirs({}); setTreeErrors({}); setLocalGitSnapshot(null);
-    setExpandedDirs(nextExpanded);
-    if (workspacePath) {
-      void loadDirectory(root);
-      for (const dir of dirsToLoad) {
-        if (dir !== root) void loadDirectory(dir, { silent: true });
-      }
-      void refreshGitStatus(false);
-    }
+    if (saved) setSidebarView(saved.sidebarView);
+    setLocalGitSnapshot(null);
+    if (workspacePath) void refreshGitStatus(false);
 
     const restoredTabs = transfer?.tabs ?? saved?.tabs ?? [];
     if (restoredTabs.length > 0) {
@@ -1700,7 +1647,7 @@ export function MonacoCodeSurface({
       }
     }
     setRestoredWorkspaceKey(key);
-  }, [workspacePath, hostId, loadDirectory, refreshGitStatus]);
+  }, [workspacePath, hostId, savedWorkspace, refreshGitStatus]);
 
   // React to openTarget prop (including openSidebarView === "git")
   useEffect(() => {
@@ -3235,20 +3182,18 @@ export function MonacoCodeSurface({
         }
       }
       fileListCacheRef.current = null;
-      const dirs = new Set<string>();
-      if (event.gitChanged && !event.changedPaths.length) {
-        for (const [dir, expanded] of Object.entries(expandedDirsRef.current)) if (expanded) dirs.add(dir);
-      }
+      const visible = visibleDirectories();
+      const dirs = event.gitChanged && !event.changedPaths.length ? visible : new Set<string>();
       for (const path of event.changedPaths) {
-        for (let dir = path; isPathWithinWorkspaceRoot(dir, event.rootPath); dir = parentDirectory(dir)) {
-          if (expandedDirsRef.current[dir]) dirs.add(dir);
+        for (let dir = normalizePath(path); isPathWithinWorkspaceRoot(dir, event.rootPath); dir = parentDirectory(dir)) {
+          if (visible.has(dir)) dirs.add(dir);
           if (dir === normalizePath(event.rootPath)) break;
         }
         void reloadDisk(path, "watch");
       }
       for (const dir of dirs) void loadDirectory(dir, { silent: true });
     }
-  }), [hostId, workspacePath, inWorkspace, loadDirectory, refreshGitGutter, refreshGitStatus, reloadDisk, triggerLineBlame]);
+  }), [hostId, workspacePath, inWorkspace, loadDirectory, visibleDirectories, refreshGitGutter, refreshGitStatus, reloadDisk, triggerLineBlame]);
 
   // Compute Cursor-style floating selection pill coordinates directly near selected code line
   const computeSelectionPillPosition = useCallback(
@@ -5230,32 +5175,10 @@ export function MonacoCodeSurface({
     window.addEventListener("mouseup", onUp);
   }, []);
 
-  // Tree folder toggle
-  const toggleFolder = useCallback(
-    (dirPath: string) => {
-      const normalized = normalizePath(dirPath);
-      setExpandedDirs((prev) => {
-        const nextOpen = !prev[normalized];
-        if (nextOpen && !dirListings[normalized] && !loadingDirs[normalized]) {
-          void loadDirectory(normalized);
-        }
-        return { ...prev, [normalized]: nextOpen };
-      });
-    },
-    [dirListings, loadDirectory, loadingDirs],
-  );
-
   const menuLabel = (zh: string, en: string) => language === "zh-CN" ? zh : en;
   const scopeCurrent = () => hostId === hostIdRef.current && workspacePath === workspacePathRef.current;
   const [selectedEntry, setSelectedEntry] = useState<string>();
-  const treeRoot = useRef<HTMLDivElement>(null);
   const [locatePath, setLocatePath] = useState<string>();
-  useEffect(() => {
-    if (!locatePath || sidebarView !== "files") return;
-    const row = Array.from(treeRoot.current?.querySelectorAll<HTMLButtonElement>("[data-entry]") ?? [])
-      .find(button => button.dataset.entry === locatePath);
-    if (row) { row.scrollIntoView({ block: "nearest" }); row.focus(); setLocatePath(undefined); }
-  }, [dirListings, expandedDirs, drawerOpen, sidebarView, locatePath]);
   useEffect(() => {
     setExplorerEdit(null); setContextMenu(null); setSelectedEntry(undefined); setLocatePath(undefined);
     setStashes([]); setTags([]); setWorktrees([]);
@@ -5276,13 +5199,13 @@ export function MonacoCodeSurface({
     return () => window.removeEventListener("mousedown", outside);
   }, [contextMenu, closeContextMenu]);
   const ownedTreePath = (path: string) => !!workspacePath && path !== normalizePath(workspacePath) && isPathWithinWorkspaceRoot(path, workspacePath);
-  function revealTree(path: string) {
+  function revealTree(path: string, refreshedParent?: string) {
     if (!workspacePath || !ownedTreePath(path)) return;
     setDrawerOpen(true); setSidebarView("files"); setSelectedEntry(path);
     const parents: Record<string, boolean> = {};
     for (let dir = parentDirectory(path); isPathWithinWorkspaceRoot(dir, workspacePath); dir = parentDirectory(dir)) {
       parents[dir] = true;
-      if (!dirListings[dir]) void loadDirectory(dir);
+      if (dir !== refreshedParent && !dirListings[dir] && !loadingDirs[dir]) void loadDirectory(dir);
       if (dir === normalizePath(workspacePath)) break;
     }
     setExpandedDirs(prev => ({ ...prev, ...parents }));
@@ -5372,8 +5295,13 @@ export function MonacoCodeSurface({
       setSecondaryOnlyIds(ids => ids.map(id => newId(id)!));
       fileListCacheRef.current = null;
       if (scopeCurrent()) {
-        void loadDirectory(parentDirectory(oldPath));
-        if (newPath) { void loadDirectory(parentDirectory(newPath)); revealTree(newPath); }
+        const oldParent = parentDirectory(oldPath);
+        void loadDirectory(oldParent);
+        if (newPath) {
+          const nextParent = parentDirectory(newPath);
+          if (oldParent !== nextParent) void loadDirectory(nextParent);
+          revealTree(newPath, nextParent);
+        }
         void refreshGitStatus(false);
       }
     } catch (error) {
@@ -5397,8 +5325,8 @@ export function MonacoCodeSurface({
       await window.moshi.invoke(edit.kind === "file" ? ch.fileCreate : ch.dirCreate, { hostId, path });
       if (!scopeCurrent()) return;
       fileListCacheRef.current = null;
-      await loadDirectory(edit.path);
-      revealTree(path);
+      if (!(await loadDirectory(edit.path)) || !scopeCurrent()) return;
+      revealTree(path, edit.path);
       if (edit.kind === "file") void openFile(path);
     }
     setExplorerEdit(null);
@@ -5485,104 +5413,69 @@ export function MonacoCodeSurface({
     };
   }
 
-  // Recursive file tree renderer with 1px indent guides & Git M/A/? indicators
-  const renderTreeNodes = (dirPath: string, depth: number): React.JSX.Element[] => {
-    const normalized = normalizePath(dirPath);
-    if (treeErrors[normalized]) {
-      return [
-        <div key={`${normalized}::__error`} className="monaco-code__drawer-empty" role="alert">
-          <p>{directoryErrorMessage(treeErrors[normalized], language)}</p>
-          <button type="button" className="monaco-code__btn" title={normalized} disabled={loadingDirs[normalized]}
-            onClick={() => void loadDirectory(normalized)}>{menuLabel("重试", "Retry")}</button>
-        </div>,
-      ];
-    }
-    const entries = dirListings[normalized];
-    if (!entries) return [];
+  const renderTreeRow = (entry: RemoteDirectoryEntry, entryPath: string, depth: number): React.JSX.Element => {
+    const isDir = entry.kind === "directory";
+    const isExpanded = Boolean(expandedDirs[entryPath]);
+    const isLoading = Boolean(loadingDirs[entryPath]);
+    const isSelected = entryPath === selectedEntry || Boolean(
+      activeFileTab && activeFileTab.path === entryPath && activeFileTab.mode === "source" && !activeFileTab.revision,
+    );
+    const gitBadge = !isDir ? gitFileBadgeMap.get(entryPath) : undefined;
+    const hasDirtyChild = isDir && gitDirtyFolders.has(entryPath);
 
-    const nodes: React.JSX.Element[] = [];
-    for (const entry of entries) {
-      const entryPath = normalizePath(entry.path);
-      const isDir = entry.kind === "directory";
-      const isExpanded = Boolean(expandedDirs[entryPath]);
-      const isLoading = Boolean(loadingDirs[entryPath]);
-      const isSelected = entryPath === selectedEntry || Boolean(
-        activeFileTab && activeFileTab.path === entryPath && activeFileTab.mode === "source" && !activeFileTab.revision,
-      );
-      const gitBadge = !isDir ? gitFileBadgeMap.get(entryPath) : undefined;
-      const hasDirtyChild = isDir && gitDirtyFolders.has(entryPath);
-
-      nodes.push(
-        <button
-          key={entryPath}
-          type="button"
-          className={`monaco-code__tree-row${isSelected ? " monaco-code__tree-row--active" : ""}${
-            gitBadge ? ` monaco-code__tree-row--git-${gitBadge.tone}` : ""
-          }`}
-          style={{ paddingLeft: `${8 + depth * 14}px` }}
-          title={entry.path}
-          data-entry={entryPath}
-          draggable
-          onDragStart={event => { event.dataTransfer.setData(entryDragType, JSON.stringify({ hostId, root: workspacePath, path: entryPath })); event.dataTransfer.effectAllowed = "move"; }}
-          {...(isDir ? folderDrop(entryPath) : {})}
-          onContextMenu={event => explorerMenu(event, entryPath, isDir)}
-          onClick={() => {
-            setSelectedEntry(entryPath);
-            if (isDir) {
-              toggleFolder(entryPath);
-            } else {
-              void openFile(entryPath, { mode: "source", openInSecondaryOnly: splitOpen && focusedGroup.current === "secondary" });
-            }
-          }}
-        >
-          {depth > 0 ? (
-            <span className="monaco-code__tree-guides" aria-hidden="true">
-              {Array.from({ length: depth }, (_, i) => (
-                <span
-                  key={i}
-                  className="monaco-code__tree-guide"
-                  style={{ left: `${13 + i * 14}px` }}
-                />
-              ))}
-            </span>
-          ) : null}
-          <span className="monaco-code__tree-twist">
-            {isDir ? <ChevronIcon open={isExpanded} /> : null}
+    return (
+      <button
+        key={entryPath}
+        type="button"
+        className={`monaco-code__tree-row${isSelected ? " monaco-code__tree-row--active" : ""}${
+          gitBadge ? ` monaco-code__tree-row--git-${gitBadge.tone}` : ""
+        }`}
+        style={{ paddingLeft: `${8 + depth * 14}px` }}
+        title={entry.path}
+        data-entry={entryPath}
+        aria-expanded={isDir ? isExpanded : undefined}
+        draggable
+        onDragStart={event => { event.dataTransfer.setData(entryDragType, JSON.stringify({ hostId, root: workspacePath, path: entryPath })); event.dataTransfer.effectAllowed = "move"; }}
+        {...(isDir ? folderDrop(entryPath) : {})}
+        onContextMenu={event => explorerMenu(event, entryPath, isDir)}
+        onClick={() => {
+          setSelectedEntry(entryPath);
+          if (isDir) {
+            toggleFolder(entryPath);
+          } else {
+            void openFile(entryPath, { mode: "source", openInSecondaryOnly: splitOpen && focusedGroup.current === "secondary" });
+          }
+        }}
+      >
+        {depth > 0 ? (
+          <span className="monaco-code__tree-guides" aria-hidden="true">
+            {Array.from({ length: depth }, (_, i) => (
+              <span
+                key={i}
+                className="monaco-code__tree-guide"
+                style={{ left: `${13 + i * 14}px` }}
+              />
+            ))}
           </span>
-          <span className={`monaco-code__tree-icon${isDir ? " monaco-code__tree-icon--dir" : ""}`}>
-            <FileTypeIcon name={entry.name} isDir={isDir} open={isExpanded} />
+        ) : null}
+        <span className="monaco-code__tree-twist">
+          {isDir ? <ChevronIcon open={isExpanded} /> : null}
+        </span>
+        <span className={`monaco-code__tree-icon${isDir ? " monaco-code__tree-icon--dir" : ""}`}>
+          <FileTypeIcon name={entry.name} isDir={isDir} open={isExpanded} />
+        </span>
+        <span className="monaco-code__tree-name">{entry.name}</span>
+        {isLoading ? (
+          <span className="monaco-code__tree-spin" />
+        ) : gitBadge ? (
+          <span className={`monaco-code__tree-git monaco-code__tree-git--${gitBadge.tone}`}>
+            {gitBadge.code}
           </span>
-          <span className="monaco-code__tree-name">{entry.name}</span>
-          {isLoading ? (
-            <span className="monaco-code__tree-spin" />
-          ) : gitBadge ? (
-            <span className={`monaco-code__tree-git monaco-code__tree-git--${gitBadge.tone}`}>
-              {gitBadge.code}
-            </span>
-          ) : hasDirtyChild ? (
-            <span className="monaco-code__tree-dirty-dot" />
-          ) : null}
-        </button>,
-      );
-
-      if (isDir && isExpanded) {
-        const childEntries = dirListings[entryPath];
-        if (!treeErrors[entryPath] && childEntries && childEntries.length === 0 && !isLoading) {
-          nodes.push(
-            <div
-              key={`${entryPath}::__empty`}
-              className="monaco-code__tree-empty"
-              style={{ paddingLeft: `${28 + depth * 14}px` }}
-            >
-              {t.emptyDir}
-            </div>,
-          );
-        } else {
-          nodes.push(...renderTreeNodes(entryPath, depth + 1));
-        }
-      }
-    }
-    return nodes;
+        ) : hasDirtyChild ? (
+          <span className="monaco-code__tree-dirty-dot" />
+        ) : null}
+      </button>
+    );
   };
 
   const rootNormalized = workspacePath ? normalizePath(workspacePath) : null;
@@ -6212,13 +6105,7 @@ export function MonacoCodeSurface({
                         title={t.refresh} aria-label={t.refresh}
                         onClick={() => {
                           fileListCacheRef.current = null;
-                          const dirsToReload = new Set<string>([rootNormalized]);
-                          for (const [dir, isOpen] of Object.entries(expandedDirsRef.current)) {
-                            if (isOpen) dirsToReload.add(dir);
-                          }
-                          for (const dir of dirsToReload) {
-                            void loadDirectory(dir);
-                          }
+                          for (const dir of visibleDirectories()) void loadDirectory(dir);
                           void refreshGitStatus(false);
                         }}
                       >
@@ -6228,7 +6115,7 @@ export function MonacoCodeSurface({
                         type="button"
                         className="monaco-code__icon-btn monaco-code__icon-btn--xs"
                         title={t.collapseAll} aria-label={t.collapseAll}
-                        onClick={() => setExpandedDirs({ [rootNormalized]: true })}
+                        onClick={collapseAll}
                       >
                         <CollapseFoldersIcon />
                       </button>
@@ -6246,15 +6133,31 @@ export function MonacoCodeSurface({
                   <button type="submit" title={menuLabel("确认名称", "Confirm name")} aria-label={menuLabel("确认名称", "Confirm name")} disabled={!explorerEdit.value.trim()}>↵</button>
                   <button type="button" onClick={() => setExplorerEdit(null)} aria-label={t.close} title={t.close}>×</button>
                 </form>}
-                <div className="monaco-code__tree" ref={treeRoot}>
-                  {!rootNormalized ? (
-                    <div className="monaco-code__drawer-empty">{t.noWorkspace}</div>
-                  ) : loadingDirs[rootNormalized] && !dirListings[rootNormalized] ? (
-                    <div className="monaco-code__drawer-empty">{t.loading}</div>
-                  ) : (
-                    renderTreeNodes(rootNormalized, 0)
-                  )}
-                </div>
+                {!rootNormalized || (loadingDirs[rootNormalized] && !dirListings[rootNormalized] && !treeErrors[rootNormalized]) ? (
+                  <div className="monaco-code__tree">
+                    <div className="monaco-code__drawer-empty">{!rootNormalized ? t.noWorkspace : t.loading}</div>
+                  </div>
+                ) : (
+                  <ExplorerTree
+                    key={JSON.stringify([hostId, rootNormalized])}
+                    root={rootNormalized}
+                    dirListings={dirListings}
+                    expandedDirs={expandedDirs}
+                    loadingDirs={loadingDirs}
+                    treeErrors={treeErrors}
+                    renderError={(path, reason) => (
+                      <>
+                        <p>{directoryErrorMessage(reason, language)}</p>
+                        <button type="button" className="monaco-code__btn" title={path} disabled={loadingDirs[path]}
+                          onClick={() => void loadDirectory(path)}>{menuLabel("重试", "Retry")}</button>
+                      </>
+                    )}
+                    emptyLabel={t.emptyDir}
+                    locatePath={locatePath}
+                    onLocate={setLocatePath}
+                    renderRow={renderTreeRow}
+                  />
+                )}
 
                 {/* Bottom Pinned Collapsible Accordions: OUTLINE & Timeline */}
                 <div className="monaco-code__accordions">

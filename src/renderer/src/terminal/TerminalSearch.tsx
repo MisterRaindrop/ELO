@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import type { Language } from "../../../shared/contracts";
+import { canFocusTerminal } from "../focus-scope";
 
 /** Match colors: #RRGGBB as the search addon requires, readable on dark and light terminal themes. */
 const decorations = {
@@ -40,8 +41,10 @@ export function TerminalSearch({ search, language, onClose }: {
   const [badRegex, setBadRegex] = useState(false);
 
   useEffect(() => {
-    inputRef.current?.focus();
-    inputRef.current?.select();
+    if (canFocusTerminal()) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
     const listener = search.onDidChangeResults(({ resultIndex, resultCount }) =>
       setResults({ index: resultIndex, count: resultCount }));
     return () => {

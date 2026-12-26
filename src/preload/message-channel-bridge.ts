@@ -37,12 +37,21 @@ export type CoreTransportMode = "ipc" | "message-port";
 
 export interface CoreTransportStats {
   mode: CoreTransportMode;
+  acceptsRendererMessages: boolean;
   portGeneration: number;
   receivedViaPort: number;
   receivedViaIpc: number;
   sentViaPort: number;
   sentViaIpc: number;
   fallbackSends: number;
+  terminal: {
+    chunksViaPort: number;
+    charsViaPort: number;
+    chunksViaIpc: number;
+    charsViaIpc: number;
+    acksViaPort: number;
+    acksViaIpc: number;
+  };
 }
 
 /** Minimal MessagePort surface available inside Electron's preload isolated world. */
@@ -252,6 +261,9 @@ export function createMessageChannelBridge(
   let sentViaPort = 0;
   let sentViaIpc = 0;
   let fallbackSends = 0;
+  // A lifecycle-only port says nothing about actual terminal traffic. Count UTF-16
+  // units like outputSeq without encoding, copying, or keeping any terminal text.
+  const terminal = { chunksViaPort: 0, charsViaPort: 0, chunksViaIpc: 0, charsViaIpc: 0, acksViaPort: 0, acksViaIpc: 0 };
 
   const bufferEarlyEvent = (channel: string, payload: unknown): void => {
     if (!bufferedEarlyChannels.has(channel) || subscribedOnceChannels.has(channel)) return;
@@ -278,6 +290,18 @@ export function createMessageChannelBridge(
       }
       return;
     }
+    if (channel === ipcChannels.terminalData) {
+      const data = (payload as { data?: unknown } | null)?.data;
+      if (typeof data === "string") {
+        if (fromPort) {
+          terminal.chunksViaPort++;
+          terminal.charsViaPort += data.length;
+        } else {
+          terminal.chunksViaIpc++;
+          terminal.charsViaIpc += data.length;
+        }
+      }
+    }
     for (const listener of channelListeners) {
       listener(payload);
     }
@@ -293,7 +317,13 @@ export function createMessageChannelBridge(
   const handlePortFrame = (raw: unknown): void => {
     const frames = isBatchFrame(raw) ? raw.frames : raw;
     if (Array.isArray(frames)) {
-      for (const frame of frames) deliverPortFrame(frame);
+      const generation = portGeneration;
+      for (const frame of frames) {
+        // A failed ACK switches to IPC, but the rest of this batch is already
+        // here. Only replacement with a newer port invalidates these frames.
+        if (disposed || portGeneration !== generation) break;
+        deliverPortFrame(frame);
+      }
     } else {
       deliverPortFrame(frames);
     }
@@ -336,6 +366,7 @@ export function createMessageChannelBridge(
       }
       return;
     }
+    if (activePort === port) return;
     // Seamlessly replace any previous port (e.g., after elo-core restart).
     detachPort(true);
     activePort = port;
@@ -362,15 +393,20 @@ export function createMessageChannelBridge(
     portCloseHandler = onClose;
     portErrorHandler = onError;
 
-    if (typeof port.addEventListener === "function") {
-      port.addEventListener("message", onMessage);
-      port.addEventListener("close", onClose);
-      port.addEventListener("messageerror", onError);
-    } else {
-      port.onmessage = onMessage;
-      port.onmessageerror = onError;
+    try {
+      if (typeof port.addEventListener === "function") {
+        port.addEventListener("message", onMessage);
+        port.addEventListener("close", onClose);
+        port.addEventListener("messageerror", onError);
+      } else {
+        port.onmessage = onMessage;
+        port.onmessageerror = onError;
+      }
+      port.start?.();
+    } catch {
+      // Close even a partially installed endpoint so main can resume IPC delivery.
+      onError();
     }
-    port.start?.();
   };
 
   const onPortTransfer: IpcHandler = (event, capabilities): void => {
@@ -417,6 +453,8 @@ export function createMessageChannelBridge(
       const previous = listeners.get(channel);
       if (!previous) listeners.set(channel, [typedListener]);
       else if (!previous.includes(typedListener)) listeners.set(channel, [...previous, typedListener]);
+      // Main chooses exactly one route per event. A receive-only port, a handoff
+      // in progress or a failed post can all be followed by immediate IPC data.
       ensureIpcSubscription(channel);
       subscribedOnceChannels.add(channel);
 
@@ -450,6 +488,7 @@ export function createMessageChannelBridge(
         try {
           activePort.postMessage({ channel, payload });
           sentViaPort += 1;
+          if (channel === ipcChannels.terminalAck) terminal.acksViaPort++;
           return;
         } catch {
           // Port failed or closed — immediately detach and fall back to ipcRenderer so no frame is dropped.
@@ -458,6 +497,7 @@ export function createMessageChannelBridge(
         }
       }
       sentViaIpc += 1;
+      if (channel === ipcChannels.terminalAck) terminal.acksViaIpc++;
       ipc.send?.(channel, payload);
     },
 
@@ -467,12 +507,14 @@ export function createMessageChannelBridge(
     getStats(): CoreTransportStats {
       return {
         mode: activePort ? "message-port" : "ipc",
+        acceptsRendererMessages: portAcceptsRendererMessages,
         portGeneration,
         receivedViaPort,
         receivedViaIpc,
         sentViaPort,
         sentViaIpc,
         fallbackSends,
+        terminal: { ...terminal },
       };
     },
 

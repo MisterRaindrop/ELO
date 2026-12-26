@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { builtinSkins } from "../../../shared/skins";
 import { contrast, readableAccent, skinVariables } from "./skin-art";
@@ -5,6 +6,17 @@ import { extractPalette } from "./image-palette";
 import { createPetal, petalCount, stepPetal } from "./sakura";
 
 describe("image palettes and readable chrome", () => {
+  it("keeps small sidebar text and destructive actions above 4.5:1 in both defaults", () => {
+    const tokens = readFileSync(new URL("../shell/redesign-tokens.css", import.meta.url), "utf8");
+    const styles = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+    const light = tokens.split('[data-theme="light"] {')[1];
+    const color = (css: string, token: string) => css.split(`--${token}: `)[1].split(";")[0];
+    expect(contrast(color(light, "elo-muted"), color(light, "elo-sidebar"))).toBeGreaterThanOrEqual(4.5);
+    for (const mode of [styles, styles.slice(styles.indexOf("--mac-danger-fill:") + 1)]) {
+      expect(contrast("#ffffff", color(mode, "mac-danger-fill"))).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   it("handles transparent/monochrome images deterministically", () => {
     const pixels = new Uint8ClampedArray([250, 0, 0, 0, 22, 44, 88, 255, 22, 44, 88, 255]);
     const palette = extractPalette(pixels);

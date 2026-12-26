@@ -177,9 +177,18 @@ export function equalize(node: TerminalSplitNode): TerminalSplitNode {
 
 /** Where each pane sits, as fractions of the tab's area. */
 export function paneRects(node: TerminalSplitNode, area: PaneRect = { left: 0, top: 0, width: 1, height: 1 }): Record<string, PaneRect> {
-  if (node.type === "leaf") return { [node.leafId]: area };
-  const [first, second] = splitArea(area, node.direction, node.ratio ?? defaultRatio);
-  return { ...paneRects(node.first, first), ...paneRects(node.second, second) };
+  const rects: Record<string, PaneRect> = Object.create(null);
+  function visit(current: TerminalSplitNode, bounds: PaneRect): void {
+    if (current.type === "leaf") {
+      rects[current.leafId] = bounds;
+      return;
+    }
+    const [first, second] = splitArea(bounds, current.direction, current.ratio ?? defaultRatio);
+    visit(current.first, first);
+    visit(current.second, second);
+  }
+  visit(node, area);
+  return rects;
 }
 
 export function dividers(node: TerminalSplitNode, area: PaneRect = { left: 0, top: 0, width: 1, height: 1 }, path: SplitDivider["path"] = []): SplitDivider[] {

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { TerminalSplitDirection } from "../../../shared/contracts";
+import { allowsAppShortcut } from "../focus-scope";
 import { shownOnScreen } from "../activity/terminal-exposure";
 import type { PaneDirection } from "../terminal/split-layout";
 
@@ -45,8 +46,12 @@ function isMonacoEditorElement(value: EventTarget | null): boolean {
   return value instanceof Element && Boolean(value.closest(".monaco-editor, .monaco-editor .inputarea, textarea.inputarea"));
 }
 
+export function editorOwnsShortcut(event: Pick<KeyboardEvent, "target">): boolean {
+  return isMonacoEditorElement(event.target) || isMonacoEditorElement(document.activeElement);
+}
+
 function hasBlockingModal(): boolean {
-  return [...document.querySelectorAll("[aria-modal='true'], .dialog-backdrop, .command-palette-backdrop")].some(shownOnScreen);
+  return !allowsAppShortcut() || [...document.querySelectorAll("[aria-modal='true'], .dialog-backdrop, .command-palette-backdrop, .close-pane-backdrop, .bot-modal-backdrop")].some(shownOnScreen);
 }
 
 /** Whether the global command-palette chord may handle this key event. */
@@ -54,7 +59,7 @@ export function shouldHandleCommandPalette(
   event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "shiftKey" | "altKey" | "isComposing" | "keyCode" | "key" | "target">,
 ): boolean {
   if (!event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) return false;
-  if (isMonacoEditorElement(event.target) || isMonacoEditorElement(document.activeElement)) return false;
+  if (editorOwnsShortcut(event)) return false;
   return event.key.toLowerCase() === "k";
 }
 
@@ -103,7 +108,8 @@ export function useAppShortcuts({
     // closes, ⌘⇧⏎ expands, ⌘⇧J switches the pane between chat and terminal. Moving between panes
     // is ⌘⌥ and an arrow (⌘[ ⌘] stay back / forward).
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (!event.metaKey || event.ctrlKey || event.isComposing) return;
+      if (!event.metaKey || event.ctrlKey || event.isComposing || event.defaultPrevented || editorOwnsShortcut(event)) return;
+      if (!allowsAppShortcut()) return;
       const target = event.target instanceof Element ? event.target : null;
       const structured = target?.closest(".structured-chat-pane");
       if (!structured && !target?.closest(".workbench-terminal-layer, .workspace__titlebar")) return;
@@ -154,7 +160,7 @@ export function useAppShortcuts({
       else if (onSwitchMode && commandOnly && (code === "Digit1" || key === "1")) action = () => onSwitchMode("chat");
       else if (onSwitchMode && commandOnly && (code === "Digit2" || key === "2")) action = () => onSwitchMode("work");
       else if (semicolon || optionSpace) action = onToggleFloatingChat;
-      if (!action || hasBlockingModal()) return;
+      if (!action || editorOwnsShortcut(event) || hasBlockingModal()) return;
 
       event.preventDefault();
       event.stopPropagation();
@@ -168,7 +174,7 @@ export function useAppShortcuts({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.repeat || !event.metaKey || !event.shiftKey || event.ctrlKey || event.altKey || event.isComposing || event.code !== "KeyB") return;
-      if (document.querySelector("[aria-modal='true']")) return;
+      if (event.defaultPrevented || editorOwnsShortcut(event) || hasBlockingModal()) return;
       event.preventDefault();
       toggleBoard();
     };
@@ -183,7 +189,7 @@ export function useAppShortcuts({
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
-      if (document.querySelector("[aria-modal='true'], .dialog-backdrop, .close-pane-backdrop, .command-palette-backdrop, .bot-modal-backdrop")) return;
+      if (editorOwnsShortcut(event) || hasBlockingModal()) return;
       event.preventDefault();
       closeBoard();
     };
@@ -195,7 +201,7 @@ export function useAppShortcuts({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (!event.metaKey || !event.shiftKey || event.ctrlKey || event.altKey || event.isComposing || event.code !== "KeyF") return;
-      if (document.querySelector("[aria-modal='true']")) return;
+      if (event.defaultPrevented || editorOwnsShortcut(event) || hasBlockingModal()) return;
       event.preventDefault();
       event.stopPropagation();
       openSearchPage();
@@ -207,9 +213,10 @@ export function useAppShortcuts({
   // ⌥⌘R runtime center, ⌘N new daily chat, ⌘K command palette.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (!event.metaKey || event.ctrlKey || event.shiftKey || event.isComposing) return;
+      if (!event.metaKey || event.ctrlKey || event.shiftKey || event.isComposing || event.defaultPrevented || editorOwnsShortcut(event)) return;
       // ⌥ changes event.key (⌥R types ®), so ⌥⌘R is matched by the physical key.
       if (event.altKey && event.code === "KeyR") {
+        if (!allowsAppShortcut()) return;
         event.preventDefault();
         event.stopPropagation();
         requestRuntimeCenter(true);
@@ -226,7 +233,7 @@ export function useAppShortcuts({
         openNewDailyChat();
         return;
       }
-      if (!shouldHandleCommandPalette(event)) return;
+      if (!shouldHandleCommandPalette(event) || !allowsAppShortcut("togglePalette")) return;
       event.preventDefault();
       event.stopPropagation();
       togglePalette();

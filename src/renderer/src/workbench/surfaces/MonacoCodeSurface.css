@@ -433,6 +433,16 @@
   line-height: 1.5;
 }
 
+.monaco-code__tree-error {
+  box-sizing: border-box;
+  overflow: auto;
+  padding: 6px 10px;
+}
+
+.monaco-code__tree-error p {
+  margin: 0 0 4px;
+}
+
 /* Colored File-Type Icons */
 .monaco-code__ftype-badge {
   display: inline-flex;
@@ -461,6 +471,7 @@
 
 /* Explorer File Tree with 1px Indent Guides & Git Status */
 .monaco-code__tree {
+  overflow-anchor: none;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -589,6 +600,8 @@
 }
 
 .monaco-code__tree-empty {
+  box-sizing: border-box;
+  height: 23px;
   padding-top: 2px;
   padding-bottom: 2px;
   font-size: 11px;

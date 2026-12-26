@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import ReactMarkdown from "react-markdown";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MCP_APP_MIME_TYPE } from "../../../shared/mcp-apps";
@@ -15,10 +15,76 @@ const parsed = () => vi.mocked(ReactMarkdown).mock.calls.map(([props]) => props.
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.mocked(ReactMarkdown).mockClear();
 });
 
 describe("streaming RichText", () => {
+  it.each(["```", "~~~~"])("appends literal code inside an open %s fence without reparsing it", (marker) => {
+    const prefix = "## Example\n\n";
+    let text = prefix + marker + "ts\nconst first = 1;\n";
+    const { container, rerender } = render(<RichText text={text} streaming />);
+    const code = container.querySelector("pre code")!;
+    for (let i = 0; i < 64; i++) {
+      text += "<img src=x> &" + "x".repeat(1000) + "\n";
+      rerender(<RichText text={text} streaming />);
+    }
+    expect(parsed()).toHaveLength(1);
+    expect(container.querySelector("pre code")).toBe(code);
+    expect(code.className).toBe("language-ts");
+    expect(code.textContent).toBe(text.slice(prefix.length + marker.length + 3));
+    expect(container.querySelector("img")).toBeNull();
+    text += marker.slice(0, 2);
+    rerender(<RichText text={text} streaming />);
+    text += marker.slice(2) + "\n\n**after**";
+    rerender(<RichText text={text} streaming />);
+    expect(parsed()).toHaveLength(2);
+    expect(container.querySelector("strong")?.textContent).toBe("after");
+    const rendered = container.innerHTML;
+    rerender(<RichText text={text} />);
+    expect(parsed().at(-1)).toBe(text);
+    expect(container.innerHTML).toBe(rendered);
+  });
+
+  it("throttles a growing paragraph without starving the latest token, and flushes on completion", () => {
+    vi.useFakeTimers();
+    const prefix = "## Report\n\n";
+    let text = prefix + "x".repeat(9000);
+    const { container, rerender } = render(<RichText text={text} streaming />);
+    text += " **first**";
+    rerender(<RichText text={text} streaming />);
+    act(() => vi.advanceTimersByTime(50));
+    text += " **second**";
+    rerender(<RichText text={text} streaming />);
+    expect(parsed()).toHaveLength(1);
+    act(() => vi.advanceTimersByTime(14));
+    expect(parsed()).toHaveLength(2);
+    expect(parsed().at(-1)).not.toContain("## Report");
+    expect(container.querySelectorAll("strong")).toHaveLength(2);
+    text += " **third**";
+    rerender(<RichText text={text} streaming />);
+    expect(parsed()).toHaveLength(2);
+    rerender(<RichText text={text} />);
+    expect(container.querySelectorAll("strong")).toHaveLength(3);
+    act(() => vi.advanceTimersByTime(500));
+    expect(parsed()).toHaveLength(3);
+    expect(parsed().at(-1)).toBe(text);
+  });
+
+  it("interrupts throttled reference-dependent text on a rewrite and cancels on unmount", () => {
+    vi.useFakeTimers();
+    const text = "[ref]: /read\n\n" + "x".repeat(50_000);
+    const { container, rerender, unmount } = render(<RichText text={text} streaming />);
+    rerender(<RichText text={text + " [ref]"} streaming />);
+    act(() => vi.advanceTimersByTime(200));
+    expect(parsed()).toHaveLength(1);
+    rerender(<RichText text={"**replacement**\n\n" + text} streaming />);
+    expect(container.querySelector("strong")?.textContent).toBe("replacement");
+    rerender(<RichText text={"**replacement**\n\n" + text + " more"} streaming />);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("reuses completed GFM blocks and preserves the selected text through the final full parse", () => {
     const prefix = [
       "## Results", "", "**First** line", "second [line](https://example.org)", "",

@@ -61,6 +61,48 @@ describe("HandToBotDialog", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("keeps focus through a pending handoff, ignores Esc while busy and returns to the opener", async () => {
+    const { world, invoke, typedInvoke } = setup();
+    world.repository.createBot(draft("审查员"));
+    const onClose = vi.fn();
+    const { rerender } = render(<button type="button">Open</button>);
+    const opener = screen.getByRole("button", { name: "Open" });
+    opener.focus();
+    rerender(<>
+      <button type="button">Open</button>
+      <HandToBotDialog
+        request={{ label: "api", targets: [{ hostId: "h1", sessionId: "s1" }] }}
+        invoke={typedInvoke} onClose={onClose} onHanded={vi.fn()}
+      />
+    </>);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveFocus();
+    const first = await screen.findByRole("radio", { name: "审查员" });
+    fireEvent.click(first);
+    const submit = screen.getByRole("button", { name: "交给它" });
+    first.focus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(submit).toHaveFocus();
+    fireEvent.keyDown(submit, { key: "Tab" });
+    expect(first).toHaveFocus();
+    let fail!: () => void;
+    invoke.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("Offline")); }));
+    fireEvent.click(submit);
+    expect(dialog).toHaveFocus();
+    expect(fireEvent.keyDown(dialog, { key: "Escape" })).toBe(false);
+    fireEvent.mouseDown(dialog.parentElement!);
+    expect(onClose).not.toHaveBeenCalled();
+    fail();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Offline");
+    expect(first).toBeChecked();
+    fireEvent.keyDown(dialog, { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+    rerender(<button type="button">Open</button>);
+    expect(opener).toHaveFocus();
+  });
+
   it("loads the Bot snapshot only once when falling back to window.moshi.invoke", async () => {
     const { world } = setup();
     world.repository.createBot(draft("小助手"));

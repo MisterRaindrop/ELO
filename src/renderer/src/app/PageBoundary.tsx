@@ -1,0 +1,93 @@
+import { Component, lazy, Suspense, type ComponentType, type ComponentProps, type ReactNode } from "react";
+import type { Language } from "../../../shared/contracts";
+import "./page-boundary.css";
+
+class PageImportError extends Error {
+  constructor(reason: unknown, readonly reset: () => void) {
+    super(reason instanceof Error ? reason.message : String(reason), { cause: reason });
+  }
+}
+
+/** React.lazy caches rejections too. Replace only the failed loader, leaving sibling tabs mounted. */
+export function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
+  type P = ComponentProps<T>;
+  let pending: ReturnType<typeof load> | undefined;
+  const request = () => pending ??= load().catch((reason: unknown) => {
+    pending = undefined;
+    throw reason;
+  });
+  const create = () => lazy(async () => {
+    try {
+      return await request();
+    } catch (reason) {
+      throw new PageImportError(reason, () => { View = create(); });
+    }
+  });
+  let View = create();
+  function Page(props: P) {
+    const Current = View as ComponentType<P>;
+    return <Current {...props} />;
+  }
+  Page.preload = () => { void request().catch(() => undefined); };
+  return Page;
+}
+
+interface PageProps {
+  language: Language;
+  label: string;
+}
+
+export function PageSkeleton({ language, label }: PageProps) {
+  return (
+    <div className="page-load" role="status" aria-busy="true"
+      aria-label={language === "zh-CN" ? `正在加载${label}` : `Loading ${label}`}>
+      <div className="page-load__lines" aria-hidden="true">
+        <span /><span /><span /><span /><span />
+      </div>
+    </div>
+  );
+}
+
+export function PageFailure({ language, label, error, retry }: PageProps & { error: string; retry(): void }) {
+  const zh = language === "zh-CN";
+  return (
+    <div className="page-load page-load--error" role="alert">
+      <strong>{zh ? `${label}加载失败` : `Could not load ${label}`}</strong>
+      <small>{error}</small>
+      <button type="button" className="secondary-btn" onClick={retry}>{zh ? "重试" : "Retry"}</button>
+    </div>
+  );
+}
+
+interface BoundaryProps extends PageProps {
+  children: ReactNode;
+  /** Preserve window chrome and dismissal while loading or recovering from a failure. */
+  frame?(content: ReactNode): ReactNode;
+  visible?: boolean;
+}
+
+export class PageBoundary extends Component<BoundaryProps, { error: Error | null }> {
+  state = { error: null as Error | null };
+
+  static getDerivedStateFromError(reason: unknown) {
+    return { error: reason instanceof Error ? reason : new Error(String(reason)) };
+  }
+
+  componentDidCatch(error: Error) {
+    if (error instanceof PageImportError) error.reset();
+  }
+
+  private feedback(content: ReactNode) {
+    if (this.props.visible === false) return null;
+    return this.props.frame ? this.props.frame(content) : content;
+  }
+
+  render() {
+    const { language, label, children } = this.props;
+    if (this.state.error) {
+      return this.feedback(<PageFailure language={language} label={label} error={this.state.error.message}
+        retry={() => this.setState({ error: null })} />);
+    }
+    return <Suspense fallback={this.feedback(<PageSkeleton language={language} label={label} />)}>{children}</Suspense>;
+  }
+}

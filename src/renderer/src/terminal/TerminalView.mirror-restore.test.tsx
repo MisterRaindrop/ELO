@@ -80,11 +80,15 @@ async function mountSession(props: Pick<React.ComponentProps<typeof TerminalView
   let listener: ((chunk: TerminalChunk) => void) | undefined;
   mirrors.open("c1", 80, 24);
   const onInput = vi.fn();
-  const view = render(
-    <TerminalView connectionId="c1" {...props}
+  let context: (() => string) | null = null;
+  const tab = (active: boolean) => (
+    <TerminalView connectionId="c1" active={active} {...props}
+      onContextReader={(reader) => { context = reader; }}
       subscribeData={(next) => { listener = next; return () => { listener = undefined; }; }}
-      onInput={onInput} onResize={() => undefined} />,
+      onInput={onInput} onResize={() => undefined} />
   );
+  const view = render(tab(true));
+  const setActive = (active: boolean) => view.rerender(tab(active));
   const terminal = xterm.instances[0] as XtermWithCore;
   const screen = view.container.querySelector<HTMLElement>(".xterm-screen")!;
   screen.style.padding = "0px";
@@ -134,7 +138,7 @@ async function mountSession(props: Pick<React.ComponentProps<typeof TerminalView
     await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     return [...screen.querySelectorAll(".xterm-rows > div")].map((row) => (row.textContent ?? "").replace(/\u00a0/gu, " ").trimEnd());
   };
-  return { terminal, mirrors, onInput, binary, print, receive, painted, wheelUp, switchAwayAndBack };
+  return { terminal, mirrors, onInput, binary, print, receive, painted, wheelUp, switchAwayAndBack, setActive, context: () => context?.() };
 }
 
 function serveHistory(mirrors: TerminalMirrors): void {
@@ -145,6 +149,64 @@ function serveHistory(mirrors: TerminalMirrors): void {
 }
 
 describe("terminal parking", () => {
+  it.each([true, false])("retains the same reading anchor across a truncated mirror replay (after activation %s)", async (late) => {
+    const session = await mountSession();
+    try {
+      const { terminal } = session;
+      const pane = terminal.element!.parentElement!;
+      vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 655, 384));
+      Object.assign(pane.style, { width: "655px", height: "384px" });
+      terminal.element!.style.padding = "0px";
+      await session.print(Array.from({ length: 420 }, (_, i) => i % 2 ? "repeated prompt" : `record ${i}`).join("\r\n"));
+      act(() => terminal.scrollToLine(171));
+      session.setActive(false);
+      if (late) session.setActive(true);
+      await session.switchAwayAndBack("\r\nmore output".repeat(20));
+      if (!late) session.setActive(true);
+      const buffer = terminal.buffer.active;
+      expect(buffer.length).toBe(350);
+      expect(buffer.getLine(buffer.viewportY)?.translateToString(true)).toBe("repeated prompt");
+      expect(buffer.getLine(buffer.viewportY + 1)?.translateToString(true)).toBe("record 172");
+      await session.print("\r\nlatest output");
+      expect(buffer.getLine(buffer.viewportY + 1)?.translateToString(true)).toBe("record 172");
+    } finally {
+      session.mirrors.dispose();
+    }
+  });
+
+  it("respects one row of scrollback and resumes following after a deliberate return to bottom", async () => {
+    const session = await mountSession();
+    try {
+      await session.print("line\r\n".repeat(60));
+      const { terminal } = session;
+      const buffer = terminal.buffer.active;
+      act(() => terminal.scrollLines(-1));
+      const top = buffer.viewportY;
+      expect(top).toBe(buffer.baseY - 1);
+      await session.print("new\r\n");
+      expect(buffer.viewportY).toBe(top);
+      act(() => terminal.scrollToBottom());
+      await session.print("newer\r\n");
+      expect(buffer.viewportY).toBe(buffer.baseY);
+    } finally {
+      session.mirrors.dispose();
+    }
+  });
+
+  it("keeps the oldest available line when the mirror tail no longer contains the reading anchor", async () => {
+    const session = await mountSession();
+    try {
+      await session.print(Array.from({ length: 420 }, (_, i) => `record ${i}`).join("\r\n"));
+      act(() => session.terminal.scrollToLine(10));
+      await session.switchAwayAndBack("\r\nmore output");
+      const buffer = session.terminal.buffer.active;
+      expect(buffer.getLine(0)?.translateToString(true)).toBe("record 71");
+      expect(buffer.viewportY).toBe(0);
+    } finally {
+      session.mirrors.dispose();
+    }
+  });
+
   it("replays only the viewport tail and restores CommandMarks before live output arrives", async () => {
     const session = await mountSession();
     try {
@@ -335,6 +397,25 @@ describe("the wheel after a view is redrawn from the main process's mirror", () 
 describe("terminal grid and synchronized repaint", () => {
   const row = (y: number, text: string) => `\x1b[${y};1H\x1b[2K${text}`;
 
+  it("reads only parser-dirty rows between full captures and validates synchronized pages", async () => {
+    const session = await mountSession({ historySource: { hostId: "h", sessionId: "s" } });
+    try {
+      await session.print("\x1b[?1049h" + row(1, "first header") + row(2, "second header") + row(3, "old"));
+      const read = vi.spyOn(session.terminal.buffer.active, "getLine");
+      await session.print(row(3, "changed"));
+      expect(read.mock.calls.map(([line]) => line)).toEqual([2]);
+      expect(session.context()).toBe("first header\nsecond header\nchanged");
+      await session.print("\x1b[?2026h" + row(1, "synchronized"));
+      expect(session.context()).not.toContain("synchronized");
+      read.mockClear();
+      await session.print(row(2, "body") + "\x1b[?2026l");
+      expect(read).toHaveBeenCalledTimes(session.terminal.rows);
+      expect(session.context()).toContain("synchronized\nbody\nchanged");
+    } finally {
+      session.mirrors.dispose();
+    }
+  });
+
   it.each([false, true])("keeps 120-column CJK and ASCII rows when a restored view starts hidden (alternate = %s)", async (alternate) => {
     const mirrors = new TerminalMirrors();
     let receive: ((chunk: TerminalChunk) => void) | undefined;
@@ -379,7 +460,9 @@ describe("terminal grid and synchronized repaint", () => {
       };
       await act(async () => {
         expect(await restored).toBe(true);
-        await new Promise<void>((resolve) => terminal.write("", resolve));
+        // A background snapshot waits for its shared frame before xterm sees
+        // it. A direct xterm.write sentinel can jump ahead of that frame.
+        await vi.waitFor(expectRows);
       });
       expect(terminal).toMatchObject({ cols: 120, rows: 40 });
       expect(onResize).not.toHaveBeenCalled();

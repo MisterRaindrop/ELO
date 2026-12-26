@@ -26,6 +26,23 @@ describe("SwipeNavigator", () => {
     expect(forward.filter((step) => step.kind === "navigate")).toEqual([{ kind: "navigate", direction: "forward" }]);
   });
 
+  it("respects the initial target after a vertical nudge and through the momentum tail", () => {
+    const swipe = new SwipeNavigator();
+    const asked: string[] = [];
+    swipe.wheel(0, 1, 0, (direction) => { asked.push(direction); return true; });
+    for (const [i, dx] of [-80, -75, 400].entries()) {
+      expect(swipe.wheel(dx, 0, 16 * (i + 1), free)).toEqual({ kind: "none" });
+    }
+    expect(asked).toEqual(["back"]);
+    expect(swipe.wheel(-160, 0, 400, free)).toEqual({ kind: "navigate", direction: "back" });
+  });
+
+  it("checks the original scroller again if the gesture reverses at the edge", () => {
+    const swipe = new SwipeNavigator();
+    expect(swipe.wheel(-40, 0, 0, (direction) => direction === "forward").kind).toBe("progress");
+    expect(swipe.wheel(200, 0, 16, free).kind).toBe("none");
+  });
+
   it("leaves up-and-down scrolling alone, even when it drifts sideways later", () => {
     const swipe = new SwipeNavigator();
     let now = 0;

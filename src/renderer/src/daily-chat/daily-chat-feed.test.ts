@@ -73,6 +73,60 @@ describe("daily chat feed", () => {
     expect(client.snapshot).toHaveBeenCalledTimes(3);
   });
 
+  it.each([
+    ["version count", 1000, 8],
+    ["payload size", 6, 400_000],
+  ] as const)("drops buffered replies beyond the %s budget, then replays only contiguous new deltas", async (_, count, size) => {
+    const { current, push, client, feed } = setup(page(1, [row("first")], "older"));
+    await vi.waitFor(() => expect(current().status).toBe("idle"));
+    let finish!: (result: DailyChatSnapshotResponse) => void;
+    client.snapshot.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const last = count + 2;
+    for (let version = 3; version <= last; version++) {
+      push({ chatId: "chat", snapshotVersion: version, head: base, upsert: [row("tail", "x".repeat(size))] });
+    }
+    await feed.loadEarlier();
+    expect(client.snapshot).toHaveBeenCalledTimes(2);
+    expect(current().events).toEqual([row("first")]);
+    // A baseline at 2 could drain an unbounded queue and would incorrectly avoid the recovery read.
+    finish(page(2, [row("old")]));
+    await vi.waitFor(() => expect(client.snapshot).toHaveBeenCalledTimes(3));
+    push({ chatId: "chat", snapshotVersion: last + 2, head: base, upsert: [row("second")] });
+    push({ chatId: "chat", snapshotVersion: last + 1, head: base, upsert: [row("first")] });
+    finish(page(last, [row("fresh")]));
+    await vi.waitFor(() => expect(current().events).toEqual([row("fresh"), row("first"), row("second")]));
+    expect(client.snapshot).toHaveBeenCalledTimes(3);
+    feed.dispose();
+  });
+
+  it("backs off after failed or stale recovery, cancels retries on catch-up and disconnect", async () => {
+    vi.useFakeTimers();
+    try {
+      const { current, push, client, unsubscribe } = setup();
+      await vi.advanceTimersByTimeAsync(0);
+      client.snapshot.mockRejectedValueOnce(new Error("offline"));
+      push({ chatId: "chat", snapshotVersion: 3, head: base, upsert: [row("three")] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(current()).toMatchObject({ status: "unavailable", events: [row("first")] });
+      push({ chatId: "chat", snapshotVersion: 4, head: base, upsert: [row("four")] });
+      await vi.advanceTimersByTimeAsync(249);
+      expect(client.snapshot).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(client.snapshot).toHaveBeenCalledTimes(3);
+      push({ chatId: "chat", snapshotVersion: 2, head: base, upsert: [row("two")] });
+      expect(current()).toMatchObject({ status: "idle", events: [row("first"), row("two"), row("three"), row("four")] });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(client.snapshot).toHaveBeenCalledTimes(3);
+      push({ chatId: "chat", snapshotVersion: 5, reset: true });
+      await vi.advanceTimersByTimeAsync(0);
+      unsubscribe();
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(client.snapshot).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("merges earlier pages at the current version, deduplicates requests, and retains the live header and rows", async () => {
     const { feed, client, current, push } = setup(page(1, [row("live", "live copy")], "one"));
     await vi.waitFor(() => expect(current().hasEarlier).toBe(true));

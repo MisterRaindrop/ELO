@@ -194,7 +194,7 @@ export interface RightSurfacePanelProps {
   onSendToSession?(prompt: string, reviewReceiptId?: string): Promise<void>;
   onSendBrowserContext?(payload: BrowserAgentPayload): Promise<void>;
   onBrowseDirectory(path?: string): void;
-  onReadRemoteDirectory(path: string): Promise<RemoteDirectoryListing>;
+  onReadRemoteDirectory(path: string, signal?: AbortSignal): Promise<RemoteDirectoryListing>;
   onRefreshExplorer(): void;
   onOpenFileInWorkbench(entry: RemoteDirectoryEntry): void;
   onOpenFileAtLine(path: string, line?: number): void;

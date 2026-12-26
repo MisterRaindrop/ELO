@@ -9,6 +9,17 @@ export interface MarkdownStream {
   end: number;
   stable: number;
   children: ReactNode[];
+  /** Absolute body offset of a literal, unindented top-level fence still open at EOF. */
+  openFence?: number;
+}
+
+// Bound repeated GFM work on long paragraphs, lists and reference-dependent documents.
+// A rewrite must never display the previous reply while waiting for the next flush.
+export function markdownParseDelay(text: string, previous: MarkdownStream | null): number {
+  if (!previous || previous.openFence !== undefined || text.length <= previous.text.length) return 0;
+  const active = previous.text.length - previous.end;
+  if (active < 8192 || !text.startsWith(previous.text)) return 0;
+  return Math.min(250, 64 * Math.floor(active / 8192));
 }
 
 // ReactMarkdown returns a fragment. Its local keys restart at each parse. Use absolute
@@ -55,9 +66,48 @@ function stableBlocks(tree: Root, source: string): number {
   return 0;
 }
 
+function codeValue(body: string): string {
+  // mdast strips one final line ending and remark-rehype adds LF to non-empty code.
+  if (body.endsWith("\r\n")) return body.slice(0, -2);
+  if (body.endsWith("\n") || body.endsWith("\r")) return body.slice(0, -1);
+  return body;
+}
+
+function openFenceBody(tree: Root, source: string): number | undefined {
+  const last = tree.children.at(-1);
+  if (last?.type !== "code" || last.position?.start.column !== 1) return;
+  const start = last.position.start.offset;
+  if (start === undefined || (source[start] !== "`" && source[start] !== "~")) return;
+  const body = source.indexOf("\n", start) + 1;
+  // A closing marker or a parser transformation makes the source differ from the literal value.
+  if (body && codeValue(source.slice(body)) === last.value) return body;
+}
+
+function appendFencedCode(text: string, prior: MarkdownStream): MarkdownStream | undefined {
+  const start = prior.openFence;
+  if (start === undefined) return;
+  // Include enough of the previous line to catch a split closing marker. Let GFM decide
+  // whether a candidate closes the actual fence (including longer or tilde markers).
+  const added = text.slice(Math.max(start, prior.text.length - 6));
+  if (added.includes("\0") || /^ {0,3}(?:`{3}|~{3})/mu.test(added)) return;
+  const pre = prior.children.at(-1);
+  if (!isValidElement<{ children: ReactNode }>(pre) || pre.type !== "pre") return;
+  const code = pre.props.children;
+  if (!isValidElement(code) || code.type !== "code") return;
+  const value = codeValue(text.slice(start));
+  const children = prior.children.slice();
+  children[children.length - 1] = cloneElement(pre, {}, cloneElement(code, {}, value ? value + "\n" : undefined));
+  return { ...prior, text, children };
+}
+
 /** Retain just the last render of this message. No intermediate replies enter the shared LRU. */
 export function incrementalMarkdown(text: string, previous: MarkdownStream | null, render: Render): MarkdownStream {
   const prior = previous && text.startsWith(previous.text) ? previous : null;
+  if (prior) {
+    if (text.length === prior.text.length) return prior;
+    const appended = appendFencedCode(text, prior);
+    if (appended) return appended;
+  }
   const end = prior?.end ?? 0;
   const stable = prior?.stable ?? 0;
   const tail = text.slice(end);
@@ -74,12 +124,15 @@ export function incrementalMarkdown(text: string, previous: MarkdownStream | nul
   if (stable && nodes.length) children.push("\n");
   // The Markdown parser strips an initial byte order mark before computing offsets.
   const bom = tail.startsWith("\uFEFF") ? 1 : 0;
-  const count = stableBlocks(tree, tail.slice(bom));
+  const source = tail.slice(bom);
+  const count = stableBlocks(tree, source);
+  const openFence = openFenceBody(tree, source);
   const boundary = tree.children[count - 1]?.position?.end.offset;
   return {
     text,
     end: boundary === undefined ? end : end + bom + boundary,
     stable: boundary === undefined ? stable : children.length + count * 2 - 1,
     children: children.concat(nodes),
+    openFence: openFence === undefined ? undefined : end + bom + openFence,
   };
 }

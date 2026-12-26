@@ -212,6 +212,15 @@
   max-width: 50%;
 }
 
+.flat-project-row__branch[draggable="true"],
+.flat-project-row[data-worktree-key]:not([data-session-id], [data-chat-id])[draggable="true"] {
+  cursor: grab;
+}
+
+.flat-project-row__branch[draggable="true"]:hover {
+  color: var(--elo-accent);
+}
+
 .flat-project-row__branch {
   min-width: 0;
   font-family: var(--mac-mono);

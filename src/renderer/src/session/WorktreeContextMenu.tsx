@@ -6,6 +6,7 @@
 // Group 3: Hand off to Bot…
 // Group 4: Open In ▸, Copy ▸, Parent & Children ▸, Project Group ▸
 import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { useFocusScope } from "../focus-scope";
 import { createPortal } from "react-dom";
 import type { Language, SidebarFolder } from "../../../shared/contracts";
 import {
@@ -256,7 +257,6 @@ function SubMenu({ id, activeSub, onActiveSub, icon, label, disabled, children }
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeTimer = useRef<number | undefined>(undefined);
-  const focusFirstItemRef = useRef(false);
   const open = !disabled && activeSub === id;
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
 
@@ -307,32 +307,17 @@ function SubMenu({ id, activeSub, onActiveSub, icon, label, disabled, children }
   };
 
   useLayoutEffect(() => {
-    if (!open) {
-      focusFirstItemRef.current = false;
-      return;
-    }
+    if (!open) return;
     positionPanel();
-    if (focusFirstItemRef.current) {
-      focusFirstItemRef.current = false;
-      focusFirstEnabledItem();
-    }
     const onResize = (): void => positionPanel();
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, [open, id]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onWindowKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      closeSubmenu();
-      triggerRef.current?.focus();
-    };
-    window.addEventListener("keydown", onWindowKeyDown);
-    return () => window.removeEventListener("keydown", onWindowKeyDown);
-  }, [open, id]);
+  useFocusScope(panelRef, {
+    kind: "submenu", enabled: open, initialFocus: "first",
+    returnFocus: triggerRef, onEscape: closeSubmenu,
+  });
 
   return (
     <div
@@ -367,14 +352,12 @@ function SubMenu({ id, activeSub, onActiveSub, icon, label, disabled, children }
             if (open) {
               focusFirstEnabledItem();
             } else {
-              focusFirstItemRef.current = true;
               onActiveSub(id);
             }
-          } else if ((event.key === "ArrowLeft" || event.key === "Escape") && open) {
+          } else if (event.key === "ArrowLeft" && open) {
             event.preventDefault();
             event.stopPropagation();
             closeSubmenu();
-            triggerRef.current?.focus();
           }
         }}
       >
@@ -385,6 +368,7 @@ function SubMenu({ id, activeSub, onActiveSub, icon, label, disabled, children }
       {open ? createPortal(
         <div
           ref={panelRef}
+          tabIndex={-1}
           className="sidebar-menu sidebar-menu--submenu"
           role="menu"
           aria-label={label}
@@ -395,11 +379,10 @@ function SubMenu({ id, activeSub, onActiveSub, icon, label, disabled, children }
           }}
           onMouseLeave={scheduleClose}
           onKeyDown={(event) => {
-            if (event.key === "ArrowLeft" || event.key === "Escape") {
+            if (event.key === "ArrowLeft") {
               event.preventDefault();
               event.stopPropagation();
               closeSubmenu();
-              triggerRef.current?.focus();
             }
           }}
         >
