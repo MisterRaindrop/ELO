@@ -11,6 +11,7 @@ mod runtime;
 use runtime::Terminal;
 mod screen;
 mod terminal_host;
+mod writes;
 
 use crate::endpoint::{Paths, PeerStream};
 use crate::history::{Journal, owner::Claimant};
@@ -103,6 +104,8 @@ struct State {
     idle_since: Option<Instant>,
     had_connection: bool,
     stopping: Option<(bool, Instant)>,
+    stop_dispatched: bool,
+    shutdown_failed: bool,
 }
 
 pub struct Server {
@@ -181,6 +184,8 @@ impl Server {
                 idle_since: None,
                 had_connection: false,
                 stopping: None,
+                stop_dispatched: false,
+                shutdown_failed: false,
             }),
         })
     }
@@ -392,10 +397,7 @@ impl Server {
         writer: &Arc<Mutex<PeerStream>>,
         reader: &mut BufReader<PeerStream>,
     ) -> io::Result<()> {
-        // Enqueue on the socket reader in protocol order. Only the wait for
-        // physical completion is asynchronous, so another terminal's keys,
-        // ping or kill can pass a blocked PTY on this same control connection.
-        let mut acknowledgements = None;
+        let mut writes = writes::Writes::default();
         loop {
             let frame = match protocol::read_frame(reader) {
                 Ok(Some(frame)) => frame,
@@ -428,46 +430,12 @@ impl Server {
             if notify && !matches!(request.method.as_str(), "write" | "resize") {
                 continue;
             }
-            if !notify
-                && !self.config.relay_only
-                && request.method == "write"
-                && let Some(payload) = request
-                    .payload
-                    .as_ref()
-                    .filter(|v| v["waitForWrite"] == true)
-            {
-                if acknowledgements.is_none() {
-                    let (sender, pending) =
-                        mpsc::sync_channel::<(String, router::WriteReceipt)>(32);
-                    let writer = Arc::downgrade(writer);
-                    std::thread::Builder::new()
-                        .name("daemon-write-ack".into())
-                        .spawn(move || {
-                            while let Ok((id, receipt)) = pending.recv() {
-                                let reply = receipt.reply(true);
-                                let Some(writer) = writer.upgrade() else {
-                                    break;
-                                };
-                                if respond(&writer, &id, Ok(reply)).is_err() {
-                                    let _ = writer.lock().unwrap().shutdown(Shutdown::Both);
-                                    break;
-                                }
-                            }
-                        })?;
-                    acknowledgements = Some(sender);
+            if !self.config.relay_only {
+                let cold = self.restoring_target(&request);
+                if request.method == "write" || cold.is_some() {
+                    writes.dispatch(self, client, generation, writer, request, cold)?;
+                    continue;
                 }
-                match self.write_request(client, generation, payload) {
-                    Ok(Some(receipt)) => {
-                        acknowledgements
-                            .as_ref()
-                            .unwrap()
-                            .send((request.id, receipt))
-                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-                    }
-                    Ok(None) => respond(writer, &request.id, Ok(router::WriteReceipt::rejected()))?,
-                    Err(error) => respond(writer, &request.id, Err(error))?,
-                }
-                continue;
             }
             if request.method == "processInfo" && !self.config.relay_only {
                 if let Err(error) = self.queue_process_info(client, generation, &request, writer) {
@@ -504,6 +472,13 @@ impl Server {
                 }
             } else {
                 let result = self.route(client, generation, &request);
+                if let Ok(value) = &result {
+                    match request.method.as_str() {
+                        "attach" => writes.rebind(&value["info"]),
+                        "create" => writes.rebind(value),
+                        _ => {}
+                    }
+                }
                 let shutdown = if request.method == "shutdown" && result.is_ok() {
                     Some(
                         request
@@ -514,19 +489,7 @@ impl Server {
                 } else {
                     None
                 };
-                let response = if notify {
-                    // A v1 notification has no reply channel. Never keep accepting
-                    // later paste fragments after rejecting an earlier one.
-                    if request.method == "write" && result.is_ok_and(|v| v["written"] == false) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "PTY input was not accepted",
-                        ));
-                    }
-                    Ok(())
-                } else {
-                    respond(writer, &request.id, result)
-                };
+                let response = writes::finish(writer, &request, result);
                 if let Some(kill) = shutdown {
                     self.stop(kill);
                 }
@@ -726,23 +689,26 @@ impl Server {
     }
 
     pub fn stop(&self, kill: bool) {
+        // Finish admitting claims already in discovery before closing admission.
+        let discovery = self.recovery.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         if state.stopping.is_some() {
             return;
         }
         state.stopping = Some((kill, Instant::now() + Duration::from_secs(5)));
         self.quiet_shutdown.store(!kill, Ordering::Release);
-        let pending: Vec<_> = state.restoring.values().cloned().collect();
         self.recovered.notify_all();
         drop(state);
-        if kill {
-            for item in pending {
-                item.end();
-            }
-        }
+        drop(discovery);
         self.main_thread.unpark();
         self.ephemeral.stop();
         if !kill {
+            for terminal in self.terminals() {
+                let _record = terminal.resume_io.lock().unwrap();
+                // Some shells omit OSC marks. Probe once while an active
+                // agent can still be distinguished from our own SIGHUP.
+                self.check_agents_locked(&terminal, true);
+            }
             self.flush_all();
         }
         for terminal in self.terminals() {
@@ -755,6 +721,12 @@ impl Server {
             }
             session.kill();
         }
+        self.state.lock().unwrap().stop_dispatched = true;
+        self.main_thread.unpark();
+    }
+
+    pub fn shutdown_failed(&self) -> bool {
+        self.state.lock().unwrap().shutdown_failed
     }
 
     fn tick_terminal(&self, terminal: &Terminal, stopping: bool, check_agents: bool) {
@@ -786,7 +758,15 @@ impl Server {
             }
             session.tick_resume(&self.config.home, &self.claimant, shell_at);
         }
-        if !check_agents && !session.agent_check_pending {
+        drop(session);
+        self.check_agents_locked(terminal, check_agents);
+    }
+
+    // The caller serializes probes, hooks, and writes with resume_io. A
+    // shutdown must drain real shell boundaries before terminating the child.
+    fn check_agents_locked(&self, terminal: &Terminal, periodic: bool) {
+        let mut session = terminal.lock();
+        if session.closed || !periodic && !session.agent_check_pending {
             return;
         }
         session.agent_check_pending = false;
@@ -807,10 +787,11 @@ impl Server {
 
         // Process checks and durable record writes never hold the VT lock.
         children.retain(|(_, pid)| !process::alive(*pid));
-        let dead =
-            pid.filter(|pid| !process::alive(*pid) && claim.as_ref().is_none_or(|c| c.holds()));
+        let dead = pid.filter(|pid| !process::alive(*pid));
         let mut session = terminal.lock();
-        if session.killing.is_some() {
+        if session.closed
+            || session.killing.is_some() && !self.quiet_shutdown.load(Ordering::Acquire)
+        {
             return;
         }
         let before = session.subagents.len();
@@ -832,12 +813,19 @@ impl Server {
                 .as_mut()
                 .filter(|r| r.probe_pid() == Some(pid))
         {
-            record.mark_exited();
-            let record = record.clone();
+            let mut exited = record.clone();
+            exited.mark_exited();
             let id = session.id.clone();
             drop(session);
-            if let Err(error) = record.write(&self.config.home, &id) {
-                eprintln!("record exited agent {id}: {error}");
+            if claim.as_ref().is_some_and(|claim| !claim.holds()) {
+                return;
+            }
+            match exited.write(&self.config.home, &id) {
+                Ok(()) => terminal.lock().record = Some(exited),
+                Err(error) => {
+                    eprintln!("record exited agent {id}: {error}");
+                    terminal.lock().agent_check_pending = true;
+                }
             }
         }
     }
@@ -866,18 +854,13 @@ impl Server {
         let ephemeral_idle = self.ephemeral.tick(now);
         let mut state = self.state.lock().unwrap();
         if let Some((_, deadline)) = state.stopping {
-            if now >= deadline {
-                drop(state);
-                for terminal in terminals {
-                    terminal.lock().pty.signal(crate::session::FORCE_KILL);
-                }
-                return true;
-            }
-            return state.sessions.is_empty()
+            // A deadline can cut short stream draining, never persistence or
+            // PTY reaping. tick_terminal escalates stuck processes separately.
+            return state.stop_dispatched
+                && state.sessions.is_empty()
                 && state.restoring.is_empty()
-                && ephemeral_idle
-                && agent_relay_idle
-                && state.streams_drained();
+                && (now >= deadline
+                    || ephemeral_idle && agent_relay_idle && state.streams_drained());
         }
         let idle = state.sessions.is_empty()
             && state.restoring.is_empty()
@@ -1049,6 +1032,96 @@ mod history_tests {
             history_flush: Duration::from_secs(1),
             agent_check: Duration::from_secs(1),
         })
+    }
+
+    #[test]
+    fn prompt_exit_checks_run_without_a_tick_and_drain_before_quiet_shutdown() {
+        use crate::agent::resume::Record;
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for id in ["prompt", "shutdown"] {
+            let command = r"read ready; printf '\033]133;D;0\007'; exec sleep 30";
+            let req = json!({"id":id,"cols":40,"rows":4,"command":command});
+            let terminal = {
+                let mut state = server.state.lock().unwrap();
+                assert!(server.create(&mut state, req.as_object().unwrap()).is_ok());
+                state.sessions[id].clone()
+            };
+            let record: Record = serde_json::from_value(json!({
+                "version":2,"pid":pid,"agent":"codex","running":true,
+                "session":{"id":"c5e6276a-6d40-421d-aca4-601d5d25b89b"}
+            }))
+            .unwrap();
+            record.write(root.path(), id).unwrap();
+            let mut session = terminal.lock();
+            session.record = Some(record);
+            if id == "prompt" {
+                assert!(session.write(b"go\r".to_vec()));
+                drop(session);
+                // No main tick: the PTY reader must persist D immediately.
+                while Record::read(root.path(), id).unwrap().running {
+                    assert!(
+                        Instant::now() < deadline,
+                        "shell exit did not invalidate resume"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                // Freeze between decoding A and the reader taking resume_io.
+                session.output(b"\x1b]133;A\x07", false);
+                assert!(session.agent_check_pending);
+            }
+        }
+        server.stop(false);
+        while !server.tick(false, false) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for id in ["prompt", "shutdown"] {
+            assert!(!Record::read(root.path(), id).unwrap().running);
+        }
+    }
+
+    #[test]
+    fn resize_at_journal_capacity_checkpoints_the_final_grid() {
+        let root = tempfile::tempdir().unwrap();
+        let server = test_server(&root);
+        let terminal = {
+            let mut state = server.state.lock().unwrap();
+            let req = json!({"id":"resize","cols":40,"rows":4,"command":"exec sleep 30"});
+            assert!(server.create(&mut state, req.as_object().unwrap()).is_ok());
+            state.sessions["resize"].clone()
+        };
+        server.flush_history("resize");
+        let dir = {
+            let mut session = terminal.lock();
+            // No history writer can drain this batch until we release the VT.
+            session.output(&vec![0; 2 * 1024 * 1024 - 64], false);
+            assert!(session.history_full());
+            assert!(!session.needs_checkpoint());
+            for i in 0..256 {
+                session.resize(48 + i % 2, 4).unwrap();
+            }
+            assert!(session.needs_checkpoint());
+            assert!(session.history_full());
+            session.output(b"after-resize", false);
+            session.dir.clone()
+        };
+        server.flush_history("resize");
+        assert!(!terminal.lock().history_full());
+        let cut = history::read_checkpoint(&dir).unwrap().unwrap();
+        assert_eq!(cut.snapshot.cols, 49);
+        assert!(cut.snapshot.snapshot_ansi.contains("after-resize"));
+        server.stop(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.tick(false, false) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

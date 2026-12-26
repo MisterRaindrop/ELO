@@ -8,7 +8,6 @@ use elo_protocol::error::{CoreError, CoreResult, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{Date, OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
-use walkdir::WalkDir;
 
 use crate::read_bounded_line;
 
@@ -857,12 +856,88 @@ struct CachedFile {
     parsed: ParsedUsage,
 }
 
+// Even a coarse or restored directory timestamp must not hide new files forever.
+const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(60);
+
 struct ProviderIndex {
     checked: Instant,
+    scanned: Option<Instant>,
     directories: Vec<(PathBuf, Option<FileStamp>)>,
     totals: DailyTotals,
     skipped: usize,
     unreadable: usize,
+}
+
+fn directories_unchanged(directories: &[(PathBuf, Option<FileStamp>)]) -> bool {
+    directories
+        .iter()
+        .all(|(path, stamp)| match std::fs::metadata(path) {
+            Ok(meta) => FileStamp::read(meta).is_ok_and(|current| stamp.as_ref() == Some(&current)),
+            Err(err) => stamp.is_none() && err.kind() == io::ErrorKind::NotFound,
+        })
+}
+
+#[derive(Default)]
+struct TranscriptPaths {
+    directories: Vec<(PathBuf, Option<FileStamp>)>,
+    files: BTreeSet<(Provider, PathBuf)>,
+    unreadable: usize,
+}
+
+impl TranscriptPaths {
+    fn collect(&mut self, root: &UsageRoot) {
+        let mut pending = vec![root.path.clone()];
+        while let Some(path) = pending.pop() {
+            // Stamp before opening the directory. A sorted walker may have
+            // already collected all children by the time it yields the parent.
+            let metadata = if path == root.path {
+                std::fs::metadata(&path)
+            } else {
+                std::fs::symlink_metadata(&path)
+            };
+            let metadata = match metadata {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    self.directories.push((path, None));
+                    continue;
+                }
+                Err(_) => {
+                    self.unreadable += 1;
+                    continue;
+                }
+            };
+            let is_dir = metadata.is_dir();
+            if !is_dir {
+                if path != root.path {
+                    continue;
+                }
+                if metadata.is_file() && usage_file(root.provider, &path) {
+                    self.files.insert((root.provider, path.clone()));
+                }
+            }
+            match FileStamp::read(metadata) {
+                Ok(stamp) => self.directories.push((path.clone(), Some(stamp))),
+                Err(_) => self.unreadable += 1,
+            }
+            if !is_dir {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(path) else {
+                self.unreadable += 1;
+                continue;
+            };
+            for entry in entries {
+                match entry.and_then(|e| e.file_type().map(|kind| (kind, e.path()))) {
+                    Ok((kind, path)) if kind.is_dir() => pending.push(path),
+                    Ok((kind, path)) if kind.is_file() && usage_file(root.provider, &path) => {
+                        self.files.insert((root.provider, path));
+                    }
+                    Ok(_) => (),
+                    Err(_) => self.unreadable += 1,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -905,33 +980,33 @@ impl UsageStats {
         for &provider in &providers {
             if let Some(index) = self.indexes.get_mut(&provider)
                 && index.unreadable == 0
+                && index
+                    .scanned
+                    .is_some_and(|t| t.elapsed() < FULL_SCAN_INTERVAL)
             {
                 if index.checked.elapsed() < age {
                     continue;
                 }
                 // Directory stamps catch creates, moves, and deletes. File stamps
                 // catch appends and in-place rewrites without reopening every file.
-                let unchanged =
-                    index
-                        .directories
-                        .iter()
-                        .all(|(path, stamp)| match std::fs::metadata(path) {
-                            Ok(meta) => FileStamp::read(meta)
-                                .is_ok_and(|current| stamp.as_ref() == Some(&current)),
-                            Err(err) => stamp.is_none() && err.kind() == io::ErrorKind::NotFound,
-                        })
-                        && self.cache.iter().all(|((p, path), file)| {
-                            *p != provider
-                                || std::fs::symlink_metadata(path)
-                                    .and_then(FileStamp::read)
-                                    .is_ok_and(|stamp| stamp == file.stamp)
-                        });
+                let unchanged = directories_unchanged(&index.directories)
+                    && self.cache.iter().all(|((p, path), file)| {
+                        *p != provider
+                            || std::fs::symlink_metadata(path)
+                                .and_then(FileStamp::read)
+                                .is_ok_and(|stamp| stamp == file.stamp)
+                    });
                 if unchanged {
                     index.checked = Instant::now();
                     continue;
                 }
             }
-            let index = self.scan(provider);
+            let mut index = self.scan(provider);
+            // Retry once for a racing create, but never spin on a busy tree.
+            // An unstable second pass serves this call only.
+            if index.scanned.is_none() {
+                index = self.scan(provider);
+            }
             self.indexes.insert(provider, index);
         }
         let indexes = providers.iter().map(|p| &self.indexes[p]);
@@ -945,66 +1020,35 @@ impl UsageStats {
     }
 
     fn scan(&mut self, provider: Provider) -> ProviderIndex {
-        let mut keys = BTreeSet::new();
-        let mut directories = Vec::new();
-        let mut unreadable = 0;
+        let mut paths = TranscriptPaths::default();
+        for root in self.roots.iter().filter(|root| root.provider == provider) {
+            paths.collect(root);
+        }
+        self.summarize(provider, paths)
+    }
+
+    fn summarize(&mut self, provider: Provider, paths: TranscriptPaths) -> ProviderIndex {
+        let mut unreadable = paths.unreadable;
         let mut skipped = 0;
         let mut events = Vec::new();
-        for root in self
-            .roots
-            .clone()
-            .into_iter()
-            .filter(|root| root.provider == provider)
-        {
-            let scanner = WalkDir::new(&root.path)
-                .follow_links(false)
-                .sort_by_file_name();
-            for entry in scanner {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) => {
-                        if error
-                            .io_error()
-                            .is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
-                        {
-                            if error.depth() == 0 {
-                                directories.push((root.path.clone(), None));
-                            }
-                        } else {
-                            unreadable += 1;
-                        }
-                        continue;
-                    }
-                };
-                if entry.file_type().is_dir() || entry.depth() == 0 {
-                    match std::fs::metadata(entry.path()).and_then(FileStamp::read) {
-                        Ok(stamp) => directories.push((entry.path().to_owned(), Some(stamp))),
-                        Err(_) => unreadable += 1,
-                    }
+        for key in &paths.files {
+            match self.file(key) {
+                Ok(parsed) => {
+                    skipped += parsed.skipped_lines;
+                    events.extend(parsed.events.iter().cloned());
                 }
-                if !entry.file_type().is_file() || !usage_file(provider, entry.path()) {
-                    continue;
-                }
-                let key = (provider, entry.into_path());
-                if !keys.insert(key.clone()) {
-                    continue;
-                }
-                match self.file(&key) {
-                    Ok(parsed) => {
-                        skipped += parsed.skipped_lines;
-                        events.extend(parsed.events.iter().cloned());
-                    }
-                    Err(_) => unreadable += 1,
-                }
+                Err(_) => unreadable += 1,
             }
         }
-        if unreadable == 0 {
+        let scanned = directories_unchanged(&paths.directories).then(Instant::now);
+        if unreadable == 0 && scanned.is_some() {
             self.cache
-                .retain(|key, _| key.0 != provider || keys.contains(key));
+                .retain(|key, _| key.0 != provider || paths.files.contains(key));
         }
         ProviderIndex {
             checked: Instant::now(),
-            directories,
+            scanned,
+            directories: paths.directories,
             totals: group_usage(events),
             skipped,
             unreadable,
@@ -1070,6 +1114,37 @@ pub(crate) fn report_task_error() -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn racing_create_invalidates_scan_and_full_rescan_bounds_coarse_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let root = UsageRoot {
+            provider: Provider::Claude,
+            path: dir.path().into(),
+        };
+        let mut stats = UsageStats::new(vec![root.clone()]);
+        let mut paths = TranscriptPaths::default();
+        paths.collect(&root);
+        // Insert after enumeration and before publishing the index.
+        let record = r#"{"type":"assistant","timestamp":"2026-10-01T00:00:00Z","message":{"model":"test","usage":{"input_tokens":12}}}"#;
+        std::fs::write(nested.join("late.jsonl"), record).unwrap();
+        let stale = stats.summarize(root.provider, paths);
+        assert!(stale.scanned.is_none());
+        stats.indexes.insert(root.provider, stale);
+        let query = UsageQuery::default();
+        assert_eq!(stats.report_cached(&query).unwrap().totals.tokens.input, 12);
+
+        // Simulate a second directory change with an indistinguishable stamp.
+        std::fs::write(nested.join("another.jsonl"), record.replace("12", "7")).unwrap();
+        let cached = stats.indexes.get_mut(&root.provider).unwrap();
+        for (path, stamp) in &mut cached.directories {
+            *stamp = Some(FileStamp::read(std::fs::metadata(path).unwrap()).unwrap());
+        }
+        cached.scanned = Some(Instant::now() - FULL_SCAN_INTERVAL);
+        assert_eq!(stats.report_cached(&query).unwrap().totals.tokens.input, 19);
+    }
 
     #[test]
     fn reports_reuse_provider_totals_across_filters_and_revalidate_nested_paths() {

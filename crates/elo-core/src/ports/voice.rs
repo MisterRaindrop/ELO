@@ -106,6 +106,24 @@ impl SpokenProgress {
             self.closed = closed;
         }
     }
+
+    fn finish(&self, answer: &str, stream: Option<&SpeechStream>) -> CoreResult<DiscussionReply> {
+        let reply = parse_spoken_reply(answer);
+        if reply.text.is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::ProtocolError,
+                "Voice discussion returned an empty answer",
+            ));
+        }
+        if let Some(stream) = stream {
+            match &reply.speech {
+                Some(text) if self.sent.is_empty() => stream.push(text),
+                None => stream.discard_pending(),
+                _ => {}
+            }
+        }
+        Ok(reply)
+    }
 }
 
 impl CoreDiscussionDispatcher {
@@ -149,13 +167,7 @@ impl CoreDiscussionDispatcher {
             if let Some(id) = reply.session_id {
                 self.sessions.lock().unwrap().insert(job.discussion_id, id);
             }
-            let reply = parse_spoken_reply(&reply.text);
-            if spoken.sent.is_empty()
-                && let (Some(stream), Some(text)) = (stream, &reply.speech)
-            {
-                stream.push(text);
-            }
-            Ok(reply)
+            spoken.finish(&reply.text, stream.as_ref())
         })
     }
 }
@@ -508,4 +520,16 @@ fn growing_spoken_reply_suppresses_duplicates_tags_and_screen_text() {
         spoken.update(text, |delta| pieces.push(delta.to_owned()));
     }
     assert_eq!(pieces, ["第一句。", "时间 < 30ms。"]);
+}
+
+#[test]
+fn unfinished_spoken_section_keeps_visible_body_or_fails_when_empty() {
+    let answer = "<spoken_reply>结论。后续细节";
+    let mut progress = SpokenProgress::default();
+    progress.update(answer, |_| {});
+    let reply = progress.finish(answer, None).unwrap();
+    assert_eq!(reply.text, "结论。后续细节");
+    assert!(reply.speech.is_none());
+    let error = progress.finish("<spoken_reply>   ", None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ProtocolError);
 }

@@ -1,6 +1,7 @@
 """Streaming tests exercise the real controller and a model-free stdio worker."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import io
 import json
@@ -126,6 +127,70 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual([event["type"] for event in events], ["audio"] * 12 + ["done"])
         self.assertTrue(all(event["requestId"] == "next" for event in events))
 
+    def test_shutdown_cancels_queued_prepare_release_and_turn_before_killing_worker(self):
+        controller = self.controller
+        controller.prepare("vivian", 0)
+        generation = controller.generation
+        waiting = threading.Event()
+        read_event = controller._next
+
+        def blocked_prepare(*args, **kwargs):
+            waiting.set()
+            return read_event(*args, **kwargs)
+
+        # No command reaches the worker, so the first prepare holds the model
+        # lock waiting for a reply until close() interrupts its read.
+        with ThreadPoolExecutor(max_workers=4) as callers, \
+                patch.object(controller, "_send"), \
+                patch.object(controller, "_next", side_effect=blocked_prepare):
+            active = callers.submit(controller.prepare, "vivian", 0)
+            self.assertTrue(waiting.wait(2))
+            queued = callers.submit(controller.prepare, "ryan", 0)
+            release = callers.submit(controller.release)
+            turn = callers.submit(list, self.run_turn("queued"))
+            deadline = time.monotonic() + 2
+            while len(controller.jobs) < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            count = len(controller.jobs)
+            controller.close(wait=False)
+            self.assertEqual(count, 4)
+            for job in (active, queued, release):
+                with self.assertRaises(RuntimeError):
+                    job.result(timeout=2)
+            self.assertEqual([event["type"] for event in turn.result(timeout=2)], ["cancelled"])
+        controller.dispatcher.shutdown()
+        self.assertEqual(controller.turns, {})
+        self.assertEqual(controller.jobs, set())
+        self.assertIsNone(controller.process)
+        self.assertEqual(controller.generation, generation)
+        with self.assertRaises(RuntimeError):
+            controller.prepare("vivian", 0)
+        with self.assertRaises(RuntimeError):
+            controller.release()
+        with self.assertRaises(RuntimeError):
+            next(self.run_turn("after-close"))
+
+    def test_restartable_stop_rejects_previous_epoch_even_if_already_running(self):
+        controller = self.controller
+        started = threading.Event()
+        original = controller._prepare
+
+        def delayed(epoch, target, steps):
+            started.set()
+            return original(epoch, target, steps)
+
+        with controller.lock:
+            running = controller._submit(delayed, "ryan", 0)
+            self.assertTrue(started.wait(2))
+            queued = controller._submit(original, "serena", 0)
+            controller.close(wait=False, restartable=True)
+            self.assertTrue(queued.cancelled())
+        with self.assertRaises(RuntimeError):
+            running.result(timeout=2)
+        self.assertEqual(controller.generation, 0)
+        self.assertTrue(controller.prepare("vivian", 0)["ready"])
+        self.assertEqual(controller.generation, 1)
+
     def test_http_cancel_is_scoped_to_tagged_or_legacy_caller(self):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         server = ThreadingHTTPServer(("127.0.0.1", 0), base_live_server.Handler)
@@ -155,6 +220,13 @@ class ControllerTest(unittest.TestCase):
                 self.assertIn(b'"audio"', stream.readline())
                 self.assertTrue(cancel())
                 self.assertIn(b'"cancelled"', stream.read())
+            generation = self.controller.generation
+            with post("/api/stop") as response:
+                self.assertTrue(json.load(response)["stopped"])
+            self.assertIsNone(self.controller.process)
+            with post("/api/prepare", {"target": "vivian"}) as response:
+                self.assertTrue(json.load(response)["ready"])
+            self.assertGreater(self.controller.generation, generation)
 
     def test_timeout_replaces_worker_generation_and_old_queue(self):
         self.controller.prepare("vivian", 0)

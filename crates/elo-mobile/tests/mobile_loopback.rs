@@ -35,6 +35,8 @@ struct Backend {
     terminal_owner: std::sync::Mutex<Option<String>>,
 }
 
+const GAPPED_CURSOR: u64 = 9;
+
 #[async_trait]
 impl MobileHandlers for Backend {
     async fn workspace_version(&self) -> CoreResult<Option<[u8; 32]>> {
@@ -115,11 +117,16 @@ impl MobileHandlers for Backend {
             return Err(CoreError::not_found("terminal attachment expired"));
         }
         let (send, frames) = mpsc::channel(2);
+        let (kind, payload) = if cursor == GAPPED_CURSOR {
+            (FrameKind::GapError, Vec::new())
+        } else {
+            (FrameKind::Data, b"hello".to_vec())
+        };
         send.try_send(TerminalFrame {
-            kind: FrameKind::Data,
+            kind,
             cursor: cursor + 1,
             truncated: false,
-            payload: b"hello".to_vec(),
+            payload,
         })
         .unwrap();
         send.try_send(TerminalFrame::exit(cursor + 1, 0)).unwrap();
@@ -791,6 +798,26 @@ async fn terminal_wire_and_notifications_allowlist() {
     assert_eq!(
         TerminalFrame::decode(&wire[consumed..]).unwrap().unwrap().0,
         TerminalFrame::exit(1, 0)
+    );
+    let gap_wire = test
+        .raw(
+            "GET",
+            &format!("/v1/terminal/stream?connectionID=terminal-1&cursor={GAPPED_CURSOR}&resync=1"),
+            Some(&device.token),
+            &[],
+            None,
+        )
+        .await
+        .bytes()
+        .await;
+    let (gap, consumed) = TerminalFrame::decode(&gap_wire).unwrap().unwrap();
+    assert_eq!(gap.kind, FrameKind::GapError);
+    assert_eq!(
+        TerminalFrame::decode(&gap_wire[consumed..])
+            .unwrap()
+            .unwrap()
+            .0,
+        TerminalFrame::exit(gap.cursor, 0)
     );
     let other = test.pair(PermissionScope::FullControl).await;
     assert_eq!(

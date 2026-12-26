@@ -15,7 +15,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use uuid::Uuid;
 
@@ -140,10 +140,19 @@ pub struct VoiceDiscussion {
     pub created_at: i64,
 }
 
+// Unlike Gemini and queued jobs, an RPC-only call has no worker to drop
+// its lease when cancelled. Keep those leases shared across RPC principals.
+struct ActiveCall {
+    module: Uuid,
+    id: String,
+    _lease: RunLease,
+}
+
 pub struct VoiceService {
     data_dir: PathBuf,
     store: Arc<AuditStore>,
     registry: Arc<RunRegistry>,
+    calls: Mutex<BTreeMap<String, ActiveCall>>,
     queue: Arc<DiscussionQueueRunner>,
     speakers: SpeakerProfileStore,
 }
@@ -170,6 +179,7 @@ impl VoiceService {
             data_dir,
             store,
             registry,
+            calls: Mutex::default(),
             queue,
             speakers,
         })
@@ -286,12 +296,66 @@ impl VoiceService {
         discussion_id: &str,
         call_id: &str,
     ) -> CoreResult<RunLease> {
+        self.validate_call(owner, discussion_id)?;
+        self.registry
+            .try_register(discussion_id, call_id, RunKind::Live)
+    }
+
+    pub(crate) fn validate_call(&self, owner: &str, discussion_id: &str) -> CoreResult<()> {
         self.discussion(owner, discussion_id)?;
         if !self.settings()?.realtime_voice_enabled {
             return Err(CoreError::forbidden("Realtime voice is disabled"));
         }
-        self.registry
-            .try_register(discussion_id, call_id, RunKind::Live)
+        Ok(())
+    }
+
+    fn calls(&self) -> MutexGuard<'_, BTreeMap<String, ActiveCall>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn start_call(
+        &self,
+        module: Uuid,
+        discussion_id: String,
+        id: &str,
+    ) -> CoreResult<()> {
+        let mut calls = self.calls();
+        let lease = self
+            .registry
+            .try_register(&discussion_id, id, RunKind::Live)?;
+        calls.insert(
+            discussion_id,
+            ActiveCall {
+                module,
+                id: id.to_owned(),
+                _lease: lease,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn end_calls(&self, module: Uuid, id: Option<&str>) -> bool {
+        let mut calls = self.calls();
+        let before = calls.len();
+        calls.retain(|_, call| call.module != module || id.is_some_and(|id| call.id != id));
+        before != calls.len()
+    }
+
+    pub(crate) fn cancel_discussion(&self, discussion_id: &str) -> bool {
+        let mut calls = self.calls();
+        let was_busy = self.registry.is_busy(discussion_id);
+        self.registry.cancel_for(discussion_id);
+        let cancelled = self.queue.cancel_discussion(discussion_id);
+        calls.remove(discussion_id);
+        cancelled || was_busy
+    }
+
+    pub(crate) fn cancel_all(&self) {
+        let mut calls = self.calls();
+        self.registry.cancel_all();
+        calls.clear();
     }
 
     pub fn is_call_active(&self, discussion_id: &str) -> bool {
@@ -431,8 +495,15 @@ pub fn parse_spoken_reply(answer: &str) -> DiscussionReply {
     while let Some((before, after)) = remainder.split_once(OPEN) {
         text.push_str(before);
         let Some((spoken, rest)) = after.split_once(CLOSE) else {
+            // The provider ended mid-section. Keep the body for the screen
+            // without turning it into a short untagged speech fallback.
+            text.push_str(after);
             return DiscussionReply {
-                text: text.trim().to_owned(),
+                text: if text.trim().is_empty() {
+                    speech.clone().unwrap_or_default()
+                } else {
+                    text.trim().to_owned()
+                },
                 speech,
             };
         };

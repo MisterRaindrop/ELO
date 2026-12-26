@@ -674,14 +674,57 @@ async fn core_module_dispatches_voice_routes_with_a_trusted_principal() {
         .unwrap()["active"],
         true
     );
-    assert!(
-        rpc(
-            &module,
-            "voice.discussion.endCall",
-            json!({"callId": active["callId"]})
-        )
+    let call = json!({"callId": active["callId"]});
+    assert_eq!(
+        rpc(&mobile, "voice.discussion.endCall", call.clone())
+            .await
+            .result
+            .unwrap()["ended"],
+        false
+    );
+    // A second authorized principal can cancel the discussion even though
+    // the first one owns its call ID. This must release the shared slot.
+    let params = json!({"discussionId": id});
+    assert_eq!(
+        rpc(&mobile, "voice.discussion.cancel", params.clone())
+            .await
+            .result
+            .unwrap()["cancelled"],
+        true
+    );
+    assert!(!service.is_call_active(id.as_str().unwrap()));
+    let replacement = rpc(&module, "voice.discussion.startCall", params.clone())
         .await
-        .ok
+        .result
+        .unwrap();
+    assert_eq!(
+        rpc(&module, "voice.discussion.endCall", call)
+            .await
+            .result
+            .unwrap()["ended"],
+        false
+    );
+    assert_eq!(
+        rpc(&module, "voice.discussion.endCall", replacement)
+            .await
+            .result
+            .unwrap()["ended"],
+        true
+    );
+    // Either ordering of concurrent RPCs is legal. A cancellation that
+    // observed the registration must never leave a still-active lease.
+    let (start, cancel) = tokio::join!(
+        rpc(&module, "voice.discussion.startCall", params.clone()),
+        rpc(&module, "voice.discussion.cancel", params),
+    );
+    let cancelled = cancel.result.unwrap()["cancelled"].as_bool().unwrap();
+    assert_eq!(service.is_call_active(id.as_str().unwrap()), !cancelled);
+    assert_eq!(
+        rpc(&module, "voice.discussion.endCall", start.result.unwrap())
+            .await
+            .result
+            .unwrap()["ended"],
+        !cancelled
     );
     let run = rpc(
         &module,
@@ -756,6 +799,18 @@ async fn core_module_dispatches_voice_routes_with_a_trusted_principal() {
             .code,
         ErrorCode::Unavailable
     );
+}
+
+#[test]
+fn unclosed_spoken_reply_is_visible_without_synthesizing_a_truncated_summary() {
+    for (input, expected) in [
+        ("<spoken_reply>结论。后续细节", "结论。后续细节"),
+        ("正文\n<spoken_reply>补充", "正文\n补充"),
+    ] {
+        let reply = parse_spoken_reply(input);
+        assert_eq!(reply.text, expected);
+        assert!(reply.speech.is_none());
+    }
 }
 
 #[test]

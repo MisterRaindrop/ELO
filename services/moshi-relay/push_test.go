@@ -509,6 +509,32 @@ func TestV2PushBoundedDelivery(t *testing.T) {
 	}
 }
 
+func TestV2PushSlowSandboxLeavesTimeForProduction(t *testing.T) {
+	f, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "127.0.0.1:8444" {
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	u := f.h.v2
+	var targets []pushTarget
+	for i := range cap(u.apns.slots) {
+		targets = append(targets, pushTarget{pushRegistration: pushRegistration{
+			digest(fmt.Sprintf("slow-%d", i)), testTopic, "sandbox",
+		}})
+	}
+	targets = append(targets, pushTarget{pushRegistration: pushRegistration{
+		digest("fast"), testTopic, "production",
+	}})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	attempted, delivered, pruned := u.deliverWake(ctx, f.id, "agent_error", targets)
+	if attempted != len(targets) || delivered != 1 || pruned != 0 || len(u.apns.slots) != 0 {
+		t.Fatalf("attempted=%d delivered=%d pruned=%d held=%d", attempted, delivered, pruned, len(u.apns.slots))
+	}
+}
+
 func TestPushHostAuthenticationUsesHistoryIndex(t *testing.T) {
 	f := newV2Fixture(t, nil)
 	var node, parent, unused int

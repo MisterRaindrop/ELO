@@ -1812,7 +1812,9 @@ async fn terminal_stream(
 }
 
 fn end_terminal(frame: &TerminalFrame) -> bool {
-    matches!(frame.kind, FrameKind::Exit | FrameKind::GapError)
+    // A strict gap closes its producer. An unrecoverable final gap can
+    // additionally carry the exit status in the next ordered frame.
+    frame.kind == FrameKind::Exit
 }
 
 #[derive(Deserialize)]

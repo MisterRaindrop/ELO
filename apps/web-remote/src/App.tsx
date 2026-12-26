@@ -58,6 +58,7 @@ const Domain = {
 } as const;
 const urgent = Domain.Approvals | Domain.Secrets;
 const primary = Domain.Inbox | Domain.Sessions | urgent;
+const approvalChanges = Domain.Approvals | Domain.Inbox | Domain.Sessions;
 const sessionDetails = Domain.Hosts | Domain.Worktrees | Domain.Usage;
 
 function visibleDomains(tab: NavTab) {
@@ -66,21 +67,21 @@ function visibleDomains(tab: NavTab) {
   return primary;
 }
 
-function changedDomains(type: string) {
+function changedDomains(type: string, visible: number) {
   switch (type) {
     case "hello":
     case "ping": return 0;
     case "daily-chat": return Domain.Inbox;
     case "bot": return Domain.Inbox | urgent;
     case "inbox": return Domain.Inbox;
-    case "approvals": return Domain.Approvals;
+    case "approvals": return approvalChanges;
     case "secret-requests": return Domain.Secrets;
     case "sessions": return Domain.Sessions;
     case "hosts": return Domain.Hosts;
     case "usage": return Domain.Usage;
     case "worktrees": return Domain.Worktrees;
     // Older servers only send a generic workspace invalidation.
-    default: return primary | Domain.Hosts;
+    default: return visible;
   }
 }
 
@@ -191,9 +192,7 @@ function RemoteOwnerApp() {
     const lifetime = new AbortController();
     const { signal } = lifetime;
     let running = 0;
-    let dirty = 0;
     let pendingEvents = 0;
-    let invalidated = 0;
     let reconnecting = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -203,48 +202,62 @@ function RemoteOwnerApp() {
       handleUnauthorized();
     };
 
-    // Results become visible individually. A slow request cannot start a
-    // second round, and repeated invalidations cost at most one follow-up.
-    const run = async () => {
-      if (running || !dirty || signal.aborted) return;
-      setSyncing(true);
-      while (dirty && !signal.aborted) {
-        // A tab may have closed while the previous round was in flight.
-        running = dirty & visible.current;
-        dirty = 0;
-        if (!running) break;
-        invalidated = 0;
-        const jobs: Promise<void>[] = [];
+    // Each domain has one in-flight read and at most one queued refresh.
+    // A mutation only invalidates reads of the affected domains.
+    function loader<T>(
+      domain: number,
+      get: (signal: AbortSignal) => Promise<{ result: T }>,
+      apply: (value: T) => void,
+    ) {
+      let revision = 0;
+      let dirty = false;
+      async function load() {
+        const started = revision;
         const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
-        function load<T>(domain: number, get: () => Promise<{ result: T }>, apply: (value: T) => void) {
-          if (!(running & domain)) return;
-          jobs.push(get().then(({ result }) => {
-            if (!requestSignal.aborted && !(invalidated & domain) && result != null) apply(result);
-          }).catch((err) => {
-            if (err instanceof EloApiError && err.status === 401) unauthorized();
-          }));
+        try {
+          const { result } = await get(requestSignal);
+          if (!requestSignal.aborted && started === revision && result != null) apply(result);
+        } catch (err) {
+          if (err instanceof EloApiError && err.status === 401) unauthorized();
+        } finally {
+          running &= ~domain;
+          if (!signal.aborted) {
+            if (dirty) schedule(domain, 0);
+            if (!running) setSyncing(false);
+          }
         }
-        load(Domain.Inbox, () => client.getInbox(requestSignal), (inbox) => {
-          setInboxItems(inbox.items ?? []);
-          setInboxBadge(inbox.badgeCount ?? 0);
-        });
-        load(Domain.Approvals, () => client.getApprovals(requestSignal), setApprovals);
-        load(Domain.Secrets, () => client.getSecretRequests(requestSignal), setSecretRequests);
-        load(Domain.Sessions, () => client.getSessions(requestSignal), setSessions);
-        load(Domain.Hosts, () => client.getHosts(requestSignal), setHosts);
-        load(Domain.Worktrees, () => client.getWorktrees({}, requestSignal), setWorktrees);
-        load(Domain.Usage, () => client.getUsage({}, requestSignal), setUsage);
-        load(Domain.Info, () => client.getServerInfo(requestSignal), setServerInfo);
-        await Promise.all(jobs);
-        running = 0;
       }
-      if (!signal.aborted) setSyncing(false);
-    };
+      function schedule(mask: number, invalidate: number) {
+        if (invalidate & domain) revision++;
+        if (!(mask & domain)) return;
+        dirty = false;
+        if (!(visible.current & domain)) return;
+        if (running & domain) {
+          dirty = true;
+          return;
+        }
+        if (!running) setSyncing(true);
+        running |= domain;
+        void load();
+      }
+      return schedule;
+    }
+    const loaders = [
+      loader(Domain.Inbox, (s) => client.getInbox(s), (inbox) => {
+        setInboxItems(inbox.items ?? []);
+        setInboxBadge(inbox.badgeCount ?? 0);
+      }),
+      loader(Domain.Approvals, (s) => client.getApprovals(s), setApprovals),
+      loader(Domain.Secrets, (s) => client.getSecretRequests(s), setSecretRequests),
+      loader(Domain.Sessions, (s) => client.getSessions(s), setSessions),
+      loader(Domain.Hosts, (s) => client.getHosts(s), setHosts),
+      loader(Domain.Worktrees, (s) => client.getWorktrees({}, s), setWorktrees),
+      loader(Domain.Usage, (s) => client.getUsage({}, s), setUsage),
+      loader(Domain.Info, (s) => client.getServerInfo(s), setServerInfo),
+    ];
     const request = (mask: number, invalidate = 0) => {
-      // A local mutation outranks reads started before it completed.
-      invalidated |= invalidate;
-      dirty |= mask & visible.current;
-      void run();
+      if (signal.aborted) return;
+      for (const schedule of loaders) schedule(mask, invalidate);
     };
     refresh.current = request;
     request(primary);
@@ -255,13 +268,13 @@ function RemoteOwnerApp() {
         if (state === "reconnecting") reconnecting = true;
         if (state === "live" && reconnecting) {
           reconnecting = false;
-          request(primary | Domain.Hosts);
+          request(visible.current);
         }
       },
       onUnauthorized: unauthorized,
       onEvent: (event) => {
         if (signal.aborted) return;
-        pendingEvents |= changedDomains(event.type) & visible.current;
+        pendingEvents |= changedDomains(event.type, visible.current) & visible.current;
         if (!pendingEvents || timer !== undefined) return;
         timer = setTimeout(() => {
           timer = undefined;
@@ -387,7 +400,7 @@ function RemoteOwnerApp() {
         if (current !== refresh.current) return;
         setApprovals((prev) => prev.filter((item) => item.id !== id));
         notify(allowed ? "Approval granted" : "Approval denied");
-        current?.(Domain.Approvals | Domain.Inbox, Domain.Approvals);
+        current?.(approvalChanges, approvalChanges);
       } catch (err) {
         if (current !== refresh.current) return;
         if (err instanceof EloApiError && err.status === 401) {

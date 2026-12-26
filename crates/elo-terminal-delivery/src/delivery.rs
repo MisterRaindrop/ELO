@@ -462,8 +462,9 @@ enum Effect {
     Control(Arc<Attachment>),
     Recover(String, ViewerId),
     FinalCut {
+        id: String,
         screen: Arc<Mutex<AuthorityScreen>>,
-        viewers: Vec<(mpsc::Sender<InboxMessage>, FrameStamp)>,
+        viewers: Vec<(ViewerId, mpsc::Sender<InboxMessage>, FrameStamp)>,
         exit_code: Option<i32>,
         signal: Option<i32>,
     },
@@ -595,6 +596,7 @@ impl TerminalDelivery {
             match effect {
                 Effect::Control(attachment) => attachment.drain(),
                 Effect::FinalCut {
+                    id,
                     screen,
                     viewers,
                     exit_code,
@@ -603,7 +605,7 @@ impl TerminalDelivery {
                     // The authority has exited. No more output can race this cut,
                     // and old ACKs cannot arrive after closing the scheduler.
                     let snapshot = screen.lock().unwrap().snapshot(MIRROR_SCROLLBACK);
-                    for (sender, stamp) in viewers {
+                    for (viewer, sender, stamp) in viewers {
                         let mut events = snapshot_events(
                             &snapshot,
                             stamp.output_seq,
@@ -616,7 +618,21 @@ impl TerminalDelivery {
                             exit_code,
                             signal,
                         });
-                        let _ = sender.try_send(events.into());
+                        if sender.try_send(events.into()).is_err() {
+                            // A closed inbox can race dispatch. A replacement
+                            // with the same terminal id owns a different screen.
+                            let mut state = self.0.state.lock().unwrap();
+                            if state
+                                .terminals
+                                .get(&id)
+                                .is_some_and(|t| Arc::ptr_eq(&screen, &t.screen))
+                            {
+                                state.remove_view(&id, viewer, self.0.now());
+                                if state.terminals[&id].viewers.is_empty() {
+                                    state.terminals.remove(&id);
+                                }
+                            }
+                        }
                     }
                 }
                 Effect::Recover(id, viewer) => {
@@ -1240,7 +1256,9 @@ impl State {
         {
             return Ok(viewer.handle.clone());
         }
-        let (sender, receiver) = mpsc::channel(MAILBOX_BATCHES);
+        // Ordinary sends are serialized by State. The final batch can be
+        // assembled outside its lock after the producer relinquishes the inbox.
+        let (sender, receiver) = mpsc::channel(MAILBOX_BATCHES + 1);
         let handle = ViewerHandle {
             subscription: Subscription {
                 connection_id: id.to_owned(),
@@ -1523,11 +1541,10 @@ impl State {
     }
 
     fn send(&mut self, id: &str, viewer: ViewerId, message: impl Into<InboxMessage>, now: u64) {
-        let Some(view) = self
-            .terminals
-            .get_mut(id)
-            .and_then(|terminal| terminal.viewers.get_mut(&viewer))
-        else {
+        let Some(terminal) = self.terminals.get_mut(id) else {
+            return;
+        };
+        let Some(view) = terminal.viewers.get_mut(&viewer) else {
             return;
         };
         let message = message.into();
@@ -1535,7 +1552,12 @@ impl State {
             view.output_seq = stamp.output_seq;
         }
         if let Some(sender) = &view.sender {
-            if sender.try_send(message).is_err() {
+            let reserved = sender.capacity() <= 1 && !matches!(view.phase, Phase::Ended);
+            if reserved && terminal.exit.is_some() {
+                // The final flush itself overflowed. Replace it with the same
+                // authoritative cut used for a viewer that timed out on ACKs.
+                view.phase = Phase::Gap;
+            } else if reserved || sender.try_send(message).is_err() {
                 // Closing the inbox makes a stalled transport reconnect from authority.
                 tracing::debug!(connection_id = id, viewer, "terminal event inbox exhausted");
                 self.remove_view(id, viewer, now);
@@ -1604,6 +1626,7 @@ impl State {
                 state.output_seq = terminal.output_seq;
                 if let Some(sender) = state.sender.take() {
                     gapped.push((
+                        viewer,
                         sender,
                         FrameStamp {
                             epoch: state.epoch,
@@ -1618,6 +1641,7 @@ impl State {
         }
         if !gapped.is_empty() {
             self.effects.push(Effect::FinalCut {
+                id: id.to_owned(),
                 screen: terminal.screen.clone(),
                 viewers: gapped,
                 exit_code,
@@ -1712,6 +1736,68 @@ async fn drive(inner: Weak<Inner>, wake: Arc<Notify>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn full_mailbox_keeps_a_final_snapshot_and_exit_after_ack_timeout() {
+        let delivery = TerminalDelivery::new();
+        let view = delivery
+            .open("shell", "slow", ScreenSize::default())
+            .unwrap();
+        let generation = view.subscription().generation;
+        delivery.ready("shell", generation).unwrap();
+        // One snapshot and 4095 separate data batches, all still unread.
+        for _ in 1..MAILBOX_BATCHES {
+            delivery.feed_output("shell", b"x").unwrap();
+            delivery.lock_state().unwrap().flush("shell", 0);
+        }
+        assert_eq!(view.inbox.lock().await.receiver.len(), MAILBOX_BATCHES);
+        tokio::time::advance(Duration::from_millis(crate::scheduler::ACK_SILENCE_MS)).await;
+        delivery.poll();
+        assert_eq!(delivery.stats("shell").unwrap().credit.gapped_viewers, 1);
+        delivery.feed_output("shell", b"\r\nlast").unwrap();
+        delivery.exit("shell", Some(17), None).unwrap();
+        assert_eq!(view.drain(MAILBOX_BATCHES).await.len(), MAILBOX_BATCHES);
+        let events = view.drain(4).await;
+        assert!(matches!(events.as_slice(), [
+            DeliveryEvent::ResetEpoch { reason: ResetReason::DataGap, .. },
+            DeliveryEvent::Snapshot { snapshot, .. },
+            DeliveryEvent::Exit { exit_code: Some(17), .. }
+        ] if snapshot.text.ends_with("last")));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.stamp() == events[0].stamp())
+        );
+        assert!(view.recv().await.is_none());
+        assert!(delivery.close_view("shell", generation).unwrap());
+        assert_eq!(
+            delivery.stats("shell").unwrap_err().code,
+            ErrorCode::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_final_cut_releases_the_last_viewer() {
+        let delivery = TerminalDelivery::new();
+        let view = delivery
+            .open("shell", "gone", ScreenSize::default())
+            .unwrap();
+        let generation = view.subscription().generation;
+        delivery.ready("shell", generation).unwrap();
+        delivery.lock_state().unwrap().apply::<String>(
+            vec![OutputEvent::Gap {
+                connection_id: "shell".into(),
+                viewer_id: generation,
+            }],
+            0,
+        );
+        view.inbox.lock().await.receiver.close();
+        delivery.exit("shell", Some(0), None).unwrap();
+        assert_eq!(
+            delivery.stats("shell").unwrap_err().code,
+            ErrorCode::NotFound
+        );
+    }
 
     #[test]
     fn stalled_pty_cannot_block_another_terminals_parser_or_snapshot() {

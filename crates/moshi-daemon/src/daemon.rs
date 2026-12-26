@@ -319,6 +319,9 @@ fn serve(args: &[String]) -> io::Result<u8> {
     accepting.store(false, Ordering::Relaxed);
     let _ = accept_thread.join();
     server.close();
+    if server.shutdown_failed() {
+        return Err(io::Error::other("terminal shutdown cleanup failed"));
+    }
     readiness
 }
 

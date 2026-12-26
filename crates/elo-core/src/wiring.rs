@@ -328,7 +328,6 @@ pub(crate) async fn build(
         },
         mobile_auth.clone(),
         Arc::new(CoreMobileWorkspace {
-            hosts_path: profile.join("hosts.json"),
             reads: Default::default(),
             hosts,
             bots: bots.clone(),

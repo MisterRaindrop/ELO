@@ -64,7 +64,6 @@ impl BoardStages {
 #[derive(Clone)]
 pub(crate) struct CoreMobileWorkspace {
     pub hosts: Arc<HostStore>,
-    pub hosts_path: PathBuf,
     pub reads: Arc<WorkspaceReads>,
     pub bots: BotsModule,
     pub bot_store: Arc<SqliteBotStore>,
@@ -84,11 +83,48 @@ pub(crate) struct WorkspaceReads {
     // the shared SQLite connection is queued before spawning a blocking job.
     full: tokio::sync::Mutex<Option<ReadModel>>,
     project: tokio::sync::Mutex<Option<ReadModel>>,
-    gate: Arc<tokio::sync::Mutex<()>>,
+    gate: Arc<tokio::sync::Mutex<WorkspaceRevision>>,
+}
+
+// The HTTP validator surrounds a separate model read. Even if A is restored
+// after a model observed B, the second A must not validate B's response.
+#[derive(Default)]
+struct WorkspaceRevision {
+    last: Option<[u8; 32]>,
+    generation: u64,
+}
+
+impl WorkspaceRevision {
+    fn observe(&mut self, digest: [u8; 32]) -> u64 {
+        if self.last != Some(digest) {
+            self.last = Some(digest);
+            self.generation += 1;
+        }
+        self.generation
+    }
+}
+
+type DatabaseVersions = ((u64, i64), (u64, i64));
+
+struct WorkspaceInputs {
+    databases: DatabaseVersions,
+    hosts: Vec<Value>,
+    stages: Vec<Value>,
+    sessions: BTreeMap<String, Value>,
+}
+
+impl WorkspaceInputs {
+    fn digest(&self) -> CoreResult<[u8; 32]> {
+        let sources = (&self.databases, &self.hosts, &self.stages, &self.sessions);
+        Ok(token_hash(
+            &serde_json::to_string(&sources)
+                .map_err(|error| CoreError::internal(error.to_string()))?,
+        ))
+    }
 }
 
 struct ReadModel {
-    version: [u8; 32],
+    version: u64,
     value: Arc<Value>,
 }
 
@@ -161,31 +197,35 @@ impl CoreMobileWorkspace {
         .map_err(|error| CoreError::internal(error.to_string()))?
     }
 
-    fn version(&self) -> CoreResult<[u8; 32]> {
-        let file_version = |path: &PathBuf| -> CoreResult<_> {
-            match std::fs::read(path) {
-                Ok(bytes) => Ok(Some(elo_mobile::handlers::sha256_hex(&bytes))),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(crate::io_error(error)),
-            }
-        };
+    fn database_versions(&self) -> CoreResult<DatabaseVersions> {
         let core = self
             .tasks
             .0
             .lock()
             .map_err(|_| CoreError::internal("Core database lock poisoned"))?
             .content_version()?;
-        let sources = (
-            core,
-            self.autopilot.store().content_version()?,
-            file_version(&self.hosts_path)?,
-            file_version(&self.board.0)?,
-            self.live_sessions(),
-        );
-        Ok(token_hash(
-            &serde_json::to_string(&sources)
-                .map_err(|error| CoreError::internal(error.to_string()))?,
-        ))
+        Ok((core, self.autopilot.store().content_version()?))
+    }
+
+    async fn inputs(&self) -> CoreResult<(u64, WorkspaceInputs)> {
+        let mut revision = self.reads.gate.clone().lock_owned().await;
+        let hosts = self.hosts.list_hosts().await?;
+        let workspace = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // The digest and the model consume exactly the same in-memory
+            // projection. Do not resample approvals or reread configuration.
+            let inputs = WorkspaceInputs {
+                databases: workspace.database_versions()?,
+                hosts: public_hosts(hosts),
+                stages: workspace.board.stages()?,
+                sessions: workspace.live_sessions(),
+            };
+            let digest = inputs.digest()?;
+            let version = revision.observe(digest);
+            Ok((version, inputs))
+        })
+        .await
+        .map_err(|error| CoreError::internal(error.to_string()))?
     }
 
     async fn model(&self, project: bool) -> CoreResult<Arc<Value>> {
@@ -195,21 +235,22 @@ impl CoreMobileWorkspace {
             &self.reads.full
         };
         let mut entry = cache.lock().await;
-        let version = self.blocking(Self::version).await?;
+        let (version, inputs) = self.inputs().await?;
         if let Some(current) = entry.as_ref()
             && current.version == version
         {
             return Ok(current.value.clone());
         }
-        let hosts = self.hosts.list_hosts().await?;
+        let before = inputs.databases;
         let (value, after) = self
             .blocking(move |workspace| {
-                let value = workspace.snapshot(hosts, project)?;
-                Ok((Arc::new(value), workspace.version()?))
+                let value = workspace.snapshot(inputs, project)?;
+                Ok((Arc::new(value), workspace.database_versions()?))
             })
             .await?;
-        // Never publish a mixed read across a concurrent commit.
-        if after == version {
+        // The two databases are read during construction, so check their
+        // monotonic change counters again before publishing a cached model.
+        if after == before {
             *entry = Some(ReadModel {
                 version,
                 value: value.clone(),
@@ -218,10 +259,10 @@ impl CoreMobileWorkspace {
         Ok(value)
     }
 
-    fn snapshot(&self, hosts: Vec<HostRecord>, project: bool) -> CoreResult<Value> {
-        let hosts = public_hosts(hosts);
-        let sessions = self.sessions()?;
-        let mut stages = self.board.stages()?;
+    fn snapshot(&self, inputs: WorkspaceInputs, project: bool) -> CoreResult<Value> {
+        let hosts = inputs.hosts;
+        let sessions = self.sessions(inputs.sessions)?;
+        let mut stages = inputs.stages;
         let mut stage_ids = stages
             .iter()
             .filter_map(|stage| stage["id"].as_str().map(str::to_owned))
@@ -347,8 +388,7 @@ impl CoreMobileWorkspace {
         sessions
     }
 
-    fn sessions(&self) -> CoreResult<Vec<Value>> {
-        let mut sessions = self.live_sessions();
+    fn sessions(&self, mut sessions: BTreeMap<String, Value>) -> CoreResult<Vec<Value>> {
         if self.headless.is_some() {
             let executions = self.bot_store.list_executions(None)?;
             let mut linked = BTreeMap::new();
@@ -475,7 +515,7 @@ impl CoreMobileWorkspace {
             item["agentType"] = json!(execution.draft.agent);
             items.insert(key, item);
         }
-        for session in self.sessions()? {
+        for session in self.sessions(self.live_sessions())? {
             let id = required_str(&session, "id")?;
             let key = format!("session:{id}");
             let state = match session["state"].as_str().unwrap_or("idle") {
@@ -702,7 +742,7 @@ impl CoreMobileWorkspace {
         let engine = &self.autopilot;
         if let Some(headless) = self.headless.as_deref() {
             match command.name() {
-                "mobile:sessions" => return Ok(json!(self.sessions()?)),
+                "mobile:sessions" => return Ok(json!(self.sessions(self.live_sessions())?)),
                 "mobile:inbox" => return self.inbox(headless, None),
                 "mobile:inbox-action" => return self.inbox(headless, Some(&input)),
                 _ => {}
@@ -879,7 +919,10 @@ impl MobileHandlers for CoreMobileWorkspace {
         'a: 'f,
         Self: 'f,
     {
-        Box::pin(async move { self.blocking(Self::version).await.map(Some) })
+        Box::pin(async move {
+            let (version, _) = self.inputs().await?;
+            Ok(Some(token_hash(&version.to_string())))
+        })
     }
 
     fn project_workspace<'a, 'f>(&'a self) -> BoxFuture<'f, CoreResult<Arc<Value>>>
@@ -1141,6 +1184,34 @@ pub(super) async fn send_bot_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_revision_distinguishes_approval_aba_during_snapshot() -> CoreResult<()> {
+        let capture = |state| WorkspaceInputs {
+            databases: ((0, 1), (0, 1)),
+            hosts: vec![],
+            stages: vec![],
+            sessions: BTreeMap::from([(
+                "agent".into(),
+                json!({
+                    "id": "agent", "eventId": "turn", "updatedAt": 42, "state": state,
+                }),
+            )]),
+        };
+        let mut revision = WorkspaceRevision::default();
+        let before = revision.observe(capture("working").digest()?);
+        let model = capture("waiting");
+        let cache_key = revision.observe(model.digest()?);
+        let after = revision.observe(capture("working").digest()?);
+        assert_ne!(
+            before, after,
+            "cannot reuse a validator across an observed change"
+        );
+        assert_ne!(cache_key, after, "waiting must not hit the working cache");
+        assert_eq!(model.sessions["agent"]["state"], "waiting");
+        assert_eq!(revision.observe(capture("working").digest()?), after);
+        Ok(())
+    }
 
     #[test]
     fn batched_mobile_timestamps_keep_order_subseconds_and_invalid_fallback() -> CoreResult<()> {

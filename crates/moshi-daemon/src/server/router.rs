@@ -68,7 +68,9 @@ impl Server {
             .filter(|c| c.generation == generation && state.stopping.is_none())
             .ok_or_else(|| Error::new("Daemon temporarily unavailable; reconnect"))?;
         let leased = Arc::clone(&owner.leased);
-        let state = self.await_restore(state, id)?;
+        if state.restoring.contains_key(id) {
+            return Err(Error::coded("Terminal is still restoring", "EBUSY"));
+        }
         let terminal = state.session(id)?;
         drop(state);
         let session = terminal.lock();
@@ -118,18 +120,60 @@ impl Server {
             .map_err(|_| Error::coded("Process query queue is busy", "EBUSY"))
     }
 
+    // Cached previews are immediately usable. Only commands requiring the
+    // live terminal join its FIFO, fenced to the claim seen by the reader.
+    pub(super) fn restoring_target(&self, request: &Request) -> Option<Lineage> {
+        let method = request.method.as_str();
+        if matches!(
+            method,
+            "ping"
+                | "list"
+                | "info"
+                | "create"
+                | "findByOption"
+                | "restoreOrphans"
+                | "retire"
+                | "shutdown"
+                | "write"
+                | "processInfo"
+        ) {
+            return None;
+        }
+        let payload = request.payload.as_ref()?;
+        let id = payload["id"].as_str()?;
+        let state = self.state.lock().unwrap();
+        let pending = state.restoring.get(id)?;
+        if method == "snapshot"
+            && pending.viewport.is_some()
+            && payload["scrollbackRows"].as_i64().is_some_and(|n| n <= 0)
+        {
+            return None;
+        }
+        Some(pending.identity.clone())
+    }
+
     pub fn route(
         self: &Arc<Self>,
         client: &str,
         generation: u64,
         request: &Request,
     ) -> Result<Value> {
+        self.route_pinned(client, generation, request, None)
+    }
+
+    pub(super) fn route_pinned(
+        self: &Arc<Self>,
+        client: &str,
+        generation: u64,
+        request: &Request,
+        expected: Option<&Lineage>,
+    ) -> Result<Value> {
         let method = request.method.as_str();
         let payload = request.payload.as_ref().unwrap_or(&Value::Null);
         if method == "write" && !self.config.relay_only {
-            let receipt = self.write_request(client, generation, payload)?;
+            let receipt = self.write_request(client, generation, payload, expected, true)?;
             return Ok(receipt.map_or_else(WriteReceipt::rejected, |r| {
-                r.reply(payload["waitForWrite"] == true)
+                r.reply(!request.id.starts_with("notify_") && payload["waitForWrite"] == true)
             }));
         }
         let mut state = self.state.lock().unwrap();
@@ -289,9 +333,19 @@ impl Server {
                 }
                 return Ok(value);
             }
+            if expected.is_none() {
+                // A new claim appeared after dispatch. Never wait on the
+                // control reader or implicitly switch to a different owner.
+                return Err(Error::coded("Terminal is still restoring", "EBUSY"));
+            }
             state = self.await_restore(state, id)?;
         }
         let terminal = state.sessions.get(id).cloned();
+        if let Some(identity) = expected
+            && !terminal.as_ref().is_some_and(|t| &t.identity == identity)
+        {
+            return Err(Error::missing(id));
+        }
         drop(state);
         if method == "readPayload" {
             let kind = payload["kind"]
@@ -573,12 +627,22 @@ impl Server {
         client: &str,
         generation: u64,
         payload: &Value,
+        expected: Option<&Lineage>,
+        may_wait: bool,
     ) -> Result<Option<WriteReceipt>> {
         object(payload, "write")?;
         let id = text(&payload["id"], "id")?;
-        let terminal = self
-            .await_restore(self.state.lock().unwrap(), id)?
-            .session(id)?;
+        let state = self.state.lock().unwrap();
+        let state = if may_wait {
+            self.await_restore(state, id)?
+        } else {
+            state
+        };
+        let terminal = state.session(id)?;
+        drop(state);
+        if expected.is_some_and(|identity| identity != &terminal.identity) {
+            return Err(Error::missing(id));
+        }
         let data = text(&payload["data"], "data")?;
         let mut bytes = if payload["binary"] == true {
             data.encode_utf16().map(|unit| unit as u8).collect()
@@ -596,10 +660,9 @@ impl Server {
                 Ok(credit) => break credit,
                 Err(pending) => {
                     drop(session);
-                    // The control socket is ordered. Pausing this reader pushes
-                    // pressure back to legacy notify writers without dropping
-                    // an intermediate fragment or holding up the PTY reader.
-                    if Instant::now() >= deadline || !input.wait_for_credit(pending.len(), deadline)
+                    if !may_wait
+                        || Instant::now() >= deadline
+                        || !input.wait_for_credit(pending.len(), deadline)
                     {
                         return Ok(None);
                     }
@@ -696,8 +759,12 @@ impl Server {
             let cut = session.next_seq();
             let screen_cut = session.screen_cut();
             let capture = session.emulator.snapshot_capture(requested);
+            let screen_text = (params.get("screenText") == Some(&Value::Bool(true)))
+                .then(|| super::screen::screen_text(&session, 0));
             let encode = || -> Result<_> {
-                let envelope = encoded_len(&info).map_err(io::Error::from)? + 256 * 1024;
+                let envelope = encoded_len(&info).map_err(io::Error::from)?
+                    + 256 * 1024
+                    + encoded_len(&screen_text).map_err(io::Error::from)?;
                 snapshot(
                     &capture,
                     requested,
@@ -778,10 +845,19 @@ impl Server {
                 stream.attach(&id, cut, attachment, generation);
                 session.finish_replay(cut, true);
                 session.set_subscriber(generation, Some(stream), true);
+                if params.get("finalViewport") == Some(&Value::Bool(true)) {
+                    Arc::make_mut(&mut session.subscribers)
+                        .last_mut()
+                        .unwrap()
+                        .final_viewport = true;
+                }
             }
             drop(session);
 
             let mut response = json!({"info":info, "snapshot":snapshot});
+            if let Some(text) = screen_text {
+                response["screenText"] = Value::String(text);
+            }
             if let Some(attachment) = attachment {
                 response["attachmentId"] = json!(attachment);
             }
@@ -924,7 +1000,7 @@ fn scrollback_rows(params: &Map<String, Value>) -> Result<usize> {
 const MAX_CUT_RETRIES: usize = 2;
 const SNAPSHOT_BUDGET: usize = 12 * 1024 * 1024;
 
-fn snapshot(
+pub(super) fn snapshot(
     capture: &SnapshotCapture,
     requested: usize,
     budget: usize,

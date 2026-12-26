@@ -145,6 +145,7 @@ pub enum MuxEvent {
 struct Stream {
     send_window: u32,
     send_credit: u32,
+    receive_window: u32,
     receive_credit: u32,
     received: VecDeque<u8>,
     delivered: usize,
@@ -205,10 +206,31 @@ impl StreamMux {
         } else {
             self.last_id.checked_add(2).ok_or(MuxError::Capacity)?
         };
-        self.queue(MuxFrame::control(FrameType::Open, id, self.window))?;
+        let receive_window = self.next_receive_window();
+        self.queue(MuxFrame::control(FrameType::Open, id, receive_window))?;
         self.last_id = id;
-        self.streams.insert(id, Stream::default());
+        self.streams.insert(
+            id,
+            Stream {
+                receive_window,
+                ..Default::default()
+            },
+        );
         Ok(id)
+    }
+
+    // Reserve the full advertised window until retirement, including bytes
+    // still held by a slow adapter after both FINs. Leave at least one chunk
+    // for every unopened stream so the last OPEN can always make progress.
+    fn next_receive_window(&self) -> u32 {
+        let reserved: usize = self
+            .streams
+            .values()
+            .map(|s| s.receive_window as usize)
+            .sum();
+        let future = MAX_STREAMS - self.streams.len() - 1;
+        self.window
+            .min((MAX_SESSION_BUFFER - reserved - future * CHUNK) as u32)
     }
 
     pub fn ping(&mut self, value: u32) -> Result<(), MuxError> {
@@ -390,20 +412,6 @@ impl StreamMux {
         }
         let id = frame.stream_id;
         let count = payload.len();
-        // Legacy stream windows already sum to MAX_SESSION_BUFFER. Keep the
-        // same receive bound even if a wide peer ignores session-level credit.
-        if count > 0
-            && self.window > WINDOW
-            && self
-                .streams
-                .values()
-                .map(|s| s.delivered + s.received.len())
-                .sum::<usize>()
-                + count
-                > MAX_SESSION_BUFFER
-        {
-            return Err(MuxError::Capacity);
-        }
         let value = frame.value;
         match frame.kind {
             FrameType::Ping => {
@@ -420,10 +428,12 @@ impl StreamMux {
                     self.queue(MuxFrame::control(FrameType::Reset, id, 1))?;
                     return Ok(None);
                 }
-                self.queue(MuxFrame::control(FrameType::OpenAck, id, self.window))?;
+                let receive_window = self.next_receive_window();
+                self.queue(MuxFrame::control(FrameType::OpenAck, id, receive_window))?;
                 self.streams.insert(
                     id,
                     Stream {
+                        receive_window,
                         send_window: value,
                         send_credit: value,
                         ..Default::default()
@@ -581,6 +591,59 @@ mod tests {
         assert_eq!(late, MuxFrame::control(FrameType::Window, a, 4));
         assert_eq!(sender.receive(late).unwrap(), None);
         assert_eq!(sender.inflight, 5);
+    }
+
+    #[test]
+    fn reverse_fin_and_delayed_reads_cannot_overcommit_advertised_windows() {
+        // Exercise both OPEN and OPEN_ACK as the slow receiver's grant.
+        for wide in [false, true] {
+            for reverse in [false, true] {
+                let mut initiator = StreamMux::negotiated(Role::Initiator, wide);
+                let mut responder = StreamMux::negotiated(Role::Responder, wide);
+                let mut held = Vec::new();
+                let mut reserved = 0;
+                for _ in 0..MAX_STREAMS {
+                    let id = initiator.open().unwrap();
+                    pump(&mut initiator, &mut responder);
+                    pump(&mut responder, &mut initiator);
+                    let (tx, rx) = if reverse {
+                        (&mut responder, &mut initiator)
+                    } else {
+                        (&mut initiator, &mut responder)
+                    };
+                    let grant = tx.streams[&id].send_window as usize;
+                    assert!(grant >= CHUNK);
+                    if !wide {
+                        assert_eq!(grant, WINDOW as usize);
+                    }
+                    rx.finish(id).unwrap();
+                    pump(rx, tx);
+                    let size = grant.min(tx.session_limit - INTERACTIVE_RESERVE);
+                    for bytes in vec![id as u8; size].chunks(CHUNK) {
+                        assert_eq!(tx.write(id, bytes).unwrap(), bytes.len());
+                        pump(tx, rx);
+                    }
+                    tx.finish(id).unwrap();
+                    pump(tx, rx);
+                    assert_eq!(tx.inflight, 0);
+                    reserved += grant;
+                    assert!(reserved <= MAX_SESSION_BUFFER);
+                    held.push((id, size));
+                }
+                assert_eq!(reserved, MAX_SESSION_BUFFER);
+                let rx = if reverse {
+                    &mut initiator
+                } else {
+                    &mut responder
+                };
+                for (id, size) in held {
+                    assert_eq!(rx.take(id, usize::MAX).unwrap(), vec![id as u8; size]);
+                    rx.acknowledge(id, size).unwrap();
+                }
+                assert!(rx.streams.is_empty());
+                assert_eq!(rx.next_receive_window(), rx.window);
+            }
+        }
     }
 
     #[test]

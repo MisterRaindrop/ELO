@@ -291,7 +291,7 @@ func (u *uplink) deliverWake(ctx context.Context, host, event string, targets []
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 dispatch:
-	for _, p := range targets {
+	for i, p := range targets {
 		select {
 		case u.apns.slots <- struct{}{}:
 			if ctx.Err() != nil {
@@ -302,9 +302,19 @@ dispatch:
 			break dispatch
 		}
 		attempted++
+		// Split the remaining batch deadline across waves of up to one
+		// request per slot. Slow targets in the first wave must leave
+		// time for later devices, including those on the other endpoint.
+		waves := 1 + (len(targets)-1)/cap(u.apns.slots) - i/cap(u.apns.slots)
 		wg.Go(func() {
 			defer func() { <-u.apns.slots }()
-			sent, invalid := u.apns.send(ctx, p, collapse, payload)
+			requestCtx := ctx
+			if deadline, ok := ctx.Deadline(); ok && waves > 1 {
+				var cancel context.CancelFunc
+				requestCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(waves))
+				defer cancel()
+			}
+			sent, invalid := u.apns.send(requestCtx, p, collapse, payload)
 			if invalid {
 				// A response to an older registration must not delete its replacement.
 				res, err := u.store.db.ExecContext(ctx, `DELETE FROM client_push_tokens

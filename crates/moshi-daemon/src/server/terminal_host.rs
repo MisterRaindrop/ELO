@@ -40,7 +40,8 @@ pub(super) struct Pending {
     pub id: String,
     pub created_at: u64,
     meta: Meta,
-    identity: Lineage,
+    pub identity: Lineage,
+    resume: Option<Value>,
     claim: RestoreClaim,
     published: std::sync::OnceLock<std::sync::Weak<Terminal>>,
     pub viewport: Option<history::Viewport>,
@@ -49,8 +50,15 @@ pub(super) struct Pending {
 impl Pending {
     pub fn info(&self) -> Value {
         let view = self.viewport.as_ref().map(|v| &v.snapshot);
+        // v1 pane adapters keep daemon but discard the top-level restoring flag.
+        // Keep the supervisor waiting for the original conversation. A pending
+        // status is never evidence that a new agent has actually resumed.
+        let mut daemon = json!(self.identity);
+        if let Some(resume) = &self.resume {
+            daemon["resume"] = resume.clone();
+        }
         json!({
-            "id": self.id, "name": self.meta.name, "daemon": self.identity,
+            "id": self.id, "name": self.meta.name, "daemon": daemon,
             "createdAtMs": self.created_at, "lastActivityAtMs": self.created_at,
             "coldRestored": true, "restoring": true, "pid": 0, "attachedClients": 0,
             "cols": view.map_or(self.meta.cols, |v| v.cols),
@@ -63,17 +71,20 @@ impl Pending {
         })
     }
 
-    pub fn end(&self) {
-        if self.claim.holds() {
-            let mut ended = self.meta.clone();
-            ended.ended_at = Some(timestamp());
-            if let Err(error) = ended
-                .write(&self.claim.dir)
-                .and_then(|()| atomic(&self.claim.dir.join("tombstone"), b"ended\n"))
-            {
-                eprintln!("mark restoring terminal {} ended: {error}", self.id);
-            }
+    // Called by the sole owner of replay, after dropping any unpublished PTY.
+    // Keep the registry reservation until all of this I/O has finished.
+    fn end(&self, home: &Path) -> io::Result<()> {
+        if !self.claim.holds() {
+            return Err(io::Error::other(
+                "terminal restore claim lost during shutdown",
+            ));
         }
+        let mut ended = self.meta.clone();
+        ended.ended_at = Some(timestamp());
+        ended.write(&self.claim.dir)?;
+        atomic(&self.claim.dir.join("tombstone"), b"ended\n")?;
+        resume::cleanup(home, &self.id);
+        fs::remove_dir_all(&self.claim.dir)
     }
 }
 
@@ -472,6 +483,8 @@ impl Server {
                 meta,
                 identity,
                 claim,
+                resume: resume::Record::read(&self.config.home, &id)
+                    .and_then(|record| record.pending_status()),
                 published: Default::default(),
                 viewport: history::Viewport::read(&dir),
             });
@@ -487,7 +500,18 @@ impl Server {
     fn finish_restore(self: &Arc<Self>, pending: &Pending) -> bool {
         let result = self.replay(pending);
         if result.is_err() {
-            self.state.lock().unwrap().restoring.remove(&pending.id);
+            let mut state = self.state.lock().unwrap();
+            if matches!(state.stopping, Some((true, _))) {
+                drop(state);
+                let cleanup = pending.end(&self.config.home);
+                state = self.state.lock().unwrap();
+                if let Err(error) = cleanup {
+                    eprintln!("clean up restoring terminal {}: {error}", pending.id);
+                    state.shutdown_failed = true;
+                }
+            }
+            state.restoring.remove(&pending.id);
+            self.main_thread.unpark();
         }
         self.recovered.notify_all();
         match result {
@@ -679,6 +703,12 @@ impl Server {
                 let (part, rest) = data.split_at(count);
                 data = rest;
                 self.terminal_output(&mut session, part, observer);
+                if session.agent_check_pending {
+                    drop(session);
+                    let _record = terminal.resume_io.lock().unwrap();
+                    self.check_agents_locked(&terminal, false);
+                    session = terminal.lock();
+                }
             }
             if session.history_due() {
                 self.schedule_history(&terminal, &mut session);
@@ -724,6 +754,9 @@ impl Server {
         let writer = Arc::clone(&terminal.lock().journal);
         let mut journal = writer.lock().unwrap();
         let _record = terminal.resume_io.lock().unwrap();
+        if self.quiet_shutdown.load(Ordering::Acquire) {
+            self.check_agents_locked(&terminal, false);
+        }
         let mut session = terminal.lock();
         session.closed = true;
         session.invalidate_cuts();
@@ -739,10 +772,29 @@ impl Server {
             exit["exitCode"] = json!(code);
             exit["signal"] = json!(signal);
             let seq = session.next_seq();
+            // The live attachment is about to disappear. Opted-in peers may
+            // need to recover past their last in-memory delta even after Exit.
+            let final_exit = session
+                .subscribers
+                .iter()
+                .any(|s| s.final_viewport)
+                .then(|| {
+                    let capture = session.emulator.snapshot_capture(0);
+                    let limit = crate::protocol::stream_v2::Kind::ControlJson.max_payload() - 1024;
+                    let mut frame = exit.clone();
+                    if let Ok((viewport, _, _)) = super::router::snapshot(&capture, 0, limit) {
+                        frame["finalViewport"] = viewport;
+                    }
+                    frame
+                });
             for sub in session.subscribers.iter() {
-                sub.stream.control(&id, seq, &exit);
+                let frame = if sub.final_viewport {
+                    final_exit.as_ref().unwrap()
+                } else {
+                    &exit
+                };
+                sub.stream.control(&id, seq, frame);
             }
-            session.broadcast(self, &event(&id, "closed"));
         }
         if (!keep || session.meta.ended_at.is_some())
             && end_history(&mut session, Some(code)).is_ok()
@@ -753,6 +805,7 @@ impl Server {
             if let Err(error) = fs::remove_dir_all(dir) {
                 eprintln!("remove ended terminal {id}: {error}");
             }
+            session = terminal.lock();
         }
         let mut state = self.state.lock().unwrap();
         if state
@@ -764,6 +817,11 @@ impl Server {
             state.sessions.remove(&id);
             for client in state.clients.values_mut() {
                 client.attached.remove(&id);
+            }
+            // Queue Closed after removal, still serialized with the next
+            // create. No disk or socket I/O under the registry lock.
+            if !keep {
+                session.broadcast(self, &event(&id, "closed"));
             }
         }
     }

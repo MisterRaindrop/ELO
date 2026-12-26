@@ -304,6 +304,13 @@ impl Record {
         atomic(&path, &bytes)
     }
 
+    // Preview the identity, never the private launch recipe or confirmation
+    // that an agent is running. Only begin() can make a real recovery attempt.
+    pub(crate) fn pending_status(&self) -> Option<Value> {
+        let conversation = self.session.as_ref()?;
+        Some(json!({"state":"pending","agent":self.agent,"sessionId":conversation.id}))
+    }
+
     pub fn public_session(&self) -> Option<Value> {
         let conversation = self.session.as_ref()?;
         (self.running && self.pid > 1 && self.claim.is_none() && self.launched_at.is_none())

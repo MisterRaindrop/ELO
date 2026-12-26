@@ -153,7 +153,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             if path == "/api/stop":
-                LIVE.close()
+                LIVE.close(restartable=True)
                 self.send_json({"stopped": True})
                 return
             if path == "/api/release":

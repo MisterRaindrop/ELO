@@ -111,6 +111,14 @@ impl SpeechStream {
         }
     }
 
+    /// A malformed final response cannot retract already delivered sentences.
+    /// Drop only the uncommitted tail so a successful screen reply won't flush it.
+    pub fn discard_pending(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.pending.clear();
+        state.chars = 0;
+    }
+
     pub(crate) fn finish(&self, success: bool) {
         let mut state = self.state.lock().unwrap();
         if success && !self.cancellation.is_cancelled() {
@@ -189,6 +197,18 @@ mod tests {
         let page = stream.page(0, Duration::ZERO).await;
         assert_eq!(page.segments[0].speech, "The threshold is 12.75 ms.");
         assert!(!page.finished);
+    }
+
+    #[tokio::test]
+    async fn malformed_final_reply_drops_only_uncommitted_speech() {
+        let stream = SpeechStream::new(Cancellation::default());
+        stream.push("结论。后续细节");
+        stream.discard_pending();
+        stream.finish(true);
+        let page = stream.page(0, Duration::ZERO).await;
+        assert!(page.finished);
+        assert_eq!(page.segments.len(), 1);
+        assert_eq!(page.segments[0].speech, "结论。");
     }
 
     #[tokio::test]

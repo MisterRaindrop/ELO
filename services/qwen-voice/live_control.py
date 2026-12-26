@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import wave
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -108,11 +108,15 @@ class LiveController:
     def __init__(self, worker_script="base_live_worker.py", log_name="base-live-worker.log"):
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
-        self.active_lock = threading.Lock()
+        # Future callbacks may run inline when a queued job is cancelled.
+        self.active_lock = threading.RLock()
+        self.close_lock = threading.Lock()
+        self.stopping = False
+        self.epoch = 0
         self.active = None
         self.turns = {}
         self.dispatcher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen-model")
-        self.capacity = threading.BoundedSemaphore(8)
+        self.jobs = set()
         self.process = None
         self.events = None
         self.generation = 0
@@ -123,11 +127,29 @@ class LiveController:
         self.log_name = log_name
 
     def _submit(self, fn, *args):
-        if not self.capacity.acquire(blocking=False):
-            raise RuntimeError("实时模型请求过多")
-        future = self.dispatcher.submit(fn, *args)
-        future.add_done_callback(lambda _: self.capacity.release())
-        return future
+        with self.active_lock:
+            if self.stopping:
+                raise RuntimeError("实时模型已停止")
+            if len(self.jobs) >= 8:
+                raise RuntimeError("实时模型请求过多")
+            epoch = self.epoch
+            future = self.dispatcher.submit(fn, epoch, *args)
+            self.jobs.add(future)
+
+            def finished(job):
+                with self.active_lock:
+                    self.jobs.remove(job)
+                    if epoch != self.epoch:
+                        self.model_status = {"state": "unloaded"}
+
+            future.add_done_callback(finished)
+            return future
+
+    def _wait(self, fn, *args):
+        try:
+            return self._submit(fn, *args).result()
+        except CancelledError:
+            raise RuntimeError("实时模型已停止") from None
 
     def _read_output(self, process, events):
         # Use a fresh queue for each worker, including after a timeout.
@@ -151,6 +173,8 @@ class LiveController:
         deadline = time.monotonic() + timeout
         events = self.events
         while True:
+            if events is None or events is not self.events:
+                raise RuntimeError("实时模型进程已退出")
             try:
                 event = events.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty:
@@ -198,9 +222,7 @@ class LiveController:
                 self.log_file.close()
                 self.log_file = None
 
-    def _ensure_started(self):
-        if self.process and self.process.poll() is None:
-            return
+    def _start_worker(self):
         self._retire_worker()
         self.generation += 1
         env = os.environ.copy()
@@ -217,6 +239,16 @@ class LiveController:
         )
         threading.Thread(target=self._read_output,
                          args=(self.process, self.events), daemon=True).start()
+
+    def _ensure_started(self, epoch):
+        # Publish the process under the same lock that closes admission, but
+        # don't hold it while waiting for model initialization.
+        with self.active_lock:
+            if self.stopping or epoch != self.epoch:
+                raise RuntimeError("实时模型已停止")
+            if self.process and self.process.poll() is None:
+                return
+            self._start_worker()
         while True:
             event = self._next(timeout=120)
             if event["type"] == "ready":
@@ -225,12 +257,12 @@ class LiveController:
                 raise RuntimeError(event["message"])
 
     def prepare(self, target, steps):
-        return self._submit(self._prepare, target, steps).result()
+        return self._wait(self._prepare, target, steps)
 
-    def _prepare(self, target, steps):
+    def _prepare(self, epoch, target, steps):
         with self.lock:
             try:
-                self._ensure_started()
+                self._ensure_started(epoch)
                 # A cached target in this process cannot attest to MLX readiness.
                 self._send({"op": "prepare", "target": target, "steps": steps})
                 event = self._next()
@@ -265,22 +297,23 @@ class LiveController:
     def release(self, idle_seconds=0):
         # Serialize eviction with all prepares and runs, including those already
         # in the queue. Retiring the worker also returns MLX's allocator cache.
-        def evict():
+        def evict(epoch):
             with self.lock:
-                if self.process is None or time.monotonic() - self.last_used < idle_seconds:
+                if (epoch != self.epoch or self.process is None
+                        or time.monotonic() - self.last_used < idle_seconds):
                     return False
                 self.model_status = {"state": "evicting"}
                 self._retire_worker()
                 return True
-        return self._submit(evict).result()
+        return self._wait(evict)
 
-    def _generate(self, turn):
+    def _generate(self, epoch, turn):
         request = turn.request
         request_id = request["id"]
         try:
             if turn.cancelled.is_set():
                 return
-            self._prepare(request["target"], request["steps"])
+            self._prepare(epoch, request["target"], request["steps"])
             with self.active_lock:
                 if turn.cancelled.is_set():
                     return
@@ -314,7 +347,7 @@ class LiveController:
         with self.active_lock:
             if request["id"] in self.turns:
                 raise RuntimeError("实时模型请求编号重复")
-            self._submit(self._generate, turn)
+            turn.future = self._submit(self._generate, turn)
             self.turns[request["id"]] = turn
         try:
             while not turn.cancelled.is_set():
@@ -356,14 +389,36 @@ class LiveController:
         return {"cancelled": finished, "active": not finished, "request_id": turn.request["id"],
                 "workerGeneration": turn.generation}
 
-    def close(self, wait=True):
+    def close(self, wait=True, *, restartable=False):
         """Stop active and queued work without waiting for a model load on app shutdown."""
-        with self.active_lock:
-            turns = list(self.turns.values())
+        with self.close_lock:
+            with self.active_lock:
+                if self.stopping:
+                    return
+                self.stopping = True
+                self.epoch += 1
+                turns = list(self.turns.values())
+                for turn in turns:
+                    self._cancel_turn(turn)
+                    if turn.future.cancel():
+                        # A queued generation will never run its finally block.
+                        self.turns.pop(turn.request["id"], None)
+                        turn.done.set()
+                for job in list(self.jobs):
+                    job.cancel()
+            if not restartable:
+                self.dispatcher.shutdown(wait=False, cancel_futures=True)
+            self._stop_worker(turns, wait)
+            if restartable:
+                with self.active_lock:
+                    self.stopping = False
+
+    def _stop_worker(self, turns, wait):
+        if wait:
+            # Queued turns are already done. Only the executor's current
+            # turn can still be draining the worker's cancellation reply.
             for turn in turns:
-                self._cancel_turn(turn)
-        if wait and turns:
-            turns[-1].done.wait(timeout=10)
+                turn.done.wait(timeout=10)
         if not self.lock.acquire(timeout=10 if wait else 0.5):
             self._retire_worker()
             return

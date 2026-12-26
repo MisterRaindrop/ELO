@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Terminal {
     inner: Mutex<Runtime>,
+    pub identity: crate::protocol::Lineage,
     pub history_progress: std::sync::Condvar,
     // Serialize record persistence with hook, resume and cleanup operations.
     pub resume_io: Mutex<()>,
@@ -19,6 +20,7 @@ pub(super) struct Terminal {
 impl Terminal {
     pub fn new(session: Session) -> Self {
         Self {
+            identity: session.identity.clone(),
             inner: Mutex::new(Runtime {
                 session,
                 screen: ScreenState::default(),
@@ -65,6 +67,7 @@ pub(super) struct Subscriber {
     pub generation: u64,
     pub stream: Arc<Stream>,
     pub enabled: bool,
+    pub final_viewport: bool,
 }
 
 // Only in-flight attaches need a journal. A view can share a stream with
@@ -140,6 +143,10 @@ impl Runtime {
                 generation,
                 stream,
                 enabled,
+                final_viewport: self
+                    .subscribers
+                    .iter()
+                    .any(|s| s.generation == generation && s.final_viewport),
             });
         }
         self.subscribers = next.into();

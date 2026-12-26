@@ -336,7 +336,7 @@ impl Session {
         self.resize_generation = self.resize_generation.wrapping_add(1);
         self.meta.cols = cols;
         self.meta.rows = rows;
-        if self.reserve_journal(8) {
+        if self.reserve_journal(std::mem::size_of::<Record>()) {
             self.pending_output.push(Record::Resize { cols, rows });
         }
         Ok(true)
@@ -344,7 +344,6 @@ impl Session {
 
     pub fn output(&mut self, data: &[u8], deliver: bool) -> (String, FeedEvents, bool, bool) {
         let (mut text, events) = self.emulator.feed_live(data);
-        self.agent_check_pending = self.record.is_some() || !self.subagents.is_empty();
         self.activity_at = now_ms();
         self.activity_seq += 1;
         let mut roster_changed = false;
@@ -352,6 +351,10 @@ impl Session {
             match event {
                 LiveEvent::Mark(mark @ ('A' | 'C' | 'D')) => {
                     self.last_mark = Some(*mark);
+                    if matches!(mark, 'A' | 'D') {
+                        self.agent_check_pending |=
+                            self.record.is_some() || !self.subagents.is_empty();
+                    }
                     if *mark == 'A' {
                         self.prompt_seq = self.activity_seq;
                         roster_changed |= !self.subagents.is_empty();
@@ -377,7 +380,12 @@ impl Session {
         for reply in &events.replies {
             self.pty.write(reply.as_bytes().to_vec());
         }
-        if !text.is_empty() && self.reserve_journal(text.len()) {
+        let overhead = if matches!(self.pending_output.last(), Some(Record::Output(_))) {
+            0
+        } else {
+            std::mem::size_of::<Record>()
+        };
+        if !text.is_empty() && self.reserve_journal(text.len() + overhead) {
             // With no output consumers the journal can own the decoded text.
             // Appending to an existing journal record needs no temporary copy.
             if let Some(Record::Output(previous)) = self.pending_output.last_mut() {
@@ -497,6 +505,15 @@ impl Session {
         if self.checkpoint {
             return false;
         }
+        if bytes > PENDING_BYTES - self.pending_bytes {
+            // Resize RPCs cannot wait for the PTY reader's backpressure. Use
+            // the authoritative grid on the next flush (including reflow),
+            // releasing the old batch instead of accumulating more records.
+            self.pending_output = Vec::new();
+            self.pending_bytes = PENDING_BYTES;
+            self.checkpoint = true;
+            return false;
+        }
         self.pending_bytes += bytes;
         true
     }
@@ -506,7 +523,8 @@ impl Session {
     }
 
     pub(crate) fn history_full(&self) -> bool {
-        self.pending_bytes >= PENDING_BYTES
+        // Leave room for the next 16 KiB PTY read and UTF-8 expansion.
+        self.pending_bytes >= PENDING_BYTES - 64 * 1024
     }
 
     pub(crate) fn history_dirty(&self) -> bool {

@@ -23,10 +23,11 @@ var (
 )
 
 type memoryBudget struct {
-	mu     sync.Mutex
-	limit  int64
-	used   int64
-	notify chan struct{}
+	mu       sync.Mutex
+	limit    int64
+	used     int64
+	notify   chan struct{}
+	assembly chan struct{}
 }
 
 func (b *memoryBudget) reserve(n int64) bool {
@@ -115,9 +116,11 @@ func waitForBudget(notify <-chan struct{}, deadline time.Time, done <-chan struc
 	return false
 }
 
-// Cumulative sizes hit the common frame boundaries exactly. Even the last
-// block of a maximum-size message fits the minimum legal 65535-byte budget.
-var chunkSizes = [...]int64{256, 768, 3072, 4096, 8192, 8192, 8192, 8192, 8192, 8192, 8191}
+// Include the Mux header and Noise envelope in the block ending near 32 KiB.
+// Two directions must not each pin 32 KiB and then wait for another 8 KiB.
+// Even at the minimum pair budget (65535) one direction can reach 33 KiB
+// while the other holds 24 KiB. Keep the next boundary at 40 KiB.
+var chunkSizes = [...]int64{256, 768, 3072, 4096, 8192, 8192, 9 << 10, 7 << 10, 8192, 8192, 8191}
 var chunkPools [len(chunkSizes)]sync.Pool
 
 func acquireChunk(index int, capacity int64) *[]byte {
@@ -217,6 +220,30 @@ func readPacketWithHeadroom(reader io.Reader, limit int64, budgets [3]*memoryBud
 			wait = source.budgetWait
 		}
 	}
+	// NextReader has already received a message header. If two maximum
+	// messages cannot fit, admit only one partial message at a time. Neither
+	// direction holds even its first chunk while waiting for the other.
+	// Release admission on assembly, before enqueue or socket I/O by the writer.
+	if pair := budgets[2]; pair != nil && pair.limit < limit+maxMessage {
+		pair.mu.Lock()
+		if pair.assembly == nil {
+			pair.assembly = make(chan struct{}, 1)
+		}
+		turn := pair.assembly
+		pair.mu.Unlock()
+		select {
+		case turn <- struct{}{}:
+			defer func() { <-turn }()
+		case <-done:
+			return nil, io.ErrClosedPipe
+		case <-time.After(wait):
+			return nil, errBudget
+		}
+	}
+	return assemblePacket(reader, limit, budgets, headroom, done, wait)
+}
+
+func assemblePacket(reader io.Reader, limit int64, budgets [3]*memoryBudget, headroom int64, done <-chan struct{}, wait time.Duration) (result *packet, err error) {
 	p := &packet{budgets: budgets, v1Headroom: headroom}
 	defer func() {
 		if err != nil {

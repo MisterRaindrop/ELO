@@ -4,7 +4,7 @@ use crate::{
         SourceAttribution,
     },
     context_broker::{ContextBroker, ContextPrincipal, ContextRequest},
-    discussion_runner::{DiscussionJob, RunKind, RunLease},
+    discussion_runner::{DiscussionJob, RunKind},
     gemini_live::{GeminiLiveClient, GeminiLiveConfig, GeminiState, ToolResponse},
     livekit_token::{
         LiveKitConnection, LocalLiveKitTokenRequest, LocalTokenOptions, create_local_livekit_token,
@@ -50,11 +50,11 @@ struct GeminiCall {
 #[derive(Default)]
 struct ModuleState {
     closed: bool,
-    calls: BTreeMap<String, (String, RunLease)>,
     gemini: BTreeMap<String, GeminiCall>,
 }
 
 pub struct VoiceControlModule {
+    id: Uuid,
     principal: VoicePrincipal,
     service: Arc<VoiceService>,
     actions: Arc<ActionBroker>,
@@ -86,6 +86,7 @@ impl VoiceControlModule {
             ));
         }
         Ok(Self {
+            id: Uuid::new_v4(),
             principal,
             service,
             actions,
@@ -143,11 +144,11 @@ impl VoiceControlModule {
             .await
     }
 
-    async fn begin_call(&self, discussion: &str, id: &str) -> CoreResult<RunLease> {
+    async fn validate_call(&self, discussion: &str) -> CoreResult<()> {
         let owner = self.principal.actor.session_id.clone();
-        let (discussion, id) = (discussion.to_owned(), id.to_owned());
+        let discussion = discussion.to_owned();
         self.service
-            .database(move |svc| svc.begin_call(&owner, &discussion, &id))
+            .database(move |svc| svc.validate_call(&owner, &discussion))
             .await
     }
 
@@ -311,14 +312,7 @@ impl VoiceControlModule {
                 let queue = self.service.queue();
                 let cancelled = match input.run_id {
                     Some(id) => queue.cancel_run(&input.discussion_id, &id),
-                    None => {
-                        let was_busy = self.service.registry().is_busy(&input.discussion_id);
-                        self.service.registry().cancel_for(&input.discussion_id);
-                        self.state()
-                            .calls
-                            .retain(|_, (discussion, _)| *discussion != input.discussion_id);
-                        queue.cancel_discussion(&input.discussion_id) || was_busy
-                    }
+                    None => self.service.cancel_discussion(&input.discussion_id),
                 };
                 Ok(json!({"cancelled": cancelled}))
             }
@@ -330,15 +324,15 @@ impl VoiceControlModule {
             "voice.discussion.startCall" => {
                 let input = decode::<DiscussionId>(params)?;
                 let id = Uuid::new_v4().to_string();
-                let lease = self.begin_call(&input.discussion_id, &id).await?;
-                let mut state = self.state();
+                self.validate_call(&input.discussion_id).await?;
+                let state = self.state();
                 if state.closed {
                     return Err(CoreError::new(
                         ErrorCode::Unavailable,
                         "Voice control is closed",
                     ));
                 }
-                state.calls.insert(id.clone(), (input.discussion_id, lease));
+                self.service.start_call(self.id, input.discussion_id, &id)?;
                 Ok(json!({"callId": id}))
             }
             "voice.discussion.endCall" => {
@@ -348,7 +342,7 @@ impl VoiceControlModule {
                     call_id: String,
                 }
                 let id = decode::<Input>(params)?.call_id;
-                Ok(json!({"ended": self.state().calls.remove(&id).is_some()}))
+                Ok(json!({"ended": self.service.end_calls(self.id, Some(&id))}))
             }
             "voice.action.propose" => {
                 if !self.principal.proposes_actions || !self.settings().await?.write_actions_enabled
@@ -443,7 +437,7 @@ impl VoiceControlModule {
                 })?;
                 config.language = settings.language;
                 let id = Uuid::new_v4().to_string();
-                let lease = self.begin_call(&input.discussion_id, &id).await?;
+                self.validate_call(&input.discussion_id).await?;
                 let mut state = self.state();
                 if state.closed {
                     return Err(CoreError::new(
@@ -459,6 +453,11 @@ impl VoiceControlModule {
                 if state.gemini.len() >= 32 {
                     return Err(crate::conflict("Too many Gemini Live sessions"));
                 }
+                let lease = self.service.registry().try_register(
+                    &input.discussion_id,
+                    &id,
+                    RunKind::Live,
+                )?;
                 let client = Arc::new(GeminiLiveClient::start_for_call(config, lease)?);
                 state.gemini.insert(
                     id.clone(),
@@ -699,13 +698,12 @@ impl CoreModule for VoiceControlModule {
         let clients = {
             let mut state = self.state();
             state.closed = true;
-            state.calls.clear();
             std::mem::take(&mut state.gemini)
                 .into_values()
                 .map(|call| call.client)
                 .collect::<Vec<_>>()
         };
-        self.service.registry().cancel_all();
+        self.service.cancel_all();
         let close_clients = async {
             for client in clients {
                 client.close().await;
@@ -717,6 +715,12 @@ impl CoreModule for VoiceControlModule {
             self.runtimes.shutdown()
         );
         result
+    }
+}
+
+impl Drop for VoiceControlModule {
+    fn drop(&mut self) {
+        self.service.end_calls(self.id, None);
     }
 }
 

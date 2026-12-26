@@ -347,16 +347,19 @@ class _RollingTranscript:
             tail = self.previous[self.offset:]
             match = SequenceMatcher(None, tail, text, autojunk=False).find_longest_match()
             if match.size >= 2:
-                self.offset = max(0, self.offset + match.a - match.b)
+                # An inserted prefix cannot move the window back into audio
+                # that was already clipped from our previous decode.
+                self.offset += max(0, match.a - match.b)
             else:
                 self.offset = len(self.stable)
         self.start = start
         candidate = self.previous[:self.offset] + text
-        stable = len(self.stable)
-        agreed = os.path.commonprefix([self.previous[stable:], candidate[stable:]])
-        self.stable += agreed
-        self.previous = self.stable + candidate[len(self.stable):]
-        return self.previous
+        # Even previously repeated words can be revised while in the window.
+        # Only the part before the aligned window is no longer observable.
+        agreed = os.path.commonprefix([self.previous[self.offset:], text])
+        self.stable = self.previous[:self.offset] + agreed
+        self.previous = candidate
+        return candidate
 
 
 class MLXWhisperStream(stt.RecognizeStream):
@@ -494,19 +497,26 @@ class MLXWhisperStream(stt.RecognizeStream):
                         speech_end_time=time.time() - event.silence_duration,
                     ))
                     self._recognizer.discard_pending_partial()
-                    if correction_task is not None:
-                        correction_task.cancel()
-                        correction_task = None
                     window.clear()
                     pcm = self._recognizer._pcm(event.frames)
                     gate = self._recognizer._speaker_filter
-                    if gate is not None and not await gate.accept(
-                        pcm, speech_seconds=event.speech_duration
-                    ):
-                        continue
-                    text = await self._recognizer._transcribe(pcm)
-                    recognized_at = time.monotonic()
-                    text = await self._recognizer.correct(text, max_wait=0.3)
+                    # speaking=False suppresses old subtitles. Keep the waiter
+                    # alive through final decoding so correct() can share its RPC.
+                    try:
+                        if gate is not None and not await gate.accept(
+                            pcm, speech_seconds=event.speech_duration
+                        ):
+                            continue
+                        text = await self._recognizer._transcribe(pcm)
+                        recognized_at = time.monotonic()
+                        if correction_task is not None and text != last_interim:
+                            correction_task.cancel()
+                            correction_task = None
+                        text = await self._recognizer.correct(text, max_wait=0.3)
+                    finally:
+                        if correction_task is not None:
+                            correction_task.cancel()
+                            correction_task = None
                     timing.stt_final = time.monotonic()
                     LOGGER.info("voice latency: turn=%s final recognition %.3fs, correction %.3fs",
                                 timing.reply_id, recognized_at - started, timing.stt_final - recognized_at)

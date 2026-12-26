@@ -94,17 +94,22 @@ pub(super) struct Output {
 pub(super) struct Delta {
     data: String,
     reset: bool,
+    gap: bool,
     cursor: u64,
     exit: Option<i32>,
 }
 
 impl Delta {
     fn json(self) -> Value {
-        json!({"cursor":self.cursor,"data":self.data,"exitCode":self.exit,"reset":self.reset,"truncated":self.reset})
+        let mut result = json!({"cursor":self.cursor,"data":self.data,"exitCode":self.exit,"reset":self.reset,"truncated":self.reset});
+        if self.gap {
+            result["gap"] = json!(true);
+        }
+        result
     }
 
     fn frame(self, resync: bool) -> TerminalFrame {
-        let kind = match (self.reset, resync) {
+        let kind = match (self.reset, resync && !self.gap) {
             (false, _) => FrameKind::Data,
             (true, true) => FrameKind::Reset,
             (true, false) => FrameKind::GapError,
@@ -142,7 +147,8 @@ impl Output {
 
     pub(super) fn initialize_daemon(&mut self, ansi: String) {
         if ansi.len() > HISTORY_BYTES {
-            self.set_viewport(ansi, true);
+            self.invalidate_history();
+            self.set_viewport(ansi);
         } else {
             self.push_text(ansi);
         }
@@ -167,20 +173,22 @@ impl Output {
         }
     }
 
-    pub(super) fn set_viewport(&mut self, ansi: String, upstream_gap: bool) {
-        if upstream_gap {
-            // A daemon gap invalidates every older mobile cursor. An ordinary
-            // subscriber recovery must leave other clients' deltas untouched.
-            self.chunks.clear();
-            self.bytes = 0;
-            self.cursor += 1;
-        }
+    // Invalidate immediately, even if the daemon exits before it can answer
+    // the new attach. An ordinary subscriber recovery leaves deltas intact.
+    pub(super) fn invalidate_history(&mut self) {
+        self.chunks.clear();
+        self.bytes = 0;
+        self.viewport = None;
+        self.cursor += 1;
+    }
+
+    pub(super) fn set_viewport(&mut self, ansi: String) {
         self.viewport = Some((self.cursor, ansi));
     }
 
-    pub(super) fn screen_response(&self, text: &str) -> Value {
+    pub(super) fn screen_response(&self, text: &str, size: (u16, u16)) -> Value {
         json!({"ok":true, "cursor":self.cursor, "text":text,
-            "columns":self.size.0, "rows":self.size.1})
+            "columns":size.0, "rows":size.1})
     }
 
     // None means a daemon viewport is required. Strict subscribers take the
@@ -188,6 +196,21 @@ impl Output {
     pub(super) fn delta(&self, cursor: u64, resync: bool) -> Option<Delta> {
         let count = self.cursor.checked_sub(cursor)?;
         let reset = count > self.chunks.len() as u64;
+        let data = self.replay(count, reset, resync);
+        // With no authority left to ask, report the lost cut explicitly.
+        if data.is_none() && self.exit.is_none() {
+            return None;
+        }
+        Some(Delta {
+            gap: data.is_none(),
+            data: data.unwrap_or_default(),
+            reset,
+            cursor: self.cursor,
+            exit: self.exit,
+        })
+    }
+
+    fn replay(&self, count: u64, reset: bool, resync: bool) -> Option<String> {
         let (mut data, replay) = if !reset {
             (String::new(), count)
         } else if !resync {
@@ -211,12 +234,7 @@ impl Output {
             }
             data.push_str(chunk);
         }
-        Some(Delta {
-            data,
-            reset,
-            cursor: self.cursor,
-            exit: self.exit,
-        })
+        Some(data)
     }
 }
 
@@ -248,11 +266,17 @@ impl Terminal {
         }
         let (tx, output) = watch::channel(state);
         let task = tokio::spawn(async move {
-            let status = match backend {
-                Backend::Pty(pty) => pty.run(requests, &tx).await,
+            let (status, viewport) = match backend {
+                Backend::Pty(pty) => pty.run(requests, &tx).await.map(|code| (code, None)),
                 Backend::Daemon(daemon) => daemon.run(requests, &tx).await,
-            };
-            tx.send_modify(|out| out.exit = Some(status.unwrap_or(-1)));
+            }
+            .unwrap_or((-1, None));
+            tx.send_modify(|out| {
+                if let Some(ansi) = viewport {
+                    out.set_viewport(ansi);
+                }
+                out.exit = Some(status);
+            });
         })
         .abort_handle();
         Ok(Self {
@@ -303,18 +327,30 @@ impl Terminal {
             }
         }
         let (reply, done) = oneshot::channel();
-        self.input
+        if self
+            .input
             .send(Request::Viewport(cursor, reply))
             .await
+            .is_ok()
+            && let Ok(delta) = done.await
+        {
+            return Ok(delta);
+        }
+        // The attachment drops in-flight and queued requests just before
+        // publishing its last viewport and exit code in one watch update.
+        let mut output = self.output.clone();
+        let ended = output
+            .wait_for(|out| out.exit.is_some())
+            .await
             .map_err(|_| missing())?;
-        done.await.map_err(|_| missing())
+        ended.delta(cursor, resync).ok_or_else(missing)
     }
 
     pub async fn screen(&self) -> CoreResult<Value> {
         {
             let out = self.output.borrow();
             if let Some(screen) = &out.screen {
-                return Ok(out.screen_response(&screen.screen_text(0)));
+                return Ok(out.screen_response(&screen.screen_text(0), out.size));
             }
         }
         let (reply, done) = oneshot::channel();
@@ -363,18 +399,30 @@ impl Terminal {
                     let state = output.borrow_and_update();
                     (state.cursor, state.exit)
                 };
+                let mut final_gap = None;
                 let frame = if current == cursor {
                     exit.map(|code| TerminalFrame::exit(cursor, code))
                 } else {
                     match terminal.delta(cursor, resync).await {
-                        Ok(delta) => Some(delta.frame(resync)),
+                        Ok(delta) => {
+                            if delta.reset && (delta.gap || !resync) {
+                                final_gap = delta.exit;
+                            }
+                            Some(delta.frame(resync))
+                        }
                         Err(_) => break,
                     }
                 };
                 if let Some(frame) = frame {
                     cursor = frame.cursor;
                     let last = matches!(frame.kind, FrameKind::GapError | FrameKind::Exit);
-                    if tx.send(frame).await.is_err() || last {
+                    if tx.send(frame).await.is_err() {
+                        break;
+                    }
+                    if let Some(code) = final_gap {
+                        let _ = tx.send(TerminalFrame::exit(cursor, code)).await;
+                    }
+                    if last {
                         break;
                     }
                 } else {
@@ -409,7 +457,7 @@ mod tests {
         assert!(strict.payload.is_empty());
         assert!(out.delta(0, true).is_none());
         let cut = out.cursor;
-        out.set_viewport("viewport".into(), false);
+        out.set_viewport("viewport".into());
         out.push_text("后".into());
         assert_eq!(out.delta(cut, true).unwrap().data, "后");
         let reset = out.delta(0, true).unwrap().frame(true);

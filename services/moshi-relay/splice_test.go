@@ -85,6 +85,107 @@ func TestReadPacketTimesOutAndReleasesPartialReservation(t *testing.T) {
 	}
 }
 
+func TestDuplexMuxFramesFitSmallPairBudget(t *testing.T) {
+	const frame = (32 << 10) + 9 + 17
+	for _, tc := range []struct {
+		name  string
+		limit int64
+		split int
+	}{
+		{"68KiB", 68 << 10, 32 << 10},
+		{"minimum", maxMessage, 24 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budgets := [3]*memoryBudget{{limit: 1 << 20}, {limit: 1 << 20}, {limit: tc.limit}}
+			payload := bytes.Repeat([]byte("x"), frame)
+			var writers [2]*io.PipeWriter
+			done := make(chan error, 2)
+			for i := range writers {
+				r, w := io.Pipe()
+				writers[i] = w
+				t.Cleanup(func() { w.Close() })
+				go func() {
+					defer r.Close()
+					// Exercise the pool boundaries independently of admission.
+					p, err := assemblePacket(r, maxMessage, budgets, 0, nil, budgetWait)
+					if err == nil {
+						body, readErr := io.ReadAll(p.reader())
+						if readErr != nil || !bytes.Equal(body, payload) {
+							t.Error("corrupt frame")
+						}
+						p.release()
+					}
+					done <- err
+				}()
+				// Neither direction can finish the frame before both reach split.
+				_, err := w.Write(payload[:tc.split])
+				check(t, err)
+			}
+			for _, w := range writers {
+				go func() {
+					defer w.Close()
+					if _, err := w.Write(payload[tc.split:]); err != nil {
+						t.Error(err)
+					}
+				}()
+			}
+			for range writers {
+				check(t, <-done)
+			}
+			for _, budget := range budgets {
+				if budget.used != 0 {
+					t.Fatal("leaked duplex budget")
+				}
+			}
+		})
+	}
+}
+
+func TestSmallPairAllowsDuplexMaximumFramesAndCancelsWaiters(t *testing.T) {
+	for _, size := range []int{(32 << 10) + 26, (33 << 10) + 1, maxMessage} {
+		for _, limit := range []int64{maxMessage, 68 << 10} {
+			budgets := [3]*memoryBudget{{limit: 1 << 20}, {limit: 1 << 20}, {limit: limit}}
+			payload := bytes.Repeat([]byte("x"), size)
+			finished := make(chan error, 2)
+			read := func(r io.Reader) {
+				p, err := readPacket(r, maxMessage, budgets)
+				if err == nil {
+					got, readErr := io.ReadAll(p.reader())
+					if readErr != nil || !bytes.Equal(got, payload) {
+						t.Error("corrupt frame")
+					}
+					p.release()
+				}
+				finished <- err
+			}
+			r, w := io.Pipe()
+			go read(r)
+			// Hold the first frame mid-assembly, then start the reverse one.
+			_, err := w.Write(payload[:24<<10])
+			check(t, err)
+			done := make(chan struct{})
+			close(done)
+			_, err = readPacket(packetReader{Reader: bytes.NewReader(payload), done: done}, maxMessage, budgets)
+			if err != io.ErrClosedPipe {
+				t.Fatalf("cancelled assembly: %v", err)
+			}
+			go read(bytes.NewReader(payload))
+			_, err = w.Write(payload[24<<10:])
+			check(t, err)
+			check(t, w.Close())
+			for range 2 {
+				check(t, <-finished)
+			}
+			check(t, r.Close())
+			for _, b := range budgets {
+				if b.used != 0 {
+					t.Fatalf("size %d, limit %d: leaked %d", size, limit, b.used)
+				}
+			}
+		}
+	}
+}
+
 func TestReadPacketCancellationReleasesPartialReservation(t *testing.T) {
 	budgets := [3]*memoryBudget{{limit: 1 << 20}, {limit: 1 << 20}, {limit: 4096}}
 	done := make(chan struct{})

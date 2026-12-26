@@ -39,6 +39,30 @@ class VoiceSelectionTest(unittest.TestCase):
         self.assertEqual(transcript.update("我们去学校上课", 16000), "今天我们去学校上课")
         self.assertEqual(transcript.update("去学校上课。", 32000), "今天我们去学校上课。")
 
+    def test_recognition_can_retract_a_repeated_prefix_inside_the_window(self):
+        for previous, revised, agreed in [
+            ("可以上线", "不可以上线，因为有风险", ""),
+            ("这个个功能", "这个功能", "这个"),
+            ("可以，上线", "可以上线。", "可以"),
+            ("再试一次再试一次", "再试一次", "再试一次"),
+        ]:
+            with self.subTest(previous=previous):
+                transcript = _RollingTranscript()
+                transcript.update(previous, 0)
+                transcript.update(previous, 0)
+                self.assertEqual(transcript.update(revised, 0), revised)
+                self.assertEqual(transcript.stable, agreed)
+                self.assertEqual(transcript.update(revised, 0), revised)
+                self.assertEqual(transcript.stable, revised)
+
+    def test_revising_the_current_window_preserves_earlier_audio(self):
+        for start in (16000, 32000):
+            with self.subTest(start=start):
+                transcript = _RollingTranscript()
+                transcript.update("根据结果可以上线", 0)
+                transcript.update("可以上线", 16000)
+                self.assertEqual(transcript.update("不可以上线", start), "根据结果不可以上线")
+
     def test_normalizes_obsolete_presets_and_keeps_available_voices(self):
         self.assertEqual(normalize_voice("obsolete-preset"), "vivian")
         for voice in ("serena", "ryan", "aiden", "custom_0123456789abcdef"):
@@ -181,6 +205,67 @@ class FakeVAD:
 
 
 class WhisperStreamTest(unittest.IsolatedAsyncioTestCase):
+    async def _end_during_correction(self, recognizer, started):
+        clock = SimpleNamespace(monotonic=MagicMock(side_effect=range(100)), time=time.time)
+        with patch("agent.time", clock):
+            stream = recognizer.stream()
+            self.addAsyncCleanup(stream.aclose)
+            frame = rtc.AudioFrame(data=bytes(32_000), sample_rate=16_000,
+                                   num_channels=1, samples_per_channel=16_000)
+            stream.push_frame(frame)
+            stream.push_frame(frame)
+            await asyncio.wait_for(started.wait(), 1)
+            stream.end_input()
+            return [event async for event in stream]
+
+    async def test_vad_end_reuses_matching_inflight_correction_without_emitting_late_interim(self):
+        started = asyncio.Event()
+        decoding_final = asyncio.Event()
+
+        async def correct(text):
+            started.set()
+            await decoding_final.wait()
+            return "DataFusion 的架构"
+
+        async def decode(pcm, *, provisional=False):
+            if not provisional:
+                decoding_final.set()
+                await asyncio.sleep(0)  # Let a cancelled interim waiter release its RPC.
+            return "DataFuse 的架构"
+
+        correction = AsyncMock(side_effect=correct)
+        recognizer = MLXWhisperSTT(FakeVAD(), correct_transcript=correction)
+        recognizer._transcribe = decode
+        events = await self._end_during_correction(recognizer, started)
+        self.assertEqual(correction.await_count, 1)
+        self.assertEqual([(e.type, e.alternatives[0].text) for e in events if e.alternatives], [
+            (stt.SpeechEventType.INTERIM_TRANSCRIPT, "DataFuse 的架构"),
+            (stt.SpeechEventType.FINAL_TRANSCRIPT, "DataFusion 的架构"),
+        ])
+        self.assertEqual(recognizer._correction_waiters, {})
+
+    async def test_vad_end_cancels_outdated_correction_when_full_decode_changes(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def correct(text):
+            if text == "临时":
+                started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+            # A serial correction backend cannot start the new request while
+            # the obsolete one is still running.
+            await cancelled.wait()
+            return "最终纠错"
+
+        recognizer = MLXWhisperSTT(FakeVAD(), correct_transcript=correct)
+        recognizer._transcribe = AsyncMock(side_effect=["临时", "终稿"])
+        events = await self._end_during_correction(recognizer, started)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(events[-1].alternatives[0].text, "最终纠错")
+
     async def test_rolling_pcm_is_bounded_but_the_final_is_complete_and_shared_with_gate(self):
         gate = SimpleNamespace(enabled=True, enrolling=False, accept=AsyncMock(return_value=True))
         recognizer = MLXWhisperSTT(FakeVAD(), speaker_filter=gate)
