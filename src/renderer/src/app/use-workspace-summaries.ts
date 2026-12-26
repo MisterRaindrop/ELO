@@ -49,24 +49,26 @@ function subscribeSummary<T>(
 
 export function useWorkspaceSummaries(
   client: AutopilotClient,
-  autopilotMounted: boolean,
-  botMounted: boolean,
   botsEnabled: boolean,
   language: Language,
 ) {
   const en = language === "en";
+  // Keep the lightweight subscriptions until the lazy workspace has data and is
+  // listening. Its effect cleanup hands ownership back, including on render errors.
+  const [autopilotReady, setAutopilotReady] = useState(false);
+  const [botReady, setBotReady] = useState(false);
   const [botSummary, setBotSummary] = useState<BotSidebarSummary>({ count: 0, ok: true, status: en ? "Loading…" : "正在读取…" });
   const [autopilotSummary, setAutopilotSummary] = useState(() => summarizeRuns([]));
   useEffect(() => {
-    if (autopilotMounted || !window.moshi) return;
+    if (autopilotReady || !window.moshi) return;
     return subscribeSummary(client.onAutopilotChanged, async () => {
       const runs = await (window.moshi.autopilotRunStates?.() ?? client.snapshot().then((snapshot) => snapshot.runs));
       return summarizeRuns(runs);
     }, (next) => setAutopilotSummary((prev) => prev.unreadInbox === next.unreadInbox
       && prev.running === next.running && prev.waitingAction === next.waitingAction ? prev : next));
-  }, [autopilotMounted, client]);
+  }, [autopilotReady, client]);
   useEffect(() => {
-    if (botMounted || !botsEnabled || !window.moshi) return;
+    if (botReady || !botsEnabled || !window.moshi) return;
     const bot = ipcBotClient();
     return subscribeSummary(bot.onChanged, async () => window.moshi.botConversationNames?.()
       ?? (await bot.snapshot()).conversations.map(({ id, name }) => ({ id, name })), (conversations) => {
@@ -75,6 +77,6 @@ export function useWorkspaceSummaries(
         && conversations.every(({ id, name }, i) => prev.conversations?.[i]?.id === id && prev.conversations[i].name === name)
         ? prev : { conversations, count: conversations.length, ok: true, status });
     }, () => setBotSummary((prev) => ({ ...prev, ok: false, status: en ? "Failed to load Bot data" : "Bot 数据读取失败" })));
-  }, [botMounted, botsEnabled, en]);
-  return { botSummary, setBotSummary, autopilotSummary, setAutopilotSummary };
+  }, [botReady, botsEnabled, en]);
+  return { botSummary, setBotSummary, setBotReady, autopilotSummary, setAutopilotSummary, setAutopilotReady };
 }

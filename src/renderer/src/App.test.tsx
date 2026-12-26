@@ -2068,7 +2068,7 @@ describe("App terminal workspaces", () => {
     expect(within(screen.getByRole("region", { name: "聊天" })).getByRole("textbox")).toBe(box);
   });
 
-  it("keeps open structured chat panes mounted when switching to a terminal and retires source terminal only after deferred handoff confirms startup", async () => {
+  it.each(["confirmed", "closed", "reused", "in front"])("guards the source terminal when a deferred handoff confirms startup (%s)", async (scenario) => {
     const host = snapshot.hosts[0]!;
     const source = { ...host.sessions[0]!, provider: "moshi" as const, agentType: "antigravity" };
     const chat: StructuredChatSummary = {
@@ -2109,22 +2109,35 @@ describe("App terminal workspaces", () => {
     const chatPaneNode = container.querySelector(".structured-chat-pane:not([hidden])")!;
     expect(invoke).not.toHaveBeenCalledWith(ipcChannels.terminalEndSession, { sessionId: source.id });
 
-    // Switching back to the terminal hides the chat pane WITHOUT unmounting its DOM node.
-    fireEvent.click(await findSidebarSession("alpha"));
-    await waitFor(() => expect(chatPaneNode.hasAttribute("hidden")).toBe(true));
-    expect(chatPaneNode.isConnected).toBe(true);
+    if (scenario === "closed") {
+      fireEvent.keyDown(chatPaneNode, { key: "w", code: "KeyW", metaKey: true });
+      await waitFor(() => expect(chatPaneNode.isConnected).toBe(false));
+      // Reopening a closed target does not reinstate its revoked handoff.
+      fireEvent.click(sidebar().getByRole("button", { name: /FastChat/ }));
+      await screen.findByRole("region", { name: "聊天" });
+    } else {
+      // Switching back to the terminal hides the chat pane without unmounting it.
+      fireEvent.click(await findSidebarSession("alpha"));
+      await waitFor(() => expect(chatPaneNode.hasAttribute("hidden")).toBe(true));
+      expect(chatPaneNode.isConnected).toBe(true);
 
-    // Switching back to the chat reveals the exact same mounted DOM node instantaneously.
-    fireEvent.click(sidebar().getByRole("button", { name: /FastChat/ }));
-    await waitFor(() => expect(chatPaneNode.hasAttribute("hidden")).toBe(false));
-    expect(container.querySelector(".structured-chat-pane:not([hidden])")).toBe(chatPaneNode);
+      if (scenario === "reused") fireEvent.click(await screen.findByRole("button", { name: "test-input-connection-session-a" }));
+      if (scenario !== "in front") {
+        fireEvent.click(sidebar().getByRole("button", { name: /FastChat/ }));
+        await waitFor(() => expect(chatPaneNode.hasAttribute("hidden")).toBe(false));
+        expect(container.querySelector(".structured-chat-pane:not([hidden])")).toBe(chatPaneNode);
+      }
+    }
 
-    // Once the deferred chat transitions to working, the source terminal is retired cleanly.
     snapStatus = "working";
-    act(() => {
+    await act(async () => {
       pushPatch?.({ chatId: chat.id, version: 2, head: { agent: chat.agent, status: "working", hasEarlier: false } });
     });
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith(ipcChannels.terminalEndSession, { sessionId: source.id }));
+    if (scenario === "confirmed") {
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith(ipcChannels.terminalEndSession, { sessionId: source.id }));
+    } else {
+      expect(invoke).not.toHaveBeenCalledWith(ipcChannels.terminalEndSession, expect.anything());
+    }
   });
 
   it("opens a new Agent as a structured chat and closes it with ⌘W without ending its process", async () => {
@@ -3693,7 +3706,7 @@ describe("App command palette", () => {
     fireEvent.change(input, { target: { value: "运行中心" } });
     expect(screen.getByRole("option", { name: /^运行中心/u }).textContent).toContain("⌥⌘R");
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(screen.getByRole("dialog", { name: "运行中心" })).toBeTruthy();
+    expect(await screen.findByRole("dialog", { name: "运行中心" })).toBeTruthy();
 
     // ⌥ turns R into ®, so the shortcut goes by the key itself.
     fireEvent.keyDown(window, { key: "®", code: "KeyR", metaKey: true, altKey: true });
@@ -3817,6 +3830,79 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     } });
     return invoke;
   }
+
+  it("checks a logical split cwd once, keeps manual Git refreshes there and follows a new pane", async () => {
+    const inspections: string[] = [];
+    stubBridge((channel, payload) => {
+      if (channel === ipcChannels.terminalLayoutsGet) return { "session-a": {
+        root: { type: "split", direction: "vertical", ratio: 0.5, first: { type: "leaf", leafId: "session-a" }, second: { type: "leaf", leafId: "session-b" } },
+        activeLeafId: "session-a",
+      } };
+      if (channel === ipcChannels.workbenchGet) return {
+        version: 1, hostId: "host-1", layout: { kind: "single", ratio: 0.5 },
+        toolSidebar: { mode: "git", side: "right", width: 300, gitDirectory: "/srv/alpha" },
+        panes: [{ id: "primary", entries: [] }], items: [], tabStacks: [],
+      };
+      if (channel === ipcChannels.remoteGitInspect) {
+        const { directory } = payload as { directory: string };
+        inspections.push(directory);
+        // Bound requests even if a regression loops before the first assertion.
+        if (inspections.length > 8) return new Promise(() => {});
+        const physical = "/private" + directory;
+        return { directory: physical, repositoryPath: physical, branch: "main", detached: false, changes: [], commits: [] };
+      }
+    });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    const second = await screen.findByText("connection-session-b");
+    const field = await screen.findByRole("textbox", { name: "Git 查找目录" });
+    await act(async () => undefined);
+    expect(inspections).toEqual(["/srv/alpha"]);
+    expect(field).toHaveProperty("value", "/srv/alpha");
+    fireEvent.change(field, { target: { value: "/tmp/other" } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "查看" })); });
+    expect(inspections).toEqual(["/srv/alpha", "/tmp/other"]);
+    expect(field).toHaveProperty("value", "/tmp/other");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "刷新 Git" })); });
+    await act(async () => { fireEvent.mouseDown(second); });
+    expect(inspections).toEqual(["/srv/alpha", "/tmp/other", "/tmp/other", "/srv/beta"]);
+  });
+
+  it("opens Monaco at the saved Explorer folder until a session reports its cwd", async () => {
+    const host = snapshot.hosts[0]!;
+    const session = { ...host.sessions[0]!, cwd: undefined, displayName: "alpha" };
+    stubBridge((channel) => {
+      if (channel === ipcChannels.workbenchGet) return {
+        version: 1, hostId: host.host.id, layout: { kind: "single", ratio: 0.5 },
+        toolSidebar: { mode: "hidden", side: "right", width: 300, explorerPath: "/srv/fallback" },
+        panes: [{ id: "primary", entries: [] }], items: [], tabStacks: [],
+      };
+    }, { ...snapshot, hosts: [{ ...host, sessions: [session] }] });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    await screen.findByText("connection-session-a");
+    fireEvent.click(screen.getByRole("button", { name: "右侧 Surface 工作台" }));
+    const panel = await screen.findByRole("complementary", { name: "Surface Workbench Panel" });
+    fireEvent.click(within(panel).getByRole("button", { name: /^Code / }));
+    expect((await within(panel).findByTestId("code-editor")).dataset.workspace).toBe("/srv/fallback");
+  });
+
+  it("returns terminal credit once while the pane has no writer", async () => {
+    stubBridge();
+    let deliver!: (chunk: TerminalChunk) => void;
+    Object.assign(window.moshi, { onTerminalData: (receive: typeof deliver) => {
+      deliver = receive;
+      return () => undefined;
+    } });
+    render(<App />);
+    fireEvent.click(await findSidebarSession("alpha"));
+    const connectionId = "connection-session-a";
+    await screen.findByText(connectionId);
+    const ack = { chars: 42, epoch: 7 };
+    act(() => deliver({ connectionId, reset: true, data: "screen", ack }));
+    expect(vi.mocked(window.moshi.send).mock.calls.filter(([channel]) => channel === ipcChannels.terminalAck))
+      .toEqual([[ipcChannels.terminalAck, { connectionId, ...ack }]]);
+  });
 
   it("restores a home draft on its original server when the startup snapshot arrives", async () => {
     const draft = { hostId: "host-1", directory: "/srv/beta", prompt: "check the build" };

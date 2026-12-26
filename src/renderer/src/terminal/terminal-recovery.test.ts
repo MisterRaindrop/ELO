@@ -23,6 +23,36 @@ afterEach(() => {
 });
 
 describe("terminal screen recovery", () => {
+  it.each([true, false])("distinguishes active parsing from a stalled snapshot (IPC reply first = %s)", async (replyFirst) => {
+    delivery.restore(false);
+    const snapshot = { connectionId, reset: true, outputSeq: 42, data: "long" };
+    if (replyFirst) await vi.advanceTimersByTimeAsync(9_000);
+    const finish = delivery.receive(snapshot);
+    for (let i = 0; i < 6; i++) {
+      await vi.advanceTimersByTimeAsync(9_000);
+      delivery.parsedSlice(snapshot);
+    }
+    expect(invoke.mock.calls).toEqual([[ipcChannels.terminalRestore, redraw]]);
+    expect(delivery.status).toBe("restoring");
+    expect(delivery.appliedSeq).toBeUndefined();
+    finish(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(delivery).toMatchObject({ appliedSeq: 42, status: "live", needsResync: false });
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it("retries a stalled parser without letting progress on stale snapshots extend the next attempt", async () => {
+    delivery.restore(false);
+    const stale = { connectionId, reset: true, outputSeq: 42, data: "stalled" };
+    delivery.receive(stale);
+    await vi.advanceTimersByTimeAsync(10_200);
+    delivery.receive({ ...stale, data: "again" });
+    await vi.advanceTimersByTimeAsync(9_000);
+    delivery.parsedSlice(stale);
+    await vi.advanceTimersByTimeAsync(1_400);
+    expect(invoke.mock.calls.filter(([channel]) => channel === ipcChannels.terminalRestore)).toHaveLength(3);
+  });
+
   it("coalesces failed live packets until a fresh snapshot has actually parsed", async () => {
     const first = delivery.receive({ connectionId, data: "ok", outputSeq: 2, ack: { chars: 2, epoch: 3 } });
     expect(delivery.receivedSeq).toBe(2);

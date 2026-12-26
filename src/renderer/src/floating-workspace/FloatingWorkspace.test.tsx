@@ -32,7 +32,7 @@ const invoke = vi.fn(async (channel: string, value?: unknown): Promise<unknown> 
 });
 beforeEach(() => {
   const storage = new Map<string, string>();
-  vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value), clear: () => storage.clear() });
+  vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value), removeItem: (key: string) => storage.delete(key), clear: () => storage.clear() });
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => window.setTimeout(() => callback(0), 0));
   vi.stubGlobal("cancelAnimationFrame", (id: number) => window.clearTimeout(id));
   vi.stubGlobal("PointerEvent", MouseEvent);
@@ -689,6 +689,21 @@ describe("floating workspace panel", () => {
     fireEvent.pointerUp(window);
     await flushLayout();
     expect(invoke).toHaveBeenLastCalledWith(ch.browserSync, [{ id: "web", bounds: { x: initial.x - 15, y: initial.y - 15, width: 500, height: 300 } }]);
+  });
+  it("opens a restart draft in place of the older file and clears recovery only after retry succeeds", async () => {
+    const key = "moshi-floating-note:draft:recovered";
+    localStorage.setItem(key, "# Unfinished edit");
+    snapshot.workspace = addFloatingTab(snapshot.workspace, { id: "recovered", kind: "markdown", title: "Note" });
+    render(<FloatingWorkspace language="en" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Toggle floating workspace" }));
+    expect(await screen.findByRole("textbox", { name: "Markdown note" })).toHaveValue("# Unfinished edit");
+    expect(screen.getByRole("status")).toHaveTextContent("Unsaved");
+    expect(invoke).not.toHaveBeenCalledWith(ch.readNote, { id: "recovered" });
+    expect(localStorage.getItem(key)).toBe("# Unfinished edit");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Saved"));
+    expect(invoke).toHaveBeenCalledWith(ch.writeNote, { id: "recovered", text: "# Unfinished edit" });
+    expect(localStorage.getItem(key)).toBeNull();
   });
   it("loads, edits, saves and previews owned Markdown notes", async () => {
     snapshot.workspace = addFloatingTab(snapshot.workspace, { id: "note", kind: "markdown", title: "Note" });

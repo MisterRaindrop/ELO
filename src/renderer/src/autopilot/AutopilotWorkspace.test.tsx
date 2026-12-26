@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   autopilotChannels,
@@ -15,6 +15,7 @@ import { ipcChannels, type HostSnapshot, type TaskRecord } from "../../../shared
 import { surfaceWorkbenchChannels } from "../../../shared/surface-workbench";
 import type { AutopilotClient } from "./autopilot-client";
 import { type AutopilotSidebarRun, AutopilotWorkspace, buildNativeResumeCommand } from "./AutopilotWorkspace";
+import { useBrowserCommands } from "./use-browser-commands";
 
 afterEach(() => {
   cleanup();
@@ -476,6 +477,24 @@ describe("buildNativeResumeCommand", () => {
 });
 
 describe("AutopilotWorkspace", () => {
+  it("skips expired queued commands and ignores late replies after capture timeout", () => {
+    vi.useFakeTimers();
+    const { client, emitBrowserCommand } = createMockClient();
+    const { result } = renderHook(() => useBrowserCommands(client));
+    const send = (requestId: string) => emitBrowserCommand({ requestId, runId: "run-inbox", action: "inspect" });
+    act(() => { send("stuck"); send("expired"); });
+    expect(result.current.command?.requestId).toBe("stuck");
+    act(() => { vi.advanceTimersByTime(10_000); send("next"); });
+    act(() => { vi.advanceTimersByTime(20_000); });
+    expect(result.current.command?.requestId).toBe("next");
+    act(() => result.current.reply({ requestId: "stuck", result: "late capture" }));
+    expect(client.browserCommandReply).toHaveBeenCalledTimes(2);
+    expect(client.browserCommandReply).toHaveBeenCalledWith({ requestId: "expired", error: "Browser command expired" });
+    act(() => result.current.reply({ requestId: "next", result: "done" }));
+    expect(result.current.command).toBeUndefined();
+    expect(client.browserCommandReply).toHaveBeenLastCalledWith({ requestId: "next", result: "done" });
+  });
+
   it.each(["empty", "selected"] as const)("offers a sidebar toggle in the %s workbench", async (state) => {
     const { client } = createMockClient();
     if (state === "empty") {
@@ -690,7 +709,7 @@ describe("AutopilotWorkspace", () => {
       running: 1,
       waitingAction: 0,
     });
-    expect(client.runMarkRead).toHaveBeenCalledWith("run-inbox");
+    await waitFor(() => expect(client.runMarkRead).toHaveBeenCalledWith("run-inbox"));
 
     // Verification check, cross-review, sub-worker all visible
     expect(screen.getByText("All 42 tests passed.")).toBeInTheDocument();

@@ -64,6 +64,9 @@ interface BoundaryProps extends PageProps {
   /** Preserve window chrome and dismissal while loading or recovering from a failure. */
   frame?(content: ReactNode): ReactNode;
   visible?: boolean;
+  /** A new route or explicit request may retry a failed page without remounting a healthy one. */
+  resetKey?: string | number;
+  onError?(error: Error): void;
 }
 
 export class PageBoundary extends Component<BoundaryProps, { error: Error | null }> {
@@ -73,8 +76,16 @@ export class PageBoundary extends Component<BoundaryProps, { error: Error | null
     return { error: reason instanceof Error ? reason : new Error(String(reason)) };
   }
 
-  componentDidCatch(error: Error) {
+  componentDidCatch(error: unknown) {
     if (error instanceof PageImportError) error.reset();
+    this.props.onError?.(error instanceof Error ? error : new Error(String(error)));
+  }
+
+  componentDidUpdate(previous: BoundaryProps, previousState: { error: Error | null }) {
+    if (previousState.error && this.state.error && this.props.resetKey !== undefined
+      && previous.resetKey !== this.props.resetKey) {
+      this.setState({ error: null });
+    }
   }
 
   private feedback(content: ReactNode) {

@@ -314,6 +314,7 @@ export function SettingsWindow({
   const nestedDialog = (): HTMLElement | null => root.current?.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]') ?? null;
   useFocusScope(root, {
     kind: "modal",
+    allowCommandPalette: !worktreeDeleting,
     onEscape: () => {
       if (worktreeDeleting) return;
       if (document.activeElement === search.current && query) setQuery("");

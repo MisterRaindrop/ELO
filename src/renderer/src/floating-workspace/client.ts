@@ -31,46 +31,71 @@ export function floatingNoteDraft(id: string): FloatingNoteDraft | undefined {
   return drafts.get(id);
 }
 
-// Only copy unsaved text to session storage on failure or navigation. Keeping
-// the recovery copy off the typing path matters for multi-megabyte notes.
-function checkpoint(id: string, draft: FloatingNoteDraft): void {
-  try { sessionStorage.setItem(draftKey(id), draft.text); } catch { /* Storage may be unavailable or full. */ }
+// Quit can tear down the write IPC before the renderer sees pagehide. Keep a
+// restart-safe copy from the first edit until the matching disk write succeeds.
+function checkpoint(id: string, text: string): boolean {
+  const key = draftKey(id);
+  try {
+    localStorage.setItem(key, text);
+  } catch {
+    try { sessionStorage.setItem(key, text); } catch { /* Fall back to the immediate disk write. */ }
+    return false;
+  }
+  try { sessionStorage.removeItem(key); } catch { /* Session storage is optional. */ }
+  return true;
 }
-function checkpointDrafts(): void {
+function readCheckpoint(id: string): string | null {
+  const key = draftKey(id);
+  // A session fallback (including one from an older renderer) can be newer
+  // than a persistent copy that could not be replaced because of quota.
+  try {
+    const fallback = sessionStorage.getItem(key);
+    if (fallback !== null) return fallback;
+  } catch { /* Persistent storage may still be available. */ }
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function flushBeforeUnload(): void {
   drafts.forEach((draft, id) => {
-    checkpoint(id, draft);
     if (draft.status === "dirty") void flushFloatingNote(id).catch(() => undefined);
   });
 }
 function updateDraft(id: string, draft?: FloatingNoteDraft): void {
   if (draft) {
-    if (!drafts.size) window.addEventListener("pagehide", checkpointDrafts);
+    if (!drafts.size) {
+      window.addEventListener("beforeunload", flushBeforeUnload);
+      window.addEventListener("pagehide", flushBeforeUnload);
+    }
     drafts.set(id, draft);
-    if (draft.status === "failed") checkpoint(id, draft);
   } else {
+    if (readCheckpoint(id) === drafts.get(id)?.text) {
+      try { localStorage.removeItem(draftKey(id)); } catch { /* Storage may be unavailable. */ }
+      try { sessionStorage.removeItem(draftKey(id)); } catch { /* Storage may be unavailable. */ }
+    }
     drafts.delete(id);
-    if (!drafts.size) window.removeEventListener("pagehide", checkpointDrafts);
-    try { sessionStorage.removeItem(draftKey(id)); } catch { /* Storage may be unavailable. */ }
+    if (!drafts.size) {
+      window.removeEventListener("beforeunload", flushBeforeUnload);
+      window.removeEventListener("pagehide", flushBeforeUnload);
+    }
   }
   changes.dispatchEvent(new Event(id));
 }
 export function restoreFloatingNote(id: string): FloatingNoteDraft | undefined {
   if (!drafts.has(id)) {
-    try {
-      const text = sessionStorage.getItem(draftKey(id));
-      if (text !== null) updateDraft(id, { text, version: 1, status: "failed" });
-    } catch { /* Normal disk reads still work without session storage. */ }
+    const text = readCheckpoint(id);
+    if (text !== null) updateDraft(id, { text, version: 1, status: "failed", tooLarge: exceedsNoteLimit(text) });
   }
   return drafts.get(id);
 }
 
 export function writeFloatingNote(id: string, text: string): void {
   const version = (drafts.get(id)?.version ?? 0) + 1;
+  const persisted = checkpoint(id, text);
   updateDraft(id, { text, version, status: "dirty" });
   // Save after a pause, or at most two seconds into continuous typing.
   // A slow writer drains just the newest edit when acknowledged.
   if (noteWrites.has(id)) return;
-  scheduleSave(id);
+  if (persisted) scheduleSave(id);
+  else void flushFloatingNote(id).catch(() => undefined);
 }
 
 function scheduleSave(id: string): void {

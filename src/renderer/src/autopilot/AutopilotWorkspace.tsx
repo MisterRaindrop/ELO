@@ -3,7 +3,6 @@ import {
   activeAutopilotStates,
   defaultAutopilotSettings,
   terminalAutopilotStates,
-  type AutopilotBrowserCommand,
   type AutopilotLoop,
   type AutopilotProject,
   type AutopilotRun,
@@ -29,6 +28,7 @@ import { EmbeddedBrowserPane, type BrowserCommandOutcome } from "./EmbeddedBrows
 import { ProjectSettingsModal, type ProjectSettingsTab } from "./ProjectSettingsModal";
 import { shownOnScreen } from "../activity/terminal-exposure";
 import { BACKGROUND_STATES, INBOX_STATES, summarizeRuns } from "./summary";
+import { useBrowserCommands } from "./use-browser-commands";
 import "./autopilot.css";
 
 export interface AutopilotSidebarRun {
@@ -58,6 +58,8 @@ export interface AutopilotWorkspaceProps {
     running: number;
     waitingAction: number;
   }) => void;
+  onSummaryReady?: (ready: boolean) => void;
+  browserCommands?: ReturnType<typeof useBrowserCommands>;
   onOpenTerminalPath?: (input: { hostId?: string; cwd: string; command?: string }) => void;
   client?: AutopilotClient;
 }
@@ -201,6 +203,8 @@ export function AutopilotWorkspace({
   onCreateTaskHandled,
   onRunsChange,
   onSummaryChange,
+  onSummaryReady,
+  browserCommands,
   onOpenTerminalPath,
   client: providedClient,
 }: AutopilotWorkspaceProps) {
@@ -217,6 +221,7 @@ export function AutopilotWorkspace({
   }, [providedClient]);
 
   const [snapshot, setSnapshot] = useState<AutopilotSnapshot>(EMPTY_SNAPSHOT);
+  const [snapshotSettled, setSnapshotSettled] = useState(false);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [runDetail, setDetail] = useState<AutopilotRunDetail | null>(null);
   const [runDiff, setRunDiff] = useState<RunDiffState>();
@@ -241,8 +246,8 @@ export function AutopilotWorkspace({
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
   const [followUpText, setFollowUpText] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [pendingBrowserCommand, setPendingBrowserCommand] =
-    useState<AutopilotBrowserCommand | null>(null);
+  const localCommands = useBrowserCommands(browserCommands ? undefined : client);
+  const { command: pendingBrowserCommand, reply } = browserCommands ?? localCommands;
 
   // Ship confirmation popover state
   const [shipPopover, setShipPopover] = useState<{
@@ -380,6 +385,8 @@ export function AutopilotWorkspace({
         kind: "error",
         text: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      if (request === snapshotRequest.current) setSnapshotSettled(true);
     }
   }, [client]);
 
@@ -402,15 +409,9 @@ export function AutopilotWorkspace({
       setSelectedRunId(runId);
       setWorkbenchTab("overview");
     });
-    const unsubBrowser = client.onAutopilotBrowserCommand((command) => {
-      setSelectedRunId(command.runId);
-      setWorkbenchTab("browser");
-      setPendingBrowserCommand(command);
-    });
     return () => {
       unsubChanged();
       unsubFocus();
-      unsubBrowser();
     };
   }, [client, loadRunDetail, refreshSnapshot]);
 
@@ -432,9 +433,23 @@ export function AutopilotWorkspace({
   }, [createTaskRequest, onCreateTaskHandled]);
 
   // Report summary badges to parent navigation rail.
+  const summaryReady = snapshot !== EMPTY_SNAPSHOT;
   useEffect(() => {
-    if (snapshot !== EMPTY_SNAPSHOT) onSummaryChange?.(summarizeRuns(snapshot.runs));
-  }, [onSummaryChange, snapshot.runs]);
+    if (!summaryReady || !onSummaryReady) return;
+    onSummaryReady(true);
+    return () => onSummaryReady(false);
+  }, [onSummaryReady, summaryReady]);
+  useEffect(() => {
+    if (summaryReady) onSummaryChange?.(summarizeRuns(snapshot.runs));
+  }, [onSummaryChange, snapshot.runs, summaryReady]);
+
+  // Select only the queue head. A cold snapshot can take longer than the lazy
+  // import, and the next request may belong to a different run.
+  useEffect(() => {
+    if (!pendingBrowserCommand) return;
+    setSelectedRunId(pendingBrowserCommand.runId);
+    setWorkbenchTab("browser");
+  }, [pendingBrowserCommand, snapshotSettled]);
 
   const selectedRun = useMemo(() => {
     if (!selectedRunId) return null;
@@ -446,6 +461,25 @@ export function AutopilotWorkspace({
   }, [detail, selectedRunId, snapshot.runs]);
 
   const selectedProject = selectedRun ? projectById.get(selectedRun.projectId) : undefined;
+
+  // A new or older run may be absent from the bounded snapshot. Resolve just
+  // that run even when the workspace is hidden, without marking it as read.
+  const missingBrowserRun = pendingBrowserCommand && !selectedRun
+    && pendingBrowserCommand.runId === selectedRunId && snapshotSettled
+    ? pendingBrowserCommand : undefined;
+  useEffect(() => {
+    if (!missingBrowserRun) return;
+    let cancelled = false;
+    const { runId, requestId } = missingBrowserRun;
+    void client.runDetail(runId).then((next) => {
+      if (cancelled) return;
+      if (next?.run?.id === runId) setDetail(next);
+      else reply({ requestId, error: "Autopilot run unavailable" });
+    }).catch((error: unknown) => {
+      if (!cancelled) reply({ requestId, error: error instanceof Error ? error.message : String(error) });
+    });
+    return () => { cancelled = true; };
+  }, [client, missingBrowserRun, reply]);
 
   useEffect(() => {
     diffRequestIdRef.current += 1;
@@ -746,19 +780,14 @@ export function AutopilotWorkspace({
 
   const handleBrowserCommandResult = useCallback(
     (outcome: BrowserCommandOutcome): void => {
-      setPendingBrowserCommand((prev) =>
-        prev?.requestId === outcome.requestId ? null : prev,
-      );
-      void client
-        .browserCommandReply({
-          requestId: outcome.requestId,
-          ...(outcome.ok
-            ? { result: outcome.result }
-            : { error: outcome.error ?? (en ? "Browser command failed" : "浏览器命令执行失败") }),
-        })
-        .catch(() => undefined);
+      reply({
+        requestId: outcome.requestId,
+        ...(outcome.ok
+          ? { result: outcome.result }
+          : { error: outcome.error ?? (en ? "Browser command failed" : "浏览器命令执行失败") }),
+      });
     },
-    [client, en],
+    [reply, en],
   );
 
   const isShipBlockedWhileRunning = Boolean(

@@ -8,14 +8,20 @@ import { SessionTerminalView } from "./SessionTerminalView";
 import { TerminalWorkspacePane, type TerminalWorkspacePaneProps } from "./TerminalWorkspacePane";
 import { isTransientTerminalError, terminalRetryDelay } from "./terminal-reconnect";
 
-const view = vi.hoisted(() => ({ onReady: (_cols: number, _rows: number) => {}, reconnectPaused: false }));
+const view = vi.hoisted(() => ({
+  onReady: (_cols: number, _rows: number) => {}, reconnectPaused: false,
+  onInput: (_id: string, _data: string) => {},
+  restoreFromMirror: undefined as boolean | string | undefined,
+}));
 vi.mock("../terminal", () => ({ TerminalView: (props: typeof view) => {
   view.onReady = props.onReady;
+  view.onInput = props.onInput;
+  view.restoreFromMirror = props.restoreFromMirror;
   view.reconnectPaused = props.reconnectPaused;
   return null;
 } }));
 vi.mock("../chat/ChatView", () => ({ ChatView: () => null }));
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 function fixture() {
   const session = { id: "session", hostId: "host", remoteSessionId: "remote", kind: "tmux", runtimeState: "idle" };
@@ -23,7 +29,8 @@ function fixture() {
     invoke: vi.fn(), terminalOwnerMounted: { current: true }, connectionIdsRef: { current: {} },
     openingSessions: { current: new Set() }, hostTerminalChanges: { current: new Map() },
     connectionGenerations: { current: new Map() }, sessionCatalogRef: { current: [session] },
-    activityTracker: { connecting: vi.fn(), disconnected: vi.fn(), connected: vi.fn() },
+    activityTracker: { connecting: vi.fn(), disconnected: vi.fn(), connected: vi.fn(), input: vi.fn() },
+    takeoverGuard: { allowInput: vi.fn() }, onTerminalInput: vi.fn(),
     pendingTerminalStartups: { current: new Map() }, setConnectionIds: vi.fn(), setEndedSessions: vi.fn(),
     setTerminalErrors: vi.fn(), clearTerminalNotes: vi.fn(),
   };
@@ -31,6 +38,23 @@ function fixture() {
     actions: { current }, displaySettings: defaultDisplaySettings } as unknown as ComponentProps<typeof SessionTerminalView>;
   return { session, current, props };
 }
+
+it("requests a fresh mirror for an existing connection and reports only accepted input before writing", () => {
+  const { current, props } = fixture();
+  const send = vi.fn();
+  vi.stubGlobal("moshi", { send });
+  current.connectionIdsRef.current = { session: "live" };
+  render(<SessionTerminalView {...props} connectionId="live" />);
+  expect(view.restoreFromMirror).toBe("park-first");
+  view.onInput("old", "a");
+  view.onInput("live", "b");
+  expect(current.onTerminalInput).not.toHaveBeenCalled();
+  current.takeoverGuard.allowInput.mockReturnValue(true);
+  view.onInput("live", "c");
+  expect(current.onTerminalInput).toHaveBeenCalledExactlyOnceWith("session");
+  expect(current.onTerminalInput).toHaveBeenCalledBefore(send);
+  expect(send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalWrite, { connectionId: "live", data: "c" });
+});
 
 it.each(["opened", "ended"])("keeps transient discovery retryable until the next %s reply", async (status) => {
   vi.useFakeTimers();
@@ -101,7 +125,7 @@ it.each(["Uplink timeout", "SSH authentication failed"])("retries %s from the pa
       sessionNames: new Map(), hostsById: new Map(), paneTabs: {}, terminalLayouts: {}, mode: "terminal",
       activeTerminalSessionId: session.id, frontTerminalSessionId: session.id, switching: new Set(), settingsOpen: false, endedSessions: new Set(), connectionIds: {}, terminalNotes: {},
       terminalErrors, setTerminalErrors, foundDirectories: {}, language: "en",
-      copy: {}, takeoverGuard: { takeover: () => false }, parkedTerminals: {}, terminalsToRestore: { current: new Set() },
+      copy: {}, takeoverGuard: { takeover: () => false }, parkedTerminals: {},
       displaySettings: defaultDisplaySettings } as unknown as TerminalWorkspacePaneProps;
     return <TerminalWorkspacePane {...props} />;
   }

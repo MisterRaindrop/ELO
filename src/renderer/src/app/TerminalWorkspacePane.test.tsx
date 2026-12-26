@@ -8,10 +8,15 @@ import { SessionRuntimeContext, SessionRuntimeStore } from "./session-runtime";
 import { TerminalWorkspacePane, type TerminalWorkspacePaneProps } from "./TerminalWorkspacePane";
 import { appCopy } from "./workspace-helpers";
 
+const failed = vi.hoisted(() => new Set<string>());
 vi.mock("./SessionTerminalView", () => ({
-  SessionTerminalView: ({ sessionId }: { sessionId: string }) => <div data-testid={sessionId} />,
+  SessionTerminalView: ({ sessionId, recoveryActive }: { sessionId: string; recoveryActive: boolean }) => {
+    if (failed.has(sessionId)) throw new Error("Failed to initialize terminal");
+    return <div data-testid={sessionId} data-foreground={recoveryActive} />;
+  },
 }));
 afterEach(() => {
+  failed.clear();
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -33,11 +38,39 @@ function fixture(language: Language, split: boolean): TerminalWorkspacePaneProps
     terminalLayouts: split ? { main: frontLayout } : {}, frontLayout: split ? frontLayout : undefined,
     setTerminalLayouts: vi.fn(), switching: new Set(), endedSessions: new Set(),
     connectionIds: {}, terminalErrors: {}, terminalNotes: {}, foundDirectories: {}, parkedTerminals: {},
-    terminalsToRestore: { current: new Set() }, takeoverGuard: { takeover: () => undefined },
+    terminalSubscriptionGenerations: { current: new Map() }, takeoverGuard: { takeover: () => undefined },
     displaySettings: defaultDisplaySettings, language, copy: appCopy[language],
     splitTerminalPane: vi.fn(), requestClosePane: vi.fn(),
   } as unknown as TerminalWorkspacePaneProps;
 }
+
+it("limits recovery to foreground panes even if the mode remains terminal behind a chat", () => {
+  const props = fixture("en", true);
+  const { rerender } = render(<TerminalWorkspacePane {...props} />);
+  const visible = () => props.openedSessions.filter(({ id }) => screen.getByTestId(id).dataset.foreground === "true").map(({ id }) => id);
+  expect(visible()).toEqual(["main", "right", "lower"]);
+  rerender(<TerminalWorkspacePane {...props} frontTerminalSessionId={undefined} frontLayout={undefined} />);
+  expect(visible()).toEqual([]);
+  const expanded = { ...props.frontLayout!, expandedLeafId: "lower" };
+  rerender(<TerminalWorkspacePane {...props} terminalLayouts={{ main: expanded }} frontLayout={expanded} />);
+  expect(visible()).toEqual(["lower"]);
+});
+
+it("retries a failed live pane without taking down its siblings", () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const props = fixture("en", true);
+  props.connectionIds = { main: "a", right: "b" };
+  const { rerender } = render(<TerminalWorkspacePane {...props} />);
+  const main = screen.getByTestId("main");
+  failed.add("right");
+  rerender(<TerminalWorkspacePane {...props} />);
+  expect(screen.getByRole("alert").textContent).toContain("Failed to initialize terminal");
+  expect(screen.getByTestId("main")).toBe(main);
+  failed.clear();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(screen.getByTestId("right").dataset.foreground).toBe("true");
+  expect(screen.getByTestId("main")).toBe(main);
+});
 
 it.each(["en", "zh-CN"] as const)("splits a single terminal down directly with the mouse in %s", (language) => {
   const props = fixture(language, false);
@@ -75,7 +108,7 @@ it("computes one layout per preview, isolates activity changes and commits only 
     endedSessions: new Set(), switching: new Set(), connectionIds: {}, terminalErrors: {}, terminalNotes: {}, foundDirectories: {},
     displaySettings: { terminalInactivePaneDim: 0.1, terminalDividerThickness: 4 },
     language: "en", copy: {}, takeoverGuard: { takeover: () => undefined },
-    parkedTerminals: {}, terminalsToRestore: { current: new Set() }, layoutDragging: { current: false },
+    parkedTerminals: {}, layoutDragging: { current: false },
   } as unknown as TerminalWorkspacePaneProps;
   const store = new SessionRuntimeStore();
   const view = render(<SessionRuntimeContext.Provider value={store}><TerminalWorkspacePane {...props} /></SessionRuntimeContext.Provider>);

@@ -30,22 +30,20 @@ export class SwipeNavigator {
   private dx = 0;
   private dy = 0;
   private lastAt = -Infinity;
-  private originBlocked?: (direction: SwipeDirection) => boolean;
-  private checkedDirection?: SwipeDirection;
+  private originBlocked?: Record<SwipeDirection, boolean>;
 
   /**
    * One wheel event. `blocked` says whether the place it happened can itself take the sideways
-   * scroll. Keep the starting target until the accumulated delta identifies the direction.
+   * scroll. A passive wheel handler sees native scrolling between events, so sample both
+   * directions before the first delta can move the target to an edge.
    */
   wheel(deltaX: number, deltaY: number, now: number, blocked: (direction: SwipeDirection) => boolean): SwipeStep {
     if (now - this.lastAt > swipeNavigationGestureEndMs) this.reset();
     this.lastAt = now;
     if (this.state === "done" || this.state === "ignored") return { kind: "none" };
-    this.originBlocked ??= blocked;
     this.dx += deltaX;
     this.dy += deltaY;
-    if (this.state === "open") {
-      if (Math.abs(this.dx) + Math.abs(this.dy) < decideAfterPx) return { kind: "none" };
+    if (this.state === "open" && Math.abs(this.dx) + Math.abs(this.dy) >= decideAfterPx) {
       // Clearly sideways, or the list keeps scrolling.
       if (Math.abs(this.dy) * 1.5 >= Math.abs(this.dx)) {
         this.state = "ignored";
@@ -53,13 +51,12 @@ export class SwipeNavigator {
       }
       this.state = "tracking";
     }
+    this.originBlocked ??= { back: blocked("back"), forward: blocked("forward") };
+    if (this.state === "open") return { kind: "none" };
     const direction: SwipeDirection = this.dx < 0 ? "back" : "forward";
-    if (direction !== this.checkedDirection && Math.abs(this.dx) >= decideAfterPx) {
-      this.checkedDirection = direction;
-      if (this.originBlocked(direction)) {
-        this.state = "ignored";
-        return { kind: "none" };
-      }
+    if (this.originBlocked[direction] && Math.abs(this.dx) >= decideAfterPx) {
+      this.state = "ignored";
+      return { kind: "none" };
     }
     const progress = Math.min(1, Math.abs(this.dx) / swipeNavigationThresholdPx);
     if (progress < 1) return { kind: "progress", direction, progress };
@@ -77,7 +74,6 @@ export class SwipeNavigator {
     this.dx = 0;
     this.dy = 0;
     this.originBlocked = undefined;
-    this.checkedDirection = undefined;
   }
 }
 

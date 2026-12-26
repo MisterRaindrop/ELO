@@ -11,7 +11,7 @@ interface SessionTerminalViewProps extends Pick<TerminalWorkspacePaneProps,
   hostId: string;
   connectionId: string | null;
   subscriptionGeneration?: number;
-  restoreFromMirror: boolean;
+  recoveryActive: boolean;
   fileLinkCwd?: string;
   canSplit: boolean;
   reconnectPaused: boolean;
@@ -25,7 +25,7 @@ interface SessionTerminalViewProps extends Pick<TerminalWorkspacePaneProps,
 // Visual inputs are per pane. Event handlers read the current workspace actions even
 // when a background terminal has kept the same screen through several tab switches.
 export const SessionTerminalView = memo(function SessionTerminalView({
-  sessionId, hostId, connectionId, subscriptionGeneration, restoreFromMirror, fileLinkCwd, canSplit,
+  sessionId, hostId, connectionId, subscriptionGeneration, recoveryActive, fileLinkCwd, canSplit,
   reconnectPaused, retryRequest, hasHistory, active, takeFocus, actions, colorScheme, displaySettings, language,
   subscribeData, subscribeExit, terminalSkinAppearance,
 }: SessionTerminalViewProps) {
@@ -133,9 +133,12 @@ export const SessionTerminalView = memo(function SessionTerminalView({
     if (retry.grid) retry.open?.(...retry.grid);
   }, [retryRequest]);
 
+  // New connections arrive after onReady. A connection already present at mount
+  // belongs to a prior view, including views lost to an error boundary.
   return (
     <TerminalView
-      restoreFromMirror={restoreFromMirror}
+      restoreFromMirror="park-first"
+      recoveryActive={recoveryActive}
       subscriptionGeneration={subscriptionGeneration}
       fileLinkHostId={hostId}
       fileLinkCwd={fileLinkCwd}
@@ -195,6 +198,7 @@ export const SessionTerminalView = memo(function SessionTerminalView({
       onInput={(activeConnectionId, data, options) => {
         if (actions.current.connectionIdsRef.current[sessionId] !== activeConnectionId) return;
         if (!actions.current.takeoverGuard.allowInput(sessionId, data)) return;
+        actions.current.onTerminalInput(sessionId);
         actions.current.activityTracker.input(sessionId, data);
         window.moshi.send(ipcChannels.terminalWrite, {
           connectionId: activeConnectionId,

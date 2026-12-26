@@ -20,6 +20,7 @@ import { sessionAgent, sessionDirectory, type TerminalNotes } from "../session/p
 import { runtimeLabel } from "../session/SessionHub";
 import { AgentGlyph, ChatIcon, CloseIcon, HomeIcon, PlugIcon, SplitDownIcon, SplitIcon } from "../shell/icons";
 import { SessionTerminalView } from "./SessionTerminalView";
+import { PageBoundary } from "./PageBoundary";
 import { useRuntimeSession } from "./session-runtime";
 import { isTransientTerminalError } from "./terminal-reconnect";
 import { paneRects, type PaneDirection, type TerminalSplitNode } from "../terminal/split-layout";
@@ -71,7 +72,7 @@ export interface TerminalWorkspacePaneProps {
   discardGoneSession: (session: SessionRecord) => void;
   takeoverGuard: ReturnType<typeof useTakeoverGuard>;
   parkedTerminals: Record<string, string>;
-  terminalsToRestore: MutableRefObject<Set<string>>;
+  onTerminalInput(sessionId: string): void;
   terminalSubscriptionGenerations: MutableRefObject<Map<string, number>>;
   terminalPasteCapabilities: MutableRefObject<Map<string, () => boolean>>;
   terminalContextReaders: MutableRefObject<Map<string, () => string>>;
@@ -113,7 +114,7 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
     openedSessions, sessionsById, sessionNames, hostsById, paneTabs, terminalLayouts, setTerminalLayouts, mode, activeTerminalSessionId,
     endedSessions, connectionIds, terminalErrors, setTerminalErrors, terminalNotes, foundDirectories,
     onContinueInChat, displaySettings, colorScheme, language, copy: t, splitTerminalPane, requestClosePane,
-    discardGoneSession, takeoverGuard, parkedTerminals, terminalsToRestore, terminalSubscriptionGenerations,
+    discardGoneSession, takeoverGuard, parkedTerminals, terminalSubscriptionGenerations,
     layoutDragging, terminalSkinAppearance, subscribeData, subscribeExit,
     frontTerminalSessionId, frontLayout, loading,
     detachPane, canDropSessionOnPane, dropSessionOnPane,
@@ -133,7 +134,8 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
         const active = mode === "terminal" && tabId === activeTerminalSessionId && (!expandedPane || expandedPane === session.id);
         const paneRect = layout && active && !expandedPane ? rects?.[session.id] : undefined;
         const paneFocused = !layout || (expandedPane ?? layout.activeLeafId) === session.id;
-        const takeFocus = active && paneFocused && !props.settingsOpen && frontTerminalSessionId === tabId;
+        const foreground = active && frontTerminalSessionId === tabId;
+        const takeFocus = foreground && paneFocused && !props.settingsOpen;
         const switching = props.switching.has(`terminal:${session.id}`);
         const focusPane = layout
           ? (): void => setTerminalLayouts((current) => {
@@ -269,27 +271,29 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
               />
             ) : null}
             {parkedTerminals[session.id] ? <div className="terminal-parked" aria-hidden="true" /> : (
-              <SessionTerminalView
-                sessionId={session.id}
-                hostId={session.hostId}
-                connectionId={connectionId}
-                subscriptionGeneration={connectionId ? terminalSubscriptionGenerations.current.get(connectionId) : undefined}
-                restoreFromMirror={terminalsToRestore.current.has(session.id)}
-                fileLinkCwd={terminalNotes[session.id]?.cwd ?? session.cwd}
-                canSplit={!gone && active}
-                reconnectPaused={reconnectPaused}
-                retryRequest={retryRequest?.sessionId === session.id ? retryRequest : undefined}
-                hasHistory={isKeptSession(session) && !gone}
-                active={active}
-                takeFocus={takeFocus}
-                colorScheme={colorScheme}
-                displaySettings={displaySettings}
-                language={language}
-                subscribeData={subscribeData}
-                subscribeExit={subscribeExit}
-                terminalSkinAppearance={terminalSkinAppearance}
-                actions={actions}
-              />
+              <PageBoundary language={language} label={paneName} resetKey={connectionId ?? session.id}>
+                <SessionTerminalView
+                  sessionId={session.id}
+                  hostId={session.hostId}
+                  connectionId={connectionId}
+                  subscriptionGeneration={connectionId ? terminalSubscriptionGenerations.current.get(connectionId) : undefined}
+                  recoveryActive={foreground}
+                  fileLinkCwd={terminalNotes[session.id]?.cwd ?? session.cwd}
+                  canSplit={!gone && active}
+                  reconnectPaused={reconnectPaused}
+                  retryRequest={retryRequest?.sessionId === session.id ? retryRequest : undefined}
+                  hasHistory={isKeptSession(session) && !gone}
+                  active={active}
+                  takeFocus={takeFocus}
+                  colorScheme={colorScheme}
+                  displaySettings={displaySettings}
+                  language={language}
+                  subscribeData={subscribeData}
+                  subscribeExit={subscribeExit}
+                  terminalSkinAppearance={terminalSkinAppearance}
+                  actions={actions}
+                />
+              </PageBoundary>
             )}
           </section>
         );

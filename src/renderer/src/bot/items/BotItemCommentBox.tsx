@@ -23,7 +23,7 @@ export interface CommentBoxHandle {
   fill(text: string): void;
 }
 
-function readBytes(file: Blob, language?: Language): Promise<Uint8Array> {
+function readBytes(file: Blob, language?: Language): Promise<Uint8Array<ArrayBuffer>> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));

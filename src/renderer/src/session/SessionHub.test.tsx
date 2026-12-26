@@ -11,6 +11,7 @@ import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorktreeOverview } from "../../../shared/worktrees";
 import { activityChannels, type SessionTitlesSnapshot } from "../../../shared/activity";
 import { resetActivityStoreForTests } from "../activity/activity-store";
+import { SessionRuntimeContext, SessionRuntimeStore } from "../app/session-runtime";
 import { resetSessionTitlesForTests } from "./use-session-titles";
 import { BotCompanionIcon, InboxIcon, PlusIcon, SlidersIcon } from "../shell/icons";
 import { SESSION_DRAG_TYPE, endSessionDrag, onSessionDragEnd } from "../terminal/session-drag";
@@ -992,6 +993,22 @@ describe("SessionHub view settings", () => {
 describe("SessionHub ordering and filing", () => {
   const second = { ...manual, id: "s2", remoteSessionId: "second", displayName: "second", tmuxPane: "second" };
   const other = { ...manual, id: "s3", remoteSessionId: "third", displayName: "third", tmuxPane: "third", cwd: "/srv/other" };
+
+  it("uses live status to break ties when the default recent sort was omitted", () => {
+    const store = new SessionRuntimeStore();
+    const first = { ...manual, displayName: "First", createdAt: "2026-11-19T00:00:00Z" };
+    const second = { ...first, id: "second", remoteSessionId: "2", displayName: "Second" };
+    render(<SessionRuntimeContext.Provider value={store}>
+      <Harness hosts={[{ ...host, sessions: [first, second] }]} />
+    </SessionRuntimeContext.Provider>);
+    expect(titles()).toEqual(["First", "Second"]);
+    act(() => store.setState(second.id, "working"));
+    expect(titles()).toEqual(["Second", "First"]);
+    contextMenu(row("Second"), "会话操作");
+    expect(titles()).toEqual(["Second", "First"]);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(titles()).toEqual(["Second", "First"]);
+  });
 
   it("places newly created and most recently active conversations at the top by default and switches to manual on move", () => {
     const onProjectsChange = vi.fn();

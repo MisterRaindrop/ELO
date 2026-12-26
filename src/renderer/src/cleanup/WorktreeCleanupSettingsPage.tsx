@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import { worktreeCleanupChannels, type WorktreeCleanupIgnoreEntry } from "../../../shared/worktree-cleanup";
 import { WorktreeCleanupDialog } from "./WorktreeCleanupDialog";
@@ -70,6 +70,12 @@ export function WorktreeCleanupSettingsPage({
   const [open, setOpen] = useState(false);
   const [externalOpen, setExternalOpen] = useState(false);
   const [inlineRevision, setInlineRevision] = useState(0);
+  const expandButton = useRef<HTMLButtonElement>(null);
+  // Opening the modal unmounts the inline scan and its button. Restore focus
+  // to the replacement button when the scan is mounted again.
+  useLayoutEffect(() => {
+    if (inlineRevision > 0) expandButton.current?.focus({ preventScroll: true });
+  }, [inlineRevision]);
   const [restoredEntry, setRestoredEntry] = useState<{ hostId: string; path: string; nonce: number }>();
   const [ignored, setIgnored] = useState<Ignored[]>();
   const [error, setError] = useState<string>();
@@ -127,6 +133,7 @@ export function WorktreeCleanupSettingsPage({
           restoredEntry={restoredEntry}
           onExpandDialog={openDialog}
           expandDialogLabel={t.open}
+          expandButtonRef={expandButton}
         />
       ) : null}
       <h3 className="settings-section-title">{t.ignoredTitle}</h3>

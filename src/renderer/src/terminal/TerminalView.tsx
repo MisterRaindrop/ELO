@@ -75,8 +75,12 @@ export interface TerminalViewProps {
   onOpenWebLink?: (url: string) => void;
   onSplitRight?: () => void;
   onSplitDown?: () => void;
-  /** This view replaces one taken down while hidden: draw the connection's screen from the main process. */
-  restoreFromMirror?: boolean;
+  /** On mount, draw an existing connection. A lost live view must be parked before requesting its mirror. */
+  restoreFromMirror?: boolean | "park-first";
+  /** Foreground according to the owner of the subscription, including overlays hiding the tab. */
+  recoveryActive?: boolean;
+  /** Floating views use a stable daemon reattach callback instead of workspace mirror IPC. */
+  onReattach?: () => Promise<void>;
   subscriptionGeneration?: number;
   reconnectPaused?: boolean;
   subscribeData: (listener: (chunk: TerminalChunk) => void, connectionId: string | null) => Unsubscribe;
@@ -305,6 +309,7 @@ export function TerminalView({
   pasteImageHostId,
   onBeforePasteImage,
   restoreFromMirror,
+  onReattach,
   subscriptionGeneration,
   fileLinkHostId,
   fileLinkCwd,
@@ -330,6 +335,7 @@ export function TerminalView({
   scrollback: scrollbackOverride,
   terminalSettings,
   active = true,
+  recoveryActive = active,
   takeFocus = true,
   colorScheme = "dark",
   terminalTheme = "follow-window",
@@ -1268,8 +1274,24 @@ export function TerminalView({
     // onData also carries automatic replies to the PTY, e.g. a cursor position report.
     // Only actual keyboard input, IME commits and pastes dismiss the user's selection.
     const dismissTypedSelection = (): void => cancelFullScreenSelectionRef.current();
-    const keyInput = terminal.onKey(dismissTypedSelection);
-    container.addEventListener("input", dismissTypedSelection, true);
+    const noteUserInput = (): void => {
+      dismissTypedSelection();
+      if (!preferencesRef.current.terminalScrollOnInput) return;
+      // A partial replay can already be at the bottom. xterm then emits no scroll
+      // event, but the user's input still supersedes the pre-reset reading anchor.
+      scrollGeneration.current++;
+      hiddenIntentRef.current = undefined;
+      leftAtRef.current?.dispose();
+      leftAtRef.current = undefined;
+      if (terminal.buffer.active.viewportY < terminal.buffer.active.baseY) terminal.scrollToBottom();
+    };
+    const keyInput = terminal.onKey(noteUserInput);
+    const textInput = (event: Event): void => {
+      const { data, isComposing } = event as InputEvent;
+      if (data && !isComposing) noteUserInput();
+    };
+    container.addEventListener("input", textInput, true);
+    container.addEventListener("compositionend", textInput, true);
     const input = terminal.onData((data) => {
       if (preservingHoverSelection) return;
       if (preferencesRef.current.terminalMouseHideWhileTyping) setHidePointer(true);
@@ -1668,6 +1690,7 @@ export function TerminalView({
         if (activeConnectionId) {
           event.preventDefault();
           event.stopPropagation();
+          noteUserInput();
           callbacksRef.current.onInput(activeConnectionId, "\\");
           return;
         }
@@ -1739,6 +1762,7 @@ export function TerminalView({
           // A local path may hold spaces (a temporary directory under a user name with one).
           pasteText(shellEscapePath(path));
         } else if (fallbackControlV) {
+          noteUserInput();
           callbacksRef.current.onInput(activeConnectionId, "\x16");
         } else if (expectImage) {
           setPasteError(language === "zh-CN" ? "剪贴板中没有可用的图片" : "No image found on the clipboard");
@@ -1757,7 +1781,7 @@ export function TerminalView({
         setPasteError(language === "zh-CN" ? "粘贴内容超过 16 MB，没有发送" : "The paste is over 16 MB and was not sent");
         return;
       }
-      dismissTypedSelection();
+      noteUserInput();
       const bracketed = terminal.modes.bracketedPasteMode && terminal.options.ignoreBracketedPasteMode !== true;
       terminal.input(terminalPasteData(text, bracketed), true);
     };
@@ -2255,7 +2279,8 @@ export function TerminalView({
       if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
       input.dispose();
       keyInput.dispose();
-      container.removeEventListener("input", dismissTypedSelection, true);
+      container.removeEventListener("input", textInput, true);
+      container.removeEventListener("compositionend", textInput, true);
       osc52.dispose();
       binaryInput.dispose();
       cancelFullScreenSelection();
@@ -2409,23 +2434,25 @@ export function TerminalView({
     return attachInlineImages(terminal);
   }, [terminalInlineImages, closeOnUnmount, scrollback]);
 
+  // Keep the same recovery attempt (and retry budget) across floating connection changes.
+  const recoverySource = connectionId && (onReattach ?? connectionId);
   useEffect(() => {
     setDeliveryStatus("live");
-    if (!connectionId) return;
-    const recovery = new TerminalRecovery(connectionId, subscriptionGeneration, (next) => {
+    if (!recoverySource) return;
+    const recovery = new TerminalRecovery(recoverySource, subscriptionGeneration, (next) => {
       // Do not flash a warning on a normal remount. Once degraded, keep the
       // warning visible through a manual retry until xterm applies the reset.
       setDeliveryStatus((current) => next === "restoring" && current === "live" ? current : next);
     });
-    recovery.setActive(activeRef.current);
+    recovery.setActive(recoveryActive);
     recoveryRef.current = recovery;
     return () => {
       recovery.dispose();
       recoveryRef.current = null;
     };
-  }, [connectionId, subscriptionGeneration]);
+  }, [recoverySource, subscriptionGeneration]);
 
-  useEffect(() => { recoveryRef.current?.setActive(active); }, [active]);
+  useEffect(() => { recoveryRef.current?.setActive(recoveryActive); }, [recoveryActive]);
 
   useEffect(() => subscribeData((chunk) => {
     const terminal = terminalRef.current;
@@ -2455,6 +2482,7 @@ export function TerminalView({
     let replayScrollGeneration: number;
     let finished = false;
     writer.enqueue({ ...packet, data: "\x18\x1bc" + chunk.data }, {
+      progress() { recoveryRef.current?.parsedSlice(chunk); },
       before() {
         if (terminalRef.current !== terminal) return;
         // A warm snapshot may start long after activation consumed its marker. Read the
@@ -2594,7 +2622,7 @@ export function TerminalView({
   // A remounted view fits the pane and subscribes to output before requesting the snapshot.
   useEffect(() => {
     if (!restoreFromMirror || !connectionId) return;
-    recoveryRef.current?.restore(false);
+    recoveryRef.current?.restore(restoreFromMirror === "park-first");
   }, []);
 
   // Keep the creation effect's dependencies in this effect and in the fitRef checks below.

@@ -180,6 +180,21 @@ describe("useAppShortcuts", () => {
     expect(actions.closeBoard).toHaveBeenCalledOnce();
   });
 
+  it("lets an opted-in settings scope toggle the palette until it becomes busy", () => {
+    const actions = mountShortcuts();
+    const settings = document.createElement("section");
+    document.body.append(settings);
+    const layer = renderHook(({ busy }) => {
+      useFocusScope({ current: settings }, { kind: "modal", allowCommandPalette: !busy, onEscape: vi.fn() });
+    }, { initialProps: { busy: false } });
+    expect(press({ metaKey: true, key: "k" }, settings)).toEqual(handled);
+    expect(press({ metaKey: true, altKey: true, code: "KeyR" }, settings)).toEqual(ignored);
+    layer.rerender({ busy: true });
+    expect(press({ metaKey: true, key: "k" }, settings)).toEqual(ignored);
+    expect(actions.togglePalette).toHaveBeenCalledOnce();
+    expect(actions.requestRuntimeCenter).not.toHaveBeenCalled();
+  });
+
   it("wraps Tab at the checked radio rather than an unchecked sibling", () => {
     const dialog = document.createElement("section");
     dialog.innerHTML = '<input type="radio" name="choice"><input type="radio" name="choice" checked><button>Close</button>';

@@ -3,7 +3,7 @@ import { MessageChannel } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActivityFocusQueue } from "../main/activity/focus-queue";
 import { botFocusChannel } from "../shared/bot-contracts";
-import { autopilotFocusChannel } from "../shared/autopilot-contracts";
+import { autopilotBrowserCommandChannel, autopilotFocusChannel } from "../shared/autopilot-contracts";
 import type { TerminalChunk, TerminalExitListener } from "../shared/contracts";
 import type { CoreTransportStats } from "./message-channel-bridge";
 import { dailyChatEventChannels, dailyChatInvokeChannels, type DailyChatSnapshotPatch, type DailyChatSummaryPatch } from "../shared/daily-chat";
@@ -54,6 +54,32 @@ async function loadPreload(url: string, trusted: string, extra: string[] = []): 
 }
 
 describe("preload bridge", () => {
+  it("retains early browser commands once per request through the App subscription handoff", async () => {
+    const entry = "file:///moshi/renderer/index.html";
+    await loadPreload(entry, entry);
+    const api = bridge.exposeInMainWorld.mock.calls[0][1];
+    const receive = bridge.ipcRenderer.on.mock.calls.find(([name]) => name === autopilotBrowserCommandChannel)![1];
+    const open = { requestId: "first", runId: "run", action: "open", url: "https://example.org" };
+    const inspect = { requestId: "second", runId: "run", action: "inspect" };
+    receive({}, open);
+    receive({}, open);
+    receive({}, inspect);
+    const initial = vi.fn(), remounted = vi.fn();
+    const stop = api.onAutopilotBrowserCommand(initial);
+    expect(initial.mock.calls).toEqual([[open], [inspect]]);
+    stop();
+    const capture = { requestId: "third", runId: "run", action: "screenshot" };
+    receive({}, capture);
+    api.onAutopilotBrowserCommand(remounted);
+    expect(remounted).toHaveBeenCalledExactlyOnceWith(capture);
+  });
+
+  it.each(["#voice-companion", "#surface-popout=code"])("does not queue broadcasts for %s", async (hash) => {
+    const entry = "file:///moshi/renderer/index.html";
+    await loadPreload(entry + hash, entry);
+    expect(bridge.ipcRenderer.on).not.toHaveBeenCalledWith(autopilotBrowserCommandChannel, expect.anything());
+  });
+
   it("projects cold workspace snapshots before crossing the isolated bridge", async () => {
     const entry = "file:///moshi/renderer/index.html";
     await loadPreload(entry, entry);

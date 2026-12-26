@@ -37,3 +37,25 @@ it("shares one import across pointer intent, keyboard focus and mounting", async
   expect(await screen.findByText("opened")).toBeTruthy();
   expect(load).toHaveBeenCalledOnce();
 });
+
+it("resets only a failed route and keeps healthy pages mounted when request keys change", () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const onError = vi.fn();
+  function Chat({ id }: { id: string }) {
+    if (id === "broken") throw new Error("Chat unavailable");
+    return <input aria-label="Message" />;
+  }
+  const route = (id: string) => (
+    <PageBoundary language="en" label="Chat" resetKey={id} onError={onError}>
+      <Chat id={id} />
+    </PageBoundary>
+  );
+  const view = render(route("broken"));
+  expect(screen.getByRole("alert").textContent).toContain("Chat unavailable");
+  view.rerender(route("broken"));
+  expect(onError).toHaveBeenCalledOnce();
+  view.rerender(route("healthy"));
+  const input = screen.getByRole("textbox");
+  view.rerender(route("another"));
+  expect(screen.getByRole("textbox")).toBe(input);
+});

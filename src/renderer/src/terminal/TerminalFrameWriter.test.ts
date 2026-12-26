@@ -89,7 +89,7 @@ describe("TerminalFrameWriter", () => {
 
   it("replays a sliced snapshot on its source grid and finishes it before live output or a later epoch", () => {
     const t = fixture();
-    const replay = { before: vi.fn(), after: vi.fn() };
+    const replay = { before: vi.fn(), progress: vi.fn(), after: vi.fn() };
     const snapshot = "s".repeat(50_000);
     t.send("old");
     t.writer.enqueue({ connectionId: "a", data: snapshot, ack: { chars: 123, epoch: 2 } }, replay);
@@ -99,11 +99,30 @@ describe("TerminalFrameWriter", () => {
     t.tick();
     expect(replay.before).toHaveBeenCalledOnce();
     expect(replay.after).not.toHaveBeenCalled();
+    expect(replay.progress).not.toHaveBeenCalled();
     while (t.parsed.length) { t.parsed.shift()!(); t.tick(); }
     expect(t.writes.join("")).toBe("old" + snapshot + "live");
     expect(t.writes.at(-1)).toBe("live");
     expect(replay.after.mock.calls).toEqual([[true]]);
+    expect(replay.progress).toHaveBeenCalledTimes(t.writes.length - 3); // old, final slice, live
     expect(t.ack.mock.calls).toEqual([["a", 3, 1], ["a", 123, 2], ["a", 4, 3]]);
+  });
+
+  it.each(["flush", "dispose"] as const)("returns only the remaining reset credit on %s after a partial ACK", (action) => {
+    const t = fixture();
+    const replay = { before: vi.fn(), after: vi.fn() };
+    t.writer.enqueue({ connectionId: "a", data: "s".repeat(160_000), reset: true, ack: { chars: 10_000, epoch: 4 } }, replay);
+    t.advance(2_500);
+    t.tick(6);
+    expect(t.ack).not.toHaveBeenCalled();
+    t.parsed.shift()!();
+    expect(t.ack.mock.calls).toEqual([["a", 128, 4]]);
+    t.advance(2_500);
+    t.tick(6);
+    t.writer[action]();
+    for (const done of t.parsed.splice(0)) done();
+    expect(t.ack.mock.calls).toEqual([["a", 128, 4], ["a", 128, 4], ["a", 9_744, 4]]);
+    expect(replay.after).toHaveBeenCalledExactlyOnceWith(action === "flush");
   });
 
   it("drains in order when rAF is suspended and resumes scheduling after the last background parse", () => {

@@ -1,4 +1,4 @@
-import { ipcChannels } from "../shared/contracts";
+import { ipcChannels, type TerminalAckInput, type TerminalChunk, type TerminalExitPayload } from "../shared/contracts";
 
 /**
  * Isolated-world MessageChannelMain port transfer channel from main to preload.
@@ -246,6 +246,10 @@ export function createMessageChannelBridge(
   const ipcHandlers = new Map<string, IpcHandler>();
   const earlyEventQueues = new Map<string, unknown[]>();
   const subscribedOnceChannels = new Set<string>();
+  // A large final reset can still be in xterm's frame queue when main's exit
+  // deadline fires. Keep only ACK accounting, never the snapshot or PTY buffers.
+  const resetEpochs = new Map<string, { epoch: number; remaining: number }>();
+  const pendingExits = new Map<string, { payload: TerminalExitPayload; timer: ReturnType<typeof setTimeout> }>();
 
   let started = false;
   let disposed = false;
@@ -291,7 +295,16 @@ export function createMessageChannelBridge(
       return;
     }
     if (channel === ipcChannels.terminalData) {
-      const data = (payload as { data?: unknown } | null)?.data;
+      const chunk = payload as TerminalChunk | null;
+      const data = chunk?.data;
+      if (chunk?.reset) {
+        if (chunk.ack) {
+          resetEpochs.set(chunk.connectionId, { epoch: chunk.ack.epoch, remaining: chunk.ack.chars });
+          renewExitDeadline(chunk.connectionId);
+        } else {
+          resetEpochs.delete(chunk.connectionId);
+        }
+      }
       if (typeof data === "string") {
         if (fromPort) {
           terminal.chunksViaPort++;
@@ -305,6 +318,37 @@ export function createMessageChannelBridge(
     for (const listener of channelListeners) {
       listener(payload);
     }
+  };
+
+  const releaseExit = (id: string): void => {
+    const exit = pendingExits.get(id);
+    if (!exit) return;
+    clearTimeout(exit.timer);
+    pendingExits.delete(id);
+    resetEpochs.delete(id);
+    if (!disposed) dispatch(ipcChannels.terminalExit, exit.payload);
+  };
+
+  const renewExitDeadline = (id: string): void => {
+    const exit = pendingExits.get(id);
+    if (!exit) return;
+    clearTimeout(exit.timer);
+    exit.timer = setTimeout(() => releaseExit(id), 45_000);
+  };
+
+  const receiveExit = (payload: TerminalExitPayload): void => {
+    const id = typeof payload === "string" ? payload : payload.connectionId;
+    if (pendingExits.has(id)) return;
+    const draining = resetEpochs.has(id);
+    if (!draining && !activePort) {
+      dispatch(ipcChannels.terminalExit, payload);
+      return;
+    }
+    // Older senders have no receipt for a bare reset. Give already posted
+    // port messages a dispatch turn before retiring their listener. Current
+    // senders wait for the reset epoch, even for an empty screen.
+    const timer = setTimeout(() => releaseExit(id), draining ? 45_000 : 32);
+    pendingExits.set(id, { payload, timer });
   };
 
   const deliverPortFrame = (raw: unknown): void => {
@@ -425,6 +469,7 @@ export function createMessageChannelBridge(
     const handler: IpcHandler = (_event, payload): void => {
       if (disposed) return;
       receivedViaIpc += 1;
+      if (channel === ipcChannels.terminalExit) return receiveExit(payload as TerminalExitPayload);
       dispatch(channel, payload);
     };
     ipcHandlers.set(channel, handler);
@@ -484,6 +529,22 @@ export function createMessageChannelBridge(
 
     send(channel: string, payload?: unknown): void {
       if (disposed) return;
+      if (channel === ipcChannels.terminalAck && resetEpochs.size) {
+        const ack = payload as TerminalAckInput;
+        const reset = resetEpochs.get(ack?.connectionId);
+        if (reset && reset.epoch === ack.epoch && Number.isSafeInteger(ack.chars) && ack.chars > 0) {
+          reset.remaining -= ack.chars;
+          if (reset.remaining > 0) {
+            renewExitDeadline(ack.connectionId);
+          } else {
+            resetEpochs.delete(ack.connectionId);
+            // Do not re-enter a writer synchronously from its own completion callback.
+            if (pendingExits.has(ack.connectionId)) queueMicrotask(() => {
+              if (!resetEpochs.has(ack.connectionId)) releaseExit(ack.connectionId);
+            });
+          }
+        }
+      }
       if (activePort && portAcceptsRendererMessages && sendChannels.has(channel)) {
         try {
           activePort.postMessage({ channel, payload });
@@ -533,6 +594,9 @@ export function createMessageChannelBridge(
       listeners.clear();
       earlyEventQueues.clear();
       subscribedOnceChannels.clear();
+      for (const exit of pendingExits.values()) clearTimeout(exit.timer);
+      pendingExits.clear();
+      resetEpochs.clear();
     },
   };
 }

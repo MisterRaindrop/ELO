@@ -708,7 +708,7 @@ export function SessionHub({
   // Only these views use live activity to change folder membership, ordering or menu actions.
   const settings = projects.sidebarViewSettings;
   const live = useRuntimeHosts(sourceHosts, sidebarVisible && showProjects &&
-    Boolean(menu || settings?.sortBy === "recent" || settings?.hideInactiveDays));
+    Boolean(menu || (settings?.sortBy ?? "recent") === "recent" || settings?.hideInactiveDays));
   const baseHosts = useMemo(() => sourceHosts.map((host) => ({
     ...host, sessions: host.sessions.map(withoutGuessedTurnState),
   })), [sourceHosts]);

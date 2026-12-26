@@ -50,20 +50,22 @@ describe("the window's structured chats", () => {
     expect(ipc.listening()).toBe(false);
   });
 
-  it.each(["ack", "timeout", "dispose"])("releases a pending startup feed on %s without another tab change", async (outcome) => {
+  it.each(["ack", "timeout", "dispose", "close", "reuse"])("releases a pending startup feed on %s without another tab change", async (outcome) => {
     vi.useFakeTimers();
     try {
       const ipc = bridge([[]]);
       const invoke = async () => ({ chatId: "a", version: 0, snapshot: { status: "starting", events: [] } });
       const feeds = new StructuredChatFeeds({ ...ipc.value, invoke: invoke as StructuredChatBridge["invoke"] });
       const settled = vi.fn();
-      feeds.watchStartup(summary("a"), settled);
+      feeds.watchStartup(summary("a"), settled, "source");
       feeds.keep([]);
       await vi.advanceTimersByTimeAsync(29_999);
       expect(ipc.listening()).toBe(true);
-      if (outcome === "ack") ipc.push({ chatId: "a", version: 1, head: { agent: "claude", status: "working", hasEarlier: false } });
+      if (outcome === "close") feeds.cancelStartup("a");
+      if (outcome === "reuse") feeds.cancelHandoff("source");
       if (outcome === "dispose") feeds.dispose();
       if (outcome === "timeout") await vi.advanceTimersByTimeAsync(1);
+      ipc.push({ chatId: "a", version: 1, head: { agent: "claude", status: "working", hasEarlier: false } });
       expect(settled).toHaveBeenCalledTimes(outcome === "ack" ? 1 : 0);
       expect(ipc.listening()).toBe(false);
       expect(vi.getTimerCount()).toBe(0);

@@ -84,6 +84,7 @@ type ConversationProps = CommonProps & {
   summary: DailyChatSummary;
   hosts?: readonly DailyChatPromoteHost[];
   projects?: readonly SidebarProjectDirectory[];
+  onPromote?(chatId: string): void;
   onOpenTarget?(target: DailyChatPromotedTarget): void;
 };
 
@@ -386,7 +387,7 @@ function Draft({
 
 function Conversation({
   dailyChats, summary, language, visible = true, takeFocus, appearance, revealPromptRequest, onPromptRevealed,
-  sidebarToggle, hosts = [], projects = [], onOpenTarget, onOpenSettings,
+  sidebarToggle, hosts = [], projects = [], onPromote, onOpenTarget, onOpenSettings,
 }: ConversationProps): React.JSX.Element {
   const t = copy[language];
   const {
@@ -462,7 +463,8 @@ function Conversation({
   return (
     <section className="daily-chat" hidden={!visible}>
       <Header sidebarToggle={sidebarToggle} action={visible ? (
-        <ConversationMenu language={language} pinned={summary.pinned} onPromote={() => setPromoteOpen(true)}
+        <ConversationMenu language={language} pinned={summary.pinned}
+          onPromote={() => onPromote ? onPromote(summary.id) : setPromoteOpen(true)}
           onRename={() => setRenaming(true)} onPin={() => void run(() => pin(summary.id, !summary.pinned))}
           onRemove={() => {
             if (window.confirm(t.confirmRemove(summary.title))) void run(() => remove(summary.id));

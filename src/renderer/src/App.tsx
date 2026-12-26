@@ -249,7 +249,8 @@ import { terminalSettingsChannels } from "../../shared/settings/terminal-channel
 import { appearanceChannels } from "../../shared/settings/appearance-channels";
 import { SwipeNavigator, swipeBlockedAt, swipeNavigationGestureEndMs } from "./swipe-navigation";
 import { createAutopilotClient } from "./autopilot/autopilot-client";
-import { AppOverlays } from "./app/AppOverlays";
+import { useBrowserCommands } from "./autopilot/use-browser-commands";
+import { AppOverlays, OverlayFeedback } from "./app/AppOverlays";
 import { buildPaletteCommands } from "./app/command-palette-builder";
 import { editorOwnsShortcut, useAppShortcuts } from "./app/use-app-shortcuts";
 import { useRemoteWorkbenchOps } from "./app/use-remote-workbench-ops";
@@ -614,7 +615,11 @@ const AppWorkspace = memo(function AppWorkspace({
   const structuredFeeds = useRef<StructuredChatFeeds | undefined>(undefined);
   structuredFeeds.current ??= new StructuredChatFeeds();
   useEffect(() => () => structuredFeeds.current?.dispose(), []);
+  const cancelTerminalHandoff = useCallback((sessionId: string) => {
+    structuredFeeds.current?.cancelHandoff(sessionId);
+  }, []);
   const closeChatTab = useCallback((chatId: string): void => {
+    structuredFeeds.current?.cancelStartup(chatId);
     const current = chatTabsRef.current;
     const index = current.indexOf(chatId);
     if (index === -1) return;
@@ -1012,6 +1017,7 @@ const AppWorkspace = memo(function AppWorkspace({
   }, [activityTracker, runtime, storedById]);
   const retireTerminalConnection = useCallback((sessionId: string, connectionId: string): void => {
     if (connectionIdsRef.current[sessionId] !== connectionId) return;
+    cancelTerminalHandoff(sessionId);
     terminalSubscriptionGenerations.current.delete(connectionId);
     setConnectionIds((current) => {
       const next = { ...current };
@@ -1024,7 +1030,7 @@ const AppWorkspace = memo(function AppWorkspace({
       activityTracker.remove(sessionId);
       runtime.remove(sessionId);
     }
-  }, [activityTracker, clearTerminalNotes, runtime, setConnectionIds]);
+  }, [activityTracker, cancelTerminalHandoff, clearTerminalNotes, runtime, setConnectionIds]);
   const invalidateTerminalOpen = useCallback((sessionId: string): void => {
     if (openingSessions.current.has(sessionId)) {
       connectionGenerations.current.set(sessionId, (connectionGenerations.current.get(sessionId) ?? 0) + 1);
@@ -1145,6 +1151,14 @@ const AppWorkspace = memo(function AppWorkspace({
   foundDirectoriesRef.current = foundDirectories;
   const paneDirectory = layout && focusedSession
     ? sessionDirectory(focusedSession, terminalNotes, foundDirectories) || undefined : undefined;
+  // A manual lookup belongs to this split pane until its focus or logical cwd changes.
+  const gitPaneId = layout ? focusedSession?.id : undefined;
+  const [gitOverride, setGitOverride] = useState<{ paneId: string; cwd?: string; directory: string }>();
+  const sameGitPane = gitOverride && gitOverride.paneId === gitPaneId && gitOverride.cwd === paneDirectory;
+  const paneGitDirectory = sameGitPane ? gitOverride.directory : paneDirectory;
+  useEffect(() => {
+    if (gitOverride && !sameGitPane) setGitOverride(undefined);
+  }, [gitOverride, sameGitPane]);
   const targetSessionName = surfaceTargetSession
     ? openedSessionNames.get(surfaceTargetSession.id) ?? sessionDisplayName(surfaceTargetSession, sessions)
     : surfaceTargetSessionId;
@@ -1359,34 +1373,23 @@ const AppWorkspace = memo(function AppWorkspace({
     mode,
   ]);
 
+  const activeGraph = activeWorkbench?.panes
+    .map((pane) => activeWorkbenchItem(activeWorkbench, pane.activeEntryId))
+    .find((item) => item?.kind === "git-graph");
+  const gitLookupDirectory = activeGraph?.repositoryPath
+    ?? paneGitDirectory
+    ?? activeWorkbench?.toolSidebar.gitDirectory
+    ?? activeWorkbench?.toolSidebar.explorerPath
+    ?? selectedSession?.cwd
+    ?? ".";
+  const gitVisible = mode === "terminal" && (activeWorkbench?.toolSidebar.mode === "git" || !!activeGraph);
+  // A Git response can canonicalize a symlink. Only a change of target should trigger inspection.
+  const followGitDirectory = useEffectEvent((hostId: string, directory: string) => {
+    if (gitStates[hostId]?.requestedDirectory !== directory) void inspectRemoteGit(hostId, directory);
+  });
   useEffect(() => {
-    if (mode !== "terminal" || !activeWorkbenchHostId || !activeWorkbench) return;
-    const activeGraph = activeWorkbench.panes
-      .map((pane) => activeWorkbenchItem(activeWorkbench, pane.activeEntryId))
-      .find((item) => item?.kind === "git-graph");
-    if (activeWorkbench.toolSidebar.mode !== "git" && !activeGraph) return;
-    const desiredDirectory = activeGraph?.repositoryPath
-      ?? paneDirectory
-      ?? activeWorkbench.toolSidebar.gitDirectory
-      ?? activeWorkbench.toolSidebar.explorerPath
-      ?? selectedSession?.cwd
-      ?? ".";
-    const current = gitStates[activeWorkbenchHostId];
-    if (!current || (
-      current.requestedDirectory !== desiredDirectory
-      && current.status?.directory !== desiredDirectory
-    )) {
-      void inspectRemoteGit(activeWorkbenchHostId, desiredDirectory);
-    }
-  }, [
-    activeWorkbench,
-    activeWorkbenchHostId,
-    gitStates,
-    inspectRemoteGit,
-    mode,
-    paneDirectory,
-    selectedSession?.cwd,
-  ]);
+    if (gitVisible && activeWorkbenchHostId) followGitDirectory(activeWorkbenchHostId, gitLookupDirectory);
+  }, [activeWorkbenchHostId, gitLookupDirectory, gitVisible]);
 
   useEffect(() => {
     if (mode !== "terminal" || !activeWorkbenchHostId || !activeWorkbench) return;
@@ -1449,14 +1452,29 @@ const AppWorkspace = memo(function AppWorkspace({
     listeners.add(listener);
     return () => {
       listeners.delete(listener);
-      if (!listeners.size) dataListeners.current.delete(connectionId);
+      if (listeners.size) return;
+      dataListeners.current.delete(connectionId);
+      // A remount requests its own full redraw. A delayed hot restore must
+      // never retry against (or degrade) the replacement view.
+      const sessionId = sessionIdByConnectionIdRef.current.get(connectionId);
+      const delivery = sessionId ? terminalDelivery.current.get(sessionId) : undefined;
+      if (delivery?.connectionId === connectionId && delivery.restore) {
+        window.clearTimeout(delivery.restore.timer);
+        delete delivery.restore;
+        delivery.parked = false;
+      }
     };
   }, []);
   useEffect(() => {
     return window.moshi.onTerminalData((chunk) => {
       const sessionId = sessionIdByConnectionIdRef.current.get(chunk.connectionId);
       if (sessionId && connectionIdsRef.current[sessionId] === chunk.connectionId) activityTracker.output(sessionId);
-      dataListeners.current.get(chunk.connectionId)?.forEach((listener) => listener(chunk));
+      const listeners = dataListeners.current.get(chunk.connectionId);
+      // A failed pane has no writer to return credit. Its replacement redraws from the mirror.
+      if (!listeners?.size && chunk.ack) {
+        window.moshi.send(ipcChannels.terminalAck, { connectionId: chunk.connectionId, ...chunk.ack });
+      }
+      listeners?.forEach((listener) => listener(chunk));
     });
   }, [activityTracker]);
 
@@ -2408,6 +2426,7 @@ const AppWorkspace = memo(function AppWorkspace({
     requestSessionDelete(chat.title, language === "zh-CN"
       ? `删除聊天「${chat.title}」？这会结束 Agent 并从 ELO 移除聊天。`
       : `Delete chat “${chat.title}”? This will stop the Agent and remove the chat from ELO.`, async () => {
+      structuredFeeds.current?.cancelStartup(chat.id);
       try { await structuredChats.remove(chat.id); }
       catch (error) { showToast(language === "zh-CN" ? "没能删除聊天" : "Could not delete the chat", error instanceof Error ? error.message : String(error)); }
     });
@@ -2718,7 +2737,6 @@ const AppWorkspace = memo(function AppWorkspace({
   // from there. Keyed by session, with the connection the parked view belonged to.
   const [parkedTerminals, setParkedTerminals] = useState<Record<string, string>>({});
   const terminalHiddenSince = useRef(new Map<string, number>());
-  const terminalsToRestore = useRef(new Set<string>());
   const terminalAreaVisible = mode === "terminal"
     && !dailyChatMode
     && !(botsEnabled && experienceMode === "bot")
@@ -2753,7 +2771,6 @@ const AppWorkspace = memo(function AppWorkspace({
         if (!frontTerminalIds.has(sessionId) && !stale) continue;
         if (next === current) next = { ...current };
         delete next[sessionId];
-        if (!stale) terminalsToRestore.current.add(sessionId);
       }
       return next;
     });
@@ -3163,6 +3180,7 @@ const AppWorkspace = memo(function AppWorkspace({
    * so the terminal here cannot tell, and a shell would run each pasted line.
    */
   const pasteIntoAgent = async (sessionId: string, text: string, reviewReceiptId?: string): Promise<void> => {
+    cancelTerminalHandoff(sessionId);
     const session = sessions.find((candidate) => candidate.id === sessionId);
     const receipt = session && reviewReceiptId ? await prepareReviewPaste(reviewReceiptId, session.hostId, sessionId, text) : undefined;
     let result = "not_agent";
@@ -3232,7 +3250,7 @@ const AppWorkspace = memo(function AppWorkspace({
   sendSurfacePromptToAgentRef.current = sendSurfacePromptToAgent;
 
   const popoutSessionDirectory = activeWorkbenchSession
-    ? sessionDirectory(activeWorkbenchSession, terminalNotes, foundDirectories)
+    ? sessionDirectory(activeWorkbenchSession, terminalNotes, foundDirectories) || undefined
     : undefined;
   const handleSurfaceSendToSession = useCallback((prompt: string, reviewReceiptId?: string): Promise<void> => {
     return sendSurfacePromptToAgentRef.current({ prompt, reviewReceiptId });
@@ -3247,7 +3265,7 @@ const AppWorkspace = memo(function AppWorkspace({
 
   const handleSurfaceRefreshGit = useCallback((): void => {
     if (!surfaceTargetHostId) return;
-    const directory = botSurfaceTarget?.cwd ?? paneDirectory ?? gitStates[surfaceTargetHostId]?.status?.directory
+    const directory = botSurfaceTarget?.cwd ?? paneGitDirectory ?? gitStates[surfaceTargetHostId]?.requestedDirectory
       ?? (activeWorkbenchSession ? (terminalNotes[activeWorkbenchSession.id]?.cwd ?? activeWorkbenchSession.cwd) : undefined)
       ?? activeWorkbench?.toolSidebar.gitDirectory
       ?? activeWorkbench?.toolSidebar.explorerPath
@@ -3262,7 +3280,7 @@ const AppWorkspace = memo(function AppWorkspace({
     activeWorkbenchSession,
     botSurfaceTarget?.cwd,
     sharedWorktreeState.overviews,
-    paneDirectory,
+    paneGitDirectory,
     gitStates,
     inspectRemoteGit,
     terminalNotes,
@@ -3332,11 +3350,16 @@ const AppWorkspace = memo(function AppWorkspace({
   // A page in the main area instead of the terminals: 对话搜索 or a plugin panel.
   const pageShown = searchPage.open || Boolean(activePluginEntry);
   const [runtimeCenterRequest, setRuntimeCenterRequest] = useState<{ request: number; toggle?: boolean }>();
-  const autopilotMounted = useActivated(autopilotMode && !pageShown);
+  const runtimeCenterSequence = useRef(0);
+  const clearRuntimeCenterRequest = useCallback(() => setRuntimeCenterRequest(undefined), []);
+  const browserCommands = useBrowserCommands(autopilotClient);
+  const autopilotMounted = useActivated((autopilotMode && !pageShown) || Boolean(browserCommands.command));
   // The global Runtime Center is hosted by Bot and can be opened from Sessions.
-  const botMounted = useActivated((botMode && !pageShown) || Boolean(runtimeCenterRequest));
-  const { botSummary, setBotSummary, autopilotSummary, setAutopilotSummary } =
-    useWorkspaceSummaries(autopilotClient, autopilotMounted, botMounted, botsEnabled, language);
+  const botMounted = useActivated((botMode && !pageShown) || (botsEnabled && Boolean(botListSlot)) || Boolean(runtimeCenterRequest));
+  const { botSummary, setBotSummary, setBotReady, autopilotSummary, setAutopilotSummary, setAutopilotReady } =
+    useWorkspaceSummaries(autopilotClient, botsEnabled, language);
+  const runtimeCenterLabel = language === "en" ? "Runtime Center" : "运行中心";
+  const promoteLabel = language === "en" ? "Move to project workspace" : "转入项目工作区";
   const autopilotBadge = autopilotSummary.unreadInbox + autopilotSummary.waitingAction;
   const workspaceHidden = botMode || autopilotMode || dailyChatMode || pageShown;
   const contextChat = !workspaceHidden && !composerShown ? activeChat : undefined;
@@ -3812,8 +3835,12 @@ const AppWorkspace = memo(function AppWorkspace({
       if (!select) return;
       openStructuredChat(chat);
       if (source.kind !== "terminal" || hadSendError || !transcriptAvailable) return;
+      cancelTerminalHandoff(source.id);
+      const sourceConnection = connectionIdsRef.current[source.id];
       const retireSourceTerminal = async (): Promise<void> => {
-        if (isSessionInSplit(source.id)) return;
+        if (!terminalOwnerMounted.current || !chatTabsRef.current.includes(chat.id)
+          || connectionIdsRef.current[source.id] !== sourceConnection || isSessionInSplit(source.id)
+          || (!activeChatIdRef.current && selectedSessionIdRef.current === source.id)) return;
         const sourceSession = sessionCatalogRef.current.find((candidate) => candidate.id === source.id);
         if (!sourceSession) {
           closeTab(source.id);
@@ -3852,7 +3879,7 @@ const AppWorkspace = memo(function AppWorkspace({
             snap.reason ?? "",
           );
         }
-      });
+      }, source.id);
     },
     viewKey: terminalAreaVisible
       ? activeChat ? `chat:${activeChat.id}` : `terminal:${focusedTerminalSessionId}`
@@ -3911,7 +3938,7 @@ const AppWorkspace = memo(function AppWorkspace({
   useEffect(() => installMenuKeys(), []);
   // 运行中心 opens from any view: ⌘K, the count in the Bot group, or ⌥⌘R (pressed again, it closes).
   const requestRuntimeCenter = useCallback((toggle?: boolean) => {
-    setRuntimeCenterRequest((current) => ({ request: (current?.request ?? 0) + 1, ...(toggle ? { toggle } : {}) }));
+    setRuntimeCenterRequest({ request: ++runtimeCenterSequence.current, toggle });
   }, []);
   const togglePalette = useCallback(() => setPaletteOpen((open) => !open), [setPaletteOpen]);
   useAppShortcuts({
@@ -4526,6 +4553,7 @@ const AppWorkspace = memo(function AppWorkspace({
               }}
               onInspectGit={(directory) => {
                 if (!activeWorkbenchHostId) return;
+                if (gitPaneId) setGitOverride({ paneId: gitPaneId, cwd: paneDirectory, directory });
                 // The folder the user asked for becomes the one Git follows at once. Otherwise the
                 // effect that keeps Git on the saved folder asks for that one again, and a saved
                 // folder that no longer opens (a removed worktree) could never be left.
@@ -4534,20 +4562,12 @@ const AppWorkspace = memo(function AppWorkspace({
                   const { gitRepositoryPath: _previousRepository, ...toolSidebar } = current.toolSidebar;
                   commitWorkbench({ ...current, toolSidebar: { ...toolSidebar, gitDirectory: directory } });
                 }
-                void inspectRemoteGit(activeWorkbenchHostId, directory);
+                // Changing the lookup target already schedules an inspection through the effect.
+                if (directory === gitLookupDirectory || activeGraph) void inspectRemoteGit(activeWorkbenchHostId, directory);
               }}
               onRefreshGit={() => {
                 if (!activeWorkbenchHostId) return;
-                const activeGraph = activeWorkbench?.panes
-                  .map((pane) => activeWorkbenchItem(activeWorkbench, pane.activeEntryId))
-                  .find((item) => item?.kind === "git-graph");
-                const directory = activeGraph?.repositoryPath
-                  ?? paneDirectory
-                  ?? gitStates[activeWorkbenchHostId]?.status?.directory
-                  ?? activeWorkbench?.toolSidebar.gitDirectory
-                  ?? activeWorkbench?.toolSidebar.explorerPath
-                  ?? selectedSession?.cwd
-                  ?? ".";
+                const directory = gitLookupDirectory;
                 const status = gitStates[activeWorkbenchHostId]?.status;
                 const sameCheckout = workspaceCheckout(directory, sharedWorktreeState.overviews[activeWorkbenchHostId], status).matches;
                 void inspectRemoteGit(activeWorkbenchHostId, directory, 0, sameCheckout ? status?.historyRef : undefined);
@@ -4556,12 +4576,13 @@ const AppWorkspace = memo(function AppWorkspace({
                 if (!activeWorkbenchHostId) return;
                 const status = gitStates[activeWorkbenchHostId]?.status;
                 if (!status?.repositoryPath || !status.hasMoreCommits) return;
-                void inspectRemoteGit(activeWorkbenchHostId, status.repositoryPath, status.commits.length, status.historyRef);
+                void inspectRemoteGit(activeWorkbenchHostId, gitLookupDirectory, status.commits.length, status.historyRef);
               }}
               onSelectGitBranch={(ref) => {
                 if (!activeWorkbenchHostId) return;
-                const directory = gitStates[activeWorkbenchHostId]?.status?.repositoryPath;
-                if (directory) void inspectRemoteGit(activeWorkbenchHostId, directory, 0, ref);
+                if (gitStates[activeWorkbenchHostId]?.status?.repositoryPath) {
+                  void inspectRemoteGit(activeWorkbenchHostId, gitLookupDirectory, 0, ref);
+                }
               }}
               onOpenGitChange={(change) => {
                 if (activeWorkbenchHostId) openGitChange(activeWorkbenchHostId, change);
@@ -4611,7 +4632,7 @@ const AppWorkspace = memo(function AppWorkspace({
                     discardGoneSession={discardGoneSession}
                     takeoverGuard={takeoverGuard}
                     parkedTerminals={parkedTerminals}
-                    terminalsToRestore={terminalsToRestore}
+                    onTerminalInput={cancelTerminalHandoff}
                     terminalSubscriptionGenerations={terminalSubscriptionGenerations}
                     terminalPasteCapabilities={terminalPasteCapabilities}
                     terminalContextReaders={terminalContextReaders}
@@ -4752,7 +4773,8 @@ const AppWorkspace = memo(function AppWorkspace({
 
       {dailyChatRoute ? (
         <div className="daily-chat-workspace" hidden={!dailyChatVisible}>
-          <PageBoundary language={language} label="Chat" visible={dailyChatVisible}>
+          <PageBoundary language={language} label="Chat" visible={dailyChatVisible}
+            resetKey={activeDailyChatId ? `chat:${activeDailyChatId}` : `draft:${dailyChatRoute.draftId}`}>
             {activeDailyChat ? (
               <LazyDailyChatWorkspace
                 dailyChats={dailyChats}
@@ -4764,8 +4786,7 @@ const AppWorkspace = memo(function AppWorkspace({
                 appearance={chatAppearance}
                 revealPromptRequest={dailyChatPromptTarget?.chatId === activeDailyChat.id ? dailyChatPromptTarget.request : undefined}
                 onPromptRevealed={(request) => setDailyChatPromptTarget((current) => current?.request === request ? undefined : current)}
-                hosts={dailyChatPromoteHosts}
-                projects={sidebarProjects.directories}
+                onPromote={setDailyChatPromoteId}
                 onOpenSettings={openSettings}
                 onOpenTarget={(target) => void openDailyChatPromotedTarget(activeDailyChat.id, target)}
               />
@@ -4788,7 +4809,11 @@ const AppWorkspace = memo(function AppWorkspace({
                 </header>
               </div>
             ) : null}
-            {dailyChatVisible && activeDailyChatId && dailyChatPromoteId === activeDailyChatId ? (
+          </PageBoundary>
+          {dailyChatVisible && activeDailyChatId && dailyChatPromoteId === activeDailyChatId ? (
+            <PageBoundary language={language} label={promoteLabel} resetKey={activeDailyChatId}
+              frame={(content) => <OverlayFeedback language={language} label={promoteLabel}
+                onClose={() => setDailyChatPromoteId(undefined)}>{content}</OverlayFeedback>}>
               <LazyPromoteDailyChatDialog
                 chatId={activeDailyChatId}
                 language={language}
@@ -4799,8 +4824,8 @@ const AppWorkspace = memo(function AppWorkspace({
                 onPromoted={(target) => void openDailyChatPromotedTarget(activeDailyChatId, target)}
                 onClose={() => setDailyChatPromoteId(undefined)}
               />
-            ) : null}
-          </PageBoundary>
+            </PageBoundary>
+          ) : null}
         </div>
       ) : null}
 
@@ -4810,7 +4835,8 @@ const AppWorkspace = memo(function AppWorkspace({
           <span className="page-title plugin-workspace__title">{activePluginEntry?.title}</span>
         </header>
         {activePluginEntry ? (
-          <PageBoundary language={language} label={activePluginEntry.title}>
+          <PageBoundary language={language} label={activePluginEntry.title}
+            resetKey={`${activePluginEntry.pluginKey}/${activePluginEntry.panelId}`}>
           <LazyPluginPanelView
             key={`${activePluginEntry.pluginKey}/${activePluginEntry.panelId}`}
             language={language}
@@ -4899,6 +4925,7 @@ const AppWorkspace = memo(function AppWorkspace({
 
       {autopilotMounted && (
         <PageBoundary language={language} label="Autopilot" visible={autopilotMode && !pageShown}
+          resetKey={browserCommands.command?.requestId} onError={browserCommands.fail}
           frame={(content) => <WorkspacePageFrame label="Autopilot" sidebarToggle={alternateHeaderControls}>{content}</WorkspacePageFrame>}>
           <section
             className="workspace"
@@ -4917,6 +4944,8 @@ const AppWorkspace = memo(function AppWorkspace({
                 onCreateTaskHandled={clearAutopilotCreateRequest}
                 onRunsChange={updateAutopilotRuns}
                 onSummaryChange={setAutopilotSummary}
+                onSummaryReady={setAutopilotReady}
+                browserCommands={browserCommands}
                 onOpenTerminalPath={openAutopilotTerminal}
                 client={autopilotClient}
               />
@@ -4926,8 +4955,11 @@ const AppWorkspace = memo(function AppWorkspace({
       )}
 
       {botMounted && (
-        <PageBoundary language={language} label="Bot" visible={botMode && !pageShown}
-          frame={(content) => <WorkspacePageFrame label="Bot" sidebarToggle={alternateHeaderControls}>{content}</WorkspacePageFrame>}>
+        <PageBoundary language={language} label={runtimeCenterRequest ? runtimeCenterLabel : "Bot"}
+          visible={(botMode && !pageShown) || Boolean(runtimeCenterRequest)} resetKey={runtimeCenterRequest?.request}
+          frame={(content) => botMode && !pageShown
+            ? <WorkspacePageFrame label="Bot" sidebarToggle={alternateHeaderControls}>{content}</WorkspacePageFrame>
+            : <OverlayFeedback language={language} label={runtimeCenterLabel} onClose={clearRuntimeCenterRequest}>{content}</OverlayFeedback>}>
           <LazyTaskBotWorkspace
             hosts={snapshot.hosts}
             focusRequest={botFocus}
@@ -4937,8 +4969,10 @@ const AppWorkspace = memo(function AppWorkspace({
             sidebarToggle={botMode && !pageShown ? alternateHeaderControls : undefined}
             onActivate={activateBots}
             onSummaryChange={setBotSummary}
+            onSummaryReady={setBotReady}
             onConversationChange={changeBotConversation}
             runtimeCenterRequest={runtimeCenterRequest}
+            onRuntimeCenterHandled={clearRuntimeCenterRequest}
             language={language}
             onOpenDiff={openBotDiff}
             onOpenFile={openBotFile}

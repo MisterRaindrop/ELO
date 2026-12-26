@@ -33,11 +33,11 @@ describe("SwipeNavigator", () => {
     for (const [i, dx] of [-80, -75, 400].entries()) {
       expect(swipe.wheel(dx, 0, 16 * (i + 1), free)).toEqual({ kind: "none" });
     }
-    expect(asked).toEqual(["back"]);
+    expect(asked).toEqual(["back", "forward"]);
     expect(swipe.wheel(-160, 0, 400, free)).toEqual({ kind: "navigate", direction: "back" });
   });
 
-  it("checks the original scroller again if the gesture reverses at the edge", () => {
+  it("uses the original scroller's other direction if the gesture reverses at the edge", () => {
     const swipe = new SwipeNavigator();
     expect(swipe.wheel(-40, 0, 0, (direction) => direction === "forward").kind).toBe("progress");
     expect(swipe.wheel(200, 0, 16, free).kind).toBe("none");
@@ -57,7 +57,7 @@ describe("SwipeNavigator", () => {
     for (let index = 0; index < 30; index += 1) {
       expect(swipe.wheel(-20, 0, (now += 16), (direction) => { asked.push(direction); return true; })).toEqual({ kind: "none" });
     }
-    expect(asked).toEqual(["back"]);
+    expect(asked).toEqual(["back", "forward"]);
   });
 
   it("does not navigate a swipe that stops short, and says when it ended", () => {
@@ -82,6 +82,20 @@ describe("swipeBlockedAt", () => {
     document.body.append(element);
     return element;
   };
+
+  it.each([
+    { start: 4, end: 0, delta: -6, direction: "back" },
+    { start: 296, end: 300, delta: 6, direction: "forward" },
+  ])("keeps native scrolling when a small first delta reaches the $direction edge", ({ start, end, delta, direction }) => {
+    const swipe = new SwipeNavigator();
+    const element = scroller(start);
+    expect(swipe.wheel(delta, 0, 0, (dir) => swipeBlockedAt(element, dir))).toEqual({ kind: "none" });
+    element.scrollLeft = end;
+    const remaining = Math.sign(delta) * 145;
+    expect(swipe.wheel(remaining, 0, 16, free)).toEqual({ kind: "none" });
+    expect(swipe.wheel(delta + remaining, 0, 400, (dir) => swipeBlockedAt(element, dir)))
+      .toEqual({ kind: "navigate", direction });
+  });
 
   it("blocks where a scroller can still move that way, and only that way", () => {
     const atStart = scroller(0);

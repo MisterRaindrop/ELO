@@ -70,7 +70,7 @@ interface OverlayProps {
   fullScreen?: boolean;
 }
 
-function OverlayFeedback({ language, label, onClose, children, fullScreen }: OverlayProps) {
+export function OverlayFeedback({ language, label, onClose, children, fullScreen }: OverlayProps) {
   const root = useRef<HTMLElement>(null);
   useFocusScope(root, { kind: "modal", onEscape: onClose });
   return (

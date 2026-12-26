@@ -153,6 +153,7 @@ export class StructuredChatFeeds {
   private readonly feeds = new Map<string, StructuredChatFeed>();
   private mounted = new Set<string>();
   private readonly pendingStarts = new Map<string, () => void>();
+  private readonly handoffs = new Map<string, () => void>();
 
   constructor(private readonly bridge?: StructuredChatBridge) {}
 
@@ -169,20 +170,32 @@ export class StructuredChatFeeds {
     return this.feeds.get(chatId)?.getSyncedQueue() ?? readStructuredChatQueue(chatId, this.bridge);
   }
 
-  /** A deferred handoff must outlive tab eviction, but only until it settles or times out. */
-  watchStartup(chat: StructuredChatSummary, settled: (snapshot: ChatSnapshot) => void): void {
+  cancelStartup(chatId: string): void {
+    this.pendingStarts.get(chatId)?.();
+  }
+
+  cancelHandoff(sessionId: string): void {
+    this.handoffs.get(sessionId)?.();
+  }
+
+  /** Eviction leaves a handoff alive. Closing its tab or reusing its source revokes it. */
+  watchStartup(chat: StructuredChatSummary, settled: (snapshot: ChatSnapshot) => void, sourceId?: string): void {
     const { id } = chat;
-    this.pendingStarts.get(id)?.();
+    this.cancelStartup(id);
+    if (sourceId) this.cancelHandoff(sourceId);
     const feed = this.feed(chat);
     let unsubscribe: (() => void) | undefined;
     const cancel = (): void => {
+      if (this.pendingStarts.get(id) !== cancel) return;
       clearTimeout(timer);
-      unsubscribe?.();
       this.pendingStarts.delete(id);
+      if (sourceId) this.handoffs.delete(sourceId);
+      unsubscribe?.();
       this.releaseIfUnused(id);
     };
     const timer = setTimeout(cancel, 30_000);
     this.pendingStarts.set(id, cancel);
+    if (sourceId) this.handoffs.set(sourceId, cancel);
     unsubscribe = feed.subscribe((snapshot) => {
       if (snapshot.status === "starting" || this.pendingStarts.get(id) !== cancel) return;
       cancel();

@@ -27,6 +27,7 @@ export function hasTerminalGap(chunk: DeliveryChunk): boolean {
 
 interface Attempt {
   after?: number;
+  snapshot?: DeliveryChunk;
   timer?: number;
 }
 
@@ -47,11 +48,11 @@ export class TerminalRecovery {
   private failures = 0;
 
   constructor(
-    private readonly connectionId: string,
+    private readonly source: string | (() => Promise<void>),
     private readonly generation: number | undefined,
     private readonly onStatus: (status: TerminalDeliveryStatus) => void,
   ) {
-    viewers.set(connectionId, this);
+    if (typeof source === "string") viewers.set(source, this);
   }
 
   get redrawPending(): boolean {
@@ -69,6 +70,12 @@ export class TerminalRecovery {
     this.receivedSeq = outputSeq;
     if (chunk.ack) this.epoch = chunk.ack.epoch;
     if (gap || skipped) this.missing(order, gap);
+    else if (reset && this.pending?.after !== undefined && order > this.pending.after && !this.pending.snapshot) {
+      // The packet can arrive before the restore IPC resolves. From now on only
+      // progress parsing this snapshot extends its deadline.
+      this.pending.snapshot = chunk;
+      this.watchProgress(this.pending);
+    }
 
     return (parsed) => {
       if (this.disposed) return;
@@ -87,13 +94,17 @@ export class TerminalRecovery {
     };
   }
 
+  parsedSlice(chunk: DeliveryChunk): void {
+    if (this.pending?.snapshot === chunk) this.watchProgress(this.pending);
+  }
+
   setActive(active: boolean): void {
     this.active = active;
     if (!active) this.cancel();
     else if (this.needsResync && this.status !== "degraded") this.request(true);
   }
 
-  /** A remounted view is already parked. A live or failed view needs a new cut. */
+  /** Request a fresh cut unless the owner already parked the subscription. */
   restore(park: boolean): void {
     this.needsResync = true;
     this.request(park);
@@ -109,7 +120,7 @@ export class TerminalRecovery {
   dispose(): void {
     this.disposed = true;
     this.cancel();
-    if (viewers.get(this.connectionId) === this) viewers.delete(this.connectionId);
+    if (typeof this.source === "string" && viewers.get(this.source) === this) viewers.delete(this.source);
   }
 
   private setStatus(status: TerminalDeliveryStatus): void {
@@ -134,24 +145,33 @@ export class TerminalRecovery {
     const attempt: Attempt = {};
     this.pending = attempt;
     this.setStatus("restoring");
-    const subscription = { connectionId: this.connectionId, ...(this.generation === undefined ? {} : { generation: this.generation }) };
     const run = async (): Promise<void> => {
-      // Main only redraws parked subscriptions. Recheck ownership after every
-      // await so a view hidden, disconnected or replaced stays parked.
-      if (park) await window.moshi.invoke(ipcChannels.terminalPark, subscription);
-      if (this.pending !== attempt) return;
-      attempt.after = this.order;
-      const restored = await window.moshi.invoke(ipcChannels.terminalRestore, { ...subscription, redraw: true });
-      if (this.pending !== attempt) return;
-      if (!restored) return this.failed(attempt);
-      // A true IPC reply only means the snapshot was sent. Wait for its
-      // reset packet to finish parsing, with a bound for a missing replay.
-      window.clearTimeout(attempt.timer);
-      attempt.timer = window.setTimeout(() => this.failed(attempt), 10_000);
+      if (typeof this.source === "function") {
+        // Floating terminals receive a fresh daemon snapshot on reattachment.
+        attempt.after = this.order;
+        await this.source();
+      } else {
+        const subscription = { connectionId: this.source, ...(this.generation === undefined ? {} : { generation: this.generation }) };
+        // Main only redraws parked subscriptions. Recheck ownership after every
+        // await so a view hidden, disconnected or replaced stays parked.
+        if (park) await window.moshi.invoke(ipcChannels.terminalPark, subscription);
+        if (this.pending !== attempt) return;
+        attempt.after = this.order;
+        const restored = await window.moshi.invoke(ipcChannels.terminalRestore, { ...subscription, redraw: true });
+        if (this.pending !== attempt) return;
+        if (!restored) return this.failed(attempt);
+      }
+      // A successful reply only means the snapshot was sent.
+      if (this.pending === attempt && !attempt.snapshot) this.watchProgress(attempt);
     };
     // Allow for three ten-second capture attempts and draining an old epoch.
     attempt.timer = window.setTimeout(() => this.failed(attempt), 45_000);
     void run().catch(() => this.failed(attempt));
+  }
+
+  private watchProgress(attempt: Attempt): void {
+    window.clearTimeout(attempt.timer);
+    attempt.timer = window.setTimeout(() => this.failed(attempt), 10_000);
   }
 
   private failed(attempt: Attempt): void {

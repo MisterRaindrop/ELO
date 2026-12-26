@@ -151,18 +151,18 @@ export function useRemoteWorkbenchOps({
           : status;
         return {
           ...current,
-          [hostId]: { requestedDirectory: status.directory, status: nextStatus, loading: false },
+          [hostId]: { requestedDirectory: directory, status: nextStatus, loading: false },
         };
       });
       const currentWorkbench = workbenchesRef.current[hostId];
       // Like the Explorer: only a new folder is saved, not every refresh, history page or branch switch.
-      if (currentWorkbench && (currentWorkbench.toolSidebar.gitDirectory !== status.directory
+      if (currentWorkbench && (currentWorkbench.toolSidebar.gitDirectory !== directory
         || currentWorkbench.toolSidebar.gitRepositoryPath !== status.repositoryPath)) {
         commitWorkbench({
           ...currentWorkbench,
           toolSidebar: {
             ...currentWorkbench.toolSidebar,
-            gitDirectory: status.directory,
+            gitDirectory: directory,
             gitRepositoryPath: status.repositoryPath,
           },
         });

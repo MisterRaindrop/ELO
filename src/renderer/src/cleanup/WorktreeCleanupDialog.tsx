@@ -28,7 +28,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import {
   isWorktreeCleanupBulkSelectable,
@@ -59,6 +59,7 @@ import {
   type SortKey,
 } from "./worktree-cleanup-model";
 import { localeTag } from "../locale";
+import { useFocusScope } from "../focus-scope";
 import "./worktree-cleanup.css";
 
 type Invoke = <T>(channel: string, payload?: unknown) => Promise<T>;
@@ -73,6 +74,7 @@ export interface WorktreeCleanupDialogProps {
   /** Optional header action in inline mode to open the full modal dialog. */
   onExpandDialog?(): void;
   expandDialogLabel?: string;
+  expandButtonRef?: RefObject<HTMLButtonElement | null>;
   /** Called after ignoring or restoring a worktree so the settings page can refresh its ignored list. */
   onIgnoredChange?(): void;
   /** Notifies the host container when a destructive deletion batch starts or finishes. */
@@ -324,7 +326,7 @@ interface Notice {
   text: string;
 }
 
-export function WorktreeCleanupDialog({ language, onClose, inline = false, onExpandDialog, expandDialogLabel, onIgnoredChange, onBusyChange, restoredEntry, scope, sessionCwds, directories, onOpenDirectory, onRemoved, invoke = bridgeInvoke }: WorktreeCleanupDialogProps): React.JSX.Element {
+export function WorktreeCleanupDialog({ language, onClose, inline = false, onExpandDialog, expandDialogLabel, expandButtonRef, onIgnoredChange, onBusyChange, restoredEntry, scope, sessionCwds, directories, onOpenDirectory, onRemoved, invoke = bridgeInvoke }: WorktreeCleanupDialogProps): React.JSX.Element {
   const t = copy[language];
   const [hosts, setHosts] = useState<WorktreeCleanupHost[]>();
   const [scans, setScans] = useState<Record<string, WorktreeCleanupHostScan>>({});
@@ -419,7 +421,7 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
   useEffect(() => {
     const changed = prevView.current !== view;
     prevView.current = view;
-    if (!inline || changed) dialog.current?.focus();
+    if (inline && changed) dialog.current?.focus();
   }, [inline, view]);
 
   useEffect(() => {
@@ -651,32 +653,16 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
   const close = (): void => {
     if (!busy) onClose?.();
   };
-  const onKeyDown = (event: React.KeyboardEvent): void => {
-    if (inline) {
-      if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-      if (view === "confirm") {
-        event.preventDefault();
-        event.stopPropagation();
-        setView("list");
-      } else if (view === "stop") {
-        event.preventDefault();
-        event.stopPropagation();
-        setView("confirm");
-      } else if (busy) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-      return;
-    }
-    // A modal: the app's shortcuts behind it (⌘K, ⌘F in 设置) do not act while it is open.
-    if (event.metaKey || event.ctrlKey) event.stopPropagation();
-    if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (view === "confirm") setView("list");
-    else if (view === "stop") setView("confirm");
-    else close();
-  };
+  useFocusScope(dialog, {
+    kind: "modal",
+    enabled: !inline,
+    focusKey: view,
+    onEscape: () => {
+      if (view === "confirm") setView("list");
+      else if (view === "stop") setView("confirm");
+      else close();
+    },
+  });
 
   const totalHosts = hosts?.length ?? 0;
   const scanning = scanningNow;
@@ -706,7 +692,11 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
       tabIndex={-1}
       {...(inline ? { "aria-label": t.title } : { role: "dialog", "aria-modal": true, "aria-labelledby": "wtc-title" })}
       ref={dialog}
-      onKeyDown={onKeyDown}
+      data-block-command-palette={(inline && view !== "list") || undefined}
+      onKeyDown={(event) => {
+        // Keep page-local shortcuts (e.g. Settings search) behind the modal.
+        if (!inline && (event.metaKey || event.ctrlKey)) event.stopPropagation();
+      }}
     >
       {view === "list" ? (
         <>
@@ -718,7 +708,7 @@ export function WorktreeCleanupDialog({ language, onClose, inline = false, onExp
             <div className="wtc-header__actions">
               <button type="button" onClick={() => void scanAll({ force: true })} disabled={scanning}>{t.refresh}</button>
               {inline && onExpandDialog && expandDialogLabel ? (
-                <button type="button" onClick={onExpandDialog}>{expandDialogLabel}</button>
+                <button ref={expandButtonRef} type="button" onClick={onExpandDialog}>{expandDialogLabel}</button>
               ) : null}
               {!inline ? <button type="button" className="wtc-icon" aria-label={t.close} title={t.close} onClick={close}><Glyph name="close" /></button> : null}
             </div>

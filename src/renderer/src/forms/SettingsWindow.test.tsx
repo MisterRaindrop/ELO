@@ -7,6 +7,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SettingsWindow, type SettingsWindowProps } from "./SettingsWindow";
 import { defaultDisplaySettings } from "../display-settings";
+import { allowsAppShortcut } from "../focus-scope";
 import { VOICE_ASSISTANT_PLUGIN_KEY } from "../plugins/PluginsSettingsPage";
 import { mobileSettingsChannels, type MobileSettingsStatus } from "../../../shared/mobile-settings";
 import { searchSettings, settingsPageIds } from "./settings-catalog";
@@ -710,6 +711,7 @@ describe("SettingsWindow", () => {
       />,
     );
     await screen.findByRole("alertdialog", { name: "modal-confirm" });
+    expect(allowsAppShortcut("togglePalette")).toBe(false);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
 
@@ -724,6 +726,7 @@ describe("SettingsWindow", () => {
     );
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();
+    expect(allowsAppShortcut("togglePalette")).toBe(true);
   });
 
   it("keeps Tab inside the page", async () => {
@@ -754,11 +757,13 @@ describe("SettingsWindow", () => {
     const menu = screen.getByRole("menu");
     const firstItem = within(menu).getAllByRole("menuitem")[0]!;
     firstItem.focus();
+    expect(allowsAppShortcut("togglePalette")).toBe(false);
 
     fireEvent.keyDown(firstItem, { key: "Escape" });
     expect(screen.queryByRole("menu")).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
     expect(moreButton).toHaveFocus();
+    expect(allowsAppShortcut("togglePalette")).toBe(true);
 
     // Tab also closes the overflow menu.
     fireEvent.click(moreButton);
@@ -883,9 +888,11 @@ describe("SettingsWindow", () => {
     // Start recording and press Escape: cancels recording without closing SettingsWindow.
     fireEvent.click(within(goToLineRow).getByRole("button", { name: "修改" }));
     expect(within(goToLineRow).getByRole("button", { name: /录制中/ })).toBeInTheDocument();
+    expect(allowsAppShortcut("togglePalette")).toBe(false);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
     expect(within(goToLineRow).getByRole("button", { name: "修改" })).toBeInTheDocument();
+    expect(allowsAppShortcut("togglePalette")).toBe(true);
 
     // Record Meta+P (same as Quick Open) to trigger conflict warning.
     fireEvent.click(within(goToLineRow).getByRole("button", { name: "修改" }));

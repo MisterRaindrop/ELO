@@ -65,6 +65,57 @@ function createFakePort() {
 }
 
 describe("createMessageChannelBridge", () => {
+  it("dispatches a final bare reset before an overtaking IPC exit without inventing ACK credit", async () => {
+    vi.useFakeTimers();
+    const fake = createFakeIpc();
+    const bridge = createMessageChannelBridge(fake.ipc);
+    const port = createFakePort();
+    try {
+      bridge.attachPort(port);
+      const events: unknown[] = [];
+      const stop = bridge.subscribe(ipcChannels.terminalData, value => events.push(value));
+      bridge.subscribe(ipcChannels.terminalExit, value => { stop(); events.push(value); });
+      const reset = { connectionId: "pty", data: "final", reset: true };
+      fake.emit(ipcChannels.terminalExit, "pty");
+      await vi.advanceTimersByTimeAsync(1);
+      port.emit("message", { data: { channel: ipcChannels.terminalData, payload: reset } });
+      await vi.runAllTimersAsync();
+      expect(events).toEqual([reset, "pty"]);
+      expect(fake.send).not.toHaveBeenCalled();
+    } finally { bridge.dispose(); vi.useRealTimers(); }
+  });
+
+  it.each([true, false])("holds an IPC exit through the newest reset's parse acknowledgment (exit first: %s)", async (exitFirst) => {
+    vi.useFakeTimers();
+    const fake = createFakeIpc();
+    const bridge = createMessageChannelBridge(fake.ipc);
+    const port = createFakePort();
+    try {
+      bridge.attachPort(port);
+      const exit = { connectionId: "pty", reason: "process-exit", outputGap: "ack-timeout" };
+      const seen = vi.fn();
+      bridge.subscribe(ipcChannels.terminalData, () => {});
+      bridge.subscribe(ipcChannels.terminalExit, seen);
+      if (exitFirst) fake.emit(ipcChannels.terminalExit, exit);
+      for (const epoch of [7, 8]) {
+        const data = exitFirst ? "x".repeat(100) : "";
+        const payload = { connectionId: "pty", reset: true, data, ack: { epoch, chars: data.length || 1 } };
+        port.emit("message", { data: { channel: ipcChannels.terminalData, payload } });
+      }
+      if (!exitFirst) fake.emit(ipcChannels.terminalExit, exit);
+      fake.emit(ipcChannels.terminalExit, "other");
+      const ack = (epoch: number, chars: number) => bridge.send(ipcChannels.terminalAck, { connectionId: "pty", epoch, chars });
+      ack(7, exitFirst ? 100 : 1);
+      if (exitFirst) ack(8, 30);
+      await vi.advanceTimersByTimeAsync(12_380);
+      expect(seen).toHaveBeenCalledExactlyOnceWith("other");
+      ack(8, exitFirst ? 70 : 1);
+      await vi.runAllTimersAsync();
+      expect(seen.mock.calls).toEqual([["other"], [exit]]);
+      expect(fake.send).toHaveBeenCalledTimes(exitFirst ? 3 : 2);
+    } finally { bridge.dispose(); vi.useRealTimers(); }
+  });
+
   it("falls back to ipcRenderer before any MessagePort is attached and cleans up unused IPC listeners", () => {
     const fake = createFakeIpc();
     const bridge = createMessageChannelBridge(fake.ipc);

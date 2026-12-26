@@ -34,39 +34,35 @@ function shiftBetween(previous: readonly string[], current: readonly string[], e
   if (rowsByText.size === 0) return undefined;
 
   const votes = new Map<number, number>();
-  const frequent = new Map<string, number>();
-  const vote = (shift: number): void => {
-    votes.set(shift, (votes.get(shift) ?? 0) + 1);
-  };
+  let repeatedRows = 0;
   for (let newRow = 0; newRow < current.length; newRow += 1) {
     const text = current[newRow];
     if (!text) continue;
     const oldRows = rowsByText.get(text);
     if (!oldRows) continue;
-    // Repeated separators contribute very little evidence. On ordinary redraws use nearby
-    // matches, then verify whole candidate pages (including shifts suggested by unique rows).
-    // Paging and cross-screen selection retain exhaustive matching.
+    // Avoid quadratic voting for separators. Each such row can add at most
+    // one match per shift, including distant shifts with no unique anchors.
     if (!exact && oldRows.length > 8) {
-      let index = frequent.get(text) ?? 0;
-      while (index < oldRows.length && oldRows[index] < newRow) index++;
-      frequent.set(text, index);
-      for (let i = Math.max(0, index - 2); i < Math.min(oldRows.length, index + 3); i++) vote(oldRows[i] - newRow);
+      repeatedRows++;
     } else {
-      for (const oldRow of oldRows) vote(oldRow - newRow);
+      for (const oldRow of oldRows) {
+        const shift = oldRow - newRow;
+        votes.set(shift, (votes.get(shift) ?? 0) + 1);
+      }
     }
   }
 
   let best: { shift: number; matches: number; compared: number } | undefined;
-  const candidates = frequent.size && votes.size > 16
-    ? [...votes].sort((a, b) => b[1] - a[1] || Math.abs(a[0]) - Math.abs(b[0])).slice(0, 16)
-    : votes;
-  for (const [shift, hitCount] of candidates) {
-    if (hitCount < 2 && !frequent.size) continue;
+  let ambiguous = false;
+  const consider = (shift: number, possibleHits: number): void => {
+    const target = best?.matches ?? 2;
+    if (possibleHits < target) return;
     let matches = 0;
     let compared = 0;
     let characters = 0;
     const startOld = Math.max(0, shift);
     const endOld = Math.min(previous.length, current.length + shift);
+    if (endOld - startOld < target) return;
     for (let oldRow = startOld; oldRow < endOld; oldRow += 1) {
       const oldText = previous[oldRow];
       const newText = current[oldRow - shift];
@@ -77,14 +73,24 @@ function shiftBetween(previous: readonly string[], current: readonly string[], e
         characters += oldText.length;
       }
     }
-    if (matches < 2 || characters < 12 || matches / compared < 0.6) continue;
-    if (!best || matches > best.matches ||
-      (matches === best.matches && compared > best.compared) ||
-      (matches === best.matches && compared === best.compared && Math.abs(shift) < Math.abs(best.shift))) {
+    if (matches < 2 || characters < 12 || matches / compared < 0.6) return;
+    if (!best || matches > best.matches || (matches === best.matches && compared > best.compared)) {
       best = { shift, matches, compared };
+      ambiguous = false;
+    } else if (matches === best.matches && compared === best.compared) {
+      ambiguous = true;
+    }
+  };
+  // Try the stationary frame and distinctive lines first. Only scan other
+  // offsets if repeated rows alone can tie or beat the best verified match.
+  if (repeatedRows && !votes.has(0)) votes.set(0, 0);
+  for (const [shift, hits] of votes) consider(shift, hits + repeatedRows);
+  if (repeatedRows >= (best?.matches ?? 2)) {
+    for (let shift = 2 - current.length; shift <= previous.length - 2; shift++) {
+      if (!votes.has(shift)) consider(shift, repeatedRows);
     }
   }
-  return best?.shift;
+  return ambiguous ? undefined : best?.shift;
 }
 
 function existingPageStart(lines: readonly string[], page: readonly string[]): number | undefined {

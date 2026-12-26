@@ -3,6 +3,9 @@ import { frameMs, minSlice, terminalFrameScheduler, type TerminalPanePriority } 
 
 const idleEchoChars = 512;
 const maxSlice = 128 * 1024;
+// Main treats ten seconds without credit as a stalled renderer. Short replays
+// still return a single ACK, long ones periodically report their parsed prefix.
+const replayAckIntervalMs = 2_000;
 // Floating terminals have no upstream ACK window. Hand sustained overflow to xterm's own
 // bounded write buffer before queued packet objects or strings can exhaust the renderer heap.
 const maxUncreditedPackets = 4_096;
@@ -10,12 +13,14 @@ const maxUncreditedChars = 4 * 1024 * 1024;
 
 interface Replay {
   before(): void;
+  progress?(): void;
   after(parsed: boolean): void;
 }
 
 interface Packet {
   chunk: TerminalChunk;
   replay?: Replay;
+  credit?: { returned: number; lastAt: number };
   onResult?: (parsed: boolean) => void;
   failed?: boolean;
 }
@@ -54,7 +59,8 @@ export class TerminalFrameWriter {
   ) {}
 
   enqueue(chunk: TerminalChunk, replay?: Replay, onResult?: (parsed: boolean) => void): void {
-    this.queue.push({ chunk, replay, onResult });
+    const credit = replay && chunk.ack ? { returned: 0, lastAt: performance.now() } : undefined;
+    this.queue.push({ chunk, replay, onResult, credit });
     this.queuedChars += chunk.data.length;
     const overflow = !chunk.ack && !replay && (this.queue.length - this.head > maxUncreditedPackets || this.queuedChars > maxUncreditedChars);
     if (document.visibilityState === "hidden" || overflow) {
@@ -107,7 +113,7 @@ export class TerminalFrameWriter {
       this.offset += count;
       if (this.offset < chunk.data.length) break;
       this.offset = 0;
-      chars += chunk.ack?.chars ?? 0;
+      chars += (chunk.ack?.chars ?? 0) - (packet.credit?.returned ?? 0);
       end = packet.replay;
       this.head++;
       if (end || length === limit) break;
@@ -116,6 +122,15 @@ export class TerminalFrameWriter {
     }
     const complete = this.head;
     const partial = this.offset > 0 ? packets[complete] : undefined;
+    const credit = partial?.credit;
+    if (partial === first && credit && ack && start - credit.lastAt >= replayAckIntervalMs) {
+      // The sender caps credit below snapshot length. Reserve the final unit
+      // for the last slice and account before a hidden-page flush can submit it.
+      const prefix = Math.floor(ack.chars * this.offset / first.chunk.data.length);
+      chars = prefix - credit.returned;
+      credit.returned = prefix;
+      credit.lastAt = start;
+    }
     this.queuedChars -= length;
     if (this.head === this.queue.length || (this.head >= 512 && this.head * 2 >= this.queue.length)) {
       this.queue = this.queue.slice(this.head);
@@ -127,6 +142,7 @@ export class TerminalFrameWriter {
       if (!this.pending.delete(finish)) return;
       if (!parsed && partial) partial.failed = true;
       try {
+        if (parsed && partial && !partial.failed) partial.replay?.progress?.();
         end?.after(parsed && !first.failed);
       } catch {
         parsed = false;
@@ -169,9 +185,9 @@ export class TerminalFrameWriter {
     this.scheduler.cancel(this.task);
     for (const finish of this.pending) finish(false);
     for (let index = this.head; index < this.queue.length; index++) {
-      const { chunk, replay } = this.queue[index];
+      const { chunk, replay, credit } = this.queue[index];
       replay?.after(false);
-      if (chunk.ack) this.ack(chunk.connectionId, chunk.ack.chars, chunk.ack.epoch);
+      if (chunk.ack) this.ack(chunk.connectionId, chunk.ack.chars - (credit?.returned ?? 0), chunk.ack.epoch);
     }
     this.queue = [];
     this.queuedChars = 0;

@@ -397,6 +397,20 @@ describe("the wheel after a view is redrawn from the main process's mirror", () 
 describe("terminal grid and synchronized repaint", () => {
   const row = (y: number, text: string) => `\x1b[${y};1H\x1b[2K${text}`;
 
+  it("retains unique alternate-screen lines before a CSI 13S scroll over repeated separators", async () => {
+    const session = await mountSession({ historySource: { hostId: "h", sessionId: "s" } });
+    const separator = "----------------";
+    const old = Array.from({ length: 24 }, (_, i) => i >= 3 && i < 13 ? `old-content-${i - 3}` : separator);
+    const added = Array.from({ length: 13 }, (_, i) => `new-content-${i}`);
+    try {
+      await session.print("\x1b[?1049h" + old.map((text, i) => row(i + 1, text)).join(""));
+      await session.print("\x1b[13S" + added.map((text, i) => row(i + 12, text)).join(""));
+      expect(session.context()?.split("\n")).toEqual([...old, ...added]);
+    } finally {
+      session.mirrors.dispose();
+    }
+  });
+
   it("reads only parser-dirty rows between full captures and validates synchronized pages", async () => {
     const session = await mountSession({ historySource: { hostId: "h", sessionId: "s" } });
     try {

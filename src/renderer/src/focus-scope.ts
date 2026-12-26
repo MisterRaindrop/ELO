@@ -6,18 +6,18 @@ interface FocusScopeOptions {
   kind: FocusKind;
   onEscape(): void;
   enabled?: boolean;
+  /** Let a top-level page open the palette while it owns the other shortcuts. */
+  allowCommandPalette?: boolean;
   initialFocus?: "root" | "first" | false | Target;
   returnFocus?: Target | false;
   /** A different menu can replace the contents of the same portal. */
   focusKey?: string;
 }
 
-interface FocusScope {
-  kind: FocusKind;
+interface FocusScope extends Pick<FocusScopeOptions, "kind" | "onEscape" | "allowCommandPalette"> {
   root: HTMLElement;
   focused: HTMLElement;
   returnTo: HTMLElement | null;
-  onEscape(): void;
 }
 
 const nestedDialog = '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], dialog[open]';
@@ -136,7 +136,13 @@ export function canFocusTerminal(): boolean {
 
 export function allowsAppShortcut(shortcut?: "togglePalette"): boolean {
   const scope = stack.current();
-  return !scope || (scope.kind === "palette" && shortcut === "togglePalette");
+  if (!scope) return true;
+  if (shortcut !== "togglePalette") return false;
+  if (scope.kind === "palette") return true;
+  if (!scope.allowCommandPalette) return false;
+  // Page-local dialogs, menus and shortcut recorders can appear without pushing a scope.
+  const blockers = scope.root.querySelectorAll<HTMLElement>(`${nestedDialog}, [role="menu"], [data-block-command-palette]`);
+  return ![...blockers].some(available);
 }
 
 export function focusedMenu(): HTMLElement | undefined {
@@ -171,10 +177,12 @@ export function useFocusScope(root: Target, options: FocusScopeOptions): void {
         returnTo: options.returnFocus === false ? null
           : options.returnFocus?.current ?? (active instanceof HTMLElement ? active : null),
         onEscape: options.onEscape,
+        allowCommandPalette: options.allowCommandPalette,
       };
       registration.current = { scope, pop: stack.push(scope), focusKey };
     } else {
       registration.current.scope.onEscape = options.onEscape;
+      registration.current.scope.allowCommandPalette = options.allowCommandPalette;
       if (registration.current.focusKey === focusKey) return;
       registration.current.focusKey = focusKey;
     }
