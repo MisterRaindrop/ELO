@@ -676,12 +676,18 @@ describe("App terminal workspaces", () => {
     fireEvent.click(await screen.findByRole("button", { name: "右侧 Surface 工作台" }));
     const panel = screen.getByRole("complementary", { name: "Surface Workbench Panel" });
     expect(panel.classList.contains("right-surface-panel--dock-right")).toBe(true);
-    expect(panel.closest(".workspace__content--terminal")).toBeTruthy();
+    expect(panel.closest(".workspace")).toBeTruthy();
+    expect(panel.closest(".workspace__content--terminal")).toBeNull();
+    expect(invoke).toHaveBeenCalledWith(surfaceChannels.windowAdjust, { expanded: true, panelWidth: 560 });
     fireEvent.click(within(panel).getByRole("button", { name: /^Files/ }));
     expect(await within(panel).findByRole("tab", { name: /Files/ })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "文档" })).toBeNull();
     expect(screen.queryByRole("button", { name: "终端" })).toBeNull();
     expect(document.querySelector(".workspace__segmented")).toBeNull();
+    // Clicking the expanded panel's top-right toggle collapses it and shrinks the window back.
+    fireEvent.click(within(panel).getByRole("button", { name: "右侧 Surface 工作台", pressed: true }));
+    expect(screen.queryByRole("complementary", { name: "Surface Workbench Panel" })).toBeNull();
+    expect(invoke).toHaveBeenCalledWith(surfaceChannels.windowAdjust, { expanded: false, panelWidth: 560 });
   });
 
   it("opens a real remote file from Explorer and renders its contents", async () => {
@@ -4032,7 +4038,7 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     render(<App />);
     fireEvent.click(await sidebar().findByRole("button", { name: "Review" }));
     const chatBox = within(await screen.findByRole("region", { name: "聊天" })).getByRole("textbox");
-    const bar = document.querySelector<HTMLElement>(".workspace > .workspace__titlebar")!;
+    const bar = document.querySelector<HTMLElement>(".workspace .workspace__titlebar")!;
     const crumb = bar.querySelector(".workspace-breadcrumb")!;
     await waitFor(() => expect(crumb.textContent).toBe("server/alpha/⎇ feature/ui"));
     const flip = within(bar).getByRole("button", { name: "切到终端" });
@@ -4201,7 +4207,9 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
     chooseAccountItem("隐藏桌面悬浮语音球");
     expect(invoke).toHaveBeenCalledWith(voiceCompanionChannels.close, undefined);
     expect(await sidebar().findByRole("button", { name: "语音聊天", pressed: false })).toBe(voice);
-    expect(screen.getByRole("button", { name: "浮动 Chat 窗口", pressed: false })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    expect(screen.getByRole("menuitemcheckbox", { name: /浮动 Chat 窗口/, checked: false })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
     expect(invoke.mock.calls.some(([channel]) => channel === voiceCompanionChannels.toggle)).toBe(false);
     unmount();
     expect(offChanged).toHaveBeenCalledOnce();
@@ -4325,7 +4333,7 @@ describe("App frame: sidebar navigation, tabs, board sheet and status bar", () =
   });
 
   it.each([
-    { view: "project terminal", area: ".workspace > .workspace__titlebar" },
+    { view: "project terminal", area: ".workspace .workspace__titlebar" },
     { view: "empty Bot", nav: undefined, area: ".bot-workspace__empty-header" },
     { view: "Autopilot", nav: "Autopilot", area: ".ap-rail__header" },
     { view: "Workspace Board", nav: "工作区看板", area: ".wb-header" },

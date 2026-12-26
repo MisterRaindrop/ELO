@@ -331,4 +331,28 @@ describe("surface workbench workspace-watch refresh", () => {
     await workbench.dispose();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("forwards trusted main-window outward expand requests and rejects untrusted or invalid payloads", async () => {
+    const adjustSurfaceWindow = vi.fn(({ expanded, panelWidth }: { expanded: boolean; panelWidth: number }) => ({
+      expanded,
+      appliedDeltaWidth: expanded ? panelWidth : 0,
+    }));
+    let allowMain = true;
+    const { invoke } = setup({
+      adjustSurfaceWindow,
+      trustedMainWindowSender: () => allowMain,
+    });
+
+    await expect(invoke(ch.windowAdjust, { expanded: true, panelWidth: 560 })).resolves.toEqual({
+      expanded: true,
+      appliedDeltaWidth: 560,
+    });
+    expect(adjustSurfaceWindow).toHaveBeenCalledExactlyOnceWith({ expanded: true, panelWidth: 560 });
+
+    await expect(invoke(ch.windowAdjust, { expanded: "yes", panelWidth: 560 })).rejects.toThrow("Invalid surface window adjust request");
+    await expect(invoke(ch.windowAdjust, { expanded: true, panelWidth: Number.NaN })).rejects.toThrow("Invalid surface window adjust request");
+
+    allowMain = false;
+    await expect(invoke(ch.windowAdjust, { expanded: false, panelWidth: 560 })).rejects.toThrow("Untrusted IPC sender");
+  });
 });

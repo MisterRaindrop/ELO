@@ -41,6 +41,7 @@ import type { MonacoCodeOpenTarget } from "./monaco/types";
 import type { DeviceClient } from "./DevicePanel";
 import { SurfaceBrowserTab, type BrowserWebRuntimeState } from "./SurfaceBrowserTab";
 import { useSurfaceWebviews } from "./use-surface-webviews";
+import { CornersExpandIcon, CornersRestoreIcon, PanelRightFilledIcon } from "../../shell/icons";
 import "./RightSurfacePanel.css";
 
 const LazyDevicePanel = lazy(() => import("./DevicePanel")
@@ -179,6 +180,7 @@ export interface RightSurfacePanelProps {
   onOpenChange(open: boolean): void;
   dockMode?: SurfaceDockMode;
   onDockModeChange?(mode: SurfaceDockMode): void;
+  onOutwardStateChange?(state: { expanded: boolean; panelWidth: number }): void;
   hostId?: string;
   hostName?: string;
   targetSessionName?: string;
@@ -471,6 +473,7 @@ function ScopedRightSurfacePanel({
   onOpenChange,
   dockMode: dockModeProp,
   onDockModeChange,
+  onOutwardStateChange,
   hostId,
   hostName,
   targetSessionName,
@@ -549,7 +552,7 @@ function ScopedRightSurfacePanel({
   const [draggingDock, setDraggingDock] = useState(false);
   const [dragPopoutReady, setDragPopoutReady] = useState(false);
   const [snapEdge, setSnapEdge] = useState<SurfaceDockEdge | null>(null);
-  const [dockMenuOpen, setDockMenuOpen] = useState(false);
+  const [dockMenuPos, setDockMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [maximized, setMaximized] = useState(false);
 
   const suppressTabClickRef = useRef(false);
@@ -604,14 +607,14 @@ function ScopedRightSurfacePanel({
   }, [open, visible]);
 
   useEffect(() => {
-    if (!dockMenuOpen) return;
+    if (!dockMenuPos) return;
     const onPointerDown = (event: PointerEvent): void => {
       if (dockMenuRef.current && !dockMenuRef.current.contains(event.target as Node)) {
-        setDockMenuOpen(false);
+        setDockMenuPos(null);
       }
     };
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") setDockMenuOpen(false);
+      if (event.key === "Escape") setDockMenuPos(null);
     };
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown);
@@ -619,7 +622,7 @@ function ScopedRightSurfacePanel({
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [dockMenuOpen]);
+  }, [dockMenuPos]);
 
   useLayoutEffect(() => {
     if (visible && open) return () => dockDragCleanupRef.current?.();
@@ -665,7 +668,7 @@ function ScopedRightSurfacePanel({
       if (isCodeTab && (clientX < 0 || clientX > window.innerWidth || clientY < 0 || clientY > window.innerHeight)) {
         return { edge: null, popout: true };
       }
-      const workbench = panel.closest<HTMLElement>(".workspace__workbench");
+      const workbench = panel.closest<HTMLElement>(".workspace__workbench, .workspace");
       const edge = workbench ? detectSnapEdge(clientX, clientY, workbench.getBoundingClientRect()) : null;
       return { edge, popout: isCodeTab && originMode !== "floating" && edge === null && distance > 48 };
     };
@@ -701,7 +704,7 @@ function ScopedRightSurfacePanel({
         if (dist <= 6) return;
         active = true;
         document.body.style.userSelect = "none";
-        setDockMenuOpen(false);
+        setDockMenuPos(null);
         setMaximized(false);
         setDraggingDock(true);
       }
@@ -885,7 +888,7 @@ function ScopedRightSurfacePanel({
 
   const openCodePopout = useCallback((coords?: { screenX: number; screenY: number }, restoreDock = false): void => {
     if (!visibleRef.current || popoutOpeningRef.current) return;
-    setDockMenuOpen(false);
+    setDockMenuPos(null);
     setMaximized(false);
     const payload: CodePopoutPayload = {
       ownerScopeKey: scopeKey,
@@ -1305,7 +1308,7 @@ function ScopedRightSurfacePanel({
 
   // Sync native Electron WebContentsView bounds with active DOM slot
   const activeTabIsHtmlPreview = Boolean(activeTab && browserPreviews.current.has(activeTab.id));
-  const webviewPaused = resizing || draggingDock || dockMenuOpen;
+  const webviewPaused = resizing || draggingDock || Boolean(dockMenuPos);
   const syncRevision = [
     activeTab?.id ?? "",
     activeTab?.targetUrl ?? "",
@@ -1328,9 +1331,15 @@ function ScopedRightSurfacePanel({
   const hasCodeTab = tabs.some((tab) => tab.kind === "code");
   const keepCodeMounted = (hasCodeTab && !codePoppedOut) || !!dockTransfer;
   const isCollapsed = !open || isCodeCollapsedForPopout;
+  const isRightExpanded = !isCollapsed && dockMode === "right";
+  useEffect(() => {
+    if (!ownsWebviews || !onOutwardStateChange) return;
+    if (resizing && isRightExpanded) return;
+    onOutwardStateChange({ expanded: isRightExpanded, panelWidth: desiredWidth });
+  }, [ownsWebviews, onOutwardStateChange, isRightExpanded, desiredWidth, resizing]);
   useLayoutEffect(() => {
     if (isCollapsed || !ownsWebviews || (dockMode !== "right" && dockMode !== "left")) return;
-    const workbench = panelRef.current?.closest<HTMLElement>(".workspace__workbench");
+    const workbench = panelRef.current?.closest<HTMLElement>(".workspace__workbench, .workspace");
     if (!workbench) return;
     const measure = (): void => {
       const available = workbench.getBoundingClientRect().width;
@@ -1414,8 +1423,7 @@ function ScopedRightSurfacePanel({
         </div>, document.body
       ) : null}
 
-      {isCollapsed ? (
-        isCodeCollapsedForPopout || codePoppedOut ? (
+      {isCollapsed && (isCodeCollapsedForPopout || codePoppedOut) ? (
           <button
             type="button"
             className={`right-surface-edge-handle right-surface-edge-handle--${collapsedEdge} right-surface-edge-handle--popped`}
@@ -1427,26 +1435,6 @@ function ScopedRightSurfacePanel({
             <span className="right-surface-edge-handle__dot" aria-hidden="true" />
             <DockBackIcon />
           </button>
-        ) : (
-          <button
-            type="button"
-            className={`right-surface-edge-handle right-surface-edge-handle--${collapsedEdge}`}
-            title={t.expandPanel}
-            data-tooltip={language === "zh-CN" ? "展开工作台" : "Expand workbench"}
-            aria-label={t.expandPanel}
-            onClick={() => onOpenChange(true)}
-          >
-            {collapsedEdge === "right" ? (
-              <ChevronLeftIcon />
-            ) : collapsedEdge === "left" ? (
-              <ChevronRightIcon />
-            ) : collapsedEdge === "bottom" ? (
-              <ChevronUpIcon />
-            ) : (
-              <ChevronDownIcon />
-            )}
-          </button>
-        )
       ) : null}
 
       {!isCollapsed && draggingDock && dragPopoutReady ? (
@@ -1533,6 +1521,15 @@ function ScopedRightSurfacePanel({
         <div
           className="right-surface-tabbar"
           onPointerDown={handleTabbarPointerDown}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            const maxX = typeof window !== "undefined" ? Math.max(8, window.innerWidth - 200) : event.clientX;
+            const maxY = typeof window !== "undefined" ? Math.max(8, window.innerHeight - 240) : event.clientY;
+            setDockMenuPos({
+              x: Math.min(Math.max(8, event.clientX), maxX),
+              y: Math.min(Math.max(8, event.clientY), maxY),
+            });
+          }}
         >
           {activeTab?.kind !== "launcher" ? (
             <button
@@ -1587,137 +1584,98 @@ function ScopedRightSurfacePanel({
           </div>
 
         <div className="right-surface-actions">
-          <div className="right-surface-dock-wrap" ref={dockMenuRef}>
-            <button
-              type="button"
-              className={`right-surface-icon-btn${dockMenuOpen ? " right-surface-icon-btn--active" : ""}`}
-              title={t.dockPosition}
-              aria-label={t.dockPosition}
-              aria-haspopup="menu"
-              aria-expanded={dockMenuOpen}
-              onClick={() => setDockMenuOpen((prev) => !prev)}
-            >
-              <DockLayoutIcon mode={dockMode} />
-            </button>
-
-            {dockMenuOpen ? (
-              <div className="right-surface-dock-menu" role="menu" aria-label={t.dockPosition}>
-                {dockOptions.slice(0, 4).map((opt) => (
-                  <button
-                    key={opt.mode}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={dockMode === opt.mode}
-                    className={`right-surface-dock-menu__item${dockMode === opt.mode ? " right-surface-dock-menu__item--active" : ""}`}
-                    onClick={() => {
-                      setDockMenuOpen(false);
-                      commitDockMode(opt.mode);
-                    }}
-                  >
-                    <DockLayoutIcon mode={opt.mode} />
-                    <span className="right-surface-dock-menu__label">{opt.label}</span>
-                    {dockMode === opt.mode ? <span className="right-surface-dock-menu__check">✓</span> : null}
-                  </button>
-                ))}
-                <div className="right-surface-dock-menu__divider" role="separator" />
-                {(() => {
-                  const opt = dockOptions[4];
-                  const isCodeActive = activeTab?.kind === "code";
-                  const itemActive = isCodeActive ? codePoppedOut : dockMode === opt.mode;
-                  return (
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={itemActive}
-                      className={`right-surface-dock-menu__item${itemActive ? " right-surface-dock-menu__item--active" : ""}`}
-                      onClick={() => {
-                        setDockMenuOpen(false);
-                        if (isCodeActive) {
-                          openCodePopout();
-                        } else {
-                          commitDockMode(opt.mode);
-                        }
-                      }}
-                    >
-                      <DockLayoutIcon mode={opt.mode} />
-                      <span className="right-surface-dock-menu__label">
-                        {isCodeActive ? t.dockStandaloneWindow : opt.label}
-                      </span>
-                      {itemActive ? <span className="right-surface-dock-menu__check">✓</span> : null}
-                    </button>
-                  );
-                })()}
-              </div>
-            ) : null}
-          </div>
-
-          <button
-            type="button"
-            className={`right-surface-icon-btn${
-              (activeTab?.kind === "code" ? codePoppedOut : isFloating || activePoppedOut)
-                ? " right-surface-icon-btn--active"
-                : ""
-            }`}
-            title={popoutLabel}
-            aria-label={popoutLabel}
-            onClick={() => {
-              if (activeTab?.kind === "code") {
-                if (codePoppedOut) {
-                  dockCodePopout();
-                } else {
-                  openCodePopout();
-                }
-                return;
-              }
-              if (activePoppedOut && activeTab) {
-                void window.moshi.invoke(ch.webDock, { id: activeTab.id });
-                return;
-              }
-              if (isFloating) {
-                commitDockMode(lastDockedMode);
-              } else {
-                commitDockMode("floating");
-              }
-            }}
-          >
-            {activeTab?.kind !== "code" && isFloating ? <DockBackIcon /> : <PopoutIcon />}
-          </button>
-
           <button
             type="button"
             className={`right-surface-icon-btn${maximized ? " right-surface-icon-btn--active" : ""}`}
             title={maximized ? t.restore : t.maximize}
             aria-label={maximized ? t.restore : t.maximize}
+            aria-pressed={maximized}
             onClick={() => setMaximized((prev) => !prev)}
           >
-            <MaximizeIcon />
+            {maximized ? <CornersRestoreIcon size={16} /> : <CornersExpandIcon size={16} />}
           </button>
 
           <button
             type="button"
-            className="right-surface-icon-btn"
+            className="right-surface-icon-btn right-surface-icon-btn--panel-on"
             title={t.collapsePanel}
             data-tooltip={language === "zh-CN" ? "收起工作台" : "Collapse workbench"}
-            aria-label={t.collapsePanel}
+            aria-label={language === "zh-CN" ? "右侧 Surface 工作台" : "Right Surface Workbench"}
+            aria-pressed={true}
             onClick={() => {
               setMaximized(false);
-              setDockMenuOpen(false);
+              setDockMenuPos(null);
               onOpenChange(false);
             }}
           >
-            {dockMode === "left" ? (
-              <ChevronLeftIcon />
-            ) : dockMode === "bottom" ? (
-              <ChevronDownIcon />
-            ) : dockMode === "top" ? (
-              <ChevronUpIcon />
-            ) : (
-              <ChevronRightIcon />
-            )}
+            <PanelRightFilledIcon size={16} />
           </button>
         </div>
       </div>
         ) : null}
+
+      {!isCollapsed && dockMenuPos ? createPortal(
+        <div
+          ref={dockMenuRef}
+          className="right-surface-dock-menu right-surface-dock-menu--context"
+          role="menu"
+          aria-label={t.dockPosition}
+          style={{ left: `${dockMenuPos.x}px`, top: `${dockMenuPos.y}px` }}
+        >
+          {dockOptions.slice(0, 4).map((opt) => (
+            <button
+              key={opt.mode}
+              type="button"
+              role="menuitemradio"
+              aria-checked={dockMode === opt.mode}
+              className={`right-surface-dock-menu__item${dockMode === opt.mode ? " right-surface-dock-menu__item--active" : ""}`}
+              onClick={() => {
+                setDockMenuPos(null);
+                commitDockMode(opt.mode);
+              }}
+            >
+              <DockLayoutIcon mode={opt.mode} />
+              <span className="right-surface-dock-menu__label">{opt.label}</span>
+              {dockMode === opt.mode ? <span className="right-surface-dock-menu__check">✓</span> : null}
+            </button>
+          ))}
+          <div className="right-surface-dock-menu__divider" role="separator" />
+          {(() => {
+            const isCodeActive = activeTab?.kind === "code";
+            const itemActive = isCodeActive ? codePoppedOut : isFloating || activePoppedOut;
+            return (
+              <button
+                type="button"
+                role="menuitem"
+                className={`right-surface-dock-menu__item${itemActive ? " right-surface-dock-menu__item--active" : ""}`}
+                title={popoutLabel}
+                onClick={() => {
+                  setDockMenuPos(null);
+                  if (isCodeActive) {
+                    if (codePoppedOut) dockCodePopout();
+                    else openCodePopout();
+                    return;
+                  }
+                  if (activePoppedOut && activeTab) {
+                    void window.moshi.invoke(ch.webDock, { id: activeTab.id });
+                    return;
+                  }
+                  if (isFloating) {
+                    commitDockMode(lastDockedMode);
+                  } else {
+                    commitDockMode("floating");
+                  }
+                }}
+              >
+                {!isCodeActive && isFloating ? <DockBackIcon /> : <PopoutIcon />}
+                <span className="right-surface-dock-menu__label">{popoutLabel}</span>
+                {itemActive ? <span className="right-surface-dock-menu__check">✓</span> : null}
+              </button>
+            );
+          })()}
+        </div>,
+        document.body,
+      ) : null}
 
       <div className="right-surface-stage">
         {transferFailed && activeTab?.kind === "code" && (
@@ -2183,10 +2141,6 @@ function PopoutIcon(): React.JSX.Element {
   return <svg viewBox="0 0 24 24"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>;
 }
 
-function MaximizeIcon(): React.JSX.Element {
-  return <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9" /><polyline points="9 21 3 21 3 15" /><line x1="21" y1="3" x2="14" y2="10" /><line x1="3" y1="21" x2="10" y2="14" /></svg>;
-}
-
 function DockLayoutIcon({ mode }: { mode: SurfaceDockMode }): React.JSX.Element {
   switch (mode) {
     case "left":
@@ -2241,20 +2195,4 @@ function DockBackIcon(): React.JSX.Element {
       <line x1="6.5" y1="12" x2="12.5" y2="12" />
     </svg>
   );
-}
-
-function ChevronLeftIcon(): React.JSX.Element {
-  return <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6" /></svg>;
-}
-
-function ChevronRightIcon(): React.JSX.Element {
-  return <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6" /></svg>;
-}
-
-function ChevronUpIcon(): React.JSX.Element {
-  return <svg viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15" /></svg>;
-}
-
-function ChevronDownIcon(): React.JSX.Element {
-  return <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9" /></svg>;
 }

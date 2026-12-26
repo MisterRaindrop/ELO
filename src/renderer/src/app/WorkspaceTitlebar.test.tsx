@@ -47,7 +47,8 @@ describe("WorkspaceTitlebar", () => {
     expect(Array.from(bar.querySelectorAll(".workspace-breadcrumb > span"), (part) => part.textContent))
       .toEqual(["vm-2", "/", "api", "/", "⎇ feature/ui", "/", "Build", "+84 / -19"]);
     expect(container.querySelector(".workspace__tabs, [role=tablist]")).toBeNull();
-    expect(screen.getAllByRole("button")).toHaveLength(4);
+    // Collapsed state keeps only ⋮ More actions, quick flip, and right surface toggle.
+    expect(screen.getAllByRole("button")).toHaveLength(3);
 
     rerender(<WorkspaceTitlebar {...props} diffStats={{ added: 0, removed: 0 }} />);
     expect(bar.querySelector(".workspace-breadcrumb__diff")).toBeNull();
@@ -89,12 +90,16 @@ describe("WorkspaceTitlebar", () => {
     rerender(<WorkspaceTitlebar {...props} selectedSessionId={other.id} activeTerminalSessionId={other.id} />);
     expect(screen.queryByTitle(title)).toBeNull();
     expect(screen.getByText("Test")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "关闭会话视图" }));
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /关闭会话视图/ }));
     expect(close).toHaveBeenCalledExactlyOnceWith(other.id);
     rerender(<WorkspaceTitlebar {...props} splitActive />);
-    expect(screen.queryByRole("button", { name: "关闭会话视图" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    expect(screen.queryByRole("menuitem", { name: /关闭会话视图/ })).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
     rerender(<WorkspaceTitlebar {...props} activeChatId={chat.id} />);
-    expect(screen.queryByRole("button", { name: "关闭会话视图" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    expect(screen.queryByRole("menuitem", { name: /关闭会话视图/ })).toBeNull();
   });
 
   it("flips a single icon button in place between chat and terminal", () => {
@@ -132,28 +137,32 @@ describe("WorkspaceTitlebar", () => {
     expect(onFlipSurface).not.toHaveBeenCalled();
   });
 
-  it("routes floating Chat, vertical split and Surface actions and reflects their states", () => {
+  it("folds floating Chat and vertical split into the More menu and moves Surface toggle out when open", () => {
     const props = { ...titlebarProps(), onToggleFloatingChat: vi.fn() };
-    const { rerender } = render(<WorkspaceTitlebar {...props} floatingChatOpen splitActive surfacePanelOpen />);
-    const floating = screen.getByRole("button", { name: "浮动 Chat 窗口", pressed: true });
-    const split = screen.getByRole<HTMLButtonElement>("button", { name: props.copy.splitRight });
-    const drawer = screen.getByRole("button", { name: "右侧 Surface 工作台", pressed: true });
-    expect(floating.title).toBe("浮动 Chat 窗口 (⌘;)");
-    expect(split.title.match(/⌘D/g)).toHaveLength(1);
+    const { rerender } = render(<WorkspaceTitlebar {...props} floatingChatOpen splitActive surfacePanelOpen={false} />);
+    const drawer = screen.getByRole("button", { name: "右侧 Surface 工作台", pressed: false });
     expect(drawer.title).toBe("右侧 Surface 工作台");
-    for (const button of [floating, split, drawer]) {
-      expect(button.classList.contains("workspace__titlebar-button--on")).toBe(true);
-      fireEvent.click(button);
-    }
-    expect(props.onToggleFloatingChat).toHaveBeenCalledOnce();
-    expect(props.onSplitTerminalPane).toHaveBeenCalledWith("vertical");
+    fireEvent.click(drawer);
     expect(props.onToggleSurfacePanel).toHaveBeenCalledOnce();
 
-    rerender(<WorkspaceTitlebar {...props} activeTerminalSessionId={undefined} />);
-    expect(split.disabled).toBe(true);
-    expect(floating.getAttribute("aria-pressed")).toBe("false");
-    expect(drawer.getAttribute("aria-pressed")).toBe("false");
-    expect(document.querySelector(".workspace__titlebar-button--on")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    const floating = screen.getByRole("menuitemcheckbox", { name: /浮动 Chat 窗口/, checked: true });
+    const split = screen.getByTestId<HTMLButtonElement>("titlebar-split-right");
+    expect(floating.title).toBe("浮动 Chat 窗口 (⌘;)");
+    expect(split.title.match(/⌘D/g)).toHaveLength(1);
+    fireEvent.click(floating);
+    expect(props.onToggleFloatingChat).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    fireEvent.click(screen.getByTestId("titlebar-split-right"));
+    expect(props.onSplitTerminalPane).toHaveBeenCalledWith("vertical");
+
+    // When right panel is open, its toggle moves to the expanded right panel header.
+    rerender(<WorkspaceTitlebar {...props} surfacePanelOpen activeTerminalSessionId={undefined} />);
+    expect(screen.queryByRole("button", { name: "右侧 Surface 工作台" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    expect(screen.getByTestId<HTMLButtonElement>("titlebar-split-right").disabled).toBe(true);
+    expect(screen.getByRole("menuitemcheckbox", { name: /浮动 Chat 窗口/ }).getAttribute("aria-checked")).toBe("false");
   });
 
   it("keeps the sidebar toggle and hides voice on the board", () => {

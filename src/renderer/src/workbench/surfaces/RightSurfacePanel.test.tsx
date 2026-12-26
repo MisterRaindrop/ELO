@@ -88,7 +88,12 @@ it.each(["left", "floating"] as const)("pops out %s Code when release crosses a 
   const { tab, capture, invoke, openPopout, onDockModeChange } = dragFixture(dockMode);
   let finish!: (response: { open: boolean }) => void;
   openPopout.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
-  expect(screen.getByRole("button", { name: "Standalone OS Window" })).toHaveAttribute("title", "Standalone OS Window");
+  const tabbar = tab.closest(".right-surface-tabbar")!;
+  // Top-right surface actions strictly show only 2 icons: Maximize and Collapse/Toggle.
+  expect(within(tabbar.querySelector<HTMLElement>(".right-surface-actions")!).getAllByRole("button")).toHaveLength(2);
+  fireEvent.contextMenu(tabbar, { clientX: 200, clientY: 20 });
+  expect(screen.getByRole("menuitem", { name: "Standalone OS Window" })).toHaveAttribute("title", "Standalone OS Window");
+  fireEvent.keyDown(window, { key: "Escape" });
   pointer(tab, "pointerdown", 205);
   expect(capture.setPointerCapture).toHaveBeenCalledWith(1);
   pointer(window, "pointermove", 415);
@@ -180,7 +185,8 @@ it.each(["event", "initial query"])("isolates the owning Code scope on %s and do
   view.rerender(scope("a", { nonce: 1, kind: "code" }));
   if (source === "event") {
     expect(screen.getByTestId("editor-a")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Standalone OS Window" }));
+    fireEvent.contextMenu(screen.getByRole("tab", { name: /^Code/ }).closest(".right-surface-tabbar")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Standalone OS Window" }));
     await waitFor(() => expect(bridge.invoke).toHaveBeenCalledWith(ch.codePopoutOpen, expect.objectContaining({ ownerScopeKey: "session:a" })));
     bridge.emit({ type: "code-popout-changed", open: true, ownerScopeKey: "session:a" });
   }
@@ -625,4 +631,53 @@ it.each(["right", "left"] as const)("clamps the %s dock to the actual workbench 
   act(() => observers.get(workbench)!());
   expect(panel.style.width).toBe("560px");
   await act(async () => {});
+});
+
+it("keeps strictly 2 top-right icons, omits collapsed edge handle, and reports right-dock outward state", async () => {
+  mockCodePopout();
+  const onOutwardStateChange = vi.fn();
+  const onOpenChange = vi.fn();
+  const view = render(
+    <RightSurfacePanel
+      {...props}
+      open={false}
+      dockMode="right"
+      onOpenChange={onOpenChange}
+      onOutwardStateChange={onOutwardStateChange}
+    />,
+  );
+  // No protruding < edge handle when normally collapsed.
+  expect(document.querySelector(".right-surface-edge-handle")).toBeNull();
+  expect(onOutwardStateChange).toHaveBeenLastCalledWith({ expanded: false, panelWidth: 560 });
+
+  view.rerender(
+    <RightSurfacePanel
+      {...props}
+      open
+      dockMode="right"
+      onOpenChange={onOpenChange}
+      onOutwardStateChange={onOutwardStateChange}
+    />,
+  );
+  expect(onOutwardStateChange).toHaveBeenLastCalledWith({ expanded: true, panelWidth: 560 });
+  const actions = screen.getByRole("complementary").querySelector<HTMLElement>(".right-surface-actions")!;
+  const buttons = within(actions).getAllByRole("button");
+  expect(buttons).toHaveLength(2);
+  expect(buttons[0]).toHaveAttribute("aria-label", "Maximize");
+  expect(buttons[1]).toHaveAttribute("aria-label", "Right Surface Workbench");
+  expect(buttons[1]).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(buttons[1]);
+  expect(onOpenChange).toHaveBeenCalledWith(false);
+
+  // Switching dock mode away from right collapses outward expansion.
+  view.rerender(
+    <RightSurfacePanel
+      {...props}
+      open
+      dockMode="left"
+      onOpenChange={onOpenChange}
+      onOutwardStateChange={onOutwardStateChange}
+    />,
+  );
+  expect(onOutwardStateChange).toHaveBeenLastCalledWith({ expanded: false, panelWidth: 560 });
 });

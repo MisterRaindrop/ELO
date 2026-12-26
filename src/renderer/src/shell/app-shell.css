@@ -130,8 +130,81 @@
 .workspace__titlebar-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex: 0 0 auto;
+}
+
+.workspace__titlebar-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  -webkit-app-region: no-drag;
+}
+
+.workspace__titlebar-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  min-width: 212px;
+  padding: 5px;
+  border: 1px solid var(--mac-separator-strong);
+  border-radius: 10px;
+  background: var(--mac-menu);
+  box-shadow: var(--mac-shadow-popover);
+  backdrop-filter: saturate(180%) blur(24px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  -webkit-app-region: no-drag;
+}
+
+.workspace__titlebar-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mac-text);
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.workspace__titlebar-menu-item:hover:not(:disabled) {
+  background: var(--mac-hover);
+}
+
+.workspace__titlebar-menu-item:disabled {
+  opacity: 0.4;
+}
+
+.workspace__titlebar-menu-item--active {
+  background: var(--mac-selection);
+  font-weight: 550;
+}
+
+.workspace__titlebar-menu-item--danger {
+  color: var(--mac-danger);
+}
+
+.workspace__titlebar-menu-label {
+  flex: 1;
+}
+
+.workspace__titlebar-menu-kbd {
+  font: 500 10.5px var(--mac-mono);
+  color: var(--mac-tertiary);
+}
+
+.workspace__titlebar-menu-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--mac-separator);
 }
 
 .workspace__titlebar--v6 .workspace__titlebar-button {

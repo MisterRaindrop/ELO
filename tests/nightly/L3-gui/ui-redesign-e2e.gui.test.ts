@@ -240,24 +240,31 @@ describe("ELO UI Redesign Deep E2E", () => {
         { timeout: 15_000 },
       ).toBe("ELO_E2E_PTY_OK_main\n");
 
-      // 3. Toggle Floating Chat from WorkspaceTitlebar and verify context + drag/expand controls + close.
-      const floatingChatBtn = page.locator('button.workspace__titlebar-button[aria-label="Chat"]');
-      await floatingChatBtn.click();
+      // 3. Toggle Floating Chat from WorkspaceTitlebar More menu and verify context + close.
+      const moreBtn = page.locator('button.workspace__titlebar-button[aria-label="更多操作"]');
+      await moreBtn.click();
+      await page.locator('.workspace__titlebar-menu [role="menuitemcheckbox"]', { hasText: "浮动 Chat 窗口" }).click();
       const floatingChat = page.locator('.floating-chat[role="dialog"][aria-label="Chat"]');
       await floatingChat.waitFor({ state: "visible" });
       await expectContains(floatingChat, "elo-e2e-repo");
       await floatingChat.locator('button[aria-label^="关闭"]').click();
       await floatingChat.waitFor({ state: "hidden" });
 
-      // 4. Toggle Right Surface Panel open & closed cleanly.
+      // 4. Toggle Right Surface Panel outward open & closed cleanly (strictly 2 top-right icons).
       const surfaceBtn = page.locator('button.workspace__titlebar-button[aria-label="右侧 Surface 工作台"]');
       await surfaceBtn.click();
-      await expectAttr(surfaceBtn, "aria-pressed", "true");
-      await surfaceBtn.click();
+      const surfacePanel = page.locator(".right-surface-panel");
+      await surfacePanel.waitFor({ state: "visible" });
+      expect(await surfacePanel.locator(".right-surface-actions button").count()).toBe(2);
+      const panelCollapseBtn = surfacePanel.locator('button[aria-label="右侧 Surface 工作台"]');
+      await expectAttr(panelCollapseBtn, "aria-pressed", "true");
+      await panelCollapseBtn.click();
+      await surfacePanel.waitFor({ state: "hidden" });
       await expectAttr(surfaceBtn, "aria-pressed", "false");
 
-      // 5. Split terminal pane right (creates a 2nd live terminal pane cleanly).
-      const splitBtn = page.locator('button.workspace__titlebar-button[aria-label*="分"]');
+      // 5. Split terminal pane right from the More menu (creates a 2nd live terminal pane cleanly).
+      await moreBtn.click();
+      const splitBtn = page.locator('[data-testid="titlebar-split-right"]');
       await expect.poll(() => splitBtn.isEnabled()).toBe(true);
       await splitBtn.click();
       await expect.poll(() => page.locator(".xterm").count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(2);
