@@ -1322,6 +1322,8 @@ export function parseBotDraft(value: unknown): BotDraftInput {
     ? [...new Set(value.hostIds.filter((id): id is string => typeof id === "string" && id.trim() !== "" && id.length <= 200))]
     : [];
   if (hostIds.length > 500) throw new Error("默认主机最多 500 台");
+  if (value.allowAllHosts !== undefined && typeof value.allowAllHosts !== "boolean") throw new Error("无效的主机访问范围设置");
+  if (value.allowAllHosts === false && hostIds.length === 0) throw new Error("关闭「允许访问全部主机」时请至少选择一台主机");
   if (value.defaultAgent !== undefined && value.defaultAgent !== null && value.defaultAgent !== "" && !isAgentBackendId(value.defaultAgent)) throw new Error("无效的默认 Agent");
   const defaultAgent = typeof value.defaultAgent === "string" && value.defaultAgent ? value.defaultAgent : undefined;
   const model = defaultAgent ? optionalText(value.model, 200) || undefined : undefined;

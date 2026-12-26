@@ -394,6 +394,17 @@ export class DailyChatService implements DailyChatOperations {
       const existing = await this.store.findByDraftId(req.draftId);
       if (existing && !this.tombstones.has(chatKey(existing.id))) {
         const first = await this.firstUser(existing.id);
+        const incoming = checkChatMessage(req.text, req.images);
+        const incomingPrompt = splitWorkspacePrompt(incoming.text);
+        const existingImages = first.images ?? [];
+        const sameImages = existingImages.length === incoming.images.length
+          && existingImages.every((img, index) => img.mimeType === incoming.images[index]?.mimeType && img.data === incoming.images[index]?.data);
+        const existingContext = (first as WorkspaceUserEntry).workspaceContext;
+        const sameText = first.text === incomingPrompt.text
+          && existingContext === incomingPrompt.workspaceContext;
+        if (!sameText || !sameImages) {
+          throw new Error("草稿内容已修改，请重新发送。");
+        }
         return this.turnResponse(this.adopt(existing), first.turnId);
       }
       if (!validKey(req.clientMessageId)) throw new Error("消息标识无效。");

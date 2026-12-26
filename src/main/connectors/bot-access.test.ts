@@ -150,4 +150,14 @@ describe("access requests", () => {
     ]);
     expect(botAccessGrantFacts({ request: { ...request, held: 0 }, approvalLevel: "readonly", replies: false }).tone).toBe("medium");
   });
+
+  it("rejects stale decisions when new messages arrived or another device already decided", () => {
+    const w = setup();
+    const request = w.access.ask("b1", { ...dana, wake: wake("note 1") })!;
+    w.access.ask("b1", { ...dana, wake: wake("note 2") });
+    expect(() => w.access.decide(request.id, true, { expectedHeld: 1 })).toThrow(/新留言/u);
+    expect(w.store.request(request.id)?.state).toBe("waiting");
+    w.access.decide(request.id, false, { expectedHeld: 2, requireWaiting: true });
+    expect(() => w.access.decide(request.id, true, { requireWaiting: true })).toThrow(/其他设备处理/u);
+  });
 });

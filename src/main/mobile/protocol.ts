@@ -14,7 +14,7 @@ const mobileGitAndFileReads = [
   "remote-git:worktrees", "remote-git:issues", "remote-git:pr-comments",
   "mobile:session-image-thumb", "mobile:checkpoint-list",
 ];
-const mobileWorkspaceReads = ["remote-mcp:list", "remote-preview:ports", "mobile:diagnostics"];
+const mobileWorkspaceReads = ["remote-mcp:list", "mobile:mcp-list", "remote-preview:ports", "mobile:diagnostics"];
 const mobileThreadReads = ["mobile:global-search", "mobile:thread-summary", "mobile:project-scripts"];
 const mobileArtifactAndEnvironmentReads = ["mobile:artifacts-list", "mobile:notes-list", "mobile:cli-status", "mobile:env-doctor"];
 const mobileInboxAndSettingsReads = [
@@ -23,10 +23,10 @@ const mobileInboxAndSettingsReads = [
 ];
 const mobilePowerToolsReads = [
   "mobile:bot-control-get", "mobile:git-defaults-get", "mobile:knowledge-status",
-  "mobile:knowledge-pending", "mobile:knowledge-search", "mobile:knowledge-entry", "mobile:plugins-list",
+  "mobile:knowledge-pending", "mobile:knowledge-search", "mobile:knowledge-entry", "mobile:knowledge-list", "mobile:plugins-list",
 ];
 const mobileTrackerReads = ["mobile:tracker-sources", "mobile:tracker-items"];
-const mobileRuntimeAndPrReads = ["mobile:runtime-controls-get", "mobile:pr-watch-list"];
+const mobileRuntimeAndPrReads = ["mobile:runtime-controls-get", "mobile:pr-watch-list", "mobile:pr-mr-list"];
 /** Commands that only read: a retry just reads again, so their (often large) results are not kept for replay. */
 export const mobileReadCommands = new Set([
   ...mobileDailyChatReads,

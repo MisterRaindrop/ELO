@@ -436,6 +436,19 @@ export class ConnectorsService {
   decide(input: unknown): BotAccessRequest {
     const value = record(input);
     if (typeof value.grant !== "boolean") throw new Error("请选择允许或拒绝");
-    return this.access.decide(idOf(value.requestId, "请求"), value.grant);
+    let expectedHeld: number | undefined;
+    if (value.expectedHeld !== undefined) {
+      if (typeof value.expectedHeld !== "number" || !Number.isSafeInteger(value.expectedHeld) || value.expectedHeld < 0) {
+        throw new Error("无效的留言数量校验");
+      }
+      expectedHeld = value.expectedHeld;
+    }
+    if (value.requireWaiting !== undefined && typeof value.requireWaiting !== "boolean") {
+      throw new Error("无效的状态校验选项");
+    }
+    return this.access.decide(idOf(value.requestId, "请求"), value.grant, {
+      ...(expectedHeld !== undefined ? { expectedHeld } : {}),
+      ...(value.requireWaiting !== undefined ? { requireWaiting: value.requireWaiting } : {}),
+    });
   }
 }

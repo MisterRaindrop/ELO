@@ -309,6 +309,10 @@ describe("mobile Git actions", () => {
     expect(await gh.args()).toEqual(["pr", "merge", "12", "--merge"]);
     await gh.actions.prMerge({ ...f.input, number: 12, method: "rebase" });
     expect(await gh.args()).toEqual(["pr", "merge", "12", "--rebase"]);
+    const headSha = "a".repeat(40);
+    await gh.actions.prMerge({ ...f.input, number: 12, method: "squash", expectedHeadSha: headSha });
+    expect(await gh.args()).toEqual(["pr", "merge", "12", "--squash", `--match-head-commit=${headSha}`]);
+    await expect(gh.actions.prMerge({ ...f.input, number: 12, expectedHeadSha: "not-a-sha" })).rejects.toThrow(/invalid expected PR head SHA/iu);
     await expect(gh.actions.prMerge({ ...f.input, number: "12" })).rejects.toThrow(/invalid PR number/iu);
     await expect(gh.actions.prMerge({ ...f.input, number: 0 })).rejects.toThrow(/invalid PR number/iu);
     await expect(gh.actions.prMerge({ ...f.input, number: 12, method: "admin" })).rejects.toThrow(/invalid PR merge method/iu);
