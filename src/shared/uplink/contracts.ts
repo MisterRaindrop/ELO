@@ -230,6 +230,7 @@ export interface UplinkUpTicketSummary {
   spaceId: string;
   relayUrl: string;
   autoSshKey: boolean;
+  withCore?: boolean;
   command: string;
   stage: UplinkUpTicketStage;
   createdAt: string;
@@ -243,6 +244,7 @@ export interface UplinkUpTicketSummary {
 
 export interface UplinkCreateUpCommandInput {
   autoSshKey?: boolean;
+  withCore?: boolean;
   customCaCertPath?: string;
   sshPort?: number;
 }

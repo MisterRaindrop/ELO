@@ -4,6 +4,9 @@ import MoshiCore
 enum SystemRoute: Hashable {
     case connection, diagnostics, envDoctor, aiSettings, agentDefaults, runtimeControls, botControl, gitDefaults, knowledgeBase, pluginWorkers, worktreeCleanup, usage, voice, hosts, mcpServers, sessionMode, appearance, shortcuts, notifications, securityAndData, storage, about
     case workspaces, unlinkedSessions, automations
+    case general, aiAgent, botHub, cloud, gitHub, mcpHub, addDevice
+    case nodeDetail(nodeID: String)
+    case nodeDiagnostics(nodeID: String)
 }
 
 /// The settings tab: one plain list, the paired Mac on top.
@@ -266,7 +269,7 @@ struct SystemHomeView: View {
 
     private var activeRouteLabel: String {
         store.isRemote
-            ? MacConnectionRoute.activeRouteLabel(for: store.macClient?.credentials.baseURL, language: lang)
+            ? store.activeRoute.shortLabel(in: lang)
             : store.preferences.resolvedConnectionPath
     }
 
@@ -343,6 +346,15 @@ struct SystemHomeView: View {
         case .securityAndData: SecurityAndDataSettingsView()
         case .storage: CacheRecoveryView()
         case .about: SystemAboutView()
+        case .general: GeneralSettingsView()
+        case .aiAgent: SettingsAIAgentHubView()
+        case .botHub: SettingsBotHubView(coordinator: coordinator)
+        case .cloud: SettingsCloudView()
+        case .gitHub: SettingsGitWorktreeHubView()
+        case .mcpHub: SettingsMCPPluginsHubView()
+        case .addDevice: SettingsAddDeviceView()
+        case .nodeDetail(let nodeID): SettingsNodeDetailView(nodeID: nodeID, path: $path)
+        case .nodeDiagnostics(let nodeID): SingleNodeDiagnosticsView(nodeID: nodeID)
         }
     }
 }

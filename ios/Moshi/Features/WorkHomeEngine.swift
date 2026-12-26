@@ -1,0 +1,689 @@
+import Foundation
+import MoshiCore
+
+struct WorkHomeProjection: Equatable, Sendable {
+    let active: [MinimalWorkHomeItem]
+    let idle: [MinimalWorkHomeItem]
+
+    var waitingCount: Int { active.count { $0.status == .waiting } }
+}
+
+enum WorkHomeEngine {
+    @MainActor
+    static func build(
+        topology: WorkspaceTopology,
+        isRemote: Bool,
+        macName: String,
+        botSnapshot: JSONValue,
+        localBots: [Bot],
+        localMessages: [ChatMessage],
+        archivedSessionIDs: Set<String> = [],
+        now: Date = .now
+    ) -> WorkHomeProjection {
+        var active: [MinimalWorkHomeItem] = []
+        var idle: [MinimalWorkHomeItem] = []
+
+        func append(_ item: MinimalWorkHomeItem) {
+            switch item.status {
+            case .waiting, .running: active.append(item)
+            case .idle: idle.append(item)
+            }
+        }
+
+        for item in topology.sessions where !archivedSessionIDs.contains(item.id) {
+            let session = item.session
+            let status: MinimalWorkHomeStatus = switch item.column {
+            case .waiting: .waiting
+            case .running: .running
+            case .paused, .done, .failed, .unavailable: .idle
+            }
+            let host = item.host?.name ?? session.hostID
+            let isLocal = ["mac", "local", "localhost"].contains(session.hostID.lowercased())
+                || (!macName.isEmpty && host.caseInsensitiveCompare(macName) == .orderedSame)
+            let date = session.activityDate ?? item.task?.updatedAt
+            append(MinimalWorkHomeItem(
+                id: "session:\(item.id)", target: .session(id: item.id), isBot: false,
+                title: session.name, projectLabel: projectLabel(for: item), hostLabel: isLocal ? "本机" : host,
+                status: status, timeText: relativeTimeLabel(from: date, now: now), sortDate: date ?? .distantPast
+            ))
+        }
+
+        func appendBot(id: String, title: String, status: MinimalWorkHomeStatus, date: Date?) {
+            append(MinimalWorkHomeItem(
+                id: "bot:\(id)", target: .botConversation(id: id), isBot: true,
+                title: title, projectLabel: "Bot", hostLabel: "本机",
+                status: status, timeText: relativeTimeLabel(from: date, now: now), sortDate: date ?? .distantPast
+            ))
+        }
+
+        if isRemote {
+            var botNames: [String: String] = [:]
+            for bot in botSnapshot["bots"].array {
+                if let id = bot["id"].string { botNames[id] = bot["name"].string }
+            }
+            for conversation in botSnapshot["conversations"].array {
+                let kind = conversation["kind"].string
+                guard kind == "direct" || kind == "group",
+                      let id = conversation["id"].string, !id.isEmpty else { continue }
+                let member = conversation["memberIds"].array.first?.string
+                let title = kind == "group"
+                    ? (conversation["name"].string ?? "群聊")
+                    : (member.flatMap { botNames[$0] } ?? conversation["name"].string ?? "Bot")
+                let status: MinimalWorkHomeStatus = switch BotMonitor.status(botSnapshot, id) {
+                case .needsYou: .waiting
+                case .running: .running
+                case .idle: .idle
+                }
+                let date = conversation["updatedAt"].string.flatMap(BotListTime.date)
+                appendBot(id: id, title: title, status: status, date: date)
+            }
+        } else {
+            var lastMessageDates: [String: Date] = [:]
+            for message in localMessages { lastMessageDates[message.botID] = message.createdAt }
+            for bot in localBots {
+                appendBot(id: bot.id, title: bot.name, status: .idle, date: lastMessageDates[bot.id])
+            }
+        }
+
+        active.sort { left, right in
+            if left.status != right.status { return left.status == .waiting }
+            return recentFirst(left, right)
+        }
+        idle.sort(by: recentFirst)
+        return WorkHomeProjection(active: active, idle: idle)
+    }
+
+    static func relativeTimeLabel(from date: Date?, now: Date = .now) -> String {
+        guard let date else { return "" }
+        let minutes = Int(max(0, now.timeIntervalSince(date)) / 60)
+        if minutes == 0 { return "刚刚" }
+        if minutes < 60 { return "\(minutes)m" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours)h" }
+        if hours < 48 { return "昨天" }
+        return "\(hours / 24)天前"
+    }
+
+    private static func projectLabel(for item: ResolvedSession) -> String {
+        if let name = item.project?.name ?? item.worktree?.projectName { return name }
+        let directory = item.session.directory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = (directory as NSString).lastPathComponent
+        return ["", "/", "~", ".", ".."].contains(name) ? "Work" : name
+    }
+
+    private static func recentFirst(_ left: MinimalWorkHomeItem, _ right: MinimalWorkHomeItem) -> Bool {
+        if left.sortDate != right.sortDate { return left.sortDate > right.sortDate }
+        return left.title < right.title
+    }
+}
+
+// MARK: - 3-Bucket Work Inbox Model (Inbox / Working / Archived)
+
+enum WorkInboxItemTone: Equatable, Hashable, Sendable {
+    case waiting
+    case failed
+    case completed
+    case running
+    case idle
+}
+
+enum WorkInboxTarget: Equatable, Hashable, Sendable {
+    case session(id: String)
+    case botConversation(id: String)
+    case connectorAccess(requestID: String)
+}
+
+struct WorkInboxRowItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let target: WorkInboxTarget
+    let title: String
+    let projectLabel: String
+    let hostLabel: String
+    let tone: WorkInboxItemTone
+    let statusLabel: String
+    let timeText: String
+    let sortDate: Date
+    let unread: Bool
+    let priorityRank: Int
+    let canArchive: Bool
+    let canUnarchive: Bool
+    let sessionID: String?
+    let inboxItem: MobileInboxItem?
+
+    var metaMonoText: String {
+        "\(projectLabel) · \(hostLabel)"
+    }
+}
+
+struct WorkInboxProjection: Equatable, Sendable {
+    let inbox: [WorkInboxRowItem]
+    let working: [WorkInboxRowItem]
+    let archived: [WorkInboxRowItem]
+
+    var waitingCount: Int {
+        inbox.count { $0.tone == .waiting }
+    }
+}
+
+/// Persists local archive markers (`threadKey -> eventId`) for inbox items that either
+/// come from fallback/offline snapshots or aren't directly settleable on the Mac host.
+/// Whenever a thread emits a newer `eventId`, the stale local archive mark no longer matches
+/// and the thread automatically resurfaces in the Inbox.
+struct WorkInboxLocalArchiveStore: Sendable {
+    private static let key = "moshi.workInboxLocalArchivedEvents.v1"
+    private static let lock = NSLock()
+
+    static func load(defaults: UserDefaults = .standard) -> [String: String] {
+        lock.withLock {
+            defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+        }
+    }
+
+    @discardableResult
+    static func setArchived(
+        _ archived: Bool,
+        threadKey: String,
+        eventID: String,
+        defaults: UserDefaults = .standard
+    ) -> [String: String] {
+        lock.withLock {
+            var map = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+            guard !threadKey.isEmpty else { return map }
+            if archived {
+                map[threadKey] = eventID
+            } else {
+                map.removeValue(forKey: threadKey)
+            }
+            if map.isEmpty {
+                defaults.removeObject(forKey: key)
+            } else {
+                defaults.set(map, forKey: key)
+            }
+            return map
+        }
+    }
+}
+
+extension WorkHomeEngine {
+    @MainActor
+    static func buildInbox(
+        inboxSnapshot: MobileInboxSnapshot?,
+        topology: WorkspaceTopology,
+        isRemote: Bool,
+        macName: String,
+        botSnapshot: JSONValue,
+        localBots: [Bot],
+        localMessages: [ChatMessage],
+        archivedSessionIDs: Set<String> = [],
+        localArchivedEvents: [String: String] = [:],
+        optimisticallyArchivedIDs: Set<String> = [],
+        optimisticallyUnarchivedIDs: Set<String> = [],
+        now: Date = .now
+    ) -> WorkInboxProjection {
+        var inbox: [WorkInboxRowItem] = []
+        var working: [WorkInboxRowItem] = []
+        var archived: [WorkInboxRowItem] = []
+
+        var coveredSessionIDs: Set<String> = []
+        var coveredBotConvIDs: Set<String> = []
+
+        let hasLiveInbox = inboxSnapshot != nil && inboxSnapshot?.isFallback == false
+
+        if let snapshot = inboxSnapshot, hasLiveInbox {
+            for item in snapshot.items {
+                // Enforce Dual-World isolation: never leak Chat world conversations into Work Home.
+                guard item.source != .dailyChat else { continue }
+                guard let target = target(for: item) else { continue }
+
+                if let sid = item.sessionId, !sid.isEmpty { coveredSessionIDs.insert(sid) }
+                if let botID = item.botConversationId, !botID.isEmpty { coveredBotConvIDs.insert(botID) }
+
+                let isLocallyArchived = isItemLocallyArchived(
+                    threadKey: item.threadKey,
+                    eventID: item.eventId,
+                    sessionID: item.sessionId,
+                    archivedSessionIDs: archivedSessionIDs,
+                    localArchivedEvents: localArchivedEvents
+                )
+                let isOptimisticallyArchived = optimisticallyArchivedIDs.contains(item.threadKey)
+                let isOptimisticallyUnarchived = optimisticallyUnarchivedIDs.contains(item.threadKey)
+
+                let resolvedBucket: InboxBucket = {
+                    if item.bucket == .working { return .working }
+                    if isOptimisticallyArchived { return .settled }
+                    if isOptimisticallyUnarchived { return .inbox }
+                    if item.bucket == .settled || isLocallyArchived { return .settled }
+                    return .inbox
+                }()
+
+                let resolvedSession = item.sessionId.flatMap { topology.sessionsByID[$0] }
+                let date = item.timestamp > 0 ? Date(timeIntervalSince1970: item.timestamp / 1_000) : nil
+                let (tone, statusLabel, priorityRank) = presentation(
+                    for: item,
+                    isArchivedBucket: resolvedBucket == .settled
+                )
+
+                let row = WorkInboxRowItem(
+                    id: item.threadKey,
+                    target: target,
+                    title: item.title,
+                    projectLabel: projectLabel(for: item, resolved: resolvedSession),
+                    hostLabel: hostLabel(hostID: item.hostId, hostName: item.hostName, resolved: resolvedSession, macName: macName),
+                    tone: tone,
+                    statusLabel: statusLabel,
+                    timeText: relativeTimeLabel(from: date, now: now),
+                    sortDate: date ?? .distantPast,
+                    unread: item.unread,
+                    priorityRank: priorityRank,
+                    canArchive: resolvedBucket == .inbox,
+                    canUnarchive: resolvedBucket == .settled && (item.actions.contains(.unarchive) || isLocallyArchived),
+                    sessionID: item.sessionId,
+                    inboxItem: item
+                )
+
+                switch resolvedBucket {
+                case .inbox: inbox.append(row)
+                case .working: working.append(row)
+                case .settled: archived.append(row)
+                }
+            }
+        }
+
+        // Supplement any sessions not covered by Mac's mobile:inbox snapshot (or full fallback when offline).
+        for item in topology.sessions where !coveredSessionIDs.contains(item.id) {
+            let session = item.session
+            let key = "session:\(item.id)"
+            let date = session.activityDate ?? item.task?.updatedAt
+            let eventID = "local:\(item.column.rawValue):\(Int(date?.timeIntervalSince1970 ?? 0))"
+            let isLocallyArchived = archivedSessionIDs.contains(item.id) || localArchivedEvents[key] == eventID
+            let isOptimisticallyArchived = optimisticallyArchivedIDs.contains(key)
+            let isOptimisticallyUnarchived = optimisticallyUnarchivedIDs.contains(key)
+
+            let hostText = hostLabel(hostID: session.hostID, hostName: item.host?.name, resolved: item, macName: macName)
+            let projectText = projectLabel(for: item)
+            let time = relativeTimeLabel(from: date, now: now)
+
+            if item.column == .running {
+                working.append(WorkInboxRowItem(
+                    id: key,
+                    target: .session(id: item.id),
+                    title: session.name,
+                    projectLabel: projectText,
+                    hostLabel: hostText,
+                    tone: .running,
+                    statusLabel: "工作中",
+                    timeText: time,
+                    sortDate: date ?? .distantPast,
+                    unread: false,
+                    priorityRank: 0,
+                    canArchive: false,
+                    canUnarchive: false,
+                    sessionID: item.id,
+                    inboxItem: nil
+                ))
+                continue
+            }
+
+            // When live Mac inbox is active, uncovered sessions are typically plain idle terminals
+            // or already-settled sessions, except active waiting/failed states.
+            let defaultInInbox: Bool = switch item.column {
+            case .waiting, .failed: true
+            case .done: !hasLiveInbox
+            case .paused, .unavailable, .running: false
+            }
+
+            let inInbox: Bool = {
+                if isOptimisticallyArchived { return false }
+                if isOptimisticallyUnarchived { return true }
+                return defaultInInbox && !isLocallyArchived
+            }()
+
+            let (tone, statusLabel, priorityRank): (WorkInboxItemTone, String, Int) = {
+                switch item.column {
+                case .waiting:
+                    let label: String = switch session.attentionType ?? session.programStatusKind {
+                    case "permission": "等批准"
+                    case "plan": "等确认"
+                    case "question": "等回答"
+                    case "choice": "等你选择"
+                    default: "待处理"
+                    }
+                    return (.waiting, inInbox ? label : "已归档", label == "等批准" ? 0 : 1)
+                case .failed:
+                    return (.failed, inInbox ? "失败" : "已归档", 2)
+                case .done:
+                    return (.completed, inInbox ? "已完成" : "已归档", 4)
+                case .paused, .unavailable, .running:
+                    return (.idle, isLocallyArchived ? "已归档" : "空闲", 6)
+                }
+            }()
+
+            let row = WorkInboxRowItem(
+                id: key,
+                target: .session(id: item.id),
+                title: session.name,
+                projectLabel: projectText,
+                hostLabel: hostText,
+                tone: tone,
+                statusLabel: statusLabel,
+                timeText: time,
+                sortDate: date ?? .distantPast,
+                unread: inInbox && (item.column == .waiting || item.column == .failed),
+                priorityRank: priorityRank,
+                canArchive: inInbox,
+                canUnarchive: !inInbox && (isLocallyArchived || defaultInInbox),
+                sessionID: item.id,
+                inboxItem: nil
+            )
+            if inInbox { inbox.append(row) } else { archived.append(row) }
+        }
+
+        // Supplement running/waiting Bots not already present in the live inbox snapshot.
+        if isRemote {
+            var botNames: [String: String] = [:]
+            for bot in botSnapshot["bots"].array {
+                if let id = bot["id"].string { botNames[id] = bot["name"].string }
+            }
+            for conversation in botSnapshot["conversations"].array {
+                let kind = conversation["kind"].string
+                guard kind == "direct" || kind == "group",
+                      let id = conversation["id"].string, !id.isEmpty,
+                      !coveredBotConvIDs.contains(id) else { continue }
+                let member = conversation["memberIds"].array.first?.string
+                let title = kind == "group"
+                    ? (conversation["name"].string ?? "群聊")
+                    : (member.flatMap { botNames[$0] } ?? conversation["name"].string ?? "Bot")
+                let date = conversation["updatedAt"].string.flatMap(BotListTime.date)
+                let key = "bot:\(id)"
+                let eventID = "bot:\(Int(date?.timeIntervalSince1970 ?? 0))"
+                let isLocallyArchived = localArchivedEvents[key] == eventID
+                let isOptimisticallyArchived = optimisticallyArchivedIDs.contains(key)
+                let isOptimisticallyUnarchived = optimisticallyUnarchivedIDs.contains(key)
+                let status = BotMonitor.status(botSnapshot, id)
+                let time = relativeTimeLabel(from: date, now: now)
+
+                switch status {
+                case .running:
+                    working.append(WorkInboxRowItem(
+                        id: key, target: .botConversation(id: id), title: title,
+                        projectLabel: "Bot", hostLabel: "本机", tone: .running, statusLabel: "工作中",
+                        timeText: time, sortDate: date ?? .distantPast, unread: false, priorityRank: 0,
+                        canArchive: false, canUnarchive: false, sessionID: nil, inboxItem: nil
+                    ))
+                case .needsYou:
+                    let inInbox = !isOptimisticallyArchived && (isOptimisticallyUnarchived || !isLocallyArchived)
+                    let row = WorkInboxRowItem(
+                        id: key, target: .botConversation(id: id), title: title,
+                        projectLabel: "Bot", hostLabel: "本机", tone: .waiting,
+                        statusLabel: inInbox ? "待处理" : "已归档", timeText: time, sortDate: date ?? .distantPast,
+                        unread: inInbox, priorityRank: 1, canArchive: inInbox,
+                        canUnarchive: !inInbox && isLocallyArchived, sessionID: nil, inboxItem: nil
+                    )
+                    if inInbox { inbox.append(row) } else { archived.append(row) }
+                case .idle:
+                    if !hasLiveInbox {
+                        archived.append(WorkInboxRowItem(
+                            id: key, target: .botConversation(id: id), title: title,
+                            projectLabel: "Bot", hostLabel: "本机", tone: .idle, statusLabel: "空闲",
+                            timeText: time, sortDate: date ?? .distantPast, unread: false, priorityRank: 6,
+                            canArchive: false, canUnarchive: false, sessionID: nil, inboxItem: nil
+                        ))
+                    }
+                }
+            }
+        } else if !hasLiveInbox {
+            var lastMessageDates: [String: Date] = [:]
+            for message in localMessages { lastMessageDates[message.botID] = message.createdAt }
+            for bot in localBots where !coveredBotConvIDs.contains(bot.id) {
+                let date = lastMessageDates[bot.id]
+                archived.append(WorkInboxRowItem(
+                    id: "bot:\(bot.id)", target: .botConversation(id: bot.id), title: bot.name,
+                    projectLabel: "Bot", hostLabel: "本机", tone: .idle, statusLabel: "空闲",
+                    timeText: relativeTimeLabel(from: date, now: now), sortDate: date ?? .distantPast,
+                    unread: false, priorityRank: 6, canArchive: false, canUnarchive: false,
+                    sessionID: nil, inboxItem: nil
+                ))
+            }
+        }
+
+        inbox.sort { left, right in
+            if left.priorityRank != right.priorityRank { return left.priorityRank < right.priorityRank }
+            if left.sortDate != right.sortDate { return left.sortDate > right.sortDate }
+            return left.title < right.title
+        }
+        working.sort(by: inboxRecentFirst)
+        archived.sort(by: inboxRecentFirst)
+        return WorkInboxProjection(inbox: inbox, working: working, archived: archived)
+    }
+
+    private static func inboxRecentFirst(_ left: WorkInboxRowItem, _ right: WorkInboxRowItem) -> Bool {
+        if left.sortDate != right.sortDate { return left.sortDate > right.sortDate }
+        return left.title < right.title
+    }
+
+    private static func isItemLocallyArchived(
+        threadKey: String,
+        eventID: String,
+        sessionID: String?,
+        archivedSessionIDs: Set<String>,
+        localArchivedEvents: [String: String]
+    ) -> Bool {
+        if localArchivedEvents[threadKey] == eventID { return true }
+        if let sessionID, !sessionID.isEmpty, archivedSessionIDs.contains(sessionID) { return true }
+        return false
+    }
+
+    private static func target(for item: MobileInboxItem) -> WorkInboxTarget? {
+        switch item.source {
+        case .session, .structuredChat:
+            guard let sid = item.sessionId, !sid.isEmpty else { return nil }
+            return .session(id: sid)
+        case .bot:
+            if let convID = item.botConversationId, !convID.isEmpty {
+                return .botConversation(id: convID)
+            }
+            if let sid = item.sessionId, !sid.isEmpty {
+                return .session(id: sid)
+            }
+            return nil
+        case .connectorAccess:
+            guard let reqID = item.accessRequestId, !reqID.isEmpty else { return nil }
+            return .connectorAccess(requestID: reqID)
+        case .dailyChat:
+            return nil
+        }
+    }
+
+    private static func presentation(
+        for item: MobileInboxItem,
+        isArchivedBucket: Bool
+    ) -> (tone: WorkInboxItemTone, label: String, rank: Int) {
+        switch item.state {
+        case .waiting:
+            let label: String = if item.source == .connectorAccess || item.waitingKind == .permission {
+                "等批准"
+            } else {
+                switch item.waitingKind {
+                case .plan: "等确认"
+                case .question: "等回答"
+                case .choice: "等你选择"
+                case .bell, .waiting, .none: "待处理"
+                case .permission: "等批准"
+                }
+            }
+            let rank = item.isApproval ? 0 : 1
+            return (.waiting, isArchivedBucket ? "已归档" : label, rank)
+        case .failed:
+            return (.failed, isArchivedBucket ? "已归档" : "失败", 2)
+        case .interrupted:
+            return (.waiting, isArchivedBucket ? "已归档" : "已中断", 3)
+        case .completed:
+            return (.completed, isArchivedBucket ? "已归档" : "已完成", item.unread ? 4 : 5)
+        case .running:
+            return (.running, "工作中", 0)
+        case .idle, .unknown:
+            return (.idle, (item.archived || isArchivedBucket) ? "已归档" : "空闲", 6)
+        }
+    }
+
+    private static func projectLabel(for item: MobileInboxItem, resolved: ResolvedSession?) -> String {
+        if item.source == .bot || item.source == .connectorAccess { return "Bot" }
+        if let resolved { return projectLabel(for: resolved) }
+        if let dir = item.directory?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty {
+            let name = (dir as NSString).lastPathComponent
+            if !["", "/", "~", ".", ".."].contains(name) { return name }
+        }
+        return "Work"
+    }
+
+    private static func hostLabel(
+        hostID: String?,
+        hostName: String?,
+        resolved: ResolvedSession?,
+        macName: String
+    ) -> String {
+        let rawHostID = (hostID ?? resolved?.session.hostID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawName = (hostName ?? resolved?.host?.name ?? rawHostID).trimmingCharacters(in: .whitespacesAndNewlines)
+        let isLocal = ["mac", "local", "localhost"].contains(rawHostID.lowercased())
+            || (!macName.isEmpty && rawName.caseInsensitiveCompare(macName) == .orderedSame)
+        if isLocal { return "本机" }
+        return rawName.isEmpty ? "本机" : rawName
+    }
+}
+
+/// Shared live store backing both `MinimalWorkHomeView` and its pushed `WorkArchivedListView`
+/// so swipe-to-archive / unarchive updates both screens instantaneously and stays synced with Mac.
+@Observable @MainActor
+final class WorkInboxStore {
+    static let shared = WorkInboxStore()
+
+    private(set) var inboxSnapshot: MobileInboxSnapshot?
+    private(set) var inboxClient: MacClient?
+    private(set) var archivedSessionIDs: Set<String> = SessionArchiveStore.archivedIDs()
+    private(set) var localArchivedEvents: [String: String] = WorkInboxLocalArchiveStore.load()
+    private(set) var optimisticallyArchivedIDs: Set<String> = []
+    private(set) var optimisticallyUnarchivedIDs: Set<String> = []
+    private(set) var loading = false
+    private(set) var errorMessage: String?
+
+    func activeSnapshot(for store: WorkspaceStore) -> MobileInboxSnapshot? {
+        guard store.isRemote, inboxClient === store.macClient else { return nil }
+        return inboxSnapshot
+    }
+
+    func syncClientIfNeeded(_ store: WorkspaceStore) {
+        if inboxClient !== store.macClient {
+            inboxClient = store.macClient
+            inboxSnapshot = nil
+            errorMessage = nil
+            optimisticallyArchivedIDs.removeAll()
+            optimisticallyUnarchivedIDs.removeAll()
+        }
+        reloadLocalArchives()
+    }
+
+    func reloadLocalArchives() {
+        archivedSessionIDs = SessionArchiveStore.archivedIDs()
+        localArchivedEvents = WorkInboxLocalArchiveStore.load()
+    }
+
+    func refresh(store: WorkspaceStore, silent: Bool) async {
+        syncClientIfNeeded(store)
+        guard store.isRemote, let client = store.macClient else { return }
+        if !silent { loading = true }
+        defer { if !silent { loading = false } }
+        do {
+            let next = try await store.mobileInbox()
+            guard store.macClient === client, !Task.isCancelled else { return }
+            inboxClient = client
+            inboxSnapshot = next
+            errorMessage = nil
+        } catch {
+            guard store.macClient === client, !Task.isCancelled else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func markReadIfNeeded(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+        guard let inboxItem = item.inboxItem,
+              inboxSnapshot?.isFallback == false,
+              inboxItem.unread,
+              inboxItem.actions.contains(.markRead),
+              let client = store.macClient else { return }
+        do {
+            let next = try await store.performInboxAction(.markRead, event: inboxItem.event)
+            guard store.macClient === client else { return }
+            inboxClient = client
+            inboxSnapshot = next
+        } catch {
+            // Non-fatal: keep navigation smooth even if markRead transiently fails.
+        }
+    }
+
+    func archive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+        optimisticallyUnarchivedIDs.remove(item.id)
+        optimisticallyArchivedIDs.insert(item.id)
+        defer { optimisticallyArchivedIDs.remove(item.id) }
+
+        if let inboxItem = item.inboxItem,
+           inboxSnapshot?.isFallback == false,
+           inboxItem.actions.contains(.archive),
+           let client = store.macClient {
+            do {
+                let next = try await store.performInboxAction(.archive, event: inboxItem.event)
+                guard store.macClient === client else { return }
+                inboxClient = client
+                inboxSnapshot = next
+                errorMessage = nil
+                return
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+
+        // Local archive fallback (offline / non-settleable thread / legacy host).
+        if let inboxItem = item.inboxItem {
+            localArchivedEvents = WorkInboxLocalArchiveStore.setArchived(
+                true, threadKey: inboxItem.threadKey, eventID: inboxItem.eventId
+            )
+        } else {
+            if let sid = item.sessionID, !sid.isEmpty {
+                archivedSessionIDs = SessionArchiveStore.setArchived(true, sessionID: sid)
+            } else {
+                let eventID = "bot:\(Int(item.sortDate.timeIntervalSince1970))"
+                localArchivedEvents = WorkInboxLocalArchiveStore.setArchived(
+                    true, threadKey: item.id, eventID: eventID
+                )
+            }
+        }
+    }
+
+    func unarchive(_ item: WorkInboxRowItem, store: WorkspaceStore) async {
+        optimisticallyArchivedIDs.remove(item.id)
+        optimisticallyUnarchivedIDs.insert(item.id)
+        defer { optimisticallyUnarchivedIDs.remove(item.id) }
+
+        // Always clear any local archive marks first.
+        if let sid = item.sessionID, !sid.isEmpty, archivedSessionIDs.contains(sid) {
+            archivedSessionIDs = SessionArchiveStore.setArchived(false, sessionID: sid)
+        }
+        if localArchivedEvents[item.id] != nil {
+            localArchivedEvents = WorkInboxLocalArchiveStore.setArchived(false, threadKey: item.id, eventID: "")
+        }
+
+        if let inboxItem = item.inboxItem,
+           inboxSnapshot?.isFallback == false,
+           inboxItem.actions.contains(.unarchive),
+           let client = store.macClient {
+            do {
+                let next = try await store.performInboxAction(.unarchive, event: inboxItem.event)
+                guard store.macClient === client else { return }
+                inboxClient = client
+                inboxSnapshot = next
+                errorMessage = nil
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}

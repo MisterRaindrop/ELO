@@ -103,30 +103,41 @@ struct SyncedSettingsList<Snapshot, Icon: View, Content: View>: View {
         List {
             if !store.isRemote {
                 Section {
-                    VStack(spacing: 12) {
+                    VStack(spacing: 10) {
                         icon().foregroundStyle(palette.secondary).accessibilityHidden(true)
                         Text(lang.t("Pair Your Mac First", zh: "请先配对 Mac"))
-                            .font(.headline).foregroundStyle(palette.ink)
+                            .font(EloTypography.settingsTitle)
+                            .tracking(EloTypography.settingsTitleTracking)
+                            .foregroundStyle(palette.ink)
                         Text(pairingHint)
-                            .font(.footnote).foregroundStyle(palette.secondary)
+                            .font(EloTypography.settingsSubtitle)
+                            .foregroundStyle(palette.secondary)
+                            .lineSpacing(1.5)
                             .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
-                    .listRowBackground(palette.card)
+                    .padding(.vertical, 20)
+                    .listRowBackground(palette.settingsCard)
                 }
             } else if let snapshot {
                 feedback
                 content(snapshot)
             } else if let message = page.loadError {
                 Section {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 14))
                                 .foregroundStyle(palette.need).accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(failureTitle).font(.subheadline.weight(.semibold)).foregroundStyle(palette.ink)
-                                Text(message).font(.footnote).foregroundStyle(palette.secondary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(failureTitle)
+                                    .font(EloTypography.settingsRow)
+                                    .tracking(EloTypography.settingsRowTracking)
+                                    .foregroundStyle(palette.ink)
+                                Text(message)
+                                    .font(EloTypography.settingsSubtitle)
+                                    .foregroundStyle(palette.secondary)
+                                    .lineSpacing(1.5)
                             }
                         }
                         Button(lang.t("Retry", zh: "重试")) {
@@ -135,25 +146,24 @@ struct SyncedSettingsList<Snapshot, Icon: View, Content: View>: View {
                         }
                         .buttonStyle(PrimaryCapsuleStyle())
                     }
-                    .padding(.vertical, 6)
-                    .listRowBackground(palette.card)
+                    .padding(.vertical, 4)
+                    .listRowBackground(palette.settingsCard)
                 }
             } else if page.isLoading {
                 Section {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small).tint(palette.secondary)
-                        Text(loadingTitle).font(.subheadline).foregroundStyle(palette.secondary)
+                        Text(loadingTitle)
+                            .font(EloTypography.settingsValue)
+                            .foregroundStyle(palette.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 8)
-                    .listRowBackground(palette.card)
+                    .padding(.vertical, 6)
+                    .listRowBackground(palette.settingsCard)
                 }
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(palette.background)
-        .tint(palette.ink)
+        .eloSettingsListChrome()
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -173,9 +183,12 @@ struct SyncedSettingsList<Snapshot, Icon: View, Content: View>: View {
     @ViewBuilder private var feedback: some View {
         if let notice = page.notice {
             Section {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill").accessibilityHidden(true)
-                    Text(notice).font(.footnote.weight(.medium))
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13))
+                        .accessibilityHidden(true)
+                    Text(notice)
+                        .font(EloTypography.settingsSubtitle.weight(.medium))
                     Spacer(minLength: 8)
                 }
                 .foregroundStyle(palette.ok)
@@ -184,12 +197,20 @@ struct SyncedSettingsList<Snapshot, Icon: View, Content: View>: View {
         }
         if let error = page.actionError {
             Section {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(palette.bad).accessibilityHidden(true)
-                    Text(error).font(.footnote).foregroundStyle(palette.bad)
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.bad)
+                        .accessibilityHidden(true)
+                    Text(error)
+                        .font(EloTypography.settingsSubtitle)
+                        .foregroundStyle(palette.bad)
+                        .lineSpacing(1.5)
                     Spacer(minLength: 8)
                     Button { page.actionError = nil } label: {
-                        Image(systemName: "xmark").font(.caption.weight(.semibold)).foregroundStyle(palette.secondary)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.secondary)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(lang.t("Dismiss", zh: "关闭"))
@@ -209,17 +230,23 @@ struct SettingsToggleRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.body).foregroundStyle(palette.ink)
-                Text(caption).font(.caption).foregroundStyle(palette.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(EloTypography.settingsRow)
+                    .tracking(EloTypography.settingsRowTracking)
+                    .foregroundStyle(palette.ink)
+                Text(caption)
+                    .font(EloTypography.settingsSubtitle)
+                    .foregroundStyle(palette.secondary)
+                    .lineSpacing(1.5)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Toggle("", isOn: isOn).labelsHidden().tint(palette.ok)
+            Toggle("", isOn: isOn).labelsHidden().tint(palette.switchOn)
                 .disabled(disabled).accessibilityLabel(title)
         }
         .padding(.vertical, 2)
-        .listRowBackground(palette.card)
+        .listRowBackground(palette.settingsCard)
     }
 }
 

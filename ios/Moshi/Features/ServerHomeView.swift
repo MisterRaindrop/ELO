@@ -6,9 +6,11 @@ struct ServerHomeView: View {
     let coordinator: NavigationCoordinator
 
     @Environment(WorkspaceStore.self) private var store
+    @Environment(NodeDiscoveryCoordinator.self) private var injectedDiscovery: NodeDiscoveryCoordinator?
     @Environment(\.moshiPalette) private var palette
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.eloLanguage) private var lang
+    private var discovery: NodeDiscoveryCoordinator { injectedDiscovery ?? .shared }
     @State private var editMode: EditMode = .inactive
     @State private var showMissingHosts = false
     @State private var managingHost: Host?
@@ -64,6 +66,9 @@ struct ServerHomeView: View {
             .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             .listRowBackground(palette.background)
 
+            if let notice = discovery.autoSwitchedNotice {
+                autoSwitchBanner(notice)
+            }
             if store.isRemote, store.connectionError != nil, let diagnosis = store.localizedConnectionDiagnosis(in: lang) {
                 connectionCard(diagnosis)
             }
@@ -131,11 +136,13 @@ struct ServerHomeView: View {
                 }
                 recentSection(scopedSessions, topology: topology)
                 serverSection(topology: topology, effectiveIDs: effectiveIDs, query: query, scopedSessions: scopedSessions)
+                relayNodesSection
                 missingHosts(scopedSessions.filter { $0.linkIssue == .missingHost }, topology: topology)
             } else {
                 searchResults(scopedSessions, topology: topology, limit: activeSavedView == nil ? 20 : scopedSessions.count)
                 if activeSavedView == nil {
                     serverSection(topology: topology, effectiveIDs: effectiveIDs, query: query, scopedSessions: scopedSessions)
+                    relayNodesSection
                 }
             }
         }
@@ -235,6 +242,41 @@ struct ServerHomeView: View {
         coordinator.openTerminal(sessionID, siblings: topology.siblings(for: sessionID).map(\.id))
     }
 
+    private func autoSwitchBanner(_ notice: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(palette.accent)
+            Text(notice)
+                .font(.footnote)
+                .foregroundStyle(palette.ink)
+            Spacer(minLength: 4)
+            if let macNode = discovery.catalog?.macNode, !discovery.isNodeActive(macNode, in: store) {
+                Button(lang.t("Try Mac", zh: "切回 Mac")) {
+                    Task { _ = await discovery.switchToNode(macNode, store: store, verifyFirst: true) }
+                }
+                .font(.footnote.weight(.semibold))
+                .buttonStyle(.borderless)
+            }
+            Button {
+                discovery.dismissAutoSwitchedNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(lang.t("Dismiss", zh: "关闭"))
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.card, in: .rect(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(palette.line, lineWidth: 1))
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 4, trailing: 16))
+        .listRowBackground(palette.background)
+    }
+
     private func connectionCard(_ diagnosis: ConnectionDiagnosis) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Label(diagnosis.cause, systemImage: "exclamationmark.triangle")
@@ -243,12 +285,31 @@ struct ServerHomeView: View {
             Text(diagnosis.check)
                 .font(.footnote)
                 .foregroundStyle(palette.secondary)
-            Button(lang.t("Connection Settings", zh: "连接设置")) {
-                coordinator.systemPath = [.connection]
-                coordinator.selectTab(.system)
+            HStack(spacing: 12) {
+                if !store.isUplink, let onlineNode = discovery.onlineCoreReadyUplinkNodes.first {
+                    Button {
+                        Task { _ = await discovery.switchToNode(onlineNode, store: store, verifyFirst: true) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if discovery.switchingNodeID == onlineNode.id {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "bolt.horizontal.fill")
+                            }
+                            Text(lang.t("Connect via Relay: \(onlineNode.name)", zh: "经中继直连：\(onlineNode.name)"))
+                        }
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .buttonStyle(.borderless)
+                    .disabled(discovery.switchingNodeID != nil)
+                }
+                Button(lang.t("Connection Settings", zh: "连接设置")) {
+                    coordinator.systemPath = [.connection]
+                    coordinator.selectTab(.system)
+                }
+                .font(.footnote.weight(.medium))
+                .buttonStyle(.borderless)
             }
-            .font(.footnote.weight(.medium))
-            .buttonStyle(.borderless)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -580,6 +641,11 @@ struct ServerHomeView: View {
         }
         .listRowBackground(palette.background)
         .contextMenu {
+            if let directNode = discovery.directUplinkNode(for: host), !discovery.isNodeActive(directNode, in: store) {
+                Button(lang.t("Connect Directly via Relay", zh: "经中继直连这台主机"), systemImage: "point.3.connected.trianglepath.dotted") {
+                    Task { _ = await discovery.switchToNode(directNode, store: store, verifyFirst: true) }
+                }
+            }
             Button(lang.t("Host Connection & Mosh…", zh: "主机连接与 Mosh 设置…"), systemImage: "network") { managingHost = host }
             if host.online {
                 Button(lang.t("New Session on This Host…", zh: "在这台主机新建会话…"), systemImage: "terminal") { creation.pick(hostID: host.id) }
@@ -589,6 +655,168 @@ struct ServerHomeView: View {
             }
         }
         .accessibilityIdentifier("home.server.\(host.id)")
+    }
+
+    @ViewBuilder
+    private var relayNodesSection: some View {
+        let nodes = discovery.allNodes
+        let showJoinCard = discovery.canOneTapJoinMacSpace
+        if showJoinCard || nodes.count > 1 || !discovery.uplinkNodes.isEmpty {
+            Section {
+                if showJoinCard, let status = discovery.macSpaceStatus {
+                    HStack(spacing: 12) {
+                        RowGlyph(symbol: "point.3.connected.trianglepath.dotted")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(lang.t("Relay Space Discovered", zh: "发现 Mac 所属中继空间"))
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(palette.ink)
+                            Text(lang.t("\(status.hostCount) server(s) · Join once to connect directly even when Mac is offline",
+                                        zh: "含 \(status.hostCount) 台服务器 · 一键加入后无需逐台重连，Mac 离线也能直连"))
+                                .font(.caption)
+                                .foregroundStyle(palette.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button {
+                            Task { await discovery.joinMacSpace(store: store) }
+                        } label: {
+                            if discovery.joiningMacSpace {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text(lang.t("Join", zh: "一键加入"))
+                                    .font(.footnote.weight(.semibold))
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(discovery.joiningMacSpace)
+                    }
+                    .padding(.vertical, 4)
+                    .listRowBackground(palette.background)
+                }
+
+                ForEach(nodes) { node in
+                    relayNodeRow(node)
+                }
+
+                if let switchError = discovery.lastSwitchError {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(palette.bad)
+                        Text(switchError)
+                            .font(.caption)
+                            .foregroundStyle(palette.bad)
+                        Spacer(minLength: 4)
+                        Button {
+                            discovery.clearErrors()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(palette.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 4)
+                    .listRowBackground(palette.background)
+                }
+            } header: {
+                HStack {
+                    ListHeader(title: lang.t("Discovered Relay Nodes", zh: "中继发现的节点"))
+                    Spacer()
+                    if discovery.hasSpaceAccount {
+                        Button {
+                            Task { await discovery.refreshRosterAndPresence(store: store) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(discovery.discovery.connected ? palette.okDot : palette.faint)
+                                    .frame(width: 6, height: 6)
+                                Text(discovery.discovery.connected ? lang.t("Live", zh: "实时发现") : lang.t("Refresh", zh: "刷新"))
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .listSectionSeparator(.hidden)
+        }
+    }
+
+    private func relayNodeRow(_ node: PairedNode) -> some View {
+        let active = discovery.isNodeActive(node, in: store)
+        let switching = discovery.switchingNodeID == node.id
+        let discovered = discovery.discoveredHost(for: node)
+        let online = discovery.isNodeOnline(node, in: store)
+        let subtitle: String = {
+            if case .mac = node.endpoint {
+                if active {
+                    return store.connectionError == nil
+                        ? lang.t("Mac Hub · Active (\(store.activeRoute.shortLabel(in: lang)))", zh: "Mac 主控中心 · 当前连接（\(store.activeRoute.shortLabel(in: lang))）")
+                        : lang.t("Mac Hub · Disconnected", zh: "Mac 主控中心 · 连接中断")
+                }
+                return lang.t("Mac Hub · Tap to switch", zh: "Mac 主控中心 · 点击切换")
+            }
+            guard let discovered else {
+                return active
+                    ? lang.t("Relay Uplink · Active", zh: "中继直连 · 当前连接")
+                    : lang.t("Relay Uplink · Tap to connect directly", zh: "中继直连 · 点击直接连入")
+            }
+            if discovered.identityConflict {
+                return lang.t("Identity conflict on relay", zh: "中继身份冲突，需在主机重置")
+            }
+            if !discovered.online {
+                return lang.t("Offline on relay", zh: "中继离线")
+            }
+            if discovered.supportsCore == false {
+                return lang.t("Online · SSH only (enable --with-core for iPhone)", zh: "在线 · 仅 SSH（需 --with-core 开启手机直连）")
+            }
+            return active
+                ? lang.t("Online · Direct Relay Active", zh: "在线 · 当前通过中继直连")
+                : lang.t("Online · Tap to connect directly via relay", zh: "在线 · 点击经中继直接连入")
+        }()
+
+        return Button {
+            guard !active else { return }
+            Task { _ = await discovery.switchToNode(node, store: store, verifyFirst: true) }
+        } label: {
+            HStack(spacing: 12) {
+                RowGlyph(symbol: node.alwaysOn ? "server.rack" : "laptopcomputer", dimmed: online == false)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(node.name)
+                        .font(.body)
+                        .foregroundStyle(online == false ? palette.secondary : palette.ink)
+                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(online == true ? palette.okDot : (online == false ? palette.faint : palette.accent.opacity(0.6)))
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                if switching {
+                    ProgressView().controlSize(.small)
+                } else if active {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(palette.accent)
+                } else {
+                    Image(systemName: "arrow.right.circle")
+                        .foregroundStyle(palette.secondary)
+                }
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(discovery.switchingNodeID != nil)
+        .listRowBackground(palette.background)
+        .accessibilityIdentifier("home.relayNode.\(node.id)")
     }
 
     /// "Online · 3 sessions", or the session that is running right now.

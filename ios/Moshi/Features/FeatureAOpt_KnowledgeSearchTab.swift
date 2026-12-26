@@ -19,19 +19,17 @@ struct KnowledgeSearchTab: View {
                     Haptics.select()
                     includeDrafts.toggle()
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Image(systemName: includeDrafts ? "checkmark.circle.fill" : "circle")
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 11.5, weight: .medium))
                         Text(lang.t("Include Drafts", zh: "包含待审核草稿"))
-                            .font(.caption.weight(.semibold))
+                            .font(KnowledgeTypography.pill)
                     }
                     .foregroundStyle(includeDrafts ? palette.onAccent : palette.ink2)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
+                    .frame(height: 30)
                     .background(includeDrafts ? palette.accent : palette.fill, in: Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(includeDrafts ? .clear : palette.line, lineWidth: 0.5)
-                    )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(includeDrafts ? [.isSelected] : [])
@@ -44,16 +42,17 @@ struct KnowledgeSearchTab: View {
                             .controlSize(.mini)
                             .tint(palette.secondary)
                         Text(lang.t("Searching…", zh: "检索中…"))
-                            .font(.caption)
+                            .font(EloTypography.settingsSubtitle)
                             .foregroundStyle(palette.secondary)
                     }
                 } else if search.hasSearched && !trimmedSearchQuery.isEmpty {
                     Text(lang.t("\(search.results.count) results", zh: "\(search.results.count) 条结果"))
-                        .font(.caption)
+                        .font(EloTypography.settingsSubtitle)
                         .monospacedDigit()
                         .foregroundStyle(palette.secondary)
                 }
             }
+            .padding(.trailing, 4)
 
             if let searchError = search.error {
                 searchErrorCard(searchError)
@@ -63,42 +62,43 @@ struct KnowledgeSearchTab: View {
                 searchLoadingCard
             } else if search.hasSearched && search.results.isEmpty {
                 searchEmptyCard
-            } else {
-                ForEach(search.results) { entry in
-                    KnowledgeSearchResultCard(entry: entry) {
-                        Haptics.tap()
-                        Task { await onOpen(entry) }
+            } else if !search.results.isEmpty {
+                LazyVStack(spacing: 0) {
+                    ForEach(search.results) { entry in
+                        KnowledgeSearchResultCard(entry: entry) {
+                            Haptics.tap()
+                            Task { await onOpen(entry) }
+                        }
+                        .knowledgeRowDivider(isLast: entry.id == search.results.last?.id)
                     }
                 }
+                .knowledgeCardSurface()
             }
         }
     }
 
     private var searchPromptCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         let quickTerms: [(String, String)] = [
             (lang.t("Experience", zh: "经验"), lang.t("experience", zh: "经验")),
             ("Skill", "skill"),
             (lang.t("Rule", zh: "规则"), lang.t("rule", zh: "规则")),
         ]
 
-        return VStack(spacing: 12) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 28, weight: .regular))
-                .foregroundStyle(palette.secondary)
-                .accessibilityHidden(true)
+        return VStack(spacing: 6) {
+            EloLineIcon(kind: .search, size: 22, lineWidth: 1.7)
+                .foregroundStyle(palette.muted)
+                .padding(.bottom, 2)
             Text(lang.t("Search Knowledge Base", zh: "检索知识库"))
-                .font(.headline)
+                .font(EloTypography.settingsRow)
+                .tracking(EloTypography.settingsRowTracking)
                 .foregroundStyle(palette.ink)
-            Text(lang.t(
+            EloSettingsSectionFooter(lang.t(
                 "Use the search bar above to find stored lessons, skills, and rules by title, tags, or content.",
                 zh: "在顶部搜索栏输入关键词，即时检索已入库的经验、Skill、规则与标签。"
             ))
-            .font(.footnote)
-            .foregroundStyle(palette.secondary)
             .multilineTextAlignment(.center)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 ForEach(quickTerms, id: \.1) { item in
                     Button {
                         Haptics.tap()
@@ -106,78 +106,77 @@ struct KnowledgeSearchTab: View {
                         onSearch()
                     } label: {
                         Text(item.0)
-                            .font(.caption.weight(.medium))
+                            .font(KnowledgeTypography.pill)
                             .foregroundStyle(palette.ink)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .frame(height: 28)
                             .background(palette.fill, in: Capsule())
-                            .overlay(Capsule().strokeBorder(palette.line, lineWidth: 0.5))
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.top, 2)
+            .padding(.top, 8)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
+        .padding(.vertical, 24)
         .padding(.horizontal, 16)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
+        .knowledgeCardSurface()
     }
 
     private var searchLoadingCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return HStack(spacing: 10) {
+        HStack(spacing: 9) {
             ProgressView()
                 .controlSize(.small)
                 .tint(palette.secondary)
             Text(lang.t("Searching Mac knowledge base…", zh: "正在检索 Mac 知识库…"))
-                .font(.subheadline)
+                .font(EloTypography.settingsValue)
                 .foregroundStyle(palette.secondary)
             Spacer(minLength: 8)
         }
-        .padding(16)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .knowledgeCardSurface()
     }
 
     private var searchEmptyCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        return VStack(spacing: 10) {
+        VStack(spacing: 6) {
             Image(systemName: "doc.text.magnifyingglass")
-                .font(.system(size: 28, weight: .regular))
-                .foregroundStyle(palette.secondary)
+                .font(.system(size: 22, weight: .regular))
+                .foregroundStyle(palette.muted)
+                .padding(.bottom, 2)
                 .accessibilityHidden(true)
             Text(lang.t("No Matching Entries", zh: "未找到匹配条目"))
-                .font(.headline)
+                .font(EloTypography.settingsRow)
+                .tracking(EloTypography.settingsRowTracking)
                 .foregroundStyle(palette.ink)
-            Text(includeDrafts
+            EloSettingsSectionFooter(includeDrafts
                 ? lang.t("Try different keywords or shorter terms.", zh: "可以尝试更换关键词或缩短搜索词。")
                 : lang.t("Try different keywords, or enable Include Drafts above.", zh: "可以尝试更换关键词，或开启上方「包含待审核草稿」。"))
-                .font(.footnote)
-                .foregroundStyle(palette.secondary)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
+        .padding(.vertical, 26)
         .padding(.horizontal, 16)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
+        .knowledgeCardSurface()
     }
 
     private func searchErrorCard(_ message: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 9) {
                 Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(palette.need)
+                    .padding(.top, 1.5)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(lang.t("Search Failed", zh: "检索失败"))
-                        .font(.subheadline.weight(.semibold))
+                        .font(EloTypography.settingsRow)
+                        .tracking(EloTypography.settingsRowTracking)
                         .foregroundStyle(palette.ink)
                     Text(message)
-                        .font(.footnote)
+                        .font(EloTypography.settingsValue)
+                        .lineSpacing(1.5)
                         .foregroundStyle(palette.secondary)
                 }
             }
@@ -186,11 +185,11 @@ struct KnowledgeSearchTab: View {
                 onSearch()
             } label: {
                 Text(lang.t("Retry Search", zh: "重试检索"))
+                    .font(EloTypography.settingsButton)
             }
             .buttonStyle(SecondaryCapsuleStyle())
         }
         .padding(16)
-        .background(palette.card, in: shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 0.5))
+        .knowledgeCardSurface()
     }
 }

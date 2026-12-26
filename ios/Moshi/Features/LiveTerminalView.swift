@@ -213,11 +213,11 @@ struct LiveTerminalScreen: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if simulator.isActive {
                         Button { simulator.toggleFromToolbar() } label: {
-                            Image(systemName: "iphone")
+                            Image(systemName: "macwindow.on.rectangle")
                                 .overlay(alignment: .topTrailing) {
                                     Circle().fill(palette.ink).frame(width: 5, height: 5).offset(x: 4, y: -2)
                                 }
-                        }.accessibilityLabel("切换模拟器显示")
+                        }.accessibilityLabel("切换实时画面显示")
                     }
                     if isSplitCockpitActive {
                         Button {
@@ -230,7 +230,22 @@ struct LiveTerminalScreen: View {
                         }
                         .accessibilityLabel(splitRightPaneVisible ? "隐藏右侧面板" : "显示右侧面板")
                     }
-                    Menu { sessionMenu } label: { Image(systemName: "ellipsis.circle") }
+                    if chatAvailable && !isSplitCockpitActive && !simulatorExpanded {
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                showChatOverride = !showChat
+                            }
+                        } label: {
+                            EloLineIcon(kind: showChat ? .terminalBox : .chatBubble, size: 16, lineWidth: 1.85)
+                                .foregroundStyle(palette.ink)
+                        }
+                        .accessibilityLabel(showChat ? "切真终端" : "返回对话")
+                        .accessibilityIdentifier("terminal.modeFlip")
+                    }
+                    Menu { sessionMenu } label: {
+                        EloLineIcon(kind: .more, size: 16)
+                            .foregroundStyle(palette.ink)
+                    }
                         .disabled(session == nil).accessibilityLabel("会话工具").accessibilityIdentifier("terminal.menu")
                 }
             }
@@ -556,6 +571,7 @@ struct LiveTerminalScreen: View {
     /// Everything that used to be a sheet of tools, one tap away.
     @ViewBuilder private var sessionMenu: some View {
         let previewEnabled = store.capabilities.contains("mobile:preview")
+        let liveScreenEnabled = previewEnabled || store.capabilities.contains("mobile:simulator-direct")
         Section {
             Button("Git 变更与 PR", systemImage: "arrow.triangle.branch") { openTool(.git) }
             Button("文件", systemImage: "folder") { openTool(.files) }
@@ -622,7 +638,7 @@ struct LiveTerminalScreen: View {
                 }
             }
             Button("网页预览", systemImage: "globe") { openTool(.web) }.disabled(!previewEnabled)
-            Button("应用模拟器", systemImage: "iphone") { openTool(.simulator) }.disabled(!previewEnabled)
+            Button("实时画面", systemImage: "macwindow.on.rectangle") { openTool(.simulator) }.disabled(!liveScreenEnabled)
         }
         Section {
             Button(showQuickCommands ? "隐藏终端快捷命令" : "显示终端快捷命令", systemImage: "bolt.horizontal") {

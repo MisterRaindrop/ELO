@@ -4,7 +4,9 @@ import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
+import { createElectronSelfInspector, sanitizeDesktopInput } from "./mobile-mac-window-cdp";
 import { MobileSimulator } from "./mobile-simulator";
 import { AvccFrameDropper } from "./relay/avcc-frame-dropper";
 import { listenOnLoopback } from "./relay/network-test-support";
@@ -319,3 +321,228 @@ it.skipIf(!process.env.MOSHI_SIMULATOR_TEST_UDID)("captures real isolated simula
     expect(() => service.keepalive("test", session)).toThrow();
   } finally { service.stop(); }
 }, 40_000);
+
+describe("sanitizeDesktopInput", () => {
+  it.each(["doubleTap", "rightClick", "hover"])("accepts %s at the edges of the window", (type) => {
+    const event = { type, x: 0, y: 1 };
+    expect(sanitizeDesktopInput({ ...event, simulatorID: "private" })).toEqual(event);
+  });
+
+  it("keeps signed scroll deltas and normalized coordinates", () => {
+    const event = { type: "scroll", x: 0.25, y: 0.75, dx: 12, dy: -120 };
+    expect(sanitizeDesktopInput(event)).toEqual(event);
+  });
+
+  it("preserves Unicode text through the 512-character limit", () => {
+    for (const text of ["你好，ELO 👋", "界".repeat(512)]) {
+      expect(sanitizeDesktopInput({ type: "text", text })).toEqual({ type: "text", text });
+    }
+  });
+
+  it.each([
+    { type: "key", key: "a", modifiers: ["cmd", "shift"] },
+    { type: "key", keyCode: 0, modifiers: ["ctrl", "opt"] },
+  ])("accepts a key name or virtual key code with modifiers ($modifiers)", (event) => {
+    expect(sanitizeDesktopInput(event)).toEqual(event);
+  });
+
+  it.each([
+    ["negative x", { type: "doubleTap", x: -0.01, y: 0.5 }],
+    ["y above one", { type: "rightClick", x: 0.5, y: 1.01 }],
+    ["non-finite coordinate", { type: "hover", x: NaN, y: 0.5 }],
+    ["NaN dx", { type: "scroll", x: 0.5, y: 0.5, dx: NaN, dy: 1 }],
+    ["NaN dy", { type: "scroll", x: 0.5, y: 0.5, dx: 0, dy: NaN }],
+    ["infinite delta", { type: "scroll", x: 0.5, y: 0.5, dx: 0, dy: Infinity }],
+    ["empty text", { type: "text", text: "" }],
+    ["513 characters", { type: "text", text: "界".repeat(513) }],
+    ["unknown modifier", { type: "key", key: "a", modifiers: ["shift", "unknown"] }],
+    ["duplicate modifier", { type: "key", key: "a", modifiers: ["cmd", "cmd"] }],
+    ["missing key and keyCode", { type: "key", modifiers: ["shift"] }],
+    ["fractional key code", { type: "key", keyCode: 1.5 }],
+    ["out-of-range key code", { type: "key", keyCode: 256 }],
+  ] as const)("rejects %s", (_, event) => {
+    expect(sanitizeDesktopInput(event)).toBeUndefined();
+  });
+});
+
+describe.skipIf(process.platform === "win32")("Mac windows in Live Screen", () => {
+  const windowInfo = {
+    kind: "macos", windowID: 101, appName: "ELO", windowTitle: "Workspace", bundleID: "com.misterraindrop.moshihub",
+    width: 1280, height: 720, supportsCDP: true,
+  };
+  const target = {
+    ...windowInfo, id: "win:101", platform: "macos", pid: process.pid, name: "ELO — Workspace", onScreen: true, cdpPort: 9222,
+  };
+  const permissions = { screenRecording: true, accessibility: true };
+  const token = "a".repeat(64);
+  const ax = { role: "AXButton", title: "Save", identifier: "save", path: ["AXWindow", "AXButton"] };
+  const cdp = { tagName: "button", selector: "#save", styles: { color: "rgb(1, 2, 3)", padding: "8px" } };
+  const selfInspector = vi.fn(createElectronSelfInspector(() => [{
+    isDestroyed: () => false, getTitle: () => target.windowTitle,
+    webContents: { executeJavaScript: async () => cdp },
+  }]));
+  const point = { x: 0.4, y: 0.2 };
+  const requests: { method?: string; url?: string; body?: unknown }[] = [];
+  let directory: string, binary: string, service: MobileSimulator;
+  let upstream: ReturnType<typeof createServer>;
+  let helperCDP: typeof cdp | undefined;
+
+  function record(flags: number, payload: number[]) {
+    const header = Buffer.alloc(16);
+    header.writeUInt32BE(payload.length);
+    header.writeUInt32BE(flags, 4);
+    header.writeUInt32BE(target.width, 8);
+    header.writeUInt32BE(target.height, 12);
+    return Buffer.concat([header, Buffer.from(payload)]);
+  }
+  const frames = Buffer.concat([record(1, [1, 0x64, 0, 0x1f]), record(2, [0, 0, 0, 2, 0x65, 0x80])]);
+
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), "elo-window-test-"));
+    binary = join(directory, "elo-window-capture");
+    requests.length = 0;
+    helperCDP = undefined;
+    selfInspector.mockClear();
+    upstream = createServer(async (req, res) => {
+      if (req.headers.cookie !== `MoshiSimulator=${token}`) return void res.writeHead(403).end();
+      let raw = "";
+      for await (const chunk of req.setEncoding("utf8")) raw += chunk;
+      const body = raw ? JSON.parse(raw) : undefined;
+      requests.push({ method: req.method, url: req.url, body });
+      if (req.url === "/video") {
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.write(frames.subarray(0, 7));
+        res.end(frames.subarray(7));
+      } else if (req.url === "/input") {
+        res.writeHead(204).end();
+      } else if (req.url === "/inspect") {
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+          kind: target.kind, appName: target.appName, bundleID: target.bundleID, windowTitle: target.windowTitle,
+          windowWidth: target.width, windowHeight: target.height, ...point, ax, cdp: helperCDP,
+        }));
+      } else res.writeHead(404).end();
+    });
+    const port = await listenOnLoopback(upstream);
+    // Keep the HTTP fixture in this process so assertions can observe exactly what the child receives.
+    await writeFile(binary, `#!${process.execPath}
+      const args = process.argv.slice(2);
+      if (args.length === 1 && args[0] === "--list") {
+        console.log(JSON.stringify(${JSON.stringify({ permissions, windows: [target] })}));
+      } else if (args[0] === "--window") {
+        require("node:fs").writeFileSync(${JSON.stringify(join(directory, "args.json"))}, JSON.stringify(args));
+        console.log(JSON.stringify(${JSON.stringify({ port, path: `/?token=${token}`, ...windowInfo })}));
+        setInterval(() => {}, 1000);
+      } else process.exit(1);
+    `, { mode: 0o755 });
+    service = new MobileSimulator("", "", () => "local", process.execPath, "darwin", binary, selfInspector);
+  });
+
+  afterEach(async () => {
+    service?.stop();
+    upstream.closeAllConnections();
+    upstream.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const openWindow = () => service.open("owner", { deviceID: target.id, profile: "default" });
+
+  it("lists Mac windows and permissions even when the iOS helper is missing", async () => {
+    expect(service.supportsMacWindows).toBe(true);
+    const catalog = await service.list();
+    expect(catalog.hostID).toBe("local");
+    expect(catalog.permissions).toEqual(permissions);
+    expect(catalog.devices).toMatchObject([{
+      id: "win:101", kind: "macos", name: target.name, bundleID: target.bundleID, supportsCDP: true,
+    }]);
+    expect(catalog.devices[0]).not.toHaveProperty("cdpPort");
+  });
+
+  it("combines booted iOS devices and Mac windows in a single catalog", async () => {
+    const phone = { udid: "00000000-0000-0000-0000-000000000001", name: "iPhone", state: "Booted", isAvailable: true };
+    const stdout = JSON.stringify({ devices: { iOS: [phone] } });
+    // MobileSimulator captures promisify(execFile) at import time. Stub only simctl for this import.
+    vi.resetModules();
+    vi.doMock("node:child_process", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:child_process")>();
+      const execute = promisify(actual.execFile);
+      const execFile = Object.assign(actual.execFile.bind(null), {
+        [promisify.custom]: (file: string, args: string[], options: import("node:child_process").ExecFileOptions) =>
+          file === "/usr/bin/xcrun" ? Promise.resolve({ stdout }) : execute(file, args, options),
+      });
+      return { ...actual, execFile };
+    });
+    try {
+      const { MobileSimulator: CatalogService } = await import("./mobile-simulator");
+      const mixed = new CatalogService(binary, binary, () => "local", process.execPath, "darwin", binary);
+      const catalog = await mixed.list();
+      expect(catalog.permissions).toEqual(permissions);
+      expect(catalog.devices).toMatchObject([
+        { id: phone.udid, name: phone.name, kind: "ios-simulator", runtime: "iOS" },
+        { id: target.id, kind: "macos", supportsCDP: true },
+      ]);
+    } finally {
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+    }
+  });
+
+  it("launches the selected window and streams complete AVCC records from /video", async () => {
+    const { simulatorID, kind } = await openWindow();
+    expect(kind).toBe("macos");
+    expect(JSON.parse(await readFile(join(directory, "args.json"), "utf8"))).toEqual(["--window", "101", "--profile", "default"]);
+    const downstream = createServer((_req, res) => service.stream("owner", simulatorID, "h264", res));
+    try {
+      const response = await fetch(`http://127.0.0.1:${await listenOnLoopback(downstream)}`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe("application/octet-stream");
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(frames);
+      expect(requests).toEqual([{ method: "GET", url: "/video" }]);
+    } finally {
+      downstream.closeAllConnections();
+      downstream.close();
+    }
+    expect(service.close("owner", { simulatorID })).toEqual({ closed: true });
+    expect(() => service.keepalive("owner", { simulatorID })).toThrow();
+  });
+
+  it("forwards only the desktop events to /input and acknowledges each one", async () => {
+    const { simulatorID } = await openWindow();
+    const events = [
+      { type: "scroll", x: 0.5, y: 0.5, dx: 0, dy: -120 },
+      { type: "text", text: "保存更改 👋" },
+      { type: "key", key: "s", modifiers: ["cmd"] },
+      { type: "rightClick", ...point },
+    ];
+    for (const event of events) {
+      await expect(service.input("owner", { simulatorID, ...event })).resolves.toEqual({ ok: true });
+    }
+    expect(requests).toEqual(events.map((body) => ({ method: "POST", url: "/input", body })));
+  });
+
+  it("combines the helper's AX inspection with the Electron DOM and CSS at the same point", async () => {
+    const { simulatorID } = await openWindow();
+    const result = await service.inspect("owner", { simulatorID, ...point });
+    expect(requests).toEqual([{ method: "POST", url: "/inspect", body: point }]);
+    expect(selfInspector).toHaveBeenCalledExactlyOnceWith({
+      pid: target.pid, bundleID: target.bundleID, windowTitle: target.windowTitle, ...point,
+    });
+    expect(result).toMatchObject({ ...point, ax, cdp });
+  });
+
+  it("keeps the helper's CDP result without inspecting twice", async () => {
+    const { simulatorID } = await openWindow();
+    helperCDP = { ...cdp, selector: "button.native" };
+    await expect(service.inspect("owner", { simulatorID, ...point })).resolves.toMatchObject({ ax, cdp: helperCDP });
+    expect(selfInspector).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid inspection coordinates and foreign owners before dispatch", async () => {
+    const { simulatorID } = await openWindow();
+    for (const invalid of [{ x: -0.01 }, { x: 1.01 }, { y: -0.01 }, { y: 1.01 }, { x: NaN }]) {
+      await expect(service.inspect("owner", { simulatorID, ...point, ...invalid })).rejects.toThrow("坐标无效");
+    }
+    await expect(service.inspect("other", { simulatorID, ...point })).rejects.toThrow("过期");
+    expect(requests).toEqual([]);
+    expect(selfInspector).not.toHaveBeenCalled();
+  });
+});

@@ -21,10 +21,7 @@ struct SecurityAndDataSettingsView: View {
             securitySection
             cellularDataSaverSection
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(palette.background)
-        .tint(palette.ink)
+        .eloSettingsListChrome()
         .navigationTitle(lang.t("Privacy & Data Saver", zh: "隐私锁与省流"))
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -38,97 +35,46 @@ struct SecurityAndDataSettingsView: View {
 
         Section {
             if let authError, !authError.isEmpty {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(palette.bad)
-                        .padding(.top, 1)
-                    Text(authError)
-                        .font(.footnote)
-                        .foregroundStyle(palette.bad)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    Button {
-                        withAnimation(.easeOut(duration: 0.15)) { self.authError = nil }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(palette.secondary)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(lang.t("Dismiss", zh: "关闭"))
-                }
-                .listRowBackground(palette.badBackground)
+                authErrorBanner(authError)
             }
 
             Toggle(isOn: Binding(
                 get: { security.appLockEnabled },
                 set: { next in handleAppLockToggle(next) }
             )) {
-                HStack(spacing: 12) {
-                    RowGlyph(symbol: biometryIcon, dimmed: !security.isDeviceAuthAvailable)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(lang.t(
-                                "Enable \(biometryName) App Lock",
-                                zh: "开启 \(biometryName) 应用锁"
-                            ))
-                            .font(.body)
-                            .foregroundStyle(palette.ink)
-                            if isVerifyingEnable {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(palette.secondary)
-                            }
-                        }
-                        Text(
-                            security.isDeviceAuthAvailable
-                                ? lang.t(
-                                    "Require identity check when opening or returning to ELO.",
-                                    zh: "打开或切回 ELO 时需要验证身份"
-                                )
-                                : lang.t(
-                                    "Set up Face ID, Touch ID, or a passcode in iOS Settings first.",
-                                    zh: "请先在系统设置中开启面容 ID、触控 ID 或锁屏密码"
-                                )
+                rowLabel(
+                    symbol: biometryIcon,
+                    dimmed: !security.isDeviceAuthAvailable,
+                    title: lang.t(
+                        "Enable \(biometryName) App Lock",
+                        zh: "开启 \(biometryName) 应用锁"
+                    ),
+                    subtitle: security.isDeviceAuthAvailable
+                        ? lang.t(
+                            "Require identity check when opening or returning to ELO.",
+                            zh: "打开或切回 ELO 时需要验证身份"
                         )
-                        .font(.caption)
-                        .foregroundStyle(palette.secondary)
-                    }
-                }
-                .padding(.vertical, 2)
+                        : lang.t(
+                            "Set up Face ID, Touch ID, or a passcode in iOS Settings first.",
+                            zh: "请先在系统设置中开启面容 ID、触控 ID 或锁屏密码"
+                        ),
+                    busy: isVerifyingEnable
+                )
             }
-            .tint(palette.ok)
+            .tint(palette.switchOn)
             .disabled(isVerifyingEnable)
-            .listRowBackground(palette.card)
+            .listRowBackground(palette.settingsCard)
             .accessibilityIdentifier("security.appLockEnabled")
 
             if security.appLockEnabled {
-                Picker(selection: Binding(
-                    get: { security.relockAfterBackgroundSeconds },
-                    set: { next in
-                        Haptics.select()
-                        security.relockAfterBackgroundSeconds = next
-                    }
-                )) {
-                    ForEach(Self.relockOptions, id: \.seconds) { option in
-                        Text(option.label(in: lang)).tag(option.seconds)
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        RowGlyph(symbol: "timer")
-                        Text(lang.t("Auto-Lock in Background", zh: "退到后台自动锁定"))
-                            .font(.body)
-                            .foregroundStyle(palette.ink)
-                    }
-                    .frame(minHeight: 30)
+                HStack(spacing: 12) {
+                    RowGlyph(symbol: "timer")
+                    rowText(title: lang.t("Auto-Lock in Background", zh: "退到后台自动锁定"))
+                    Spacer(minLength: 8)
+                    relockMenu
                 }
-                .pickerStyle(.menu)
-                .tint(palette.ink2)
-                .listRowBackground(palette.card)
-                .accessibilityIdentifier("security.relockDelay")
+                .frame(minHeight: Self.singleLineRowHeight)
+                .listRowBackground(palette.settingsCard)
 
                 Button {
                     Haptics.tap()
@@ -136,22 +82,21 @@ struct SecurityAndDataSettingsView: View {
                     security.lockNow()
                 } label: {
                     HStack(spacing: 12) {
-                        RowGlyph(symbol: "lock", dimmed: true)
-                        Text(lang.t("Test Lock Now", zh: "立即锁定测试"))
-                            .font(.body)
-                            .foregroundStyle(palette.ink2)
+                        RowGlyph(symbol: "lock")
+                        rowText(title: lang.t("Test Lock Now", zh: "立即锁定测试"))
                         Spacer(minLength: 8)
                         Text(lang.t("Lock", zh: "锁定"))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.secondary)
-                            .padding(.horizontal, 10)
+                            .font(EloTypography.settingsBadge)
+                            .foregroundStyle(palette.ink2)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(palette.fill, in: Capsule())
                     }
+                    .frame(minHeight: Self.singleLineRowHeight)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .listRowBackground(palette.card)
+                .listRowBackground(palette.settingsCard)
                 .accessibilityIdentifier("security.lockNowTest")
             }
 
@@ -159,35 +104,27 @@ struct SecurityAndDataSettingsView: View {
                 get: { security.approvalBiometricRequired },
                 set: { next in handleApprovalBiometricToggle(next) }
             )) {
-                HStack(spacing: 12) {
-                    RowGlyph(symbol: "checkmark.shield", dimmed: !security.isDeviceAuthAvailable)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(lang.t("Biometric Check for High-Risk Approvals", zh: "高危审批前二次生物识别"))
-                            .font(.body)
-                            .foregroundStyle(palette.ink)
-                        Text(lang.t(
-                            "Confirm with \(biometryName) before approving sensitive actions.",
-                            zh: "执行高危审批前再次验证 \(biometryName)"
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(palette.secondary)
-                    }
-                }
-                .padding(.vertical, 2)
+                rowLabel(
+                    symbol: "checkmark.shield",
+                    dimmed: !security.isDeviceAuthAvailable,
+                    title: lang.t("Biometric Check for High-Risk Approvals", zh: "高危审批前二次生物识别"),
+                    subtitle: lang.t(
+                        "Confirm with \(biometryName) before approving sensitive actions.",
+                        zh: "执行高危审批前再次验证 \(biometryName)"
+                    )
+                )
             }
-            .tint(palette.ok)
-            .listRowBackground(palette.card)
+            .tint(palette.switchOn)
+            .listRowBackground(palette.settingsCard)
             .disabled(isVerifyingEnable)
             .accessibilityIdentifier("security.approvalBiometricRequired")
         } header: {
-            ListHeader(title: lang.t("Security & Biometrics", zh: "隐私与生物识别锁"))
+            EloSettingsSectionHeader(lang.t("Security & Biometrics", zh: "隐私与生物识别锁"))
         } footer: {
-            Text(lang.t(
+            EloSettingsSectionFooter(lang.t(
                 "Approvals for remote terminal commands and connector access require biometric confirmation to prevent accidental taps.",
                 zh: "开启高危审批二次生物识别后，批准远端终端命令和连接器访问前需再次验证身份，防止误触授权。"
             ))
-            .font(.footnote)
-            .foregroundStyle(palette.secondary)
         }
     }
 
@@ -201,36 +138,31 @@ struct SecurityAndDataSettingsView: View {
 
         Section {
             HStack(spacing: 12) {
+                // Same 22 pt column as `RowGlyph`, so this title lines up with the rows below.
                 Circle()
-                    .fill(onCellular ? palette.needDot : palette.okDot)
-                    .frame(width: 9, height: 9)
-                    .frame(width: 28)
+                    .fill(onCellular ? palette.dotWait : palette.dotOk)
+                    .frame(width: 7.5, height: 7.5)
+                    .frame(width: 22)
                     .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(summaryLabel)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(palette.ink)
-                    Text(networkDetailCaption)
-                        .font(.caption)
-                        .foregroundStyle(palette.secondary)
-                }
+                rowText(title: summaryLabel, subtitle: networkDetailCaption)
 
                 Spacer(minLength: 8)
 
                 if savingActive {
                     Text(lang.t("Saving", zh: "省流中"))
-                        .font(.caption2.weight(.semibold))
+                        .font(EloTypography.settingsBadge)
                         .foregroundStyle(palette.need)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
                         .background(palette.needBackground, in: Capsule())
                         .overlay(Capsule().strokeBorder(palette.needLine, lineWidth: 0.5))
+                        .fixedSize()
                 }
             }
             .padding(.vertical, 2)
             .accessibilityElement(children: .combine)
-            .listRowBackground(palette.card)
+            .listRowBackground(palette.settingsCard)
             .accessibilityIdentifier("dataSaver.networkStatus")
 
             Toggle(isOn: Binding(
@@ -242,24 +174,17 @@ struct SecurityAndDataSettingsView: View {
                     }
                 }
             )) {
-                HStack(spacing: 12) {
-                    RowGlyph(symbol: "antenna.radiowaves.left.and.right")
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(lang.t("Enable Cellular Data Saver", zh: "启用蜂窝省流模式"))
-                            .font(.body)
-                            .foregroundStyle(palette.ink)
-                        Text(lang.t(
-                            "Reduce background traffic automatically when off Wi-Fi.",
-                            zh: "切换到蜂窝移动网络时自动减少非必要流量消耗"
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(palette.secondary)
-                    }
-                }
-                .padding(.vertical, 2)
+                rowLabel(
+                    symbol: "antenna.radiowaves.left.and.right",
+                    title: lang.t("Enable Cellular Data Saver", zh: "启用蜂窝省流模式"),
+                    subtitle: lang.t(
+                        "Reduce background traffic automatically when off Wi-Fi.",
+                        zh: "切换到蜂窝移动网络时自动减少非必要流量消耗"
+                    )
+                )
             }
-            .tint(palette.ok)
-            .listRowBackground(palette.card)
+            .tint(palette.switchOn)
+            .listRowBackground(palette.settingsCard)
             .accessibilityIdentifier("dataSaver.enabled")
 
             if dataSaver.enabled {
@@ -270,27 +195,21 @@ struct SecurityAndDataSettingsView: View {
                         dataSaver.disableAutoImagesOnCellular = next
                     }
                 )) {
-                    HStack(spacing: 12) {
-                        RowGlyph(symbol: "photo", dimmed: !dataSaver.disableAutoImagesOnCellular)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(lang.t(
-                                "Skip Auto Session Image Thumbnails on Cellular",
-                                zh: "蜂窝下不自动加载会话图片缩略图"
-                            ))
-                            .font(.body)
-                            .foregroundStyle(palette.ink)
-                            Text(lang.t(
-                                "Tap any image placeholder to load on demand.",
-                                zh: "需要查看时仍可随时点击手动加载"
-                            ))
-                            .font(.caption)
-                            .foregroundStyle(palette.secondary)
-                        }
-                    }
-                    .padding(.vertical, 2)
+                    rowLabel(
+                        symbol: "photo",
+                        dimmed: !dataSaver.disableAutoImagesOnCellular,
+                        title: lang.t(
+                            "Skip Auto Session Image Thumbnails on Cellular",
+                            zh: "蜂窝下不自动加载会话图片缩略图"
+                        ),
+                        subtitle: lang.t(
+                            "Tap any image placeholder to load on demand.",
+                            zh: "需要查看时仍可随时点击手动加载"
+                        )
+                    )
                 }
-                .tint(palette.ok)
-                .listRowBackground(palette.card)
+                .tint(palette.switchOn)
+                .listRowBackground(palette.settingsCard)
                 .accessibilityIdentifier("dataSaver.disableAutoImages")
 
                 Toggle(isOn: Binding(
@@ -300,39 +219,140 @@ struct SecurityAndDataSettingsView: View {
                         dataSaver.disableAutoAiSummaryOnCellular = next
                     }
                 )) {
-                    HStack(spacing: 12) {
-                        RowGlyph(symbol: "sparkles", dimmed: !dataSaver.disableAutoAiSummaryOnCellular)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(lang.t(
-                                "Skip Auto Inbox AI Summaries on Cellular",
-                                zh: "蜂窝下不自动触发收件箱 AI 摘要"
-                            ))
-                            .font(.body)
-                            .foregroundStyle(palette.ink)
-                            Text(lang.t(
-                                "You can still generate summaries manually anytime.",
-                                zh: "仍可随时手动点击触发摘要生成"
-                            ))
-                            .font(.caption)
-                            .foregroundStyle(palette.secondary)
-                        }
-                    }
-                    .padding(.vertical, 2)
+                    rowLabel(
+                        symbol: "sparkles",
+                        dimmed: !dataSaver.disableAutoAiSummaryOnCellular,
+                        title: lang.t(
+                            "Skip Auto Inbox AI Summaries on Cellular",
+                            zh: "蜂窝下不自动触发收件箱 AI 摘要"
+                        ),
+                        subtitle: lang.t(
+                            "You can still generate summaries manually anytime.",
+                            zh: "仍可随时手动点击触发摘要生成"
+                        )
+                    )
                 }
-                .tint(palette.ok)
-                .listRowBackground(palette.card)
+                .tint(palette.switchOn)
+                .listRowBackground(palette.settingsCard)
                 .accessibilityIdentifier("dataSaver.disableAutoAiSummary")
             }
         } header: {
-            ListHeader(title: lang.t("Cellular Data Saver", zh: "移动网络省流"))
+            EloSettingsSectionHeader(lang.t("Cellular Data Saver", zh: "移动网络省流"))
         } footer: {
-            Text(lang.t(
+            EloSettingsSectionFooter(lang.t(
                 "On cellular, tap a thumbnail to load it manually.",
                 zh: "使用蜂窝网络时，可点击缩略图手动加载。"
             ))
-            .font(.footnote)
-            .foregroundStyle(palette.secondary)
         }
+    }
+
+    // MARK: - Row Building Blocks
+
+    /// One-line rows get the content height of a switch, so they sit level with the toggle rows.
+    private static let singleLineRowHeight: CGFloat = 30
+
+    /// The label every row on this page shares: a 22 pt glyph column, then one type ramp.
+    private func rowLabel(
+        symbol: String,
+        dimmed: Bool = false,
+        title: String,
+        subtitle: String? = nil,
+        busy: Bool = false
+    ) -> some View {
+        HStack(spacing: 12) {
+            RowGlyph(symbol: symbol, dimmed: dimmed)
+            rowText(title: title, subtitle: subtitle, busy: busy)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func rowText(title: String, subtitle: String? = nil, busy: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(EloTypography.settingsRow)
+                    .tracking(EloTypography.settingsRowTracking)
+                    .foregroundStyle(palette.ink)
+                if busy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(palette.secondary)
+                }
+            }
+            if let subtitle {
+                Text(subtitle)
+                    .font(EloTypography.settingsSubtitle)
+                    .foregroundStyle(palette.secondary)
+                    .lineSpacing(1.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func authErrorBanner(_ message: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(palette.bad)
+                .frame(width: 22)
+            Text(message)
+                .font(EloTypography.settingsValue)
+                .foregroundStyle(palette.bad)
+                .lineSpacing(1.5)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button {
+                withAnimation(.easeOut(duration: 0.15)) { self.authError = nil }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(lang.t("Dismiss", zh: "关闭"))
+        }
+        .padding(.vertical, 2)
+        .listRowBackground(palette.badBackground)
+    }
+
+    /// The relock delay as a menu with a label drawn here, so its value stays on the
+    /// 13 pt settings scale; a menu-style `Picker` picks the size of its value itself.
+    private var relockMenu: some View {
+        let title = lang.t("Auto-Lock in Background", zh: "退到后台自动锁定")
+        let selection = Binding(
+            get: { security.relockAfterBackgroundSeconds },
+            set: { next in
+                Haptics.select()
+                security.relockAfterBackgroundSeconds = next
+            }
+        )
+        let current = Self.relockOptions.first { $0.seconds == selection.wrappedValue }?.label(in: lang) ?? ""
+        return Menu {
+            Picker(title, selection: selection) {
+                ForEach(Self.relockOptions, id: \.seconds) { option in
+                    Text(option.label(in: lang)).tag(option.seconds)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            HStack(spacing: 4) {
+                Text(current)
+                    .font(EloTypography.settingsValue.monospacedDigit())
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+            }
+            .foregroundStyle(palette.ink2)
+            .padding(.leading, 12)
+            .frame(minHeight: Self.singleLineRowHeight)
+            .contentShape(Rectangle())
+        }
+        .menuOrder(.fixed)
+        .accessibilityLabel(title)
+        .accessibilityValue(current)
+        .accessibilityIdentifier("security.relockDelay")
     }
 
     // MARK: - Helpers & Actions

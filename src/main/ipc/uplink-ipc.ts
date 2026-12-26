@@ -64,6 +64,7 @@ const policyRequest = hostRequest.extend({ routePolicy: z.enum(["auto", "ssh-onl
 const ticketRequest = z.strictObject({ ticketId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u) });
 const createRequest = z.strictObject({
   autoSshKey: z.boolean().optional(),
+  withCore: z.boolean().optional(),
   customCaCertPath: z.string().min(1).max(4096).regex(/^[^\x00-\x1f\x7f\u2028\u2029]+$/u).optional(),
   sshPort: z.int().min(1).max(65535).optional(),
 });

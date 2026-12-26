@@ -16,6 +16,8 @@ services/livekit-voice/speaker-data/
 .DS_Store
 *.log
 /build/mobile-pairing-qr
+/build/mac-window-capture
+scripts/mac-window-capture/.build/
 
 # Validation logs agents keep while they work
 .test-logs/

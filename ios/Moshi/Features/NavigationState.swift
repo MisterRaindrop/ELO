@@ -35,10 +35,24 @@ enum PrimaryRoute: Hashable {
     case terminal(sessionID: String, siblingIDs: [String], messageID: String? = nil, openChat: Bool = false)
     case chat(conversationID: String)
     case dailyChat(chatID: String?)
+    case workArchived
     case workbench(WorkbenchTool)
 }
 
 @Observable @MainActor final class NavigationCoordinator {
+    var world: AppWorld = .work
+    var workRootPage: WorkRootPage = .home
+    /// A nil ID shows the blank Chat home.
+    var activeDailyChatID: String? = nil
+
+    var showFullSearch = false
+    var showFullSettings = false
+    var fullSettingsPath: [SystemRoute] = []
+    var showQuotaSheet = false
+    var showNewWork = false
+    var newWorkPrefill: SessionCreationPrefill? = nil
+    var showNewBot = false
+
     var selectedTab: AppTab = .feed
     var feedPath: [PrimaryRoute] = []
     var chatPath: [PrimaryRoute] = []
@@ -86,6 +100,116 @@ enum PrimaryRoute: Hashable {
         }
     }
 
+    func switchWorld(_ next: AppWorld, keepDrawer: Bool = true) {
+        // Reselecting a world pops only its own navigation stack.
+        if world == next {
+            switch next {
+            case .work where workRootPage != .home || homeShowsBoard || !feedPath.isEmpty:
+                feedPath = []
+                drawerOpen = false
+            case .chat where activeDailyChatID != nil || !chatPath.isEmpty:
+                chatPath = []
+                drawerOpen = false
+            default:
+                break
+            }
+        }
+        world = next
+        workRootPage = .home
+        homeShowsBoard = false
+        activeDailyChatID = nil
+        selectedTab = next == .chat ? .chat : .feed
+        dismissOverlays()
+        if !keepDrawer { drawerOpen = false }
+    }
+
+    private func dismissOverlays() {
+        closeFullSearch()
+        closeFullSettings()
+        showQuotaSheet = false
+        showNewWork = false
+        showNewBot = false
+    }
+
+    private func openWorkRoot(_ page: WorkRootPage) {
+        world = .work
+        workRootPage = page
+        drawerOpen = false
+        dismissOverlays()
+        switch page {
+        case .home, .board:
+            homeShowsBoard = page == .board
+            feedPath = []
+            selectedTab = .feed
+        case .bots:
+            botPath = []
+        }
+    }
+
+    func openWorkHome() {
+        openWorkRoot(.home)
+    }
+
+    func openWorkBoard(column: SessionBoardColumn? = nil) {
+        openWorkRoot(.board)
+        if let column { boardColumn = column }
+    }
+
+    func openBotsList() {
+        openWorkRoot(.bots)
+    }
+
+    func openNewBot() {
+        world = .work
+        showNewBot = true
+        drawerOpen = false
+    }
+
+    func openNewWork(prefill: SessionCreationPrefill? = nil) {
+        world = .work
+        newWorkPrefill = prefill
+        showNewWork = true
+        drawerOpen = false
+    }
+
+    func openFullSearch() {
+        showFullSearch = true
+        drawerOpen = false
+    }
+
+    func closeFullSearch() {
+        showFullSearch = false
+    }
+
+    func openFullSettings(initialRoute: SystemRoute? = nil) {
+        drawerOpen = false
+        fullSettingsPath = initialRoute.map { [$0] } ?? []
+        showFullSettings = true
+    }
+
+    func closeFullSettings() {
+        showFullSettings = false
+        fullSettingsPath = []
+    }
+
+    func openDailyChat(_ id: String?) {
+        world = .chat
+        activeDailyChatID = id
+        chatPath = []
+        selectedTab = .chat
+        drawerOpen = false
+        closeFullSearch()
+    }
+
+    func openBotConversation(_ conversationID: String) {
+        world = .work
+        workRootPage = .bots
+        botPath = [.chat(conversationID: conversationID)]
+        showNewBot = false
+        closeFullSearch()
+        drawerOpen = false
+    }
+
     func selectTab(_ tab: AppTab) {
         drawerOpen = false
         selectedTab = tab
@@ -93,7 +217,9 @@ enum PrimaryRoute: Hashable {
 
     func push(_ route: PrimaryRoute) {
         drawerOpen = false
-        if case .dailyChat = route {
+        if case .dailyChat(let id) = route {
+            world = .chat
+            activeDailyChatID = id
             selectedTab = .chat
             chatPath.append(route)
             return
@@ -202,14 +328,11 @@ enum PrimaryRoute: Hashable {
     }
 
     func openPendingBoard() {
-        drawerOpen = false
-        selectedTab = .feed
-        feedPath = []
-        homeShowsBoard = true
-        boardColumn = .waiting
+        openWorkBoard(column: .waiting)
     }
 
     func openTerminal(_ sessionID: String, siblings: [String] = [], messageID: String? = nil, openChat: Bool = false) {
+        world = .work
         let ids = siblings.isEmpty ? [sessionID] : siblings
         push(.terminal(sessionID: sessionID, siblingIDs: ids, messageID: messageID, openChat: openChat))
     }
@@ -238,6 +361,7 @@ enum PrimaryRoute: Hashable {
     }
 
     func openSession(_ resolved: ResolvedSession, topology: WorkspaceTopology) {
+        world = .work
         push(route(for: resolved, topology: topology))
     }
 

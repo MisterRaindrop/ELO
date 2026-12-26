@@ -18,7 +18,7 @@ enum WorkbenchTool: String, CaseIterable, Identifiable {
         case .automation: "自动化与 Autopilot"
         case .knowledge: "知识库与 Skills"
         case .web: "网页隧道"
-        case .simulator: "应用模拟器"
+        case .simulator: "实时画面"
         case .mcp: "MCP Servers"
         }
     }
@@ -30,7 +30,7 @@ enum WorkbenchTool: String, CaseIterable, Identifiable {
         case .automation: "定时计划 · 退避重试"
         case .knowledge: "文档 · 记忆 · 技能"
         case .web: "打开终端本地 Web 服务"
-        case .simulator: "iOS 模拟器 · macOS 应用"
+        case .simulator: "iOS 模拟器 · Mac 应用窗口"
         case .mcp: "Mac Hub 的 MCP 配置"
         }
     }
@@ -42,7 +42,7 @@ enum WorkbenchTool: String, CaseIterable, Identifiable {
         case .automation: "clock.arrow.circlepath"
         case .knowledge: "books.vertical"
         case .web: "globe"
-        case .simulator: "iphone"
+        case .simulator: "macwindow.on.rectangle"
         case .mcp: "server.rack"
         }
     }

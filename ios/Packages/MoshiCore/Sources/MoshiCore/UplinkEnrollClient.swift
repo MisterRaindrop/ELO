@@ -106,6 +106,18 @@ public struct UplinkEnrollClient: Sendable {
         try signed.verify(ownerPublicKey: account.ownerPublicKey, spaceID: account.spaceID, rootEpoch: account.rootEpoch)
         return signed
     }
+
+    /// Fetch the live list of hosts registered in this Space along with their online status and capabilities.
+    public func fetchHosts(for account: SpaceAccount) async throws -> [RelayDiscoveredHost] {
+        var req = URLRequest(url: account.relayURL.appending(path: "/api/v2/hosts"), timeoutInterval: 10)
+        req.setValue("Bearer \(account.clientToken)", forHTTPHeaderField: "Authorization")
+        let (data, status) = try await request(req, account.fingerprint)
+        guard status == 200 else { throw UplinkSpaceError.http(status) }
+        struct Envelope: Decodable {
+            let hosts: [RelayDiscoveredHost]
+        }
+        return try JSONDecoder().decode(Envelope.self, from: data).hosts
+    }
 }
 
 final class EnrollmentDelegate: NSObject, URLSessionTaskDelegate {

@@ -66,20 +66,28 @@ struct AgentDefaultsSettingsView: View {
             if let notice {
                 Section {
                     HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(palette.ok)
-                        Text(notice)
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(palette.ok)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .accessibilityHidden(true)
+                            Text(notice)
+                                .lineSpacing(1.5)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .font(EloTypography.settingsSubtitle.weight(.medium))
+                        .foregroundStyle(palette.ok)
                         Spacer(minLength: 4)
                         Button {
                             withAnimation(.easeOut(duration: 0.15)) { self.notice = nil }
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.caption2.weight(.semibold))
+                                .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(palette.secondary)
+                                // Wider than the glyph so it is easy to hit, without growing the row.
+                                .frame(width: 28, height: 20, alignment: .trailing)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(lang.t("Dismiss", zh: "关闭"))
                     }
                     .listRowBackground(palette.okBackground)
                 }
@@ -87,51 +95,66 @@ struct AgentDefaultsSettingsView: View {
 
             if let error {
                 Section {
-                    HStack(alignment: .top, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(palette.bad)
+                            .accessibilityHidden(true)
                         Text(error)
-                            .font(.footnote)
-                            .foregroundStyle(palette.bad)
+                            .lineSpacing(1.5)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .font(EloTypography.settingsSubtitle)
+                    .foregroundStyle(palette.bad)
                     .listRowBackground(palette.badBackground)
                 }
             }
 
             if !store.isRemote && snapshot == nil {
                 Section {
-                    ContentUnavailableView(
-                        lang.t("Not Connected to Mac", zh: "尚未连接 Mac"),
-                        systemImage: "laptopcomputer.slash",
-                        description: Text(lang.t(
+                    VStack(spacing: 6) {
+                        Image(systemName: "laptopcomputer.slash")
+                            .font(.system(size: 22, weight: .regular))
+                            .foregroundStyle(palette.muted)
+                            .padding(.bottom, 4)
+                            .accessibilityHidden(true)
+                        Text(lang.t("Not Connected to Mac", zh: "尚未连接 Mac"))
+                            .font(EloTypography.settingsTitle)
+                            .tracking(EloTypography.settingsTitleTracking)
+                            .foregroundStyle(palette.ink)
+                        Text(lang.t(
                             "Pair with ELO on your Mac to sync default agent and launch preferences.",
                             zh: "配对并连接 Mac 端 ELO 后，即可同步默认 Agent 与启动偏好。"
                         ))
-                    )
-                    .listRowBackground(palette.card)
+                        .font(EloTypography.settingsSubtitle)
+                        .foregroundStyle(palette.secondary)
+                        .lineSpacing(1.5)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 20)
+                    .accessibilityElement(children: .combine)
+                    .listRowBackground(palette.settingsCard)
                 }
             } else if loading && snapshot == nil {
                 Section {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
                             .tint(palette.secondary)
                         Text(lang.t("Loading Agent defaults from Mac…", zh: "正在从 Mac 加载默认启动配置…"))
-                            .font(.subheadline)
+                            .font(EloTypography.settingsSubtitle)
                             .foregroundStyle(palette.secondary)
                     }
-                    .padding(.vertical, 6)
-                    .listRowBackground(palette.card)
+                    .accessibilityElement(children: .combine)
+                    .listRowBackground(palette.settingsCard)
                 }
             } else if let current = snapshot {
                 globalDefaultsSection(current)
                 perAgentSection(current)
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(palette.background)
-        .tint(palette.ink)
+        .eloSettingsListChrome()
         .navigationTitle(lang.t("Default Agent & Launch", zh: "默认 Agent 与启动偏好"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -199,9 +222,10 @@ struct AgentDefaultsSettingsView: View {
                 MoshiHaptics.play(.selection)
                 showAgentPicker = true
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Text(lang.t("Default Agent", zh: "默认 Agent"))
-                        .font(.body)
+                        .font(EloTypography.settingsRow)
+                        .tracking(EloTypography.settingsRowTracking)
                         .foregroundStyle(palette.ink)
 
                     Spacer(minLength: 8)
@@ -211,32 +235,33 @@ struct AgentDefaultsSettingsView: View {
                             .controlSize(.small)
                             .tint(palette.secondary)
                     } else if let selectedEntry {
-                        HStack(spacing: 7) {
-                            MoshiAgentBrandIcon(agentType: selectedEntry.id, size: 16)
+                        HStack(spacing: 6) {
+                            MoshiAgentBrandIcon(agentType: selectedEntry.id, size: 14)
                             Text(selectedEntry.label)
-                                .font(.subheadline.weight(.medium))
+                                .font(EloTypography.settingsValue)
                                 .foregroundStyle(palette.ink2)
                                 .lineLimit(1)
                             Circle()
-                                .fill(selectedEntry.installed ? palette.okDot : palette.faint)
-                                .frame(width: 7, height: 7)
+                                .fill(selectedEntry.installed ? palette.dotOk : palette.dotOff)
+                                .frame(width: 6, height: 6)
                                 .accessibilityHidden(true)
                         }
                     } else {
                         Text(lang.t("Auto (Not Set)", zh: "自动（未指定）"))
-                            .font(.subheadline)
+                            .font(EloTypography.settingsValue)
                             .foregroundStyle(palette.secondary)
                     }
 
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.faint)
+                        .font(AgentDefaultsGlyph.menuIndicator)
+                        .foregroundStyle(palette.muted)
+                        .accessibilityHidden(true)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(loading || savingGlobal || !store.isRemote)
-            .listRowBackground(palette.card)
+            .listRowBackground(palette.settingsCard)
 
             Toggle(isOn: Binding(
                 get: { current.defaultWorktreeMode },
@@ -245,21 +270,20 @@ struct AgentDefaultsSettingsView: View {
                 }
             )) {
                 Text(lang.t("Launch New Sessions via Worktree", zh: "新建会话默认通过 Worktree 启动"))
-                    .font(.body)
+                    .font(EloTypography.settingsRow)
+                    .tracking(EloTypography.settingsRowTracking)
                     .foregroundStyle(palette.ink)
             }
-            .tint(palette.ok)
+            .tint(palette.switchOn)
             .disabled(loading || savingGlobal || !store.isRemote)
-            .listRowBackground(palette.card)
+            .listRowBackground(palette.settingsCard)
         } header: {
-            ListHeader(title: lang.t("Global Launch Defaults", zh: "全局默认启动"))
+            EloSettingsSectionHeader(lang.t("Global Launch Defaults", zh: "全局默认启动"))
         } footer: {
-            Text(lang.t(
+            EloSettingsSectionFooter(lang.t(
                 "When enabled, creating a new session on iPhone or Mac automatically pre-selects Worktree mode for isolated branches.",
                 zh: "开启后，在 iPhone 和 Mac 上新建会话时会自动预选 Worktree 模式，方便在独立分支隔离改动。"
             ))
-            .font(.footnote)
-            .foregroundStyle(palette.secondary)
         }
     }
 
@@ -270,9 +294,9 @@ struct AgentDefaultsSettingsView: View {
         Section {
             if current.agents.isEmpty {
                 Text(lang.t("No agents reported by Mac.", zh: "Mac 端暂未返回可用 Agent 列表。"))
-                    .font(.subheadline)
+                    .font(EloTypography.settingsSubtitle)
                     .foregroundStyle(palette.secondary)
-                    .listRowBackground(palette.card)
+                    .listRowBackground(palette.settingsCard)
             } else {
                 ForEach(current.agents) { entry in
                     Button {
@@ -283,73 +307,69 @@ struct AgentDefaultsSettingsView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(loading || savingGlobal || !store.isRemote)
-                    .listRowBackground(palette.card)
+                    .listRowBackground(palette.settingsCard)
                 }
             }
         } header: {
-            ListHeader(
-                title: lang.t("Per-Agent Defaults", zh: "各 Agent 默认参数"),
+            EloSettingsSectionHeader(
+                lang.t("Per-Agent Defaults", zh: "各 Agent 默认参数"),
                 detail: "\(current.agents.count(where: \.installed))/\(current.agents.count)"
             )
         } footer: {
-            Text(lang.t(
+            EloSettingsSectionFooter(lang.t(
                 "Tap any Agent to configure its default model, reasoning effort, and permission mode. Empty values fall back to the CLI default.",
                 zh: "点按任意 Agent 配置默认模型、思考深度与权限模式；留空将使用 CLI 默认值。"
             ))
-            .font(.footnote)
-            .foregroundStyle(palette.secondary)
         }
     }
 
     private func agentEntryRow(_ entry: MobileAgentDefaultEntry, isDefault: Bool) -> some View {
         HStack(spacing: 12) {
-            MoshiAgentBrandIcon(agentType: entry.id, size: 20)
-                .frame(width: 34, height: 34)
-                .background(palette.fill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            AgentDefaultsBrandGlyph(agentType: entry.id)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(entry.label)
-                        .font(.subheadline.weight(.semibold))
+                        .font(EloTypography.settingsRow)
+                        .tracking(EloTypography.settingsRowTracking)
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
 
                     if isDefault {
-                        Text(lang.t("Default", zh: "默认"))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(palette.onAccent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(palette.accent, in: Capsule())
+                        AgentDefaultBadge()
                     }
 
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(entry.installed ? palette.okDot : palette.faint)
-                            .frame(width: 6, height: 6)
+                            .fill(entry.installed ? palette.dotOk : palette.dotOff)
+                            .frame(width: 5, height: 5)
                         Text(entry.installed ? lang.t("Installed", zh: "已安装") : lang.t("Not Installed", zh: "未安装"))
-                            .font(.caption2.weight(.medium))
+                            .font(EloTypography.settingsBadge)
                             .foregroundStyle(entry.installed ? palette.ok : palette.secondary)
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 6.5)
                     .padding(.vertical, 2)
                     .background(entry.installed ? palette.okBackground : palette.fill, in: Capsule())
+                    .fixedSize()
                 }
 
                 let summary = parameterSummary(for: entry)
                 Text(summary ?? lang.t("Using CLI defaults", zh: "使用 CLI 默认参数"))
-                    .font(.caption)
+                    .font(EloTypography.settingsSubtitle)
                     .foregroundStyle(summary == nil ? palette.secondary : palette.ink2)
+                    .lineSpacing(1.5)
                     .lineLimit(2)
             }
 
             Spacer(minLength: 6)
 
             Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.faint)
+                .font(AgentDefaultsGlyph.disclosure)
+                .foregroundStyle(palette.muted)
+                .accessibilityHidden(true)
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
         .contentShape(Rectangle())
     }
 
@@ -475,6 +495,48 @@ private enum AgentDefaultsOptions {
     }
 }
 
+// MARK: - Shared Row Pieces
+
+/// Symbol sizes for the small glyphs that sit beside Settings row text.
+private enum AgentDefaultsGlyph {
+    /// `chevron.right` at the end of a drill-in row.
+    static let disclosure = Font.system(size: 11, weight: .semibold)
+    /// `chevron.up.chevron.down` beside a value that opens a menu or picker.
+    static let menuIndicator = Font.system(size: 10.5, weight: .semibold)
+    /// `checkmark` on the selected option.
+    static let checkmark = Font.system(size: 13, weight: .semibold)
+    /// `xmark.circle.fill` that clears a text field.
+    static let clearField = Font.system(size: 15, weight: .regular)
+}
+
+/// Bare brand mark in the 22pt column the Settings line icons use, so titles line up across pages.
+private struct AgentDefaultsBrandGlyph: View {
+    let agentType: String
+
+    var body: some View {
+        MoshiAgentBrandIcon(agentType: agentType, size: 18)
+            .frame(width: 22, height: 22)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Marks the agent new sessions start with: the one inverted pill on these screens.
+private struct AgentDefaultBadge: View {
+    @Environment(\.moshiPalette) private var palette
+    @Environment(\.eloLanguage) private var lang
+
+    var body: some View {
+        Text(lang.t("Default", zh: "默认"))
+            .font(EloTypography.settingsBadge)
+            .foregroundStyle(palette.onAccent)
+            .lineLimit(1)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2)
+            .background(palette.accent, in: Capsule())
+            .fixedSize()
+    }
+}
+
 // MARK: - Default Agent Picker Sheet
 
 private struct DefaultAgentPickerSheet: View {
@@ -495,72 +557,70 @@ private struct DefaultAgentPickerSheet: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "sparkles")
-                                .font(.system(size: 16, weight: .medium))
+                                .font(.system(size: 15, weight: .regular))
                                 .foregroundStyle(palette.secondary)
-                                .frame(width: 30, height: 30)
-                                .background(palette.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .frame(width: 22, height: 22)
+                                .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(lang.t("Auto (Not Set)", zh: "自动（未指定）"))
-                                    .font(.body)
+                                    .font(EloTypography.settingsRow)
+                                    .tracking(EloTypography.settingsRowTracking)
                                     .foregroundStyle(palette.ink)
                                 Text(lang.t("Follow the first available Agent on Mac", zh: "跟随 Mac 端首个可用 Agent"))
-                                    .font(.caption)
+                                    .font(EloTypography.settingsSubtitle)
                                     .foregroundStyle(palette.secondary)
                             }
-                            Spacer()
+                            Spacer(minLength: 8)
                             if selectedAgentID.isEmpty {
-                                Image(systemName: "checkmark")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(palette.ink)
+                                selectionCheckmark
                             }
                         }
+                        .padding(.vertical, 2)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .listRowBackground(palette.card)
+                    .accessibilityAddTraits(selectedAgentID.isEmpty ? [.isSelected] : [])
+                    .listRowBackground(palette.settingsCard)
 
                     ForEach(agents) { agent in
                         Button {
                             onSelect(agent.id)
                         } label: {
                             HStack(spacing: 12) {
-                                MoshiAgentBrandIcon(agentType: agent.id, size: 18)
-                                    .frame(width: 30, height: 30)
-                                    .background(palette.fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                AgentDefaultsBrandGlyph(agentType: agent.id)
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(agent.label)
-                                        .font(.body.weight(.medium))
+                                        .font(EloTypography.settingsRow)
+                                        .tracking(EloTypography.settingsRowTracking)
                                         .foregroundStyle(palette.ink)
+                                        .lineLimit(1)
                                     HStack(spacing: 5) {
                                         Circle()
-                                            .fill(agent.installed ? palette.okDot : palette.faint)
-                                            .frame(width: 6, height: 6)
+                                            .fill(agent.installed ? palette.dotOk : palette.dotOff)
+                                            .frame(width: 5.5, height: 5.5)
                                         Text(agent.installed ? lang.t("Installed", zh: "已安装") : lang.t("Not Installed", zh: "未安装"))
-                                            .font(.caption)
+                                            .font(EloTypography.settingsSubtitle)
                                             .foregroundStyle(agent.installed ? palette.ok : palette.secondary)
                                     }
                                 }
 
-                                Spacer()
+                                Spacer(minLength: 8)
 
                                 if selectedAgentID == agent.id {
-                                    Image(systemName: "checkmark")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(palette.ink)
+                                    selectionCheckmark
                                 }
                             }
+                            .padding(.vertical, 2)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .listRowBackground(palette.card)
+                        .accessibilityAddTraits(selectedAgentID == agent.id ? [.isSelected] : [])
+                        .listRowBackground(palette.settingsCard)
                     }
                 }
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(palette.sheet)
-            .tint(palette.ink)
+            .eloSettingsListChrome()
             .navigationTitle(lang.t("Select Default Agent", zh: "选择默认 Agent"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -572,6 +632,14 @@ private struct DefaultAgentPickerSheet: View {
                 }
             }
         }
+    }
+
+    /// Spoken through the row's selected trait rather than as a symbol name.
+    private var selectionCheckmark: some View {
+        Image(systemName: "checkmark")
+            .font(AgentDefaultsGlyph.checkmark)
+            .foregroundStyle(palette.ink)
+            .accessibilityHidden(true)
     }
 }
 
@@ -627,40 +695,78 @@ private struct AgentDefaultEditorSheet: View {
             || !permissionMode.isEmpty
     }
 
+    /// Names a setting and opens a menu of its options, with the current choice on the trailing side.
+    /// Built from `Menu` so the title and the value both take the Settings scale; a plain menu
+    /// `Picker` row styles its own value.
+    private func optionRow(
+        _ title: String,
+        selection: Binding<String>,
+        options: [String],
+        label: @escaping (String) -> String
+    ) -> some View {
+        let current = label(selection.wrappedValue)
+        return Menu {
+            Picker(title, selection: selection) {
+                ForEach(options, id: \.self) { value in
+                    Text(label(value)).tag(value)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(EloTypography.settingsRow)
+                    .tracking(EloTypography.settingsRowTracking)
+                    .foregroundStyle(palette.ink)
+                Spacer(minLength: 8)
+                // Quieter while the CLI default applies, like "Auto (Not Set)" on the main page.
+                Text(current)
+                    .font(EloTypography.settingsValue)
+                    .foregroundStyle(selection.wrappedValue.isEmpty ? palette.secondary : palette.ink2)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(AgentDefaultsGlyph.menuIndicator)
+                    .foregroundStyle(palette.muted)
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+        .accessibilityValue(current)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     HStack(spacing: 12) {
-                        MoshiAgentBrandIcon(agentType: entry.id, size: 22)
-                            .frame(width: 38, height: 38)
-                            .background(palette.fill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        MoshiAgentBrandIcon(agentType: entry.id, size: 20)
+                            .frame(width: 36, height: 36)
+                            .background(palette.fill, in: Circle())
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(entry.label)
-                                    .font(.headline)
+                                    .font(EloTypography.settingsTitle)
+                                    .tracking(EloTypography.settingsTitleTracking)
                                     .foregroundStyle(palette.ink)
+                                    .lineLimit(1)
                                 if isDefaultAgent {
-                                    Text(lang.t("Default", zh: "默认"))
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(palette.onAccent)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(palette.accent, in: Capsule())
+                                    AgentDefaultBadge()
                                 }
                             }
                             HStack(spacing: 5) {
                                 Circle()
-                                    .fill(entry.installed ? palette.okDot : palette.faint)
-                                    .frame(width: 6, height: 6)
+                                    .fill(entry.installed ? palette.dotOk : palette.dotOff)
+                                    .frame(width: 5.5, height: 5.5)
                                 Text(entry.installed ? lang.t("Installed on Mac", zh: "已在 Mac 安装") : lang.t("Not installed on Mac", zh: "Mac 未检测到此 CLI"))
-                                    .font(.caption)
+                                    .font(EloTypography.settingsSubtitle)
                                     .foregroundStyle(entry.installed ? palette.ok : palette.secondary)
                             }
                         }
                     }
                     .padding(.vertical, 2)
-                    .listRowBackground(palette.card)
+                    .listRowBackground(palette.settingsCard)
                 }
 
                 Section {
@@ -669,7 +775,7 @@ private struct AgentDefaultEditorSheet: View {
                             lang.t("Empty = CLI default", zh: "留空则使用 CLI 默认模型"),
                             text: $model
                         )
-                        .font(.body.monospaced())
+                        .font(EloTypography.settingsBody.monospaced())
                         .foregroundStyle(palette.ink)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -679,42 +785,41 @@ private struct AgentDefaultEditorSheet: View {
                                 model = ""
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(palette.faint)
+                                    .font(AgentDefaultsGlyph.clearField)
+                                    .foregroundStyle(palette.muted)
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(lang.t("Clear model", zh: "清空模型"))
                         }
                     }
-                    .listRowBackground(palette.card)
+                    .listRowBackground(palette.settingsCard)
                 } header: {
-                    ListHeader(title: lang.t("Default Model", zh: "默认模型"))
+                    EloSettingsSectionHeader(lang.t("Default Model", zh: "默认模型"))
                 } footer: {
-                    Text(lang.t(
+                    EloSettingsSectionFooter(lang.t(
                         "Enter a model ID supported by this CLI, or leave blank to use its built-in default.",
                         zh: "填写该 CLI 支持的模型 ID，留空即跟随 CLI 默认模型。"
                     ))
-                    .font(.footnote)
-                    .foregroundStyle(palette.secondary)
                 }
 
                 Section {
-                    Picker(lang.t("Reasoning Effort", zh: "思考深度"), selection: $reasoningEffort) {
-                        ForEach(effortOptions, id: \.self) { value in
-                            Text(AgentDefaultsOptions.effortLabel(value, lang: lang)).tag(value)
-                        }
-                    }
-                    .foregroundStyle(palette.ink)
-                    .listRowBackground(palette.card)
+                    optionRow(
+                        lang.t("Reasoning Effort", zh: "思考深度"),
+                        selection: $reasoningEffort,
+                        options: effortOptions,
+                        label: { AgentDefaultsOptions.effortLabel($0, lang: lang) }
+                    )
+                    .listRowBackground(palette.settingsCard)
 
-                    Picker(lang.t("Permission Mode", zh: "权限模式"), selection: $permissionMode) {
-                        ForEach(permissionOptions, id: \.self) { value in
-                            Text(AgentDefaultsOptions.permissionLabel(value, lang: lang)).tag(value)
-                        }
-                    }
-                    .foregroundStyle(palette.ink)
-                    .listRowBackground(palette.card)
+                    optionRow(
+                        lang.t("Permission Mode", zh: "权限模式"),
+                        selection: $permissionMode,
+                        options: permissionOptions,
+                        label: { AgentDefaultsOptions.permissionLabel($0, lang: lang) }
+                    )
+                    .listRowBackground(palette.settingsCard)
                 } header: {
-                    ListHeader(title: lang.t("Execution Defaults", zh: "执行参数"))
+                    EloSettingsSectionHeader(lang.t("Execution Defaults", zh: "执行参数"))
                 }
 
                 if hasAnyOverride {
@@ -725,22 +830,18 @@ private struct AgentDefaultEditorSheet: View {
                             reasoningEffort = ""
                             permissionMode = ""
                         } label: {
-                            HStack {
-                                Spacer()
-                                Text(lang.t("Reset to CLI Defaults", zh: "重置为 CLI 默认值"))
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(palette.secondary)
-                                Spacer()
-                            }
+                            Text(lang.t("Reset to CLI Defaults", zh: "重置为 CLI 默认值"))
+                                .font(EloTypography.settingsButton)
+                                .foregroundStyle(palette.secondary)
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .listRowBackground(palette.card)
+                        .listRowBackground(palette.settingsCard)
                     }
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(palette.sheet)
-            .tint(palette.ink)
+            .eloSettingsListChrome()
             .scrollDismissesKeyboard(.interactively)
             .disabled(saving)
             .interactiveDismissDisabled(saving)
@@ -748,16 +849,19 @@ private struct AgentDefaultEditorSheet: View {
                 VStack(spacing: 8) {
                     if let error {
                         Text(error)
-                            .font(.footnote)
+                            .font(EloTypography.settingsSubtitle)
                             .foregroundStyle(palette.bad)
+                            .lineSpacing(1.5)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Button {
                         Task { await commit() }
                     } label: {
                         if saving {
+                            // The capsule turns to its disabled gray while saving.
                             ProgressView()
-                                .tint(palette.onAccent)
+                                .tint(palette.secondary)
                         } else {
                             Text(lang.t("Save Defaults", zh: "保存参数"))
                         }
@@ -768,9 +872,11 @@ private struct AgentDefaultEditorSheet: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 10)
                 .padding(.bottom, 10)
-                .background(palette.sheet)
+                .background(palette.bgSoft)
                 .overlay(alignment: .top) {
-                    Divider().overlay(palette.line)
+                    Rectangle()
+                        .fill(palette.subtleLine)
+                        .frame(height: 0.5)
                 }
             }
             .navigationTitle(entry.label)

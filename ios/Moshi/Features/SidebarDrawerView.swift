@@ -70,8 +70,10 @@ private struct SidebarDrawerPanel: View {
     let coordinator: NavigationCoordinator
 
     @Environment(WorkspaceStore.self) private var store
+    @Environment(NodeDiscoveryCoordinator.self) private var injectedDiscovery: NodeDiscoveryCoordinator?
     @Environment(\.moshiPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var discovery: NodeDiscoveryCoordinator { injectedDiscovery ?? .shared }
 
     @State private var expandedHostIDs: Set<String> = []
     @State private var expandedProjectIDs: Set<String> = []
@@ -91,6 +93,10 @@ private struct SidebarDrawerPanel: View {
             ScrollView {
                 VStack(spacing: 12) {
                     quickActions(waitingCount: waitingCount)
+
+                    if discovery.allNodes.count > 1 || discovery.canOneTapJoinMacSpace {
+                        discoveredNodesDrawerSection
+                    }
 
                     VStack(spacing: 2) {
                         workspaceHeader(canSort: hostIDs.count > 1)
@@ -132,6 +138,106 @@ private struct SidebarDrawerPanel: View {
         .padding(.trailing, 8)
         .padding(.top, 2)
         .padding(.bottom, 7)
+    }
+
+    private var discoveredNodesDrawerSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("中继节点")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.secondary)
+                Spacer()
+                if discovery.hasSpaceAccount {
+                    Circle()
+                        .fill(discovery.discovery.connected ? palette.okDot : palette.faint)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 6)
+
+            VStack(spacing: 0) {
+                if discovery.canOneTapJoinMacSpace, let status = discovery.macSpaceStatus {
+                    Button {
+                        Task { await discovery.joinMacSpace(store: store) }
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: "point.3.connected.trianglepath.dotted")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                                .frame(width: 22)
+                            Text("加入中继空间（\(status.hostCount) 台主机）")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if discovery.joiningMacSpace {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 42)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(discovery.joiningMacSpace)
+                }
+
+                ForEach(Array(discovery.allNodes.enumerated()), id: \.element.id) { index, node in
+                    if index > 0 || discovery.canOneTapJoinMacSpace {
+                        Rectangle()
+                            .fill(palette.line)
+                            .frame(height: 0.5)
+                            .padding(.horizontal, 10)
+                            .accessibilityHidden(true)
+                    }
+                    let active = discovery.isNodeActive(node, in: store)
+                    let online = discovery.isNodeOnline(node, in: store)
+                    let switching = discovery.switchingNodeID == node.id
+                    Button {
+                        guard !active else { coordinator.closeDrawer(); return }
+                        Task {
+                            let ok = await discovery.switchToNode(node, store: store, verifyFirst: true)
+                            if ok { coordinator.closeDrawer() }
+                        }
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: node.alwaysOn ? "server.rack" : "laptopcomputer")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(active ? palette.accent : palette.secondary)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(node.name)
+                                    .font(.subheadline.weight(active ? .semibold : .regular))
+                                    .foregroundStyle(palette.ink)
+                                    .lineLimit(1)
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(online == true ? palette.okDot : (online == false ? palette.faint : palette.accent.opacity(0.5)))
+                                        .frame(width: 6, height: 6)
+                                    Text(node.alwaysOn ? "中继直连" : "Mac 主控")
+                                        .font(.caption2)
+                                        .foregroundStyle(palette.secondary)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            if switching {
+                                ProgressView().controlSize(.small)
+                            } else if active {
+                                Image(systemName: "checkmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(palette.accent)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(discovery.switchingNodeID != nil)
+                }
+            }
+            .background(palette.fill, in: .rect(cornerRadius: 14))
+        }
     }
 
     private func quickActions(waitingCount: Int) -> some View {

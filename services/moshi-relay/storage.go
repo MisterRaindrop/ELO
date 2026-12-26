@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -353,15 +354,16 @@ type clientInfo struct {
 }
 
 type hostInfo struct {
-	ID        string `json:"host_id"`
-	Name      string `json:"name"`
-	Public    string `json:"noise_pub_key"`
-	Status    string `json:"status"`
-	Created   int64  `json:"created_at"`
-	Activated *int64 `json:"activated_at,omitempty"`
-	Revoked   *int64 `json:"revoked_at,omitempty"`
-	Online    bool   `json:"online"`
-	Conflict  bool   `json:"identity_conflict,omitempty"`
+	ID           string   `json:"host_id"`
+	Name         string   `json:"name"`
+	Public       string   `json:"noise_pub_key"`
+	Status       string   `json:"status"`
+	Created      int64    `json:"created_at"`
+	Activated    *int64   `json:"activated_at,omitempty"`
+	Revoked      *int64   `json:"revoked_at,omitempty"`
+	Online       bool     `json:"online"`
+	Conflict     bool     `json:"identity_conflict,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type queryer interface {
@@ -386,13 +388,40 @@ func listClients(ctx context.Context, q queryer, since int64) ([]clientInfo, err
 }
 
 const hostFields = "host_id,name,noise_pub_key,status,created_at,activated_at,revoked_at"
+const hostFieldsWithMeta = hostFields + ",meta_json"
+
+func parseHostCapabilities(meta sql.NullString) []string {
+	if !meta.Valid || meta.String == "" {
+		return nil
+	}
+	var parsed struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	if json.Unmarshal([]byte(meta.String), &parsed) != nil || len(parsed.Capabilities) == 0 {
+		return nil
+	}
+	return parsed.Capabilities
+}
 
 func (h *hostInfo) scan(row interface{ Scan(...any) error }) error {
 	return row.Scan(&h.ID, &h.Name, &h.Public, &h.Status, &h.Created, &h.Activated, &h.Revoked)
 }
 
-func listHosts(ctx context.Context, q queryer, since int64, liveOnly bool) ([]hostInfo, error) {
-	query := "SELECT " + hostFields + " FROM hosts WHERE created_at>=?"
+func (h *hostInfo) scanWithMeta(row interface{ Scan(...any) error }) error {
+	var meta sql.NullString
+	if err := row.Scan(&h.ID, &h.Name, &h.Public, &h.Status, &h.Created, &h.Activated, &h.Revoked, &meta); err != nil {
+		return err
+	}
+	h.Capabilities = parseHostCapabilities(meta)
+	return nil
+}
+
+func listHosts(ctx context.Context, q queryer, since int64, liveOnly, withMeta bool) ([]hostInfo, error) {
+	fields := hostFields
+	if withMeta {
+		fields = hostFieldsWithMeta
+	}
+	query := "SELECT " + fields + " FROM hosts WHERE created_at>=?"
 	if liveOnly {
 		query += " AND revoked_at IS NULL"
 	}
@@ -404,8 +433,14 @@ func listHosts(ctx context.Context, q queryer, since int64, liveOnly bool) ([]ho
 	out := []hostInfo{}
 	for rows.Next() {
 		var h hostInfo
-		if err := h.scan(rows); err != nil {
-			return nil, err
+		var scanErr error
+		if withMeta {
+			scanErr = h.scanWithMeta(rows)
+		} else {
+			scanErr = h.scan(rows)
+		}
+		if scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, h)
 	}
@@ -560,21 +595,26 @@ func (s *store) registerWithMeta(ctx context.Context, token, name, pub, secretHa
 // superseded receipt must never expose metadata from a different ticket.
 func (s *store) hostByToken(ctx context.Context, client, hash string) (hostInfo, []byte, error) {
 	var h hostInfo
-	var meta []byte
-	err := s.db.QueryRowContext(ctx, `SELECT `+hostFields+`,meta_json FROM hosts
+	var meta sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT `+hostFieldsWithMeta+` FROM hosts
 		WHERE space_id=? AND revoked_at IS NULL AND (attest_token_hash=? OR attest_token_hash IS NULL)
 		AND host_id=(SELECT consumed_by_host_id FROM join_tokens WHERE token_hash=? AND client_id=? AND space_id=?)`,
 		s.space, hash, hash, client, s.space).Scan(&h.ID, &h.Name, &h.Public, &h.Status, &h.Created, &h.Activated, &h.Revoked, &meta)
 	if err == sql.ErrNoRows {
 		return hostInfo{}, nil, nil
 	}
-	return h, meta, err
+	h.Capabilities = parseHostCapabilities(meta)
+	var raw []byte
+	if meta.Valid {
+		raw = []byte(meta.String)
+	}
+	return h, raw, err
 }
 
 func (s *store) activate(ctx context.Context, id, secret string) (hostInfo, error) {
 	var host hostInfo
-	err := host.scan(s.db.QueryRowContext(ctx, `UPDATE hosts SET status='active',activated_at=coalesce(activated_at,?)
-        WHERE host_id=? AND secret_hash=? AND revoked_at IS NULL RETURNING `+hostFields, time.Now().UnixMilli(), id, hashToken(secret)))
+	err := host.scanWithMeta(s.db.QueryRowContext(ctx, `UPDATE hosts SET status='active',activated_at=coalesce(activated_at,?)
+        WHERE host_id=? AND secret_hash=? AND revoked_at IS NULL RETURNING `+hostFieldsWithMeta, time.Now().UnixMilli(), id, hashToken(secret)))
 	if err == sql.ErrNoRows {
 		return host, errAuth
 	}

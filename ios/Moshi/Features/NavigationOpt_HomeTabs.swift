@@ -7,12 +7,14 @@ struct HomeNavigationShell: View {
     @Binding var showCommandPalette: Bool
     @Binding var showTriageInbox: Bool
     @Binding var showArchivedSessions: Bool
+    @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
     @Environment(\.eloLanguage) private var lang
     @State private var compactColumn: NavigationSplitViewColumn = .detail
     @State private var waitingCount = 0
     @State private var chatCount = 0
     @State private var botUpdateCount = 0
+    @State private var quotaModel = DualQuotaRingModel()
 
     var body: some View {
         adaptiveShell.background {
@@ -41,43 +43,212 @@ struct HomeNavigationShell: View {
         if UIDevice.current.userInterfaceIdiom == .pad {
             iPadSplitShell
         } else {
-            compactTabShell
+            compactDualWorldShell
         }
     }
 
-    private var compactTabShell: some View {
+    /// Zero-tab-bar Dual-World Minimalist Shell for iPhone (replaces the old 4-tab `TabView`).
+    /// Strictly enforces HANDOVER-SPEC §1 & §5:
+    /// - Zero bottom tab bar.
+    /// - `[ Chat | Work ]` world switching exclusively inside `MinimalSidebarDrawerView`.
+    /// - Full-screen native overlays for Search, Settings, New Work, and New Bot.
+    private var compactDualWorldShell: some View {
         @Bindable var coordinator = coordinator
-        return TabView(selection: $coordinator.selectedTab) {
-            Tab(value: AppTab.feed) {
-                content(.feed)
-            } label: {
-                tabLabel(lang.t("Servers", zh: "服务器"), symbol: "server.rack", selected: coordinator.selectedTab == .feed)
-            }
-            .badge(waitingCount)
-            .accessibilityIdentifier("Task")
+        let canSwipeOpenDrawer = !coordinator.drawerOpen && isCompactRootScreen
 
-            Tab(value: AppTab.chat) {
-                content(.chat)
-            } label: {
-                tabLabel("Chat", symbol: "bubble.left", selected: coordinator.selectedTab == .chat)
+        return ZStack(alignment: .leading) {
+            Group {
+                switch coordinator.world {
+                case .work:
+                    compactWorkWorld
+                case .chat:
+                    compactChatWorld
+                }
             }
-            .badge(chatCount)
-            .accessibilityIdentifier("Chat")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.background.ignoresSafeArea())
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 16)
+                    .onEnded { drag in
+                        guard canSwipeOpenDrawer else { return }
+                        let horizontal = drag.translation.width
+                        guard drag.startLocation.x < 32,
+                              horizontal > 48,
+                              horizontal > abs(drag.translation.height) * 1.4 else { return }
+                        coordinator.openDrawer()
+                    }
+            )
 
-            Tab(value: AppTab.bot) {
-                content(.bot)
-            } label: {
-                tabLabel("Bot", symbol: "cpu", selected: coordinator.selectedTab == .bot)
-            }
-            .badge(botUpdateCount)
-            .accessibilityIdentifier("Bot")
+            MinimalSidebarDrawerView(
+                coordinator: coordinator,
+                dailyChats: dailyChats,
+                quotaModel: quotaModel
+            )
+            .zIndex(20)
+        }
+        .task(id: store.macClient.map(ObjectIdentifier.init)) {
+            await quotaModel.refreshIfNeeded(store: store)
+        }
+        .fullScreenCover(isPresented: $coordinator.showFullSearch) {
+            MinimalSearchView(
+                world: coordinator.world,
+                coordinator: coordinator,
+                dailyChats: dailyChats,
+                onDismiss: { coordinator.closeFullSearch() }
+            )
+            .environment(\.moshiPalette, palette)
+            .tint(palette.link)
+        }
+        .fullScreenCover(isPresented: $coordinator.showFullSettings) {
+            MinimalSettingsView(
+                path: $coordinator.fullSettingsPath,
+                coordinator: coordinator,
+                quotaSummaryPercent: quotaModel.data.claudePercentText == "—" ? nil : quotaModel.data.claudePercentText,
+                onClose: { coordinator.closeFullSettings() }
+            )
+            .environment(\.moshiPalette, palette)
+            .tint(palette.link)
+        }
+        .fullScreenCover(isPresented: $coordinator.showNewWork) {
+            MinimalNewWorkView(
+                prefill: coordinator.newWorkPrefill,
+                onCreated: { session in
+                    coordinator.showNewWork = false
+                    coordinator.newWorkPrefill = nil
+                    let siblings = store.topology.siblings(for: session.id).map(\.id)
+                    coordinator.openTerminal(session.id, siblings: siblings)
+                },
+                onDismiss: {
+                    coordinator.showNewWork = false
+                    coordinator.newWorkPrefill = nil
+                }
+            )
+            .environment(\.moshiPalette, palette)
+            .tint(palette.link)
+        }
+        .fullScreenCover(isPresented: $coordinator.showNewBot) {
+            MinimalNewBotView(
+                onCreated: { conversationID in
+                    coordinator.openBotConversation(conversationID)
+                },
+                onCancel: {
+                    coordinator.showNewBot = false
+                }
+            )
+            .environment(\.moshiPalette, palette)
+            .tint(palette.link)
+        }
+        .sheet(isPresented: $coordinator.showQuotaSheet) {
+            MinimalQuotaDetailSheet(quotaModel: quotaModel, coordinator: coordinator)
+                .environment(\.moshiPalette, palette)
+                .tint(palette.link)
+        }
+    }
 
-            Tab(value: AppTab.system) {
-                content(.system)
-            } label: {
-                tabLabel(lang.t("Settings", zh: "设置"), symbol: "gearshape", selected: coordinator.selectedTab == .system)
+    private var isCompactRootScreen: Bool {
+        switch coordinator.world {
+        case .work:
+            switch coordinator.workRootPage {
+            case .bots: coordinator.botPath.isEmpty
+            case .home, .board: coordinator.feedPath.isEmpty
             }
-            .accessibilityIdentifier("System")
+        case .chat:
+            coordinator.chatPath.isEmpty
+        }
+    }
+
+    @ViewBuilder
+    private var compactWorkWorld: some View {
+        @Bindable var coordinator = coordinator
+        if coordinator.workRootPage == .bots {
+            NavigationStack(path: $coordinator.botPath) {
+                MinimalBotsListView(coordinator: coordinator)
+                    .navigationDestination(for: PrimaryRoute.self) { route in
+                        compactDestination(route)
+                    }
+            }
+        } else {
+            NavigationStack(path: $coordinator.feedPath) {
+                Group {
+                    switch coordinator.workRootPage {
+                    case .board:
+                        MinimalWorkBoardView(coordinator: coordinator)
+                    case .home, .bots:
+                        MinimalWorkHomeView(coordinator: coordinator)
+                    }
+                }
+                .navigationDestination(for: PrimaryRoute.self) { route in
+                    compactDestination(route)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var compactChatWorld: some View {
+        @Bindable var coordinator = coordinator
+        NavigationStack(path: $coordinator.chatPath) {
+            Group {
+                if let chatID = coordinator.activeDailyChatID {
+                    DailyChatConversationView(
+                        chatID: chatID,
+                        chats: dailyChats,
+                        coordinator: coordinator,
+                        showDrawerButton: true
+                    )
+                    .id(chatID)
+                } else {
+                    MinimalChatHomeView(coordinator: coordinator, dailyChats: dailyChats)
+                }
+            }
+            .navigationDestination(for: PrimaryRoute.self) { route in
+                compactDestination(route)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func compactDestination(_ route: PrimaryRoute) -> some View {
+        switch route {
+        case .server(let hostID):
+            ServerDetailView(hostID: hostID, coordinator: coordinator)
+        case .project(let projectID, let hostID):
+            ProjectWorktreesView(projectID: projectID, hostID: hostID, coordinator: coordinator)
+        case .worktree(let worktreeID, let hostID):
+            WorktreeDetailView(worktreeID: worktreeID, hostID: hostID, coordinator: coordinator)
+        case .workspaces(let hostID):
+            WorkspacesDirectoryView(onlyHostID: hostID, coordinator: coordinator)
+        case .automations:
+            AutomationsListView(coordinator: coordinator)
+        case .createWorkspace(let kind, let session):
+            WorkspaceCreateView(initialKind: kind, coordinator: coordinator, sessionPrefill: session)
+        case .sessionDetail(let sessionID):
+            SessionLinkDetailView(sessionID: sessionID, coordinator: coordinator)
+        case .terminal(let sessionID, let siblingIDs, let messageID, let openChat):
+            SessionPagerView(sessionID: sessionID, sessionIDs: siblingIDs, coordinator: coordinator,
+                             messageID: messageID, openChat: openChat)
+        case .chat(let id):
+            AppDestination(route: .chat(id))
+        case .dailyChat(let id):
+            DailyChatConversationView(chatID: id, chats: dailyChats, coordinator: coordinator)
+        case .workArchived:
+            WorkArchivedListView(coordinator: coordinator)
+        case .workbench(let tool):
+            switch tool {
+            case .reviews: WorkbenchPRMRView()
+            case .board:
+                WorkbenchTaskBoardView { session, _ in
+                    let topology = store.topology
+                    if let resolved = topology.sessionsByID[session.id] {
+                        coordinator.openSession(resolved, topology: topology)
+                    }
+                }
+            case .automation: WorkbenchAutomationView()
+            case .knowledge: WorkbenchKnowledgeView()
+            case .web: HostPreviewView()
+            case .simulator: SimulatorPreviewView()
+            case .mcp: WorkbenchMCPView()
+            }
         }
     }
 
@@ -219,6 +390,8 @@ private struct HomeTabContent: View, Equatable {
             AppDestination(route: .chat(id))
         case .dailyChat(let id):
             DailyChatConversationView(chatID: id, chats: dailyChats, coordinator: coordinator)
+        case .workArchived:
+            WorkArchivedListView(coordinator: coordinator)
         case .workbench(let tool):
             workbenchDestination(tool)
         }

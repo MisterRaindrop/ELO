@@ -182,6 +182,7 @@ export class HostUplinkStore {
   private static readonly queues = new Map<string, Promise<void>>();
   private readonly path: string;
   private readonly marker: string;
+  private cachedUplinkHostIds = new Map<string, string>();
   corruptedNotice?: string;
 
   constructor(userData: string, readonly registry: HostBindingRegistry = mainHostBindings) {
@@ -216,6 +217,7 @@ export class HostUplinkStore {
       }
     }
     for (const binding of data.bindings) this.registry.registerBinding(binding);
+    this.syncCachedBindings(data.bindings);
     // Reserve revisions even across recovery of an older backup or an interrupted rename.
     const floor = Number.isSafeInteger(Number(marker)) ? Math.max(data.revision, Number(marker)) : data.revision;
     return { data, verified, floor };
@@ -253,8 +255,21 @@ export class HostUplinkStore {
         }
       }
       for (const binding of payload.bindings) this.registry.registerBinding(binding);
+      this.syncCachedBindings(payload.bindings);
       return result;
     });
+  }
+
+  private syncCachedBindings(bindings: readonly HostBinding[]): void {
+    const next = new Map<string, string>();
+    for (const binding of bindings) {
+      next.set(binding.localHostId, wireId(binding.uplinkHostId));
+    }
+    this.cachedUplinkHostIds = next;
+  }
+
+  getCachedUplinkHostId(localHostId: string): string | undefined {
+    return this.cachedUplinkHostIds.get(localHostId);
   }
 
   async getSpace(): Promise<UplinkSpaceConfig | undefined> {

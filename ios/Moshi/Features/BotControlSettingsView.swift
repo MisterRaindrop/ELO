@@ -44,21 +44,38 @@ struct BotControlSettingsView: View {
     }
 
     var body: some View {
-        SyncedSettingsList(
-            page: page, snapshot: snapshot,
-            title: lang.t("Bot Remote Control", zh: "Bot 远程控制"),
-            pairingHint: lang.t(
-                "Connect to ELO on your Mac to pause bots remotely, keep your Mac awake, and enforce execution budget limits.",
-                zh: "配对并连接 Mac 端 ELO 后，即可远程急停 Bot、保持 Mac 唤醒并调整防烧预算上限。"
-            ),
-            loadingTitle: lang.t("Loading Bot controls from Mac…", zh: "正在从 Mac 读取 Bot 控制状态…"),
-            failureTitle: lang.t("Unable to Load Bot Controls", zh: "无法读取 Bot 控制设置"),
-            saving: isMutating, refresh: loadControl,
-            icon: { Image(systemName: "cpu").font(.system(size: 32)) }
-        ) { snapshot in
-            statusBannerSection(snapshot)
-            runtimeAndWakeSection(snapshot)
-            budgetLimitsSection()
+        // `SyncedSettingsList` pins the legacy backdrop and card colors, so this page lays out the
+        // same pairing / loading / failure / feedback states on the unified Settings chrome itself.
+        List {
+            if !store.isRemote {
+                pairingSection
+            } else if let snapshot {
+                feedbackSections
+                statusBannerSection(snapshot)
+                runtimeAndWakeSection(snapshot)
+                budgetLimitsSection()
+            } else if let message = page.loadError {
+                loadFailureSection(message)
+            } else if page.isLoading {
+                loadingSection
+            }
+        }
+        .eloSettingsListChrome()
+        .navigationTitle(lang.t("Bot Remote Control", zh: "Bot 远程控制"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                SettingsRefreshButton(
+                    loading: page.isLoading, disabled: !store.isRemote || isMutating, refresh: loadControl
+                )
+            }
+        }
+        .refreshable { await loadControl() }
+        .task(id: page.noticeID) {
+            guard let id = page.noticeID else { return }
+            do { try await Task.sleep(for: .seconds(2.5)) } catch { return }
+            guard page.noticeID == id else { return }
+            withAnimation(.easeOut(duration: 0.2)) { page.notice = nil }
         }
         .task(id: connectionKey) {
             page.reset()
@@ -70,6 +87,115 @@ struct BotControlSettingsView: View {
         }
     }
 
+    // MARK: - Pairing, Loading & Feedback States
+
+    private var pairingSection: some View {
+        Section {
+            VStack(spacing: 10) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(palette.secondary)
+                    .accessibilityHidden(true)
+                Text(lang.t("Pair Your Mac First", zh: "请先配对 Mac"))
+                    .font(EloTypography.settingsTitle)
+                    .tracking(EloTypography.settingsTitleTracking)
+                    .foregroundStyle(palette.ink)
+                Text(lang.t(
+                    "Connect to ELO on your Mac to pause bots remotely, keep your Mac awake, and enforce execution budget limits.",
+                    zh: "配对并连接 Mac 端 ELO 后，即可远程急停 Bot、保持 Mac 唤醒并调整防烧预算上限。"
+                ))
+                .font(EloTypography.settingsValue)
+                .foregroundStyle(palette.secondary)
+                .lineSpacing(2)
+                .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 20)
+            .listRowBackground(palette.settingsCard)
+        }
+    }
+
+    private func loadFailureSection(_ message: String) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(EloTypography.settingsRow)
+                        .foregroundStyle(palette.need)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(lang.t("Unable to Load Bot Controls", zh: "无法读取 Bot 控制设置"))
+                            .font(EloTypography.settingsRow)
+                            .tracking(EloTypography.settingsRowTracking)
+                            .foregroundStyle(palette.ink)
+                        Text(message)
+                            .font(EloTypography.settingsSubtitle)
+                            .foregroundStyle(palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Button(lang.t("Retry", zh: "重试")) {
+                    Haptics.tap()
+                    Task { await loadControl() }
+                }
+                .buttonStyle(PrimaryCapsuleStyle())
+            }
+            .padding(.vertical, 6)
+            .listRowBackground(palette.settingsCard)
+        }
+    }
+
+    private var loadingSection: some View {
+        Section {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small).tint(palette.secondary)
+                Text(lang.t("Loading Bot controls from Mac…", zh: "正在从 Mac 读取 Bot 控制状态…"))
+                    .font(EloTypography.settingsValue)
+                    .foregroundStyle(palette.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+            .listRowBackground(palette.settingsCard)
+        }
+    }
+
+    @ViewBuilder private var feedbackSections: some View {
+        if let notice = page.notice {
+            Section {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill").accessibilityHidden(true)
+                    Text(notice)
+                    Spacer(minLength: 8)
+                }
+                .font(EloTypography.settingsValue.weight(.medium))
+                .foregroundStyle(palette.ok)
+                .listRowBackground(palette.okBackground)
+            }
+        }
+        if let error = page.actionError {
+            Section {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(palette.bad)
+                        .accessibilityHidden(true)
+                    Text(error)
+                        .foregroundStyle(palette.bad)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button { page.actionError = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(EloTypography.settingsSubtitle.weight(.semibold))
+                            .foregroundStyle(palette.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(lang.t("Dismiss", zh: "关闭"))
+                }
+                .font(EloTypography.settingsValue)
+                .listRowBackground(palette.badBackground)
+            }
+        }
+    }
+
     // MARK: - Status Header & Emergency Pause
 
     private func statusBannerSection(_ snapshot: MobileBotControlSnapshot) -> some View {
@@ -77,21 +203,20 @@ struct BotControlSettingsView: View {
         let activeCount = max(0, snapshot.activeExecutionCount)
 
         return Section {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(lang.t("Active Bot Executions", zh: "当前活跃执行"))
-                            .font(.caption.weight(.medium))
+                            .font(EloTypography.settingsSubtitle.weight(.medium))
                             .foregroundStyle(palette.secondary)
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
                             Text("\(activeCount)")
-                                .font(.system(size: 32, weight: .semibold, design: .rounded))
-                                .monospacedDigit()
+                                .font(EloTypography.settingsMetric)
                                 .foregroundStyle(palette.ink)
                             Text(activeCount == 1
                                  ? lang.t("unfinished task", zh: "个未完成任务")
                                  : lang.t("unfinished tasks", zh: "个未完成任务"))
-                                .font(.subheadline)
+                                .font(EloTypography.settingsSubtitle)
                                 .foregroundStyle(palette.secondary)
                         }
                     }
@@ -102,24 +227,23 @@ struct BotControlSettingsView: View {
                 }
 
                 if !snapshot.botsEnabled {
-                    HStack(spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Image(systemName: "info.circle")
-                            .font(.caption)
-                            .foregroundStyle(palette.secondary)
                             .accessibilityHidden(true)
                         Text(lang.t(
                             "Background bot automation is currently off on your Mac.",
                             zh: "Mac 端当前未开启 Bot 自动调度。"
                         ))
-                        .font(.caption)
-                        .foregroundStyle(palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
+                    .font(EloTypography.settingsSubtitle)
+                    .foregroundStyle(palette.secondary)
                 }
 
                 emergencyPauseButton(paused: isPaused)
             }
-            .padding(.vertical, 6)
-            .listRowBackground(palette.card)
+            .padding(.vertical, 4)
+            .listRowBackground(palette.settingsCard)
         }
     }
 
@@ -131,17 +255,17 @@ struct BotControlSettingsView: View {
             ? lang.t("Paused", zh: "已暂停")
             : lang.t("Running", zh: "运行中")
 
-        return HStack(spacing: 6) {
+        return HStack(spacing: 5) {
             Circle()
                 .fill(dotColor)
-                .frame(width: 7, height: 7)
+                .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
             Text(label)
-                .font(.caption.weight(.semibold))
+                .font(EloTypography.settingsBadge)
                 .foregroundStyle(textColor)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
         .background(bgColor, in: Capsule())
         .overlay {
             if paused {
@@ -159,14 +283,13 @@ struct BotControlSettingsView: View {
                 Haptics.tap()
                 Task { await togglePauseAll(nextPaused: false) }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     if isTogglingPause {
                         ProgressView()
                             .controlSize(.small)
                             .tint(palette.onAccent)
                     } else {
                         Image(systemName: "play.fill")
-                            .font(.subheadline.weight(.semibold))
                     }
                     Text(isTogglingPause
                          ? lang.t("Resuming…", zh: "正在恢复…")
@@ -180,21 +303,20 @@ struct BotControlSettingsView: View {
                 Haptics.warning()
                 Task { await togglePauseAll(nextPaused: true) }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     if isTogglingPause {
                         ProgressView()
                             .controlSize(.small)
                             .tint(palette.bad)
                     } else {
                         Image(systemName: "pause.circle.fill")
-                            .font(.body.weight(.semibold))
                     }
                     Text(isTogglingPause
                          ? lang.t("Pausing…", zh: "正在暂停…")
                          : lang.t("Emergency Pause All Bots", zh: "紧急暂停全部 Bot"))
-                        .font(.body.weight(.semibold))
                 }
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .font(EloTypography.settingsButton)
+                .frame(maxWidth: .infinity, minHeight: 42)
                 .foregroundStyle(palette.bad)
                 .background(palette.needBackground, in: Capsule())
                 .overlay(Capsule().strokeBorder(palette.needLine, lineWidth: 0.75))
@@ -210,8 +332,7 @@ struct BotControlSettingsView: View {
 
     private func runtimeAndWakeSection(_ snapshot: MobileBotControlSnapshot) -> some View {
         Section {
-            SettingsToggleRow(
-                disabled: isMutating || page.isLoading || !canSave,
+            runtimeToggleRow(
                 title: lang.t("Keep Mac Awake", zh: "保持 Mac 唤醒"),
                 caption: lang.t(
                     "Prevents your Mac from sleeping while you're away on iPhone so remote tasks stay alive.",
@@ -232,8 +353,7 @@ struct BotControlSettingsView: View {
                 )
             )
 
-            SettingsToggleRow(
-                disabled: isMutating || page.isLoading || !canSave,
+            runtimeToggleRow(
                 title: lang.t("Resume Work After Restart", zh: "重启后自动继续工作"),
                 caption: lang.t(
                     "Automatically resumes interrupted background tasks after ELO or Mac restarts.",
@@ -254,8 +374,7 @@ struct BotControlSettingsView: View {
                 )
             )
 
-            SettingsToggleRow(
-                disabled: isMutating || page.isLoading || !canSave,
+            runtimeToggleRow(
                 title: lang.t("Continue After Usage Reset", zh: "额度重置后自动继续"),
                 caption: lang.t(
                     "Resumes quota-paused runs automatically once your usage window resets.",
@@ -276,11 +395,36 @@ struct BotControlSettingsView: View {
                 )
             )
         } header: {
-            ListHeader(
-                title: lang.t("Runtime & Wake Lock", zh: "运行与防休眠"),
+            EloSettingsSectionHeader(
+                lang.t("Runtime & Wake Lock", zh: "运行与防休眠"),
                 detail: isSavingRuntime ? lang.t("Saving…", zh: "保存中…") : nil
             )
         }
+    }
+
+    /// Row title + caption on the left, a label-less switch on the right; only the switch is disabled.
+    private func runtimeToggleRow(title: String, caption: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(EloTypography.settingsRow)
+                    .tracking(EloTypography.settingsRowTracking)
+                    .foregroundStyle(palette.ink)
+                Text(caption)
+                    .font(EloTypography.settingsSubtitle)
+                    .foregroundStyle(palette.secondary)
+                    .lineSpacing(1)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .tint(palette.switchOn)
+                .disabled(isMutating || page.isLoading || !canSave)
+                .accessibilityLabel(title)
+        }
+        .padding(.vertical, 2)
+        .listRowBackground(palette.settingsCard)
     }
 
     // MARK: - Section 2: Runaway Budget Limits
@@ -334,19 +478,17 @@ struct BotControlSettingsView: View {
                 .disabled(!hasBudgetChanges || isMutating || !canSave)
             }
             .padding(.vertical, 4)
-            .listRowBackground(palette.card)
+            .listRowBackground(palette.settingsCard)
         } header: {
-            ListHeader(
-                title: lang.t("Runaway Budget Limits", zh: "防烧预算上限"),
+            EloSettingsSectionHeader(
+                lang.t("Runaway Budget Limits", zh: "防烧预算上限"),
                 detail: hasBudgetChanges ? lang.t("Unsaved", zh: "未保存") : nil
             )
         } footer: {
-            Text(lang.t(
+            EloSettingsSectionFooter(lang.t(
                 "Caps rounds, runtime, and concurrency on your Mac to guard against runaway token spend.",
                 zh: "限制 Mac 端单任务的轮数、耗时与并发上限，防止无人值守时失控消耗额度。"
             ))
-            .font(.caption)
-            .foregroundStyle(palette.secondary)
         }
     }
 
@@ -358,26 +500,27 @@ struct BotControlSettingsView: View {
         range: ClosedRange<Int>,
         step: Int
     ) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.body)
+                    .font(EloTypography.settingsRow)
+                    .tracking(EloTypography.settingsRowTracking)
                     .foregroundStyle(palette.ink)
-                HStack(spacing: 6) {
-                    Text(valueText)
-                        .font(.subheadline.weight(.semibold))
+                if let subtitle {
+                    Text(subtitle)
+                        .font(EloTypography.settingsSubtitle)
                         .monospacedDigit()
-                        .foregroundStyle(palette.ink2)
-                    if let subtitle {
-                        Text("· \(subtitle)")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(palette.secondary)
-                    }
+                        .foregroundStyle(palette.secondary)
                 }
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
+
+            Text(valueText)
+                .font(EloTypography.settingsValue)
+                .monospacedDigit()
+                .foregroundStyle(palette.secondary)
+                .fixedSize()
 
             Stepper(
                 "",
@@ -401,7 +544,7 @@ struct BotControlSettingsView: View {
             .accessibilityValue(valueText)
         }
         .padding(.vertical, 2)
-        .listRowBackground(palette.card)
+        .listRowBackground(palette.settingsCard)
     }
 
     private func formattedDurationHint(minutes: Int) -> String? {

@@ -54,21 +54,32 @@ struct AutomationsListView: View {
         let topology = store.topology
         let syncSource = source
         let current = result.source == syncSource ? result : SyncResult()
-        DirectoryPage {
-            DirectoryTitle(title: "自动化").padding(.horizontal, 2)
+        List {
             if syncSource.commands.isEmpty {
-                DirectoryCallout(title: "暂无可用的自动化", detail: store.isRemote ? "当前 Mac Hub 尚未提供自动化列表。" : "连接 Mac Hub 后可查看自动化。")
+                noticeSection(
+                    title: "暂无可用的自动化",
+                    detail: store.isRemote ? "当前 Mac Hub 尚未提供自动化列表。" : "连接 Mac Hub 后可查看自动化。"
+                )
             } else {
                 if current.schedules.isEmpty && current.activeRuns.isEmpty && current.inboxRuns.isEmpty {
                     if requestID != nil || current.source == nil {
-                        ProgressView().frame(maxWidth: .infinity).padding(.vertical, 16)
+                        Section {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(palette.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .listRowBackground(Color.clear)
+                        }
                     } else if current.errors.isEmpty {
-                        DirectoryCallout(title: "暂无自动化记录")
+                        noticeSection(title: "暂无自动化记录")
                     }
                 }
+                // Schedules carry the on/off state, so their rows own the switch tint.
                 automationSection("定时计划", entries: current.schedules) { schedule in
                     scheduleRow(schedule, conversations: current.conversations, topology: topology)
                 }
+                .tint(palette.switchOn)
                 automationSection("Autopilot 运行", entries: current.activeRuns) { run in
                     runRow(run, topology: topology)
                 }
@@ -76,23 +87,37 @@ struct AutomationsListView: View {
                     runRow(run, topology: topology)
                 }
                 if !current.errors.isEmpty {
-                    DirectoryCallout(title: "自动化同步失败", detail: current.errors.joined(separator: "\n"))
+                    noticeSection(title: "自动化同步失败", detail: current.errors.joined(separator: "\n"))
                 }
 
-                DirectoryCard {
+                Section {
                     Button {
                         coordinator.push(.workbench(.automation))
                     } label: {
-                        DirectoryRowLabel(title: "自动化与 Autopilot", symbol: WorkbenchTool.automation.symbol, tone: .blue) {
-                            EmptyView()
-                        } accessory: {
-                            DirectoryChevron()
+                        HStack(spacing: 12) {
+                            Image(systemName: WorkbenchTool.automation.symbol)
+                                .font(.system(size: 15.5, weight: .regular))
+                                .foregroundStyle(palette.ink.opacity(0.78))
+                                .frame(width: 22, height: 22)
+                                .accessibilityHidden(true)
+                            Text("自动化与 Autopilot")
+                                .font(EloTypography.settingsRow)
+                                .tracking(EloTypography.settingsRowTracking)
+                                .foregroundStyle(palette.ink)
+                            Spacer(minLength: 8)
+                            EloLineIcon(kind: .chevronRight, size: 13, lineWidth: 2.1)
+                                .foregroundStyle(palette.muted)
+                                .accessibilityHidden(true)
                         }
+                        .frame(minHeight: 30)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .listRowBackground(palette.settingsCard)
                 }
             }
         }
+        .eloSettingsListChrome()
+        .toolbar(.visible, for: .navigationBar)
         .navigationTitle("自动化")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: syncSource) { await load(syncSource) }
@@ -107,15 +132,42 @@ struct AutomationsListView: View {
         _ title: String, entries: [Entry], @ViewBuilder row: @escaping (JSONValue) -> Row
     ) -> some View {
         if !entries.isEmpty {
-            VStack(spacing: 6) {
-                DirectorySectionHeader(title: title, detail: "\(entries.count)")
-                DirectoryCard {
-                    ForEach(entries) { entry in
-                        if entry.id != entries.first?.id { DirectoryRule(inset: 44) }
-                        row(entry.value)
-                    }
+            Section {
+                ForEach(entries) { entry in
+                    row(entry.value)
+                }
+            } header: {
+                EloSettingsSectionHeader(title, detail: "\(entries.count)")
+            }
+            .listRowBackground(palette.settingsCard)
+        }
+    }
+
+    /// A title with its explanation, or a single quiet status line when there is nothing to explain.
+    private func noticeSection(title: String, detail: String? = nil) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 3) {
+                if detail == nil {
+                    Text(title)
+                        .font(EloTypography.settingsValue)
+                        .foregroundStyle(palette.secondary)
+                } else {
+                    Text(title)
+                        .font(EloTypography.settingsRow)
+                        .tracking(EloTypography.settingsRowTracking)
+                        .foregroundStyle(palette.ink)
+                }
+                if let detail {
+                    Text(detail)
+                        .font(EloTypography.settingsSubtitle)
+                        .foregroundStyle(palette.secondary)
+                        .lineSpacing(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 3)
+            .listRowBackground(palette.settingsCard)
         }
     }
 
@@ -135,13 +187,19 @@ struct AutomationsListView: View {
         let latest = schedule["lastError"].string ?? timeLabel("上次运行", value: schedule["lastRunAt"])
             ?? timeLabel("下次运行", value: schedule["nextRunAt"])
 
-        return DirectoryRowLabel(title: schedule["name"].string ?? "定时计划", symbol: "bolt.fill", tone: enabled ? .green : .neutral) {
-            automationDetail([context, timing].filter { !$0.isEmpty }.joined(separator: " · "))
-            if let latest {
-                Text(latest).font(.caption2).foregroundStyle(palette.secondary).lineLimit(2)
+        return automationRow(
+            title: schedule["name"].string ?? "定时计划",
+            tone: enabled ? .green : .neutral,
+            status: enabled ? "已启用" : "已暂停"
+        ) {
+            if !timing.isEmpty {
+                Text(timing)
+                    .font(EloTypography.settingsMono)
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
             }
-        } accessory: {
-            DirectoryPill(title: enabled ? "已启用" : "已暂停", tone: enabled ? .green : .neutral)
+            if !context.isEmpty { automationDetail(context) }
+            if let latest { automationDetail(latest) }
         }
     }
 
@@ -171,20 +229,48 @@ struct AutomationsListView: View {
                                     project: session?.project?.name ?? run["projectName"].string,
                                     worktree: session?.worktree?.name ?? worktree["branch"].string ?? worktree["workPath"].string,
                                     topology: topology)
-        return DirectoryRowLabel(title: run["title"].string ?? "Autopilot", symbol: "bolt.fill", tone: status.tone) {
+        return automationRow(title: run["title"].string ?? "Autopilot", tone: status.tone, status: status.title) {
             automationDetail(context)
             if let summary = run["summary"].string, !summary.isEmpty {
                 automationDetail(summary)
             } else if let updated = timeLabel("更新于", value: run["updatedAt"]) {
-                Text(updated).font(.caption2).foregroundStyle(palette.secondary)
+                automationDetail(updated)
             }
-        } accessory: {
-            DirectoryPill(title: status.title, tone: status.tone)
         }
     }
 
+    /// Title (14pt Medium) over its detail lines, with the state as a compact capsule badge.
+    private func automationRow<Detail: View>(
+        title: String, tone: DirectoryTone, status: String, @ViewBuilder detail: () -> Detail
+    ) -> some View {
+        HStack(spacing: 12) {
+            EloSettingsLineIcon(kind: .bolt, tint: tone == .neutral || tone == .offline ? palette.secondary : nil)
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(title)
+                    .font(EloTypography.settingsRow)
+                    .tracking(EloTypography.settingsRowTracking)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                detail()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(status)
+                .font(EloTypography.settingsBadge)
+                .monospacedDigit()
+                .foregroundStyle(tone.foreground(in: palette))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(tone.background(in: palette), in: Capsule())
+                .fixedSize()
+        }
+        .padding(.vertical, 3)
+    }
+
     private func automationDetail(_ text: String) -> some View {
-        Text(text).font(.caption).foregroundStyle(palette.secondary).lineLimit(2)
+        Text(text)
+            .font(EloTypography.settingsSubtitle)
+            .foregroundStyle(palette.secondary)
+            .lineLimit(2)
     }
 
     private func scheduleLocation(_ conversation: JSONValue?, topology: WorkspaceTopology) -> String {

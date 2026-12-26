@@ -49,6 +49,7 @@ interface UplinkOptions {
   askpass: Pick<SshAskpassService, "acquireForHost">;
   sshPath: string;
   checkRemoteHealth?(): void;
+  onNetworkChanged?(): void;
   closeDirectMaster(host: HostRecord): Promise<void>;
   closeHost?(host: HostRecord): Promise<void>;
   invalidateHost(hostId: string, oldRevision: number): void;
@@ -1039,6 +1040,7 @@ class UpWatcher {
     }
     const archives = await this.uploading.result;
     const autoSshKey = input.autoSshKey ?? true;
+    const withCore = input.withCore ?? true;
     const initialSshPub = autoSshKey ? (await ensureUpSshKey(this.options.dataDirectory)).publicKey : undefined;
     const initialClientPub = await this.client.clientPublicKey(space);
     const anchor = await this.roster.ticketAnchor(space, health.capabilities);
@@ -1049,10 +1051,10 @@ class UpWatcher {
       v: 1, space_id: spaceId, relay_url: origin(space), join_token: joinToken, attest_secret: attestSecret,
       initial_client_pub: initialClientPub, initial_ssh_pub: initialSshPub, fingerprint, auto_ssh_key: autoSshKey,
       ...anchor,
-    }, archives, { ...input, customCaCertPath: input.customCaCertPath ?? space.customCaCertPath });
+    }, archives, { ...input, withCore, customCaCertPath: input.customCaCertPath ?? space.customCaCertPath });
     const summary: PendingUpTicket["summary"] = {
       ticketId: randomUUID(), spaceId, relayUrl: space.relayUrl, command, tokenHash: sha256(joinToken),
-      stage: "waiting-remote", autoSshKey, createdAt: new Date().toISOString(),
+      stage: "waiting-remote", autoSshKey, withCore, createdAt: new Date().toISOString(),
       registrationExpiresAt: new Date(expiresAt).toISOString(),
     };
     const ticket = { summary, clientId: space.clientId, fingerprint, initialClientPub, initialSshPub, attestSecret,
@@ -1423,6 +1425,7 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
   const stopNetworkObserver = process.platform === "darwin" && !testing ? observeNetworkChanges(() => {
     if (available()) void orchestrator.onNetworkChanged().catch(() => undefined);
     options.checkRemoteHealth?.();
+    options.onNetworkChanged?.();
   }) : undefined;
 
   registerUplinkIpc<HostRecord>({
@@ -1510,7 +1513,7 @@ export async function installUplinkSubsystem(options: UplinkOptions) {
     return resolve(host);
   };
   return {
-    store, bindingRegistry, orchestrator,
+    store, bindingRegistry, orchestrator, roster,
     resolveRoute: route(orchestrator.resolveRoute),
     resolveTerminalRoute: route(orchestrator.resolveTerminalRoute),
     onHostEdited: (previous: HostRecord, saved: HostRecord) =>

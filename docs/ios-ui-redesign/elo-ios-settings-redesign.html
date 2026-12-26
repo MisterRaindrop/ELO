@@ -1,0 +1,3012 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ELO iOS · 设置页二级菜单重构原型（16 页完整交互 + 全景总览）</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      /* Gallery Backdrop */
+      --page-bg: #F5F5F7;
+      --page-card: #FFFFFF;
+      --page-line: rgba(0, 0, 0, 0.075);
+      --page-ink: #111113;
+      --page-sub: #71717A;
+
+      /* Phone Pure Minimalist Light (Matches ELO DualWorldTokens / MoshiPalette) */
+      --bg: #FFFFFF;
+      --bg-soft: #F7F7F8;
+      --card: #FFFFFF;
+      --fill: #F2F2F4;
+      --fill-2: #E6E6EA;
+      --line: rgba(0, 0, 0, 0.075);
+      --ink: #0F0F11;
+      --sub: #6E6E73;
+      --muted: #A1A1A6;
+      --inv-bg: #141416;
+      --inv-fg: #FFFFFF;
+
+      --dot-wait: #D97706;
+      --dot-run: #2563EB;
+      --dot-ok: #16A34A;
+      --dot-bad: #DC2626;
+      --dot-off: #B4B4BA;
+      --switch-on: #16A34A;
+      --bad-bg: rgba(220, 38, 38, 0.08);
+      --ok-bg: rgba(22, 163, 74, 0.09);
+      --warn-bg: rgba(217, 119, 6, 0.09);
+
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Helvetica Neue", sans-serif;
+      --mono: "SF Mono", ui-monospace, Menlo, Monaco, monospace;
+    }
+
+    body.dark {
+      --page-bg: #08080A;
+      --page-card: #121215;
+      --page-line: rgba(255, 255, 255, 0.08);
+      --page-ink: #F4F4F5;
+      --page-sub: #8E8E93;
+
+      --bg: #0A0A0C;
+      --bg-soft: #121216;
+      --card: #1A1A20;
+      --fill: #202028;
+      --fill-2: #2C2C36;
+      --line: rgba(255, 255, 255, 0.09);
+      --ink: #F4F4F5;
+      --sub: #8E8E93;
+      --muted: #58585E;
+      --inv-bg: #F4F4F5;
+      --inv-fg: #0A0A0C;
+
+      --dot-wait: #F59E0B;
+      --dot-run: #60A5FA;
+      --dot-ok: #4ADE80;
+      --dot-bad: #F87171;
+      --dot-off: #4E4E55;
+      --switch-on: #22C55E;
+      --bad-bg: rgba(248, 113, 113, 0.13);
+      --ok-bg: rgba(74, 222, 128, 0.13);
+      --warn-bg: rgba(245, 158, 11, 0.13);
+    }
+
+    body {
+      background: var(--page-bg);
+      color: var(--page-ink);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+      min-height: 100vh;
+      padding: 18px 20px 64px;
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+    button, input, textarea {
+      font-family: var(--sans); font-size: inherit; color: inherit;
+      background: none; border: none; outline: none;
+    }
+    button { cursor: pointer; }
+    .no-sb::-webkit-scrollbar { display: none; }
+    .no-sb { -ms-overflow-style: none; scrollbar-width: none; }
+
+    /* Top Control Bar */
+    .top-bar {
+      max-width: 1480px; margin: 0 auto 24px;
+      padding: 11px 16px; border-radius: 14px;
+      background: var(--page-card); border: 1px solid var(--page-line);
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand-title { font-size: 14.5px; font-weight: 700; letter-spacing: -0.25px; }
+    .brand-sub { font-size: 12px; color: var(--page-sub); margin-top: 2px; }
+    .seg {
+      display: inline-flex; padding: 3px; border-radius: 9px;
+      background: rgba(128, 128, 136, 0.12); gap: 2px;
+    }
+    .seg-btn {
+      height: 28px; padding: 0 12px; border-radius: 6.5px;
+      font-size: 12px; font-weight: 500; color: var(--page-sub);
+      transition: all 0.15s ease; white-space: nowrap;
+    }
+    .seg-btn.on {
+      background: var(--page-card); color: var(--page-ink); font-weight: 600;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+
+    /* Live Stage */
+    .stage-live {
+      max-width: 1160px; margin: 0 auto;
+      display: grid; grid-template-columns: 394px 1fr; gap: 38px; align-items: start;
+    }
+    @media (max-width: 940px) {
+      .stage-live { grid-template-columns: 1fr; justify-items: center; }
+    }
+
+    /* Hardware iPhone 16 Pro Frame */
+    .bezel {
+      width: 394px; height: 836px; padding: 11px;
+      border-radius: 54px;
+      background: linear-gradient(155deg, #2D2D31, #141416);
+      box-shadow: 0 28px 68px rgba(0, 0, 0, 0.16), inset 0 0 0 1.2px rgba(255, 255, 255, 0.14);
+      position: sticky; top: 20px;
+    }
+    .phone {
+      position: relative; width: 100%; height: 100%;
+      border-radius: 44px; overflow: hidden;
+      background: var(--bg-soft); color: var(--ink);
+      font-family: var(--sans);
+      display: flex; flex-direction: column;
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+
+    /* Status Bar & Home Indicator */
+    .sb {
+      height: 50px; padding: 14px 26px 0;
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 14px; font-weight: 600; letter-spacing: -0.2px; flex-shrink: 0; z-index: 5;
+      background: var(--bg);
+    }
+    .island { width: 104px; height: 28px; border-radius: 99px; background: #000; }
+    .sb-r { display: flex; align-items: center; gap: 5px; font-size: 12px; }
+    .hi-wrap { padding: 8px 0 7px; display: flex; justify-content: center; flex-shrink: 0; background: var(--bg-soft); }
+    .hi { width: 126px; height: 4.5px; border-radius: 99px; background: var(--ink); opacity: 0.18; }
+
+    /* Unified Top Nav Header (48px, centered 16px Semibold) */
+    .top-nav {
+      height: 48px; padding: 0 12px;
+      display: grid; grid-template-columns: 88px 1fr 88px; align-items: center;
+      background: var(--bg);
+      border-bottom: 0.5px solid var(--line);
+      flex-shrink: 0;
+    }
+    .nav-left { display: flex; align-items: center; justify-content: flex-start; min-width: 0; }
+    .nav-right { display: flex; align-items: center; justify-content: flex-end; min-width: 0; }
+    .nav-title-main {
+      font-size: 16px; font-weight: 600; letter-spacing: -0.25px; line-height: 1.2;
+      color: var(--ink); text-align: center;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .back-label-btn {
+      height: 36px; padding: 0 4px 0 0; border-radius: 10px;
+      display: inline-flex; align-items: center; gap: 1px;
+      font-size: 14.5px; font-weight: 500; letter-spacing: -0.2px; color: var(--ink);
+      max-width: 88px;
+    }
+    .back-label-btn span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .back-label-btn:hover { opacity: 0.6; }
+    .nav-action-btn {
+      height: 32px; padding: 0 6px; border-radius: 8px;
+      display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+      font-size: 13.5px; font-weight: 500; color: var(--ink);
+    }
+    .nav-action-btn:hover { background: var(--fill); }
+
+    /* Settings Scroll Shell */
+    .settings-shell {
+      flex: 1; min-height: 0; display: flex; flex-direction: column;
+      background: var(--bg-soft);
+    }
+    .settings-scroll { flex: 1; overflow-y: auto; padding: 10px 16px 26px; }
+    .native-search-wrap { padding: 0 0 12px; }
+    .native-search-pill {
+      height: 36px; padding: 0 12px; border-radius: 999px;
+      background: var(--fill);
+      display: flex; align-items: center; gap: 7px;
+      color: var(--sub);
+    }
+    .native-search-pill input {
+      flex: 1; min-width: 0; font-size: 14px; font-weight: 400; color: var(--ink);
+    }
+    .native-search-pill input::placeholder { color: var(--muted); }
+    .clear-x {
+      width: 17px; height: 17px; border-radius: 50%;
+      background: var(--muted); color: var(--bg);
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 10px; flex-shrink: 0;
+    }
+
+    /* Section Header, Footer & Inset Grouped Card */
+    .set-sec-h {
+      padding: 4px 12px 6px;
+      font-size: 12px; font-weight: 600; color: var(--sub);
+      letter-spacing: -0.1px;
+    }
+    .set-sec-f {
+      padding: 0 12px 14px; margin-top: -8px;
+      font-size: 11.5px; line-height: 1.5; color: var(--muted);
+    }
+    .set-card {
+      border-radius: 16px; background: var(--card);
+      box-shadow: 0 0.5px 2px rgba(0, 0, 0, 0.035);
+      overflow: hidden; margin-bottom: 14px;
+    }
+    body.dark .set-card { box-shadow: none; }
+
+    /* Standard Row */
+    .set-row {
+      width: 100%; min-height: 46px; padding: 10px 14px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      text-align: left; position: relative;
+      transition: background 0.12s ease;
+    }
+    button.set-row:hover { background: var(--bg-soft); }
+    .set-row::after {
+      content: ""; position: absolute; left: 48px; right: 14px; bottom: 0;
+      height: 0.5px; background: var(--line);
+    }
+    .set-row.no-icon::after { left: 14px; }
+    .set-row.last::after, .set-row:last-child::after { display: none; }
+
+    .set-row-l { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+    .set-glyph {
+      width: 22px; height: 22px;
+      color: var(--ink); opacity: 0.8;
+      display: inline-flex; align-items: center; justify-content: center;
+      flex-shrink: 0;
+    }
+    .set-text { min-width: 0; flex: 1; }
+    .set-label {
+      font-size: 14.5px; font-weight: 500; letter-spacing: -0.2px; color: var(--ink);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .set-label.danger { color: var(--dot-bad); }
+    .set-label.center { text-align: center; }
+    .set-desc {
+      margin-top: 2px; font-size: 12px; line-height: 1.4; color: var(--sub);
+    }
+    .set-desc.mono { font-family: var(--mono); font-size: 11px; }
+    .set-row-r {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 13px; color: var(--sub); flex-shrink: 0;
+    }
+    .set-chev { color: var(--muted); display: inline-flex; align-items: center; }
+
+    /* Native iOS UISwitch */
+    .ios-switch {
+      display: inline-flex; align-items: center;
+      width: 44px; height: 26px; border-radius: 99px; padding: 2px;
+      background: var(--fill-2); position: relative;
+      transition: background 0.18s ease; flex-shrink: 0;
+    }
+    .ios-switch.on { background: var(--switch-on); }
+    .ios-switch-knob {
+      display: block; width: 22px; height: 22px; border-radius: 50%; background: #FFFFFF;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+      transform: translateX(0); transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .ios-switch.on .ios-switch-knob { transform: translateX(18px); }
+
+    /* Segmented Control Inside Subpage */
+    .ios-seg-wrap { padding: 11px 14px; }
+    .ios-seg {
+      display: grid; gap: 3px; padding: 3px; border-radius: 11px;
+      background: var(--fill);
+    }
+    .ios-seg-btn {
+      height: 32px; border-radius: 8.5px;
+      font-size: 13px; font-weight: 500; color: var(--sub);
+      transition: all 0.14s ease;
+    }
+    .ios-seg-btn.on {
+      background: var(--card); color: var(--ink); font-weight: 600;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+
+    /* Dots, Badges, Pills */
+    .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+    .dot.ok { background: var(--dot-ok); }
+    .dot.wait { background: var(--dot-wait); }
+    .dot.run { background: var(--dot-run); }
+    .dot.bad { background: var(--dot-bad); }
+    .dot.off { background: var(--dot-off); }
+
+    .pill-tag {
+      padding: 2px 7px; border-radius: 99px;
+      font-size: 11px; font-weight: 500; color: var(--sub);
+      background: var(--fill); font-family: var(--mono);
+    }
+    .pill-tag.ok { background: var(--ok-bg); color: var(--dot-ok); font-family: var(--sans); }
+    .pill-tag.warn { background: var(--warn-bg); color: var(--dot-wait); font-family: var(--sans); }
+    .pill-tag.bad { background: var(--bad-bg); color: var(--dot-bad); font-family: var(--sans); }
+
+    /* Subpage Rich Blocks */
+    .sub-block { padding: 14px; }
+    .btn-pill {
+      height: 34px; padding: 0 14px; border-radius: 99px;
+      font-size: 13px; font-weight: 600;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      transition: opacity 0.14s ease;
+    }
+    .btn-pill:hover { opacity: 0.85; }
+    .btn-pill.solid { background: var(--inv-bg); color: var(--inv-fg); }
+    .btn-pill.soft { background: var(--fill); color: var(--ink); }
+    .btn-pill.danger { background: var(--bad-bg); color: var(--dot-bad); }
+    .btn-pill.full { width: 100%; height: 38px; border-radius: 11px; }
+
+    /* Stepper */
+    .stepper {
+      display: inline-flex; align-items: center;
+      border-radius: 9px; background: var(--fill); overflow: hidden;
+    }
+    .stepper button {
+      width: 34px; height: 30px; font-size: 16px; font-weight: 500; color: var(--ink);
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .stepper button:hover { background: var(--fill-2); }
+    .stepper .sep { width: 0.5px; height: 16px; background: var(--line); }
+
+    /* Font Picker Grid & Terminal Preview */
+    .font-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 10px 12px 12px; }
+    .font-chip {
+      padding: 10px 4px; border-radius: 12px; background: var(--fill);
+      display: flex; flex-direction: column; align-items: center; gap: 4px;
+      border: 1.5px solid transparent; transition: all 0.14s ease;
+    }
+    .font-chip.on { background: var(--card); border-color: var(--ink); }
+    .font-ag { font-size: 19px; font-weight: 500; color: var(--ink); }
+    .font-name { font-size: 10.5px; color: var(--sub); white-space: nowrap; }
+
+    .term-preview {
+      margin: 0 14px 14px; padding: 12px 13px; border-radius: 12px;
+      border: 0.5px solid var(--line); line-height: 1.55;
+      transition: background 0.18s ease, color 0.18s ease;
+    }
+    .term-preview.dark-term { background: #0E0E11; color: #E4E4E7; border-color: rgba(255,255,255,0.08); }
+    .term-preview.light-term { background: var(--bg-soft); color: var(--ink); }
+
+    /* Progress Bar */
+    .q-bar { height: 5px; border-radius: 99px; background: var(--fill-2); overflow: hidden; margin-top: 7px; }
+    .q-fill { height: 100%; border-radius: 99px; background: var(--ink); }
+    .q-fill.warn { background: var(--dot-wait); }
+
+    /* Toast */
+    .toast {
+      position: absolute; left: 20px; right: 20px; bottom: 26px; z-index: 40;
+      padding: 10px 14px; border-radius: 13px;
+      background: var(--inv-bg); color: var(--inv-fg);
+      font-size: 12.5px; font-weight: 500; text-align: center;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22);
+      animation: fadeUp 0.16s ease;
+    }
+    @keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+
+    /* Right Directory Panel (Live Mode) */
+    .guide-panel { display: flex; flex-direction: column; gap: 16px; padding-top: 2px; }
+    .guide-card {
+      background: var(--page-card); border: 1px solid var(--page-line);
+      border-radius: 18px; padding: 18px 20px;
+    }
+    .guide-kicker { font-size: 11px; font-weight: 700; color: var(--page-sub); letter-spacing: 0.4px; text-transform: uppercase; }
+    .guide-h { font-size: 16px; font-weight: 700; letter-spacing: -0.3px; margin-top: 4px; }
+    .guide-sub { font-size: 12.5px; color: var(--page-sub); margin-top: 4px; line-height: 1.5; }
+    .jump-group-title {
+      font-size: 11px; font-weight: 700; color: var(--page-sub);
+      margin: 14px 0 7px; letter-spacing: 0.2px;
+    }
+    .jump-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 7px; }
+    .jump-btn {
+      padding: 9px 11px; border-radius: 11px; text-align: left;
+      border: 1px solid var(--page-line); transition: all 0.14s ease;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .jump-btn:hover { background: rgba(128, 128, 136, 0.08); }
+    .jump-btn.on { border-color: var(--page-ink); background: rgba(128, 128, 136, 0.09); }
+    .jump-ico { width: 18px; height: 18px; opacity: 0.8; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+    .jump-t { font-size: 12.5px; font-weight: 600; line-height: 1.25; }
+    .jump-s { font-size: 11px; color: var(--page-sub); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .spec-list { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; line-height: 1.55; color: var(--page-sub); }
+    .spec-list strong { color: var(--page-ink); }
+
+    /* Breadcrumb Bar */
+    .crumb-bar {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+      margin-top: 10px; font-size: 12px; color: var(--page-sub);
+    }
+    .crumb-chip {
+      padding: 3px 9px; border-radius: 99px; background: rgba(128, 128, 136, 0.12);
+      color: var(--page-ink); font-weight: 600; font-size: 11.5px;
+    }
+
+    /* Full 16-Page Panorama Gallery */
+    .gallery-wrap { max-width: 1500px; margin: 0 auto; display: flex; flex-direction: column; gap: 30px; }
+    .gallery-sec-head {
+      display: flex; align-items: baseline; justify-content: space-between;
+      padding-bottom: 8px; border-bottom: 1px solid var(--page-line);
+    }
+    .gallery-sec-title { font-size: 15px; font-weight: 700; letter-spacing: -0.2px; }
+    .gallery-sec-sub { font-size: 12px; color: var(--page-sub); }
+    .pano-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(294px, 1fr));
+      gap: 24px; justify-items: center;
+    }
+    .pano-item { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+    .pano-head { width: 294px; display: flex; justify-content: space-between; align-items: baseline; }
+    .pano-title { font-size: 13px; font-weight: 700; }
+    .pano-sub { font-size: 11px; color: var(--page-sub); }
+    .bezel-mini {
+      width: 294px; height: 616px; padding: 9px; border-radius: 44px;
+      background: linear-gradient(155deg, #2D2D31, #141416);
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.14), inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+      cursor: pointer; transition: transform 0.16s ease, box-shadow 0.16s ease;
+    }
+    .bezel-mini:hover { transform: translateY(-3px); box-shadow: 0 24px 52px rgba(0, 0, 0, 0.2); }
+    .phone-mini { width: 100%; height: 100%; border-radius: 36px; overflow: hidden; background: var(--bg-soft); color: var(--ink); }
+    .mini-scale {
+      width: 372px; height: 814px;
+      transform: scale(0.7419); transform-origin: top left;
+      pointer-events: none;
+    }
+
+    /* Key row chip & Toolbar Preview (Matches TerminalShortcutSettings.swift) */
+    .key-chip {
+      padding: 6px 10px; border-radius: 8px; background: var(--fill);
+      font-family: var(--mono); font-size: 12px; font-weight: 500; color: var(--ink);
+      border: 1px solid transparent; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .key-chip.on { background: var(--inv-bg); color: var(--inv-fg); }
+    .tb-preview {
+      margin: 10px 12px; padding: 6px 8px; border-radius: 99px;
+      background: var(--inv-bg); color: var(--inv-fg);
+      display: flex; align-items: center; gap: 4px; overflow-x: auto;
+      font-family: var(--mono); font-size: 11.5px; font-weight: 600;
+    }
+    .tb-key {
+      padding: 5px 8px; border-radius: 8px; background: rgba(255,255,255,0.12);
+      white-space: nowrap; flex-shrink: 0;
+    }
+    body.dark .tb-key { background: rgba(0,0,0,0.14); }
+    .tb-fixed { opacity: 0.55; padding: 0 5px; font-size: 11px; flex-shrink: 0; font-family: var(--sans); }
+    .preset-strip { display: flex; gap: 7px; overflow-x: auto; padding: 10px 12px; }
+    .preset-card {
+      padding: 8px 11px; border-radius: 11px; background: var(--fill);
+      text-align: left; flex-shrink: 0; transition: all 0.14s ease;
+    }
+    .preset-card.on { background: var(--inv-bg); color: var(--inv-fg); }
+
+    /* Disabled / Server-Managed Grayed-Out Card */
+    .disabled-card { opacity: 0.44; pointer-events: none; user-select: none; }
+
+    /* ELO Authentic Usage Analytics (SessionStatsView.swift) */
+    .kpi-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .kpi-tile { padding: 10px 11px; border-radius: 11px; background: var(--bg-soft); }
+    .kpi-val { font-size: 16.5px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.3px; }
+    .kpi-lbl { font-size: 11px; color: var(--sub); margin-top: 2px; }
+    .hm-box { padding: 11px; border-radius: 12px; background: var(--bg-soft); }
+    .hm-grid { display: grid; grid-template-columns: repeat(16, 1fr); gap: 3px; margin-top: 8px; }
+    .hm-col { display: flex; flex-direction: column; gap: 3px; }
+    .hm-cell {
+      width: 100%; aspect-ratio: 1; border-radius: 2.5px; cursor: pointer;
+      border: 1px solid transparent; transition: transform 0.1s ease;
+    }
+    .hm-cell.sel { border-color: var(--ink); transform: scale(1.15); }
+    .hm-l0 { background: rgba(0,0,0,0.06); }
+    .hm-l1 { background: #9be9a8; }
+    .hm-l2 { background: #40c463; }
+    .hm-l3 { background: #30a14e; }
+    .hm-l4 { background: #216e39; }
+    body.dark .hm-l0 { background: rgba(255,255,255,0.07); }
+    body.dark .hm-l1 { background: #0e4429; }
+    body.dark .hm-l2 { background: #006d32; }
+    body.dark .hm-l3 { background: #26a641; }
+    body.dark .hm-l4 { background: #39d353; }
+    .mix-bar { height: 7px; border-radius: 99px; overflow: hidden; display: flex; gap: 1.5px; margin: 8px 0 7px; }
+    .mix-legend { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: 11px; color: var(--sub); }
+
+    /* ELO Authentic Knowledge Base Tiles (KnowledgeBaseView.swift) */
+    .kb-stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .kb-stat-tile {
+      padding: 10px 12px; border-radius: 13px; background: var(--bg-soft);
+      border: 0.5px solid var(--line); text-align: left;
+    }
+    .kb-stat-tile.warn { background: var(--warn-bg); border-color: rgba(217,119,6,0.28); }
+    .kb-md { font-size: 13.5px; line-height: 1.65; color: var(--ink); white-space: pre-line; }
+
+    /* Native iOS Dropdown Menu Inside Card */
+    .dd-trigger {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 5px 10px; border-radius: 9px;
+      background: var(--fill); color: var(--ink);
+      font-size: 13px; font-weight: 500;
+      transition: background 0.14s ease;
+    }
+    .dd-trigger:hover { background: var(--fill-2); }
+    .dd-menu {
+      margin: 0 12px 12px; border-radius: 13px;
+      background: var(--bg-soft); border: 0.5px solid var(--line);
+      overflow: hidden;
+      animation: fadeUp 0.14s ease;
+    }
+    .dd-item {
+      width: 100%; padding: 10px 12px; text-align: left;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      border-bottom: 0.5px solid var(--line);
+      transition: background 0.12s ease;
+    }
+    .dd-item:last-child { border-bottom: none; }
+    .dd-item:hover { background: var(--fill); }
+
+    /* Horizontal Filter Pills */
+    .filter-strip {
+      display: flex; align-items: center; gap: 6px; overflow-x: auto;
+      margin: 0 0 12px; padding-bottom: 2px;
+    }
+    .filter-pill {
+      height: 30px; padding: 0 12px; border-radius: 99px;
+      background: var(--fill); color: var(--sub);
+      font-size: 12.5px; font-weight: 500; white-space: nowrap; flex-shrink: 0;
+      display: inline-flex; align-items: center; gap: 5px;
+      transition: all 0.14s ease;
+    }
+    .filter-pill.on { background: var(--inv-bg); color: var(--inv-fg); font-weight: 600; }
+
+    /* Capability Tag Cloud */
+    .cap-wrap { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+    .cap-tag {
+      padding: 2.5px 8px; border-radius: 7px;
+      background: var(--fill); color: var(--sub);
+      font-size: 11px; font-weight: 500;
+    }
+
+    /* QR Viewfinder & Form Inputs */
+    .qr-box {
+      height: 210px; border-radius: 16px; margin-bottom: 12px;
+      background: #121216; color: #FFFFFF;
+      position: relative; overflow: hidden;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+    }
+    .qr-frame {
+      width: 122px; height: 122px; position: relative;
+      border-radius: 14px; border: 1.5px dashed rgba(255,255,255,0.38);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .qr-scanline {
+      position: absolute; left: 8px; right: 8px; height: 2px;
+      background: #4ADE80; box-shadow: 0 0 10px #4ADE80;
+      animation: scanMove 2.2s ease-in-out infinite;
+    }
+    @keyframes scanMove { 0%,100% { top: 14px; } 50% { top: 104px; } }
+    .form-field {
+      width: 100%; padding: 11px 14px; font-size: 14px; color: var(--ink);
+      background: transparent;
+    }
+    .form-field::placeholder { color: var(--muted); }
+    .form-textarea {
+      width: 100%; min-height: 88px; padding: 12px 14px; resize: none;
+      font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--ink);
+    }
+
+    /* Native iOS Bottom Sheet & Centered Alert Dialog Inside Phone */
+    .sheet-mask {
+      position: absolute; inset: 0; z-index: 45;
+      background: rgba(0, 0, 0, 0.36);
+      display: flex; flex-direction: column; justify-content: flex-end;
+      animation: fadeIn 0.14s ease;
+    }
+    @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+    .ios-sheet {
+      background: var(--bg-soft); color: var(--ink);
+      border-radius: 26px 26px 0 0;
+      padding: 10px 16px 22px; max-height: 78%;
+      display: flex; flex-direction: column; gap: 10px;
+      box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.18);
+      animation: slideUp 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @keyframes slideUp { from { transform: translateY(28px); } to { transform: translateY(0); } }
+    .grabber { width: 36px; height: 4px; border-radius: 99px; background: var(--muted); opacity: 0.4; margin: 0 auto 2px; }
+    .sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 4px; }
+    .sheet-title { font-size: 15px; font-weight: 600; letter-spacing: -0.2px; }
+
+    .alert-mask {
+      position: absolute; inset: 0; z-index: 50;
+      background: rgba(0, 0, 0, 0.42);
+      display: flex; align-items: center; justify-content: center;
+      padding: 28px; animation: fadeIn 0.12s ease;
+    }
+    .ios-alert {
+      width: 100%; max-width: 280px; border-radius: 16px;
+      background: var(--card); color: var(--ink);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+      overflow: hidden; text-align: center;
+    }
+    .ios-alert-body { padding: 18px 16px 16px; }
+    .ios-alert-title { font-size: 15.5px; font-weight: 600; letter-spacing: -0.2px; }
+    .ios-alert-msg { margin-top: 6px; font-size: 12.5px; line-height: 1.5; color: var(--sub); }
+    .ios-alert-actions {
+      display: grid; grid-template-columns: 1fr 1fr;
+      border-top: 0.5px solid var(--line);
+    }
+    .ios-alert-btn {
+      height: 44px; font-size: 15px; font-weight: 500; color: var(--ink);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .ios-alert-btn:hover { background: var(--bg-soft); }
+    .ios-alert-btn + .ios-alert-btn { border-left: 0.5px solid var(--line); }
+    .ios-alert-btn.danger { color: var(--dot-bad); font-weight: 600; }
+
+    .empty-search {
+      padding: 68px 24px; text-align: center;
+      display: flex; flex-direction: column; align-items: center; gap: 10px;
+      color: var(--muted); font-size: 13.5px;
+    }
+    .search-hit-hint {
+      font-size: 11.5px; color: var(--sub); padding: 0 12px 10px;
+    }
+  </style>
+</head>
+<body>
+  <header class="top-bar">
+    <div>
+      <div class="brand-title">ELO iOS · 设置页重构交互原型（极简二级菜单体系）</div>
+      <div class="brand-sub">一级页面纯导航「图标 + 标题 + ›」（去 Mac 化、零右侧冗余、零行内控件）· 覆盖全部 16 个二级页与真实 ELO 三级页</div>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div class="seg">
+        <button class="seg-btn on" id="m-live" onclick="setView('live')">真机交互体验</button>
+        <button class="seg-btn" id="m-pano" onclick="setView('pano')">全部页面全景总览</button>
+      </div>
+      <div class="seg">
+        <button class="seg-btn on" id="t-light" onclick="setTheme('light')">极简浅色</button>
+        <button class="seg-btn" id="t-dark" onclick="setTheme('dark')">极简深色</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="appMount"></main>
+
+  <script>
+    // ---------------- Bare Monochrome Line Icons (Exact ELO Design System) ----------------
+    const SIcon = (paths, size = 18.5) =>
+      `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+
+    const ICONS = {
+      back:     `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M15 18l-6-6 6-6"/></svg>`,
+      chevR:    `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M9 6l6 6-6 6"/></svg>`,
+      chevD:    `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>`,
+      check:    `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4.5 4.5L19 7.5"/></svg>`,
+      search:   `<svg width="15.5" height="15.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.8"/><path d="M20 20l-3.8-3.8"/></svg>`,
+      plus:     `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`,
+      link:     SIcon(`<path d="M10 13a5 5 0 0 0 7.1 0l2.1-2.1a5 5 0 0 0-7.1-7.1l-1.2 1.2"/><path d="M14 11a5 5 0 0 0-7.1 0l-2.1 2.1a5 5 0 0 0 7.1 7.1l1.2-1.2"/>`),
+      gear:     SIcon(`<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 .9-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5.9H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/>`),
+      contrast: SIcon(`<path d="M19.5 14.3A7.6 7.6 0 0 1 9.7 4.5a8 8 0 1 0 9.8 9.8z"/>`),
+      term:     SIcon(`<path d="M5.5 7.5L11 12l-5.5 4.5M12.5 16.5h6"/>`),
+      mic:      SIcon(`<rect x="9" y="3.5" width="6" height="10" rx="3"/><path d="M5.8 11a6.2 6.2 0 0 0 12.4 0M12 17.2v3.3"/>`),
+      bell:     SIcon(`<path d="M6.2 15.5V11a5.8 5.8 0 1 1 11.6 0v4.5l1.5 2H4.7l1.5-2z"/><path d="M10 20.2a2.2 2.2 0 0 0 4 0"/>`),
+      spark:    SIcon(`<path d="M11 3.5c.7 4.2 2.8 6.3 7 7-4.2.7-6.3 2.8-7 7-.7-4.2-2.8-6.3-7-7 4.2-.7 6.3-2.8 7-7Z"/><path d="M18.5 3.5v3M17 5h3"/>`),
+      gauge:    SIcon(`<path d="M5 17.5a8.5 8.5 0 1 1 14 0"/><path d="M12 14.5l4-4.5"/><circle cx="12" cy="14.5" r="1.4"/>`),
+      bot:      SIcon(`<path d="M12 3.8C8.3 3.8 5.8 8.2 5.8 13.2c0 3.9 2.6 6.8 6.2 6.8s6.2-2.9 6.2-6.8c0-5-2.5-9.4-6.2-9.4Z"/><line x1="10" y1="12" x2="10" y2="14"/><line x1="14" y1="12" x2="14" y2="14"/>`),
+      book:     SIcon(`<path d="M12 6.5c-2.2-1.7-5.1-2.1-8-1.4v12.4c2.9-.7 5.8-.3 8 1.4m0-12.4c2.2-1.7 5.1-2.1 8-1.4v12.4c-2.9-.7-5.8-.3-8 1.4m0-12.4v12.4"/>`),
+      server:   SIcon(`<rect x="4" y="4.5" width="16" height="6" rx="3"/><rect x="4" y="13.5" width="16" height="6" rx="3"/><path d="M8.5 7.5h.01M8.5 16.5h.01"/>`),
+      branch:   SIcon(`<circle cx="6.8" cy="6" r="2.2"/><circle cx="17.2" cy="8" r="2.2"/><circle cx="6.8" cy="18" r="2.2"/><path d="M6.8 8.2v7.6M17.2 10.2c0 3.9-10.4 2-10.4 5.6"/>`),
+      mcp:      SIcon(`<path d="M9.5 3.5v4.5M14.5 3.5v4.5M7 8h10v3.2a5 5 0 0 1-10 0V8zM12 16.2V20.5"/>`),
+      shield:   SIcon(`<path d="M12 3.8c2.6 1.5 5 2.2 7 2.6v5.2c0 4.4-2.9 7.5-7 9-4.1-1.5-7-4.6-7-9V6.4c2-.4 4.4-1.1 7-2.6z"/>`),
+      info:     SIcon(`<circle cx="12" cy="12" r="8.2"/><path d="M12 11.2v4.6M12 8.2h.01"/>`),
+      laptop:   SIcon(`<rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 19h20"/>`),
+      pulse:    SIcon(`<path d="M3.5 12h3.4l2.3-5.8 3.6 11.6 2.3-5.8h5.4"/>`),
+      cloud:    SIcon(`<path d="M7 18h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.2 8.7 3.8 3.8 0 0 0 7 18z"/>`),
+      sliders:  SIcon(`<path d="M4 7.5h6M14 7.5h6M4 16.5h10M18 16.5h2"/><circle cx="12" cy="7.5" r="2.2"/><circle cx="16" cy="16.5" r="2.2"/>`),
+      bolt:     SIcon(`<path d="M13 3.5L5 13.5h6.5L10.5 20.5 19 10.5h-6.5L13 3.5z"/>`),
+      box:      SIcon(`<path d="M12 4.5l8 4-8 4-8-4 8-4z"/><path d="M4 12.5l8 4 8-4"/><path d="M4 16.5l8 4 8-4"/>`),
+      folder:   SIcon(`<path d="M3.8 8A2.8 2.8 0 0 1 6.6 5.2h3.6l2 2.2h5.2A2.8 2.8 0 0 1 20.2 10.2v6.6a2.8 2.8 0 0 1-2.8 2.8H6.6a2.8 2.8 0 0 1-2.8-2.8V8z"/>`),
+      drive:    SIcon(`<ellipse cx="12" cy="6.5" rx="7" ry="2.6"/><path d="M5 6.5v11c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6v-11"/><path d="M5 12c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6"/>`),
+      keyboard: SIcon(`<rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 10h.01M10.5 10h.01M14 10h.01M17 10h.01M8 14h8"/>`),
+      qr:       SIcon(`<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2v2h-2zM18 14h2v6h-6v-2"/>`)
+    };
+
+    // Official Brand SVG Paths
+    const CLAUDE_PATH = `M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z`;
+    const OPENAI_PATH = `M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z`;
+    const GEMINI_PATH = `M12 1.5C12.7 7.6 16.4 11.3 22.5 12C16.4 12.7 12.7 16.4 12 22.5C11.3 16.4 7.6 12.7 1.5 12C7.6 11.3 11.3 7.6 12 1.5Z`;
+    const AGY_PATH = `M12 2.5C13.2 2.5 14.2 3.2 14.8 4.4L21.3 18.6C21.8 19.7 21 21 19.7 21C18.9 21 18.2 20.5 17.8 19.7L15.6 15.2C14.6 13.3 13.5 12.3 12 12.3C10.5 12.3 9.4 13.3 8.4 15.2L6.2 19.7C5.8 20.5 5.1 21 4.3 21C3 21 2.2 19.7 2.7 18.6L9.2 4.4C9.8 3.2 10.8 2.5 12 2.5Z`;
+
+    const brandSVG = (kind, size = 16) => {
+      if (kind === 'claude') return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none"><path d="${CLAUDE_PATH}" fill="#D97757"/></svg>`;
+      if (kind === 'codex')  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="${OPENAI_PATH}"/></svg>`;
+      if (kind === 'gemini') return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor"><path d="${GEMINI_PATH}"/></svg>`;
+      return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor"><path d="${AGY_PATH}"/></svg>`;
+    };
+
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+    // ---------------- Level-1 Catalog (100% Pure Navigation, ZERO Right-Side Details!) ----------------
+    const ROOT_SECTIONS = [
+      {
+        id: 'connect', title: null,
+        items: [
+          { id: 'connections', label: '连接与设备', icon: 'link', sub: '设备配对 · 中继空间 · 路径 · 诊断',
+            terms: '连接 设备 mac linux 配对 二维码 中继 relay space 空间 节点 路径 tailscale lan 诊断 链路 自检' }
+        ]
+      },
+      {
+        id: 'prefs', title: '应用偏好',
+        items: [
+          { id: 'general', label: '通用', icon: 'gear', sub: '语言 · 触感 · 链接打开方式',
+            terms: '通用 general 语言 language 中文 english 触感 震动 haptics 链接 浏览器 browser' },
+          { id: 'appearance', label: '外观', icon: 'contrast', sub: '主题 · 终端深色 · 风格 · 字体字号',
+            terms: '外观 appearance 主题 浅色 深色 theme 字体 font 字号 size 风格 终端深色' },
+          { id: 'terminal', label: '会话与终端', icon: 'term', sub: '默认模式 · 预测回显 · 快捷键',
+            terms: '会话 终端 session terminal 聊天 cli 预测回显 快捷键 keyboard shortcuts' },
+          { id: 'voice', label: '语音', icon: 'mic', sub: '在线/离线识别 · 热词 · 松手动作',
+            terms: '语音 voice 麦克风 豆包 火山 离线 热词 听写' },
+          { id: 'notifications', label: '通知', icon: 'bell', sub: '审批提醒 · 免打扰 · 灵动岛',
+            terms: '通知 notifications 审批 免打扰 quiet 灵动岛 live activity 锁屏' }
+        ]
+      },
+      {
+        id: 'ai', title: 'AI 与 Bot',
+        items: [
+          { id: 'aiAgent', label: 'AI 与 Agent', icon: 'spark', sub: '默认 Agent · 摘要模型 · 自动休眠',
+            terms: 'ai agent 默认 启动 思考 effort 权限 worktree 摘要 summary 模型 deepseek openai 休眠 hibernation' },
+          { id: 'usage', label: '用量与账号', icon: 'gauge', sub: '额度进度 · 多账号 · 触顶故障转移',
+            terms: '用量 账号 usage quota accounts 额度 token claude codex gemini 故障转移 failover 自动切换' },
+          { id: 'bot', label: 'Bot', icon: 'bot', sub: '急停 · 唤醒锁 · 防烧预算 · 自动化',
+            terms: 'bot 控制 预算 budget 防烧 急停 暂停 唤醒 awake 自动化 automations 定时 schedule' },
+          { id: 'knowledge', label: '知识库', icon: 'book', sub: '经验审核 · 检索 · 日报总结',
+            terms: '知识库 knowledge 经验 审核 review 日报 总结 report' }
+        ]
+      },
+      {
+        id: 'dev', title: '服务器与代码',
+        items: [
+          { id: 'ssh', label: 'SSH 服务器', icon: 'server', sub: '远端 SSH / Mosh 主机与添加',
+            terms: 'ssh 服务器 主机 hosts mosh server 添加' },
+          { id: 'cloud', label: '云端', icon: 'cloud', sub: 'Codex Cloud · 云端环境与沙箱',
+            terms: '云端 cloud codex claude vm 沙箱 sandbox 远程算力' },
+          { id: 'git', label: 'Git 与 Worktree', icon: 'branch', sub: '默认草稿 PR · AI 起草 · Worktree 清理',
+            terms: 'git pr draft 草稿 worktree 清理 cleanup 孤立 orphan 分支' },
+          { id: 'mcp', label: 'MCP 与插件', icon: 'mcp', sub: 'MCP 服务开关 · 插件与后台守护',
+            terms: 'mcp 工具 服务 插件 plugin worker 后台 守护 重启' }
+        ]
+      },
+      {
+        id: 'system', title: '系统',
+        items: [
+          { id: 'privacy', label: '隐私与省流', icon: 'shield', sub: 'Face ID 应用锁 · 蜂窝省流',
+            terms: '隐私 安全 security 面容 face id touch id 应用锁 省流 蜂窝 cellular 流量' },
+          { id: 'about', label: '关于', icon: 'info', sub: '本机存储缓存 · 开源许可 · 版本号',
+            terms: '关于 about 存储 storage 缓存 cache 开源 license ghostty 版本 version' }
+        ]
+      }
+    ];
+
+    // Page Metadata (Level 1 + Level 2 + Level 3)
+    const PAGE_META = {
+      root:            { title: '设置', parent: null },
+      connections:     { title: '连接与设备', parent: 'root' },
+      nodeDetail:      { title: '设备详情', parent: 'connections' },
+      addDevice:       { title: '添加设备', parent: 'connections' },
+      diagnostics:     { title: '连接诊断', parent: 'connections' },
+      nodeDiag:        { title: '链路详情', parent: 'diagnostics' },
+      general:         { title: '通用', parent: 'root' },
+      appearance:      { title: '外观', parent: 'root' },
+      terminal:        { title: '会话与终端', parent: 'root' },
+      shortcuts:       { title: '自定义快捷键', parent: 'terminal' },
+      voice:           { title: '语音', parent: 'root' },
+      voiceOnline:     { title: '在线识别', parent: 'voice' },
+      voiceHotwords:   { title: '热词与专业词', parent: 'voice' },
+      notifications:   { title: '通知', parent: 'root' },
+      aiAgent:         { title: 'AI 与 Agent', parent: 'root' },
+      agentDefaults:   { title: '默认 Agent 与启动偏好', parent: 'aiAgent' },
+      aiModels:        { title: 'AI 摘要与插件模型', parent: 'aiAgent' },
+      usage:           { title: '用量与账号', parent: 'root' },
+      bot:             { title: 'Bot', parent: 'root' },
+      automations:     { title: '定时自动化', parent: 'bot' },
+      knowledge:       { title: '知识库', parent: 'root' },
+      kbDetail:        { title: '知识条目', parent: 'knowledge' },
+      kbReport:        { title: '今日工作总结', parent: 'knowledge' },
+      ssh:             { title: 'SSH 服务器', parent: 'root' },
+      sshAdd:          { title: '添加主机', parent: 'ssh' },
+      sshDetail:       { title: '服务器详情', parent: 'ssh' },
+      cloud:           { title: '云端', parent: 'root' },
+      git:             { title: 'Git 与 Worktree', parent: 'root' },
+      worktreeCleanup: { title: 'Worktree 清理', parent: 'git' },
+      mcp:             { title: 'MCP 与插件', parent: 'root' },
+      mcpServers:      { title: 'MCP 服务', parent: 'mcp' },
+      pluginWorkers:   { title: '插件与后台守护', parent: 'mcp' },
+      privacy:         { title: '隐私与省流', parent: 'root' },
+      about:           { title: '关于', parent: 'root' },
+      storage:         { title: '本机存储与缓存', parent: 'about' }
+    };
+
+    // ---------------- Interactive Prototype State ----------------
+    let viewMode = 'live'; // 'live' | 'pano'
+    let theme = 'light';   // 'light' | 'dark'
+    let navStack = ['root'];
+    let searchQuery = '';
+    let toastMsg = null;
+    let toastTimer = null;
+
+    const S = {
+      // Connections (Peer-to-Peer Multi-Device Model — Per-Host Route Preference!)
+      activeNodeId: 'mac-mbp',
+      selectedNodeDetailId: 'mac-mbp',
+      selectedDiagNodeId: 'mac-mbp',
+      joinedSpace: false,
+      routeMenuOpen: false,
+      probingAll: false,
+      probingSingle: false,
+      addTab: 'qr', // qr | paste | manual
+      pasteUri: '',
+      // Authentic AddHostView.swift fields (shared by Manual Device & Add SSH Server!)
+      hostForm: { name: '', address: '', username: '', port: '22', authKind: 'ssh-agent', password: '', keyPath: '', keyPass: '', transport: 'ssh' },
+      unpairSheetOpen: false,
+      confirmUnpairNodeId: null,
+      nodes: [
+        {
+          id: 'mac-mbp', name: 'MacBook Pro', kind: 'laptop', os: 'macOS 15.4 (arm64)',
+          online: true, routePref: 'smart', route: '局域网', latencyMs: 11, addr: '192.168.1.24:7780',
+          version: 'v0.25.0', uptime: '14 小时 22 分', stream: '实时推送 (SSE)',
+          probes: [
+            { ch: '局域网 (LAN)', ok: true, ms: '11 ms', detail: '192.168.1.24 · 当前命中' },
+            { ch: 'Tailscale', ok: true, ms: '24 ms', detail: '100.88.14.9 · 可达' },
+            { ch: '中继 (Relay)', ok: true, ms: '45 ms', detail: 'relay.elo.dev · 待命' }
+          ]
+        },
+        {
+          id: 'linux-01', name: 'prod-linux-01', kind: 'server', os: 'Ubuntu 24.04 (x86_64)',
+          online: true, routePref: 'tailscale', route: 'Tailscale', latencyMs: 22, addr: '100.64.0.19:7780',
+          version: 'v0.25.0', uptime: '12 天 6 小时', stream: '实时推送 (WSS)',
+          probes: [
+            { ch: '局域网 (LAN)', ok: false, ms: 'Timeout', detail: '非同局域网' },
+            { ch: 'Tailscale', ok: true, ms: '22 ms', detail: '100.64.0.19 · 当前命中' },
+            { ch: '中继 (Relay)', ok: true, ms: '39 ms', detail: 'space-9f2a/linux-01 · 待命' }
+          ]
+        },
+        {
+          id: 'gpu-02', name: 'gpu-box-02', kind: 'server', os: 'Ubuntu 22.04 (x86_64)',
+          online: false, routePref: 'relay', route: '中继', latencyMs: null, addr: 'relay://space-9f2a/gpu-02',
+          version: 'v0.24.8', uptime: '离线（3 小时前）', stream: '未连接',
+          probes: [
+            { ch: '局域网 (LAN)', ok: false, ms: 'Timeout', detail: '无响应' },
+            { ch: 'Tailscale', ok: false, ms: 'Timeout', detail: '100.64.0.82 无响应' },
+            { ch: '中继 (Relay)', ok: false, ms: 'Timeout', detail: '节点未上报心跳' }
+          ]
+        }
+      ],
+      // General
+      lang: 'zh', // system | zh | en
+      haptics: true,
+      linkMode: 'inApp', // inApp | external
+      // Appearance
+      themePref: 'light', // system | light | dark
+      termAlwaysDark: true,
+      sessionStyle: 'minimal', // minimal | compact | rich
+      termFont: 'SF Mono',
+      termSize: 12,
+      // Terminal (Exact TerminalToolbar.swift presets + custom shortcuts!)
+      defaultMode: 'chat', // chat | cli
+      predictiveEcho: true,
+      toolbarIds: ['tab', 'enter', 'space', 'esc', 'bksp', 'cc', 'dpad'],
+      customShortcuts: [
+        { id: 'c_tmux_hist', title: 'tmux 历史', sequence: 'Ctrl+B,[' }
+      ],
+      newScTitle: '',
+      newScSeq: '',
+      // Voice
+      voiceMode: 'auto', // auto | online | offline
+      voiceRelease: 'draft', // draft | send
+      voiceTwoPass: true,
+      voicePunct: true,
+      hotwords: ['Datafusion', 'Cloudberry', 'Worktree', 'Moshi', 'Ghostty'],
+      // Notifications
+      notifyApproval: true,
+      notifyDone: true,
+      liveActivity: true,
+      quietHours: true,
+      // AI & Agent
+      defaultAgent: 'claude',
+      defaultWorktree: true,
+      effort: 'high',
+      summaryEnabled: true,
+      pluginProvider: 'deepseek',
+      usagePolling: true,
+      hibernationEnabled: true,
+      hibernationMins: 30,
+      // Usage & Accounts (Authentic SessionStatsView + UsageAndAccountsView!)
+      usageRange: '30d', // today | 7d | 30d | 90d | all
+      selectedHeatCell: null,
+      activeClaudeAccount: 'main@work.dev',
+      codexResetCredits: 2,
+      autoFailover: true,
+      // Bot
+      botsPaused: false,
+      keepAwake: true,
+      autoResume: true,
+      maxRounds: 50,
+      maxMins: 60,
+      maxConcurrent: 3,
+      automations: [
+        { id: 'a1', name: '每日代码巡检日报', cron: '每天 09:00', on: true },
+        { id: 'a2', name: '待审 PR 风险扫描', cron: '每 2 小时', on: true },
+        { id: 'a3', name: '周度依赖安全审计', cron: '每周一 10:00', on: false }
+      ],
+      // Knowledge Base (Authentic KnowledgeBaseView.swift with clickable details!)
+      kbTab: 'pending', // pending | search
+      kbSearch: '',
+      kbSelectedId: 'k1',
+      kbEntries: [
+        {
+          id: 'k1', kind: '经验', status: 'pending', updatedAt: '2 小时前',
+          title: 'iOS 26.4 模拟器需匹配 libswiftWebKit',
+          summary: 'Xcode 26.4 编译目标在 iOS 18.5 模拟器加载时触发 dyld 缺失，统一使用 iOS 26.4 模拟器或显式设置部署版本。',
+          body: '问题现象：\n在 Xcode 26.4 环境下向 iOS 18.5 模拟器跑单测时，启动即报错 dyld: Library not loaded: /usr/lib/swift/libswiftWebKit.dylib。\n\n验证方案：\n1. 本地回归统一指定 iPhone 17 Pro (iOS 26.4) 模拟器；\n2. 若需兼容旧模拟器，显式传 IPHONEOS_DEPLOYMENT_TARGET=18.5。',
+          tags: ['iOS', 'Xcode', 'Simulator'], source: 'ELO-e32085d6'
+        },
+        {
+          id: 'k2', kind: '规则', status: 'pending', updatedAt: '昨天',
+          title: 'PinnedHTTPTransport 非幂等写请求重试约束',
+          summary: '非直连候选遇到连接重置时仅允许读请求或安全断连重试，避免非幂等写入被重复投递。',
+          body: '根因：\n修改 canRetry 条件引入 replaySafe 后，导致写接口在连接重连场景被二次发送。\n\n约束：\n保持 let canRetry = !isDirectCandidate && (isRead || retryOnConnectionReset)，同时保留 3 秒直连快速失败逻辑。',
+          tags: ['MoshiCore', 'Network'], source: 'PinnedHTTPTransport.swift'
+        },
+        {
+          id: 'k3', kind: '经验', status: 'approved', updatedAt: '3 天前',
+          title: 'prepare-ghostty.py 需在 xcodegen 前执行',
+          summary: '全新 worktree 缺少 libghostty 二进制产物，需先执行 python3 scripts/prepare-ghostty.py。',
+          body: '每次新建独立 worktree 进行 iOS 编译前，先在 ios/ 目录运行 python3 scripts/prepare-ghostty.py 拉齐 GhosttyFramework.xcframework，再运行 xcodegen generate。',
+          tags: ['Ghostty', 'Build'], source: 'ios/README.md'
+        },
+        {
+          id: 'k4', kind: 'Skill', status: 'approved', updatedAt: '5 天前',
+          title: 'Parquet int32 符号扩展边界回归清单',
+          summary: '验证 int32 拓宽至 int64 时的负数、极值与空值位图偏移，防止批量解码静默截断。',
+          body: '必测用例：\n- INT32_MIN / INT32_MAX\n- 带 null bitmap 交错页\n- 字典编码回退 Plain 解码路径',
+          tags: ['Parquet', 'C++', 'Test'], source: 'database/src'
+        }
+      ],
+      // SSH Servers & Independent Cloud Page
+      selectedSshId: 'h1',
+      sshHosts: [
+        { id: 'h1', name: 'test-169', addr: '10.13.9.169', user: 'dev', port: '22', authKind: 'ssh-agent', transport: 'Mosh', online: true },
+        { id: 'h2', name: 'test-187', addr: '10.13.9.187', user: 'dev', port: '22', authKind: 'ssh-agent', transport: 'Mosh', online: true },
+        { id: 'h3', name: 'test-245', addr: '10.13.9.245', user: 'root', port: '22', authKind: 'private-key', transport: 'SSH', online: true },
+        { id: 'h4', name: 'test-228', addr: '10.13.9.228', user: 'dev', port: '22', authKind: 'ssh-agent', transport: 'SSH', online: false }
+      ],
+      cloudProviders: [
+        { id: 'cp1', brand: 'codex', name: 'Codex Cloud', status: '已接入 · 2 个云端仓库', connected: true },
+        { id: 'cp2', brand: 'claude', name: 'Claude Code Cloud', status: '未接入', connected: false }
+      ],
+      vms: [
+        { id: 'v1', name: 'sandbox-rust-ci', provider: 'Cloud VM', spec: '8C · 16G · Tokyo', running: true },
+        { id: 'v2', name: 'sandbox-pg-bench', provider: 'Cloud VM', spec: '16C · 32G · Singapore', running: false }
+      ],
+      // Git & Worktree
+      draftPr: true,
+      gitAiQuick: true,
+      gitAiAgent: 'Claude',
+      wtFilter: 'all',
+      worktrees: [
+        { id: 'wt1', name: 'fix-ws-race', repo: 'ELO', status: 'safe', sel: true },
+        { id: 'wt2', name: 'old-relay-exp', repo: 'ELO', status: 'orphan', sel: true },
+        { id: 'wt3', name: 'parquet-tmp', repo: 'database', status: 'safe', sel: false }
+      ],
+      // MCP & Plugins
+      mcps: [
+        { id: 'm1', name: 'gemini-api-docs', scope: '全局 · Claude', transport: 'STDIO', on: true },
+        { id: 'm2', name: 'moshi-kb', scope: '全局 · Claude', transport: 'HTTP', on: true },
+        { id: 'm3', name: 'postgres-local', scope: '项目 · ELO', transport: 'STDIO', on: true },
+        { id: 'm4', name: 'playwright-browser', scope: '项目 · ELO', transport: 'STDIO', on: false }
+      ],
+      plugins: [
+        { id: 'p1', name: 'Knowledge Base Worker', status: '运行中 · 14h', on: true },
+        { id: 'p2', name: 'Inbox AI Summarizer', status: '运行中 · 14h', on: true },
+        { id: 'p3', name: 'GitLab MR Guardian', status: '已停用', on: false }
+      ],
+      // Privacy & Storage
+      appLock: true,
+      approvalAuth: true,
+      dataSaver: false,
+      cacheCleared: false
+    };
+
+    // ---------------- Navigation & Actions ----------------
+    function curPage() { return navStack[navStack.length - 1]; }
+
+    function pushPage(id) {
+      if (curPage() === id) return;
+      navStack.push(id);
+      render();
+    }
+
+    function popPage() {
+      if (navStack.length > 1) {
+        navStack.pop();
+        render();
+      } else {
+        showToast('返回主界面（Work / Chat）');
+      }
+    }
+
+    function jumpTo(id) {
+      viewMode = 'live';
+      document.getElementById('m-live').classList.add('on');
+      document.getElementById('m-pano').classList.remove('on');
+      // Build authentic stack from root to target
+      const stack = [];
+      let cur = id;
+      while (cur) {
+        stack.unshift(cur);
+        cur = PAGE_META[cur]?.parent || null;
+      }
+      navStack = stack.length ? stack : ['root'];
+      render();
+    }
+
+    function setView(m) {
+      viewMode = m;
+      document.getElementById('m-live').classList.toggle('on', m === 'live');
+      document.getElementById('m-pano').classList.toggle('on', m === 'pano');
+      render();
+    }
+
+    function setTheme(t) {
+      theme = t;
+      S.themePref = t;
+      document.body.classList.toggle('dark', t === 'dark');
+      document.getElementById('t-light').classList.toggle('on', t === 'light');
+      document.getElementById('t-dark').classList.toggle('on', t === 'dark');
+      render();
+    }
+
+    function showToast(msg) {
+      toastMsg = msg;
+      clearTimeout(toastTimer);
+      render();
+      toastTimer = setTimeout(() => { toastMsg = null; render(); }, 2100);
+    }
+
+    function onSearchInput(val) {
+      searchQuery = val;
+      render();
+      const input = document.getElementById('liveSearchInput');
+      if (input) {
+        input.focus();
+        input.setSelectionRange(val.length, val.length);
+      }
+    }
+
+    // ---------------- Reusable Native Row Helpers ----------------
+    const sw = (on) => `<span class="ios-switch ${on ? 'on' : ''}"><span class="ios-switch-knob"></span></span>`;
+    const chev = `<span class="set-chev">${ICONS.chevR}</span>`;
+    const chk = `<span style="color:var(--ink);display:inline-flex;">${ICONS.check}</span>`;
+
+    function navRow({ icon, label, desc, value, onclick, last = false, danger = false }) {
+      return `
+        <button class="set-row ${icon ? '' : 'no-icon'} ${last ? 'last' : ''}" onclick="${onclick}">
+          <div class="set-row-l">
+            ${icon ? `<span class="set-glyph">${ICONS[icon] || icon}</span>` : ''}
+            <div class="set-text">
+              <div class="set-label ${danger ? 'danger' : ''}">${label}</div>
+              ${desc ? `<div class="set-desc">${desc}</div>` : ''}
+            </div>
+          </div>
+          <div class="set-row-r">
+            ${value ? `<span>${value}</span>` : ''}
+            ${chev}
+          </div>
+        </button>`;
+    }
+
+    function toggleRow({ icon, label, desc, on, onclick, last = false }) {
+      return `
+        <button class="set-row ${icon ? '' : 'no-icon'} ${last ? 'last' : ''}" onclick="${onclick}">
+          <div class="set-row-l">
+            ${icon ? `<span class="set-glyph">${ICONS[icon] || icon}</span>` : ''}
+            <div class="set-text">
+              <div class="set-label">${label}</div>
+              ${desc ? `<div class="set-desc">${desc}</div>` : ''}
+            </div>
+          </div>
+          ${sw(on)}
+        </button>`;
+    }
+
+    function choiceRow({ label, desc, selected, onclick, last = false }) {
+      return `
+        <button class="set-row no-icon ${last ? 'last' : ''}" onclick="${onclick}">
+          <div class="set-row-l">
+            <div class="set-text">
+              <div class="set-label">${label}</div>
+              ${desc ? `<div class="set-desc">${desc}</div>` : ''}
+            </div>
+          </div>
+          ${selected ? chk : ''}
+        </button>`;
+    }
+
+    function infoRow({ label, value, desc, last = false }) {
+      return `
+        <div class="set-row no-icon ${last ? 'last' : ''}">
+          <div class="set-row-l">
+            <div class="set-text">
+              <div class="set-label">${label}</div>
+              ${desc ? `<div class="set-desc">${desc}</div>` : ''}
+            </div>
+          </div>
+          <div class="set-row-r">${value}</div>
+        </div>`;
+    }
+
+    const ROUTE_OPTIONS = [
+      { id: 'smart',     short: '智能切换', label: '智能切换（信号优先）' },
+      { id: 'lan',       short: '局域网',   label: '仅局域网 (LAN)' },
+      { id: 'tailscale', short: 'Tailscale', label: '仅 Tailscale' },
+      { id: 'relay',     short: '强制中继', label: '强制中继 (Relay)' }
+    ];
+
+    function openNodeDetail(nodeId) {
+      S.selectedNodeDetailId = nodeId;
+      S.routeMenuOpen = false;
+      pushPage('nodeDetail');
+    }
+
+    function openNodeDiag(nodeId) {
+      S.selectedDiagNodeId = nodeId;
+      pushPage('nodeDiag');
+    }
+
+    function selectActiveNode(nodeId) {
+      const n = S.nodes.find(x => x.id === nodeId);
+      if (!n) return;
+      S.activeNodeId = nodeId;
+      showToast(`已切换至 ${n.name}`);
+    }
+
+    function setNodeRoutePref(nodeId, pref) {
+      const n = S.nodes.find(x => x.id === nodeId);
+      if (!n) return;
+      n.routePref = pref;
+      S.routeMenuOpen = false;
+      if (n.online) {
+        if (pref === 'relay') { n.route = '中继'; n.latencyMs = 42; }
+        else if (pref === 'tailscale') { n.route = 'Tailscale'; n.latencyMs = 22; }
+        else if (pref === 'lan' && n.kind === 'laptop') { n.route = '局域网'; n.latencyMs = 11; }
+        else { n.route = n.kind === 'laptop' ? '局域网' : 'Tailscale'; n.latencyMs = n.kind === 'laptop' ? 11 : 22; }
+      }
+      const opt = ROUTE_OPTIONS.find(r => r.id === pref);
+      showToast(`${n.name} 连接方式：${opt ? opt.short : pref}`);
+    }
+
+    function addNewNode({ name, addr, kind, stay = false }) {
+      const cleanName = (name || '').trim() || `dev-node-${S.nodes.length + 1}`;
+      const cleanAddr = (addr || '').trim() || `100.64.0.${40 + S.nodes.length}:7780`;
+      const newNode = {
+        id: 'node-' + Date.now(),
+        name: cleanName,
+        kind: kind === 'laptop' ? 'laptop' : 'server',
+        os: kind === 'laptop' ? 'macOS 15.4 (arm64)' : 'Ubuntu 24.04 (x86_64)',
+        online: true,
+        routePref: 'smart',
+        route: 'Tailscale',
+        latencyMs: 19,
+        addr: cleanAddr,
+        version: 'v0.25.0',
+        uptime: '刚刚接入',
+        stream: '实时推送 (WSS)',
+        probes: [
+          { ch: '局域网 (LAN)', ok: false, ms: 'Timeout', detail: '非同局域网' },
+          { ch: 'Tailscale', ok: true, ms: '19 ms', detail: `${cleanAddr} · 当前命中` },
+          { ch: '中继 (Relay)', ok: true, ms: '36 ms', detail: 'relay.elo.dev · 待命' }
+        ]
+      };
+      S.nodes.push(newNode);
+      S.activeNodeId = newNode.id;
+      S.pasteUri = '';
+      S.manualName = '';
+      S.manualAddr = '';
+      if (!stay) popPage();
+      showToast(`已添加设备「${newNode.name}」`);
+    }
+
+    function joinRelaySpace() {
+      S.joinedSpace = true;
+      addNewNode({ name: 'dev-shanghai-04', addr: 'relay://space-9f2a/sh-04', kind: 'server', stay: true });
+      showToast('已加入 space-9f2a');
+    }
+
+    function probeAllDevices() {
+      S.probingAll = true;
+      render();
+      setTimeout(() => {
+        S.nodes.forEach(n => {
+          if (!n.online) return;
+          const delta = Math.floor(Math.random() * 5) - 2;
+          n.latencyMs = Math.max(6, (n.latencyMs || 18) + delta);
+          n.probes.forEach(p => {
+            if (p.ok) {
+              const base = parseInt(p.ms, 10) || 20;
+              p.ms = `${Math.max(5, base + (Math.floor(Math.random() * 5) - 2))} ms`;
+            }
+          });
+        });
+        S.probingAll = false;
+        showToast('已完成全部设备测速');
+      }, 420);
+    }
+
+    function probeSingleDevice(nodeId) {
+      const n = S.nodes.find(x => x.id === nodeId);
+      if (!n) return;
+      S.probingSingle = true;
+      render();
+      setTimeout(() => {
+        if (n.online) {
+          n.latencyMs = Math.max(6, (n.latencyMs || 18) + (Math.floor(Math.random() * 5) - 2));
+          n.probes.forEach(p => {
+            if (p.ok) {
+              const base = parseInt(p.ms, 10) || 20;
+              p.ms = `${Math.max(5, base + (Math.floor(Math.random() * 5) - 2))} ms`;
+            }
+          });
+        }
+        S.probingSingle = false;
+        showToast(`${n.name} 测速完成`);
+      }, 380);
+    }
+
+    function confirmUnpair(nodeId) {
+      S.unpairSheetOpen = false;
+      S.confirmUnpairNodeId = nodeId;
+      render();
+    }
+
+    function executeUnpair() {
+      const target = S.nodes.find(n => n.id === S.confirmUnpairNodeId);
+      if (!target) { S.confirmUnpairNodeId = null; render(); return; }
+      const name = target.name;
+      S.nodes = S.nodes.filter(n => n.id !== target.id);
+      if (S.activeNodeId === target.id) {
+        S.activeNodeId = S.nodes.find(n => n.online)?.id || S.nodes[0]?.id || null;
+      }
+      S.confirmUnpairNodeId = null;
+      if (curPage() === 'nodeDetail' && S.selectedNodeDetailId === target.id) {
+        navStack.pop();
+      }
+      showToast(`已解除与「${name}」的连接`);
+    }
+
+    // Authentic TerminalToolbar.swift library & presets
+    const TB_PRESETS = [
+      { id: 'default', title: '默认', sub: 'Tab Enter Esc Ctrl+C', keys: ['tab', 'enter', 'space', 'esc', 'bksp', 'cc', 'dpad'] },
+      { id: 'claude',  title: 'Claude Code', sub: 'Esc Shift+Tab / Enter', keys: ['esc', 'stab', 'slash', 'enter', 'up', 'down', 'cc', 'paste'] },
+      { id: 'vim',     title: 'Vim', sub: 'Esc : / 方向', keys: ['esc', 'ctrl', 'colon', 'slash', 'dpad', 'cr', 'enter'] },
+      { id: 'tmux',    title: 'tmux', sub: 'Ctrl+B | - 方向', keys: ['cb', 'ctrl', 'esc', 'dpad', 'pipe', 'dash', 'cc', 'enter'] }
+    ];
+    const TB_LIB = [
+      { id: 'ctrl', g: '修饰键', glyph: 'Ctrl', t: 'Ctrl' }, { id: 'alt', g: '修饰键', glyph: 'Alt', t: 'Alt' }, { id: 'shift', g: '修饰键', glyph: 'Shift', t: 'Shift' },
+      { id: 'esc', g: '常用', glyph: 'Esc', t: 'Esc' }, { id: 'tab', g: '常用', glyph: 'Tab', t: 'Tab' }, { id: 'enter', g: '常用', glyph: 'Enter', t: 'Enter' }, { id: 'space', g: '常用', glyph: 'Space', t: 'Space' }, { id: 'bksp', g: '常用', glyph: '⌫', t: 'Backspace' },
+      { id: 'dpad', g: '方向', glyph: '方向', t: '方向盘' }, { id: 'up', g: '方向', glyph: '↑', t: '上' }, { id: 'down', g: '方向', glyph: '↓', t: '下' }, { id: 'left', g: '方向', glyph: '←', t: '左' }, { id: 'right', g: '方向', glyph: '→', t: '右' },
+      { id: 'cc', g: '组合键', glyph: 'Ctrl+C', t: 'Ctrl+C' }, { id: 'cd', g: '组合键', glyph: 'Ctrl+D', t: 'Ctrl+D' }, { id: 'cr', g: '组合键', glyph: 'Ctrl+R', t: 'Ctrl+R' }, { id: 'stab', g: '组合键', glyph: 'Shift+Tab', t: 'Shift+Tab' }, { id: 'cb', g: '组合键', glyph: 'Ctrl+B', t: 'Ctrl+B' },
+      { id: 'slash', g: '符号', glyph: '/', t: '/' }, { id: 'pipe', g: '符号', glyph: '|', t: '|' }, { id: 'tilde', g: '符号', glyph: '~', t: '~' }, { id: 'dash', g: '符号', glyph: '-', t: '-' }, { id: 'colon', g: '符号', glyph: ':', t: ':' },
+      { id: 'paste', g: '动作', glyph: '粘贴', t: '粘贴' }
+    ];
+    const TB_GROUPS = ['修饰键', '常用', '方向', '组合键', '符号', '动作'];
+    function tbItemById(id) {
+      const b = TB_LIB.find(k => k.id === id);
+      if (b) return { id: b.id, glyph: b.glyph, title: b.t, detail: '' };
+      const c = S.customShortcuts.find(x => x.id === id);
+      if (c) return { id: c.id, glyph: c.title, title: c.title, detail: c.sequence };
+      return null;
+    }
+    function toggleTbKey(id) {
+      if (S.toolbarIds.includes(id)) S.toolbarIds = S.toolbarIds.filter(x => x !== id);
+      else S.toolbarIds = [...S.toolbarIds, id];
+      render();
+    }
+    function moveTbKey(idx, delta) {
+      const next = idx + delta;
+      if (next < 0 || next >= S.toolbarIds.length) return;
+      const arr = [...S.toolbarIds];
+      [arr[idx], arr[next]] = [arr[next], arr[idx]];
+      S.toolbarIds = arr;
+      render();
+    }
+    function addCustomShortcut() {
+      const t = S.newScTitle.trim(), seq = S.newScSeq.trim();
+      if (!t || !seq) { showToast('请填写按键名称与按键序列'); return; }
+      const item = { id: 'c_' + Date.now(), title: t, sequence: seq };
+      S.customShortcuts.push(item);
+      S.toolbarIds.push(item.id);
+      S.newScTitle = ''; S.newScSeq = '';
+      showToast(`已添加到按键行：${t}`);
+    }
+
+    function addHostFromForm(targetList) {
+      const f = S.hostForm;
+      const name = f.name.trim() || f.address.trim() || `host-${S.sshHosts.length + 1}`;
+      const addr = f.address.trim() || '100.64.0.60';
+      if (targetList === 'ssh') {
+        S.sshHosts.push({
+          id: 'h-' + Date.now(), name, addr, user: f.username.trim() || 'dev',
+          port: f.port.trim() || '22', authKind: f.authKind,
+          transport: f.transport === 'mosh' ? 'Mosh' : 'SSH', online: true
+        });
+        S.hostForm = { name: '', address: '', username: '', port: '22', authKind: 'ssh-agent', password: '', keyPath: '', keyPass: '', transport: 'ssh' };
+        popPage();
+        showToast(`已添加服务器「${name}」`);
+      } else {
+        addNewNode({ name, addr: `${addr}:${f.port.trim() || '22'}`, kind: 'server' });
+        S.hostForm = { name: '', address: '', username: '', port: '22', authKind: 'ssh-agent', password: '', keyPath: '', keyPass: '', transport: 'ssh' };
+      }
+    }
+
+    // Deterministic 16-week heatmap data
+    const HEATMAP_WEEKS = Array.from({ length: 16 }, (_, w) =>
+      Array.from({ length: 7 }, (_, d) => {
+        const seed = (w * 11 + d * 7 + 3) % 13;
+        const level = seed === 0 || seed === 5 ? 0 : seed <= 3 ? 1 : seed <= 7 ? 2 : seed <= 10 ? 3 : 4;
+        const tok = level === 0 ? 0 : (level * 320 + ((w * 37 + d * 19) % 240));
+        return { id: `w${w}d${d}`, day: `${w < 4 ? 9 : w < 8 ? 10 : w < 12 ? 11 : 12}月${((w * 7 + d) % 28) + 1}日`, level, tok };
+      })
+    );
+
+    // ---------------- Screen Renderers (All 16+ Pages) ----------------
+    function renderPageContent(pageId, isMini = false) {
+      switch (pageId) {
+        case 'root': return renderRoot(isMini);
+        case 'connections': return renderConnections();
+        case 'nodeDetail': return renderNodeDetail();
+        case 'addDevice': return renderAddDevice();
+        case 'diagnostics': return renderDiagnostics();
+        case 'nodeDiag': return renderNodeDiag();
+        case 'general': return renderGeneral();
+        case 'appearance': return renderAppearance();
+        case 'terminal': return renderTerminal();
+        case 'shortcuts': return renderShortcuts();
+        case 'voice': return renderVoice();
+        case 'voiceOnline': return renderVoiceOnline();
+        case 'voiceHotwords': return renderVoiceHotwords();
+        case 'notifications': return renderNotifications();
+        case 'aiAgent': return renderAiAgent();
+        case 'agentDefaults': return renderAgentDefaults();
+        case 'aiModels': return renderAiModels();
+        case 'usage': return renderUsage();
+        case 'bot': return renderBot();
+        case 'automations': return renderAutomations();
+        case 'knowledge': return renderKnowledge();
+        case 'kbDetail': return renderKbDetail();
+        case 'kbReport': return renderKbReport();
+        case 'ssh': return renderSsh();
+        case 'sshAdd': return renderSshAdd();
+        case 'sshDetail': return renderSshDetail();
+        case 'cloud': return renderCloud();
+        case 'git': return renderGit();
+        case 'worktreeCleanup': return renderWorktreeCleanup();
+        case 'mcp': return renderMcp();
+        case 'mcpServers': return renderMcpServers();
+        case 'pluginWorkers': return renderPluginWorkers();
+        case 'privacy': return renderPrivacy();
+        case 'about': return renderAbout();
+        case 'storage': return renderStorage();
+        default: return renderRoot(isMini);
+      }
+    }
+
+    // 0. LEVEL 1 ROOT SETTINGS — Ultra-Minimal Pure Navigation (ZERO right-side text!)
+    function renderRoot(isMini) {
+      const q = isMini ? '' : searchQuery.trim().toLowerCase();
+      const filteredSections = ROOT_SECTIONS.map(sec => ({
+        ...sec,
+        items: sec.items.filter(it => !q || it.label.toLowerCase().includes(q) || it.terms.toLowerCase().includes(q))
+      })).filter(sec => sec.items.length > 0);
+
+      return `
+        <div class="native-search-wrap">
+          <div class="native-search-pill">
+            ${ICONS.search}
+            <input ${isMini ? '' : 'id="liveSearchInput"'} type="text" value="${esc(isMini ? '' : searchQuery)}"
+              placeholder="搜索设置…" oninput="onSearchInput(this.value)" />
+            ${(!isMini && searchQuery) ? `<button class="clear-x" onclick="onSearchInput('')">✕</button>` : ''}
+          </div>
+        </div>
+        ${q && filteredSections.length ? `<div class="search-hit-hint">命中二级设置所属分类（点击进入）</div>` : ''}
+        ${filteredSections.length ? filteredSections.map(sec => `
+          ${sec.title ? `<div class="set-sec-h">${sec.title}</div>` : ''}
+          <div class="set-card">
+            ${sec.items.map((it, idx) => `
+              <button class="set-row ${idx === sec.items.length - 1 ? 'last' : ''}" onclick="pushPage('${it.id}')">
+                <div class="set-row-l">
+                  <span class="set-glyph">${ICONS[it.icon]}</span>
+                  <div class="set-text">
+                    <div class="set-label">${it.label}</div>
+                  </div>
+                </div>
+                ${chev}
+              </button>
+            `).join('')}
+          </div>
+        `).join('') : `
+          <div class="empty-search">
+            ${ICONS.search}
+            <div>未找到相关设置项</div>
+          </div>
+        `}
+      `;
+    }
+
+    // 1. 连接与设备 (Ultra-Compact Equal Devices + 1-Line Relay Space + Clean Diagnostics + Selective Unpair)
+    function renderConnections() {
+      return `
+        <div class="set-sec-h">设备</div>
+        <div class="set-card">
+          ${S.nodes.length ? S.nodes.map(n => {
+            const isActive = n.id === S.activeNodeId;
+            return `
+              <div class="set-row" style="cursor:pointer;min-height:48px;padding:8px 14px;" onclick="openNodeDetail('${n.id}')">
+                <div class="set-row-l">
+                  <span class="set-glyph">${ICONS[n.kind]}</span>
+                  <div class="set-text">
+                    <div style="display:flex;align-items:center;gap:6px;">
+                      <span class="set-label">${esc(n.name)}</span>
+                      ${isActive ? `<span class="pill-tag ok">当前</span>` : ''}
+                    </div>
+                    <div class="set-desc" style="display:flex;align-items:center;gap:5px;white-space:nowrap;">
+                      <span class="dot ${n.online ? 'ok' : 'off'}" style="width:6px;height:6px;"></span>
+                      <span>${n.online ? `${n.route} · ${n.latencyMs} ms` : '离线'}</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="set-row-r">
+                  ${(!isActive && n.online) ? `<button class="btn-pill soft" style="height:26px;padding:0 10px;font-size:11.5px;" onclick="event.stopPropagation();selectActiveNode('${n.id}')">切换</button>` : ''}
+                  ${chev}
+                </div>
+              </div>
+            `;
+          }).join('') : `
+            <div class="sub-block" style="text-align:center;color:var(--sub);font-size:13px;">暂无已配对设备</div>
+          `}
+          <button class="set-row last" onclick="pushPage('addDevice')">
+            <div class="set-row-l">
+              <span class="set-glyph">${ICONS.plus}</span>
+              <div class="set-text"><div class="set-label">添加设备</div></div>
+            </div>
+            ${chev}
+          </button>
+        </div>
+
+        <div class="set-sec-h">中继空间</div>
+        <div class="set-card">
+          ${!S.joinedSpace ? `
+            <div class="set-row no-icon last">
+              <div class="set-text">
+                <div class="set-label">space-9f2a</div>
+                <div class="set-desc">发现 3 台设备</div>
+              </div>
+              <button class="btn-pill solid" style="height:28px;padding:0 12px;font-size:12px;" onclick="joinRelaySpace()">加入</button>
+            </div>
+          ` : `
+            <div class="set-row no-icon last">
+              <div class="set-text">
+                <div class="set-label">space-9f2a</div>
+                <div class="set-desc">已加入 · 自动发现中继设备</div>
+              </div>
+              <button class="btn-pill soft" style="height:28px;padding:0 11px;font-size:12px;" onclick="showToast('已刷新空间设备名单')">刷新</button>
+            </div>
+          `}
+        </div>
+
+        <div class="set-card">
+          ${navRow({ icon: 'pulse', label: '连接诊断', onclick: `pushPage('diagnostics')`, last: true })}
+        </div>
+
+        ${S.nodes.length ? `
+          <div class="set-card">
+            <button class="set-row no-icon last" onclick="S.unpairSheetOpen=true;render()">
+              <div class="set-text"><div class="set-label danger">解除设备连接</div></div>
+              ${chev}
+            </button>
+          </div>
+        ` : ''}
+      `;
+    }
+
+    // 1.1 Level 3: 单台设备详情 (Per-Host Route Dropdown + Concise Info — ZERO 扩展能力!)
+    function renderNodeDetail() {
+      const n = S.nodes.find(x => x.id === S.selectedNodeDetailId) || S.nodes[0];
+      if (!n) return `<div class="sub-block" style="text-align:center;color:var(--sub);">设备已移除</div>`;
+      const isActive = n.id === S.activeNodeId;
+      const routeOpt = ROUTE_OPTIONS.find(r => r.id === n.routePref) || ROUTE_OPTIONS[0];
+      return `
+        <div class="set-card">
+          <div class="sub-block" style="display:flex;flex-direction:column;gap:9px;">
+            <div style="display:flex;align-items:center;gap:11px;">
+              <div style="width:38px;height:38px;border-radius:50%;background:var(--fill);display:flex;align-items:center;justify-content:center;color:var(--ink);">
+                ${ICONS[n.kind]}
+              </div>
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <span style="font-size:15px;font-weight:600;">${esc(n.name)}</span>
+                  ${isActive ? `<span class="pill-tag ok">当前</span>` : ''}
+                </div>
+                <div class="set-desc mono" style="margin-top:2px;">${esc(n.addr)}</div>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;">
+              ${!isActive && n.online ? `<button class="btn-pill solid" style="flex:1;height:32px;font-size:12.5px;" onclick="selectActiveNode('${n.id}')">切换至此设备</button>` : ''}
+              <button class="btn-pill soft" style="flex:1;height:32px;font-size:12.5px;" onclick="showToast('已同步 ${esc(n.name)}')">立即同步</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="set-sec-h">连接方式</div>
+        <div class="set-card">
+          <div class="set-row no-icon ${S.routeMenuOpen ? 'last' : ''}" style="cursor:pointer;" onclick="S.routeMenuOpen=!S.routeMenuOpen;render()">
+            <div class="set-label">连接路径</div>
+            <span class="dd-trigger">${routeOpt.short} ${ICONS.chevD}</span>
+          </div>
+          ${S.routeMenuOpen ? `
+            <div class="dd-menu">
+              ${ROUTE_OPTIONS.map(o => `
+                <button class="dd-item" onclick="setNodeRoutePref('${n.id}','${o.id}')">
+                  <span style="font-size:13.5px;font-weight:${n.routePref === o.id ? '600' : '500'};color:var(--ink);">${o.label}</span>
+                  ${n.routePref === o.id ? chk : ''}
+                </button>
+              `).join('')}
+            </div>
+          ` : ''}
+          <button class="set-row no-icon last" style="${S.routeMenuOpen ? 'border-top:0.5px solid var(--line);' : ''}" onclick="probeSingleDevice('${n.id}')">
+            <div class="set-label">${S.probingSingle ? '正在探测…' : '探测最优信号'}</div>
+            ${chev}
+          </button>
+        </div>
+
+        <div class="set-sec-h">状态</div>
+        <div class="set-card">
+          ${infoRow({ label: '当前链路', value: n.online ? `${n.route} · ${n.latencyMs} ms` : '离线' })}
+          ${infoRow({ label: '系统', value: n.os })}
+          ${infoRow({ label: '同步通道', value: n.stream })}
+          ${infoRow({ label: '版本', value: n.version })}
+          ${infoRow({ label: '运行时长', value: n.uptime, last: true })}
+        </div>
+
+        <div class="set-card">
+          ${navRow({ icon: 'pulse', label: '查看此设备链路诊断', onclick: `openNodeDiag('${n.id}')`, last: true })}
+        </div>
+
+        <div class="set-card">
+          <button class="set-row no-icon last" onclick="confirmUnpair('${n.id}')">
+            <div class="set-text"><div class="set-label danger center">解除与「${esc(n.name)}」的连接</div></div>
+          </button>
+        </div>
+      `;
+    }
+
+    // Reusable Authentic AddHostView.swift Form Fields
+    function renderRealHostForm(targetList, submitLabel) {
+      const f = S.hostForm;
+      return `
+        <div class="set-sec-h">主机信息</div>
+        <div class="set-card">
+          <input class="form-field" style="border-bottom:0.5px solid var(--line);" placeholder="主机名称" value="${esc(f.name)}" oninput="S.hostForm.name=this.value" />
+          <input class="form-field" style="border-bottom:0.5px solid var(--line);font-family:var(--mono);font-size:13px;" placeholder="Tailscale IP 或主机名" value="${esc(f.address)}" oninput="S.hostForm.address=this.value" />
+          <input class="form-field" style="border-bottom:0.5px solid var(--line);" placeholder="SSH 用户" value="${esc(f.username)}" oninput="S.hostForm.username=this.value" />
+          <div class="set-row no-icon last">
+            <div class="set-label">端口</div>
+            <input class="form-field" style="width:90px;padding:0;text-align:right;font-family:var(--mono);" value="${esc(f.port)}" oninput="S.hostForm.port=this.value" />
+          </div>
+        </div>
+
+        <div class="set-sec-h">认证与传输</div>
+        <div class="set-card">
+          <div class="ios-seg-wrap" style="border-bottom:0.5px solid var(--line);">
+            <div style="font-size:12.5px;color:var(--sub);margin-bottom:7px;">认证方式</div>
+            <div class="ios-seg" style="grid-template-columns:repeat(3,1fr);">
+              ${[
+                { id: 'ssh-agent', l: 'SSH Agent' },
+                { id: 'password', l: '密码' },
+                { id: 'private-key', l: '私钥文件' }
+              ].map(a => `<button class="ios-seg-btn ${f.authKind === a.id ? 'on' : ''}" onclick="S.hostForm.authKind='${a.id}';render()">${a.l}</button>`).join('')}
+            </div>
+          </div>
+          ${f.authKind === 'password' ? `
+            <input class="form-field" type="password" style="border-bottom:0.5px solid var(--line);" placeholder="SSH 密码" value="${esc(f.password)}" oninput="S.hostForm.password=this.value" />
+          ` : f.authKind === 'private-key' ? `
+            <input class="form-field" style="border-bottom:0.5px solid var(--line);font-family:var(--mono);font-size:13px;" placeholder="宿主端私钥路径（如 ~/.ssh/id_ed25519）" value="${esc(f.keyPath)}" oninput="S.hostForm.keyPath=this.value" />
+            <input class="form-field" type="password" style="border-bottom:0.5px solid var(--line);" placeholder="私钥口令（可选）" value="${esc(f.keyPass)}" oninput="S.hostForm.keyPass=this.value" />
+          ` : ''}
+          <div class="ios-seg-wrap">
+            <div style="font-size:12.5px;color:var(--sub);margin-bottom:7px;">终端连接方式</div>
+            <div class="ios-seg" style="grid-template-columns:1fr 1fr;">
+              <button class="ios-seg-btn ${f.transport === 'ssh' ? 'on' : ''}" onclick="S.hostForm.transport='ssh';render()">SSH</button>
+              <button class="ios-seg-btn ${f.transport === 'mosh' ? 'on' : ''}" onclick="S.hostForm.transport='mosh';render()">Mosh</button>
+            </div>
+          </div>
+        </div>
+        <div class="set-sec-f">密码经加密通道交给宿主钥匙串保存，手机本地不留存主机密码。</div>
+        <button class="btn-pill solid full" onclick="addHostFromForm('${targetList}')">${submitLabel}</button>
+      `;
+    }
+
+    // 1.2 Level 3: 添加设备 / 扫码配对（去掉示例按钮 & 去掉主机名 & 真实手动表单！）
+    function renderAddDevice() {
+      return `
+        <div class="set-card">
+          <div class="ios-seg-wrap">
+            <div class="ios-seg" style="grid-template-columns:repeat(3,1fr);">
+              ${[
+                { id: 'qr', l: '扫码配对' },
+                { id: 'paste', l: '粘贴配对码' },
+                { id: 'manual', l: '手动地址' }
+              ].map(t => `<button class="ios-seg-btn ${S.addTab === t.id ? 'on' : ''}" onclick="S.addTab='${t.id}';render()">${t.l}</button>`).join('')}
+            </div>
+          </div>
+        </div>
+
+        ${S.addTab === 'qr' ? `
+          <div class="qr-box">
+            <div class="qr-frame">
+              <div class="qr-scanline"></div>
+              <span style="opacity:0.45;">${ICONS.qr}</span>
+            </div>
+            <div style="font-size:12px;color:rgba(255,255,255,0.72);">扫描主机或中继空间生成的配对二维码</div>
+          </div>
+          <button class="btn-pill solid full" onclick="addNewNode({name:'dev-linux-03',addr:'100.64.0.43:7780',kind:'server'})">模拟扫码接入</button>
+        ` : S.addTab === 'paste' ? `
+          <div class="set-sec-h">配对链接</div>
+          <div class="set-card">
+            <textarea class="form-textarea" placeholder="粘贴 moshi://pair?... 或 elo-uplink://pair/v1?..." oninput="S.pasteUri=this.value">${esc(S.pasteUri)}</textarea>
+          </div>
+          <button class="btn-pill solid full" onclick="addNewNode({name:'node-'+(S.nodes.length+1),addr:S.pasteUri.trim()||'relay://space-9f2a/node',kind:'server'})">配对并同步</button>
+        ` : renderRealHostForm('device', '连接并添加')}
+      `;
+    }
+
+    // 1.3 Level 3: 连接诊断总览（干净主机列表 + 延迟 / Timeout + 点击进单机详情！）
+    function renderDiagnostics() {
+      return `
+        <div class="set-sec-h">全部设备（点击查看详细链路）</div>
+        <div class="set-card">
+          ${S.nodes.map((n, i) => `
+            <button class="set-row ${i === S.nodes.length - 1 ? 'last' : ''}" onclick="openNodeDiag('${n.id}')">
+              <div class="set-row-l">
+                <span class="set-glyph">${ICONS[n.kind]}</span>
+                <div class="set-text">
+                  <div class="set-label">${esc(n.name)}</div>
+                  <div class="set-desc">${S.probingAll ? '检测中…' : (n.online ? n.route : '无响应')}</div>
+                </div>
+              </div>
+              <div class="set-row-r">
+                ${S.probingAll
+                  ? `<span style="font-size:12px;color:var(--muted);">…</span>`
+                  : n.online
+                    ? `<span class="dot ok" style="width:6.5px;height:6.5px;"></span><span style="font-family:var(--mono);font-size:12.5px;color:var(--ink);">${n.latencyMs} ms</span>`
+                    : `<span class="dot bad" style="width:6.5px;height:6.5px;"></span><span style="font-family:var(--mono);font-size:12.5px;color:var(--dot-bad);">Timeout</span>`
+                }
+                ${chev}
+              </div>
+            </button>
+          `).join('')}
+        </div>
+
+        <div class="set-card">
+          <button class="set-row no-icon last" onclick="showToast('已复制全部 ${S.nodes.length} 台设备的脱敏诊断报告')">
+            <div class="set-text"><div class="set-label center">复制全部诊断报告</div></div>
+          </button>
+        </div>
+      `;
+    }
+
+    // 1.4 Level 4 / Single-Host 链路诊断详情（只展示当前这一台设备，绝不混入其他设备，无扩展能力！）
+    function renderNodeDiag() {
+      const n = S.nodes.find(x => x.id === S.selectedDiagNodeId) || S.nodes[0];
+      if (!n) return `<div class="sub-block" style="text-align:center;color:var(--sub);">设备不存在</div>`;
+      return `
+        <div class="set-sec-h">${esc(n.name)} · 多路探测</div>
+        <div class="set-card">
+          ${n.probes.map((p, i) => `
+            <div class="set-row no-icon ${i === n.probes.length - 1 ? 'last' : ''}">
+              <div class="set-row-l">
+                <span class="dot ${S.probingSingle ? 'wait' : (p.ok ? 'ok' : 'bad')}"></span>
+                <div class="set-text">
+                  <div class="set-label">${p.ch}</div>
+                  <div class="set-desc">${S.probingSingle ? '正在探测…' : p.detail}</div>
+                </div>
+              </div>
+              <div class="set-row-r" style="font-family:var(--mono);font-size:12.5px;color:${!S.probingSingle && !p.ok ? 'var(--dot-bad)' : 'var(--ink)'};">
+                ${S.probingSingle ? '…' : p.ms}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="set-sec-h">运行信息</div>
+        <div class="set-card">
+          ${infoRow({ label: '系统', value: n.os })}
+          ${infoRow({ label: '端点地址', value: `<span style="font-family:var(--mono);font-size:12px;">${esc(n.addr)}</span>` })}
+          ${infoRow({ label: '服务版本', value: n.version })}
+          ${infoRow({ label: '同步事件流', value: n.stream })}
+          ${infoRow({ label: '运行时长', value: n.uptime, last: true })}
+        </div>
+
+        <div class="set-card">
+          <button class="set-row no-icon last" onclick="showToast('已复制 ${esc(n.name)} 脱敏诊断报告')">
+            <div class="set-text"><div class="set-label center">复制此设备诊断报告</div></div>
+          </button>
+        </div>
+      `;
+    }
+
+    // 2. 通用 (Language + Haptics + Link Opening)
+    function renderGeneral() {
+      return `
+        <div class="set-sec-h">界面语言</div>
+        <div class="set-card">
+          ${[
+            { id: 'system', label: '跟随系统' },
+            { id: 'zh', label: '简体中文' },
+            { id: 'en', label: 'English' }
+          ].map((o, i, arr) => choiceRow({
+            label: o.label, selected: S.lang === o.id,
+            onclick: `S.lang='${o.id}';showToast('语言已切换：${o.label}')`, last: i === arr.length - 1
+          })).join('')}
+        </div>
+
+        <div class="set-sec-h">交互反馈</div>
+        <div class="set-card">
+          ${toggleRow({
+            label: '触感反馈',
+            desc: '切换标签、确认审批或任务完成时轻微震动',
+            on: S.haptics, onclick: `S.haptics=!S.haptics;render()`, last: true
+          })}
+        </div>
+
+        <div class="set-sec-h">链接打开方式</div>
+        <div class="set-card">
+          ${choiceRow({ label: '应用内浏览器', desc: '在 ELO 内弹出 Safari 视图打开公网链接', selected: S.linkMode === 'inApp', onclick: `S.linkMode='inApp';render()` })}
+          ${choiceRow({ label: '外部浏览器', desc: '直接跳转系统默认浏览器打开', selected: S.linkMode === 'external', onclick: `S.linkMode='external';render()`, last: true })}
+        </div>
+      `;
+    }
+
+    // 3. 外观 (Theme + Dark Terminal + Style + Terminal Font & Size + Live Preview!)
+    function renderAppearance() {
+      const fonts = ['SF Mono', 'Menlo', 'JetBrains', 'Fira Code'];
+      const previewDark = S.termAlwaysDark || theme === 'dark';
+      return `
+        <div class="set-sec-h">主题</div>
+        <div class="set-card">
+          <div class="ios-seg-wrap">
+            <div class="ios-seg" style="grid-template-columns:repeat(3,1fr);">
+              ${[
+                { id: 'system', l: '跟随系统' },
+                { id: 'light', l: '浅色' },
+                { id: 'dark', l: '深色' }
+              ].map(t => `<button class="ios-seg-btn ${S.themePref === t.id ? 'on' : ''}" onclick="${t.id === 'system' ? "S.themePref='system';render()" : `setTheme('${t.id}')`}">${t.l}</button>`).join('')}
+            </div>
+          </div>
+          ${toggleRow({
+            label: '终端始终使用深色',
+            desc: '浅色模式下终端仍保持深底，与桌面端一致',
+            on: S.termAlwaysDark, onclick: `S.termAlwaysDark=!S.termAlwaysDark;render()`, last: true
+          })}
+        </div>
+
+        <div class="set-sec-h">聊天与终端风格</div>
+        <div class="set-card">
+          <div class="ios-seg-wrap">
+            <div class="ios-seg" style="grid-template-columns:repeat(3,1fr);">
+              ${[
+                { id: 'minimal', l: '极简' },
+                { id: 'compact', l: '紧凑' },
+                { id: 'rich', l: '丰富' }
+              ].map(st => `<button class="ios-seg-btn ${S.sessionStyle === st.id ? 'on' : ''}" onclick="S.sessionStyle='${st.id}';render()">${st.l}</button>`).join('')}
+            </div>
+          </div>
+        </div>
+
+        <div class="set-sec-h">终端字体与字号</div>
+        <div class="set-card">
+          <div class="font-grid">
+            ${fonts.map(f => `
+              <button class="font-chip ${S.termFont === f ? 'on' : ''}" onclick="S.termFont='${f}';render()">
+                <span class="font-ag" style="font-family:var(--mono);">Ag</span>
+                <span class="font-name">${f}</span>
+              </button>
+            `).join('')}
+          </div>
+          <div class="set-row no-icon" style="border-top:0.5px solid var(--line);">
+            <div class="set-text">
+              <div class="set-label">终端字号</div>
+              <div class="set-desc">范围 10–24 pt，仅作用于终端</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span style="font-family:var(--mono);font-size:13.5px;font-weight:600;min-width:40px;text-align:right;">${S.termSize} pt</span>
+              <div class="stepper">
+                <button onclick="S.termSize=Math.max(10,S.termSize-1);render()">−</button>
+                <span class="sep"></span>
+                <button onclick="S.termSize=Math.min(24,S.termSize+1);render()">+</button>
+              </div>
+            </div>
+          </div>
+          <div class="term-preview ${previewDark ? 'dark-term' : 'light-term'}" style="font-family:var(--mono);font-size:${S.termSize}px;">
+            <div style="opacity:0.65;">❯ tmux attach -t elo-core</div>
+            <div>ELO · ${S.termFont} · ${S.termSize} pt 实时预览</div>
+          </div>
+        </div>
+      `;
+    }
+
+    // 4. 会话与终端 (Behavior ONLY — Zero overlap with Appearance!)
+    function renderTerminal() {
+      return `
+        <div class="set-sec-h">默认会话模式</div>
+        <div class="set-card">
+          ${choiceRow({
+            label: '聊天模式',
+            desc: '以结构化对话气泡和审批卡片查看 Agent 会话，可随时右上角切终端',
+            selected: S.defaultMode === 'chat', onclick: `S.defaultMode='chat';render()`
+          })}
+          ${choiceRow({
+            label: 'CLI 终端',
+            desc: '直接进入 Ghostty 原生终端视图',
+            selected: S.defaultMode === 'cli', onclick: `S.defaultMode='cli';render()`, last: true
+          })}
+        </div>
+
+        <div class="set-sec-h">终端输入体验</div>
+        <div class="set-card">
+          ${toggleRow({
+            label: '终端本地预测回显',
+            desc: '弱网下按键即刻预显，收到主机回显后自动校准',
+            on: S.predictiveEcho, onclick: `S.predictiveEcho=!S.predictiveEcho;render()`
+          })}
+          ${navRow({
+            icon: 'keyboard', label: '终端快捷键栏',
+            value: `自定义 · ${S.toolbarIds.length} 键`,
+            onclick: `pushPage('shortcuts')`, last: true
+          })}
+        </div>
+      `;
+    }
+
+    // 4.1 Level 3: 自定义快捷键（完整对齐 TerminalShortcutSettings.swift：实时预览 + 预设 + 排序删除 + 按键库 + 自己做一个）
+    function renderShortcuts() {
+      const row = S.toolbarIds.map(tbItemById).filter(Boolean);
+      return `
+        <div class="set-sec-h">实时预览</div>
+        <div class="set-card">
+          <div class="tb-preview no-sb">
+            ${row.map(it => `<span class="tb-key">${esc(it.glyph)}</span>`).join('')}
+            <span class="tb-fixed">⋯</span>
+            <span class="tb-fixed">键盘</span>
+          </div>
+        </div>
+
+        <div class="set-sec-h">预设方案</div>
+        <div class="set-card">
+          <div class="preset-strip no-sb">
+            ${TB_PRESETS.map(p => {
+              const on = JSON.stringify(S.toolbarIds) === JSON.stringify(p.keys);
+              return `
+                <button class="preset-card ${on ? 'on' : ''}" onclick="S.toolbarIds=[...TB_PRESETS.find(x=>x.id==='${p.id}').keys];render()">
+                  <div style="font-size:13px;font-weight:600;">${p.title}</div>
+                  <div style="font-size:10.5px;font-family:var(--mono);opacity:0.72;margin-top:2px;">${p.sub}</div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="set-sec-h">已添加 · ${row.length}（支持排序与移除）</div>
+        <div class="set-card">
+          ${row.map((it, idx) => `
+            <div class="set-row no-icon ${idx === row.length - 1 ? 'last' : ''}" style="min-height:42px;padding:7px 12px;">
+              <div class="set-row-l">
+                <span class="pill-tag" style="color:var(--ink);padding:3px 8px;">${esc(it.glyph)}</span>
+                <div class="set-text">
+                  <div class="set-label" style="font-size:13.5px;">${esc(it.title)}</div>
+                  ${it.detail ? `<div class="set-desc mono">${esc(it.detail)}</div>` : ''}
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <button class="btn-pill soft" style="height:24px;width:24px;padding:0;font-size:11px;" onclick="moveTbKey(${idx},-1)">↑</button>
+                <button class="btn-pill soft" style="height:24px;width:24px;padding:0;font-size:11px;" onclick="moveTbKey(${idx},1)">↓</button>
+                <button class="btn-pill soft" style="height:24px;width:24px;padding:0;font-size:11px;color:var(--dot-bad);" onclick="toggleTbKey('${it.id}')">✕</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="set-sec-h">按键库（点击添加 / 移除）</div>
+        <div class="set-card">
+          ${TB_GROUPS.map((g, gi) => `
+            <div class="sub-block" style="${gi < TB_GROUPS.length - 1 ? 'border-bottom:0.5px solid var(--line);' : ''}">
+              <div style="font-size:11.5px;font-weight:600;color:var(--sub);margin-bottom:7px;">${g}</div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                ${TB_LIB.filter(k => k.g === g).map(k => {
+                  const added = S.toolbarIds.includes(k.id);
+                  return `<button class="key-chip ${added ? 'on' : ''}" onclick="toggleTbKey('${k.id}')">${esc(k.glyph)} <span style="opacity:0.7;">${added ? '✓' : '+'}</span></button>`;
+                }).join('')}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="set-sec-h">自己做一个（自定义组合键）</div>
+        <div class="set-card">
+          <input class="form-field" style="border-bottom:0.5px solid var(--line);" placeholder="按键上显示，例如 tmux 历史" value="${esc(S.newScTitle)}" oninput="S.newScTitle=this.value" />
+          <input class="form-field" style="border-bottom:0.5px solid var(--line);font-family:var(--mono);font-size:13px;" placeholder="按键序列，例如 Ctrl+B,[" value="${esc(S.newScSeq)}" oninput="S.newScSeq=this.value" />
+          <button class="set-row no-icon last" onclick="addCustomShortcut()">
+            <div class="set-text"><div class="set-label center">添加到按键行</div></div>
+          </button>
+        </div>
+        <div class="set-sec-f">用逗号分隔连续按键；支持 Ctrl、Alt、Shift、Cmd 组合键。只发送按键，不自动执行命令。</div>
+
+        <div class="set-card">
+          <button class="set-row no-icon last" onclick="S.toolbarIds=[...TB_PRESETS[0].keys];showToast('已恢复默认快捷键栏')">
+            <div class="set-text"><div class="set-label danger center">恢复默认</div></div>
+          </button>
+        </div>
+      `;
+    }
+
+    // 5. 语音
+    function renderVoice() {
+      return `
+        <div class="set-card">
+          <div class="sub-block" style="display:flex;align-items:center;gap:11px;">
+            <span class="dot ok" style="width:9px;height:9px;"></span>
+            <div>
+              <div style="font-size:14.5px;font-weight:600;">${S.voiceMode === 'offline' ? '当前用离线识别 · Apple 设备端' : '当前用在线识别 · 豆包 2.0'}</div>
+              <div class="set-desc">网络正常 · 在线无响应时自动切离线</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="set-sec-h">识别模式</div>
+        <div class="set-card">
+          ${choiceRow({ label: '自动（推荐）', desc: '网络好用在线更准；断网或超时自动切换离线', selected: S.voiceMode === 'auto', onclick: `S.voiceMode='auto';render()` })}
+          ${choiceRow({ label: '只用在线', desc: '无网时无法语音输入', selected: S.voiceMode === 'online', onclick: `S.voiceMode='online';render()` })}
+          ${choiceRow({ label: '只用离线', desc: '完全设备端本地识别，不联网、不产生费用', selected: S.voiceMode === 'offline', onclick: `S.voiceMode='offline';render()`, last: true })}
+        </div>
+
+        <div class="set-sec-h">引擎与词库</div>
+        <div class="set-card">
+          ${navRow({ label: '在线识别', desc: '火山引擎 · 豆包流式 2.0', value: '已配置', onclick: `pushPage('voiceOnline')` })}
+          ${infoRow({ label: '离线识别', desc: 'Apple 设备端语音识别', value: '<span class="pill-tag ok">已就绪</span>' })}
+          ${navRow({ label: '热词与专业词', desc: '优先带入自定义术语与当前会话词', value: `${S.hotwords.length} 个`, onclick: `pushPage('voiceHotwords')`, last: true })}
+        </div>
+
+        <div class="set-sec-h">松手后动作</div>
+        <div class="set-card">
+          ${choiceRow({ label: '放进输入框', desc: '可分段补充并确认后再发送', selected: S.voiceRelease === 'draft', onclick: `S.voiceRelease='draft';render()` })}
+          ${choiceRow({ label: '直接发出', desc: '对话里直接发送；终端里写入并回车', selected: S.voiceRelease === 'send', onclick: `S.voiceRelease='send';render()`, last: true })}
+        </div>
+      `;
+    }
+
+    function renderVoiceOnline() {
+      return `
+        <div class="set-sec-h">服务与密钥</div>
+        <div class="set-card">
+          ${infoRow({ label: '服务商', value: '火山引擎 · 豆包 2.0' })}
+          ${infoRow({ label: 'API Key', value: '••••••••••9f3a' })}
+          <button class="set-row no-icon last" onclick="showToast('✓ 连接成功 · 0.3 秒')">
+            <div class="set-text"><div class="set-label center">测试连接</div></div>
+          </button>
+        </div>
+        <div class="set-sec-h">识别增强</div>
+        <div class="set-card">
+          ${toggleRow({ label: '二遍识别', desc: '松手后整段复核一次，更准确', on: S.voiceTwoPass, onclick: `S.voiceTwoPass=!S.voiceTwoPass;render()` })}
+          ${toggleRow({ label: '自动加标点', on: S.voicePunct, onclick: `S.voicePunct=!S.voicePunct;render()`, last: true })}
+        </div>
+        <div class="set-sec-h">本月估算用量</div>
+        <div class="set-card">
+          ${infoRow({ label: '在线录音时长', value: '42 分钟 · 约 ¥0.70', last: true })}
+        </div>
+      `;
+    }
+
+    function renderVoiceHotwords() {
+      return `
+        <div class="set-sec-h">我的词（总是优先带上）</div>
+        <div class="set-card">
+          <div class="sub-block" style="display:flex;flex-wrap:wrap;gap:6px;">
+            ${S.hotwords.map(w => `<span class="pill-tag" style="padding:4px 9px;font-size:12px;color:var(--ink);">${w}</span>`).join('')}
+          </div>
+          <button class="set-row no-icon last" style="border-top:0.5px solid var(--line);" onclick="S.hotwords.push('Parquet');showToast('已添加热词 Parquet')">
+            <div class="set-text"><div class="set-label center">+ 添加专业词</div></div>
+          </button>
+        </div>
+      `;
+    }
+
+    // 6. 通知
+    function renderNotifications() {
+      return `
+        <div class="set-sec-h">消息与审批提醒</div>
+        <div class="set-card">
+          ${toggleRow({ label: '命令审批通知', desc: 'Agent 等待批准执行命令时立即推送', on: S.notifyApproval, onclick: `S.notifyApproval=!S.notifyApproval;render()` })}
+          ${toggleRow({ label: '任务完成通知', desc: '后台会话或 Bot 完成一轮工作时提醒', on: S.notifyDone, onclick: `S.notifyDone=!S.notifyDone;render()`, last: true })}
+        </div>
+
+        <div class="set-sec-h">灵动岛与锁屏</div>
+        <div class="set-card">
+          ${toggleRow({ label: '灵动岛实时活动', desc: '在锁屏与灵动岛实时展示运行中会话进度', on: S.liveActivity, onclick: `S.liveActivity=!S.liveActivity;render()`, last: true })}
+        </div>
+
+        <div class="set-sec-h">免打扰</div>
+        <div class="set-card">
+          ${toggleRow({ label: '夜间免打扰', desc: '23:00 – 08:00 仅保留高危审批提醒', on: S.quietHours, onclick: `S.quietHours=!S.quietHours;render()`, last: true })}
+        </div>
+      `;
+    }
+
+    // 7. AI 与 Agent (Consolidates Default Agent + AI Summary/Models + Agent Auto-Hibernation!)
+    function renderAiAgent() {
+      const agentNames = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', agy: 'Antigravity' };
+      return `
+        <div class="set-sec-h">模型与启动偏好</div>
+        <div class="set-card">
+          ${navRow({ icon: 'sliders', label: '默认 Agent 与启动偏好', desc: '默认引擎、思考强度、权限与 Worktree 模式', value: agentNames[S.defaultAgent], onclick: `pushPage('agentDefaults')` })}
+          ${navRow({ icon: 'spark', label: 'AI 摘要与插件模型', desc: '收件箱摘要、知识库默认模型与用量轮询', value: S.pluginProvider, onclick: `pushPage('aiModels')`, last: true })}
+        </div>
+
+        <div class="set-sec-h">Agent 自动休眠策略</div>
+        <div class="set-card">
+          ${toggleRow({
+            label: '闲置自动休眠',
+            desc: '会话长时间无操作时自动释放后台常驻资源',
+            on: S.hibernationEnabled, onclick: `S.hibernationEnabled=!S.hibernationEnabled;render()`, last: !S.hibernationEnabled
+          })}
+          ${S.hibernationEnabled ? `
+            <div class="set-row no-icon last">
+              <div class="set-text">
+                <div class="set-label">闲置休眠时长</div>
+                <div class="set-desc">超过此时长自动休眠</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <span style="font-size:13px;font-weight:600;color:var(--ink);">${S.hibernationMins} 分钟</span>
+                <div class="stepper">
+                  <button onclick="S.hibernationMins=Math.max(10,S.hibernationMins-10);render()">−</button>
+                  <span class="sep"></span>
+                  <button onclick="S.hibernationMins=Math.min(180,S.hibernationMins+10);render()">+</button>
+                </div>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+        <div class="set-sec-f">以上配置实时同步至已连接的主机，新建工作会话时立即生效。</div>
+      `;
+    }
+
+    function renderAgentDefaults() {
+      const agents = [
+        { id: 'claude', name: 'Claude', sub: 'Opus 4.7 / Sonnet 4.6' },
+        { id: 'codex', name: 'Codex', sub: 'GPT-5.4 / GPT-6.3' },
+        { id: 'gemini', name: 'Gemini', sub: 'Gemini 3 Pro' },
+        { id: 'agy', name: 'Antigravity', sub: 'Neon Max' }
+      ];
+      return `
+        <div class="set-sec-h">默认 Agent</div>
+        <div class="set-card">
+          ${agents.map((a, i) => `
+            <button class="set-row ${i === agents.length - 1 ? 'last' : ''}" onclick="S.defaultAgent='${a.id}';render()">
+              <div class="set-row-l">
+                <span class="set-glyph">${brandSVG(a.id, 18)}</span>
+                <div class="set-text">
+                  <div class="set-label">${a.name}</div>
+                  <div class="set-desc">${a.sub}</div>
+                </div>
+              </div>
+              ${S.defaultAgent === a.id ? chk : ''}
+            </button>
+          `).join('')}
+        </div>
+
+        <div class="set-sec-h">默认启动策略</div>
+        <div class="set-card">
+          ${toggleRow({ label: '默认以独立 Worktree 启动', desc: '新建工作时自动创建隔离分支目录', on: S.defaultWorktree, onclick: `S.defaultWorktree=!S.defaultWorktree;render()` })}
+          <div class="ios-seg-wrap" style="border-top:0.5px solid var(--line);">
+            <div style="font-size:13px;font-weight:500;margin-bottom:8px;">默认思考强度</div>
+            <div class="ios-seg" style="grid-template-columns:repeat(4,1fr);">
+              ${[
+                { id: 'auto', l: '自动' }, { id: 'medium', l: '中' }, { id: 'high', l: '高' }, { id: 'max', l: '极高' }
+              ].map(e => `<button class="ios-seg-btn ${S.effort === e.id ? 'on' : ''}" onclick="S.effort='${e.id}';render()">${e.l}</button>`).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderAiModels() {
+      return `
+        <div class="set-sec-h">收件箱 AI 摘要</div>
+        <div class="set-card">
+          ${toggleRow({ label: '自动生成会话摘要', desc: '自动总结待确认与已完成会话要点', on: S.summaryEnabled, onclick: `S.summaryEnabled=!S.summaryEnabled;render()`, last: true })}
+        </div>
+
+        <div class="set-sec-h">默认插件模型（由服务端托管）</div>
+        <div class="set-card disabled-card">
+          ${infoRow({ label: 'DeepSeek', value: '服务端配置' })}
+          ${infoRow({ label: 'OpenAI', value: '服务端配置' })}
+          ${infoRow({ label: '自定义 OpenAI 兼容接口', value: '服务端配置', last: true })}
+        </div>
+        <div class="set-sec-f">API 密钥与插件模型仅在服务端配置与调用，手机端当前置灰暂不可修改。</div>
+
+        <div class="set-sec-h">后台额度同步</div>
+        <div class="set-card">
+          ${toggleRow({ label: '定时轮询 Claude 用量', on: S.usagePolling, onclick: `S.usagePolling=!S.usagePolling;render()`, last: true })}
+        </div>
+      `;
+    }
+
+    // 8. 用量与账号（完整对齐 ELO 真实 SessionStatsView + UsageAndAccountsView！）
+    function renderUsage() {
+      const rangeData = {
+        today: { tok: '684K', cost: '$1.95', days: '1', cache: '84%' },
+        '7d':  { tok: '4.12M', cost: '$11.80', days: '6', cache: '82%' },
+        '30d': { tok: '14.8M', cost: '$42.60', days: '18', cache: '81%' },
+        '90d': { tok: '38.4M', cost: '$109.20', days: '52', cache: '79%' },
+        all:   { tok: '62.1M', cost: '$176.40', days: '89', cache: '78%' }
+      }[S.usageRange];
+      const selCell = HEATMAP_WEEKS.flat().find(c => c.id === S.selectedHeatCell);
+
+      const recentSessions = [
+        { brand: 'claude', dir: 'ELO/ios/Moshi', meta: '今天 23:10 · MacBook Pro · Opus 4.7', tok: '182K', cost: '$0.54' },
+        { brand: 'codex',  dir: 'database/src/parquet', meta: '今天 19:45 · test-169 · GPT-6.3', tok: '94K', cost: '$0.21' },
+        { brand: 'agy',    dir: 'ELO/docs/ios-ui', meta: '昨天 21:20 · MacBook Pro · Neon', tok: '61K', cost: '$0.12' }
+      ];
+
+      return `
+        <div class="set-card">
+          <div class="sub-block" style="display:flex;flex-direction:column;gap:12px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <span style="font-size:14px;font-weight:600;">使用情况分析</span>
+              <span style="font-size:11.5px;color:var(--sub);">同步自宿主</span>
+            </div>
+
+            <div class="filter-strip no-sb" style="margin:0;">
+              ${[
+                { id: 'today', l: '今天' }, { id: '7d', l: '7 天' }, { id: '30d', l: '30 天' }, { id: '90d', l: '90 天' }, { id: 'all', l: '全部' }
+              ].map(r => `<button class="filter-pill ${S.usageRange === r.id ? 'on' : ''}" style="height:26px;font-size:11.5px;" onclick="S.usageRange='${r.id}';render()">${r.l}</button>`).join('')}
+            </div>
+
+            <div class="kpi-grid">
+              <div class="kpi-tile"><div class="kpi-val">${rangeData.tok}</div><div class="kpi-lbl">Token 总数</div></div>
+              <div class="kpi-tile"><div class="kpi-val">${rangeData.cost}</div><div class="kpi-lbl">预计成本</div></div>
+              <div class="kpi-tile"><div class="kpi-val">${rangeData.days}</div><div class="kpi-lbl">活跃天数</div></div>
+              <div class="kpi-tile"><div class="kpi-val">${rangeData.cache}</div><div class="kpi-lbl">缓存读取占比</div></div>
+            </div>
+
+            <div class="hm-box">
+              <div style="display:flex;justify-content:space-between;align-items:baseline;">
+                <div>
+                  <div style="font-size:12px;font-weight:600;">每日强度</div>
+                  <div style="font-size:11px;color:${selCell ? 'var(--dot-ok)' : 'var(--sub)'};margin-top:1px;">
+                    ${selCell ? `${selCell.day} · ${selCell.tok}K Token` : '近 16 周每天使用的 Token（点击格子查看）'}
+                  </div>
+                </div>
+                <span style="font-size:10.5px;color:var(--sub);">最多 1.52M</span>
+              </div>
+              <div class="hm-grid">
+                ${HEATMAP_WEEKS.map(col => `
+                  <div class="hm-col">
+                    ${col.map(c => `<div class="hm-cell hm-l${c.level} ${S.selectedHeatCell === c.id ? 'sel' : ''}" onclick="S.selectedHeatCell=S.selectedHeatCell==='${c.id}'?null:'${c.id}';render()"></div>`).join('')}
+                  </div>
+                `).join('')}
+              </div>
+              <div style="display:flex;justify-content:flex-end;align-items:center;gap:4px;margin-top:7px;font-size:10px;color:var(--sub);">
+                <span>较少</span>
+                ${[0,1,2,3,4].map(l => `<span class="hm-l${l}" style="width:9px;height:9px;border-radius:2px;display:inline-block;"></span>`).join('')}
+                <span>更多</span>
+              </div>
+            </div>
+
+            <div>
+              <div style="font-size:12px;font-weight:600;">Token 构成</div>
+              <div class="mix-bar">
+                <div style="width:9%;background:#2563EB;"></div>
+                <div style="width:10%;background:#D97706;"></div>
+                <div style="width:71%;background:#16A34A;"></div>
+                <div style="width:10%;background:#8B5CF6;"></div>
+              </div>
+              <div class="mix-legend">
+                <span>● 新输入 9%</span><span>● 缓存写入 10%</span><span>● 缓存读取 71%</span><span>● 输出 10%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="set-sec-h" style="display:flex;align-items:center;gap:6px;">${brandSVG('claude', 13)} Claude Code 账号与额度</div>
+        <div class="set-card">
+          ${[
+            { id: 'main@work.dev', plan: 'Claude Max · 系统', w5: 38, r5: '今天 14:30', w7: 74, r7: '周一 00:00' },
+            { id: 'backup@dev.io', plan: 'Claude Pro', w5: 12, r5: '今天 16:00', w7: 21, r7: '周一 00:00' }
+          ].map((acc, idx, arr) => {
+            const cur = S.activeClaudeAccount === acc.id;
+            return `
+              <div class="sub-block" style="${idx < arr.length - 1 ? 'border-bottom:0.5px solid var(--line);' : ''}">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <div>
+                    <div style="font-size:14px;font-weight:600;">${acc.id}</div>
+                    <div class="set-desc">${acc.plan}</div>
+                  </div>
+                  ${cur
+                    ? `<span class="pill-tag ok">当前</span>`
+                    : `<button class="btn-pill soft" style="height:26px;padding:0 10px;font-size:11.5px;" onclick="S.activeClaudeAccount='${acc.id}';showToast('已切换 Claude 账号：${acc.id}')">切换</button>`
+                  }
+                </div>
+                <div style="margin-top:9px;display:flex;flex-direction:column;gap:8px;">
+                  <div>
+                    <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--sub);"><span>5 小时窗口</span><span style="font-family:var(--mono);color:var(--ink);">${acc.w5}%</span></div>
+                    <div class="q-bar"><div class="q-fill" style="width:${acc.w5}%;"></div></div>
+                    <div style="font-size:11px;color:var(--muted);margin-top:3px;">重置时间 ${acc.r5}</div>
+                  </div>
+                  <div>
+                    <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--sub);"><span>7 天窗口</span><span style="font-family:var(--mono);color:var(--ink);">${acc.w7}%</span></div>
+                    <div class="q-bar"><div class="q-fill ${acc.w7 >= 70 ? 'warn' : ''}" style="width:${acc.w7}%;"></div></div>
+                    <div style="font-size:11px;color:var(--muted);margin-top:3px;">重置时间 ${acc.r7}</div>
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+
+        <div class="set-sec-h" style="display:flex;align-items:center;gap:6px;">${brandSVG('codex', 13)} Codex 额度</div>
+        <div class="set-card">
+          <div class="sub-block" style="border-bottom:0.5px solid var(--line);">
+            <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--sub);"><span>Pro 周期额度</span><span style="font-family:var(--mono);color:var(--ink);">29%</span></div>
+            <div class="q-bar"><div class="q-fill" style="width:29%;"></div></div>
+            <div style="font-size:11px;color:var(--muted);margin-top:3px;">重置时间 明天 08:00</div>
+          </div>
+          <div class="set-row no-icon last">
+            <div class="set-text">
+              <div class="set-label">Reset Credit</div>
+              <div class="set-desc">剩余 ${S.codexResetCredits} 次</div>
+            </div>
+            <button class="btn-pill soft" style="height:28px;padding:0 11px;font-size:12px;" ${S.codexResetCredits <= 0 ? 'disabled' : ''}
+              onclick="if(S.codexResetCredits>0){S.codexResetCredits--;showToast('已消耗 1 次 Codex Reset Credit')}">使用 1 次</button>
+          </div>
+        </div>
+
+        <div class="set-sec-h" style="display:flex;align-items:center;gap:6px;">${brandSVG('gemini', 13)} Gemini 额度与账号</div>
+        <div class="set-card">
+          <div class="sub-block">
+            <div style="display:flex;justify-content:space-between;font-size:12.5px;color:var(--sub);"><span>日常配额</span><span style="font-family:var(--mono);color:var(--ink);">18%</span></div>
+            <div class="q-bar"><div class="q-fill" style="width:18%;"></div></div>
+          </div>
+        </div>
+
+        <div class="set-sec-h">自动故障转移</div>
+        <div class="set-card">
+          ${toggleRow({
+            label: '额度触顶自动切换备用账号',
+            desc: '当前账号触发额度上限时自动接续至健康备用账号',
+            on: S.autoFailover, onclick: `S.autoFailover=!S.autoFailover;render()`, last: true
+          })}
+        </div>
+
+        <div class="set-sec-h">最近会话用量 (${recentSessions.length})</div>
+        <div class="set-card">
+          ${recentSessions.map((r, i) => `
+            <div class="set-row no-icon ${i === recentSessions.length - 1 ? 'last' : ''}">
+              <div class="set-row-l">
+                <span class="set-glyph">${brandSVG(r.brand, 16)}</span>
+                <div class="set-text">
+                  <div class="set-label mono" style="font-size:12.5px;">${r.dir}</div>
+                  <div class="set-desc">${r.meta}</div>
+                </div>
+              </div>
+              <div style="text-align:right;font-family:var(--mono);flex-shrink:0;">
+                <div style="font-size:12px;font-weight:600;">${r.tok}</div>
+                <div style="font-size:11px;color:var(--sub);">${r.cost}</div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    // 9. Bot (Bot Control & Budget + Automations!)
+    function renderBot() {
+      return `
+        <div class="set-card">
+          <div class="sub-block" style="display:flex;flex-direction:column;gap:12px;">
+            <div style="display:flex;align-items:flex-start;justify-content:space-between;">
+              <div>
+                <div style="font-size:12px;color:var(--sub);font-weight:500;">当前活跃 Bot 执行</div>
+                <div style="margin-top:3px;display:flex;align-items:baseline;gap:6px;">
+                  <span style="font-size:28px;font-weight:700;font-variant-numeric:tabular-nums;">${S.botsPaused ? '0' : '2'}</span>
+                  <span style="font-size:13px;color:var(--sub);">个进行中任务</span>
+                </div>
+              </div>
+              <span class="pill-tag ${S.botsPaused ? 'bad' : 'ok'}">${S.botsPaused ? '已急停' : '运行中'}</span>
+            </div>
+            <button class="btn-pill ${S.botsPaused ? 'solid' : 'danger'} full" onclick="S.botsPaused=!S.botsPaused;showToast(S.botsPaused?'已急停全部 Bot 执行':'已恢复 Bot 自动调度')">
+              ${S.botsPaused ? '恢复全部 Bot 执行' : '急停全部 Bot'}
+            </button>
+          </div>
+        </div>
+
+        <div class="set-sec-h">运行保障</div>
+        <div class="set-card">
+          ${toggleRow({ label: 'Bot 运行时保持主机唤醒', desc: '防止主机休眠导致后台任务中断', on: S.keepAwake, onclick: `S.keepAwake=!S.keepAwake;render()` })}
+          ${toggleRow({ label: '异常重启后自动恢复', on: S.autoResume, onclick: `S.autoResume=!S.autoResume;render()`, last: true })}
+        </div>
+
+        <div class="set-sec-h">防烧预算上限</div>
+        <div class="set-card">
+          ${[
+            { k: 'maxRounds', l: '单次最大轮数', unit: '轮', step: 10, min: 10, max: 200 },
+            { k: 'maxMins', l: '单任务最长时长', unit: '分钟', step: 15, min: 15, max: 240 },
+            { k: 'maxConcurrent', l: '最大并发 Bot 数', unit: '个', step: 1, min: 1, max: 10 }
+          ].map((b, i, arr) => `
+            <div class="set-row no-icon ${i === arr.length - 1 ? 'last' : ''}">
+              <div class="set-label">${b.l}</div>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <span style="font-size:13px;font-weight:600;min-width:52px;text-align:right;">${S[b.k]} ${b.unit}</span>
+                <div class="stepper">
+                  <button onclick="S.${b.k}=Math.max(${b.min},S.${b.k}-${b.step});render()">−</button>
+                  <span class="sep"></span>
+                  <button onclick="S.${b.k}=Math.min(${b.max},S.${b.k}+${b.step});render()">+</button>
+                </div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="set-sec-h">调度与自动化</div>
+        <div class="set-card">
+          ${navRow({
+            icon: 'bolt', label: '定时自动化任务',
+            desc: '按日程自动触发巡检、日报与构建任务',
+            value: `${S.automations.filter(a => a.on).length} 个启用`,
+            onclick: `pushPage('automations')`, last: true
+          })}
+        </div>
+      `;
+    }
+
+    function renderAutomations() {
+      return `
+        <div class="set-sec-h">已配置的定时任务</div>
+        <div class="set-card">
+          ${S.automations.map((a, i) => toggleRow({
+            label: a.name, desc: a.cron, on: a.on,
+            onclick: `S.automations[${i}].on=!S.automations[${i}].on;render()`,
+            last: i === S.automations.length - 1
+          })).join('')}
+        </div>
+      `;
+    }
+
+    // 10. 知识库（完整对齐 ELO 真实 KnowledgeBaseView.swift，紧凑状态卡 + 分段切换 + 全部可点击查看详情！）
+    function renderKnowledge() {
+      const pending = S.kbEntries.filter(e => e.status === 'pending');
+      const approved = S.kbEntries.filter(e => e.status === 'approved');
+      const q = S.kbSearch.trim().toLowerCase();
+      const searchHits = approved.filter(e =>
+        !q || e.title.toLowerCase().includes(q) || e.summary.toLowerCase().includes(q) || e.tags.some(t => t.toLowerCase().includes(q))
+      );
+
+      return `
+        <div class="set-card">
+          <div class="sub-block" style="display:flex;flex-direction:column;gap:11px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <div style="display:flex;align-items:center;gap:7px;">
+                <span class="set-glyph" style="width:18px;height:18px;">${ICONS.book}</span>
+                <span style="font-size:14px;font-weight:600;">知识库服务</span>
+              </div>
+              <span class="pill-tag ok">运行中</span>
+            </div>
+            <div class="kb-stat-grid">
+              <button class="kb-stat-tile ${pending.length ? 'warn' : ''}" onclick="S.kbTab='pending';render()">
+                <div style="font-size:11px;color:${pending.length ? 'var(--dot-wait)' : 'var(--sub)'};">待审核</div>
+                <div style="font-size:15px;font-weight:700;margin-top:2px;">${pending.length} 条</div>
+              </button>
+              <button class="kb-stat-tile" onclick="S.kbTab='search';render()">
+                <div style="font-size:11px;color:var(--sub);">已入库</div>
+                <div style="font-size:15px;font-weight:700;margin-top:2px;">${approved.length + 45} 条</div>
+              </button>
+            </div>
+            <button class="btn-pill solid full" style="height:35px;font-size:13px;" onclick="pushPage('kbReport')">生成今日工作总结</button>
+          </div>
+        </div>
+
+        <div class="set-card">
+          <div class="ios-seg-wrap">
+            <div class="ios-seg" style="grid-template-columns:1fr 1fr;">
+              <button class="ios-seg-btn ${S.kbTab === 'pending' ? 'on' : ''}" onclick="S.kbTab='pending';render()">待审核 (${pending.length})</button>
+              <button class="ios-seg-btn ${S.kbTab === 'search' ? 'on' : ''}" onclick="S.kbTab='search';render()">检索知识库</button>
+            </div>
+          </div>
+        </div>
+
+        ${S.kbTab === 'pending' ? (
+          pending.length ? `
+            <div class="set-card">
+              ${pending.map((e, i) => `
+                <button class="set-row no-icon ${i === pending.length - 1 ? 'last' : ''}" onclick="S.kbSelectedId='${e.id}';pushPage('kbDetail')">
+                  <div class="set-text">
+                    <div style="display:flex;align-items:center;gap:6px;margin-bottom:3px;">
+                      <span class="pill-tag warn">${e.kind}</span>
+                      <span style="font-size:11px;color:var(--muted);">${e.updatedAt}</span>
+                    </div>
+                    <div class="set-label">${esc(e.title)}</div>
+                    <div class="set-desc" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(e.summary)}</div>
+                  </div>
+                  ${chev}
+                </button>
+              `).join('')}
+            </div>
+          ` : `<div class="set-card"><div class="sub-block" style="text-align:center;color:var(--sub);font-size:13px;">暂无待审核条目</div></div>`
+        ) : `
+          <div class="native-search-wrap" style="padding:0 0 10px;">
+            <div class="native-search-pill">
+              ${ICONS.search}
+              <input type="text" value="${esc(S.kbSearch)}" placeholder="搜索经验、Skill 或标签…" oninput="S.kbSearch=this.value;render()" />
+            </div>
+          </div>
+          <div class="set-card">
+            ${searchHits.length ? searchHits.map((e, i) => `
+              <button class="set-row no-icon ${i === searchHits.length - 1 ? 'last' : ''}" onclick="S.kbSelectedId='${e.id}';pushPage('kbDetail')">
+                <div class="set-text">
+                  <div style="display:flex;align-items:center;gap:6px;margin-bottom:3px;">
+                    <span class="pill-tag">${e.kind}</span>
+                    <span style="font-size:11px;color:var(--muted);">${e.updatedAt}</span>
+                  </div>
+                  <div class="set-label">${esc(e.title)}</div>
+                  <div class="set-desc" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(e.summary)}</div>
+                </div>
+                ${chev}
+              </button>
+            `).join('') : `<div class="sub-block" style="text-align:center;color:var(--sub);font-size:13px;">未匹配到知识条目</div>`}
+          </div>
+        `}
+      `;
+    }
+
+    function renderKbDetail() {
+      const e = S.kbEntries.find(x => x.id === S.kbSelectedId) || S.kbEntries[0];
+      if (!e) return '';
+      const isPending = e.status === 'pending';
+      return `
+        <div class="set-card">
+          <div class="sub-block" style="display:flex;flex-direction:column;gap:10px;">
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="pill-tag ${isPending ? 'warn' : 'ok'}">${e.kind} · ${isPending ? '待审核' : '已入库'}</span>
+              <span style="font-size:11.5px;color:var(--muted);">${e.updatedAt}</span>
+            </div>
+            <div style="font-size:16px;font-weight:700;line-height:1.35;">${esc(e.title)}</div>
+            <div style="display:flex;flex-wrap:wrap;gap:5px;">
+              ${e.tags.map(t => `<span class="cap-tag">#${t}</span>`).join('')}
+            </div>
+            <div style="height:0.5px;background:var(--line);"></div>
+            <div class="kb-md">${esc(e.body)}</div>
+            <div class="set-desc mono" style="margin-top:4px;">来源：${esc(e.source)}</div>
+          </div>
+        </div>
+        ${isPending ? `
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <button class="btn-pill soft full" onclick="S.kbEntries=S.kbEntries.filter(x=>x.id!=='${e.id}');popPage();showToast('已忽略该提案')">忽略</button>
+            <button class="btn-pill solid full" onclick="e=S.kbEntries.find(x=>x.id==='${e.id}');e.status='approved';popPage();showToast('已批准入库')">批准入库</button>
+          </div>
+        ` : ''}
+      `;
+    }
+
+    function renderKbReport() {
+      return `
+        <div class="set-card">
+          <div class="sub-block" style="display:flex;flex-direction:column;gap:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span style="font-size:15px;font-weight:700;">今日工作总结</span>
+              <span style="font-size:11.5px;color:var(--muted);">刚刚生成</span>
+            </div>
+            <div class="kb-md">1. 完成 ELO iOS 设置页二级菜单体系与多设备连接架构梳理。\n2. 完成 Relay Space 自动发现迁移与 MoshiCore 621 项测试回归。\n3. 待跟进：确认原型定稿后同步落入 SwiftUI 代码并重装模拟器验证。</div>
+          </div>
+        </div>
+        <button class="btn-pill soft full" onclick="showToast('已复制今日工作总结')">复制全文</button>
+      `;
+    }
+
+    // 11. SSH 服务器（去掉右上角 +、去掉排序、去掉 Cloud VM；列表底部直接 + 添加服务器！）
+    function renderSsh() {
+      return `
+        <div class="set-sec-h">远端 SSH / Mosh 服务器</div>
+        <div class="set-card">
+          ${S.sshHosts.map(h => `
+            <button class="set-row no-icon" onclick="S.selectedSshId='${h.id}';pushPage('sshDetail')">
+              <div class="set-row-l">
+                <span class="dot ${h.online ? 'ok' : 'off'}"></span>
+                <div class="set-text">
+                  <div class="set-label">${esc(h.name)}</div>
+                  <div class="set-desc mono">${h.online ? '在线' : '离线'} · ${h.transport} · ${esc(h.addr)}</div>
+                </div>
+              </div>
+              ${chev}
+            </button>
+          `).join('')}
+          <button class="set-row last" onclick="pushPage('sshAdd')">
+            <div class="set-row-l">
+              <span class="set-glyph">${ICONS.plus}</span>
+              <div class="set-text"><div class="set-label">添加服务器</div></div>
+            </div>
+            ${chev}
+          </button>
+        </div>
+      `;
+    }
+
+    function renderSshAdd() {
+      return renderRealHostForm('ssh', '添加服务器');
+    }
+
+    function renderSshDetail() {
+      const h = S.sshHosts.find(x => x.id === S.selectedSshId) || S.sshHosts[0];
+      if (!h) return '';
+      return `
+        <div class="set-card">
+          ${infoRow({ label: '主机名称', value: esc(h.name) })}
+          ${infoRow({ label: '状态', value: h.online ? '<span class="pill-tag ok">在线</span>' : '<span class="pill-tag">离线</span>' })}
+          ${infoRow({ label: '地址', value: `<span class="mono">${esc(h.addr)}</span>` })}
+          ${infoRow({ label: 'SSH 用户', value: esc(h.user) })}
+          ${infoRow({ label: '端口', value: esc(h.port) })}
+          ${infoRow({ label: '传输方式', value: h.transport, last: true })}
+        </div>
+        <div class="set-card">
+          <button class="set-row no-icon last" onclick="S.sshHosts=S.sshHosts.filter(x=>x.id!=='${h.id}');popPage();showToast('已删除服务器 ${esc(h.name)}')">
+            <div class="set-text"><div class="set-label danger center">删除服务器</div></div>
+          </button>
+        </div>
+      `;
+    }
+
+    // 11.5 独立二级页：云端（从 SSH 服务器拆出，独立置于设置「服务器与代码」下！）
+    function renderCloud() {
+      return `
+        <div class="set-sec-h">云端编码环境</div>
+        <div class="set-card">
+          ${S.cloudProviders.map((cp, i) => `
+            <div class="set-row ${i === S.cloudProviders.length - 1 ? 'last' : ''}">
+              <div class="set-row-l">
+                <span class="set-glyph">${brandSVG(cp.brand, 18)}</span>
+                <div class="set-text">
+                  <div class="set-label">${cp.name}</div>
+                  <div class="set-desc">${cp.connected ? cp.status : '未接入'}</div>
+                </div>
+              </div>
+              <button class="btn-pill ${cp.connected ? 'soft' : 'solid'}" style="height:28px;padding:0 11px;font-size:12px;"
+                onclick="S.cloudProviders[${i}].connected=!S.cloudProviders[${i}].connected;showToast(S.cloudProviders[${i}].connected?'已接入 ${cp.name}':'已断开 ${cp.name}')">
+                ${cp.connected ? '已接入' : '接入'}
+              </button>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="set-sec-h">Cloud VM 远程沙箱</div>
+        <div class="set-card">
+          ${S.vms.map((v, i) => `
+            <div class="set-row no-icon ${i === S.vms.length - 1 ? 'last' : ''}">
+              <div class="set-row-l">
+                <span class="dot ${v.running ? 'ok' : 'off'}"></span>
+                <div class="set-text">
+                  <div class="set-label">${v.name}</div>
+                  <div class="set-desc">${v.spec}</div>
+                </div>
+              </div>
+              <button class="btn-pill ${v.running ? 'soft' : 'solid'}" style="height:28px;font-size:12px;"
+                onclick="S.vms[${i}].running=!S.vms[${i}].running;showToast(S.vms[${i}].running?'正在启动 ${v.name}':'已停止 ${v.name}')">
+                ${v.running ? '停止' : '启动'}
+              </button>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    // 12. Git 与 Worktree (Consolidates Git Defaults + Worktree Cleanup!)
+    function renderGit() {
+      return `
+        <div class="set-sec-h">Git 默认偏好</div>
+        <div class="set-card">
+          ${toggleRow({ label: '默认创建草稿 PR (Draft)', desc: '创建 PR 时默认勾选草稿状态，避免误发评审', on: S.draftPr, onclick: `S.draftPr=!S.draftPr;render()` })}
+          ${toggleRow({ label: 'Git AI 快捷起草', desc: '提交信息与 PR 描述默认启用 AI 辅助生成', on: S.gitAiQuick, onclick: `S.gitAiQuick=!S.gitAiQuick;render()` })}
+          <div class="ios-seg-wrap" style="border-top:0.5px solid var(--line);">
+            <div style="font-size:13px;font-weight:500;margin-bottom:8px;">默认起草 Agent</div>
+            <div class="ios-seg" style="grid-template-columns:repeat(3,1fr);">
+              ${['Claude', 'Codex', 'Gemini'].map(a => `<button class="ios-seg-btn ${S.gitAiAgent === a ? 'on' : ''}" onclick="S.gitAiAgent='${a}';render()">${a}</button>`).join('')}
+            </div>
+          </div>
+        </div>
+
+        <div class="set-sec-h">工作区清理</div>
+        <div class="set-card">
+          ${navRow({
+            icon: 'folder', label: '孤立 Worktree 扫描与清理',
+            desc: '扫描已合并或无关联会话的 Git Worktree 目录',
+            value: `${S.worktrees.length} 个可清理`,
+            onclick: `pushPage('worktreeCleanup')`, last: true
+          })}
+        </div>
+      `;
+    }
+
+    function renderWorktreeCleanup() {
+      const list = S.worktrees.filter(w => S.wtFilter === 'all' || w.status === S.wtFilter);
+      const selCount = S.worktrees.filter(w => w.sel).length;
+      return `
+        <div class="set-card">
+          <div class="ios-seg-wrap">
+            <div class="ios-seg" style="grid-template-columns:repeat(3,1fr);">
+              ${[{ id: 'all', l: '全部' }, { id: 'safe', l: '可安全清理' }, { id: 'orphan', l: '孤立' }].map(f =>
+                `<button class="ios-seg-btn ${S.wtFilter === f.id ? 'on' : ''}" onclick="S.wtFilter='${f.id}';render()">${f.l}</button>`
+              ).join('')}
+            </div>
+          </div>
+        </div>
+        <div class="set-card">
+          ${list.length ? list.map((w, i) => `
+            <button class="set-row no-icon ${i === list.length - 1 ? 'last' : ''}" onclick="w=S.worktrees.find(x=>x.id==='${w.id}');w.sel=!w.sel;render()">
+              <div class="set-row-l">
+                <div class="set-text">
+                  <div class="set-label mono">${w.name}</div>
+                  <div class="set-desc">${w.repo} · ${w.status === 'orphan' ? '孤立目录' : '分支已合并'}</div>
+                </div>
+              </div>
+              ${w.sel ? chk : ''}
+            </button>
+          `).join('') : `<div class="sub-block" style="text-align:center;color:var(--sub);font-size:13px;">已清理干净</div>`}
+        </div>
+        ${selCount ? `<button class="btn-pill danger full" onclick="S.worktrees=S.worktrees.filter(w=>!w.sel);showToast('已清理 ${selCount} 个 Worktree')">清理已选 (${selCount})</button>` : ''}
+      `;
+    }
+
+    // 13. MCP 与插件 (Consolidates MCP Servers + Plugin Workers!)
+    function renderMcp() {
+      return `
+        <div class="set-sec-h">工具与扩展</div>
+        <div class="set-card">
+          ${navRow({
+            icon: 'mcp', label: 'MCP 服务',
+            desc: '查看并管理主机与项目中配置的 MCP Server',
+            value: `${S.mcps.filter(m => m.on).length}/${S.mcps.length} 启用`,
+            onclick: `pushPage('mcpServers')`
+          })}
+          ${navRow({
+            icon: 'box', label: '插件与后台守护',
+            desc: '启停内置插件并重启异常后台 Worker 进程',
+            value: `${S.plugins.filter(p => p.on).length} 运行中`,
+            onclick: `pushPage('pluginWorkers')`, last: true
+          })}
+        </div>
+      `;
+    }
+
+    function renderMcpServers() {
+      return `
+        <div class="set-sec-h">已检测到的 MCP Server</div>
+        <div class="set-card">
+          ${S.mcps.map((m, i) => toggleRow({
+            label: `${m.name} <span class="pill-tag" style="margin-left:4px;">${m.transport}</span>`,
+            desc: m.scope, on: m.on,
+            onclick: `S.mcps[${i}].on=!S.mcps[${i}].on;render()`,
+            last: i === S.mcps.length - 1
+          })).join('')}
+        </div>
+      `;
+    }
+
+    function renderPluginWorkers() {
+      return `
+        <div class="set-sec-h">后台守护插件</div>
+        <div class="set-card">
+          ${S.plugins.map((p, i) => `
+            <div class="set-row no-icon ${i === S.plugins.length - 1 ? 'last' : ''}">
+              <div class="set-row-l">
+                <span class="dot ${p.on ? 'ok' : 'off'}"></span>
+                <div class="set-text">
+                  <div class="set-label">${p.name}</div>
+                  <div class="set-desc">${p.on ? p.status : '已停用'}</div>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                ${p.on ? `<button class="btn-pill soft" style="height:26px;padding:0 9px;font-size:11.5px;" onclick="showToast('已重启 ${p.name}')">重启</button>` : ''}
+                <button onclick="S.plugins[${i}].on=!S.plugins[${i}].on;render()">${sw(p.on)}</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    // 14. 隐私与省流
+    function renderPrivacy() {
+      return `
+        <div class="set-sec-h">生物识别与安全</div>
+        <div class="set-card">
+          ${toggleRow({ label: '开启 Face ID 应用锁', desc: '打开或切回 ELO 时需要验证身份', on: S.appLock, onclick: `S.appLock=!S.appLock;render()` })}
+          ${toggleRow({ label: '高危命令审批前验证', desc: '批准破坏性终端命令时要求 Face ID 确认', on: S.approvalAuth, onclick: `S.approvalAuth=!S.approvalAuth;render()`, last: true })}
+        </div>
+
+        <div class="set-sec-h">网络流量</div>
+        <div class="set-card">
+          ${toggleRow({
+            label: '蜂窝网络省流模式',
+            desc: '使用移动网络时降低终端帧率并暂停自动拉取大文件预览',
+            on: S.dataSaver, onclick: `S.dataSaver=!S.dataSaver;render()`, last: true
+          })}
+        </div>
+      `;
+    }
+
+    // 15. 关于 (Absorbed Storage & Cache like T3 Code!)
+    function renderAbout() {
+      return `
+        <div class="set-sec-h">本机与应用</div>
+        <div class="set-card">
+          ${navRow({
+            icon: 'drive', label: '本机存储与缓存',
+            desc: '查看快照缓存占用并执行异常恢复清理',
+            value: S.cacheCleared ? '1.2 MB' : '18.4 MB',
+            onclick: `pushPage('storage')`
+          })}
+          ${navRow({ label: '开源许可', value: 'Ghostty · MIT', onclick: `showToast('打开 Ghostty MIT 开源许可')` })}
+          ${infoRow({ label: '版本号', value: '0.25.0 (412)', last: true })}
+        </div>
+      `;
+    }
+
+    function renderStorage() {
+      return `
+        <div class="set-sec-h">本机缓存明细</div>
+        <div class="set-card">
+          ${infoRow({ label: '会话快照缓存', value: S.cacheCleared ? '0.4 MB' : '11.2 MB' })}
+          ${infoRow({ label: '终端渲染与历史缓存', value: S.cacheCleared ? '0.8 MB' : '7.2 MB' })}
+          ${infoRow({ label: '存储状态', value: '<span class="pill-tag ok">正常</span>', last: true })}
+        </div>
+        <div class="set-card">
+          <button class="set-row no-icon last" onclick="S.cacheCleared=true;showToast('已清理本机缓存（不影响已配对凭证）')">
+            <div class="set-text"><div class="set-label danger center">清理本机缓存</div></div>
+          </button>
+        </div>
+      `;
+    }
+
+    // ---------------- Phone Chrome Builder (+ Native Unpair Picker Sheet & Alert Dialog) ----------------
+    function renderOverlays(isMini) {
+      if (isMini) return '';
+      let html = '';
+      if (S.unpairSheetOpen) {
+        html += `
+          <div class="sheet-mask" onclick="S.unpairSheetOpen=false;render()">
+            <div class="ios-sheet" onclick="event.stopPropagation()">
+              <div class="grabber"></div>
+              <div class="sheet-head">
+                <span class="sheet-title">选择要解除连接的设备</span>
+                <button class="nav-action-btn" style="color:var(--sub);" onclick="S.unpairSheetOpen=false;render()">取消</button>
+              </div>
+              <div class="set-card" style="margin-bottom:0;overflow-y:auto;">
+                ${S.nodes.map((n, i) => `
+                  <button class="set-row ${i === S.nodes.length - 1 ? 'last' : ''}" onclick="confirmUnpair('${n.id}')">
+                    <div class="set-row-l">
+                      <span class="set-glyph">${ICONS[n.kind]}</span>
+                      <div class="set-text">
+                        <div style="display:flex;align-items:center;gap:6px;">
+                          <span class="set-label">${esc(n.name)}</span>
+                          ${n.id === S.activeNodeId ? `<span class="pill-tag ok">当前</span>` : ''}
+                        </div>
+                        <div class="set-desc">${n.online ? `${n.route} · ${n.latencyMs} ms` : '离线'}</div>
+                      </div>
+                    </div>
+                    <span style="font-size:13px;font-weight:600;color:var(--dot-bad);">解除</span>
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+          </div>
+        `;
+      }
+      if (S.confirmUnpairNodeId) {
+        const target = S.nodes.find(n => n.id === S.confirmUnpairNodeId);
+        if (target) {
+          html += `
+            <div class="alert-mask" onclick="S.confirmUnpairNodeId=null;render()">
+              <div class="ios-alert" onclick="event.stopPropagation()">
+                <div class="ios-alert-body">
+                  <div class="ios-alert-title">解除与「${esc(target.name)}」的连接？</div>
+                  <div class="ios-alert-msg">仅移除这台 iPhone 上保存的配对授权，不会影响 ${esc(target.name)} 上正在运行的主机、任务和会话。</div>
+                </div>
+                <div class="ios-alert-actions">
+                  <button class="ios-alert-btn" onclick="S.confirmUnpairNodeId=null;render()">取消</button>
+                  <button class="ios-alert-btn danger" onclick="executeUnpair()">确认解除</button>
+                </div>
+              </div>
+            </div>
+          `;
+        }
+      }
+      return html;
+    }
+
+    function renderPhoneInner(pageId, isMini = false) {
+      const meta = PAGE_META[pageId] || { title: '设置', parent: null };
+      const prevId = !isMini && navStack.length > 1 ? navStack[navStack.length - 2] : meta.parent;
+      const parentTitle = prevId ? (PAGE_META[prevId]?.title || '返回') : '返回';
+      const rightAction = pageId === 'diagnostics'
+        ? `<button class="nav-action-btn" onclick="probeAllDevices()">${S.probingAll ? '测速中…' : '全部重测'}</button>`
+        : pageId === 'nodeDiag'
+        ? `<button class="nav-action-btn" onclick="probeSingleDevice('${S.selectedDiagNodeId}')">${S.probingSingle ? '测速中…' : '重测'}</button>`
+        : '';
+
+      return `
+        <div class="phone">
+          <div class="sb">
+            <span>9:41</span>
+            <div class="island"></div>
+            <div class="sb-r"><span>5G</span><span>100%</span></div>
+          </div>
+          <div class="top-nav">
+            <div class="nav-left">
+              <button class="back-label-btn" onclick="popPage()">
+                ${ICONS.back}<span>${parentTitle}</span>
+              </button>
+            </div>
+            <div class="nav-title-main">${meta.title}</div>
+            <div class="nav-right">${rightAction}</div>
+          </div>
+          <div class="settings-shell">
+            <div class="settings-scroll no-sb">
+              ${renderPageContent(pageId, isMini)}
+            </div>
+          </div>
+          <div class="hi-wrap"><div class="hi"></div></div>
+          ${renderOverlays(isMini)}
+          ${(!isMini && toastMsg) ? `<div class="toast">${esc(toastMsg)}</div>` : ''}
+        </div>
+      `;
+    }
+
+    // ---------------- Stage Renderers ----------------
+    function renderLive() {
+      const activeId = curPage();
+      const crumbs = navStack.map(id => PAGE_META[id]?.title || id);
+
+      return `
+        <div class="stage-live">
+          <div class="bezel">
+            ${renderPhoneInner(activeId, false)}
+          </div>
+
+          <div class="guide-panel">
+            <div class="guide-card">
+              <div class="guide-kicker">当前页面路径</div>
+              <div class="guide-h">${PAGE_META[activeId]?.title || '设置'}</div>
+              <div class="crumb-bar">
+                ${crumbs.map((c, idx) => `${idx > 0 ? '<span>›</span>' : ''}<button class="crumb-chip" onclick="navStack=navStack.slice(0,${idx+1});render()">${c}</button>`).join('')}
+              </div>
+              <div class="guide-sub">点击左侧手机任意行体验真实跳转，或直接点下方目录快速检查任意二级/三级页面。</div>
+            </div>
+
+            <div class="guide-card">
+              <div class="guide-kicker">全部页面直达目录</div>
+              <div class="jump-group-title">一级主页</div>
+              <div class="jump-grid">
+                <button class="jump-btn ${activeId === 'root' ? 'on' : ''}" onclick="jumpTo('root')">
+                  <span class="jump-ico">${ICONS.gear}</span>
+                  <div style="min-width:0;"><div class="jump-t">设置（一级主页）</div><div class="jump-s">纯导航 · 零右侧字</div></div>
+                </button>
+              </div>
+
+              ${ROOT_SECTIONS.map(sec => `
+                <div class="jump-group-title">${sec.title || '顶部连接中心'}</div>
+                <div class="jump-grid">
+                  ${sec.items.map(it => {
+                    const isChild = PAGE_META[activeId]?.parent === it.id;
+                    return `
+                      <button class="jump-btn ${activeId === it.id || isChild ? 'on' : ''}" onclick="jumpTo('${it.id}')">
+                        <span class="jump-ico">${ICONS[it.icon]}</span>
+                        <div style="min-width:0;">
+                          <div class="jump-t">${it.label}</div>
+                          <div class="jump-s">${it.sub}</div>
+                        </div>
+                      </button>
+                    `;
+                  }).join('')}
+                </div>
+              `).join('')}
+            </div>
+
+            <div class="guide-card">
+              <div class="guide-kicker">本次重构核心收敛清单</div>
+              <div class="spec-list">
+                <div><strong>1. 一级彻底极简化：</strong>从 24 行混排精简为 15 个纯二级入口，右侧全部只留 <code>›</code>，无开关、无下拉菜单、无副标题噪音。</div>
+                <div><strong>2. 去 Mac 化与诊断归位：</strong>顶部改为 <code>连接与设备</code>，支持 Mac / Linux 中继节点切换，原 <code>连接诊断</code> 收入其内部。</div>
+                <div><strong>3. 零内外重复：</strong><code>通用</code>（语言/触感/链接）、<code>外观</code>（主题/终端深色/风格/字体字号）、<code>会话与终端</code>（默认模式/预测回显/快捷键）职责彻底切清。</div>
+                <div><strong>4. 杂烩页拆解与删繁：</strong>原 <code>故障转移与休眠</code> 拆解归位至 <code>用量与账号</code> / <code>AI 与 Agent</code> / <code>SSH 服务器</code>；<code>存储</code> 收进 <code>关于</code>；移除低频的 <code>CLI 更新与环境体检</code>。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderPano() {
+      const groups = [
+        {
+          title: '一、一级主页 & 连接中心（极简多节点架构）',
+          sub: '点击任意手机卡片直接进入真机交互',
+          pages: [
+            { id: 'root', sub: '纯导航 · 零右侧冗余' },
+            { id: 'connections', sub: '紧凑设备列表 · 1 行中继空间 · 选择解除' },
+            { id: 'nodeDetail', sub: '单机独立连接路径下拉 · 状态 · 单独解除' },
+            { id: 'diagnostics', sub: '全部主机测速列表（ms / Timeout）' },
+            { id: 'nodeDiag', sub: '单机详细链路探测（只看当前设备）' }
+          ]
+        },
+        {
+          title: '二、应用偏好（全部为本机二级页）',
+          sub: '参考 T3 Code / Orca，零交叉重复',
+          pages: [
+            { id: 'general', sub: '语言 · 触感 · 链接打开方式' },
+            { id: 'appearance', sub: '主题 · 终端深色 · 风格 · 字体字号' },
+            { id: 'terminal', sub: '默认模式 · 预测回显 · 快捷键' },
+            { id: 'voice', sub: '在线/离线识别 · 热词 · 松手动作' },
+            { id: 'notifications', sub: '审批提醒 · 灵动岛 · 免打扰' }
+          ]
+        },
+        {
+          title: '三、AI 与 Bot（同步主机）',
+          sub: '合并分散的 Agent / 故障转移 / 自动化',
+          pages: [
+            { id: 'aiAgent', sub: '默认 Agent · 摘要模型 · 自动休眠' },
+            { id: 'usage', sub: '实时额度 · 多账号 · 触顶自动切换' },
+            { id: 'bot', sub: '急停 · 唤醒锁 · 防烧预算 · 自动化' },
+            { id: 'knowledge', sub: '经验审核 · 知识沉淀 · 日报' }
+          ]
+        },
+        {
+          title: '四、服务器与代码 & 系统',
+          sub: 'SSH 服务器 · 独立云端页 · Git / Worktree · MCP / 插件 · 隐私 · 关于',
+          pages: [
+            { id: 'ssh', sub: '远端 SSH/Mosh 主机 · 底部 + 添加' },
+            { id: 'cloud', sub: '独立云端页（Codex Cloud / Cloud VM）' },
+            { id: 'git', sub: 'Git 默认偏好 · Worktree 清理' },
+            { id: 'mcp', sub: 'MCP 服务 · 插件与后台守护' },
+            { id: 'privacy', sub: 'Face ID 应用锁 · 蜂窝省流' },
+            { id: 'about', sub: '本机存储缓存 · 开源许可 · 版本号' }
+          ]
+        }
+      ];
+
+      return `
+        <div class="gallery-wrap">
+          ${groups.map(g => `
+            <section>
+              <div class="gallery-sec-head">
+                <div class="gallery-sec-title">${g.title}</div>
+                <div class="gallery-sec-sub">${g.sub}</div>
+              </div>
+              <div class="pano-grid" style="margin-top:16px;">
+                ${g.pages.map(p => `
+                  <div class="pano-item">
+                    <div class="pano-head">
+                      <span class="pano-title">${PAGE_META[p.id].title}</span>
+                      <span class="pano-sub">${p.sub}</span>
+                    </div>
+                    <div class="bezel-mini" onclick="jumpTo('${p.id}')">
+                      <div class="phone-mini">
+                        <div class="mini-scale">
+                          ${renderPhoneInner(p.id, true)}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            </section>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    function render() {
+      const mount = document.getElementById('appMount');
+      mount.innerHTML = viewMode === 'live' ? renderLive() : renderPano();
+    }
+
+    render();
+  </script>
+</body>
+</html>

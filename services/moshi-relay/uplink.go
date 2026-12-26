@@ -419,7 +419,7 @@ func (u *uplink) clientAPI(w http.ResponseWriter, r *http.Request, token string)
 			result = map[string]any{"join_token": key, "expires_at": expiry, "space_id": s.space}
 			return err
 		case r.Method == "GET" && path == "hosts":
-			hosts, err := listHosts(ctx, s.db, 0, true)
+			hosts, err := listHosts(ctx, s.db, 0, true, true)
 			if err != nil {
 				return err
 			}

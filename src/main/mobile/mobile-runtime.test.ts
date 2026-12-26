@@ -14,6 +14,7 @@ const fake = vi.hoisted(() => ({
   instances: [] as Array<{ options: MobileServerOptions; start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; revokeAll: ReturnType<typeof vi.fn> }>,
   start: vi.fn<() => Promise<void>>(),
   dialRelay: vi.fn(),
+  wakeRelay: vi.fn(),
   probeRelay: vi.fn(),
   trusted: undefined as undefined | { publicHost: string; certificate: string; privateKey: string },
   copy: vi.fn(), dialog: vi.fn(),
@@ -62,7 +63,7 @@ vi.mock("./relay/relay-transport", async (original) => ({
     constructor(config: unknown) { fake.dialRelay(config); }
     start() {}
     stop() {}
-    wake() {}
+    wake() { fake.wakeRelay(); }
     disconnectAll() {}
   },
 }));
@@ -488,5 +489,30 @@ describe("mobile menu and lifecycle with temporary certificates", () => {
     await vi.waitFor(() => expect(fake.instances[0]?.start).toHaveBeenCalledOnce(), { timeout: 10_000 });
     fake.dialog.mockResolvedValue({ response: 1 }); const revoking = click("Revoke All Phones…");
     release(); await Promise.all([opening, revoking]); expect(fake.instances[0]!.revokeAll).toHaveBeenCalledOnce();
+  });
+  it("wakes relay and rebinds direct listeners immediately on network changes", async () => {
+    const secrets = memoryMobileSecrets();
+    runtime = makeRuntime({ secrets });
+    await runtime.initialize();
+    await runtime.saveRelayConfig({
+      enabled: true,
+      url: "wss://relay.example.test/ws",
+      serverId: "mac-1",
+      serverSecret: "relay-secret-123",
+    });
+    expect(fake.instances).toHaveLength(1);
+    fake.wakeRelay.mockClear();
+
+    // Same interface addresses: still wakes relay immediately without restarting the server.
+    runtime.onNetworkChanged();
+    expect(fake.wakeRelay).toHaveBeenCalledTimes(1);
+    expect(fake.instances).toHaveLength(1);
+
+    // Tailscale VPN disconnects while relay remains enabled: wakes relay and restarts to drop stale direct endpoint.
+    fake.address = undefined;
+    runtime.onNetworkChanged();
+    await vi.waitFor(() => expect(fake.instances).toHaveLength(2));
+    expect(fake.instances[0]!.stop).toHaveBeenCalledOnce();
+    expect(fake.instances[1]!.options.address).toBeUndefined();
   });
 });

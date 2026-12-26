@@ -427,3 +427,71 @@ func TestV2UnavailableLeavesV1Online(t *testing.T) {
 		}
 	}
 }
+
+func TestV2DiscoveryExposesHostCapabilities(t *testing.T) {
+	f := newV2Fixture(t, nil)
+	j := f.api("POST", "join-tokens", f.token, nil, 200)
+	joinToken := j["join_token"].(string)
+	applied := true
+	meta := map[string]any{
+		"ssh_user":            "dev",
+		"ssh_loopback_port":   22,
+		"ssh_host_keys":       []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"},
+		"auto_ssh_key_applied": applied,
+		"attest_token_hash":   hashToken(joinToken),
+		"attest_mac":          digest("mac-proof"),
+		"arch":                "x86_64",
+		"hostname":            "linux-core",
+		"capabilities":        []string{"ssh", "core"},
+	}
+	reg := f.api("POST", "hosts/register", "", map[string]any{
+		"join_token":    joinToken,
+		"name":          "linux-core",
+		"noise_pub_key": digest("core-host"),
+		"secret_hash":   digest("core-secret"),
+		"meta":          meta,
+	}, 200)
+	coreHostID := reg["host_id"].(string)
+
+	// GET /api/v2/hosts exposes capabilities without leaking attestation secrets.
+	listed := f.api("GET", "hosts", f.token, nil, 200)
+	raw, _ := json.Marshal(listed)
+	if strings.Contains(string(raw), "attest_mac") || strings.Contains(string(raw), "hash") {
+		t.Fatalf("unexpected attestation metadata leaked: %s", raw)
+	}
+	var parsed struct {
+		Hosts []hostInfo `json:"hosts"`
+	}
+	check(t, json.Unmarshal(raw, &parsed))
+	var found *hostInfo
+	for i := range parsed.Hosts {
+		if parsed.Hosts[i].ID == coreHostID {
+			found = &parsed.Hosts[i]
+			break
+		}
+	}
+	if found == nil || len(found.Capabilities) != 2 || found.Capabilities[0] != "ssh" || found.Capabilities[1] != "core" {
+		t.Fatalf("expected [ssh core] capabilities in GET /hosts, got %+v", found)
+	}
+
+	// /ws/v2/client/events pushes capabilities in both hosts_snapshot and host_online.
+	events := f.ws("/ws/v2/client/events", f.token, 101)
+	snap := eventV2(t, events, "hosts_snapshot")
+	var snapHost *hostInfo
+	for i := range snap.Hosts {
+		if snap.Hosts[i].ID == coreHostID {
+			snapHost = &snap.Hosts[i]
+			break
+		}
+	}
+	if snapHost == nil || len(snapHost.Capabilities) != 2 || snapHost.Capabilities[1] != "core" {
+		t.Fatalf("expected capabilities in hosts_snapshot, got %+v", snapHost)
+	}
+
+	control := f.ws("/ws/v2/host/control?hostId="+coreHostID+"&bootInstanceId=boot-core", "core-secret", 101)
+	readEvent(t, control, "hello_ack")
+	online := eventV2(t, events, "host_online")
+	if online.Host.ID != coreHostID || !online.Host.Online || len(online.Host.Capabilities) != 2 || online.Host.Capabilities[1] != "core" {
+		t.Fatalf("expected capabilities in host_online, got %+v", online.Host)
+	}
+}

@@ -438,6 +438,8 @@ final class PinnedHTTPRequest: @unchecked Sendable {
     private var cancelled = false
     private var decoder = HTTPResponseDecoder()
     private var timer: DispatchWorkItem?
+    private var totalTimeout: TimeInterval = 30
+    private static let directConnectTimeout: TimeInterval = 3.0
     private var trustRejected = false
     private var requestSent = false
     private var waitingError: NWError?
@@ -551,10 +553,20 @@ final class PinnedHTTPRequest: @unchecked Sendable {
         guard !cancelled else { fail(CancellationError()); return }
         guard routePool?.track(self) ?? true else { fail(NWError.posix(.ECONNRESET)); return }
         self.message = message
-        armTimeout(timeout)
-        if let pooled = pool?.take(poolKey) { sendReused(pooled) } else { startFresh() }
+        self.totalTimeout = timeout
+        if let pooled = pool?.take(poolKey) {
+            armTimeout(timeout)
+            sendReused(pooled)
+        } else {
+            // Direct candidates with Relay behind them fail fast on dead VPN routes
+            // instead of hanging for the full request timeout before demoting.
+            let initialTimeout = routePool != nil ? min(timeout, Self.directConnectTimeout) : timeout
+            armTimeout(initialTimeout)
+            startFresh()
+        }
     }
     private func armTimeout(_ timeout: TimeInterval) {
+        self.timer?.cancel()
         let timer = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let error: any Error = self.waitingError.map { self.connectionError($0) } ?? URLError(.timedOut)
@@ -620,6 +632,7 @@ final class PinnedHTTPRequest: @unchecked Sendable {
                 guard !self.requestSent else { return }
                 self.requestSent = true
                 self.waitingError = nil
+                if self.routePool != nil { self.armTimeout(self.totalTimeout) }
                 connection.send(self.message) { [weak self, weak connection] error in
                     guard let self, let connection, self.connection === connection else { return }
                     if let error { self.fail(connection.terminalError ?? error) }
@@ -629,6 +642,12 @@ final class PinnedHTTPRequest: @unchecked Sendable {
                     }
                 }
             case .waiting(let error):
+                // Direct DualPath candidates with Relay fallback should immediately
+                // demote on unreachable VPN/LAN paths rather than waiting out the timer.
+                if self.routePool != nil, !self.requestSent, Self.isImmediateRouteFailure(error) {
+                    self.fail(self.connectionError(error))
+                    return
+                }
                 // The first network-permission alert can temporarily
                 // deny the path. Keep NWConnection alive so approval or
                 // VPN recovery can resume this same, unsent request.
@@ -643,6 +662,11 @@ final class PinnedHTTPRequest: @unchecked Sendable {
         }
         connection.start(queue: self.queue)
     }
+    private static func isImmediateRouteFailure(_ error: NWError) -> Bool {
+        guard case .posix(let code) = error else { return false }
+        return [.ENETDOWN, .ENETUNREACH, .EHOSTUNREACH, .EHOSTDOWN, .ECONNREFUSED].contains(code)
+    }
+
     private func connectionError(_ error: NWError) -> any Error {
         if let terminal = connection?.terminalError { return terminal }
         if trustRejected {

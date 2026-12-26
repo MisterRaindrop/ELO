@@ -388,6 +388,7 @@ public enum MobileFeature: String, Sendable {
     case simulatorKeepalive = "/v1/simulator/keepalive"
     case simulatorClose = "/v1/simulator/close"
     case simulatorInput = "/v1/simulator/input"
+    case simulatorInspect = "/v1/simulator/inspect"
 }
 
 public final class MacClient: Sendable {
@@ -423,7 +424,7 @@ public final class MacClient: Sendable {
         "remote-directory:list", "remote-file:read", "remote-git:inspect", "remote-git-diff:read",
         "remote-git-commit:read", "remote-git:branches", "remote-git:pr-list", "remote-files:search",
         "remote-git:worktrees", "remote-git:issues", "remote-git:pr-comments",
-        "remote-mcp:list", "remote-preview:ports", "mobile:diagnostics",
+        "remote-mcp:list", "remote-preview:ports", "mobile:diagnostics", "mobile:uplink-space-status",
         "voice:list", "voice:config", "voice:codex-models",
     ]
     public convenience init(credentials: PairedMac, requestTimeout: TimeInterval = 30) {
@@ -460,8 +461,26 @@ public final class MacClient: Sendable {
         await dualPath?.updateCandidates(endpoints)
     }
 
+    public func setPreferredRoute(_ route: PreferredConnectionRoute) async {
+        await dualPath?.setPreferredRoute(route)
+    }
+
     public func probeDirectNow() async {
         await dualPath?.probeNow()
+    }
+
+    public func uplinkSpaceStatus() async throws -> MacUplinkSpaceStatus {
+        try await command("mobile:uplink-space-status", as: MacUplinkSpaceStatus.self).result
+    }
+
+    public func requestUplinkSpacePairing(deviceName: String) async throws -> MacUplinkSpacePairing {
+        try await command("mobile:uplink-space-pair", input: ["deviceName": .string(deviceName)],
+                          as: MacUplinkSpacePairing.self).result
+    }
+
+    public func pollUplinkSpacePairing(sessionID: String) async throws -> MacUplinkSpacePollResult {
+        try await command("mobile:uplink-space-poll", input: ["sessionId": .string(sessionID)],
+                          as: MacUplinkSpacePollResult.self).result
     }
 
     public var isUplink: Bool { session.relay?.isUplink == true }
@@ -546,13 +565,13 @@ public final class MacClient: Sendable {
         case .previewOpen, .previewConnect, .simulatorOpen, .simulatorInput:
             input["requestId"].string?.isEmpty == false
         case .previewWrite, .previewPoll, .previewKeepalive, .previewClose,
-             .simulatorList, .simulatorKeepalive, .simulatorClose:
+             .simulatorList, .simulatorKeepalive, .simulatorClose, .simulatorInspect:
             true
         case .notificationStatus, .notificationRegister, .notificationRemove:
             false
         }
         let (data, response) = try await requestData(feature.rawValue, body: input, replaySafe: replaySafe,
-                                                        isIdempotentRead: [.simulatorList, .notificationStatus].contains(feature))
+                                                        isIdempotentRead: [.simulatorList, .simulatorInspect, .notificationStatus].contains(feature))
         if feature == .simulatorInput, response.statusCode == 204 { return .null }
         return try JSONDecoder().decode(JSONValue.self, from: data)
     }

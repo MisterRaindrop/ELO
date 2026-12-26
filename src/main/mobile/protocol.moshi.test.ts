@@ -639,3 +639,36 @@ it.skipIf(process.platform === "win32")("dispatches mobile commands and enforces
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("attaches uplinkHostID to mobileSnapshot hosts and enforces read/write boundaries for uplink space commands", () => {
+  const snapshot: AppSnapshot = {
+    language: "zh-CN",
+    tasks: [],
+    stages: [],
+    hosts: [
+      {
+        host: {
+          id: "host-linux-1",
+          displayName: "GPU Box",
+          address: "uplink://host_abc",
+          username: "dev",
+          sshPort: 22,
+          authKind: "ssh-agent",
+          preferredTransport: "ssh",
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+        runtimeState: "online",
+        sessions: [],
+      },
+    ],
+  };
+  const projected = mobileSnapshot(snapshot, () => false, (id) => id === "host-linux-1" ? "host_wire_123" : undefined);
+  expect(projected.hosts[0]).toMatchObject({ id: "host-linux-1", uplinkHostID: "host_wire_123" });
+  expect(mobileCommands.has("mobile:uplink-space-status")).toBe(true);
+  expect(mobileReadCommands.has("mobile:uplink-space-status")).toBe(true);
+  expect(mobileCommands.has("mobile:uplink-space-pair")).toBe(true);
+  expect(mobileReadCommands.has("mobile:uplink-space-pair")).toBe(false);
+  expect(mobileCommands.has("mobile:uplink-space-poll")).toBe(true);
+  expect(mobileReadCommands.has("mobile:uplink-space-poll")).toBe(false);
+});

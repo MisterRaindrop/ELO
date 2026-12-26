@@ -111,7 +111,11 @@ struct HomeView: View {
                 if SessionNavigation.shared.requestedSessionID == nil,
                    BotMonitor.shared.requestedConversationID == nil,
                    coordinator.feedPath.isEmpty, coordinator.botPath.isEmpty {
-                    coordinator.selectTab(store.preferences.mode == .chat ? .bot : .feed)
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        coordinator.selectTab(store.preferences.mode == .chat ? .bot : .feed)
+                    } else {
+                        coordinator.openWorkHome()
+                    }
                 }
                 openRequestedSession()
                 restoreLastSession()
@@ -146,9 +150,13 @@ struct HomeView: View {
                 guard let id else { return }
                 BotMonitor.shared.requestedConversationID = nil
                 restoredSession = true
-                coordinator.selectTab(.bot)
-                let route = PrimaryRoute.chat(conversationID: id)
-                if coordinator.botPath.last != route { coordinator.botPath = [route] }
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    coordinator.selectTab(.bot)
+                    let route = PrimaryRoute.chat(conversationID: id)
+                    if coordinator.botPath.last != route { coordinator.botPath = [route] }
+                } else {
+                    coordinator.openBotConversation(id)
+                }
             }
     }
 
@@ -197,12 +205,21 @@ struct HomeView: View {
             case .pendingBoard:
                 coordinator.openPendingBoard()
             case .dailyChat(let id, _):
-                coordinator.push(.dailyChat(chatID: id))
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    coordinator.push(.dailyChat(chatID: id))
+                } else {
+                    coordinator.openDailyChat(id)
+                }
             case .newTask(let hostID, let worktreePath, let prompt):
-                coordinator.selectTab(.feed)
                 if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    coordinator.openCreateWorkspace(.session, session: .init(hostID: hostID, directory: worktreePath, prompt: prompt))
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        coordinator.selectTab(.feed)
+                        coordinator.openCreateWorkspace(.session, session: .init(hostID: hostID, directory: worktreePath, prompt: prompt))
+                    } else {
+                        coordinator.openNewWork(prefill: .init(hostID: hostID, directory: worktreePath, prompt: prompt))
+                    }
                 } else if let hostID, !hostID.isEmpty, let worktreePath, !worktreePath.isEmpty {
+                    coordinator.selectTab(.feed)
                     let folderName = (worktreePath as NSString).lastPathComponent
                     let connection = store.connectionGeneration
                     Task {
@@ -221,21 +238,36 @@ struct HomeView: View {
                             routingError = "无法在指定 Worktree 中创建会话：\(error.localizedDescription)"
                         }
                     }
-                } else {
+                } else if UIDevice.current.userInterfaceIdiom == .pad {
+                    coordinator.selectTab(.feed)
                     coordinator.openCreateWorkspace(.session)
+                } else {
+                    coordinator.openNewWork()
                 }
             case .usage:
-                coordinator.systemPath = [.usage]
-                coordinator.selectTab(.system)
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    coordinator.systemPath = [.usage]
+                    coordinator.selectTab(.system)
+                } else {
+                    coordinator.openFullSettings(initialRoute: .usage)
+                }
             case .incomingShare:
                 showIncomingShare = true
             case .voicePrompt:
-                coordinator.push(.dailyChat(chatID: nil))
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    coordinator.push(.dailyChat(chatID: nil))
+                } else {
+                    coordinator.openDailyChat(nil)
+                }
             case .triage:
                 showTriageInbox = true
             case .diagnostics:
-                coordinator.systemPath = [.diagnostics]
-                coordinator.selectTab(.system)
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    coordinator.systemPath = [.diagnostics]
+                    coordinator.selectTab(.system)
+                } else {
+                    coordinator.openFullSettings(initialRoute: .diagnostics)
+                }
             case .archived:
                 showArchivedSessions = true
             case .fileCitation(let hostID, let path, let line):

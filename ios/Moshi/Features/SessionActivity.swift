@@ -471,34 +471,50 @@ struct SessionNotificationSettings: View {
     @Environment(WorkspaceStore.self) private var store
     @State private var error: String?
     var body: some View {
-        Form { Group {
-            Toggle("锁屏状态与会话提醒", isOn: Binding(get: { store.preferences.liveActivityEnabled == true }, set: { enabled in
-                store.preferences.liveActivityEnabled = enabled
-                Task {
-                    if enabled {
-                        do {
-                            _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
-                            UIApplication.shared.registerForRemoteNotifications()
-                        } catch { self.error = error.localizedDescription }
-                    } else {
-                        await SessionActivity.shared.disable()
-                        if let client = store.macClient { _ = try? await client.mobileFeature(.notificationRemove) }
+        List { Group {
+            Section {
+                // The label stays a single line of text: UI tests find this switch by that exact label.
+                Toggle(isOn: Binding(get: { store.preferences.liveActivityEnabled == true }, set: { enabled in
+                    store.preferences.liveActivityEnabled = enabled
+                    Task {
+                        if enabled {
+                            do {
+                                _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+                                UIApplication.shared.registerForRemoteNotifications()
+                            } catch { self.error = error.localizedDescription }
+                        } else {
+                            await SessionActivity.shared.disable()
+                            if let client = store.macClient { _ = try? await client.mobileFeature(.notificationRemove) }
+                        }
+                        await SessionActivity.shared.update(store)
                     }
-                    await SessionActivity.shared.update(store)
-                }
-            })).tint(.green)
-            Text("跟随最近打开的会话，以及正在运行或等你确认的 Bot 任务（最多 3 个），显示进度。点击锁屏卡片回到对应会话或 Bot 对话。完成提醒表示 Agent 本轮结束，不代表任务验收通过。").font(.caption)
-            if let status = SessionActivity.shared.status { Text(status).font(.caption).foregroundStyle(.secondary) }
-            if let error { ErrorText(text: error) }
+                })) { rowTitle("锁屏状态与会话提醒") }.tint(palette.switchOn)
+                if let status = SessionActivity.shared.status { note(status, color: palette.secondary) }
+                if let error { note(error, color: palette.bad).accessibilityLabel("错误：\(error)") }
+            } footer: {
+                EloSettingsSectionFooter("跟随最近打开的会话，以及正在运行或等你确认的 Bot 任务（最多 3 个），显示进度。点击锁屏卡片回到对应会话或 Bot 对话。完成提醒表示 Agent 本轮结束，不代表任务验收通过。")
+            }
             Section {
                 Toggle(isOn: Binding(get: { store.preferences.botNotificationsEnabled != false }, set: { store.preferences.botNotificationsEnabled = $0 })) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Bot 提醒")
-                        Text("回复完、任务做完或等你时通知").font(.caption).foregroundStyle(.secondary)
-                    }
-                }.tint(.green).accessibilityIdentifier("my.botNotifications")
-            } footer: { Text("App 在前台或刚切走的半分钟内由手机提醒；完全退到后台后的提醒需要 Mac 配置苹果推送。") }
+                        rowTitle("Bot 提醒")
+                        Text("回复完、任务做完或等你时通知").font(EloTypography.settingsSubtitle).foregroundStyle(palette.secondary)
+                            .lineSpacing(1.5).fixedSize(horizontal: false, vertical: true)
+                    }.padding(.vertical, 2)
+                }.tint(palette.switchOn).accessibilityIdentifier("my.botNotifications")
+            } footer: { EloSettingsSectionFooter("App 在前台或刚切走的半分钟内由手机提醒；完全退到后台后的提醒需要 Mac 配置苹果推送。") }
             NotificationRulesSections()
-        }.listRowBackground(palette.card) }.scrollContentBackground(.hidden).background(palette.background).navigationTitle("通知与灵动岛").navigationBarTitleDisplayMode(.inline)
+        }.listRowBackground(palette.settingsCard) }
+        .eloSettingsListChrome()
+        .navigationTitle("通知与灵动岛").navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func rowTitle(_ text: String) -> some View {
+        Text(text).font(EloTypography.settingsRow).tracking(EloTypography.settingsRowTracking).foregroundStyle(palette.ink)
+    }
+    /// A line of status or error under the switch it belongs to.
+    private func note(_ text: String, color: Color) -> some View {
+        Text(text).font(EloTypography.settingsValue).foregroundStyle(color)
+            .lineSpacing(1.5).fixedSize(horizontal: false, vertical: true)
     }
 }

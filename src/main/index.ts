@@ -556,6 +556,7 @@ app.whenReady().then(async () => {
     hostsChanged: async () => { await coordinatorRef?.reloadHosts(); },
     isLocalHost: (host) => isLocalHost(host, localUser),
     checkRemoteHealth: () => remoteDaemons?.checkHealth(),
+    onNetworkChanged: () => mobile?.onNetworkChanged(),
     closeDirectMaster: async (host) => sshRunner?.closeDirectMaster(host),
     closeHost: async (host) => {
       if (sshRunner) await closeSshHostLocally(sshRunner, host);
@@ -2929,6 +2930,65 @@ app.whenReady().then(async () => {
   const mobileNotificationPrefs = createMobileNotificationPrefsHandlers(mobileNotificationPrefsStore);
   commandRegistry.set("mobile:notification-prefs-get", mobileNotificationPrefs.get);
   commandRegistry.set("mobile:notification-prefs-save", mobileNotificationPrefs.save);
+  commandRegistry.set("mobile:uplink-space-status", async () => {
+    const space = await uplink.store.getSpace();
+    if (!space?.enabled || !space.clientId) {
+      return { configured: false, anchored: false, isPrimaryOwner: false, hostCount: 0 };
+    }
+    try {
+      const owner = await uplink.roster.getOwnerStatus();
+      return {
+        configured: true,
+        anchored: owner.anchored,
+        isPrimaryOwner: owner.isPrimaryOwner,
+        spaceId: space.spaceId,
+        relayUrl: space.relayUrl,
+        hostCount: owner.hosts.length,
+        rosterVersion: owner.rosterVersion,
+      };
+    } catch {
+      return {
+        configured: true,
+        anchored: false,
+        isPrimaryOwner: false,
+        spaceId: space.spaceId,
+        relayUrl: space.relayUrl,
+        hostCount: (await uplink.store.listBindings()).length,
+      };
+    }
+  });
+  commandRegistry.set("mobile:uplink-space-pair", async (value) => {
+    const input = value && typeof value === "object" ? value as { deviceName?: unknown } : {};
+    const rawName = typeof input.deviceName === "string" ? input.deviceName.trim().slice(0, 128) : "";
+    const space = await uplink.store.getSpace();
+    if (!space?.enabled || !space.clientId) throw new Error("此 Mac 尚未配置中继空间（Uplink Space）");
+    const session = await uplink.roster.createPairingSession({
+      deviceType: "ios",
+      deviceName: rawName || "iPhone",
+      allowedTargets: ["core"],
+      mobileScope: "full-control",
+    });
+    return {
+      sessionId: session.sessionId,
+      pairingUri: session.pairingUri,
+      expiresAt: session.expiresAt,
+      spaceId: space.spaceId,
+      relayUrl: space.relayUrl,
+    };
+  });
+  commandRegistry.set("mobile:uplink-space-poll", async (value) => {
+    const input = value && typeof value === "object" ? value as { sessionId?: unknown } : {};
+    if (typeof input.sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(input.sessionId)) {
+      throw new Error("配对会话编号无效");
+    }
+    const session = await uplink.roster.pollPairingSession(input.sessionId);
+    return {
+      stage: session.stage,
+      rosterVersion: session.rosterVersion,
+      pairedClientId: session.pairedClientId,
+      lastError: session.lastError,
+    };
+  });
   mobileNotifications = createMobileNotifications(
     dataDirectory, () => coordinator.getSnapshot(), mobileBots, (id) => mobile?.isDeviceAuthorized(id) ?? false,
     { getNotificationPrefs: () => mobileNotificationPrefsStore.get(), subscribeSessionChanges: (notify) => coordinator.subscribe(notify, { businessOnly: true }) },
@@ -2936,6 +2996,7 @@ app.whenReady().then(async () => {
   const notificationsReady = mobileNotifications.start().catch((error) => console.error("手机通知启动失败", error));
   mobile = createMobileRuntime({
     uplinkRouteResolver: uplink.resolveRoute,
+    uplinkHostIdFor: (hostId) => uplink.store.getCachedUplinkHostId(hostId),
     dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalActivity: phoneActivity.terminalActivity,
     keychain, localCliHost, hostStore, askpass, mobileNotifications, getSnapshot: () => coordinator.getSnapshot(),
     localUser, mobileVoiceLibrary, voiceService, fileTransfers, checkpoints,

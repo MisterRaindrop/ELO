@@ -1,6 +1,7 @@
 import XCTest
 import SwiftUI
-import MoshiCore
+import Observation
+@testable import MoshiCore
 @testable import Moshi
 
 @MainActor final class SessionSimulatorControllerTests: XCTestCase {
@@ -233,4 +234,189 @@ import MoshiCore
 private final class SimulatorTestPersistence: WorkspacePersistence {
     func load() throws -> WorkspaceDocument? { WorkspaceDocument(snapshot: PreviewData.workspace()) }
     func save(_ document: WorkspaceDocument) throws {}
+}
+
+extension SessionSimulatorControllerTests {
+    private static let macWindow: JSONValue = [
+        "id": "win:101", "kind": "macos", "platform": "macos", "name": "ELO — Workspace",
+        "appName": "ELO", "windowTitle": "Workspace", "bundleID": "com.misterraindrop.moshihub",
+        "width": 1280, "height": 720, "supportsCDP": true
+    ]
+
+    private static let inspection: JSONValue = [
+        "kind": "macos", "appName": "ELO", "windowTitle": "Workspace", "bundleID": "com.misterraindrop.moshihub",
+        "windowWidth": 1280, "windowHeight": 720, "x": .number(0.4), "y": .number(0.2),
+        "ax": [
+            "role": "AXButton", "title": "保存", "identifier": "saveButton",
+            "path": ["AXWindow", "AXToolbar", "AXButton"],
+            "pixelFrame": ["x": 480, "y": 128, "width": 64, "height": 32]
+        ],
+        "cdp": [
+            "tagName": "button", "selector": "#save", "text": "保存",
+            "styles": ["padding": "8px", "fontSize": "14px", "color": "rgb(1, 2, 3)"]
+        ]
+    ]
+
+    func testLiveScreenPermissionsRespectDenialsAndDefaultMissingFlagsForOlderHosts() {
+        let noInput = LiveScreenPermissions(screenRecording: true, accessibility: false)
+        let noVideo = LiveScreenPermissions(screenRecording: false, accessibility: true)
+        XCTAssertEqual(LiveScreenPermissions.parse(["permissions": ["screenRecording": true, "accessibility": false]]), noInput)
+        XCTAssertEqual(LiveScreenPermissions.parse(["permissions": ["screenRecording": false, "accessibility": true]]), noVideo)
+        XCTAssertEqual(LiveScreenPermissions.parse(["permissions": ["accessibility": false]]), noInput)
+        XCTAssertEqual(LiveScreenPermissions.parse(["permissions": ["screenRecording": false]]), noVideo)
+        XCTAssertEqual(LiveScreenPermissions.parse(["devices": []]), .unknown)
+    }
+
+    func testLiveScreenInspectionParsesAccessibilityAndComputedStylesForThePrompt() throws {
+        let inspection = try XCTUnwrap(LiveScreenInspection.parse(Self.inspection))
+        XCTAssertEqual(inspection.axRole, "AXButton")
+        XCTAssertEqual(inspection.axTitle, "保存")
+        XCTAssertEqual(inspection.axIdentifier, "saveButton")
+        XCTAssertEqual(inspection.axPath, ["AXWindow", "AXToolbar", "AXButton"])
+        XCTAssertEqual(inspection.cdpSelector, "#save")
+        XCTAssertEqual(inspection.cdpStyles, ["fontSize": "14px", "color": "rgb(1, 2, 3)", "padding": "8px"])
+        XCTAssertEqual(inspection.promptDetailLines(), [
+            "应用 ELO · com.misterraindrop.moshihub · Workspace · 1280×720",
+            "AX AXButton · 保存 · identifier=saveButton · 64×32 px (x=480, y=128)",
+            "AX 路径 AXWindow › AXToolbar › AXButton",
+            "CDP 选择器 #save",
+            "CSS fontSize=14px · color=rgb(1, 2, 3) · padding=8px"
+        ])
+        XCTAssertNil(LiveScreenInspection.parse(["unsupported": true, "ax": ["role": "AXButton"]]))
+    }
+
+    func testLiveScreenCatalogOffersBootedSimulatorsAndMacWindowsTogether() async throws {
+        let store = try connectedStore()
+        let simulator = SessionSimulatorController { _, feature, _ in
+            XCTAssertEqual(feature, .simulatorList)
+            return [
+                "permissions": ["screenRecording": true, "accessibility": false],
+                "devices": [
+                    ["id": "device-1", "kind": "ios-simulator", "name": "iPhone", "state": "booted"],
+                    ["id": "device-2", "name": "iPad", "state": "Shutdown"],
+                    Self.macWindow
+                ]
+            ]
+        }
+        defer { simulator.stop() }
+        simulator.activate(store: store)
+        await waitForLiveScreenConnection(simulator)
+
+        guard case let .choose(devices) = simulator.connection else {
+            return XCTFail("Expected a choice of screens, got \(simulator.connection)")
+        }
+        XCTAssertEqual(devices.count, 2)
+        XCTAssertTrue(devices.contains(.init(id: "device-1", name: "iPhone", kind: .iosSimulator)))
+        let window = try XCTUnwrap(devices.first { $0.id == "win:101" })
+        XCTAssertEqual(window, .init(id: "win:101", name: "ELO — Workspace", kind: .macWindow,
+                                     appName: "ELO", windowTitle: "Workspace", bundleID: "com.misterraindrop.moshihub",
+                                     width: 1280, height: 720, supportsCDP: true))
+        XCTAssertTrue(simulator.permissions.screenRecording)
+        XCTAssertFalse(simulator.permissions.accessibility)
+    }
+
+    func testMacWindowStreamUsesWindowAspectAndSendsScopedDesktopInputs() async throws {
+        let store = try connectedStore()
+        let received = expectation(description: "desktop inputs delivered")
+        received.expectedFulfillmentCount = 2
+        var inputs: [JSONValue] = []
+        let simulator = await streamingMacWindow(store: store) { feature, input in
+            XCTAssertEqual(feature, .simulatorInput)
+            inputs.append(input)
+            received.fulfill()
+            return ["ok": true]
+        }
+        defer { simulator.stop() }
+        XCTAssertTrue(simulator.isMacWindow)
+        XCTAssertEqual(simulator.screenAspect, 1280.0 / 720.0, accuracy: 0.0001)
+
+        simulator.sendDesktopInput(["type": "scroll", "x": .number(0.5), "y": .number(0.5), "dx": 0, "dy": -120])
+        simulator.sendDesktopInput(["type": "text", "text": "保存更改"])
+        await fulfillment(of: [received], timeout: 2)
+        XCTAssertEqual(inputs.map { $0["simulatorID"].string }, ["window-stream", "window-stream"])
+        let requestIDs = inputs.compactMap { $0["requestId"].string.flatMap(UUID.init(uuidString:)) }
+        XCTAssertEqual(Set(requestIDs).count, 2)
+        XCTAssertEqual(inputs.map { $0["type"].string }, ["scroll", "text"])
+        let scroll = try XCTUnwrap(inputs.first)
+        XCTAssertEqual(scroll["x"].number, 0.5)
+        XCTAssertEqual(scroll["y"].number, 0.5)
+        XCTAssertEqual(scroll["dx"].number, 0)
+        XCTAssertEqual(scroll["dy"].number, -120)
+        XCTAssertEqual(inputs.last?["text"].string, "保存更改")
+    }
+
+    func testPickingMacWindowAttachesInspectionToTheQueuedAnnotationAndPrompt() async throws {
+        let store = try connectedStore()
+        var inspections: [JSONValue] = []
+        let simulator = await streamingMacWindow(store: store) { feature, input in
+            XCTAssertEqual(feature, .simulatorInspect)
+            inspections.append(input)
+            return Self.inspection
+        }
+        defer { simulator.stop() }
+        simulator.togglePicking()
+        let annotation = try XCTUnwrap(simulator.queueSelection(at: CGPoint(x: 0.4, y: 0.2), deviceName: "ELO — Workspace"))
+        let inspected = expectation(description: "inspection attached to the queued region")
+        withObservationTracking {
+            _ = simulator.queuedAnnotations
+        } onChange: { inspected.fulfill() }
+        await fulfillment(of: [inspected], timeout: 2)
+
+        XCTAssertEqual(inspections, [["simulatorID": "window-stream", "x": .number(0.4), "y": .number(0.2)]])
+        let queued = try XCTUnwrap(simulator.queuedAnnotations.first)
+        XCTAssertEqual(queued.id, annotation.id)
+        XCTAssertEqual(queued.kind, .macWindow)
+        let inspection = try XCTUnwrap(queued.inspection)
+        XCTAssertEqual(inspection.axIdentifier, "saveButton")
+        XCTAssertEqual(inspection.cdpSelector, "#save")
+        let prompt = SessionSimulatorController.prompt(text: "  调整按钮  ", annotations: simulator.queuedAnnotations,
+                                                       snapshot: (queued, "'/tmp/window.jpg'"))
+        XCTAssertTrue(prompt.hasPrefix("调整按钮\n\nMac 窗口 UI 标注（坐标已归一化，原点在窗口左上角）"))
+        XCTAssertTrue(prompt.contains("- 区域 1 · ELO — Workspace · x=0.400, y=0.200"))
+        XCTAssertTrue(prompt.contains("  AX AXButton · 保存 · identifier=saveButton"))
+        XCTAssertTrue(prompt.contains("  AX 路径 AXWindow › AXToolbar › AXButton"))
+        XCTAssertTrue(prompt.contains("  CDP 选择器 #save"))
+        XCTAssertTrue(prompt.contains("  CSS fontSize=14px · color=rgb(1, 2, 3) · padding=8px"))
+        XCTAssertTrue(prompt.hasSuffix("最新画面（区域 1）：'/tmp/window.jpg'"))
+    }
+
+    private func streamingMacWindow(store: WorkspaceStore, handle: @escaping @MainActor (MobileFeature, JSONValue) -> JSONValue)
+        async -> SessionSimulatorController {
+        // Use the local direct bridge so opening a stream needs no preview lease on a real Mac.
+        await store.refreshRemote(using: {
+            MacSnapshotResponse(workspace: store.snapshot, name: "Test Mac", version: "test", protocol: 1,
+                                capabilities: ["mobile:simulator-direct", "mobile:mac-window-direct"])
+        })
+        let simulator = SessionSimulatorController { client, feature, input in
+            XCTAssertTrue(client === store.macClient)
+            switch feature {
+            case .simulatorList:
+                return ["devices": [Self.macWindow]]
+            case .simulatorOpen:
+                XCTAssertEqual(input["deviceID"].string, "win:101")
+                return ["simulatorID": "window-stream", "kind": "macos"]
+            case .simulatorClose:
+                XCTAssertEqual(input["simulatorID"].string, "window-stream")
+                return [:]
+            default:
+                return handle(feature, input)
+            }
+        }
+        simulator.activate(store: store)
+        await waitForLiveScreenConnection(simulator)
+        guard case .streaming = simulator.connection else {
+            XCTFail("Expected an open Mac window, got \(simulator.connection)")
+            return simulator
+        }
+        return simulator
+    }
+
+    private func waitForLiveScreenConnection(_ simulator: SessionSimulatorController) async {
+        guard simulator.connection == .loading else { return }
+        let connected = expectation(description: "Live Screen finished loading")
+        withObservationTracking {
+            _ = simulator.connection
+        } onChange: { connected.fulfill() }
+        await fulfillment(of: [connected], timeout: 2)
+    }
 }

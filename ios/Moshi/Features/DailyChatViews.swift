@@ -251,6 +251,7 @@ struct DailyChatConversationView: View {
     let chatID: String?
     let chats: DailyChatStore
     let coordinator: NavigationCoordinator
+    var showDrawerButton: Bool = false
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
     @Environment(\.scenePhase) private var phase
@@ -284,6 +285,7 @@ struct DailyChatConversationView: View {
     @State private var reading = false
     @State private var talkBar = VoiceSettings.shared.preferences.talkBar
     @State private var continuousVoice = ContinuousVoiceController()
+    @State private var showPhotoPicker = false
 
     private var id: String? { createdID ?? chatID }
     private var summary: DailyChatSummary? { chats.summary(id) }
@@ -344,17 +346,45 @@ struct DailyChatConversationView: View {
                 prewarm()
             }
             .toolbar {
+                if showDrawerButton {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            coordinator.openDrawer()
+                        } label: {
+                            EloLineIcon(kind: .menu, size: 19, lineWidth: 1.9)
+                                .foregroundStyle(palette.ink)
+                        }
+                        .accessibilityLabel("打开侧边栏")
+                    }
+                }
                 ToolbarItem(placement: .principal) {
-                    DailyChatHeaderTitle(title: title, provider: provider, subtitle: modelSubtitle, onTapModel: openModelPicker)
+                    // HANDOVER-SPEC §2.8 & §5: Strictly passive Chat header (no dropdown, not tappable).
+                    MinimalPassiveChatNavHeader(title: title, modelSubtitle: modelSubtitle, compactTitle: true)
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if id != nil {
-                        Button("新建对话", systemImage: "square.and.pencil") { coordinator.push(.dailyChat(chatID: nil)) }
-                            .disabled(!DailyChatStore.supported(store))
+                        Button {
+                            if UIDevice.current.userInterfaceIdiom == .pad {
+                                coordinator.push(.dailyChat(chatID: nil))
+                            } else {
+                                coordinator.openDailyChat(nil)
+                            }
+                        } label: {
+                            EloLineIcon(kind: .edit, size: 17, lineWidth: 1.85)
+                                .foregroundStyle(palette.ink)
+                        }
+                        .accessibilityLabel("新建对话")
+                        .disabled(!DailyChatStore.supported(store))
                     }
                     menu
                 }
             }
+            .photosPicker(
+                isPresented: $showPhotoPicker,
+                selection: $picked,
+                maxSelectionCount: max(1, 8 - images.count),
+                matching: .images
+            )
             .chatLinkPreviews(workingDirectory: page?.workingDirectory)
             .modifier(DailyChatActionAlerts(options: options, chats: chats, onDelete: { dismiss() }))
             .sheet(isPresented: $showModels) { modelPicker }
@@ -528,33 +558,168 @@ struct DailyChatConversationView: View {
     }
 
     private var composer: some View {
-        ChatDraftEditor(draft: draft) { text in
-            DailyChatComposerSurface(
-                draft: text, picked: $picked, talkBar: $talkBar, images: images, supportsImages: supportsImages, importing: importing,
-                provider: provider, modelLabel: modelTitle, effortLabel: effortLabel, permissionLabel: permissionLabel,
-                canSend: canSend, running: running, acting: acting, error: error, cannotSendReason: page?.snapshot.cannotSend,
-                voiceReleaseTitle: voiceReleaseTitle,
-                voiceContext: { voiceContext },
-                onVoiceFinished: voiceFinished,
-                onFocusDraft: {
-                    if talkBar {
-                        talkBar = false
-                        VoiceSettings.shared.preferences.talkBar = false
+        let catalog = MinimalComposerModelCatalog.options(from: models)
+        let activeOptionID = selectedModel?.id
+            ?? catalog.first(where: { $0.dailyChatModelID == selectedModelID || $0.id == selectedModelID })?.id
+            ?? catalog.first?.id
+            ?? MinimalAgentOption.defaults[0].id
+        let modelSelectionBinding = Binding<String>(
+            get: { activeOptionID },
+            set: { nextID in
+                if let option = catalog.first(where: { $0.id == nextID }), let liveID = option.dailyChatModelID {
+                    selectedModelID = liveID
+                    if let live = models.first(where: { $0.id == liveID }) {
+                        effort = live.binding["effort"].string ?? "auto"
                     }
-                },
-                onRemoveImage: { index in
-                    if images.indices.contains(index) { images.remove(at: index) }
-                },
-                onTapModel: openModelPicker,
-                onSend: { Task { await send() } },
-                onStop: stop,
-                continuousVoiceActive: continuousVoice.isActive,
-                onToggleContinuousVoice: toggleContinuousVoice
+                } else {
+                    selectedModelID = nextID
+                }
+            }
+        )
+        let effortSelectionBinding = Binding<MinimalEffortLevel>(
+            get: { MinimalEffortLevel(apiValue: effort) },
+            set: { effort = $0.rawValue }
+        )
+
+        return ChatDraftEditor(draft: draft) { text in
+            composerContent(
+                text: text,
+                catalog: catalog,
+                modelSelection: modelSelectionBinding,
+                effortSelection: effortSelectionBinding
             )
             .onChange(of: text.wrappedValue) { _, newValue in
                 DraftPersistenceHelper.shared.save(newValue, for: .dailyChat(chatID: id ?? "new"))
             }
         }
+    }
+
+    @ViewBuilder
+    private func composerContent(
+        text: Binding<String>,
+        catalog: [MinimalAgentOption],
+        modelSelection: Binding<String>,
+        effortSelection: Binding<MinimalEffortLevel>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let error, !error.isEmpty {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(palette.bad)
+                    .padding(.horizontal, 16)
+            }
+            if let reason = page?.snapshot.cannotSend, !reason.isEmpty, reason != error {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(palette.secondary)
+                    .padding(.horizontal, 16)
+            }
+            if !images.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(images.indices, id: \.self) { index in
+                            DailyChatComposerThumbnail(image: images[index]) {
+                                if images.indices.contains(index) { images.remove(at: index) }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .scrollIndicators(.hidden)
+            }
+            if talkBar {
+                composerTalkBar(text: text)
+            } else {
+                composerCapsuleBar(
+                    text: text,
+                    catalog: catalog,
+                    modelSelection: modelSelection,
+                    effortSelection: effortSelection
+                )
+            }
+        }
+    }
+
+    private func composerTalkBar(text: Binding<String>) -> some View {
+        VStack(spacing: 6) {
+            if !text.wrappedValue.isEmpty {
+                VoiceDraftPreview(
+                    text: text.wrappedValue,
+                    font: .subheadline,
+                    foreground: palette.ink,
+                    secondary: palette.secondary,
+                    background: palette.dark ? palette.fill : palette.card,
+                    edit: {
+                        talkBar = false
+                        VoiceSettings.shared.preferences.talkBar = false
+                    }
+                )
+            }
+            HStack(spacing: 8) {
+                Button {
+                    talkBar = false
+                    VoiceSettings.shared.preferences.talkBar = false
+                } label: {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .frame(width: 36, height: 36)
+                        .background(palette.fill, in: Circle())
+                }
+                .buttonStyle(.plain)
+                HoldToTalkButton(
+                    background: palette.dark ? palette.fill : palette.card,
+                    foreground: palette.ink,
+                    height: 38,
+                    title: text.wrappedValue.isEmpty ? "按住 说话" : "按住 接着说",
+                    canEdit: true,
+                    releaseTitle: voiceReleaseTitle,
+                    context: { voiceContext },
+                    finished: voiceFinished
+                )
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 6)
+    }
+
+    private func composerCapsuleBar(
+        text: Binding<String>,
+        catalog: [MinimalAgentOption],
+        modelSelection: Binding<String>,
+        effortSelection: Binding<MinimalEffortLevel>
+    ) -> some View {
+        let stopAction: (() -> Void)? = running ? { stop() } : nil
+        let photoAction: (() -> Void)? = supportsImages ? { showPhotoPicker = true } : nil
+        let callbacks = MinimalCapsuleComposerCallbacks(
+            onCamera: photoAction,
+            onPhotos: photoAction,
+            onFiles: photoAction,
+            onVoice: {
+                talkBar = true
+                VoiceSettings.shared.preferences.talkBar = true
+            },
+            onReferenceKnowledge: {
+                coordinator.openFullSettings(initialRoute: .knowledgeBase)
+            }
+        )
+        return MinimalCapsuleComposer(
+            text: text,
+            placeholder: "询问 ELO",
+            context: .chat,
+            models: catalog,
+            selectedModelID: modelSelection,
+            effort: effortSelection,
+            permissionLabel: permissionLabel,
+            canSend: canSend,
+            isSendingOrRunning: running || acting,
+            onStop: stopAction,
+            callbacks: callbacks,
+            onSend: { Task { await send() } }
+        )
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
     }
 
     private func openModelPicker() { showModels = true }

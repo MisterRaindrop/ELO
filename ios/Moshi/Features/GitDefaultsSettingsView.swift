@@ -38,6 +38,9 @@ struct GitDefaultsSettingsView: View {
 
     private var canSave: Bool { store.capabilities.contains("mobile:git-defaults-save") }
 
+    // `SyncedSettingsList` applies the settings list chrome (backdrop, cards, row cadence)
+    // and renders the pairing / loading / failure / feedback states; `SettingsToggleRow`
+    // carries the row typography and switch tint. Only the agent row is styled here.
     var body: some View {
         SyncedSettingsList(
             page: page, snapshot: snapshot,
@@ -114,10 +117,11 @@ struct GitDefaultsSettingsView: View {
             )
 
             // 3. Default AI Drafting Agent pill selector
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 8) {
                     Text(lang.t("Default PR Drafting Agent", zh: "PR 起草默认 Agent"))
-                        .font(.body)
+                        .font(EloTypography.settingsRow)
+                        .tracking(EloTypography.settingsRowTracking)
                         .foregroundStyle(palette.ink)
                     Spacer(minLength: 8)
                     if isSaving {
@@ -129,7 +133,7 @@ struct GitDefaultsSettingsView: View {
 
                 if snapshot.aiAgent == "custom" {
                     Text(lang.t("Using the Mac’s custom agent", zh: "正在使用 Mac 自定义 Agent"))
-                        .font(.caption)
+                        .font(EloTypography.settingsSubtitle)
                         .foregroundStyle(palette.secondary)
                 }
                 agentPillSelector(
@@ -161,24 +165,23 @@ struct GitDefaultsSettingsView: View {
                             zh: "当前已隐藏 Git AI 快捷操作，重新开启后将立即生效。"
                         )
                 )
-                .font(.caption)
+                .font(EloTypography.settingsSubtitle)
                 .foregroundStyle(palette.secondary)
+                .lineSpacing(1.5)
                 .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.vertical, 4)
-            .listRowBackground(palette.card)
+            .padding(.vertical, 5)
+            .listRowBackground(palette.settingsCard)
         } header: {
-            ListHeader(
-                title: lang.t("PR & AI Draft Preferences", zh: "PR 与 AI 起草偏好"),
+            EloSettingsSectionHeader(
+                lang.t("PR & AI Draft Preferences", zh: "PR 与 AI 起草偏好"),
                 detail: isSaving ? lang.t("Saving…", zh: "保存中…") : nil
             )
         } footer: {
-            Text(lang.t(
+            EloSettingsSectionFooter(lang.t(
                 "Changes sync immediately with ELO on your Mac and are cached locally for instant PR creation.",
                 zh: "更改会立即同步到 Mac 端 ELO，并在本机缓存，打开创建 PR 表单时零延迟生效。"
             ))
-            .font(.caption)
-            .foregroundStyle(palette.secondary)
         }
     }
 
@@ -188,35 +191,34 @@ struct GitDefaultsSettingsView: View {
         dimmed: Bool,
         onSelect: @escaping (String) -> Void
     ) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3) {
             ForEach(agents, id: \.self) { agentId in
                 let isSelected = agentId.lowercased() == selected.lowercased()
                 Button {
                     onSelect(agentId)
                 } label: {
-                    HStack(spacing: 7) {
-                        MoshiAgentBrandIcon(agentType: agentId, size: 15)
+                    HStack(spacing: 5) {
+                        MoshiAgentBrandIcon(agentType: agentId, size: 14)
                             .opacity(isSelected ? 1 : 0.7)
                         Text(agentDisplayName(agentId))
-                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                            .font(EloTypography.settingsValue.weight(isSelected ? .semibold : .medium))
                             .foregroundStyle(isSelected ? palette.ink : palette.secondary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 38)
-                    .padding(.horizontal, 10)
+                    // Narrow side padding so "Claude Code" still fits when three agents share the row.
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .padding(.horizontal, 6)
                     .background {
                         if isSelected {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(palette.card)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .strokeBorder(palette.ink, lineWidth: 1)
-                                )
-                                .shadow(color: palette.shadow, radius: 4, y: 1)
+                            // A raised thumb: lighter than the track in dark mode, where no shadow is drawn.
+                            Capsule()
+                                .fill(palette.dark ? palette.fill2 : palette.settingsCard)
+                                .overlay(Capsule().strokeBorder(palette.subtleLine, lineWidth: 0.5))
+                                .shadow(color: palette.shadow, radius: 3, y: 1)
                         }
                     }
-                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(isSaving || !canSave)
@@ -225,11 +227,7 @@ struct GitDefaultsSettingsView: View {
             }
         }
         .padding(3)
-        .background(palette.fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(palette.line, lineWidth: 0.5)
-        )
+        .background(palette.fill, in: Capsule())
         .opacity(dimmed ? 0.65 : 1)
     }
 

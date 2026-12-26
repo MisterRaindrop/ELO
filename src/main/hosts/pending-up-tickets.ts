@@ -12,7 +12,7 @@ const secret = z.string().regex(/^[\w-]{43}$/u).refine((s) => Buffer.from(s, "ba
 const pending = z.object({
   summary: z.object({
     ticketId: z.uuid(), tokenHash: digest, spaceId: z.string(), relayUrl: z.string(),
-    autoSshKey: z.boolean(), command: z.string(),
+    autoSshKey: z.boolean(), withCore: z.boolean().optional(), command: z.string(),
     stage: z.enum(["waiting-remote", "discovered", "verified", "relay-online", "ssh-ready", "failed"]),
     createdAt: z.iso.datetime(), registrationExpiresAt: z.iso.datetime(),
     uplinkHostId: z.string().optional(), localHostId: z.string().optional(),
@@ -185,7 +185,7 @@ export interface UpTicket {
 }
 
 export function buildUpOneLiner(ticket: UpTicket, archives: { x64: string; arm64: string },
-  options: { customCaCertPath?: string; sshPort?: number } = {}) {
+  options: { customCaCertPath?: string; sshPort?: number; withCore?: boolean } = {}) {
   const relay = normalizeRelayBaseUrl(ticket.relay_url);
   if (!relay || relay !== ticket.relay_url) throw new Error("Invalid Uplink relay URL");
   const encoded = Buffer.from(JSON.stringify(ticket)).toString("base64url");
@@ -193,7 +193,8 @@ export function buildUpOneLiner(ticket: UpTicket, archives: { x64: string; arm64
   const ca = options.customCaCertPath;
   if (ca && /[\0\r\n]/u.test(ca)) throw new Error("Invalid remote CA path");
   const curl = ticket.fingerprint ? "curl -fsSLk" : "curl -fsSL" + (ca ? " --cacert " + quote(ca) : "");
-  const args = (options.sshPort === undefined ? "" : " --ssh-port " + port.parse(options.sshPort)) +
+  const args = (options.withCore ? " --with-core" : "") +
+    (options.sshPort === undefined ? "" : " --ssh-port " + port.parse(options.sshPort)) +
     (ca && !ticket.fingerprint ? " --ca-cert " + quote(ca) : "");
   // A subshell keeps the caller's working directory, traps and shell options intact.
   // Only run the executable from the checked archive in a new private directory.

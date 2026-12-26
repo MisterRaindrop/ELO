@@ -73,6 +73,7 @@ import MoshiCore
 struct UsageAndAccountsView: View {
     @Environment(WorkspaceStore.self) private var store
     @Environment(\.moshiPalette) private var palette
+    @Environment(\.eloLanguage) private var lang
 
     @State private var snapshot: MobileUsageSnapshot?
     @State private var usageClient: MacClient?
@@ -85,6 +86,10 @@ struct UsageAndAccountsView: View {
     @State private var actionMessage: String?
     @State private var recentUsageSessions: [MobileUsageRecentSession] = []
     @State private var showAllRecentUsageSessions = false
+    @State private var failoverPage = SettingsPageState()
+    @State private var failoverScope: SettingsConnection?
+    @State private var autoFailoverOnUsageLimit: Bool?
+    @State private var pendingFailoverValue: Bool?
 
     init() {}
 
@@ -104,36 +109,37 @@ struct UsageAndAccountsView: View {
             providerSection(.claude, title: "Claude Code 账号与额度")
             codexSection
             providerSection(.gemini, title: "Gemini 额度与账号")
+            accountFailoverSection
             Section {
                 if let actionMessage, usageClient === store.macClient {
                     Text(actionMessage)
-                        .font(.footnote)
+                        .font(EloTypography.settingsSubtitle)
                         .foregroundStyle(palette.ink)
-                        .listRowBackground(palette.card)
+                        .lineSpacing(1.5)
+                        .listRowBackground(palette.settingsCard)
                 }
                 if isBusy {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
                         Text("正在同步额度…")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .font(EloTypography.settingsSubtitle)
+                            .foregroundStyle(palette.secondary)
                     }
-                    .listRowBackground(palette.card)
+                    .listRowBackground(palette.settingsCard)
                 } else {
                     Text(syncStatus)
-                        .font(.footnote)
-                        .foregroundStyle(syncFailed ? palette.bad : .secondary)
-                        .listRowBackground(palette.card)
+                        .font(EloTypography.settingsSubtitle)
+                        .foregroundStyle(syncFailed ? palette.bad : palette.secondary)
+                        .lineSpacing(1.5)
+                        .listRowBackground(palette.settingsCard)
                 }
             }
             if !recentUsageSessions.isEmpty {
                 recentUsageSessionsSection
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(palette.background)
+        .eloSettingsListChrome()
         .navigationTitle("用量与账号")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: identity) {
@@ -149,12 +155,22 @@ struct UsageAndAccountsView: View {
                 recentUsageSessions = []
                 showAllRecentUsageSessions = false
             }
+            failoverPage.reset()
+            if failoverScope != runtimeConnection {
+                failoverScope = runtimeConnection
+                autoFailoverOnUsageLimit = nil
+                pendingFailoverValue = nil
+            }
+            async let failover: Void = loadAccountFailover()
             if hasUsageCapability {
                 await refresh(forceRefresh: false)
             }
+            await failover
         }
         .refreshable {
+            async let failover: Void = loadAccountFailover()
             await refresh(forceRefresh: true)
+            await failover
         }
         .confirmationDialog(
             "使用 Codex Reset Credit？",
@@ -169,7 +185,25 @@ struct UsageAndAccountsView: View {
     }
 
     private var identity: RefreshIdentity {
-        RefreshIdentity(client: store.macClient.map(ObjectIdentifier.init), hasUsage: hasUsageCapability)
+        RefreshIdentity(
+            client: store.macClient.map(ObjectIdentifier.init),
+            hasUsage: hasUsageCapability,
+            failoverGeneration: canReadFailover ? store.connectionGeneration : nil
+        )
+    }
+
+    private var runtimeConnection: SettingsConnection {
+        SettingsConnection(store, capability: "mobile:runtime-controls-get")
+    }
+
+    private var canReadFailover: Bool {
+        store.isRemote && store.macClient != nil && store.connectionError == nil && runtimeConnection.canRead
+    }
+
+    private var canEditFailover: Bool {
+        canReadFailover && failoverScope == runtimeConnection
+            && store.capabilities.contains("mobile:account-failover-set")
+            && autoFailoverOnUsageLimit != nil && pendingFailoverValue == nil && !failoverPage.isLoading
     }
 
     private var hasUsageCapability: Bool {
@@ -189,7 +223,7 @@ struct UsageAndAccountsView: View {
                     MoshiAgentBrandIcon(agentType: brandKey, size: 16)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(row.directory.isEmpty ? row.id : row.directory)
-                            .font(.caption.monospaced().weight(.medium))
+                            .font(EloTypography.settingsMono.weight(.medium))
                             .foregroundStyle(palette.ink)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -200,22 +234,22 @@ struct UsageAndAccountsView: View {
                                 Text("· \(AgentTranscript.shortModelName(model))")
                             }
                         }
-                        .font(.caption2)
+                        .font(EloTypography.settingsBadge)
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                     }
                     Spacer(minLength: 6)
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(MobileUsageFormatter.tokens(row.totalTokens))
-                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .font(EloTypography.settingsValue.monospacedDigit().weight(.medium))
                             .foregroundStyle(palette.ink)
                         Text(MobileUsageFormatter.cost(row.cost))
-                            .font(.caption2.monospacedDigit())
+                            .font(EloTypography.settingsBadge.monospacedDigit())
                             .foregroundStyle(palette.secondary)
                     }
                 }
                 .padding(.vertical, 2)
-                .listRowBackground(palette.card)
+                .listRowBackground(palette.settingsCard)
             }
             if recentUsageSessions.count > 6 {
                 Button {
@@ -224,22 +258,26 @@ struct UsageAndAccountsView: View {
                     HStack {
                         Spacer()
                         Text(showAllRecentUsageSessions ? "收起" : "展开全部 \(recentUsageSessions.count) 条记录")
-                            .font(.footnote.weight(.medium))
+                            .font(EloTypography.settingsValue.weight(.medium))
                             .foregroundStyle(palette.link)
                         Spacer()
                     }
                 }
-                .listRowBackground(palette.card)
+                .listRowBackground(palette.settingsCard)
             }
         } header: {
             HStack {
                 Text("最近会话用量 (\(recentUsageSessions.count))")
+                    .font(EloTypography.settingsSectionHeader)
+                    .tracking(EloTypography.settingsSectionHeaderTracking)
+                    .foregroundStyle(palette.secondary)
+                    .textCase(nil)
                 Spacer()
                 if recentUsageSessions.count > 6 {
                     Button(showAllRecentUsageSessions ? "收起" : "展开全部") {
                         showAllRecentUsageSessions.toggle()
                     }
-                    .font(.caption.weight(.semibold))
+                    .font(EloTypography.settingsBadge.weight(.semibold))
                     .foregroundStyle(palette.link)
                     .textCase(nil)
                 }
@@ -285,6 +323,51 @@ struct UsageAndAccountsView: View {
 
     // MARK: Sections
 
+    private var failoverStatus: String? {
+        if pendingFailoverValue != nil { return lang.t("Saving…", zh: "保存中…") }
+        if failoverPage.isLoading { return lang.t("Loading…", zh: "加载中…") }
+        return nil
+    }
+
+    private var accountFailoverSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { pendingFailoverValue ?? autoFailoverOnUsageLimit ?? false },
+                set: { enabled in
+                    Task { await updateAccountFailover(enabled) }
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(lang.t("Auto-Failover on Usage Limit", zh: "额度触顶自动切换备用账号"))
+                        .font(EloTypography.settingsRow)
+                        .tracking(EloTypography.settingsRowTracking)
+                        .foregroundStyle(palette.ink)
+                    Text(lang.t(
+                        "Switch seamlessly when the active account hits quota limits.",
+                        zh: "当前账号触发额度上限时自动接续至健康备用账号。"
+                    ))
+                    .font(EloTypography.settingsSubtitle)
+                    .foregroundStyle(palette.secondary)
+                    .lineSpacing(1.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(palette.switchOn)
+            .disabled(!canEditFailover)
+            .accessibilityIdentifier("usage.autoFailoverToggle")
+            .padding(.vertical, 2)
+            .listRowBackground(palette.settingsCard)
+        } header: {
+            EloSettingsSectionHeader(lang.t("Auto-Failover", zh: "自动故障转移"), detail: failoverStatus)
+        } footer: {
+            if let error = failoverPage.actionError ?? failoverPage.loadError {
+                Text(error)
+                    .font(EloTypography.settingsSectionFooter)
+                    .foregroundStyle(palette.bad)
+            }
+        }
+    }
+
     private func providerSection(_ provider: UsageProvider, title: String) -> some View {
         let synced = syncedUsage(for: provider)
         let accounts = synced?.accounts ?? []
@@ -293,33 +376,39 @@ struct UsageAndAccountsView: View {
             if accounts.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(emptyAccountsMessage(for: provider, synced: synced))
-                        .font(.subheadline)
-                        .foregroundStyle(synced?.status == .error ? palette.bad : .secondary)
+                        .font(EloTypography.settingsSubtitle)
+                        .foregroundStyle(synced?.status == .error ? palette.bad : palette.secondary)
+                        .lineSpacing(1.5)
                     quotaWindowsView(synced?.windows ?? [], fallbackLabel: provider.defaultQuotaLabel, status: synced?.status, statusMessage: synced?.statusMessage)
                 }
                 .padding(.vertical, 4)
-                .listRowBackground(palette.card)
+                .listRowBackground(palette.settingsCard)
             } else {
                 ForEach(accounts) { account in
                     accountRow(account, provider: provider, synced: synced)
                 }
                 if let message = supplementaryStatusMessage(for: synced) {
                     Text(message)
-                        .font(.footnote)
-                        .foregroundStyle(synced?.status == .error ? palette.bad : .secondary)
-                        .listRowBackground(palette.card)
+                        .font(EloTypography.settingsSubtitle)
+                        .foregroundStyle(synced?.status == .error ? palette.bad : palette.secondary)
+                        .lineSpacing(1.5)
+                        .listRowBackground(palette.settingsCard)
                 }
             }
         } header: {
             HStack(spacing: 6) {
-                MoshiAgentBrandIcon(agentType: provider.rawValue, size: 13)
+                MoshiAgentBrandIcon(agentType: provider.rawValue, size: 12.5)
                 Text(title)
+                    .font(EloTypography.settingsSectionHeader)
+                    .tracking(EloTypography.settingsSectionHeaderTracking)
+                    .foregroundStyle(palette.secondary)
+                    .textCase(nil)
             }
         } footer: {
             if accounts.count > 1 && !store.capabilities.contains("mobile:account-switch") {
-                Text("当前 Mac 端 ELO 暂不支持手机端切号，请在 Mac 端切换。")
+                EloSettingsSectionFooter("当前 Mac 端 ELO 暂不支持手机端切号，请在 Mac 端切换。")
             } else if let updated = parseISODate(synced?.updatedAt) {
-                Text("最近采集：\(updated.formatted(date: .abbreviated, time: .shortened))")
+                EloSettingsSectionFooter("最近采集：\(updated.formatted(date: .abbreviated, time: .shortened))")
             }
         }
     }
@@ -331,39 +420,48 @@ struct UsageAndAccountsView: View {
 
         return Section {
             if accounts.isEmpty {
-                VStack(alignment: .leading, spacing: 9) {
+                VStack(alignment: .leading, spacing: 8) {
                     if let label = codex?.plan, !label.isEmpty {
-                        Text(label).font(.body.weight(.medium))
+                        Text(label)
+                            .font(EloTypography.settingsRow)
+                            .tracking(EloTypography.settingsRowTracking)
+                            .foregroundStyle(palette.ink)
                     } else if let message = codexStatusLead(codex) {
                         Text(message)
-                            .font(.subheadline)
-                            .foregroundStyle(codex?.status == .error ? palette.bad : .secondary)
+                            .font(EloTypography.settingsSubtitle)
+                            .foregroundStyle(codex?.status == .error ? palette.bad : palette.secondary)
+                            .lineSpacing(1.5)
                     }
                     quotaWindowsView(codex?.windows ?? [], fallbackLabel: UsageProvider.codex.defaultQuotaLabel, status: codex?.status, statusMessage: codex?.statusMessage)
                 }
                 .padding(.vertical, 4)
-                .listRowBackground(palette.card)
+                .listRowBackground(palette.settingsCard)
             } else {
                 ForEach(accounts) { account in
                     accountRow(account, provider: .codex, synced: codex)
                 }
                 if let message = supplementaryStatusMessage(for: codex) {
                     Text(message)
-                        .font(.footnote)
-                        .foregroundStyle(codex?.status == .error ? palette.bad : .secondary)
-                        .listRowBackground(palette.card)
+                        .font(EloTypography.settingsSubtitle)
+                        .foregroundStyle(codex?.status == .error ? palette.bad : palette.secondary)
+                        .lineSpacing(1.5)
+                        .listRowBackground(palette.settingsCard)
                 }
             }
 
             codexResetCreditRow(credits: credits, activeAccountID: codex?.activeAccountId)
         } header: {
             HStack(spacing: 6) {
-                MoshiAgentBrandIcon(agentType: UsageProvider.codex.rawValue, size: 13)
+                MoshiAgentBrandIcon(agentType: UsageProvider.codex.rawValue, size: 12.5)
                 Text("Codex 额度")
+                    .font(EloTypography.settingsSectionHeader)
+                    .tracking(EloTypography.settingsSectionHeaderTracking)
+                    .foregroundStyle(palette.secondary)
+                    .textCase(nil)
             }
         } footer: {
             if let updated = parseISODate(codex?.updatedAt) {
-                Text("最近采集：\(updated.formatted(date: .abbreviated, time: .shortened))")
+                EloSettingsSectionFooter("最近采集：\(updated.formatted(date: .abbreviated, time: .shortened))")
             }
         }
     }
@@ -372,36 +470,46 @@ struct UsageAndAccountsView: View {
     private func codexResetCreditRow(credits: CodexResetCreditsInfo?, activeAccountID: String?) -> some View {
         let supportsConsume = credits?.supportsConsume == true && store.capabilities.contains("mobile:codex-reset-credit")
         if supportsConsume {
-            Button("使用 Reset Credit", systemImage: "arrow.counterclockwise") {
+            Button {
                 guard let client = store.macClient, canReset else { return }
                 resetTarget = CodexResetTarget(client: client, accountID: activeAccountID)
+            } label: {
+                HStack(spacing: 10) {
+                    RowGlyph(symbol: "arrow.counterclockwise")
+                    Text("使用 Reset Credit")
+                        .font(EloTypography.settingsButton)
+                        .foregroundStyle(canReset ? palette.ink : palette.secondary)
+                }
             }
             .disabled(!canReset)
-            .listRowBackground(palette.card)
+            .listRowBackground(palette.settingsCard)
         }
 
         HStack(spacing: 10) {
-            Label("Reset Credit", systemImage: "arrow.counterclockwise")
-                .font(.subheadline)
+            RowGlyph(symbol: "arrow.counterclockwise")
+            Text("Reset Credit")
+                .font(EloTypography.settingsRow)
+                .tracking(EloTypography.settingsRowTracking)
                 .foregroundStyle(palette.ink)
             Spacer()
             if let count = credits?.availableCount {
                 Text(count > 0 ? "剩余 \(count) 次" : "已用完（0 次）")
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(count > 0 ? palette.ok : .secondary)
+                    .font(EloTypography.settingsValue.monospacedDigit())
+                    .foregroundStyle(count > 0 ? palette.ok : palette.secondary)
             } else {
                 Text(syncedUsage(for: .codex) == nil ? "待同步" : "暂无余额数据")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(EloTypography.settingsValue)
+                    .foregroundStyle(palette.secondary)
             }
         }
-        .listRowBackground(palette.card)
+        .listRowBackground(palette.settingsCard)
 
         if !supportsConsume, let count = credits?.availableCount, count > 0 {
             Text("当前仅支持在手机端查看余额，如需使用 Reset Credit 请在 ELO 桌面端操作。")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .listRowBackground(palette.card)
+                .font(EloTypography.settingsSubtitle)
+                .foregroundStyle(palette.secondary)
+                .lineSpacing(1.5)
+                .listRowBackground(palette.settingsCard)
         }
     }
 
@@ -414,17 +522,18 @@ struct UsageAndAccountsView: View {
             guard canTapSwitch, let client = store.macClient else { return }
             Task { await switchAccount(account, provider: provider, client: client) }
         } label: {
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(account.label)
-                                .font(.body.weight(.medium))
+                                .font(EloTypography.settingsRow)
+                                .tracking(EloTypography.settingsRowTracking)
                                 .foregroundStyle(palette.ink)
                             if account.isSystem == true {
                                 Text("系统")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
+                                    .font(EloTypography.settingsBadge)
+                                    .foregroundStyle(palette.secondary)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(palette.fill, in: Capsule())
@@ -432,23 +541,30 @@ struct UsageAndAccountsView: View {
                         }
                         if let plan = account.plan, !plan.isEmpty {
                             Text(plan)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(EloTypography.settingsSubtitle)
+                                .foregroundStyle(palette.secondary)
                         }
                     }
                     Spacer()
                     if isCurrent {
-                        Label("当前", systemImage: "checkmark.circle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(palette.ok)
+                        HStack(spacing: 3) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11.5))
+                            Text("当前")
+                                .font(EloTypography.settingsBadge)
+                        }
+                        .foregroundStyle(palette.ok)
                     } else if !account.authenticated {
                         Text("未登录")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(EloTypography.settingsBadge)
+                            .foregroundStyle(palette.secondary)
                     } else if store.capabilities.contains("mobile:account-switch") {
                         Text("切换")
-                            .font(.footnote)
-                            .foregroundStyle(palette.secondary)
+                            .font(EloTypography.settingsBadge)
+                            .foregroundStyle(palette.ink)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(palette.fill, in: Capsule())
                     }
                 }
 
@@ -461,13 +577,13 @@ struct UsageAndAccountsView: View {
                     )
                 }
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 3)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!canTapSwitch)
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
-        .listRowBackground(palette.card)
+        .listRowBackground(palette.settingsCard)
     }
 
     @ViewBuilder
@@ -487,10 +603,10 @@ struct UsageAndAccountsView: View {
                 Capsule().fill(palette.track).frame(height: 4).accessibilityHidden(true)
                 Text(emptyQuotaDetailLabel(status: status, statusMessage: statusMessage))
             }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
+            .font(EloTypography.settingsSubtitle)
+            .foregroundStyle(palette.secondary)
         } else {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
                 ForEach(windows) { window in
                     quotaMeter(window)
                 }
@@ -499,23 +615,25 @@ struct UsageAndAccountsView: View {
     }
 
     private func quotaMeter(_ quota: QuotaWindow) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             ProgressView(value: min(100, max(0, quota.usedPercent)), total: 100) {
                 Text(quota.label)
+                    .font(EloTypography.settingsSubtitle)
             } currentValueLabel: {
                 Text((quota.usedPercent / 100).formatted(.percent.precision(.fractionLength(0))))
-                    .monospacedDigit()
+                    .font(EloTypography.settingsValue.monospacedDigit())
             }
             .tint(quota.usedPercent >= 85 ? palette.needDot : palette.link)
 
             if let resetsAt = parseISODate(quota.resetsAt) {
                 Text("重置时间 \(resetsAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(EloTypography.settingsSubtitle)
             } else {
                 Text("重置时间未提供")
+                    .font(EloTypography.settingsSubtitle)
             }
         }
-        .font(.footnote)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(palette.secondary)
     }
 
     // MARK: Messaging
@@ -574,6 +692,36 @@ struct UsageAndAccountsView: View {
     }
 
     // MARK: Actions
+
+    private func loadAccountFailover() async {
+        guard canReadFailover, pendingFailoverValue == nil else { return }
+        failoverPage.actionError = nil
+        guard let controls = await failoverPage.load(
+            hasSnapshot: autoFailoverOnUsageLimit != nil,
+            connection: { runtimeConnection },
+            fetch: store.fetchMobileRuntimeControls
+        ) else { return }
+        autoFailoverOnUsageLimit = controls.autoFailoverOnUsageLimit
+    }
+
+    private func updateAccountFailover(_ enabled: Bool) async {
+        guard canEditFailover, enabled != autoFailoverOnUsageLimit else { return }
+        let scope = runtimeConnection
+        Haptics.select()
+        pendingFailoverValue = enabled
+        failoverPage.actionError = nil
+        defer { if scope == runtimeConnection { pendingFailoverValue = nil } }
+        do {
+            let updated = try await store.setMobileAccountFailover(enabled)
+            guard !Task.isCancelled, scope == runtimeConnection else { return }
+            autoFailoverOnUsageLimit = updated.autoFailoverOnUsageLimit
+            Haptics.success()
+        } catch {
+            guard !Task.isCancelled, scope == runtimeConnection else { return }
+            Haptics.warning()
+            failoverPage.actionError = error.localizedDescription
+        }
+    }
 
     private func refresh(forceRefresh: Bool) async {
         guard let client = store.macClient, !isBusy else { return }
@@ -646,6 +794,7 @@ struct UsageAndAccountsView: View {
 private struct RefreshIdentity: Equatable, Sendable {
     let client: ObjectIdentifier?
     let hasUsage: Bool
+    let failoverGeneration: UUID?
 }
 
 private struct CodexResetTarget: Sendable {

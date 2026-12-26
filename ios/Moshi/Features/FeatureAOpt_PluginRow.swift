@@ -13,49 +13,50 @@ struct PluginWorkerRow: View {
     @Environment(\.moshiPalette) private var palette
     @Environment(\.eloLanguage) private var lang
 
+    /// Compact in-row action text (restart capsule): 12pt Medium.
+    private static let compactControl = Font.system(size: 12, weight: .medium)
+
     var body: some View {
         let plugin = row.plugin
         let isBusy = isToggling || isRestarting
         let visualState = row.state
         let sanitizedError = row.error
 
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             // Top row: icon, name + version, enable toggle
             HStack(alignment: .center, spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    Circle()
                         .fill(palette.fill)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(palette.line, lineWidth: 0.5)
-                        )
+                        .overlay(Circle().strokeBorder(palette.line, lineWidth: 0.5))
                     Image(systemName: "puzzlepiece.extension")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(plugin.enabled ? palette.ink : palette.secondary)
                 }
-                .frame(width: 34, height: 34)
+                .frame(width: 32, height: 32)
                 .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(plugin.name)
-                            .font(.subheadline.weight(.semibold))
+                            .font(EloTypography.settingsRow)
+                            .tracking(EloTypography.settingsRowTracking)
                             .foregroundStyle(plugin.enabled ? palette.ink : palette.secondary)
                             .lineLimit(1)
 
                         if let versionText = Self.formattedVersion(plugin.version) {
                             Text(versionText)
-                                .font(.caption2.monospaced())
+                                .font(EloTypography.settingsMono)
                                 .foregroundStyle(palette.secondary)
                                 .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
+                                .padding(.vertical, 1.5)
                                 .background(palette.fill, in: Capsule())
                                 .lineLimit(1)
                         }
                     }
 
                     Text(plugin.id)
-                        .font(.caption2.monospaced())
+                        .font(EloTypography.settingsMono)
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -65,7 +66,7 @@ struct PluginWorkerRow: View {
 
                 HStack(spacing: 6) {
                     Text(lang.t("Enable", zh: "启用"))
-                        .font(.caption2.weight(.medium))
+                        .font(EloTypography.settingsSubtitle)
                         .foregroundStyle(palette.secondary)
 
                     if isToggling {
@@ -84,7 +85,7 @@ struct PluginWorkerRow: View {
                             )
                         )
                         .labelsHidden()
-                        .tint(palette.ok)
+                        .tint(palette.switchOn)
                         .disabled(isBusy || !canToggle)
                     }
                 }
@@ -96,7 +97,7 @@ struct PluginWorkerRow: View {
 
                 if plugin.hasWorker, let restarted = Self.formattedTimestamp(plugin.lastRestartAt, language: lang) {
                     Text(lang.t("Restarted \(restarted)", zh: "重启于 \(restarted)"))
-                        .font(.caption2.monospacedDigit())
+                        .font(EloTypography.settingsSubtitle.monospacedDigit())
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
@@ -110,15 +111,15 @@ struct PluginWorkerRow: View {
 
             // Optional sanitized workerError callout
             if let sanitizedError {
-                HStack(alignment: .top, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
+                        .font(EloTypography.settingsSubtitle)
                         .foregroundStyle(palette.bad)
-                        .padding(.top, 1)
 
                     Text(sanitizedError)
-                        .font(.caption)
+                        .font(EloTypography.settingsSubtitle)
                         .foregroundStyle(palette.bad)
+                        .lineSpacing(1.5)
                         .fixedSize(horizontal: false, vertical: true)
                         .lineLimit(4)
                 }
@@ -132,7 +133,7 @@ struct PluginWorkerRow: View {
                 )
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 5)
     }
 
     private func workerStatusPill(for plugin: MobilePluginStatus, state: WorkerVisualState) -> some View {
@@ -148,12 +149,12 @@ struct PluginWorkerRow: View {
                     .frame(width: 6, height: 6)
             }
             Text(style.label)
-                .font(.caption2.weight(.semibold))
+                .font(EloTypography.settingsBadge)
                 .foregroundStyle(style.foreground)
                 .lineLimit(1)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.vertical, 3.5)
         .background(style.background, in: Capsule())
         .accessibilityElement(children: .combine)
     }
@@ -176,10 +177,10 @@ struct PluginWorkerRow: View {
                         .tint(emphasized ? palette.onAccent : palette.ink)
                 } else {
                     Image(systemName: "arrow.clockwise")
-                        .font(.caption2.weight(.semibold))
+                        .font(EloTypography.settingsBadge.weight(.semibold))
                 }
                 Text(lang.t("Restart Worker", zh: "重启后台程序"))
-                    .font(.caption.weight(.semibold))
+                    .font(Self.compactControl)
                     .lineLimit(1)
             }
             .foregroundStyle(
