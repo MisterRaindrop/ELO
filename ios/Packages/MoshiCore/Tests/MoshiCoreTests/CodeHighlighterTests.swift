@@ -65,6 +65,14 @@ struct CodeHighlighterTests {
         #expect(CodeHighlighter.tokenize(long, language: "unknown") == [[.init(kind: .plain, text: prefix)]])
     }
 
+    @Test func tokenizeAllPreservesLinesBeyondHighlightBudget() {
+        let lines = (1...500).map { "let line\($0) = \($0)" }
+        let rows = CodeHighlighter.tokenizeAll(lines.joined(separator: "\n"), language: "swift")
+        #expect(rows.count == 500)
+        #expect(rows[0].contains { $0.kind == .keyword && $0.text == "let" })
+        #expect(rows[499] == [.init(kind: .plain, text: "let line500 = 500")])
+    }
+
     private func visible(_ source: String, _ language: String) -> [CodeToken] {
         CodeHighlighter.tokenize(source, language: language).flatMap { $0 }.filter { $0.kind != .plain }
     }

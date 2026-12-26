@@ -10,6 +10,9 @@ struct BotCardContext {
     /// The Mac routes replies to a waiting execution (`replyToExecutionId`).
     var canReply = false
     var canAnswer: Bool { canReply }
+    /// Scoped signature of only the executions/approvals relevant to this conversation's messages,
+    /// avoiding full-list row reconfigurations when unrelated Bots update in the global snapshot.
+    private(set) var signature: Int = 0
 
     func execution(_ id: String?) -> JSONValue? { id.flatMap { executionsByID[$0] } }
     func hasApproval(_ id: String) -> Bool { approvalIDs.contains(id) }
@@ -27,12 +30,28 @@ struct BotCardContext {
             if let id = execution["id"].string { executionsByID[id] = execution }
         }
         approvalIDs = Set(snapshot["pendingApprovals"].array.compactMap { $0["id"].string })
+        var referencedApprovals = Set<String>()
         for message in messages {
             if let id = message["meta"]["executionId"].string, let messageID = message["id"].string {
                 latestForExecution[id] = messageID
             }
+            if let approvalID = message["meta"]["approvalId"].string, !approvalID.isEmpty {
+                referencedApprovals.insert(approvalID)
+            }
         }
         canReply = capabilities.contains("mobile:bot-answer-question")
+        var hasher = Hasher()
+        hasher.combine(canReply)
+        for executionID in latestForExecution.keys.sorted() {
+            hasher.combine(executionID)
+            hasher.combine(latestForExecution[executionID])
+            hasher.combine(executionsByID[executionID])
+        }
+        for approvalID in referencedApprovals.sorted() {
+            hasher.combine(approvalID)
+            hasher.combine(approvalIDs.contains(approvalID))
+        }
+        signature = hasher.finalize()
     }
     init() {}
 }

@@ -111,6 +111,8 @@ struct MinimalBotModelChoice: Identifiable, Equatable, Hashable, Sendable {
         if let runHostID {
             draft["runHostId"] = .string(runHostID)
             if !allowAllHosts { draft["hostIds"] = [.string(runHostID)] }
+        } else if !allowAllHosts {
+            draft["allowAllHosts"] = .bool(false)
         }
         if selectedModelID != "default" {
             let choice = selectedModel
@@ -126,6 +128,10 @@ struct MinimalBotModelChoice: Identifiable, Equatable, Hashable, Sendable {
 
     func submit(store: WorkspaceStore) async -> String? {
         guard canCreate else { return nil }
+        guard allowAllHosts || runHostID != nil else {
+            errorMessage = "关闭「允许访问全部主机」时请先选择一台默认主机。"
+            return nil
+        }
         guard !store.isRemote || store.capabilities.contains("mobile:bot-create") else {
             errorMessage = "请先更新 Mac 手机连接服务，再新建 Bot。"
             return nil

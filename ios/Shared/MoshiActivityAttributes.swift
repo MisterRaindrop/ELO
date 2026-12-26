@@ -97,4 +97,11 @@ struct ActivityApproval: Codable, Hashable, Sendable {
     static func session(hostID: String, sessionID: String, permissionSeq: Double) -> Self {
         .init(kind: "session", hostID: hostID, sessionID: sessionID, permissionSeq: permissionSeq)
     }
+
+    /// Stable identifier binding a lock-screen tap to this exact approval request so a
+    /// newer request arriving during Face ID unlock cannot be approved by mistake.
+    var token: String {
+        let seqText = permissionSeq.map { String(Int64($0)) } ?? ""
+        return "\(kind)|\(executionID ?? "")|\(approvalID ?? "")|\(hostID ?? "")|\(sessionID ?? "")|\(seqText)"
+    }
 }

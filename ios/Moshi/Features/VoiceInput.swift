@@ -475,7 +475,10 @@ private final class ConverterBox: @unchecked Sendable {
 
     private var recorder: VoiceRecorder?
     private var recognizer: SpeechRecognizing?
+    /// Bounded pre-connect / online-fallback PCM ring (max 30s at 16kHz mono = ~1.92 MB).
+    private static let maxFallbackSamples = 16_000 * 30
     private var audio: [Float] = []
+    private var fallbackAvailable = false
     /// False while the recognizer connects; audio piles up in `audio` and goes in once it is ready.
     private var ready = false
     private var watchdog: Task<Void, Never>?
@@ -538,35 +541,43 @@ private final class ConverterBox: @unchecked Sendable {
 
     private func use(_ next: SpeechRecognizing, engine: Engine, plan: HotwordPlan, fallback: Bool) async {
         self.engine = engine
+        self.fallbackAvailable = fallback
         recognizer = next; ready = false
-        next.onText = { [weak self] response in
-            guard let self, self.recognizer === next else { return }
+        next.onText = { [weak self, weak next] response in
+            guard let self, let next, self.recognizer === next else { return }
             self.text = response.text
             self.settled = response.settled
         }
-        next.onFailure = { [weak self] error in
-            guard let self, self.recognizer === next else { return }
+        next.onFailure = { [weak self, weak next] error in
+            guard let self, let next, self.recognizer === next else { return }
             log.error("voice \(engine == .volcano ? "volcano" : "apple", privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
             if fallback { Task { await self.handOver(plan: plan, why: "在线识别出错，后面改用离线识别") } }
             else { self.lastError = error.localizedDescription }
         }
         do {
             try await next.start(plan: plan)
-            guard recognizer === next, phase != .idle else { next.cancel(); return }
+            guard recognizer === next, phase != .idle else {
+                next.onText = nil; next.onFailure = nil; next.cancel(); return
+            }
             // Everything recorded while connecting goes in first, then the live audio.
             // (A release while connecting has already handed it everything.)
-            if !ready { next.append(audio); ready = true }
+            if !ready {
+                next.append(audio)
+                ready = true
+                if !fallback { audio.removeAll(keepingCapacity: false) }
+            }
         } catch {
             log.error("voice start failed: \(error.localizedDescription, privacy: .public)")
+            next.onText = nil; next.onFailure = nil
             if fallback { await handOver(plan: plan, why: "火山连不上，这次用离线识别"); return }
             stop(error: error.localizedDescription); return
         }
         watchdog?.cancel()
         if fallback, VoiceSettings.shared.preferences.quickSwitch {
             // Volcano answers every packet; silence for a moment after audio started means a bad line.
-            watchdog = Task { [weak self] in
+            watchdog = Task { [weak self, weak next] in
                 try? await Task.sleep(for: .seconds(1.5))
-                guard let self, !Task.isCancelled, self.recognizer === next, !next.heardBack, self.phase == .listening else { return }
+                guard let self, let next, !Task.isCancelled, self.recognizer === next, !next.heardBack, self.phase == .listening else { return }
                 await self.handOver(plan: plan, why: "在线没响应，改用离线识别，录好的音不丢")
             }
         }
@@ -575,16 +586,23 @@ private final class ConverterBox: @unchecked Sendable {
     /// Online stalled or failed: the phone's recognizer takes over and hears the whole press again.
     private func handOver(plan: HotwordPlan, why: String) async {
         guard engine == .volcano, phase == .listening || phase == .starting else { return }
+        recognizer?.onText = nil
+        recognizer?.onFailure = nil
         recognizer?.cancel()
         guard AppleRecognizer.supportsOffline else { lastError = VoiceFailure.offlineUnsupported.localizedDescription; return }
         note = why
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        MoshiHaptics.play(.errorOrAbort)
         await use(AppleRecognizer(punctuation: VoiceSettings.shared.preferences.punctuation), engine: .apple, plan: plan, fallback: false)
     }
 
     private func take(_ samples: [Float], level: Float) {
         guard phase == .listening || phase == .starting else { return }
-        audio += samples
+        if !ready || fallbackAvailable {
+            audio += samples
+            if audio.count > Self.maxFallbackSamples {
+                audio.removeFirst(audio.count - Self.maxFallbackSamples)
+            }
+        }
         if ready { recognizer?.append(samples) }
         levels.removeFirst(); levels.append(level)
     }
@@ -598,16 +616,24 @@ private final class ConverterBox: @unchecked Sendable {
         guard phase == .listening else { return nil }
         // Still connecting: what was recorded has not reached the recognizer yet.
         if !ready, let recognizer { ready = true; recognizer.append(audio) }
+        audio.removeAll(keepingCapacity: false)
+        fallbackAvailable = false
         watchdog?.cancel()
+        recorder?.onSamples = nil
         recorder?.stop(); recorder = nil
         guard zone != .cancel else {
+            recognizer?.onText = nil
+            recognizer?.onFailure = nil
             recognizer?.cancel(); recognizer = nil
             phase = .idle
             return nil
         }
         phase = .finishing
-        let final = await recognizer?.finish() ?? text
-        if let volcano = recognizer as? VolcanoRecognizer { VoiceSettings.shared.addOnline(seconds: volcano.sentSeconds) }
+        let activeRecognizer = recognizer
+        let final = await activeRecognizer?.finish() ?? text
+        if let volcano = activeRecognizer as? VolcanoRecognizer { VoiceSettings.shared.addOnline(seconds: volcano.sentSeconds) }
+        activeRecognizer?.onText = nil
+        activeRecognizer?.onFailure = nil
         recognizer = nil
         phase = .idle
         let trimmed = final.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -618,7 +644,12 @@ private final class ConverterBox: @unchecked Sendable {
 
     private func stop(error: String?) {
         watchdog?.cancel()
+        audio.removeAll(keepingCapacity: false)
+        fallbackAvailable = false
+        recorder?.onSamples = nil
         recorder?.stop(); recorder = nil
+        recognizer?.onText = nil
+        recognizer?.onFailure = nil
         recognizer?.cancel(); recognizer = nil
         if let error {
             lastError = error

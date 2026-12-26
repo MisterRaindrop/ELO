@@ -424,7 +424,7 @@ import MoshiCore
         var scheduled = Set<String>()
         let runOrder = ([activeSessionID].compactMap { $0 } + preferred + recency.reversed())
             .filter { scheduled.insert($0).inserted }
-        let relay = client?.credentials.relay != nil
+        let relay = client?.credentials.relay != nil || client?.isUplink == true
         let warmLimit = min(limit - 1, relay ? 1 : 3)
         let warmIDs = Set(runOrder.filter(eligible).prefix(warmLimit))
         for entry in entries.values where entry !== activeEntry && !warmIDs.contains(entry.id) { stopTerminal(in: entry) }

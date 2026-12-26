@@ -183,8 +183,10 @@ extension MacClient: LiveTerminalTransport {
         receivedLiveBytes = true
         view?.receiveOutput(text)
         echoPredictor.setAlternateScreen(view?.alternateScreenEnabled ?? false)
-        let prediction = echoPredictor.observeServerOutput(text)
-        if prediction.isActive || !predictedEchoText.isEmpty { updatePredictedEcho(prediction.text) }
+        if predictiveEchoEnabled || !predictedEchoText.isEmpty {
+            let prediction = echoPredictor.observeServerOutput(text)
+            if prediction.isActive || !predictedEchoText.isEmpty { updatePredictedEcho(prediction.text) }
+        }
         TerminalFrameBuffer.appendHistory(text, to: &recentOutput)
         scheduleViewportCapture()
         outputObserver?()
@@ -193,7 +195,8 @@ extension MacClient: LiveTerminalTransport {
     /// Both transports pull the next response only after this returns. Apply
     /// backpressure to the source instead of growing Ghostty's serial queue.
     private func waitForParser(run: UUID) async throws {
-        guard frame.isEmpty, let view, view.surface != nil, view.pendingOutputByteCount >= 512 * 1024 else { return }
+        guard let view, view.surface != nil, view.pendingOutputByteCount >= 512 * 1024 else { return }
+        if !frame.isEmpty { flushFrame() }
         while runID == run, self.view === view, view.surface != nil, view.pendingOutputByteCount > 128 * 1024 {
             try await Task.sleep(for: .milliseconds(4))
         }
@@ -353,14 +356,19 @@ extension MacClient: LiveTerminalTransport {
             // Layout may have changed while opening, or another client (such as desktop) may have
             // resized the PTY while this stream was suspended.
             if opened.resumed || columns != openingColumns || rows != openingRows { updateSize(columns: columns, rows: rows) }
-            let resumedGrid = opened.resumed && canResumeGrid && !(opened.initialOutput?.reset ?? false)
+            let initialTruncated = opened.initialOutput?.truncated == true
+            let resumedGrid = opened.resumed && canResumeGrid && !(opened.initialOutput?.reset ?? false) && !initialTruncated
             if !resumedGrid, opened.initialOutput?.reset != true { resetGrid() }
             var cursor = resumedGrid ? resume?.lastCursor ?? 0 : 0
             if let initial = opened.initialOutput {
                 applyOutput(initial)
                 cursor = initial.cursor
             }
-            persistResume(generation: opened.generation, cursor: cursor)
+            if initialTruncated {
+                hydrateResumeState(nil)
+            } else {
+                persistResume(generation: opened.generation, cursor: cursor)
+            }
             if opened.initialOutput?.exitCode != nil { return nil }
             func confirmLive() {
                 if firstLiveReadAt == nil { firstLiveReadAt = .now }
@@ -370,7 +378,11 @@ extension MacClient: LiveTerminalTransport {
             func consume(_ output: TerminalOutput) {
                 cursor = output.cursor
                 applyOutput(output, confirmedTransport: opened.transport)
-                persistResume(generation: opened.generation, cursor: cursor)
+                if output.truncated {
+                    hydrateResumeState(nil)
+                } else {
+                    persistResume(generation: opened.generation, cursor: cursor)
+                }
             }
             if prefersBinaryStream, client.supportsBinaryTerminalStream {
                 // The open reply confirms the PTY attachment. Stream frames
@@ -476,7 +488,7 @@ extension MacClient: LiveTerminalTransport {
     }
 
     private func applyOutput(_ output: TerminalOutput, confirmedTransport: String? = nil) {
-        if output.reset {
+        if output.reset || output.truncated {
             lastResyncedAt = Date()
             resetGrid()
             if output.data.isEmpty { snapshot?.received() }

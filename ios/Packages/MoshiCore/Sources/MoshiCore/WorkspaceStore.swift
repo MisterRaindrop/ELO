@@ -13,14 +13,86 @@ import Observation
 
 @MainActor public final class FileWorkspacePersistence: RecoverableWorkspacePersistence {
     public let url: URL
-    public init(url: URL) { self.url = url }
+    public let asyncWrites: Bool
+    private let writeQueue: DispatchQueue
+    private var pendingDocument: WorkspaceDocument?
+    private var pendingGeneration: UInt64 = 0
+    private var scheduledWorkItem: DispatchWorkItem?
+    private var lastAsyncWriteError: Error?
+
+    public init(url: URL, asyncWrites: Bool = false) {
+        self.url = url
+        self.asyncWrites = asyncWrites
+        self.writeQueue = DispatchQueue(label: "com.moshi.workspace-persistence", qos: .utility)
+    }
+
     public func load() throws -> WorkspaceDocument? {
+        flush()
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let document = try JSONDecoder().decode(WorkspaceDocument.self, from: Data(contentsOf: url))
         guard document.version == 1 else { throw WorkspaceError.incompatibleDocument }
         return document
     }
+
     public func save(_ document: WorkspaceDocument) throws {
+        guard asyncWrites else {
+            try saveImmediate(document)
+            return
+        }
+        pendingGeneration &+= 1
+        let generation = pendingGeneration
+        pendingDocument = document
+        scheduledWorkItem?.cancel()
+        let targetURL = url
+        let work = DispatchWorkItem { [weak self] in
+            do {
+                try Self.writeAtomically(document, to: targetURL)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.pendingGeneration == generation else { return }
+                    self.pendingDocument = nil
+                    self.scheduledWorkItem = nil
+                    self.lastAsyncWriteError = nil
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.pendingGeneration == generation else { return }
+                    self.lastAsyncWriteError = error
+                }
+            }
+        }
+        scheduledWorkItem = work
+        writeQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
+    }
+
+    /// Writes immediately and synchronously on the caller's thread (draining any queued async write first).
+    public func saveImmediate(_ document: WorkspaceDocument) throws {
+        pendingGeneration &+= 1
+        scheduledWorkItem?.cancel()
+        scheduledWorkItem = nil
+        pendingDocument = nil
+        writeQueue.sync {}
+        try Self.writeAtomically(document, to: url)
+        lastAsyncWriteError = nil
+    }
+
+    /// Synchronously drains any debounced background write so disk reflects the latest in-memory state.
+    public func flush() {
+        scheduledWorkItem?.cancel()
+        scheduledWorkItem = nil
+        if let pending = pendingDocument {
+            pendingGeneration &+= 1
+            pendingDocument = nil
+            let targetURL = url
+            writeQueue.sync {
+                do { try Self.writeAtomically(pending, to: targetURL) }
+                catch { /* best-effort flush */ }
+            }
+        } else {
+            writeQueue.sync {}
+        }
+    }
+
+    private nonisolated static func writeAtomically(_ document: WorkspaceDocument, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(document).write(to: url, options: .atomic)
     }
@@ -38,6 +110,7 @@ import Observation
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
     public func rebuild(_ document: WorkspaceDocument) throws {
+        flush()
         // Encode first; an invalid replacement must never touch the old bytes.
         let replacement = try JSONEncoder().encode(document)
         let manager = FileManager.default
@@ -193,7 +266,8 @@ import Observation
         // cannot establish which grant produced an offline workspace.
         let directory = URL.applicationSupportDirectory.appending(path: "Moshi", directoryHint: .isDirectory)
         let persistence: any WorkspacePersistence = supplied ?? FileWorkspacePersistence(
-            url: directory.appending(path: "live-\(client.credentials.pairingCacheKey).json")
+            url: directory.appending(path: "live-\(client.credentials.pairingCacheKey).json"),
+            asyncWrites: true
         )
         canSave = false
         resetMobileAccountSwitch()
@@ -611,9 +685,19 @@ import Observation
     private func savePendingTaskCreation(_ draft: TaskCreationDraft?) throws {
         guard isRemote, canSave, let remotePersistence else { throw MacError.server("无法保存创建记录，请先恢复本地缓存。") }
         var next = preferences; next.pendingTaskCreation = draft
-        try remotePersistence.save(WorkspaceDocument(snapshot: snapshot, preferences: next))
+        let doc = WorkspaceDocument(snapshot: snapshot, preferences: next)
+        if let file = remotePersistence as? FileWorkspacePersistence {
+            try file.saveImmediate(doc)
+        } else {
+            try remotePersistence.save(doc)
+        }
         canSave = false; preferences = next; canSave = true
         persistenceError = nil
+    }
+
+    public func flushPersistence() {
+        (remotePersistence as? FileWorkspacePersistence)?.flush()
+        (persistence as? FileWorkspacePersistence)?.flush()
     }
     private func applyRemote(_ value: WorkspaceSnapshot, updateSyncTime: Bool = true) {
         let snapshotChanged = replaceSnapshot(value)

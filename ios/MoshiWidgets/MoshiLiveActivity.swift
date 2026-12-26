@@ -130,8 +130,8 @@ struct MoshiLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 8) {
                         HeadlineView(state: state, phase: phase, size: 15, lines: 2)
-                        if phase == .needsYou, state.approval != nil {
-                            DecisionButtons(activityID: context.activityID, height: 35)
+                        if phase == .needsYou, let approval = state.approval {
+                            DecisionButtons(activityID: context.activityID, approvalToken: approval.token, height: 35)
                         } else if let step = state.step, let steps = state.steps, steps > 0 {
                             StepProgressRow(step: step, steps: steps, color: phase.accent)
                         } else {
@@ -181,8 +181,8 @@ private struct LockCard: View {
 
             HeadlineView(state: state, phase: phase, size: 15.5, lines: 2)
 
-            if phase == .needsYou, state.approval != nil {
-                DecisionButtons(activityID: activityID, height: 38)
+            if phase == .needsYou, let approval = state.approval {
+                DecisionButtons(activityID: activityID, approvalToken: approval.token, height: 38)
             } else if let step = state.step, let steps = state.steps, steps > 0 {
                 StepProgressRow(step: step, steps: steps, color: phase.accent)
             }
@@ -386,11 +386,12 @@ private struct MetadataFooter: View {
 /// Interactive approve / deny capsules answered directly from Lock Screen or Dynamic Island.
 private struct DecisionButtons: View {
     let activityID: String
+    let approvalToken: String?
     let height: CGFloat
 
     var body: some View {
         HStack(spacing: 8) {
-            Button(intent: DecideActivityIntent(activityID: activityID, approve: false)) {
+            Button(intent: DecideActivityIntent(activityID: activityID, approve: false, approvalToken: approvalToken)) {
                 HStack(spacing: 5) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11.5, weight: .bold))
@@ -404,7 +405,7 @@ private struct DecisionButtons: View {
             }
             .buttonStyle(.plain)
 
-            Button(intent: DecideActivityIntent(activityID: activityID, approve: true)) {
+            Button(intent: DecideActivityIntent(activityID: activityID, approve: true, approvalToken: approvalToken)) {
                 HStack(spacing: 5) {
                     Image(systemName: "checkmark")
                         .font(.system(size: 11.5, weight: .bold))

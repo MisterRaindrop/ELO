@@ -63,6 +63,40 @@ public enum CodeHighlighter {
         return lines.prefix(maxLines).map { lexer.tokenize($0) }
     }
 
+    /// Tokenizes the entire source without dropping lines past `maxLines`/`maxBytes`:
+    /// lines within the highlight budget are syntax-highlighted and remaining lines
+    /// are preserved verbatim as `.plain` tokens.
+    public static func tokenizeAll(_ source: String, language: String) -> [[CodeToken]] {
+        let allLines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let language = CodeLanguage(hint: language)
+        if language == .plain { return allLines.map { wholeLine($0, kind: .plain) } }
+        var rows: [[CodeToken]] = []
+        rows.reserveCapacity(allLines.count)
+        var byteBudget = maxBytes
+        if language == .diff {
+            var diff = DiffTokenizer()
+            for (index, line) in allLines.enumerated() {
+                if index < maxLines && byteBudget >= line.utf8.count {
+                    byteBudget -= line.utf8.count
+                    rows.append(wholeLine(line, kind: diff.kind(line)))
+                } else {
+                    rows.append(wholeLine(line, kind: .plain))
+                }
+            }
+            return rows
+        }
+        var lexer = LineTokenizer(language: language)
+        for (index, line) in allLines.enumerated() {
+            if index < maxLines && byteBudget >= line.utf8.count {
+                byteBudget -= line.utf8.count
+                rows.append(lexer.tokenize(line))
+            } else {
+                rows.append(wholeLine(line, kind: .plain))
+            }
+        }
+        return rows
+    }
+
     private static func wholeLine(_ line: Substring, kind: CodeTokenKind) -> [CodeToken] {
         line.isEmpty ? [] : [CodeToken(kind: kind, text: String(line))]
     }
