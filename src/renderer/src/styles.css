@@ -478,11 +478,12 @@ time,
 }
 
 .workspace {
-  display: grid;
+  position: relative;
+  display: flex;
+  flex-direction: row;
   height: 100%;
   min-width: 0;
   min-height: 0;
-  grid-template-rows: var(--elo-topbar-height, 46px) minmax(0, 1fr);
   overflow: hidden;
   background: var(--mac-window);
 }
@@ -490,6 +491,49 @@ time,
 /* Hidden (still mounted) while a Bot conversation is shown. */
 .workspace[hidden] {
   display: none;
+}
+
+.workspace--dock-right {
+  flex-direction: row;
+}
+
+.workspace--dock-left {
+  flex-direction: row-reverse;
+}
+
+.workspace--dock-bottom {
+  flex-direction: column;
+}
+
+.workspace--dock-top {
+  flex-direction: column-reverse;
+}
+
+.workspace--dock-floating {
+  flex-direction: row;
+}
+
+.workspace__main {
+  display: grid;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  grid-template-rows: var(--elo-topbar-height, 46px) minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.workspace--dock-top > .workspace__main,
+.workspace--dock-bottom > .workspace__main {
+  width: 100%;
+  height: auto;
+  flex: 1 1 0%;
+}
+
+.workspace--dock-floating > .workspace__main {
+  width: 100%;
+  height: 100%;
+  flex: 1 1 100%;
 }
 
 .workspace__content {

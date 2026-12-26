@@ -177,7 +177,7 @@
   flex: 0 0 auto;
   min-width: 0;
   min-height: 0;
-  background: var(--elo-sidebar, var(--mac-window));
+  background: var(--elo-sidebar, var(--mac-panel));
   color: var(--elo-fg, var(--mac-text));
   overflow: hidden;
 }
@@ -249,15 +249,18 @@
 .right-surface-tabbar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  height: 40px;
-  padding: 0 10px;
+  gap: 6px;
+  height: var(--elo-topbar-height, 46px);
+  padding: 0 12px 0 10px;
   flex: 0 0 auto;
-  border-bottom: 1px solid var(--elo-border, var(--mac-separator));
-  background: var(--elo-sidebar, var(--mac-window));
+  background: var(--elo-sidebar, var(--mac-panel));
   user-select: none;
   cursor: grab;
   touch-action: none;
+}
+
+.hub-layout--sidebar-hidden .right-surface-panel--dock-left .right-surface-tabbar {
+  padding-left: 84px;
 }
 
 .right-surface-panel--dock-floating .right-surface-tabbar {
@@ -357,10 +360,14 @@
 .right-surface-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding-left: 6px;
-  border-left: 1px solid var(--mac-separator);
+  gap: 3px;
   cursor: default;
+}
+
+.right-surface-dock-menu--context {
+  position: fixed;
+  right: auto;
+  z-index: 160;
 }
 
 .right-surface-dock-wrap {
@@ -562,18 +569,19 @@
 .right-surface-icon-btn {
   display: inline-grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
-  color: var(--mac-secondary);
+  border-radius: 8px;
+  color: var(--elo-secondary, var(--mac-secondary));
   background: transparent;
+  transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out);
 }
 
 .right-surface-icon-btn:hover:not(:disabled) {
-  color: var(--mac-text);
-  background: var(--mac-hover);
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-hover, var(--mac-hover));
 }
 
 .right-surface-icon-btn:disabled {
@@ -581,11 +589,25 @@
 }
 
 .right-surface-icon-btn--active {
-  color: var(--mac-text);
-  background: var(--mac-selection);
+  color: var(--elo-fg, var(--mac-text));
+  background: var(--elo-active, var(--mac-selection));
 }
 
-.right-surface-icon-btn svg,
+.right-surface-icon-btn--panel-on {
+  color: var(--elo-fg, var(--mac-text));
+}
+
+.right-surface-icon-btn svg {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .right-surface-tab svg,
 .right-surface-launcher__row svg {
   width: 15px;
@@ -606,7 +628,17 @@
   min-height: 0;
   flex-direction: column;
   overflow: hidden;
-  background: var(--elo-sidebar, var(--mac-window));
+  margin: 0 8px 8px 8px;
+  border: 1px solid var(--elo-border, var(--mac-separator));
+  border-radius: 10px;
+  background: var(--elo-bg, var(--mac-window));
+}
+
+.right-surface-panel--dock-floating .right-surface-stage {
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--elo-border, var(--mac-separator));
+  border-radius: 0;
 }
 
 /* Launcher (v6 airy vertical list — Open a surface) */

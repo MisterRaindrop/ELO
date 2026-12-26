@@ -214,6 +214,16 @@ export interface SurfaceWebPopoutRequest {
   title?: string;
 }
 
+export interface SurfaceWindowAdjustRequest {
+  expanded: boolean;
+  panelWidth: number;
+}
+
+export interface SurfaceWindowAdjustResult {
+  expanded: boolean;
+  appliedDeltaWidth: number;
+}
+
 export interface SurfaceSearchRequest {
   hostId: string;
   rootPath: string;
@@ -914,6 +924,7 @@ export const surfaceWorkbenchChannels = {
   codeSendToAgent: "moshi-surface:code-send-to-agent",
   codeSendToAgentAck: "moshi-surface:code-send-to-agent-ack",
   codeOpenSettings: "moshi-surface:code-open-settings",
+  windowAdjust: "moshi-surface:window-adjust",
 } as const;
 
 export const surfaceWorkbenchInvokeChannels: readonly string[] = Object.values(surfaceWorkbenchChannels);

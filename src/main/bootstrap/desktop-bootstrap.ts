@@ -14,7 +14,13 @@ import type { PluginFrameHost } from "../plugins/plugin-frame-host";
 import type { ProductIdentity } from "../runtime-profile";
 import { isTrustedMainWindowEvent, isTrustedRendererUrl, trustedRendererEntry } from "../trusted-renderer";
 import { DEFAULT_RELEASES_URL, UpdateService, createElectronUpdaterDriver, createSimulatedUpdaterDriver } from "../updater";
-import { fitBoundsToWorkArea } from "../window-bounds";
+import {
+  computeOutwardCollapseBounds,
+  computeOutwardExpandBounds,
+  fitBoundsToWorkArea,
+  type SurfaceWindowExpansionAnchor,
+} from "../window-bounds";
+import type { SurfaceWindowAdjustRequest, SurfaceWindowAdjustResult } from "../../shared/surface-workbench";
 
 const WINDOW_BOUNDS_FILE = "window-bounds.json";
 const WINDOW_BOUNDS_SAVE_DEBOUNCE_MS = 250;
@@ -120,12 +126,77 @@ export function createDesktopWindow({
   let mainWindow: BrowserWindow | null = null;
   let windowFitTimer: ReturnType<typeof setTimeout> | undefined;
   let windowBoundsSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  let surfaceExpansionAnchor: SurfaceWindowExpansionAnchor | null = null;
+  let surfaceReportedPanelWidth = 0;
   const persistWindowState = shouldPersistWindowState(testMode);
 
+  function collapseSurfaceExpansionOnReset(window: BrowserWindow): void {
+    const anchor = surfaceExpansionAnchor;
+    surfaceExpansionAnchor = null;
+    if (!anchor || window.isDestroyed() || window.isMaximized() || window.isFullScreen()) return;
+    const bounds = window.getBounds();
+    const nextBounds = computeOutwardCollapseBounds(
+      bounds,
+      anchor,
+      surfaceReportedPanelWidth || anchor.panelWidth,
+      screen.getDisplayMatching(bounds).workArea,
+      MAIN_WINDOW_MIN_WIDTH,
+    );
+    window.setBounds(nextBounds, false);
+  }
+
+  function adjustSurfaceWindow(request: SurfaceWindowAdjustRequest): SurfaceWindowAdjustResult {
+    const panelWidth = Number.isFinite(request.panelWidth)
+      ? Math.max(0, Math.min(1600, Math.round(request.panelWidth)))
+      : 0;
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      surfaceExpansionAnchor = null;
+      return { expanded: false, appliedDeltaWidth: 0 };
+    }
+    if (request.expanded) {
+      surfaceReportedPanelWidth = panelWidth;
+      if (surfaceExpansionAnchor) {
+        return { expanded: true, appliedDeltaWidth: surfaceExpansionAnchor.appliedDeltaWidth };
+      }
+      if (mainWindow.isMaximized() || mainWindow.isFullScreen()) {
+        return { expanded: true, appliedDeltaWidth: 0 };
+      }
+      const bounds = mainWindow.getBounds();
+      const workArea = screen.getDisplayMatching(bounds).workArea;
+      const { bounds: nextBounds, anchor } = computeOutwardExpandBounds(bounds, panelWidth, workArea);
+      if (!anchor) {
+        return { expanded: true, appliedDeltaWidth: 0 };
+      }
+      surfaceExpansionAnchor = anchor;
+      mainWindow.setBounds(nextBounds, false);
+      return { expanded: true, appliedDeltaWidth: anchor.appliedDeltaWidth };
+    }
+    const anchor = surfaceExpansionAnchor;
+    surfaceExpansionAnchor = null;
+    if (!anchor || mainWindow.isMaximized() || mainWindow.isFullScreen()) {
+      return { expanded: false, appliedDeltaWidth: 0 };
+    }
+    const bounds = mainWindow.getBounds();
+    const workArea = screen.getDisplayMatching(bounds).workArea;
+    const collapseWidth = panelWidth > 0 ? panelWidth : (surfaceReportedPanelWidth || anchor.panelWidth);
+    const nextBounds = computeOutwardCollapseBounds(bounds, anchor, collapseWidth, workArea, MAIN_WINDOW_MIN_WIDTH);
+    mainWindow.setBounds(nextBounds, false);
+    return { expanded: false, appliedDeltaWidth: 0 };
+  }
+
   function normalBounds(window: BrowserWindow): PersistedWindowBounds {
-    const bounds = window.isMaximized() && typeof window.getNormalBounds === "function"
+    const rawBounds = window.isMaximized() && typeof window.getNormalBounds === "function"
       ? window.getNormalBounds()
       : window.getBounds();
+    const bounds = surfaceExpansionAnchor && !window.isMaximized() && !window.isFullScreen()
+      ? computeOutwardCollapseBounds(
+          rawBounds,
+          surfaceExpansionAnchor,
+          surfaceReportedPanelWidth || surfaceExpansionAnchor.panelWidth,
+          screen.getDisplayMatching(rawBounds).workArea,
+          MAIN_WINDOW_MIN_WIDTH,
+        )
+      : rawBounds;
     return {
       x: Math.round(bounds.x),
       y: Math.round(bounds.y),
@@ -225,7 +296,11 @@ export function createDesktopWindow({
     else window.webContents.on("will-attach-webview", (event) => event.preventDefault());
     // A reload or a crashed renderer drops its panels; their tokens stop working.
     const ownerId = window.webContents.id;
-    releaseOnRendererReset(window.webContents, () => { forgetPanelOwner(ownerId); detachWorkspaces(); });
+    releaseOnRendererReset(window.webContents, () => {
+      collapseSurfaceExpansionOnReset(window);
+      forgetPanelOwner(ownerId);
+      detachWorkspaces();
+    });
     window.webContents.once("destroyed", () => forgetPanelOwner(ownerId));
 
     window.on("ready-to-show", () => {
@@ -254,7 +329,10 @@ export function createDesktopWindow({
         clearTimeout(windowBoundsSaveTimer);
         windowBoundsSaveTimer = undefined;
       }
-      if (mainWindow === window) mainWindow = null;
+      if (mainWindow === window) {
+        mainWindow = null;
+        surfaceExpansionAnchor = null;
+      }
       // TerminalManager owns renderer-facing PTYs. The remote tmux sessions and
       // their agents continue running, while abandoned local transports are
       // released when the UI disappears.
@@ -333,6 +411,7 @@ export function createDesktopWindow({
 
   return {
     createWindow, showMainWindow, rendererEntryUrl, trustedMainWindowSender, installPermissions, watchDisplays,
+    adjustSurfaceWindow,
     getMainWindow: () => mainWindow,
   };
 }
