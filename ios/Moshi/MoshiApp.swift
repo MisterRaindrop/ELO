@@ -215,12 +215,7 @@ struct AppRoot: View {
                 guard let nodeID else { return }
                 Task { @MainActor in
                     SessionNavigation.shared.requestedUplinkNodeID = nil
-                    if let catalog = try? await NodeCatalogStore.shared.activate(nodeID),
-                       let client = try? catalog.makeClient(for: nodeID) {
-                        try? await store.connect(to: client)
-                        await discovery.reloadCatalog()
-                        await store.refreshRemote()
-                    }
+                    await discovery.activateFromNotification(nodeID: nodeID, store: store)
                 }
             }
             .onChange(of: store.macClient.map(ObjectIdentifier.init), initial: true) { _, _ in
@@ -340,8 +335,12 @@ private struct WorkspaceSceneServices: View {
             WorkspaceProjectionPublisher.shared.schedule(store)
             await discovery.refreshMacSpaceStatus(store: store)
             guard !Task.isCancelled, generation == store.connectionGeneration else { break }
-            if store.connectionError != nil && !store.isUplink {
-                await discovery.evaluateOfflineMacFailover(store: store)
+            if !store.isUplink {
+                if store.connectionError != nil {
+                    await discovery.evaluateOfflineMacFailover(store: store)
+                } else if store.lastSyncedAt != nil {
+                    discovery.noteMacHealthy(for: generation)
+                }
             }
             try? await Task.sleep(for: .seconds(store.isEventStreamConnected ? 30 : 4))
         }

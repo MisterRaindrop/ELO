@@ -491,6 +491,16 @@ public final class MacClient: Sendable {
 
     public var isUplink: Bool { session.relay?.isUplink == true }
 
+    /// Stable catalog identifier (`mac/<key>` or `uplink/<spaceID>/<hostID>`) for per-node preferences.
+    public var pairedNodeID: String {
+        if !isUplink { return PairedNode(mac: credentials).id }
+        let parts = credentials.deviceID.split(separator: "/", omittingEmptySubsequences: false)
+        if parts.count >= 3, parts[0] == "uplink" {
+            return parts.prefix(3).joined(separator: "/")
+        }
+        return credentials.deviceID
+    }
+
     public func resumeForeground() async throws {
         if isUplink { try await session.relay?.resumeForeground() }
         else { await probeDirectNow() }

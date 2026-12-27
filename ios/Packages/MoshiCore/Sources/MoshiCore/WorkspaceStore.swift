@@ -156,9 +156,14 @@ public struct SystemPreferences: Equatable, Sendable {
                     old.manualSessionWorktrees != newValue.manualSessionWorktrees || old.focusedTaskIDs != newValue.focusedTaskIDs ||
                     old.lastTerminalSessionID != newValue.lastTerminalSessionID { invalidateTopology() }
             }
-            if old.preferredConnectionPath != newValue.preferredConnectionPath, let client = macClient {
-                let preferred = PreferredConnectionRoute(preferenceString: newValue.preferredConnectionPath)
-                Task { await client.setPreferredRoute(preferred) }
+            if let client = macClient {
+                let nodeID = client.pairedNodeID
+                let oldRoute = old.resolvedConnectionPath(forNodeID: nodeID)
+                let newRoute = newValue.resolvedConnectionPath(forNodeID: nodeID)
+                if oldRoute != newRoute {
+                    let preferred = PreferredConnectionRoute(preferenceString: newRoute)
+                    Task { await client.setPreferredRoute(preferred) }
+                }
             }
             if old.pendingTaskCreation != newValue.pendingTaskCreation { persist(.journal) }
             schedulePreferences()
@@ -327,7 +332,7 @@ public struct SystemPreferences: Equatable, Sendable {
         if let restored = document?.preferences ?? fallbackPreferences { preferences = restored }
         macClient = client
         isRestoringCache = false
-        let preferred = PreferredConnectionRoute(preferenceString: preferences.preferredConnectionPath)
+        let preferred = PreferredConnectionRoute(preferenceString: preferences.resolvedConnectionPath(forNodeID: client.pairedNodeID))
         Task { await client.setPreferredRoute(preferred) }
         if let failure {
             // Remain attached and sync live data, but preserve the original bytes.

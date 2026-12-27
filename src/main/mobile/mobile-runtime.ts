@@ -55,6 +55,9 @@ export class MobileRuntime {
   private starting?: Promise<MobileServer>;
   private activeTailscaleAddress?: string;
   private activeLanAddress?: string;
+  private directRebindBackoffMs = 0;
+  private nextDirectRebindAt = 0;
+  private lastObservedDirectKey = "";
   private relayTransport?: RelayTransport;
   private relayConfig?: MobileRelaySettings;
   private relaySecret?: string;
@@ -212,9 +215,25 @@ export class MobileRuntime {
       if (generation !== this.generation) throw new Error(this.t("Phone connection startup was cancelled.", "手机连接已取消开启"));
       await this.persistSettings(true);
       if (generation !== this.generation) throw new Error(this.t("Phone connection startup was cancelled.", "手机连接已取消开启"));
+      const boundTailscale = "boundTailscaleAddress" in server ? server.boundTailscaleAddress : https.address;
+      const boundLan = "boundLanAddress" in server ? server.boundLanAddress : lan?.lanAddress;
       this.server = server;
-      this.activeTailscaleAddress = https.address;
-      this.activeLanAddress = lan?.lanAddress;
+      this.activeTailscaleAddress = boundTailscale;
+      this.activeLanAddress = boundLan;
+      const desiredTailscale = this.address();
+      const desiredLan = this.localAddress();
+      this.lastObservedDirectKey = `${desiredTailscale ?? ""}|${desiredLan ?? ""}`;
+      const missingDirect = Boolean((desiredTailscale && desiredTailscale !== boundTailscale)
+        || (desiredLan && desiredLan !== boundLan));
+      if (missingDirect) {
+        this.directRebindBackoffMs = this.directRebindBackoffMs > 0
+          ? Math.min(this.directRebindBackoffMs * 2, 5 * 60_000)
+          : 30_000;
+        this.nextDirectRebindAt = Date.now() + this.directRebindBackoffMs;
+      } else {
+        this.directRebindBackoffMs = 0;
+        this.nextDirectRebindAt = 0;
+      }
       this.relayTransport = transport;
       transport?.start();
       this.enabled = true;
@@ -449,6 +468,8 @@ export class MobileRuntime {
     }
   }
   onSystemResume(): void {
+    this.directRebindBackoffMs = 0;
+    this.nextDirectRebindAt = 0;
     this.relayTransport?.wake();
     this.retryEnabledConnection();
   }
@@ -460,11 +481,25 @@ export class MobileRuntime {
     }
     const nextTailscale = this.address();
     const nextLan = this.localAddress();
+    const observedKey = `${nextTailscale ?? ""}|${nextLan ?? ""}`;
+    const interfaceChanged = observedKey !== this.lastObservedDirectKey;
+    if (interfaceChanged) {
+      this.lastObservedDirectKey = observedKey;
+      this.directRebindBackoffMs = 0;
+      this.nextDirectRebindAt = 0;
+    }
     if (nextTailscale === this.activeTailscaleAddress && nextLan === this.activeLanAddress) {
       this.relayTransport?.wake(false);
       return;
     }
     if (!nextTailscale && !this.relayConfig?.enabled) return;
+    if (!interfaceChanged && Date.now() < this.nextDirectRebindAt) {
+      this.relayTransport?.wake(false);
+      return;
+    }
+    this.rebindDirectListeners();
+  }
+  private rebindDirectListeners(): void {
     void this.mutate(async () => {
       if (this.stopped || !this.enabled || !this.server) return;
       const currentTailscale = this.address();
@@ -489,6 +524,14 @@ export class MobileRuntime {
         this.enabled = true;
         await this.start();
       }).catch(() => undefined);
+    } else if (this.server) {
+      const desiredTailscale = this.address();
+      const desiredLan = this.localAddress();
+      const missingDirect = Boolean((desiredTailscale && desiredTailscale !== this.activeTailscaleAddress)
+        || (desiredLan && desiredLan !== this.activeLanAddress));
+      if (missingDirect && Date.now() >= this.nextDirectRebindAt) {
+        this.rebindDirectListeners();
+      }
     }
   }
   isDeviceAuthorized(deviceId: string): boolean { return this.server?.isDeviceAuthorized(deviceId) ?? false; }
@@ -602,6 +645,11 @@ export class MobileRuntime {
     const server = this.server; this.server = undefined;
     this.activeTailscaleAddress = undefined;
     this.activeLanAddress = undefined;
+    if (persistDisabled) {
+      this.directRebindBackoffMs = 0;
+      this.nextDirectRebindAt = 0;
+      this.lastObservedDirectKey = "";
+    }
     this.relayTransport?.stop();
     this.relayTransport = undefined;
     const stopping = (async () => {

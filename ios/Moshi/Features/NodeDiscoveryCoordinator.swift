@@ -19,9 +19,17 @@ import MoshiCore
     private(set) var autoSwitchedNotice: String?
 
     @ObservationIgnored private var startupRestored = false
-    @ObservationIgnored private var autoFailoverAttemptedGeneration: UUID?
+    @ObservationIgnored private var autoFailoverInFlight = false
+    @ObservationIgnored private var lastAutoFailoverFailureGeneration: UUID?
+    @ObservationIgnored private var lastAutoFailoverFailureAt: Date?
+    @ObservationIgnored private var attemptedFailoverCandidateIDs: Set<String> = []
+    @ObservationIgnored private var activeAutomaticProbeCancel: (() -> Void)?
+    @ObservationIgnored private var manualNavigationRevision: UInt64 = 0
     @ObservationIgnored private var macSpaceCheckedGeneration: UUID?
     @ObservationIgnored private var activeRosterSyncTask: Task<Void, Never>?
+
+    private static let autoFailoverCooldown: TimeInterval = 30
+    private static let startupMacGraceWindow: TimeInterval = 3.0
 
     var hasSpaceAccount: Bool { catalog?.account != nil }
     var spaceAccountKey: String {
@@ -99,10 +107,65 @@ import MoshiCore
         }
     }
 
+    func activeNode(in store: WorkspaceStore) -> PairedNode? {
+        if let nodes = catalog?.nodes, let active = nodes.first(where: { isNodeActive($0, in: store) }) {
+            return active
+        }
+        if store.isRemote, let client = store.macClient, !client.isUplink {
+            return PairedNode(mac: client.credentials)
+        }
+        return nil
+    }
+
+    func effectiveConnectionPath(for node: PairedNode?, in store: WorkspaceStore) -> String {
+        store.preferences.resolvedConnectionPath(forNodeID: node?.id)
+    }
+
+    func setConnectionPath(_ path: String, for node: PairedNode?, in store: WorkspaceStore) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = trimmed.isEmpty ? "Auto" : trimmed
+        var prefs = store.preferences
+        guard let node else {
+            prefs.preferredConnectionPath = next == "Auto" ? nil : next
+            store.preferences = prefs
+            return
+        }
+        let active = isNodeActive(node, in: store)
+        prefs.setConnectionPath(next, forNodeID: node.id)
+        if active {
+            prefs.preferredConnectionPath = next == "Auto" ? nil : next
+        }
+        // Preserve an explicit "Auto" choice when a legacy global path would otherwise shadow it.
+        if next == "Auto", prefs.resolvedConnectionPath(forNodeID: node.id) != "Auto" {
+            var map = prefs.preferredConnectionPathsByNodeID ?? [:]
+            map[node.id] = "Auto"
+            prefs.preferredConnectionPathsByNodeID = map
+        }
+        store.preferences = prefs
+        guard active else { return }
+        let generation = store.connectionGeneration
+        Task { @MainActor in
+            guard store.connectionGeneration == generation,
+                  self.isNodeActive(node, in: store),
+                  store.preferences.resolvedConnectionPath(forNodeID: node.id) == next else { return }
+            await store.macClient?.setPreferredRoute(PreferredConnectionRoute(preferenceString: next))
+        }
+    }
+
+    /// Resets auto-failover cooldown and cancels any stale automatic probe once the Mac recovers.
+    func noteMacHealthy(for generation: UUID) {
+        activeAutomaticProbeCancel?()
+        if lastAutoFailoverFailureGeneration == generation || lastAutoFailoverFailureAt != nil || !attemptedFailoverCandidateIDs.isEmpty {
+            lastAutoFailoverFailureGeneration = nil
+            lastAutoFailoverFailureAt = nil
+            attemptedFailoverCandidateIDs.removeAll()
+        }
+    }
+
     func applyPreferredRoute(for nodeID: String?, in store: WorkspaceStore) async {
         let generation = store.connectionGeneration
-        // connect(to:) schedules the legacy global preference on the main actor.
-        // Let that write run first, then apply the selected node's override.
+        // connect(to:) schedules the restored preference on the main actor.
+        // Let that write run first, then apply the selected node's effective route.
         await Task.yield()
         guard generation == store.connectionGeneration else { return }
         let path = store.preferences.resolvedConnectionPath(forNodeID: nodeID)
@@ -119,7 +182,7 @@ import MoshiCore
     }
 
     /// Called once when the app enters foreground to restore the catalog, query live relay presence,
-    /// and apply `NodeSelectionPolicy.selectForStartup(onlineIDs:)` so an offline Mac never blocks access.
+    /// and apply `NodeSelectionPolicy.selectForStartup(onlineIDs:)` without preempting a healthy Mac.
     func restoreOnStartup(store: WorkspaceStore) async {
         let generation = store.connectionGeneration
         await reloadCatalog()
@@ -135,19 +198,59 @@ import MoshiCore
             return
         }
 
-        if currentCatalog.account != nil {
-            let macReachable = store.isRemote && !store.isUplink && store.connectionError == nil && store.lastSyncedAt != nil
-            if let (selected, hosts) = try? await NodeCatalogStore.shared.discoverAndSelectForStartup(macOnline: macReachable) {
-                guard !Task.isCancelled, generation == store.connectionGeneration, catalog?.account == selected.account else { return }
-                catalog = selected
-                if !discovery.connected { discovery.apply(.hostsSnapshot(hosts, snapshotSeq: 0)) }
-                if let target = selected.activeNode {
-                    await applyStartupTarget(target, from: selected, store: store)
+        if let account = currentCatalog.account {
+            // Fetch live presence without persisting a selection first so a cold-launch Mac sync
+            // gets a bounded opportunity to complete before we declare it offline.
+            let fetchedHosts = try? await NodeCatalogStore.shared.fetchLiveHosts()
+            guard !Task.isCancelled, generation == store.connectionGeneration, catalog?.account == account else { return }
+            if let fetchedHosts, !discovery.connected {
+                discovery.apply(.hostsSnapshot(fetchedHosts, snapshotSeq: 0))
+            }
+
+            let selectedIsMac: Bool = {
+                if case .mac = currentCatalog.activeNode?.endpoint { return true }
+                return false
+            }()
+            if selectedIsMac, store.isRemote, !store.isUplink, store.lastSyncedAt == nil, store.connectionError == nil {
+                let deadline = Date().addingTimeInterval(Self.startupMacGraceWindow)
+                while !Task.isCancelled,
+                      store.connectionGeneration == generation,
+                      store.isRemote, !store.isUplink,
+                      store.lastSyncedAt == nil,
+                      store.connectionError == nil,
+                      Date() < deadline {
+                    try? await Task.sleep(for: .milliseconds(100))
                 }
-            } else if !Task.isCancelled, generation == store.connectionGeneration, let active = currentCatalog.activeNode {
+                guard !Task.isCancelled, generation == store.connectionGeneration, catalog?.account == account else { return }
+            }
+
+            if let fetchedHosts {
+                var onlineIDs = Set(fetchedHosts.filter(\.isCoreReadyOnline).map { "uplink/\(account.spaceID)/\($0.hostID)" })
+                let macConfirmedOnline = store.isRemote && !store.isUplink && store.connectionError == nil && store.lastSyncedAt != nil
+                let macStillHealthyOrPending = selectedIsMac && store.isRemote && !store.isUplink && store.connectionError == nil
+                if (macConfirmedOnline || macStillHealthyOrPending), let macNode = currentCatalog.macNode {
+                    onlineIDs.insert(macNode.id)
+                }
+                if let selected = try? await NodeCatalogStore.shared.selectForStartup(onlineIDs: onlineIDs) {
+                    guard !Task.isCancelled, generation == store.connectionGeneration, catalog?.account == selected.account else { return }
+                    if case .uplink = selected.activeNode?.endpoint,
+                       store.isRemote, !store.isUplink, store.lastSyncedAt != nil, store.connectionError == nil,
+                       let macNode = selected.macNode {
+                        catalog = (try? await NodeCatalogStore.shared.activate(macNode.id)) ?? selected
+                        await applyPreferredRoute(for: macNode.id, in: store)
+                    } else {
+                        catalog = selected
+                        if let target = selected.activeNode {
+                            await applyStartupTarget(target, from: selected, store: store)
+                        }
+                    }
+                } else if let active = currentCatalog.activeNode {
+                    await applyStartupTarget(active, from: currentCatalog, store: store)
+                }
+            } else if let active = currentCatalog.activeNode {
                 await applyStartupTarget(active, from: currentCatalog, store: store)
             }
-            triggerSilentRosterRefresh()
+            triggerSilentRosterRefresh(for: account, store: store)
         } else if let active = currentCatalog.activeNode {
             await applyStartupTarget(active, from: currentCatalog, store: store)
         }
@@ -165,26 +268,46 @@ import MoshiCore
     }
 
     /// Maintains the live `/ws/v2/client/events` discovery loop while the app is active.
-    /// Automatically pulls updated `SignedDeviceRoster` whenever the relay pushes `roster_updated`.
+    /// Automatically pulls updated `SignedDeviceRoster` on every connection's initial snapshot
+    /// (catching updates missed while disconnected) and whenever the relay pushes `roster_updated`.
     func runDiscoveryLoop(store: WorkspaceStore) async {
         guard let account = catalog?.account else {
             discovery = SpaceDiscoverySnapshot()
             return
         }
-        defer { if catalog?.account == account { discovery.connected = false } }
+        var rosterRetryTask: Task<Void, Never>?
+        defer {
+            rosterRetryTask?.cancel()
+            if catalog?.account == account { discovery.connected = false }
+        }
         var backoff = 1
         while !Task.isCancelled {
             guard let currentAccount = catalog?.account, currentAccount == account else { return }
+            var syncedRosterForConnection = false
             do {
                 let stream = try await UplinkSpaceEventsClient.openEventStream(for: currentAccount)
                 backoff = 1
                 discovery.connected = true
                 discovery.lastError = nil
                 for try await event in stream {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, catalog?.account == account else { return }
                     discovery.apply(event)
-                    if case .rosterUpdated = event {
-                        await refreshRosterQuietly(store: store)
+                    switch event {
+                    case .hostsSnapshot:
+                        if !syncedRosterForConnection {
+                            syncedRosterForConnection = true
+                            rosterRetryTask?.cancel()
+                            rosterRetryTask = Task { [weak self] in
+                                await self?.refreshRosterWithBackoff(for: currentAccount, store: store)
+                            }
+                        }
+                    case .rosterUpdated:
+                        rosterRetryTask?.cancel()
+                        rosterRetryTask = Task { [weak self] in
+                            await self?.refreshRosterWithBackoff(for: currentAccount, store: store)
+                        }
+                    default:
+                        break
                     }
                     if store.isRemote, !store.isUplink, store.connectionError != nil {
                         await evaluateOfflineMacFailover(store: store)
@@ -196,6 +319,8 @@ import MoshiCore
                 discovery.connected = false
                 discovery.lastError = error.localizedDescription
             }
+            rosterRetryTask?.cancel()
+            rosterRetryTask = nil
             guard !Task.isCancelled else { return }
             do { try await Task.sleep(for: .seconds(backoff)) } catch { return }
             backoff = min(backoff * 2, 15)
@@ -270,20 +395,31 @@ import MoshiCore
         }
     }
 
-    private func triggerSilentRosterRefresh() {
+    private func triggerSilentRosterRefresh(for account: SpaceAccount, store: WorkspaceStore) {
         activeRosterSyncTask?.cancel()
         activeRosterSyncTask = Task { [weak self] in
-            guard let self else { return }
-            if let updated = try? await NodeCatalogStore.shared.refreshRoster() {
-                self.catalog = updated
-            }
+            await self?.refreshRosterWithBackoff(for: account, store: store)
         }
     }
 
-    private func refreshRosterQuietly(store: WorkspaceStore) async {
-        if let updated = try? await NodeCatalogStore.shared.refreshRoster() {
-            catalog = updated
-            await reconcileActiveUplinkClient(updated: updated, store: store)
+    private func refreshRosterWithBackoff(for account: SpaceAccount, store: WorkspaceStore) async {
+        let retryDelays = [0, 2, 5, 10]
+        for delay in retryDelays {
+            if delay > 0 {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            }
+            guard !Task.isCancelled, catalog?.account == account else { return }
+            do {
+                let updated = try await NodeCatalogStore.shared.refreshRoster()
+                guard !Task.isCancelled, catalog?.account == account, updated.account == account else { return }
+                catalog = updated
+                await reconcileActiveUplinkClient(updated: updated, store: store)
+                return
+            } catch is CancellationError, UplinkSpaceError.differentSpace {
+                return
+            } catch {
+                // Retry transient relay/network failures with bounded backoff.
+            }
         }
     }
 
@@ -304,6 +440,24 @@ import MoshiCore
         }
     }
 
+    /// Serializes push-notification node navigation through the coordinator so it supersedes
+    /// any in-flight automatic failover probe and preserves per-node route preferences.
+    func activateFromNotification(nodeID: String, store: WorkspaceStore) async {
+        manualNavigationRevision &+= 1
+        activeAutomaticProbeCancel?()
+        for _ in 0..<25 where switchingNodeID != nil && !isUnpairing {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        guard !Task.isCancelled, !isUnpairing else { return }
+        await reloadCatalog()
+        guard let node = catalog?.nodes.first(where: { $0.id == nodeID }) else { return }
+        if isNodeActive(node, in: store) {
+            await store.refreshRemote()
+            return
+        }
+        _ = await switchToNode(node, store: store, verifyFirst: false)
+    }
+
     /// Switches to a node after probing reachability (`verifyFirst`) so a dead or Core-disabled host
     /// never wipes the currently displayed workspace.
     @discardableResult
@@ -311,29 +465,67 @@ import MoshiCore
         _ node: PairedNode,
         store: WorkspaceStore,
         verifyFirst: Bool = true,
-        notice: String? = nil
+        notice: String? = nil,
+        requireMacOffline: Bool = false,
+        expectedNavigationRevision: UInt64? = nil
     ) async -> Bool {
+        if !requireMacOffline {
+            manualNavigationRevision &+= 1
+            activeAutomaticProbeCancel?()
+        }
         guard switchingNodeID == nil, !isUnpairing else { return false }
+        let sourceGeneration = store.connectionGeneration
+        let sourceClient = store.macClient
+        let navRevision = expectedNavigationRevision ?? manualNavigationRevision
         switchingNodeID = node.id
-        lastSwitchError = nil
-        defer { switchingNodeID = nil }
+        if !requireMacOffline { lastSwitchError = nil }
+        defer {
+            activeAutomaticProbeCancel = nil
+            switchingNodeID = nil
+        }
+
+        func stillValidBeforeCommit() -> Bool {
+            guard !Task.isCancelled,
+                  !isUnpairing,
+                  store.connectionGeneration == sourceGeneration,
+                  store.macClient === sourceClient,
+                  manualNavigationRevision == navRevision else { return false }
+            if requireMacOffline {
+                guard store.isRemote, !store.isUplink, store.connectionError != nil else { return false }
+            }
+            return true
+        }
+
         do {
             let current = try await NodeCatalogStore.shared.load()
+            guard stillValidBeforeCommit() else { return false }
             let candidate = try current.makeClient(for: node.id)
             if verifyFirst {
                 let path = store.preferences.resolvedConnectionPath(forNodeID: node.id)
                 let preferred = PreferredConnectionRoute(preferenceString: path)
                 await candidate.setPreferredRoute(preferred)
-                _ = try await candidate.snapshot()
+                if requireMacOffline {
+                    let probeTask = Task { _ = try await candidate.snapshot() }
+                    activeAutomaticProbeCancel = { probeTask.cancel() }
+                    defer { activeAutomaticProbeCancel = nil }
+                    try await probeTask.value
+                } else {
+                    _ = try await candidate.snapshot()
+                }
             }
+            guard stillValidBeforeCommit() else { return false }
             let activated = try await NodeCatalogStore.shared.activate(node.id)
+            guard stillValidBeforeCommit() else { return false }
             catalog = activated
             try await switchWorkspace(to: candidate, in: store)
             await applyPreferredRoute(for: node.id, in: store)
             await store.refreshRemote()
             autoSwitchedNotice = notice
             return true
+        } catch is CancellationError {
+            return false
         } catch {
+            if requireMacOffline, !stillValidBeforeCommit() { return false }
             let diagnosis = ConnectionDiagnosis.explain(
                 error,
                 language: EloL10n.currentLanguage,
@@ -346,10 +538,12 @@ import MoshiCore
     }
 
     /// Mac credentials are independent of the single Space enrollment shared by all uplinks.
-    func unpairNode(_ node: PairedNode, store: WorkspaceStore) async throws {
+    func unpairNode(_ node: PairedNode, store: WorkspaceStore, requireSingleUplink: Bool = false) async throws {
         guard !isUnpairing, !joiningMacSpace, switchingNodeID == nil else {
             throw MacError.server(EloL10n.t("A connection change is in progress.", zh: "正在更改连接，请稍后重试。"))
         }
+        manualNavigationRevision &+= 1
+        activeAutomaticProbeCancel?()
         isUnpairing = true
         defer { isUnpairing = false }
         lastSwitchError = nil
@@ -364,8 +558,14 @@ import MoshiCore
         let next: PairedNode?
         switch node.endpoint {
         case .mac:
-            // disconnect() deliberately skips legacy credentials on an uplink client.
-            if store.isUplink { try await MacCredentials.shared.remove() }
+            let wasActive = isNodeActive(node, in: store)
+            if !wasActive {
+                // Keep any active Linux Uplink workspace attached when removing an inactive Mac pairing.
+                try await MacCredentials.shared.remove()
+                macSpaceStatus = nil
+                await reloadCatalog()
+                return
+            }
             try await store.disconnect()
             macSpaceStatus = nil
             await reloadCatalog()
@@ -375,17 +575,26 @@ import MoshiCore
                 onlineIDs: Set(onlineCoreReadyUplinkNodes.map(\.id))
             )
         case .uplink:
-            guard current.account == catalog?.account else {
-                catalog = current
-                throw UplinkSpaceError.differentSpace
+            if requireSingleUplink {
+                guard current.uplinkNodes == [node], current.account == catalog?.account else {
+                    catalog = current
+                    throw UplinkSpaceError.unknownNode
+                }
+            } else {
+                guard current.account == catalog?.account else {
+                    catalog = current
+                    throw UplinkSpaceError.differentSpace
+                }
             }
+            let wasActive = store.isUplink
             do {
                 catalog = try await NodeCatalogStore.shared.removeSpace(unregisterPushWith: UplinkPushClient())
             } catch is URLError, UplinkSpaceError.http {
                 // Only fall back locally for the same enrollment after a relay failure.
                 try Task.checkCancellation()
                 let latest = try await NodeCatalogStore.shared.load()
-                guard latest.account == current.account else {
+                guard latest.account == current.account,
+                      (!requireSingleUplink || latest.uplinkNodes == [node]) else {
                     catalog = latest
                     throw UplinkSpaceError.differentSpace
                 }
@@ -393,6 +602,7 @@ import MoshiCore
             }
             discovery = SpaceDiscoverySnapshot()
             await reloadCatalog()
+            guard wasActive else { return }
             next = catalog?.macNode
             if next == nil { store.detach() }
         }
@@ -414,13 +624,32 @@ import MoshiCore
     /// online Core-ready discovered Space hosts and switch seamlessly if one answers cleanly.
     func evaluateOfflineMacFailover(store: WorkspaceStore) async {
         guard store.isRemote, !store.isUplink, store.connectionError != nil else { return }
+        guard !autoFailoverInFlight, switchingNodeID == nil, !isUnpairing else { return }
         let generation = store.connectionGeneration
-        guard autoFailoverAttemptedGeneration != generation else { return }
-        let candidates = onlineCoreReadyUplinkNodes
+        if lastAutoFailoverFailureGeneration != generation {
+            lastAutoFailoverFailureGeneration = nil
+            lastAutoFailoverFailureAt = nil
+            attemptedFailoverCandidateIDs.removeAll()
+        }
+        if let failedAt = lastAutoFailoverFailureAt,
+           Date().timeIntervalSince(failedAt) >= Self.autoFailoverCooldown {
+            lastAutoFailoverFailureAt = nil
+            attemptedFailoverCandidateIDs.removeAll()
+        }
+        let candidates = onlineCoreReadyUplinkNodes.filter { !attemptedFailoverCandidateIDs.contains($0.id) }
         guard !candidates.isEmpty else { return }
-        autoFailoverAttemptedGeneration = generation
+
+        autoFailoverInFlight = true
+        defer { autoFailoverInFlight = false }
+        let navRevision = manualNavigationRevision
+
         for candidate in candidates {
-            guard store.connectionGeneration == generation, !store.isUplink, store.connectionError != nil else { return }
+            guard !Task.isCancelled,
+                  store.connectionGeneration == generation,
+                  !store.isUplink,
+                  store.connectionError != nil,
+                  manualNavigationRevision == navRevision else { return }
+            attemptedFailoverCandidateIDs.insert(candidate.id)
             let switched = await switchToNode(
                 candidate,
                 store: store,
@@ -428,9 +657,20 @@ import MoshiCore
                 notice: EloL10n.t(
                     "Mac is offline — automatically connected to \(candidate.name) via relay.",
                     zh: "Mac 当前离线，已通过中继自动直连 \(candidate.name)。"
-                )
+                ),
+                requireMacOffline: true,
+                expectedNavigationRevision: navRevision
             )
-            if switched { return }
+            if switched {
+                lastAutoFailoverFailureGeneration = nil
+                lastAutoFailoverFailureAt = nil
+                attemptedFailoverCandidateIDs.removeAll()
+                return
+            }
+        }
+        if store.connectionGeneration == generation, !store.isUplink, store.connectionError != nil {
+            lastAutoFailoverFailureGeneration = generation
+            lastAutoFailoverFailureAt = Date()
         }
     }
 
