@@ -111,7 +111,7 @@ describe("StructuredChatLedger", () => {
       const result = ledger.loadQueue("a");
       expect(result.items.map((item) => item.id)).toEqual(order);
       expect(result.items[0].text).toBe("edited");
-      const combined = { id: "combined", text: "new", createdAt: "now", images: result.items.slice(0, 2).flatMap((item) => item.images) };
+      const combined = { id: "combined", text: "new", createdAt: "now", images: result.items.flatMap((item) => item.images) };
       ledger.combineItems("a", combined);
       expect(ledger.loadQueue("a")).toMatchObject({ items: [combined], paused: false });
       expect(ledger.db.prepare("SELECT count(*) n FROM writes WHERE kind = 'image'").get()?.n).toBe(1);
@@ -214,5 +214,41 @@ describe("StructuredChatLedger", () => {
     expect(ledger2.isDeleted("chat-1")).toBe(true);
     expect(ledger2.loadQueue("chat-1").items).toEqual([]);
     ledger2.close();
+  });
+
+  it("rolls back combineItems when source attachment count does not match merged payload", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "elo-ledger-combine-"));
+    dirs.push(dir);
+    const dbPath = join(dir, "ledger.sqlite");
+    const ledger = new StructuredChatLedger(dbPath);
+    const makeImg = (i: number) => ({ name: `img-${i}.png`, mimeType: "image/png", data: Buffer.from(`data-${i}`).toString("base64") });
+    ledger.enqueueItem("chat-overflow", {
+      id: "q1",
+      text: "part 1",
+      images: Array.from({ length: 16 }, (_, i) => makeImg(i)),
+      createdAt: "2026-12-26T00:00:00.000Z",
+    });
+    ledger.enqueueItem("chat-overflow", {
+      id: "q2",
+      text: "part 2",
+      images: Array.from({ length: 15 }, (_, i) => makeImg(16 + i)),
+      createdAt: "2026-12-26T00:00:01.000Z",
+    });
+
+    // Truncated 30-image merge must reject and preserve all 31 source attachments.
+    expect(() =>
+      ledger.combineItems("chat-overflow", {
+        id: "q-combined",
+        text: "part 1\n\npart 2",
+        images: Array.from({ length: 30 }, (_, i) => makeImg(i)),
+        createdAt: "2026-12-26T00:00:02.000Z",
+      }),
+    ).toThrow(/附件数量不一致/);
+
+    const loaded = ledger.loadQueue("chat-overflow");
+    expect(loaded.items).toHaveLength(2);
+    expect(loaded.items[0]!.images).toHaveLength(16);
+    expect(loaded.items[1]!.images).toHaveLength(15);
+    ledger.close();
   });
 });

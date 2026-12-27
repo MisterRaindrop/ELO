@@ -48,7 +48,7 @@ struct SessionChatFeed: View {
     private var feedRows: ChatFeedWindow {
         let key = SessionRowCache.Key(
             model: ObjectIdentifier(model), revision: model.visibleEntriesRevision,
-            connected: isConnectedTranscript, working: model.transcriptState == "working",
+            connected: isConnectedTranscript, working: model.effectiveWorking,
             unavailable: model.transcriptUnavailable, truncated: model.transcriptTruncated,
             hasOlder: model.hasOlder, loading: model.loadingOlder, historyError: model.historyError,
             error: model.error, claude: claude, historyWindow: model.showingHistoryWindow, expanded: expandedUserEntryIDs,
@@ -264,14 +264,14 @@ struct SessionChatFeed: View {
             CollapsibleToolGroupCard(
                 entries: entries,
                 summary: model.toolGroupSummary(for: block.id),
-                working: model.transcriptState == "working",
+                working: model.effectiveWorking,
                 openFile: openFile,
                 onAttachReview: attachInlineDiffReview,
                 onQuickPrompt: applyQuickDiffPrompt
             )
         } else if claude {
             ClaudeTUIBlock(
-                block: block, working: model.transcriptState == "working",
+                block: block, working: model.effectiveWorking,
                 hostID: store.session(sessionID)?.hostID, onOpenAttachment: openAttachment,
                 onOpenFile: openFile, onOpenCitation: openCitation
             )

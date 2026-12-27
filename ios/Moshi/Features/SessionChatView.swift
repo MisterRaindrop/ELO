@@ -119,18 +119,32 @@ struct SessionChatView: View {
 
     private var bottomInsetContent: some View {
         VStack(spacing: 8) {
-            if model.waiting, claude {
-                if let approval = model.answerableApproval {
-                    ClaudeTUIApprovalBox(approval: approval, deciding: model.deciding, error: model.approvalError,
-                                         decide: { allow in Task { await model.decide(allow, store: store, sessionID: sessionID) } }, returnToTerminal: returnToTerminal)
+            if let approval = model.displayPrompt {
+                if claude {
+                    ClaudeTUIApprovalBox(
+                        approval: approval, deciding: model.deciding, error: model.approvalError,
+                        decide: { allow in Task { await model.decide(allow, store: store, sessionID: sessionID) } },
+                        selectOption: { id, label in Task { await model.decide(true, option: (id, label), store: store, sessionID: sessionID) } },
+                        answerChoice: { ids in Task { await model.answerChoice(ids, store: store, sessionID: sessionID) } },
+                        answerQuestions: { answers in Task { await model.answerQuestions(answers, store: store, sessionID: sessionID) } },
+                        returnToTerminal: returnToTerminal
+                    )
                 } else {
-                    ClaudeTUIApprovalBox(approval: [:], deciding: false, error: nil, decide: { _ in }, returnToTerminal: returnToTerminal)
+                    AgentApprovalCard(
+                        approval: approval, deciding: model.deciding, error: model.approvalError,
+                        decide: { allow in Task { await model.decide(allow, store: store, sessionID: sessionID) } },
+                        selectOption: { id, label in Task { await model.decide(true, option: (id, label), store: store, sessionID: sessionID) } },
+                        answerChoice: { ids in Task { await model.answerChoice(ids, store: store, sessionID: sessionID) } },
+                        answerQuestions: { answers in Task { await model.answerQuestions(answers, store: store, sessionID: sessionID) } },
+                        returnToTerminal: returnToTerminal
+                    )
                 }
-            } else if model.waiting {
-                if let approval = model.answerableApproval {
-                    AgentApprovalCard(approval: approval, deciding: model.deciding, error: model.approvalError,
-                                      decide: { allow in Task { await model.decide(allow, store: store, sessionID: sessionID) } }, returnToTerminal: returnToTerminal)
-                } else { AgentWaitingBanner(returnToTerminal: returnToTerminal) }
+            } else if model.effectiveWaiting {
+                if claude {
+                    ClaudeTUIApprovalBox(approval: [:], deciding: false, error: nil, decide: { _ in }, returnToTerminal: returnToTerminal)
+                } else {
+                    AgentWaitingBanner(returnToTerminal: returnToTerminal)
+                }
             }
             if let prompt = latestChoicePrompt, !model.sending {
                 ApprovalChoicePromptCard(prompt: prompt) { answer in
@@ -1141,7 +1155,7 @@ struct SessionChatView: View {
     }
 
     private var latestChoicePrompt: ApprovalChoices.NumberedPrompt? {
-        guard isConnectedTranscript, !model.waiting, model.transcriptState != "working" else { return nil }
+        guard isConnectedTranscript, !model.effectiveWaiting, !model.effectiveWorking else { return nil }
         return model.cachedChoicePrompt
     }
 

@@ -347,4 +347,47 @@ describe("prompts in the chat view", () => {
     expect(await service({ state: "working" }, ["✻ Thinking… (esc to interrupt)"]).chat.chatPrompt(target)).toEqual({ open: false });
     expect(await service({ state: "idle" }, [question]).chat.chatPrompt(target)).toEqual({ open: false });
   });
+
+  it("mobilePrompt discovers working-state choice menus, Codex sheets, and Antigravity pending ask_question fallback", async () => {
+    const agyMenu = "你当前在 iOS 上看不到批准卡片的是哪个聊天页面？\n❯ 1. 终端会话聊天（Session Chat）\n  2. 日常聊天\nEnter to select · Esc to cancel";
+    const agyChoice = service({ agent: "antigravity", state: "working", seq: 11, event: "PreToolUse", detail: "ask_question" }, [agyMenu, agyMenu]);
+    const offered = await agyChoice.chat.mobilePrompt(target);
+    expect(offered).toMatchObject({
+      open: true,
+      kind: "question",
+      agent: "antigravity",
+      canAnswer: true,
+      multiple: false,
+      options: [
+        { id: "1", label: "终端会话聊天（Session Chat）" },
+        { id: "2", label: "日常聊天" },
+      ],
+    });
+    if (!offered.open) throw new Error("unreachable");
+    await agyChoice.chat.mobileAnswer({ ...target, promptId: offered.id, optionIds: ["2"] });
+    expect(agyChoice.sendChoiceKeys).toHaveBeenCalledWith({ id: "h" }, "%1", ["Down", "Enter"], "working", 11);
+
+    // When Antigravity ask_question is open without a parseable choice menu on screen,
+    // mobilePrompt still surfaces a terminal-only fallback card instead of { open: false }.
+    const agyFallback = service(
+      { agent: "antigravity", state: "working", seq: 12, event: "PreToolUse", detail: "ask_question" },
+      ["Custom Antigravity TUI without numbered cursor"],
+    );
+    expect(await agyFallback.chat.mobilePrompt(target)).toMatchObject({
+      open: true,
+      kind: "question",
+      agent: "antigravity",
+      canAnswer: false,
+      tool: "ask_question",
+    });
+
+    // Working-state screen-only approval sheet is also surfaced and answerable.
+    const codexSheet = "Allow tool to use \"browser\"?\n› 1. Allow\n  2. Allow always\n  3. Deny\n  4. Cancel\nenter to submit | esc to cancel";
+    const sheet = service({ agent: "codex", state: "working", seq: 13 }, [codexSheet, codexSheet]);
+    const sheetPrompt = await sheet.chat.mobilePrompt(target);
+    expect(sheetPrompt).toMatchObject({ open: true, kind: "permission", canAnswer: true });
+    if (!sheetPrompt.open) throw new Error("unreachable");
+    await sheet.chat.mobileAnswer({ ...target, promptId: sheetPrompt.id, optionIds: ["approve"] });
+    expect(sheet.sendApprovalKey).toHaveBeenCalledWith({ id: "h" }, "%1", "Enter", "", 13);
+  });
 });

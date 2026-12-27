@@ -407,7 +407,7 @@ public final class MacClient: Sendable {
     // keep their existing requestId receipt semantics.
     private static let readCommands: Set<String> = [
         "daily-chat:list", "daily-chat:models", "daily-chat:snapshot", "daily-chat:promote-preview",
-        "mobile:usage", "mobile:usage-stats", "mobile:inbox", "mobile:autopilot-summary", "mobile:session-chat", "mobile:session-approval", "mobile:agent-history",
+        "mobile:usage", "mobile:usage-stats", "mobile:inbox", "mobile:autopilot-summary", "mobile:session-chat", "mobile:session-chat-prompt", "mobile:session-approval", "mobile:agent-history",
         "mobile:activity-preview", "mobile:ai-settings-get", "mobile:plugin-model-catalog",
         "mobile:agent-defaults-get", "mobile:worktree-cleanup-scan", "mobile:notification-prefs-get",
         "mobile:bot-control-get", "mobile:git-defaults-get", "mobile:knowledge-status",

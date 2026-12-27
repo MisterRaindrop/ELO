@@ -514,4 +514,26 @@ describe("StructuredChatService queue, checkpoints, and auto-failover", () => {
     });
     await service.closeAll(0);
   });
+
+  it("combineAll preserves all 30 images at limit and rejects 31 images without dropping queued entries", async () => {
+    const { ChatMessageQueue } = await import("./chat-queue");
+    const makeImg = (i: number) => ({ name: `img-${i}.png`, mimeType: "image/png", data: Buffer.from(`img-${i}`).toString("base64") });
+
+    // Boundary 30 images (16 + 14): succeeds with all 30 preserved.
+    const okQueue = new ChatMessageQueue();
+    okQueue.enqueue("first", Array.from({ length: 16 }, (_, i) => makeImg(i)));
+    okQueue.enqueue("second", Array.from({ length: 14 }, (_, i) => makeImg(16 + i)));
+    const combined = okQueue.combineAll();
+    expect(combined?.images).toHaveLength(30);
+    expect(okQueue.items).toHaveLength(0);
+
+    // Boundary 31 images (16 + 15): rejects and leaves original queue untouched.
+    const overflowQueue = new ChatMessageQueue();
+    overflowQueue.enqueue("first", Array.from({ length: 16 }, (_, i) => makeImg(i)));
+    overflowQueue.enqueue("second", Array.from({ length: 15 }, (_, i) => makeImg(16 + i)));
+    expect(() => overflowQueue.combineAll()).toThrow(/31.*30|图片太多/);
+    expect(overflowQueue.items).toHaveLength(2);
+    expect(overflowQueue.items[0]!.images).toHaveLength(16);
+    expect(overflowQueue.items[1]!.images).toHaveLength(15);
+  });
 });

@@ -78,7 +78,7 @@ impl Writes {
         &mut self,
         server: &Server,
         payload: &Value,
-        notify: bool,
+        bind: bool,
     ) -> protocol::Result<(String, Lineage, bool)> {
         let id = text(&payload["id"], "id")?;
         text(&payload["data"], "data")?;
@@ -97,7 +97,7 @@ impl Writes {
         };
         match self.bindings.get(id) {
             Some(old) if old != identity => return Err(Error::missing(id)),
-            None if notify || restoring => {
+            None if bind || restoring => {
                 self.bindings.insert(id.to_owned(), identity.clone());
             }
             _ => {}
@@ -120,7 +120,7 @@ impl Writes {
         let (id, identity, restoring) = if let Some(identity) = cold {
             (payload["id"].as_str().unwrap().to_owned(), identity, true)
         } else {
-            match self.target(server, payload, notify) {
+            match self.target(server, payload, notify || wait) {
                 Ok(target) => target,
                 Err(error) => return finish(writer, &request, Err(error)),
             }

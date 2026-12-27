@@ -133,8 +133,12 @@ public enum ChatLink: Equatable, Sendable {
         // Explicit links still use the Markdown parser for long replies. Bound only the bare token scan.
         let scanBareLinks = source.utf8.count <= 8_000
         let encoded = FileCitationParser.encodingMarkdownFileDestinations(in: source)
-        var value = (try? AttributedString(markdown: encoded,
+        let (normalized, sentinel) = normalizingCJKEmphasisBoundaries(in: encoded)
+        var value = (try? AttributedString(markdown: normalized,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(source)
+        if let sentinel {
+            stripSentinel(sentinel, from: &value)
+        }
         let runs = value.runs.map { (range: $0.range, link: $0.link, code: $0.inlinePresentationIntent?.contains(.code) == true) }
         let tokens = /(?i)https?:\/\/(?:\[[0-9a-f:]+\]|[^\s<>\[\]"`])+(?:[^\s<>"`]*)|file:\/\/[^\s<>\[\]"`]+|[\p{L}\p{N}_.~\/\-]+\.[A-Za-z]{1,10}(?::[0-9]+(?::[0-9]+)?)?/
         for run in runs {
@@ -158,6 +162,150 @@ public enum ChatLink: Equatable, Sendable {
             }
         }
         return value
+    }
+
+    /// CommonMark right-flanking rules prevent closing `**` when preceded by punctuation
+    /// (such as `）`, `”`, `」`) and immediately followed by a CJK/alphanumeric character.
+    /// Insert a collision-free temporary marker only inside balanced `**` spans outside code/links,
+    /// then strip the marker after Foundation parses inline presentation intents.
+    private static func normalizingCJKEmphasisBoundaries(in input: String) -> (String, Character?) {
+        guard input.contains("**") else { return (input, nil) }
+        // Pick a private-use scalar absent from the input so stripping never alters user text.
+        var chosen: Character?
+        for scalarValue in UInt32(0xE000)...UInt32(0xE03F) {
+            if let scalar = UnicodeScalar(scalarValue) {
+                let candidate = Character(scalar)
+                if !input.contains(candidate) { chosen = candidate; break }
+            }
+        }
+        guard let sentinel = chosen else { return (input, nil) }
+
+        let chars = Array(input)
+        let count = chars.count
+        var out = String()
+        out.reserveCapacity(input.utf8.count + 8)
+        var i = 0
+        var inStrong = false
+        var codeTickCount = 0
+        var linkParenDepth = 0
+        var modified = false
+
+        func isClosingBoundary(before prev: Character, after next: Character) -> Bool {
+            let prevIsPunct = prev.unicodeScalars.allSatisfy { CharacterSet.punctuationCharacters.contains($0) || CharacterSet.symbols.contains($0) }
+            let nextIsSpaceOrPunct = next.isWhitespace || next.unicodeScalars.allSatisfy { CharacterSet.punctuationCharacters.contains($0) }
+            return prevIsPunct && !nextIsSpaceOrPunct
+        }
+
+        func hasMatchingClose(from start: Int) -> Bool {
+            var j = start
+            var ticks = 0
+            while j < count {
+                let ch = chars[j]
+                if ticks == 0 && ch == "\\" && j + 1 < count { j += 2; continue }
+                if ch == "`" {
+                    var run = 0
+                    while j + run < count && chars[j + run] == "`" { run += 1 }
+                    if ticks == 0 { ticks = run } else if ticks == run { ticks = 0 }
+                    j += run
+                    continue
+                }
+                if ticks == 0 && ch == "\n" && j + 1 < count && chars[j + 1] == "\n" { return false }
+                if ticks == 0 && ch == "*" {
+                    var run = 0
+                    while j + run < count && chars[j + run] == "*" { run += 1 }
+                    if run == 2 { return true }
+                    j += run
+                    continue
+                }
+                j += 1
+            }
+            return false
+        }
+
+        while i < count {
+            let ch = chars[i]
+            if codeTickCount == 0 && linkParenDepth == 0 && ch == "\\" && i + 1 < count {
+                out.append(ch)
+                out.append(chars[i + 1])
+                i += 2
+                continue
+            }
+            if linkParenDepth == 0 && ch == "`" {
+                var run = 0
+                while i + run < count && chars[i + run] == "`" { run += 1 }
+                if codeTickCount == 0 { codeTickCount = run }
+                else if codeTickCount == run { codeTickCount = 0 }
+                for k in 0..<run { out.append(chars[i + k]) }
+                i += run
+                continue
+            }
+            if codeTickCount == 0 && ch == "]" && i + 1 < count && chars[i + 1] == "(" {
+                out.append("]"); out.append("(")
+                linkParenDepth = 1
+                i += 2
+                continue
+            }
+            if linkParenDepth > 0 {
+                if ch == "(" { linkParenDepth += 1 }
+                else if ch == ")" { linkParenDepth -= 1 }
+                out.append(ch)
+                i += 1
+                continue
+            }
+            if codeTickCount == 0 && ch == "\n" && i + 1 < count && chars[i + 1] == "\n" {
+                inStrong = false
+                out.append(ch)
+                i += 1
+                continue
+            }
+            if codeTickCount == 0 && ch == "*" {
+                var run = 0
+                while i + run < count && chars[i + run] == "*" { run += 1 }
+                if run == 2 {
+                    if !inStrong {
+                        // Opening `**` must have a matching close ahead and not be followed by whitespace.
+                        if i + 2 < count && !chars[i + 2].isWhitespace && hasMatchingClose(from: i + 2) {
+                            // Also handle opening `**` preceded by CJK/alphanumeric and followed by punctuation (`文字**（内容）**`).
+                            if i > 0, isClosingBoundary(before: chars[i + 2], after: chars[i - 1]) {
+                                out.append("**")
+                                out.append(sentinel)
+                                modified = true
+                            } else {
+                                out.append("**")
+                            }
+                            inStrong = true
+                        } else {
+                            out.append("**")
+                        }
+                    } else {
+                        // Closing `**`: if preceded by punctuation and followed by a CJK/word char, insert sentinel before `**`.
+                        if i > 0 && i + 2 < count && isClosingBoundary(before: chars[i - 1], after: chars[i + 2]) {
+                            out.append(sentinel)
+                            out.append("**")
+                            modified = true
+                        } else {
+                            out.append("**")
+                        }
+                        inStrong = false
+                    }
+                    i += 2
+                    continue
+                }
+                for k in 0..<run { out.append(chars[i + k]) }
+                i += run
+                continue
+            }
+            out.append(ch)
+            i += 1
+        }
+        return (modified ? out : input, modified ? sentinel : nil)
+    }
+
+    private static func stripSentinel(_ sentinel: Character, from attributed: inout AttributedString) {
+        let target = String(sentinel)
+        while let range = attributed.range(of: target) {
+            attributed.removeSubrange(range)
+        }
     }
 
     // Count delimiters at most once, including pasted URLs with long

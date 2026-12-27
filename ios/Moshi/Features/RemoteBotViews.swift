@@ -151,17 +151,43 @@ struct NewRemoteBotView: View {
     }
 }
 
+@MainActor private final class RemoteBotDraftStore {
+    static let shared = RemoteBotDraftStore()
+    struct Entry: Equatable {
+        var text = ""
+        var attachments: [JSONValue] = []
+        var replyTo: String?
+    }
+    private var entries: [String: Entry] = [:]
+
+    private func storageKey(pairingKey: String, conversationID: String) -> String {
+        "\(pairingKey)|\(conversationID)"
+    }
+
+    func load(pairingKey: String, conversationID: String) -> Entry {
+        entries[storageKey(pairingKey: pairingKey, conversationID: conversationID)] ?? Entry()
+    }
+
+    func save(_ entry: Entry, pairingKey: String, conversationID: String) {
+        let key = storageKey(pairingKey: pairingKey, conversationID: conversationID)
+        if entry.text.isEmpty && entry.attachments.isEmpty && entry.replyTo == nil {
+            entries.removeValue(forKey: key)
+        } else {
+            entries[key] = entry
+        }
+    }
+}
+
 struct RemoteBotConversationView: View {
     let conversationID: String
     @Environment(WorkspaceStore.self) private var store
     var body: some View {
         RemoteBotChat(conversationID: conversationID)
-            .id(ChatIdentity(conversation: conversationID, connection: store.connectionGeneration, instance: store.remoteInstanceID))
+            .id(ChatIdentity(conversation: conversationID, connection: store.connectionGeneration))
     }
     private struct ChatIdentity: Hashable {
         let conversation: String
         let connection: UUID
-        let instance: String?
     }
 
     /// "Claude Opus 4.7" → "Opus 4.7", "GPT-5.6 Codex" → "5.6", "Mac 默认模型" → "默认".
@@ -287,11 +313,31 @@ private struct RemoteBotChat: View {
         }
         .onAppear {
             talkBar = VoiceSettings.shared.preferences.talkBar
+            restoreSavedComposerState()
             BotMonitor.shared.openConversationID = conversationID
             Task { await BotMonitor.shared.requestPermission() }
         }
+        .onChange(of: draft.text) { _, _ in persistComposerState() }
+        .onChange(of: attachments) { _, _ in persistComposerState() }
+        .onChange(of: replyTo) { _, _ in persistComposerState() }
+        .onChange(of: store.remoteInstanceID) { old, new in
+            guard old != new else { return }
+            // Reset volatile remote state when Mac restarts, while preserving unsent draft & attachments.
+            snapshot = [:]
+            timeline = BotMessageTimeline()
+            context = BotCardContext()
+            refreshError = nil
+            refreshDiagnosticError = nil
+            loadingOlder = false
+            sending = false
+            acting = false
+            Task { await refresh(pollSnapshot: true) }
+        }
         .onChange(of: talkBar) { _, talk in draftFocused = !talk }
-        .onDisappear { if BotMonitor.shared.openConversationID == conversationID { BotMonitor.shared.openConversationID = nil } }
+        .onDisappear {
+            persistComposerState()
+            if BotMonitor.shared.openConversationID == conversationID { BotMonitor.shared.openConversationID = nil }
+        }
         .sheet(isPresented: $editingBot) {
             NavigationStack { BotEditView(bot: bot, conversation: conversation, isGroup: isGroup) { await refresh() } }
         }
@@ -854,10 +900,30 @@ private struct RemoteBotChat: View {
                 if draft.text == submittedDraft { draft.text = "" }
                 if attachments == refs { attachments = [] }
                 if replyTo == reply { replyTo = nil }
+                persistComposerState()
             }
             await refresh()
         } catch { self.error = "发送结果未确认，请先刷新 Mac 对话，再决定是否重试。\n\(error.localizedDescription)" }
         sending = false
+    }
+
+    private var draftPairingKey: String {
+        store.macClient?.pairingCacheKey ?? "local"
+    }
+
+    private func restoreSavedComposerState() {
+        let saved = RemoteBotDraftStore.shared.load(pairingKey: draftPairingKey, conversationID: conversationID)
+        if draft.text.isEmpty && !saved.text.isEmpty { draft.text = saved.text }
+        if attachments.isEmpty && !saved.attachments.isEmpty { attachments = saved.attachments }
+        if replyTo == nil, let savedReply = saved.replyTo { replyTo = savedReply }
+    }
+
+    private func persistComposerState() {
+        RemoteBotDraftStore.shared.save(
+            .init(text: draft.text, attachments: attachments, replyTo: replyTo),
+            pairingKey: draftPairingKey,
+            conversationID: conversationID
+        )
     }
 }
 

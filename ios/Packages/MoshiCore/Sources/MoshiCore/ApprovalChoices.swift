@@ -13,7 +13,8 @@ public struct ApprovalChoices: Equatable, Sendable {
         questions = Self.structuredQuestions(in: approval)
         let canApprove = approval["canAnswer"].bool && approval["kind"].string != "question"
         extraOptions = canApprove ? options.filter { !$0["deny"].bool && $0["id"].string != "1" } : []
-        isAnswerable = approval["canAnswer"].bool || !questions.isEmpty
+        let terminalOnlyPending = approval["id"].string?.hasPrefix("pending-tool:") == true
+        isAnswerable = approval["canAnswer"].bool || (!questions.isEmpty && !terminalOnlyPending)
     }
 
     public static func answerable(_ approval: JSONValue) -> Bool {
@@ -22,9 +23,9 @@ public struct ApprovalChoices: Equatable, Sendable {
 
     /// Extracts questions recorded for display in the transcript.
     public static func questions(in entry: AgentTranscriptEntry) -> [JSONValue] {
-        if entry.kind == "tool", ["askuserquestion", "request_user_input"].contains(entry.name.lowercased()),
+        if entry.kind == "tool", ["askuserquestion", "request_user_input", "ask_question"].contains(entry.name.lowercased()),
            let input = try? JSONDecoder().decode(JSONValue.self, from: Data(entry.text.utf8)) {
-            return input["questions"].array
+            return input["questions"].array.compactMap(Self.normalizeQuestion)
         }
         guard entry.kind == "assistant", let prompt = numberedPrompt(entry.text) else { return [] }
         return [question(title: prompt.title, options: prompt.options.map { ["id": .string($0.id), "label": .string($0.label)] }, multiple: prompt.multiSelect)]
@@ -84,12 +85,44 @@ public struct ApprovalChoices: Equatable, Sendable {
     }
 
     private static func structuredQuestions(in approval: JSONValue) -> [JSONValue] {
-        let questions = approval["questions"].array
+        let questions = approval["questions"].array.compactMap(Self.normalizeQuestion)
         if !questions.isEmpty { return questions }
         let options = approval["options"].array
         guard approval["open"].bool, approval["kind"].string == "question",
               let title = approval["title"].string, !title.isEmpty, !options.isEmpty else { return [] }
         return [question(title: title, options: options, multiple: approval["multiple"].bool)]
+    }
+
+    private static func normalizeQuestion(_ raw: JSONValue) -> JSONValue? {
+        guard let title = raw["question"].string, !title.isEmpty else { return nil }
+        let rawOptions = raw["options"].array
+        guard !rawOptions.isEmpty else { return nil }
+        let needsNormalization = raw["is_multi_select"] != .null || rawOptions.contains { $0.string != nil }
+        if !needsNormalization { return raw }
+        let multi = raw["multiSelect"].bool || raw["is_multi_select"].bool
+        let normalizedOptions: [JSONValue] = rawOptions.enumerated().compactMap { index, option in
+            if let text = option.string {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                return ["id": .string(String(index + 1)), "label": .string(trimmed)]
+            }
+            guard let label = option["label"].string, !label.isEmpty else { return nil }
+            var dict: [String: JSONValue] = [
+                "id": .string(option["id"].string ?? String(index + 1)),
+                "label": .string(label),
+            ]
+            if let desc = option["description"].string, !desc.isEmpty { dict["description"] = .string(desc) }
+            if option["selected"].bool { dict["selected"] = .bool(true) }
+            return .object(dict)
+        }
+        guard !normalizedOptions.isEmpty else { return nil }
+        var result: [String: JSONValue] = [
+            "question": .string(title),
+            "options": .array(normalizedOptions),
+            "multiSelect": .bool(multi),
+        ]
+        if let header = raw["header"].string, !header.isEmpty { result["header"] = .string(header) }
+        return .object(result)
     }
 
     private static func question(title: String, options: [JSONValue], multiple: Bool) -> JSONValue {

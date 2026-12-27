@@ -59,6 +59,8 @@ public final class DraftPersistenceHelper {
         let key = key.persistenceKey
         guard importing.insert(key).inserted else { throw MacError.server("正在导入到这份草稿，请稍后重试。") }
         defer { importing.remove(key) }
+        // Invalidate stale in-flight composer writes (e.g. async photo callbacks) immediately.
+        revisions[key, default: 0] &+= 1
         submissions[key] = nil
         if store == nil { startWorker() }
         await worker?.value
@@ -66,6 +68,26 @@ public final class DraftPersistenceHelper {
         try Task.checkCancellation()
         try await store.importShare(id: id, text: text, images: images, for: key)
         revisions[key, default: 0] &+= 1
+    }
+
+    func isImporting(for key: DraftKey) -> Bool {
+        importing.contains(key.persistenceKey)
+    }
+
+    /// Merges newly imported images onto the latest persisted draft record without clobbering
+    /// concurrent edits or freshly imported share text/images.
+    func appendImages(_ added: [DailyChatImage], for key: DraftKey, maxCount: Int = 8) async -> DraftRecord? {
+        let key = key.persistenceKey
+        guard !added.isEmpty else { return await loadRecord(for: key) }
+        if store == nil { startWorker() }
+        await worker?.value
+        let current = await loadRecord(for: key)
+        let existingImages = current?.images ?? []
+        let remaining = max(0, maxCount - existingImages.count)
+        let mergedImages = existingImages + added.prefix(remaining)
+        let mergedText = current?.text ?? ""
+        save(mergedText, for: key, images: mergedImages)
+        return DraftRecord(text: mergedText, images: mergedImages, importedShareIDs: current?.importedShareIDs)
     }
 
     struct ChatSubmission: Equatable {

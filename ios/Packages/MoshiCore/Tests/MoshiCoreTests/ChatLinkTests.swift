@@ -79,4 +79,29 @@ struct ChatLinkTests {
             run.inlinePresentationIntent?.contains(.code) == true && String(text[run.range].characters) == "SELECT 1" && run.link == nil
         })
     }
+
+    @Test func rendersCJKBoldAdjacentToPunctuationAndInlineCodeWithoutRawAsterisks() {
+        let rendered = ChatLink.markdownText("· **iOS 端会话聊天（`SessionChatView`）**目前只走 `mobile:session-approval`")
+        let plain = String(rendered.characters)
+        #expect(!plain.contains("**"))
+        #expect(plain == "· iOS 端会话聊天（SessionChatView）目前只走 mobile:session-approval")
+        #expect(rendered.runs.contains { run in
+            run.inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+                && String(rendered[run.range].characters).contains("iOS 端会话聊天")
+        })
+        #expect(rendered.runs.contains { run in
+            run.inlinePresentationIntent?.contains(.code) == true
+                && run.inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+                && String(rendered[run.range].characters) == "SessionChatView"
+        })
+        #expect(rendered.runs.contains { run in
+            run.inlinePresentationIntent?.contains(.stronglyEmphasized) != true
+                && String(rendered[run.range].characters).contains("目前只走")
+        })
+
+        // Escaped asterisks and code spans must remain untouched.
+        let codeAndEscaped = ChatLink.markdownText(#"Literal `**（code）**文` and \*\*（escaped）\*\*文"#)
+        #expect(String(codeAndEscaped.characters).contains("**（code）**"))
+        #expect(String(codeAndEscaped.characters).contains("**（escaped）**文"))
+    }
 }

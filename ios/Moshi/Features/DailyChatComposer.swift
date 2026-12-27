@@ -42,6 +42,30 @@ import UIKit
         return revision
     }
 
+    /// Appends an asynchronously loaded/compressed image without overwriting a concurrent share import.
+    func appendImportedImage(
+        _ image: DailyChatImage,
+        for target: ConversationScope,
+        expectedRevision: Int,
+        expectedStoreRevision: UInt64,
+        maxCount: Int = 8
+    ) async {
+        let key = DraftKey.scoped(.daily, target)
+        if scope == target,
+           revision == expectedRevision,
+           !persistence.isImporting(for: key),
+           persistence.revision(for: key) == expectedStoreRevision {
+            guard images.count < maxCount else { return }
+            images.append(image)
+            return
+        }
+        // Draft changed externally (e.g. share import) while image was loading: merge onto latest store record.
+        let merged = await persistence.appendImages([image], for: key, maxCount: maxCount)
+        if scope == target {
+            bind(target, record: merged)
+        }
+    }
+
     private func persistEdit() {
         guard let scope else { return }
         revision &+= 1

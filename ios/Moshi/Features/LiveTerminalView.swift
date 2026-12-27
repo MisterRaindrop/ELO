@@ -20,7 +20,7 @@ struct LiveTerminalScreen: View {
     @State private var showConnectingPill = false
     @State private var directInput = false
     /// The prompt whose floating card the user put away; a new prompt shows again.
-    @State private var dismissedPrompt: Double?
+    @State private var dismissedPrompt: String?
     /// Approval and queue recovery can temporarily take the user to the other mode.
     @State private var showChatOverride: Bool?
     @State private var initialProjectCommand: String?
@@ -761,7 +761,7 @@ struct LiveTerminalScreen: View {
     /// The prompt floating over the terminal: one the Mac can answer, until the user puts it away.
     private var floatingApproval: JSONValue? {
         guard !chatRenderingVisible, let approval = agent.answerableApproval, approval["canAnswer"].bool,
-              approval["permissionSeq"].number != dismissedPrompt else { return nil }
+              AgentSessionModel.promptIdentifier(approval) != dismissedPrompt else { return nil }
         return approval
     }
 
@@ -921,14 +921,24 @@ struct LiveTerminalScreen: View {
                     if let approval = floatingApproval {
                         Group {
                             if store.claudeStyle {
-                                ClaudeTUIApprovalBox(approval: approval, deciding: agent.deciding, error: agent.approvalError,
-                                                     decide: { allow in Task { await agent.decide(allow, store: store, sessionID: sessionID) } },
-                                                     dismiss: { dismissedPrompt = approval["permissionSeq"].number })
+                                ClaudeTUIApprovalBox(
+                                    approval: approval, deciding: agent.deciding, error: agent.approvalError,
+                                    decide: { allow in Task { await agent.decide(allow, store: store, sessionID: sessionID) } },
+                                    selectOption: { id, label in Task { await agent.decide(true, option: (id, label), store: store, sessionID: sessionID) } },
+                                    answerChoice: { ids in Task { await agent.answerChoice(ids, store: store, sessionID: sessionID) } },
+                                    answerQuestions: { answers in Task { await agent.answerQuestions(answers, store: store, sessionID: sessionID) } },
+                                    dismiss: { dismissedPrompt = AgentSessionModel.promptIdentifier(approval) }
+                                )
                             } else {
-                                AgentApprovalCard(approval: approval, deciding: agent.deciding, error: agent.approvalError,
-                                                  decide: { allow in Task { await agent.decide(allow, store: store, sessionID: sessionID) } },
-                                                  returnToTerminal: nil, overTerminal: true,
-                                                  dismiss: { dismissedPrompt = approval["permissionSeq"].number })
+                                AgentApprovalCard(
+                                    approval: approval, deciding: agent.deciding, error: agent.approvalError,
+                                    decide: { allow in Task { await agent.decide(allow, store: store, sessionID: sessionID) } },
+                                    selectOption: { id, label in Task { await agent.decide(true, option: (id, label), store: store, sessionID: sessionID) } },
+                                    answerChoice: { ids in Task { await agent.answerChoice(ids, store: store, sessionID: sessionID) } },
+                                    answerQuestions: { answers in Task { await agent.answerQuestions(answers, store: store, sessionID: sessionID) } },
+                                    returnToTerminal: nil, overTerminal: true,
+                                    dismiss: { dismissedPrompt = AgentSessionModel.promptIdentifier(approval) }
+                                )
                             }
                         }
                             .padding(.horizontal, 10).padding(.bottom, 8)

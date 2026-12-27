@@ -243,6 +243,8 @@ async fn uplink_scopes_limit_even_a_permissive_desktop_adapter() {
                     | "remote-git-commit:read"
                     | "mobile:session-chat"
                     | "mobile:session-chat-send"
+                    | "mobile:session-chat-prompt"
+                    | "mobile:session-chat-answer"
                     | "mobile:approvals"
                     | "mobile:approval-resolve"
                     | "mobile:session-approval"
