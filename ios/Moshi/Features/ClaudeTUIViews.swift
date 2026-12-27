@@ -179,33 +179,108 @@ struct ClaudeTUIApprovalBox: View {
     let deciding: Bool
     let error: String?
     var decide: (Bool) -> Void
+    var selectOption: ((_ id: String, _ label: String) -> Void)? = nil
+    var answerChoice: ((_ optionIDs: [String]) -> Void)? = nil
+    var answerQuestions: ((_ answers: [[String]]) -> Void)? = nil
     var returnToTerminal: (() -> Void)?
     /// Puts the box away so the terminal underneath can be seen.
     var dismiss: (() -> Void)?
     @Environment(\.moshiPalette) private var palette
     @State private var selected = 1
+    @State private var picks = QuestionPicks(count: 0)
+    @State private var selectedChoiceIDs: Set<String> = []
+
+    private var promptIdentity: String {
+        approval["id"].string ?? approval["permissionSeq"].number.map { "seq:\(Int($0))" } ?? ""
+    }
+
     var body: some View {
         let c = TUIColors(palette)
+        let choices = ApprovalChoices(approval)
+        let isQuestion = approval["kind"].string == "question" || !choices.questions.isEmpty
+        let isChoiceMenu = approval["id"].string?.hasPrefix("choice:") == true
         let tool = approval["tool"].string ?? ""
         let summary = AgentToolSummary(name: tool, input: approval["input"].string ?? "")
         let canAnswer = approval["canAnswer"].bool
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline) {
-                Text(tool.isEmpty ? "Permission" : summary.kind == .command ? "\(tool) command" : tool).fontWeight(.bold)
+                Text(isQuestion ? "Question" : tool.isEmpty ? "Permission" : summary.kind == .command ? "\(tool) command" : tool).fontWeight(.bold)
                 Spacer(minLength: 4)
                 if let dismiss {
                     Button(action: dismiss) { Text("[收起]").foregroundStyle(c.secondary) }.buttonStyle(.plain)
                         .accessibilityLabel("收起卡片").accessibilityIdentifier("approval.dismiss")
                 }
             }
-            if !summary.detail.isEmpty { Text("  " + summary.detail).lineLimit(4).accessibilityIdentifier("approval.detail") }
-            if canAnswer {
-                Text("Do you want to proceed?").padding(.top, 6)
-                option(1, "Yes", allow: true, c)
-                option(2, "No, and tell Claude what to do differently (esc)", allow: false, c)
-            } else if let returnToTerminal {
-                Button(action: returnToTerminal) { Text("  这个提示需要在终端里选择  [去终端]").foregroundStyle(c.orange) }
-                    .buttonStyle(.plain).padding(.top, 6).accessibilityIdentifier("sessionChat.waiting.terminal")
+            if isQuestion, !choices.questions.isEmpty {
+                let interactive = choices.isAnswerable && (isChoiceMenu ? answerChoice != nil : answerQuestions != nil)
+                let tapsImmediately = interactive && QuestionPicks.answersOnTap(choices.questions)
+                ForEach(Array(choices.questions.enumerated()), id: \.offset) { qIndex, question in
+                    let title = question["question"].string ?? ""
+                    let multi = question["multiSelect"].bool
+                    if !title.isEmpty { Text(title).padding(.top, 4) }
+                    ForEach(Array(question["options"].array.enumerated()), id: \.offset) { optIndex, opt in
+                        let optID = opt["id"].string ?? String(optIndex + 1)
+                        let label = opt["label"].string ?? ""
+                        let picked = isChoiceMenu ? selectedChoiceIDs.contains(optID) : picks.has(qIndex, label)
+                        if interactive {
+                            Button {
+                                if isChoiceMenu {
+                                    if multi {
+                                        if picked { selectedChoiceIDs.remove(optID) } else { selectedChoiceIDs.insert(optID) }
+                                    } else {
+                                        answerChoice?([optID])
+                                    }
+                                } else {
+                                    picks.toggle(qIndex, label, multiple: multi)
+                                    if tapsImmediately { answerQuestions?(picks.picks) }
+                                }
+                            } label: {
+                                Text((picked ? "❯ " : "  ") + "\(optIndex + 1). " + label)
+                                    .fontWeight(picked ? .bold : .regular)
+                                    .foregroundStyle(picked ? c.orange : c.text)
+                                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain).padding(.vertical, 3)
+                        } else {
+                            Text("  \(optIndex + 1). \(label)").foregroundStyle(c.text).padding(.vertical, 2)
+                        }
+                    }
+                }
+                if interactive && !tapsImmediately {
+                    let ready = isChoiceMenu ? !selectedChoiceIDs.isEmpty : picks.complete
+                    Button {
+                        if isChoiceMenu {
+                            let ordered = approval["options"].array.compactMap { $0["id"].string }.filter { selectedChoiceIDs.contains($0) }
+                            answerChoice?(ordered)
+                        } else {
+                            answerQuestions?(picks.picks)
+                        }
+                    } label: {
+                        Text("  [确认提交]").foregroundStyle(ready ? c.orange : c.secondary)
+                    }.buttonStyle(.plain).disabled(!ready).padding(.top, 4)
+                } else if !choices.isAnswerable, let returnToTerminal {
+                    Button(action: returnToTerminal) { Text("  这个提示需要在终端里选择  [去终端]").foregroundStyle(c.orange) }
+                        .buttonStyle(.plain).padding(.top, 6).accessibilityIdentifier("sessionChat.waiting.terminal")
+                }
+            } else {
+                if !summary.detail.isEmpty { Text("  " + summary.detail).lineLimit(4).accessibilityIdentifier("approval.detail") }
+                if canAnswer {
+                    Text("Do you want to proceed?").padding(.top, 6)
+                    option(1, "Yes", allow: true, c)
+                    ForEach(Array(choices.extraOptions.enumerated()), id: \.offset) { offset, extra in
+                        let optID = extra["id"].string ?? ""
+                        let label = extra["label"].string ?? ""
+                        if !optID.isEmpty, !label.isEmpty, let selectOption {
+                            Button { selectOption(optID, label) } label: {
+                                Text("  \(offset + 2). " + label).foregroundStyle(c.text)
+                                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain).padding(.vertical, 3)
+                        }
+                    }
+                    option(choices.extraOptions.count + 2, "No, and tell Claude what to do differently (esc)", allow: false, c)
+                } else if let returnToTerminal {
+                    Button(action: returnToTerminal) { Text("  这个提示需要在终端里选择  [去终端]").foregroundStyle(c.orange) }
+                        .buttonStyle(.plain).padding(.top, 6).accessibilityIdentifier("sessionChat.waiting.terminal")
+                }
             }
             if let error { Text(error).foregroundStyle(c.delete).accessibilityIdentifier("approval.error") }
         }
@@ -215,7 +290,12 @@ struct ClaudeTUIApprovalBox: View {
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(c.orange))
         .opacity(deciding ? 0.6 : 1).disabled(deciding)
         // A new prompt starts on "1. Yes", like the TUI.
-        .onChange(of: approval["permissionSeq"].number) { _, _ in selected = 1 }
+        .onChange(of: promptIdentity, initial: true) { _, _ in
+            selected = 1
+            let questions = ApprovalChoices(approval).questions
+            picks = QuestionPicks(count: questions.count)
+            selectedChoiceIDs = Set(approval["options"].array.compactMap { $0["selected"].bool ? $0["id"].string : nil })
+        }
         .accessibilityElement(children: .contain).accessibilityIdentifier("approval.card")
     }
     private func option(_ number: Int, _ label: String, allow: Bool, _ c: TUIColors) -> some View {

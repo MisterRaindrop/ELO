@@ -149,6 +149,9 @@ struct AgentApprovalCard: View {
     let deciding: Bool
     let error: String?
     var decide: (Bool) -> Void
+    var selectOption: ((_ id: String, _ label: String) -> Void)? = nil
+    var answerChoice: ((_ optionIDs: [String]) -> Void)? = nil
+    var answerQuestions: ((_ answers: [[String]]) -> Void)? = nil
     var returnToTerminal: (() -> Void)?
     /// Drawn over the terminal: uses the terminal's colors.
     var overTerminal = false
@@ -157,24 +160,36 @@ struct AgentApprovalCard: View {
     @Environment(\.moshiPalette) private var palette
     @Environment(\.eloLanguage) private var lang
     @State private var showPrompt = false
+    @State private var picks = QuestionPicks(count: 0)
+    @State private var selectedChoiceIDs: Set<String> = []
+
+    private var promptIdentity: String {
+        approval["id"].string ?? approval["permissionSeq"].number.map { "seq:\(Int($0))" } ?? ""
+    }
+
     var body: some View {
+        let choices = ApprovalChoices(approval)
+        let isQuestion = approval["kind"].string == "question" || !choices.questions.isEmpty
         let tool = approval["tool"].string ?? ""
         let input = approval["input"].string ?? ""
         let summary = AgentToolSummary(name: tool, input: input)
         let canAnswer = approval["canAnswer"].bool
+        let isChoiceMenu = approval["id"].string?.hasPrefix("choice:") == true
         let text = overTerminal ? palette.floatingText : palette.ink
         let secondary = overTerminal ? palette.floatingSecondary : palette.secondary
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Circle().fill(palette.dotWait).frame(width: 7.5, height: 7.5).accessibilityHidden(true)
-                Text(tool.isEmpty
+                Text(isQuestion
+                     ? lang.t("Agent is asking you", zh: "Agent 正在等你选择")
+                     : tool.isEmpty
                      ? lang.t("Waiting for approval", zh: "等待批准执行")
                      : tool == "AskUserQuestion"
                      ? lang.t("Agent is asking you", zh: "Agent 在问你")
                      : lang.t("Wants to use \(tool)", zh: "想使用 \(tool)"))
                     .font(.footnote.weight(.semibold)).foregroundStyle(text)
                 Spacer(minLength: 4)
-                if summary.kind == .edit && summary.added + summary.removed > 0 {
+                if !isQuestion, summary.kind == .edit && summary.added + summary.removed > 0 {
                     Text("+\(summary.added) −\(summary.removed)").font(.caption.monospaced().weight(.semibold)).foregroundStyle(secondary)
                 }
                 if let returnToTerminal, !overTerminal {
@@ -187,7 +202,9 @@ struct AgentApprovalCard: View {
                         .accessibilityLabel(lang.t("Dismiss card", zh: "收起卡片")).accessibilityIdentifier("approval.dismiss")
                 }
             }
-            if !summary.detail.isEmpty {
+            if isQuestion, !choices.questions.isEmpty {
+                questionContent(choices.questions, canAnswer: choices.isAnswerable, isChoiceMenu: isChoiceMenu, text: text, secondary: secondary)
+            } else if !summary.detail.isEmpty {
                 Text(summary.kind == .command ? "$ " + summary.detail : summary.detail)
                     .font(.caption.monospaced())
                     .lineSpacing(2)
@@ -207,8 +224,26 @@ struct AgentApprovalCard: View {
                 }.font(.caption).foregroundStyle(secondary)
             }
             if let error { Text(error).font(.caption).foregroundStyle(palette.bad).accessibilityIdentifier("approval.error") }
-            if canAnswer {
-                // HANDOVER-SPEC §2.7 & §5: Refined right-aligned 28pt compact capsules (never full-width bars).
+            if !isQuestion, canAnswer {
+                if !choices.extraOptions.isEmpty, let selectOption {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(choices.extraOptions.enumerated()), id: \.offset) { _, option in
+                            let optID = option["id"].string ?? ""
+                            let label = option["label"].string ?? ""
+                            if !optID.isEmpty, !label.isEmpty {
+                                Button { Haptics.select(); selectOption(optID, label) } label: {
+                                    Text(label)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(text)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 11).padding(.vertical, 8)
+                                        .background(overTerminal ? palette.floatingButton : palette.fill, in: .rect(cornerRadius: 10))
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }.disabled(deciding)
+                }
+                // HANDOVER-SPEC §2.7 & §5: Refined right-aligned compact capsules.
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
                     Button { Haptics.warning(); decide(false) } label: {
@@ -240,7 +275,7 @@ struct AgentApprovalCard: View {
                         .contentShape(Capsule())
                     }.buttonStyle(.plain).accessibilityLabel(lang.t("Allow once", zh: "允许一次")).accessibilityIdentifier("approval.allow")
                 }.disabled(deciding)
-            } else if let returnToTerminal {
+            } else if !(isQuestion ? choices.isAnswerable : canAnswer), let returnToTerminal {
                 HStack {
                     Text(lang.t("This prompt requires selecting an option in the terminal.", zh: "这个提示需要在终端里选择。")).font(.caption).foregroundStyle(secondary)
                     Spacer(minLength: 4)
@@ -258,6 +293,108 @@ struct AgentApprovalCard: View {
         .background(overTerminal ? palette.floatingCard : palette.bgSoft, in: .rect(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(overTerminal ? palette.floatingLine : palette.subtleLine, lineWidth: 0.8))
         .shadow(color: .black.opacity(overTerminal ? 0.18 : 0.04), radius: overTerminal ? 14 : 6, y: overTerminal ? 6 : 2)
+        .onChange(of: promptIdentity, initial: true) { _, _ in
+            let questions = ApprovalChoices(approval).questions
+            picks = QuestionPicks(count: questions.count)
+            selectedChoiceIDs = Set(approval["options"].array.compactMap { $0["selected"].bool ? $0["id"].string : nil })
+        }
         .accessibilityElement(children: .contain).accessibilityIdentifier("approval.card")
+    }
+
+    @ViewBuilder
+    private func questionContent(_ questions: [JSONValue], canAnswer: Bool, isChoiceMenu: Bool, text: Color, secondary: Color) -> some View {
+        let interactive = canAnswer && (isChoiceMenu ? answerChoice != nil : answerQuestions != nil)
+        let tapsImmediately = interactive && QuestionPicks.answersOnTap(questions)
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(questions.enumerated()), id: \.offset) { qIndex, question in
+                let title = question["question"].string ?? ""
+                let multi = question["multiSelect"].bool
+                let options = question["options"].array
+                VStack(alignment: .leading, spacing: 6) {
+                    if !title.isEmpty {
+                        Text(title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(text)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(options.enumerated()), id: \.offset) { optIndex, option in
+                            let optID = option["id"].string ?? String(optIndex + 1)
+                            let label = option["label"].string ?? ""
+                            let desc = option["description"].string ?? ""
+                            let picked = isChoiceMenu ? selectedChoiceIDs.contains(optID) : picks.has(qIndex, label)
+                            if interactive {
+                                Button {
+                                    Haptics.select()
+                                    if isChoiceMenu {
+                                        if multi {
+                                            if picked { selectedChoiceIDs.remove(optID) } else { selectedChoiceIDs.insert(optID) }
+                                        } else {
+                                            answerChoice?([optID])
+                                        }
+                                    } else {
+                                        picks.toggle(qIndex, label, multiple: multi)
+                                        if tapsImmediately {
+                                            answerQuestions?(picks.picks)
+                                        }
+                                    }
+                                } label: {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: multi ? (picked ? "checkmark.square.fill" : "square") : (picked ? "largecircle.fill.circle" : "circle"))
+                                            .font(.caption)
+                                            .foregroundStyle(picked ? palette.accent : secondary)
+                                            .padding(.top, 2)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(label).font(.caption.weight(.medium)).foregroundStyle(text).multilineTextAlignment(.leading)
+                                            if !desc.isEmpty {
+                                                Text(desc).font(.caption2).foregroundStyle(secondary).multilineTextAlignment(.leading)
+                                            }
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.horizontal, 10).padding(.vertical, 8)
+                                    .background(picked ? palette.accent.opacity(0.12) : (overTerminal ? palette.floatingButton : palette.background), in: .rect(cornerRadius: 10))
+                                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(picked ? palette.accent : (overTerminal ? palette.floatingLine : palette.subtleLine), lineWidth: 0.7))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(deciding)
+                            } else {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text("\(optIndex + 1).").font(.caption2.monospacedDigit().weight(.semibold)).foregroundStyle(secondary)
+                                    Text(label).font(.caption).foregroundStyle(text).fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(overTerminal ? palette.floatingButton : palette.background, in: .rect(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+            }
+            if interactive && !tapsImmediately {
+                HStack {
+                    Spacer(minLength: 0)
+                    let ready = isChoiceMenu ? !selectedChoiceIDs.isEmpty : picks.complete
+                    Button {
+                        Haptics.success()
+                        if isChoiceMenu {
+                            let ordered = approval["options"].array.compactMap { $0["id"].string }.filter { selectedChoiceIDs.contains($0) }
+                            answerChoice?(ordered)
+                        } else {
+                            answerQuestions?(picks.picks)
+                        }
+                    } label: {
+                        Text(lang.t("Submit", zh: "确认提交"))
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 14).frame(minHeight: 40)
+                            .foregroundStyle(overTerminal ? palette.terminalBackground : palette.invertedFg)
+                            .background(overTerminal ? palette.floatingText : palette.invertedBg, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!ready || deciding)
+                    .opacity(ready ? 1 : 0.45)
+                }
+            }
+        }
     }
 }

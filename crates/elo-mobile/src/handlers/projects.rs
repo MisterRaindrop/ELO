@@ -135,6 +135,7 @@ impl Scope {
         match name {
             "mobile:artifacts-list"
             | "mobile:session-chat"
+            | "mobile:session-chat-prompt"
             | "mobile:session-approval"
             | "tmux:capture-history" => {
                 if !self.sessions.iter().any(|session| {

@@ -683,15 +683,26 @@ export class StructuredChatLedger {
   combineItems(chatId: string, item: Omit<LedgerQueueItem, "chatId" | "position">): void {
     this.transaction(() => {
       if (this.isDeleted(chatId)) return;
+      const sourceCount = Number(
+        (this.db.prepare(`SELECT COUNT(*) AS count
+          FROM chat_queue_items q JOIN chat_queue_attachments r ON q.chat_id = r.chat_id AND q.id = r.item_id
+          WHERE q.chat_id = ?`).get(chatId) as { count: number } | undefined)?.count ?? 0,
+      );
+      if (sourceCount !== item.images.length) {
+        throw new Error(`合并队列附件数量不一致（源队列 ${sourceCount} 张，合并结果 ${item.images.length} 张）`);
+      }
       this.db.prepare(`INSERT INTO chat_queue_merge_sources (chat_id, combined_id, ordinal, source_id)
         SELECT chat_id, ?, ROW_NUMBER() OVER (ORDER BY position) - 1, id
         FROM chat_queue_items WHERE chat_id = ?`).run(item.id, chatId);
       this.enqueueItem(chatId, { ...item, images: [] });
-      this.db.prepare(`INSERT INTO chat_queue_attachments (chat_id, item_id, ordinal, name, mime_type, content_hash)
+      const copied = this.db.prepare(`INSERT INTO chat_queue_attachments (chat_id, item_id, ordinal, name, mime_type, content_hash)
         SELECT r.chat_id, ?, ROW_NUMBER() OVER (ORDER BY q.position, r.ordinal) - 1, r.name, r.mime_type, r.content_hash
         FROM chat_queue_items q JOIN chat_queue_attachments r ON q.chat_id = r.chat_id AND q.id = r.item_id
-        WHERE q.chat_id = ? AND q.id <> ? ORDER BY q.position, r.ordinal LIMIT ?`)
-        .run(item.id, chatId, item.id, item.images.length);
+        WHERE q.chat_id = ? AND q.id <> ? ORDER BY q.position, r.ordinal`)
+        .run(item.id, chatId, item.id);
+      if (Number(copied.changes) !== sourceCount) {
+        throw new Error(`合并队列附件复制不完整（预期 ${sourceCount} 张，实际 ${copied.changes} 张）`);
+      }
       this.db.prepare("DELETE FROM chat_queue_items WHERE chat_id = ? AND id <> ?").run(chatId, item.id);
       this.updateQueueState(chatId, false);
     });

@@ -52,6 +52,15 @@ struct ApprovalChoicesTests {
         let tool = AgentTranscriptEntry(["id": "t", "kind": "tool", "name": "AskUserQuestion",
                                          "text": #"{"questions":[{"question":"Which?","options":[{"label":"One"},{"label":"Two"}]}]}"#])
         #expect(ApprovalChoices.questions(in: tool).first?["question"].string == "Which?")
+
+        let agyTool = AgentTranscriptEntry(["id": "t2", "kind": "tool", "name": "ask_question",
+                                            "text": #"{"questions":[{"question":"哪个页面？","is_multi_select":true,"options":["Session Chat","Daily Chat"]}]}"#])
+        let agyQuestions = ApprovalChoices.questions(in: agyTool)
+        #expect(agyQuestions.count == 1)
+        #expect(agyQuestions[0]["question"].string == "哪个页面？")
+        #expect(agyQuestions[0]["multiSelect"].bool == true)
+        #expect(agyQuestions[0]["options"].array.map { $0["label"].string } == ["Session Chat", "Daily Chat"])
+        #expect(!ApprovalChoices.answerable(["open": true, "kind": "question", "id": "pending-tool:t2", "canAnswer": false, "questions": .array(agyQuestions)]))
     }
 
     @Test func ignoresNumberedListsAndKeepsHostAnswerabilityIndependentOfText() {

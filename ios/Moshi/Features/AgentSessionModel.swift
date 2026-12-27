@@ -142,6 +142,9 @@ struct HistorySearchOperation: Sendable {
     var queueError: String?
     @ObservationIgnored var deliveryFinished: (() -> Void)?
     @ObservationIgnored private var approvalGeneration = 0
+    @ObservationIgnored private var lastTranscriptProgressAt: ContinuousClock.Instant = .now
+    @ObservationIgnored private var lastPromptReadAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastPromptPollKey: String?
     @ObservationIgnored private var pollSleep: Task<Void, Never>?
     @ObservationIgnored private var wakePending = false
     @ObservationIgnored private var transcriptGeneration = 0
@@ -157,7 +160,7 @@ struct HistorySearchOperation: Sendable {
     }
 
     func toolGroupSummary(for blockID: String) -> ChatToolGroupSummary? {
-        visibleProjection.summaries[blockID]?.withSessionWorking(transcriptState == "working")
+        visibleProjection.summaries[blockID]?.withSessionWorking(effectiveWorking)
     }
 
     func closeHistoryWindow() {
@@ -306,7 +309,10 @@ struct HistorySearchOperation: Sendable {
         if liveEarlierInRecord != next.hasEarlierInRecord { liveEarlierInRecord = next.hasEarlierInRecord }
         let ready = !next.cursor.isEmpty && (next.beforeOffset != nil || !next.hasMore)
         if canLocateMessage != ready { canLocateMessage = ready }
-        if changed { transcriptEntriesRevision += 1 }
+        if changed {
+            transcriptEntriesRevision += 1
+            lastTranscriptProgressAt = .now
+        }
         let visibleChoicePrompt = next.cursor.isEmpty ? nil : projection.choicePrompt
         if cachedChoicePrompt != visibleChoicePrompt { cachedChoicePrompt = visibleChoicePrompt }
     }
@@ -325,10 +331,64 @@ struct HistorySearchOperation: Sendable {
     }
 
     var waiting: Bool { !transcriptUnavailable && AgentActivity(transcriptState) == .waiting }
-    /// An open prompt the Mac can answer by pressing a key.
+    /// Latest unresolved interactive question tool in the live transcript (e.g. Antigravity `ask_question`).
+    private var pendingQuestionToolEntry: AgentTranscriptEntry? {
+        guard !transcriptUnavailable, !showingCachedPreview, !showingHistoryWindow,
+              ["working", "waiting", "waiting_permission"].contains(transcriptState) else { return nil }
+        let questionTools: Set<String> = ["ask_question", "askuserquestion", "request_user_input"]
+        var resolved = Set<String>()
+        for entry in rawTranscript.entries.reversed() {
+            if entry.kind == "result", !entry.callID.isEmpty {
+                resolved.insert(entry.callID)
+            } else if entry.kind == "tool", questionTools.contains(entry.name.lowercased()) {
+                if entry.callID.isEmpty || !resolved.contains(entry.callID) { return entry }
+                return nil
+            } else if entry.kind == "user" {
+                return nil
+            }
+        }
+        return nil
+    }
+    var hasPendingQuestionTool: Bool { pendingQuestionToolEntry != nil }
+    /// Fallback read-only card when an older Mac does not yet expose `mobile:session-chat-prompt`.
+    private var pendingQuestionFallbackPrompt: JSONValue? {
+        guard let entry = pendingQuestionToolEntry else { return nil }
+        let questions = ApprovalChoices.questions(in: entry)
+        var obj: [String: JSONValue] = [
+            "open": .bool(true),
+            "kind": .string("question"),
+            "id": .string("pending-tool:\(entry.id)"),
+            "tool": .string(entry.name),
+            "canAnswer": .bool(false),
+        ]
+        if !questions.isEmpty {
+            obj["questions"] = .array(questions)
+        } else {
+            obj["title"] = .string(entry.name)
+        }
+        return .object(obj)
+    }
+    /// An open prompt returned by the Mac (either hook permission or working-state screen sheet / menu).
     var answerableApproval: JSONValue? {
-        guard waiting, let approval, approval["open"].bool else { return nil }
+        guard let approval, approval["open"].bool else { return nil }
         return approval
+    }
+    /// Authoritative prompt to display in Session Chat (Mac prompt preferred, pending tool fallback on older Macs).
+    var displayPrompt: JSONValue? {
+        answerableApproval ?? pendingQuestionFallbackPrompt
+    }
+    /// Effective waiting state: yields the working spinner whenever an approval or question prompt is open.
+    var effectiveWaiting: Bool {
+        waiting || displayPrompt != nil
+    }
+    var effectiveWorking: Bool {
+        !transcriptUnavailable && transcriptState == "working" && !effectiveWaiting
+    }
+    /// Stable prompt identifier for UI state resets and floating terminal dismissal.
+    static func promptIdentifier(_ approval: JSONValue) -> String? {
+        if let id = approval["id"].string, !id.isEmpty { return id }
+        if let seq = approval["permissionSeq"].number { return "seq:\(Int(seq))" }
+        return nil
     }
 
     /// Ends the current polling delay or skips the next one if a request is in flight.
@@ -370,6 +430,8 @@ struct HistorySearchOperation: Sendable {
             error = nil
             approval = nil
             approvalError = nil
+            lastPromptReadAt = nil
+            lastPromptPollKey = nil
             transcriptUnavailable = false
             readingHistory = false
             historyError = nil
@@ -511,28 +573,73 @@ struct HistorySearchOperation: Sendable {
     // MARK: Permission prompts
 
     func loadApproval(store: WorkspaceStore, sessionID: String, isCurrent: () -> Bool = { true }) async {
-        guard waiting, store.capabilities.contains("mobile:session-approval"),
-              let session = store.session(sessionID) else {
+        guard let session = store.session(sessionID) else {
             if approval != nil { approval = nil }
             if approvalError != nil { approvalError = nil }
             return
         }
-        guard !deciding else { return }
+        let supportsRichPrompt = store.capabilities.contains("mobile:session-chat-prompt")
+        let supportsLegacy = store.capabilities.contains("mobile:session-approval")
+        guard supportsRichPrompt || supportsLegacy else {
+            if approval != nil { approval = nil }
+            if approvalError != nil { approvalError = nil }
+            return
+        }
+        let sessionWaiting = AgentActivity(session.state) == .waiting
+        let isWaiting = waiting || sessionWaiting
+        let isWorking = !transcriptUnavailable && transcriptState == "working"
+        let hasPendingQuestion = hasPendingQuestionTool
+        let shouldCheck: Bool
+        if supportsRichPrompt {
+            guard isWaiting || isWorking || hasPendingQuestion else {
+                if approval != nil { approval = nil }
+                if approvalError != nil { approvalError = nil }
+                lastPromptPollKey = nil
+                return
+            }
+            let now = ContinuousClock.now
+            let pollKey = "\(transcriptState):\(session.state):\(hasPendingQuestion):\(rawTranscript.sequence ?? -1)"
+            let keyChanged = pollKey != lastPromptPollKey
+            let refreshDue = lastPromptReadAt.map { $0.duration(to: now) >= .seconds(4) } ?? true
+            let quietWorking = lastTranscriptProgressAt.duration(to: now) >= .seconds(5)
+                && (lastPromptReadAt.map { $0.duration(to: now) >= .seconds(4) } ?? true)
+            shouldCheck = isWaiting || hasPendingQuestion || keyChanged
+                || (approval?["open"].bool == true && refreshDue)
+                || (isWorking && quietWorking)
+            if shouldCheck {
+                lastPromptPollKey = pollKey
+                lastPromptReadAt = now
+            }
+        } else {
+            guard isWaiting else {
+                if approval != nil { approval = nil }
+                if approvalError != nil { approvalError = nil }
+                return
+            }
+            shouldCheck = true
+        }
+        guard shouldCheck, !deciding else { return }
         let generation = approvalGeneration
+        let command = supportsRichPrompt ? "mobile:session-chat-prompt" : "mobile:session-approval"
         do {
-            let next = try await store.command("mobile:session-approval", input: ["hostId": .string(session.hostID), "sessionId": .string(sessionID)])
+            let next = try await store.command(command, input: ["hostId": .string(session.hostID), "sessionId": .string(sessionID)])
             // A decision made while this read was in flight wins over its stale answer.
             guard !Task.isCancelled, isCurrent(), generation == approvalGeneration, !deciding else { return }
-            if next["permissionSeq"] != approval?["permissionSeq"], approvalError != nil { approvalError = nil }
+            if Self.promptIdentifier(next) != approval.flatMap(Self.promptIdentifier), approvalError != nil { approvalError = nil }
             if approval != next { approval = next }
         } catch {
             if !Task.isCancelled, isCurrent(), generation == approvalGeneration, approval != nil { approval = nil }
         }
     }
+
     /// The Mac presses the key only while this same request is open; a changed
     /// prompt comes back as an error and nothing is pressed.
-    func decide(_ allow: Bool, store: WorkspaceStore, sessionID: String) async {
-        guard !deciding, let session = store.session(sessionID), let seq = approval?["permissionSeq"].number else { return }
+    func decide(_ allow: Bool, option: (id: String, label: String)? = nil, store: WorkspaceStore, sessionID: String) async {
+        guard !deciding, let session = store.session(sessionID), let current = approval, current["open"].bool else { return }
+        let promptID = current["id"].string
+        let seq = current["permissionSeq"].number
+        let useRich = promptID != nil && store.capabilities.contains("mobile:session-chat-answer")
+        guard useRich || seq != nil else { return }
         deciding = true
         defer { deciding = false }
         let connection = store.connectionGeneration
@@ -542,12 +649,99 @@ struct HistorySearchOperation: Sendable {
             )
             guard verified else { return }
         }
-        guard !Task.isCancelled, store.connectionGeneration == connection, approval?["permissionSeq"].number == seq else { return }
+        guard !Task.isCancelled, store.connectionGeneration == connection,
+              Self.promptIdentifier(current) == approval.flatMap(Self.promptIdentifier) else { return }
         approvalGeneration += 1
         do {
-            _ = try await store.command("mobile:session-approval-decide", input: ["hostId": .string(session.hostID),
-                "sessionId": .string(sessionID), "permissionSeq": .number(seq), "approve": .bool(allow)])
-            approval = nil; approvalError = nil; wake()
+            if useRich, let promptID {
+                var input: [String: JSONValue] = [
+                    "hostId": .string(session.hostID),
+                    "sessionId": .string(sessionID),
+                    "promptId": .string(promptID),
+                    "optionIds": .array([.string(allow ? "approve" : "deny")]),
+                ]
+                if let option {
+                    input["approve"] = .bool(allow)
+                    input["option"] = .string(option.id)
+                    input["label"] = .string(option.label)
+                }
+                _ = try await store.command("mobile:session-chat-answer", input: .object(input))
+            } else if let seq {
+                var input: [String: JSONValue] = [
+                    "hostId": .string(session.hostID),
+                    "sessionId": .string(sessionID),
+                    "permissionSeq": .number(seq),
+                    "approve": .bool(allow),
+                ]
+                if let option {
+                    input["option"] = .string(option.id)
+                    input["label"] = .string(option.label)
+                }
+                _ = try await store.command("mobile:session-approval-decide", input: .object(input))
+            }
+            approval = nil; approvalError = nil; lastPromptPollKey = nil; wake()
+        } catch { approvalError = error.localizedDescription }
+    }
+
+    /// Submits selected option IDs for a terminal choice menu (single or multi-select).
+    func answerChoice(_ optionIDs: [String], store: WorkspaceStore, sessionID: String) async {
+        guard !deciding, !optionIDs.isEmpty,
+              let session = store.session(sessionID),
+              let current = approval, current["open"].bool,
+              let promptID = current["id"].string,
+              store.capabilities.contains("mobile:session-chat-answer") else { return }
+        deciding = true
+        defer { deciding = false }
+        let connection = store.connectionGeneration
+        guard !Task.isCancelled, store.connectionGeneration == connection,
+              Self.promptIdentifier(current) == approval.flatMap(Self.promptIdentifier) else { return }
+        approvalGeneration += 1
+        do {
+            _ = try await store.command("mobile:session-chat-answer", input: [
+                "hostId": .string(session.hostID),
+                "sessionId": .string(sessionID),
+                "promptId": .string(promptID),
+                "optionIds": .array(optionIDs.map { .string($0) }),
+            ])
+            approval = nil; approvalError = nil; lastPromptPollKey = nil; wake()
+        } catch { approvalError = error.localizedDescription }
+    }
+
+    /// Submits structured Claude `AskUserQuestion` answers (labels per question).
+    func answerQuestions(_ answers: [[String]], store: WorkspaceStore, sessionID: String) async {
+        guard !deciding, !answers.isEmpty,
+              let session = store.session(sessionID),
+              let current = approval, current["open"].bool else { return }
+        let promptID = current["id"].string
+        let seq = current["permissionSeq"].number
+        let useRich = promptID != nil && store.capabilities.contains("mobile:session-chat-answer")
+        guard useRich || seq != nil else { return }
+        deciding = true
+        defer { deciding = false }
+        let connection = store.connectionGeneration
+        guard !Task.isCancelled, store.connectionGeneration == connection,
+              Self.promptIdentifier(current) == approval.flatMap(Self.promptIdentifier) else { return }
+        approvalGeneration += 1
+        let encodedAnswers: JSONValue = .array(answers.map { .array($0.map { .string($0) }) })
+        do {
+            if useRich, let promptID {
+                _ = try await store.command("mobile:session-chat-answer", input: [
+                    "hostId": .string(session.hostID),
+                    "sessionId": .string(sessionID),
+                    "promptId": .string(promptID),
+                    "approve": .bool(true),
+                    "answers": encodedAnswers,
+                ])
+            } else if let seq {
+                _ = try await store.command("mobile:session-approval-decide", input: [
+                    "hostId": .string(session.hostID),
+                    "sessionId": .string(sessionID),
+                    "permissionSeq": .number(seq),
+                    "approve": .bool(true),
+                    "answers": encodedAnswers,
+                ])
+            }
+            approval = nil; approvalError = nil; lastPromptPollKey = nil; wake()
         } catch { approvalError = error.localizedDescription }
     }
 

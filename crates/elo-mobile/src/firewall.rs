@@ -43,6 +43,8 @@ impl Command {
             self.name,
             "mobile:session-chat"
                 | "mobile:session-chat-send"
+                | "mobile:session-chat-prompt"
+                | "mobile:session-chat-answer"
                 | "mobile:approvals"
                 | "mobile:approval-resolve"
                 | "mobile:session-approval"
@@ -118,6 +120,8 @@ mobile_commands! {
         "mobile:approvals" => true,
         "mobile:session-approval" => true,
         "mobile:session-approval-decide" => false,
+        "mobile:session-chat-answer" => false,
+        "mobile:session-chat-prompt" => true,
     }
     Artifacts {
         "mobile:artifacts-list" => true,
@@ -426,6 +430,7 @@ pub(crate) fn supports_project_scope(command: Command) -> bool {
     matches!(
         command.name,
         "mobile:session-chat"
+            | "mobile:session-chat-prompt"
             | "mobile:session-approval"
             | "tmux:capture-history"
             | "mobile:artifacts-list"

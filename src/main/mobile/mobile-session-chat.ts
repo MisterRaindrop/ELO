@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AppSnapshot } from "../../shared/contracts";
 import {
-  agentLooksIdle, agentLooksWorking, agentQuestions, approvalKeys, approveKeyFor, keysForChoice, parseChoiceMenu, permissionOptions,
+  agentLooksIdle, agentLooksWorking, agentQuestions, approvalKeys, approveKeyFor, keysForChoice, parseAntigravityQuestions, parseChoiceMenu, permissionOptions,
   questionKeys, screenApprovalDescription, showsAnyPrompt, showsApprovalPrompt, showsChoiceMenu, submitAnswersKey, terminalAgent,
   type AgentChoiceMenu, type AgentQuestion, type AgentTerminal,
 } from "../executions/AgentTerminal";
@@ -84,6 +84,26 @@ export type AgentApprovalView = {
   open: boolean; permissionSeq?: number; agent?: string; tool?: string; input?: string; prompt?: string; canAnswer?: boolean;
   options?: Array<{ id: string; label: string; deny: boolean }>; questions?: AgentQuestion[];
 };
+/** Rich session chat prompt for mobile: covers hook approvals, working-state sheets, choice menus, and pending question tools. */
+export type MobileSessionPrompt =
+  | { open: false }
+  | {
+      open: true;
+      kind: "permission" | "question";
+      id: string;
+      permissionSeq?: number;
+      agent?: string;
+      tool?: string;
+      input?: string;
+      title?: string;
+      prompt?: string;
+      screen?: string;
+      canAnswer: boolean;
+      multiple?: boolean;
+      options?: Array<{ id: string; label: string; deny?: boolean; selected?: boolean }>;
+      questions?: AgentQuestion[];
+    };
+const PENDING_QUESTION_TOOLS = new Set(["ask_question", "AskUserQuestion", "request_user_input"]);
 const object = (v: unknown): RecordValue => v && typeof v === "object" && !Array.isArray(v) ? v as RecordValue : {};
 const string = (v: unknown): string => typeof v === "string" ? v : "";
 const canonicalAgent = (v: unknown): string => v === "agy" ? "antigravity" : string(v);
@@ -672,6 +692,129 @@ export class MobileSessionChat {
       tool: string(payload?.tool_name) || string(pane.detail),
       input: toolInput === undefined ? "" : clip(typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput), 4_000),
       screen: screenTail(screen), canAnswer: false };
+  }
+
+  /**
+   * Rich prompt discovery for mobile Session Chat: covers hook permissions (with extra options
+   * and structured Claude questions), working-state screen approval sheets, verified terminal choice
+   * menus (including Antigravity `ask_question` / Codex / Claude), and terminal-only fallback when
+   * a pending question tool is open without verified screen keys.
+   */
+  async mobilePrompt(value: unknown): Promise<MobileSessionPrompt> {
+    const { host, pane } = await this.target(value);
+    const rawAgent = canonicalAgent(pane.agent);
+    const promptAgent = terminalAgent(pane.agent);
+    const agentLabel = rawAgent || promptAgent;
+
+    if (pane.state === "waiting_permission") {
+      const approval = await this.approval(value);
+      if (!approval.open) return { open: false };
+      if (approval.questions?.length) {
+        return {
+          open: true, kind: "question", id: `permission:${approval.permissionSeq}`,
+          permissionSeq: approval.permissionSeq, ...(agentLabel ? { agent: agentLabel } : {}),
+          tool: string(approval.tool), prompt: string(approval.prompt), canAnswer: true,
+          questions: approval.questions,
+        };
+      }
+      if (approval.canAnswer) {
+        return {
+          open: true, kind: "permission", id: `permission:${approval.permissionSeq}`,
+          permissionSeq: approval.permissionSeq, ...(agentLabel ? { agent: agentLabel } : {}),
+          tool: string(approval.tool), input: string(approval.input),
+          prompt: string(approval.prompt), screen: string(approval.prompt), canAnswer: true,
+          ...(approval.options ? { options: approval.options } : {}),
+        };
+      }
+      const screen = await this.terminal.capture(host, pane.paneId, { lines: 60 });
+      const menu = parseChoiceMenu(screen);
+      if (menu && !showsApprovalPrompt(screen, promptAgent)) {
+        return {
+          open: true, kind: "question", id: `choice:${pane.state}:${pane.seq}:${menuSignature(menu)}`,
+          permissionSeq: approval.permissionSeq, ...(agentLabel ? { agent: agentLabel } : {}),
+          title: menu.prompt, options: menu.options, multiple: menu.multiple, canAnswer: true,
+        };
+      }
+      return {
+        open: true, kind: "permission", id: `permission:${approval.permissionSeq}`,
+        permissionSeq: approval.permissionSeq, ...(agentLabel ? { agent: agentLabel } : {}),
+        tool: string(approval.tool), input: string(approval.input),
+        prompt: string(approval.prompt), screen: screenTail(screen), canAnswer: false,
+      };
+    }
+
+    if (pane.state !== "working") return { open: false };
+
+    const screen = await this.terminal.capture(host, pane.paneId, { lines: 60 });
+    const sheet = screenApprovalDescription(screen);
+    if (sheet) {
+      return {
+        open: true, kind: "permission", id: `screen:${pane.seq}:${sheetSignature(sheet, screen)}`,
+        ...(agentLabel ? { agent: agentLabel } : {}),
+        tool: sheet, input: "", prompt: screenTail(screen), screen: screenTail(screen), canAnswer: true,
+      };
+    }
+    const menu = parseChoiceMenu(screen);
+    if (menu && !showsApprovalPrompt(screen, promptAgent)) {
+      return {
+        open: true, kind: "question", id: `choice:${pane.state}:${pane.seq}:${menuSignature(menu)}`,
+        ...(agentLabel ? { agent: agentLabel } : {}),
+        title: menu.prompt, options: menu.options, multiple: menu.multiple, canAnswer: true,
+      };
+    }
+    if (showsApprovalPrompt(screen, promptAgent)) {
+      return {
+        open: true, kind: "permission", id: `screen-only:${pane.seq}`,
+        ...(agentLabel ? { agent: agentLabel } : {}),
+        tool: string(pane.detail), input: "", prompt: screenTail(screen), screen: screenTail(screen), canAnswer: false,
+      };
+    }
+    if (pane.event === "PreToolUse" && PENDING_QUESTION_TOOLS.has(string(pane.detail))) {
+      const questions = await this.pendingToolQuestions(host, pane);
+      return {
+        open: true, kind: "question", id: `pending-tool:${pane.seq}:${string(pane.detail)}`,
+        ...(agentLabel ? { agent: agentLabel } : {}),
+        tool: string(pane.detail), prompt: screenTail(screen), screen: screenTail(screen),
+        canAnswer: false,
+        ...(questions ? { questions } : { title: string(pane.detail) }),
+      };
+    }
+    return { open: false };
+  }
+
+  /** Answers a prompt returned by `mobilePrompt`, preserving guarded writes across all prompt kinds. */
+  async mobileAnswer(value: unknown): Promise<{ sent: true }> {
+    const input = object(value), promptId = string(input.promptId);
+    const permission = /^permission:(\d+)$/u.exec(promptId);
+    if (permission && (input.answers !== undefined || input.option !== undefined)) {
+      await this.decide({
+        ...input,
+        approve: input.approve !== false,
+        permissionSeq: Number(permission[1]),
+      });
+      return { sent: true };
+    }
+    return this.chatAnswer(value);
+  }
+
+  private async pendingToolQuestions(
+    host: AppSnapshot["hosts"][number]["host"],
+    pane: Awaited<ReturnType<AgentTerminal["panes"]>>[number],
+  ): Promise<AgentQuestion[] | undefined> {
+    try {
+      const page = await this.probe(host, pane, JSON.stringify({ tail: 32_768 }));
+      if (page.available !== true) return undefined;
+      const events = this.pageEvents(page, undefined, false);
+      const resolved = new Set(events.filter((e) => e.kind === "result" && e.callID).map((e) => e.callID));
+      const pending = [...events].reverse().find((e) =>
+        e.kind === "tool" && e.name && PENDING_QUESTION_TOOLS.has(e.name) && (!e.callID || !resolved.has(e.callID)),
+      );
+      if (!pending?.text) return undefined;
+      const parsed = JSON.parse(pending.text);
+      return parseAntigravityQuestions(parsed) ?? agentQuestions(parsed);
+    } catch {
+      return undefined;
+    }
   }
 
   /** Answers the prompt `chatPrompt` offered, only while that same prompt is still open. */

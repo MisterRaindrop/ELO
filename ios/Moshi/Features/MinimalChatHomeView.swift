@@ -690,8 +690,12 @@ struct MinimalChatHomeView: View {
             isImportingImages = false
         }
         errorMessage = nil
+        let targetScope = draftScope
+        let key = DraftKey.scoped(.daily, targetScope)
 
         for item in items.prefix(remainingImageSlots) {
+            let capturedRevision = draft.revision
+            let capturedStoreRevision = DraftPersistenceHelper.shared.revision(for: key)
             do {
                 guard let data = try await item.loadTransferable(type: Data.self) else {
                     throw MacError.invalidResponse
@@ -702,12 +706,17 @@ struct MinimalChatHomeView: View {
                 guard let encoded else {
                     throw MacError.invalidResponse
                 }
-                draft.images.append(
-                    DailyChatImage(
-                        name: "image-\(draft.images.count + 1).jpg",
-                        mimeType: "image/jpeg",
-                        data: encoded
-                    )
+                let image = DailyChatImage(
+                    name: "image-\(draft.images.count + 1).jpg",
+                    mimeType: "image/jpeg",
+                    data: encoded
+                )
+                await draft.appendImportedImage(
+                    image,
+                    for: targetScope,
+                    expectedRevision: capturedRevision,
+                    expectedStoreRevision: capturedStoreRevision,
+                    maxCount: imageAttachmentLimit
                 )
             } catch {
                 errorMessage = "有图片无法读取或压缩，请重新选择。"
@@ -721,6 +730,10 @@ struct MinimalChatHomeView: View {
             errorMessage = "无法处理拍摄的照片，请重试。"
             return
         }
+        let targetScope = draftScope
+        let key = DraftKey.scoped(.daily, targetScope)
+        let capturedRevision = draft.revision
+        let capturedStoreRevision = DraftPersistenceHelper.shared.revision(for: key)
         isImportingImages = true
         Task {
             defer { isImportingImages = false }
@@ -731,12 +744,17 @@ struct MinimalChatHomeView: View {
                 errorMessage = "无法压缩拍摄的照片，请重试。"
                 return
             }
-            draft.images.append(
-                DailyChatImage(
-                    name: "camera-\(draft.images.count + 1).jpg",
-                    mimeType: "image/jpeg",
-                    data: encoded
-                )
+            let captured = DailyChatImage(
+                name: "camera-\(draft.images.count + 1).jpg",
+                mimeType: "image/jpeg",
+                data: encoded
+            )
+            await draft.appendImportedImage(
+                captured,
+                for: targetScope,
+                expectedRevision: capturedRevision,
+                expectedStoreRevision: capturedStoreRevision,
+                maxCount: imageAttachmentLimit
             )
         }
     }

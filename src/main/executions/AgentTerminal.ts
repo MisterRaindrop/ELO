@@ -145,9 +145,9 @@ export function parseChoiceMenu(screen: string, language?: Language): AgentChoic
   const highlightedIndex = parsed.findIndex((option) => option.highlighted);
   if (highlightedIndex < 0) return undefined;
   // Only accept one compact option block immediately before the key hint.
-  if (parsed.at(-1)!.line >= hint.index || hint.index - parsed.at(-1)!.line > 4) return undefined;
+  if (parsed.at(-1)!.line >= hint.index || hint.index - parsed.at(-1)!.line > 6) return undefined;
   for (let index = 1; index < parsed.length; index += 1) {
-    if (parsed[index].line - parsed[index - 1].line > 2) return undefined;
+    if (parsed[index].line - parsed[index - 1].line > 3) return undefined;
   }
   const first = parsed[0].line;
   const prompt = [...nonEmpty].reverse().find(({ index, text }) => index < first
@@ -404,6 +404,33 @@ export function agentQuestions(input: unknown): AgentQuestion[] | undefined {
     const options = q.options.map((o) => ({ label: typeof o?.label === "string" ? o.label.trim() : "", description: typeof o?.description === "string" ? o.description.slice(0, 300) : "" }));
     if (options.some((o) => !o.label) || new Set(options.map((o) => o.label)).size !== options.length) return undefined;
     return { question: q.question.trim().slice(0, 500), header: typeof q.header === "string" ? q.header.slice(0, 60) : "", multiSelect: q.multiSelect === true, options };
+  });
+  return parsed.every(Boolean) ? parsed as AgentQuestion[] : undefined;
+}
+
+/** Normalizes Antigravity `ask_question` (or Claude/Codex question) tool arguments for display. */
+export function parseAntigravityQuestions(input: unknown): AgentQuestion[] | undefined {
+  const questions = (input as { questions?: unknown } | undefined)?.questions;
+  if (!Array.isArray(questions) || questions.length < 1 || questions.length > 6) return undefined;
+  const parsed = questions.map((value): AgentQuestion | undefined => {
+    const q = value as Record<string, unknown>;
+    if (typeof q?.question !== "string" || !q.question.trim() || !Array.isArray(q.options) || q.options.length < 2 || q.options.length > 12) return undefined;
+    const options = q.options.map((o) => {
+      if (typeof o === "string") return { label: o.trim().slice(0, 300), description: "" };
+      const obj = o as Record<string, unknown> | null;
+      return {
+        label: typeof obj?.label === "string" ? obj.label.trim().slice(0, 300) : "",
+        description: typeof obj?.description === "string" ? obj.description.slice(0, 300) : "",
+      };
+    });
+    if (options.some((o) => !o.label) || new Set(options.map((o) => o.label)).size !== options.length) return undefined;
+    const multiSelect = q.is_multi_select === true || q.multiSelect === true;
+    return {
+      question: q.question.trim().slice(0, 500),
+      header: typeof q.header === "string" ? q.header.slice(0, 60) : "",
+      multiSelect,
+      options,
+    };
   });
   return parsed.every(Boolean) ? parsed as AgentQuestion[] : undefined;
 }

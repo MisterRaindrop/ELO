@@ -2447,6 +2447,39 @@ fn final_viewport_and_closed_precede_reuse_and_old_paste_cannot_cross_generation
         owner.ok("write", json!({"id":"reuse","data":""}))["acceptedThrough"],
         0
     );
+
+    // Also verify real ACK-based waitForWrite chunks (`req-*`) bind the first
+    // terminal's lineage and refuse to deliver tail chunks into a recreated PTY.
+    wait_for(TIMEOUT, || {
+        owner.ok("screenText", json!({"id":"reuse"}))["text"]
+            .as_str()?
+            .contains("ready")
+            .then_some(())
+    });
+    owner.ok("attach", json!({"id":"reuse","attachmentId":"v2"}));
+    let mut ack_paste = daemon.control("ack-paste");
+    ack_paste.ok("attach", json!({"id":"reuse"}));
+    ack_paste.ok(
+        "write",
+        json!({"id":"reuse","data":"input\r","waitForWrite":true}),
+    );
+    let second_exit = stream.event("exit", "reuse");
+    assert_eq!(second_exit["exitCode"], 17);
+    stream.event("closed", "reuse");
+    let third = owner.ok("create", json!({"id":"reuse","cols":80,"rows":6,
+        "command":"printf 'ready'; read answer; printf 'final-output'; exit 17"}));
+    assert_ne!(third["daemon"]["lineageId"], new["daemon"]["lineageId"]);
+    stream.event("created", "reuse");
+    let reply = ack_paste.request(
+        "write",
+        json!({"id":"reuse","data":"stale-ack-tail\r","waitForWrite":true}),
+    );
+    assert_eq!(reply["ok"], false, "stale waitForWrite must fail: {reply}");
+    assert_eq!(
+        owner.ok("write", json!({"id":"reuse","data":""}))["acceptedThrough"],
+        0
+    );
+
     owner.ok("shutdown", json!({"killTerminals":true}));
     assert!(daemon.child.exited().success());
 }

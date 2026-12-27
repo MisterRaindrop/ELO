@@ -1180,14 +1180,25 @@ struct DailyChatConversationView: View {
     private func importImages(_ items: [PhotosPickerItem]) async {
         defer { picked = []; importing = false }
         error = nil
+        let targetScope = draftScope
+        let key = DraftKey.scoped(.daily, targetScope)
         for item in items.prefix(max(0, 8 - draft.images.count)) {
+            let capturedRevision = draft.revision
+            let capturedStoreRevision = DraftPersistenceHelper.shared.revision(for: key)
             do {
                 guard let data = try await item.loadTransferable(type: Data.self) else { throw MacError.invalidResponse }
                 let encoded = await Task.detached(priority: .userInitiated) {
                     DailyChatPhotos.jpeg(data)?.base64EncodedString()
                 }.value
                 guard let encoded else { throw MacError.invalidResponse }
-                draft.images.append(.init(name: "image-\(draft.images.count + 1).jpg", mimeType: "image/jpeg", data: encoded))
+                let image = DailyChatImage(name: "image-\(draft.images.count + 1).jpg", mimeType: "image/jpeg", data: encoded)
+                await draft.appendImportedImage(
+                    image,
+                    for: targetScope,
+                    expectedRevision: capturedRevision,
+                    expectedStoreRevision: capturedStoreRevision,
+                    maxCount: 8
+                )
             } catch { self.error = "有图片无法读取或压缩，请重新选择。" }
         }
     }

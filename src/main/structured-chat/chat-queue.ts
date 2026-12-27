@@ -173,12 +173,14 @@ export class ChatMessageQueue {
     if (combinedText.length > MAX_CHAT_MESSAGE_CHARS) {
       throw new Error(`合并后的消息太长（上限 ${MAX_CHAT_MESSAGE_CHARS} 字）`);
     }
+    const totalImages = this.entries.reduce((sum, entry) => sum + entry.images.length, 0);
+    if (totalImages > MAX_ATTACHED_IMAGES) {
+      throw new Error(`合并后的图片太多（共 ${totalImages} 张，上限 ${MAX_ATTACHED_IMAGES} 张），请先删除部分图片或逐条发送`);
+    }
     const images: ChatImage[] = [];
     for (const entry of this.entries) {
       for (const image of entry.images) {
-        if (images.length < MAX_ATTACHED_IMAGES) {
-          images.push({ ...image });
-        }
+        images.push({ ...image });
       }
     }
     const target = this.entries[0]?.target ? { ...this.entries[0].target } : undefined;
