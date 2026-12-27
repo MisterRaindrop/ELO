@@ -509,6 +509,7 @@ interface MobileRuntimeDependencies {
   askpass: SshAskpassService;
   uplinkRouteResolver?: UplinkRouteResolver;
   uplinkHostIdFor?(hostId: string): string | undefined;
+  sessionTitleFor?(sessionId: string): string | undefined;
   mobileNotifications: MobileNotifications;
   getSnapshot(): AppSnapshot;
   localUser: string | undefined;
@@ -524,7 +525,7 @@ interface MobileRuntimeDependencies {
 export function createMobileRuntime({
   dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalActivity, keychain, localCliHost,
   hostStore, askpass, mobileNotifications, getSnapshot, localUser, mobileVoiceLibrary, voiceService, fileTransfers,
-  checkpoints, resolveProject, subscribeEvents, uplinkRouteResolver, uplinkHostIdFor, workspaceSourceVersion,
+  checkpoints, resolveProject, subscribeEvents, uplinkRouteResolver, uplinkHostIdFor, workspaceSourceVersion, sessionTitleFor,
 }: MobileRuntimeDependencies): MobileRuntime {
   return new MobileRuntime({ dataDirectory, language: initialLanguage, commands: commandRegistry, terminal: mobileTerminal, terminalActivity, checkpoints, resolveProject, subscribeEvents, workspaceSourceVersion,
     secrets: {
@@ -550,7 +551,7 @@ export function createMobileRuntime({
     voiceLibrary: mobileVoiceLibrary,
     terminalDiscussion: (source, screen) => voiceService.createFromPhoneTerminal(source, screen),
     terminalDiscussionOnce: (source, connectionID, key, screen) => voiceService.createFromPhoneTerminalOnce(source, connectionID, key, screen),
-    snapshot: () => mobileSnapshot(getSnapshot(), (host) => isLocalHost(host, localUser), uplinkHostIdFor), files: {
+    snapshot: () => mobileSnapshot(getSnapshot(), (host) => isLocalHost(host, localUser), uplinkHostIdFor, sessionTitleFor), files: {
     supportsFolders: true,
     upload: async (hostId, directory, localPath, signal) => {
       const host = await hostStore.get(hostId); if (!host) throw new Error("主机不存在");

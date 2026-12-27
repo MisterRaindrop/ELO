@@ -253,6 +253,16 @@ public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
     public var environmentKind: String? = nil
     public var hibernated: Bool? = nil
     public var hibernatedAt: String? = nil
+    /// Concise semantic title resolved from the conversation (custom / native / AI / opening prompt summary).
+    public var title: String? = nil
+
+    /// Preferred user-facing session title: semantic summary title when available, otherwise raw session name.
+    public var displayTitle: String {
+        if let semantic = title?.trimmingCharacters(in: .whitespacesAndNewlines), !semantic.isEmpty {
+            return semantic
+        }
+        return name
+    }
 }
 
 public struct Bot: Identifiable, Codable, Equatable, Sendable {

@@ -10,7 +10,7 @@ extension ResolvedSession {
 
         let live = [request, session.pendingTool, session.programStatusLabel, session.preview, task?.note, task?.title]
             .lazy.compactMap { $0?.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
-            .first { !$0.isEmpty && $0 != session.name }
+            .first { !$0.isEmpty && $0 != session.name && $0 != session.displayTitle }
         if let live { parts.append(live) }
         return parts.isEmpty ? (session.kind == .tmux ? "tmux 会话" : "普通终端") : parts.joined(separator: " · ")
     }
@@ -54,7 +54,7 @@ struct SessionListRow: View {
                 }
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                SessionHeading(name: item.session.name, status: status, tint: statusColor,
+                SessionHeading(name: item.session.displayTitle, status: status, tint: statusColor,
                                count: item.session.subagentCount, timestamp: item.session.lastActivityAt,
                                palette: palette).equatable()
                 HStack(spacing: 6) {

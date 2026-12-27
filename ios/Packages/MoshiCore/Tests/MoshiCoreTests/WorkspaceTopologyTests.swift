@@ -304,6 +304,29 @@ struct WorkspaceTopologyTests {
         #expect(topology.sessionsByID["main"]?.worktree?.name == "主工作区")
     }
 
+    @Test func decodesSemanticSessionTitleAndUsesItForDisplayAndSearch() throws {
+        let json = """
+        {
+          "id": "s1", "hostID": "mac", "name": "ELO-0b0ada9d", "kind": "tmux",
+          "directory": "/Users/dev/.moshi/worktrees/ELO-0b0ada9d", "state": "running",
+          "title": "  修复 iOS 侧边栏会话标题  "
+        }
+        """
+        let decoded = try JSONDecoder().decode(TerminalSession.self, from: Data(json.utf8))
+        #expect(decoded.displayTitle == "修复 iOS 侧边栏会话标题")
+
+        let blankTitle = TerminalSession(
+            id: "s2", hostID: "mac", name: "claude-main", kind: .tmux,
+            directory: "/work/ELO/main", state: "idle", title: "   "
+        )
+        #expect(blankTitle.displayTitle == "claude-main")
+
+        let host = makeHost(id: "mac", name: "Studio")
+        let topology = WorkspaceTopology(snapshot: makeSnapshot(hosts: [host], sessions: [decoded, blankTitle]), preferences: Preferences())
+        #expect(topology.primarySummary(for: "mac") == "在线 · 修复 iOS 侧边栏会话标题")
+        #expect(topology.resolvedSessions(hostIDs: nil, query: "侧边栏").map(\.id) == ["s1"])
+    }
+
     private func fiveHostSnapshot() -> WorkspaceSnapshot {
         let names = ["MacBook Pro", "构建主机", "Linux 开发机", "发布主机", "远程开发机"]
         let hosts = names.enumerated().map { makeHost(id: "host-\($0.offset + 1)", name: $0.element) }

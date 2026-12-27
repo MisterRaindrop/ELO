@@ -138,6 +138,7 @@ export function mobileSnapshot(
   snapshot: AppSnapshot,
   isLocal?: (host: HostRecord) => boolean,
   uplinkHostIdFor?: (hostId: string) => string | undefined,
+  sessionTitleFor?: (sessionId: string) => string | undefined,
 ) {
   const sessions = snapshot.hosts.flatMap(({ sessions }) => sessions);
   const firstSessionById = new Map<string, (typeof sessions)[number]>();
@@ -165,16 +166,20 @@ export function mobileSnapshot(
       completed: task.completed ?? false, priority: task.priority, checklist: task.checklist, repo: task.repo,
       editRevision: taskEditRevision(task),
     })),
-    sessions: sessions.map((session) => ({
-      id: session.id, hostID: session.hostId, name: session.displayName ?? session.remoteSessionId,
-      kind: session.provider === "shell" ? "shell" : "tmux", directory: session.cwd ?? "~",
-      remoteSessionID: session.remoteSessionId, pane: session.tmuxPane, state: session.runtimeState,
-      agentType: session.agentType, attentionType: session.attentionType, pendingTool: session.pendingTool,
-      preview: session.preview?.trim().slice(0, 400) || undefined, lastActivityAt: session.lastActivityAt,
-      subagentCount: session.subagents ? activeSubagentsOf(session).length : undefined,
-      programStatusLabel: session.programStatus?.message, programStatusState: session.programStatus?.state,
-      programStatusKind: session.programStatus?.kind, hookEvent: session.hookState?.event,
-    })),
+    sessions: sessions.map((session) => {
+      const title = sessionTitleFor?.(session.id)?.trim() || undefined;
+      return {
+        id: session.id, hostID: session.hostId, name: session.displayName ?? session.remoteSessionId,
+        ...(title ? { title } : {}),
+        kind: session.provider === "shell" ? "shell" : "tmux", directory: session.cwd ?? "~",
+        remoteSessionID: session.remoteSessionId, pane: session.tmuxPane, state: session.runtimeState,
+        agentType: session.agentType, attentionType: session.attentionType, pendingTool: session.pendingTool,
+        preview: session.preview?.trim().slice(0, 400) || undefined, lastActivityAt: session.lastActivityAt,
+        subagentCount: session.subagents ? activeSubagentsOf(session).length : undefined,
+        programStatusLabel: session.programStatus?.message, programStatusState: session.programStatus?.state,
+        programStatusKind: session.programStatus?.kind, hookEvent: session.hookState?.event,
+      };
+    }),
     bots: [], messages: [],
   };
 }
