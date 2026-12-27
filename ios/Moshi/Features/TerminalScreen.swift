@@ -44,7 +44,7 @@ struct TerminalScreen: View {
             .toolbar(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    SessionTitleView(name: session?.name ?? "终端", subtitle: switcher?.subtitle ?? (store.host(session?.hostID)?.name ?? "主机"),
+                    SessionTitleView(name: session.map { SessionTitleStore.shared.resolvedTitle(for: $0) } ?? "终端", subtitle: switcher?.subtitle ?? (store.host(session?.hostID)?.name ?? "主机"),
                                      dot: palette.faint, currentID: sessionID, switcher: switcher)
                 }
                 ToolbarItem(placement: .topBarTrailing) { Button("终端设置", systemImage: "textformat.size") { showSettings = true } }

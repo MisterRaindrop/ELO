@@ -76,6 +76,11 @@ struct HomeNavigationShell: View {
         .task(id: store.macClient.map(ObjectIdentifier.init)) {
             await quotaModel.refreshIfNeeded(store: store)
         }
+        .task(id: "\(store.connectionGeneration)-\(store.capabilities.count)-\(store.topologyRevision)") {
+            guard store.isRemote,
+                  let topology = await store.topology(for: store.topologyRevision) else { return }
+            await SessionTitleStore.shared.prefetch(sessions: topology.sessions, store: store)
+        }
         .fullScreenCover(isPresented: $coordinator.showFullSearch) {
             MinimalSearchView(
                 world: coordinator.world,

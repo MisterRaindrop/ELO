@@ -77,7 +77,8 @@ enum MinimalSearchHighlighter {
             latestBotSnapshot = botSnapshot
             items = Self.filterWorkItems(
                 query: query, scope: scope, topology: store.topology, botSnapshot: botSnapshot,
-                localBots: store.snapshot.bots, localMessages: store.snapshot.messages, remoteHits: remoteHits
+                localBots: store.snapshot.bots, localMessages: store.snapshot.messages,
+                remoteHits: remoteHits, titleOverrides: SessionTitleStore.shared.titlesBySessionID
             )
         }
     }
@@ -138,7 +139,7 @@ enum MinimalSearchHighlighter {
     static func filterWorkItems(
         query: String, scope: MinimalSearchScope, topology: WorkspaceTopology,
         botSnapshot: JSONValue = [:], localBots: [Bot] = [], localMessages: [ChatMessage] = [],
-        remoteHits: [GlobalSearchHit] = [], now: Date = .now
+        remoteHits: [GlobalSearchHit] = [], titleOverrides: [String: String] = [:], now: Date = .now
     ) -> [MinimalSearchItem] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var rows: [(date: Date, item: MinimalSearchItem)] = []
@@ -154,12 +155,20 @@ enum MinimalSearchHighlighter {
         }
 
         if scope != .bot {
-            for item in topology.resolvedSessions(hostIDs: nil, query: term) {
+            for item in topology.sessions {
+                let resolvedTitle = SessionTitleStore.resolveTitle(session: item.session, override: titleOverrides[item.id])
+                if !term.isEmpty,
+                   !WorkspaceTopology.matches(term, fields: [
+                    resolvedTitle, item.session.name, item.session.title, item.host?.name ?? "主机待确认",
+                    item.hostNumber, item.project?.name, item.worktree?.name, item.worktree?.branch,
+                    item.originalDirectory, item.worktree?.path, item.summaryText, item.task?.title,
+                    item.worktree == nil ? "未关联工作区" : nil
+                   ]) { continue }
                 let worktree = item.worktree.map { $0.branch.isEmpty ? $0.name : $0.branch }
                 let subtitle = [item.project?.name, worktree ?? item.originalDirectory, item.host?.name ?? item.session.hostID]
                     .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
                 append(id: "session:\(item.id)", kind: .workSession(sessionID: item.id, messageID: nil, column: item.column),
-                       title: item.session.name, subtitle: subtitle, date: item.session.activityDate ?? item.task?.updatedAt)
+                       title: resolvedTitle, subtitle: subtitle, date: item.session.activityDate ?? item.task?.updatedAt)
             }
         }
 

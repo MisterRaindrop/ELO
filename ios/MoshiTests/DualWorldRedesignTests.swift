@@ -234,7 +234,7 @@ import XCTest
         prefs.hideIdle = true
         XCTAssertEqual(groups().map(\.id), ["status:active"])
         prefs.sortBy = .name
-        XCTAssertEqual(groups().flatMap(\.items).map(\.worktreeLabel), ["alpha", "bravo", "zulu"])
+        XCTAssertEqual(groups().flatMap(\.items).map(\.title), ["approval", "check", "publish"])
         XCTAssertEqual(groups(archived: ["approval"]).flatMap(\.items).map(\.id), ["check", "publish"])
         prefs.toggleCollapsed("status:active")
         let restored = SidebarPreferencesStore(defaults: defaults)
@@ -244,6 +244,54 @@ import XCTest
         XCTAssertEqual(restored.collapsedGroupIDs, ["status:active"])
         restored.setGroupBy(.project)
         XCTAssertTrue(restored.collapsedGroupIDs.isEmpty)
+    }
+
+    func testSidebarRowsUseSemanticSessionSummaryTitleInsteadOfWorktreeBranchName() throws {
+        let host = MoshiCore.Host(id: "local", name: "Studio", address: "localhost", username: "dev", port: 22, online: true)
+        let sessions = [
+            TerminalSession(
+                id: "s-summary", hostID: "local", name: "ELO-0b0ada9d", kind: .tmux,
+                directory: "/Users/dev/.moshi/worktrees/ELO-0b0ada9d", state: "running",
+                lastActivityAt: now.ISO8601Format(), title: "修复 iOS 侧边栏会话标题"
+            ),
+            TerminalSession(
+                id: "s-fallback", hostID: "local", name: "claude-review", kind: .tmux,
+                directory: "/Users/dev/.moshi/worktrees/ELO-2dcb084e", state: "idle",
+                lastActivityAt: now.addingTimeInterval(-60).ISO8601Format(), title: "   "
+            )
+        ]
+        let snapshot = WorkspaceSnapshot(hosts: [host], stages: [], tasks: [], sessions: sessions, bots: [], messages: [])
+        let topology = WorkspaceTopology(snapshot: snapshot, preferences: Preferences())
+
+        let groups = SidebarGroupingEngine.buildGroups(
+            topology: topology, macName: "Studio", groupBy: .project, sortBy: .recent, hideIdle: false
+        )
+        let items = groups.flatMap(\.items)
+        XCTAssertEqual(items.map(\.id), ["s-summary", "s-fallback"])
+        XCTAssertEqual(items.map(\.title), ["修复 iOS 侧边栏会话标题", "claude-review"])
+        XCTAssertNotEqual(items[0].title, "0b0ada9d")
+        XCTAssertNotEqual(items[1].title, "2dcb084e")
+
+        let sortedByName = SidebarGroupingEngine.buildGroups(
+            topology: topology, macName: "Studio", groupBy: .project, sortBy: .name, hideIdle: false
+        ).flatMap(\.items)
+        XCTAssertEqual(sortedByName.map(\.title), ["claude-review", "修复 iOS 侧边栏会话标题"])
+
+        // Prefetched titleOverrides fill in semantic titles for older Mac hosts without snapshot `title`,
+        // while direct `session.title` still wins when present.
+        let withOverrides = SidebarGroupingEngine.buildGroups(
+            topology: topology, macName: "Studio", groupBy: .project, sortBy: .recent, hideIdle: false,
+            titleOverrides: ["s-summary": "不应该覆盖直接标题", "s-fallback": "排查数据库慢查询"]
+        ).flatMap(\.items)
+        XCTAssertEqual(withOverrides.map(\.title), ["修复 iOS 侧边栏会话标题", "排查数据库慢查询"])
+
+        // Rule-based opening-prompt title extraction mirrors desktop SessionTitleService.
+        let extracted = SessionTitleStore.extractTitle(fromEvents: [
+            ["kind": "user", "text": "<environment_context>ignored</environment_context>"],
+            ["kind": "user", "text": "继续"],
+            ["kind": "user", "text": "请帮我把侧边栏会话名改成总结标题。\n/var/folders/v1/moshi-hub-images-501/img.png"],
+        ])
+        XCTAssertEqual(extracted, "把侧边栏会话名改成总结标题")
     }
 
     func testWorktreeDetectionRejectsSyntheticMainAndUnlinkedDirectories() throws {

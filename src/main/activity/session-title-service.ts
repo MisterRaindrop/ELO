@@ -632,6 +632,9 @@ export class SessionTitleService {
         updatedAt,
       });
     }
+    if (!this.disposed && this.entries.size > 0) {
+      this.options.publish?.(this.snapshotObject());
+    }
   }
 
   private persistAndPublish(): Promise<void> {
