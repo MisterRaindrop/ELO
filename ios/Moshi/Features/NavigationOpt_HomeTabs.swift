@@ -18,7 +18,17 @@ struct HomeNavigationShell: View {
     @State private var workCache = WorkProjectionCache()
 
     var body: some View {
-        adaptiveShell.background {
+        adaptiveShell
+            .task(id: "\(store.connectionGeneration)-\(store.capabilities.count)-\(store.topologyRevision)") {
+                SessionTitleStore.shared.syncConnectionIfNeeded(store)
+                guard store.isRemote,
+                      let topology = await store.topology(for: store.topologyRevision) else { return }
+                await SessionTitleStore.shared.prefetch(sessions: topology.sessions, store: store)
+            }
+            .onChange(of: WorkInboxStore.shared.revision) { _, _ in
+                SessionTitleStore.shared.ingestInbox(WorkInboxStore.shared.activeSnapshot(for: store), store: store)
+            }
+            .background {
             if UIDevice.current.userInterfaceIdiom == .pad {
                 WaitingBadge(coordinator: coordinator, count: $waitingCount)
                 ChatBadge(chats: dailyChats, count: $chatCount)
@@ -75,11 +85,6 @@ struct HomeNavigationShell: View {
         }
         .task(id: store.macClient.map(ObjectIdentifier.init)) {
             await quotaModel.refreshIfNeeded(store: store)
-        }
-        .task(id: "\(store.connectionGeneration)-\(store.capabilities.count)-\(store.topologyRevision)") {
-            guard store.isRemote,
-                  let topology = await store.topology(for: store.topologyRevision) else { return }
-            await SessionTitleStore.shared.prefetch(sessions: topology.sessions, store: store)
         }
         .fullScreenCover(isPresented: $coordinator.showFullSearch) {
             MinimalSearchView(

@@ -292,6 +292,35 @@ import XCTest
             ["kind": "user", "text": "请帮我把侧边栏会话名改成总结标题。\n/var/folders/v1/moshi-hub-images-501/img.png"],
         ])
         XCTAssertEqual(extracted, "把侧边栏会话名改成总结标题")
+
+        // Rejected placeholder titles must fall back to the usable session name instead of leaking back.
+        let placeholderSession = TerminalSession(
+            id: "s-placeholder", hostID: "local", name: "claude-fix", kind: .tmux,
+            directory: "/Users/dev/ELO", state: "idle", title: "Untitled"
+        )
+        XCTAssertEqual(SessionTitleStore.resolveTitle(session: placeholderSession), "claude-fix")
+
+        // Ingesting a fresh inbox snapshot updates titles and bumps revision independently of topology refreshes.
+        let defaults = try isolatedDefaults()
+        let titleStore = SessionTitleStore(defaults: defaults)
+        let baseMs = now.timeIntervalSince1970 * 1_000
+        let inbox = try MobileInboxSnapshot.parse([
+            "badgeCount": .number(1),
+            "updatedAt": .string(now.ISO8601Format()),
+            "items": .array([[
+                "threadKey": .string("session:s-fallback"), "eventId": .string("ev-1"),
+                "bucket": .string("inbox"), "source": .string("session"),
+                "hostId": .string("local"), "sessionId": .string("s-fallback"),
+                "title": .string("claude-review"), "summaryTitle": .string("收件箱更新后的标题"),
+                "state": .string("completed"), "priority": .number(3), "timestamp": .number(baseMs),
+                "unread": .bool(true), "bell": .bool(false), "archived": .bool(false),
+                "actions": .array([.string("open")])
+            ]])
+        ])
+        let revBefore = titleStore.revision
+        titleStore.ingestInbox(inbox)
+        XCTAssertEqual(titleStore.titlesBySessionID["s-fallback"], "收件箱更新后的标题")
+        XCTAssertGreaterThan(titleStore.revision, revBefore)
     }
 
     func testWorktreeDetectionRejectsSyntheticMainAndUnlinkedDirectories() throws {

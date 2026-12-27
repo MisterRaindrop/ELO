@@ -234,6 +234,7 @@ final class SessionTitleStore {
 
     @ObservationIgnored private var activeConnectionGeneration: UUID?
     @ObservationIgnored private var activeMacKey: String = ""
+    @ObservationIgnored private var inboxSessionIDs: Set<String> = []
     @ObservationIgnored private var inFlight: Set<String> = []
     @ObservationIgnored private var failedAt: [String: Date] = [:]
     @ObservationIgnored private var defaults: UserDefaults
@@ -252,19 +253,22 @@ final class SessionTitleStore {
                 return cleaned
             }
         }
-        return session.displayTitle
+        return session.name
     }
 
     func resolvedTitle(for session: TerminalSession, inboxTitle: String? = nil) -> String {
         Self.resolveTitle(session: session, override: titlesBySessionID[session.id], inboxTitle: inboxTitle)
     }
 
-    func ingestInbox(_ snapshot: MobileInboxSnapshot?) {
+    func ingestInbox(_ snapshot: MobileInboxSnapshot?, store: WorkspaceStore? = nil) {
+        if let store { syncConnectionIfNeeded(store) }
         guard let snapshot, !snapshot.isFallback else { return }
         var changed = false
         for item in snapshot.items {
             guard let sessionID = item.sessionId, !sessionID.isEmpty,
                   let title = Self.cleanTitle(item.summaryTitle) else { continue }
+            inboxSessionIDs.insert(sessionID)
+            failedAt.removeValue(forKey: sessionID)
             if titlesBySessionID[sessionID] != title {
                 titlesBySessionID[sessionID] = title
                 changed = true
@@ -278,6 +282,7 @@ final class SessionTitleStore {
         if activeConnectionGeneration != store.connectionGeneration || activeMacKey != macKey {
             activeConnectionGeneration = store.connectionGeneration
             activeMacKey = macKey
+            inboxSessionIDs.removeAll()
             inFlight.removeAll()
             failedAt.removeAll()
             titlesBySessionID = macKey.isEmpty ? [:] : loadCache(for: macKey)
@@ -375,6 +380,8 @@ final class SessionTitleStore {
         }
 
         guard !Task.isCancelled, store.macClient === client, store.connectionGeneration == generation else { return }
+        // Never let a slower fallback fetch overwrite a fresher inbox summary title.
+        if inboxSessionIDs.contains(session.id) { return }
         if let resolvedTitle {
             failedAt.removeValue(forKey: session.id)
             if titlesBySessionID[session.id] != resolvedTitle {
