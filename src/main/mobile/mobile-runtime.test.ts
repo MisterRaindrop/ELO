@@ -11,8 +11,10 @@ const fake = vi.hoisted(() => ({
   address: "100.100.100.10" as string | undefined,
   interfaces: {} as Record<string, Array<{ family: string; address: string; internal?: boolean }>>,
   menus: [] as Array<{ id?: string; label: string; submenu: Array<{ label: string; click(): unknown }> }>,
-  instances: [] as Array<{ options: MobileServerOptions; start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; revokeAll: ReturnType<typeof vi.fn> }>,
+  instances: [] as Array<{ options: MobileServerOptions; start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; revokeAll: ReturnType<typeof vi.fn>; boundTailscaleAddress?: string; boundLanAddress?: string }>,
   start: vi.fn<() => Promise<void>>(),
+  boundTailscaleOverride: undefined as undefined | ((options: MobileServerOptions) => string | undefined),
+  boundLanOverride: undefined as undefined | ((options: MobileServerOptions) => string | undefined),
   dialRelay: vi.fn(),
   wakeRelay: vi.fn(),
   probeRelay: vi.fn(),
@@ -78,8 +80,14 @@ vi.mock("./mobile-server", () => ({
     httpsURL = this.url;
     connectedDevices = 2;
     pairedDevices = [{ id: "iphone-15", transport: "tailscale", name: "iPhone 15", expiresAt: Date.now() + 60_000 }];
+    boundTailscaleAddress: string | undefined;
+    boundLanAddress: string | undefined;
     start = vi.fn(() => fake.start()); stop = vi.fn(async () => undefined); revokeAll = vi.fn(async () => undefined);
-    constructor(readonly options: MobileServerOptions) { fake.instances.push(this); }
+    constructor(readonly options: MobileServerOptions) {
+      this.boundTailscaleAddress = fake.boundTailscaleOverride ? fake.boundTailscaleOverride(options) : options.address;
+      this.boundLanAddress = fake.boundLanOverride ? fake.boundLanOverride(options) : options.lanAddress;
+      fake.instances.push(this);
+    }
     createPairing() { return "temporary-pairing-test-link"; }
   },
 }));
@@ -103,6 +111,8 @@ describe("mobile menu and lifecycle with temporary certificates", () => {
   beforeEach(async () => {
     vi.clearAllMocks(); fake.instances.length = 0; fake.menus.length = 0; fake.windows.length = 0; fake.address = "100.100.100.10"; fake.trusted = undefined;
     fake.interfaces = {};
+    fake.boundTailscaleOverride = undefined;
+    fake.boundLanOverride = undefined;
     fake.start.mockReset(); fake.start.mockResolvedValue(undefined); fake.dialog.mockReset(); fake.dialog.mockResolvedValue({ response: 0 });
     root = await mkdtemp(join(tmpdir(), "moshi-runtime-test-")); directory = join(root, "mobile"); runtime = makeRuntime();
   });
@@ -532,5 +542,42 @@ describe("mobile menu and lifecycle with temporary certificates", () => {
     expect(fake.instances[0]!.stop).toHaveBeenCalledOnce();
     expect(fake.instances[1]!.options.address).toBeUndefined();
     expect(fake.wakeRelay).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries binding a missing Tailscale listener even when the interface IP stays unchanged", async () => {
+    const secrets = memoryMobileSecrets();
+    let bindAttempts = 0;
+    fake.boundTailscaleOverride = (options) => {
+      bindAttempts += 1;
+      // First start simulates a transient bind error falling back to relay-only.
+      return bindAttempts === 1 ? undefined : options.address;
+    };
+    runtime = makeRuntime({ secrets });
+    await runtime.initialize();
+    await runtime.saveRelayConfig({
+      enabled: true,
+      url: "wss://relay.example.test/ws",
+      serverId: "mac-1",
+      serverSecret: "relay-secret-123",
+    });
+    expect(fake.instances).toHaveLength(1);
+    expect(fake.instances[0]!.boundTailscaleAddress).toBeUndefined();
+
+    // Immediate burst before backoff only wakes relay instead of spinning restarts.
+    fake.wakeRelay.mockClear();
+    runtime.onNetworkChanged();
+    expect(fake.instances).toHaveLength(1);
+    expect(fake.wakeRelay).toHaveBeenCalledTimes(1);
+
+    // System resume clears backoff and immediately rebinds the missing direct listener
+    // even though fake.address never changed.
+    runtime.onSystemResume();
+    await vi.waitFor(() => expect(fake.instances).toHaveLength(2));
+    expect(fake.instances[0]!.stop).toHaveBeenCalledOnce();
+    expect(fake.instances[1]!.boundTailscaleAddress).toBe("100.100.100.10");
+
+    // Once bound, another network event with the same IP does not restart again.
+    runtime.onNetworkChanged();
+    expect(fake.instances).toHaveLength(2);
   });
 });

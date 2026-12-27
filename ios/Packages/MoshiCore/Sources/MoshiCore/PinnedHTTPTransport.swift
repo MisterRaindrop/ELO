@@ -15,6 +15,7 @@ struct PinnedHTTPTransport: Sendable {
     var relay: RelaySessionManager? = nil
     var makeConnection: PinnedConnectionFactory = { NWConnection(host: .init($0), port: $1, using: $2) }
     var isDirectCandidate = false
+    var directFirstByteTimeout: TimeInterval = PinnedHTTPRequest.directConnectTimeout
     // Folder transfers include a bounded manifest in addition to 64 MB of files.
     static let maximumBody = 64 * 1024 * 1024 + 256 * 1024 + 12
 
@@ -40,6 +41,7 @@ struct PinnedHTTPTransport: Sendable {
     ) async throws -> T {
         let isRead = isIdempotentRead || (request.httpMethod ?? "GET") == "GET"
         let canRetry = !isDirectCandidate && (isRead || retryOnConnectionReset)
+        let firstByteTimeout: TimeInterval? = (isDirectCandidate && isRead) ? directFirstByteTimeout : nil
         let requestId = request.value(forHTTPHeaderField: "X-Request-Id") ?? UUID().uuidString
         try Task.checkCancellation()
         let prepared = try prepare(request, replaySafe: replaySafe, acceptGzip: acceptGzip)
@@ -49,7 +51,8 @@ struct PinnedHTTPTransport: Sendable {
             var operation: PinnedHTTPRequest?
             do {
                 let current = try await makeRequest(prepared, usePool: replaySafe && attempt == 0,
-                                                    retryPooledRequest: !isDirectCandidate && !canRetry)
+                                                    retryPooledRequest: !isDirectCandidate && !canRetry,
+                                                    firstByteTimeout: firstByteTimeout)
                 operation = current
                 return try await withTaskCancellationHandler {
                     try await perform(current, prepared.message)
@@ -177,11 +180,13 @@ struct PinnedHTTPTransport: Sendable {
         return PreparedRequest(url: url, host: host, port: port, path: components.path, message: message)
     }
 
-    private func makeRequest(_ request: PreparedRequest, usePool: Bool, retryPooledRequest: Bool = false) async throws -> PinnedHTTPRequest {
+    private func makeRequest(_ request: PreparedRequest, usePool: Bool, retryPooledRequest: Bool = false,
+                             firstByteTimeout: TimeInterval? = nil) async throws -> PinnedHTTPRequest {
         let route = try await relay?.route(for: request.path)
         return PinnedHTTPRequest(host: request.host, port: request.port, fingerprint: fingerprint, url: request.url,
                                  pool: usePool ? pool : nil, poolScope: route?.poolScope,
                                  routePool: isDirectCandidate ? pool : nil,
+                                 firstByteTimeout: firstByteTimeout,
                                  checkRelayLiveness: route?.checkLiveness, retryPooledRequest: retryPooledRequest,
                                  makeRelayConnection: route?.makeConnection, makeConnection: makeConnection)
     }
@@ -439,7 +444,10 @@ final class PinnedHTTPRequest: @unchecked Sendable {
     private var decoder = HTTPResponseDecoder()
     private var timer: DispatchWorkItem?
     private var totalTimeout: TimeInterval = 30
-    private static let directConnectTimeout: TimeInterval = 3.0
+    private var requestDeadline: Date?
+    private let firstByteTimeout: TimeInterval?
+    private var firstByteTimerActive = false
+    static let directConnectTimeout: TimeInterval = 3.0
     private var trustRejected = false
     private var requestSent = false
     private var waitingError: NWError?
@@ -456,7 +464,7 @@ final class PinnedHTTPRequest: @unchecked Sendable {
 
     /// `pool` is set only for replay-safe requests; the message must then ask for keep-alive.
     init(host: String, port: NWEndpoint.Port, fingerprint: String, url: URL, pool: PinnedConnectionPool? = nil, poolScope: String? = nil,
-         routePool: PinnedConnectionPool? = nil,
+         routePool: PinnedConnectionPool? = nil, firstByteTimeout: TimeInterval? = nil,
          checkRelayLiveness: (@Sendable () async -> Void)? = nil, retryPooledRequest: Bool = true,
          makeRelayConnection: (@Sendable () -> any PinnedConnection)? = nil,
          makeConnection: @escaping PinnedConnectionFactory = {
@@ -466,6 +474,7 @@ final class PinnedHTTPRequest: @unchecked Sendable {
         self.pool = pool; self.poolScope = poolScope; self.makeConnection = makeConnection
         self.makeRelayConnection = makeRelayConnection
         self.routePool = routePool
+        self.firstByteTimeout = firstByteTimeout
         self.checkRelayLiveness = checkRelayLiveness
         self.retryPooledRequest = retryPooledRequest
     }
@@ -554,16 +563,27 @@ final class PinnedHTTPRequest: @unchecked Sendable {
         guard routePool?.track(self) ?? true else { fail(NWError.posix(.ECONNRESET)); return }
         self.message = message
         self.totalTimeout = timeout
+        self.requestDeadline = Date().addingTimeInterval(timeout)
         if let pooled = pool?.take(poolKey) {
-            armTimeout(timeout)
+            if let firstByteTimeout {
+                self.firstByteTimerActive = true
+                armTimeout(min(timeout, firstByteTimeout))
+            } else {
+                self.firstByteTimerActive = false
+                armTimeout(timeout)
+            }
             sendReused(pooled)
         } else {
             // Direct candidates with Relay behind them fail fast on dead VPN routes
             // instead of hanging for the full request timeout before demoting.
-            let initialTimeout = routePool != nil ? min(timeout, Self.directConnectTimeout) : timeout
+            let initialTimeout = routePool != nil ? min(timeout, firstByteTimeout ?? Self.directConnectTimeout) : timeout
+            self.firstByteTimerActive = firstByteTimeout != nil
             armTimeout(initialTimeout)
             startFresh()
         }
+    }
+    private func remainingBudget() -> TimeInterval {
+        max(requestDeadline?.timeIntervalSinceNow ?? totalTimeout, 0.01)
     }
     private func armTimeout(_ timeout: TimeInterval) {
         self.timer?.cancel()
@@ -632,7 +652,12 @@ final class PinnedHTTPRequest: @unchecked Sendable {
                 guard !self.requestSent else { return }
                 self.requestSent = true
                 self.waitingError = nil
-                if self.routePool != nil { self.armTimeout(self.totalTimeout) }
+                if let firstByteTimeout = self.firstByteTimeout {
+                    self.firstByteTimerActive = true
+                    self.armTimeout(min(self.remainingBudget(), firstByteTimeout))
+                } else if self.routePool != nil {
+                    self.armTimeout(self.remainingBudget())
+                }
                 connection.send(self.message) { [weak self, weak connection] error in
                     guard let self, let connection, self.connection === connection else { return }
                     if let error { self.fail(connection.terminalError ?? error) }
@@ -714,7 +739,15 @@ final class PinnedHTTPRequest: @unchecked Sendable {
         receiving = true
         current.receive { [weak self, weak current] data, eof, error in
             guard let self, let current, self.connection === current else { return }
-            if data?.isEmpty == false { self.receivedBytes = true }
+            if data?.isEmpty == false {
+                if !self.receivedBytes {
+                    self.receivedBytes = true
+                    if self.firstByteTimerActive {
+                        self.firstByteTimerActive = false
+                        self.armTimeout(self.remainingBudget())
+                    }
+                }
+            }
             if self.reused, !self.receivedBytes, eof || error != nil {
                 self.reusedFailed(current.terminalError ?? error ?? NWError.posix(.ECONNRESET)); return
             }
