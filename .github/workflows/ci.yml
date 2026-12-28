@@ -194,8 +194,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # GitHub's hosted macos-15 (arm64) pool frequently cancels after 15m of capacity queuing.
+          # macos-15-intel starts in ~4s and stays under 5m with Rust/TypeScript/Electron caches.
           - os: macos-15
-            runner: macos-15
+            runner: macos-15-intel
           - os: ubuntu-24.04
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
@@ -205,6 +207,8 @@ jobs:
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: "false"
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Report unchanged rust checks
         if: needs.changes.outputs.rust == 'false'
@@ -218,7 +222,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.rust == 'true'
         with:
-          shared-key: "rust-daemon-${{ matrix.os }}"
+          shared-key: "rust-daemon-${{ matrix.os }}-${{ runner.arch }}-nodebug"
 
       - name: Install Clippy for the pinned Rust toolchain
         if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-24.04'
@@ -249,6 +253,8 @@ jobs:
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: "false"
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Report unchanged rust checks
         if: needs.changes.outputs.rust == 'false'
@@ -262,7 +268,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.changes.outputs.rust == 'true'
         with:
-          shared-key: "linux-musl-checks"
+          shared-key: "linux-musl-checks-nodebug"
 
       - name: Check Linux musl remote-daemon targets
         if: needs.changes.outputs.rust == 'true'
@@ -404,8 +410,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Keep reliable immediate runner acquisition on Intel macOS while preserving the Ruleset check name.
           - os: macos-15
-            runner: macos-15
+            runner: macos-15-intel
           - os: ubuntu-24.04
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
@@ -437,7 +444,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.os == 'macOS' && '~/Library/Caches/electron' || '~/.cache/electron' }}
-          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
 
       - name: Cache TypeScript and Vite
         if: needs.changes.outputs.js == 'true'
@@ -514,7 +521,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.os == 'macOS' && '~/Library/Caches/electron' || '~/.cache/electron' }}
-          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
         if: needs.changes.outputs.js == 'true'
@@ -563,7 +570,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.os == 'macOS' && '~/Library/Caches/electron' || '~/.cache/electron' }}
-          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
         if: needs.changes.outputs.js == 'true'
