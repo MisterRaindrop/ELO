@@ -139,10 +139,11 @@ export function computeUplinkSourceHash(projectDir) {
   return computeMuslSourceHash(projectDir, "uplink");
 }
 
-export function cargoMounts(name, env = process.env) {
+export function cargoMounts(name, env = process.env, arches = ["x64", "arm64"]) {
   const root = resolve(env.ELO_DOCKER_CARGO_CACHE_DIR || join(homedir(), ".cache", "elo-docker-cargo"));
   return [
-    ["cargo-home", "cargo"], [`target-${name}-x64`, "target-x64"], [`target-${name}-arm64`, "target-arm64"],
+    ["cargo-home", "cargo"],
+    ...arches.map((arch) => [`target-${name}-${arch}`, `target-${arch}`]),
   ].flatMap(([host, container]) => {
     const path = join(root, host);
     mkdirSync(path, { recursive: true });

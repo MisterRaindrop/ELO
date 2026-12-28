@@ -40,6 +40,9 @@ build_one() (
     --mode=0755 -cf "$dir/elo-uplink.tar" -C "$dir" elo-uplink
   gzip -n -9 -c "$dir/elo-uplink.tar" > "/out/elo-uplink-linux-$arch.tar.gz"
 )
+cargo fetch --locked --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+export CARGO_BUILD_JOBS=$(( (cpus + 1) / 2 ))
 build_one x86_64-unknown-linux-musl x64 &
 pid1=$!
 build_one aarch64-unknown-linux-musl arm64 &

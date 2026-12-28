@@ -6,7 +6,9 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { buildCommand, buildCore, computeCoreSourceHash, createManifest, manifestName } from "./build-core.mjs";
+import {
+  buildCommand, buildCore, computeCoreSourceHash, createManifest, manifestName, parseCoreArgs,
+} from "./build-core.mjs";
 
 const { test } = process.env.VITEST ? await import("vitest") : await import("node:test");
 const require = createRequire(import.meta.url);
@@ -113,10 +115,16 @@ test("core invalidates the cache on workspace, packaging, toolchain and version 
 for (const [name, command] of [
   ["core", buildCommand], ["uplink", readFileSync(new URL("./build-in-container.sh", import.meta.url), "utf8")],
 ]) {
-  test(`${name} starts both Cargo jobs in distinct targets and propagates either failure`, isolated((root) => {
+  test(`${name} pre-fetches crates, caps parallel jobs, and propagates either failure`, isolated((root) => {
     const script = `
 uname() { echo x86_64; }
 cargo() {
+  if [ "$1" = fetch ]; then
+    touch "$PWD/fetched"
+    return 0
+  fi
+  test -f "$PWD/fetched" || exit 41
+  test -n "\${CARGO_BUILD_JOBS:-}" || exit 44
   case "$CARGO_TARGET_DIR" in
     "$PWD/target-x64") other=arm64 ;;
     "$PWD/target-arm64") other=x64 ;;
@@ -141,3 +149,31 @@ ${command.replaceAll("/tmp/target-", "$PWD/target-")}`;
     }
   }));
 }
+
+test("core supports single-arch --arch selection and single-target buildCommand execution", isolated((root, dir) => {
+  assert.deepEqual(parseCoreArgs(["--arch", "arm64", "--force"]), { force: true, arch: "arm64" });
+  assert.deepEqual(parseCoreArgs(["--arch=x64"]), { force: false, arch: "x64" });
+  assert.throws(() => parseCoreArgs(["--arch"]), /Expected architecture/);
+  assert.throws(() => parseCoreArgs(["--bogus"]), /Unknown build-core argument/);
+  assert.throws(() => buildCore(dir, () => {}, { arch: "riscv64" }), /Unsupported Core architecture/);
+
+  const manifest = buildCore(dir, (stage, arch) => {
+    assert.equal(arch, "x64");
+    writeFileSync(join(stage, "elo-core-linux-x64.tar.gz"), archive(62));
+  }, { arch: "x64" });
+  assert.deepEqual(manifest.artifacts.map((item) => item.arch), ["x64"]);
+  assert.deepEqual(createManifest(dir, "x64"), manifest);
+
+  const singleCwd = join(root, "single");
+  mkdirSync(join(singleCwd, "target-arm64"), { recursive: true });
+  const script = `
+cargo() {
+  test "$CARGO_TARGET_DIR" = "$PWD/target-arm64" || exit 42
+  test -z "\${CARGO_BUILD_JOBS:-}" || exit 45
+  exit 0
+}
+${buildCommand.replaceAll("/tmp/target-", "$PWD/target-")}`;
+  const result = spawnSync("sh", ["-c", script, "core", "aarch64-unknown-linux-musl", "arm64"],
+    { cwd: singleCwd, encoding: "utf8", timeout: 5000 });
+  assert.equal(result.status, 0, result.stderr);
+}));

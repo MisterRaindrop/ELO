@@ -94,12 +94,40 @@ function binaryHash(archive, file, machine) {
   return digest;
 }
 
-export function createManifest(dir) {
-  const artifacts = targets.map(({ arch, target, machine }) => {
-    const file = `elo-core-linux-${arch}.tar.gz`;
+function selectTargets(arch) {
+  if (!arch) return targets;
+  const selected = targets.filter((entry) => entry.arch === arch);
+  if (selected.length !== 1) {
+    throw new Error(`Unsupported Core architecture: ${arch}`);
+  }
+  return selected;
+}
+
+export function parseCoreArgs(argv) {
+  let force = false;
+  let arch;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--force") {
+      force = true;
+    } else if (arg === "--arch") {
+      arch = argv[++i];
+      if (!arch) throw new Error("Expected architecture after --arch (x64 or arm64)");
+    } else if (arg.startsWith("--arch=")) {
+      arch = arg.slice("--arch=".length);
+    } else {
+      throw new Error(`Unknown build-core argument: ${arg}`);
+    }
+  }
+  return { force, arch };
+}
+
+export function createManifest(dir, arch) {
+  const artifacts = selectTargets(arch).map(({ arch: targetArch, target, machine }) => {
+    const file = `elo-core-linux-${targetArch}.tar.gz`;
     const bytes = readOutput(dir, file);
     return {
-      platform: "linux", arch, target, file,
+      platform: "linux", arch: targetArch, target, file,
       binarySha256: binaryHash(bytes, file, machine),
       archiveSha256: sha256(bytes),
     };
@@ -114,8 +142,8 @@ export function checksums(manifest, manifestBytes) {
   ].join("");
 }
 
-export function writeManifest(dir) {
-  const manifest = createManifest(dir);
+export function writeManifest(dir, arch) {
+  const manifest = createManifest(dir, arch);
   const json = JSON.stringify(manifest, null, 2) + "\n";
   writeFileSync(join(dir, manifestName), json);
   writeFileSync(join(dir, "SHA256SUMS"), checksums(manifest, json));
@@ -158,17 +186,28 @@ build_one() (
     --mode=0755 -cf "$dir/elo-core.tar" -C "$dir" elo-core
   gzip -n -9 -c "$dir/elo-core.tar" > "/out/elo-core-linux-$arch.tar.gz"
 )
-build_one "$1" "$2" &
-pid1=$!
-build_one "$3" "$4" &
-pid2=$!
-status=0
-wait "$pid1" || status=$?
-wait "$pid2" || status=$?
-exit "$status"
+if [ "$#" -eq 2 ]; then
+  build_one "$1" "$2"
+elif [ "$#" -eq 4 ]; then
+  cargo fetch --locked --target "$1" --target "$3"
+  cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+  export CARGO_BUILD_JOBS=$(( (cpus + 1) / 2 ))
+  build_one "$1" "$2" &
+  pid1=$!
+  build_one "$3" "$4" &
+  pid2=$!
+  status=0
+  wait "$pid1" || status=$?
+  wait "$pid2" || status=$?
+  exit "$status"
+else
+  echo "Expected 1 or 2 <target> <arch> pairs" >&2
+  exit 2
+fi
 `;
 
-function buildArchives(stage) {
+function buildArchives(stage, arch) {
+  const selected = selectTargets(arch);
   const toolchain = readFileSync(join(project, "rust-toolchain.toml"), "utf8");
   const version = /^channel = "(\d+\.\d+\.\d+)"$/mu.exec(toolchain)?.[1];
   if (!version) throw new Error("Expected a pinned Rust toolchain");
@@ -181,21 +220,29 @@ function buildArchives(stage) {
   }).trim();
   execFileSync("docker", [
     "run", "--rm", "--user", `${process.getuid()}:${process.getgid()}`,
-    ...cargoMounts("core"),
+    ...cargoMounts("core", process.env, selected.map(({ arch: targetArch }) => targetArch)),
     ...["Cargo.toml", "Cargo.lock", "crates"].flatMap((path) => ["-v", `${join(project, path)}:/src/${path}:ro`]),
     "-v", `${stage}:/out`, "--entrypoint", "sh", image, "-c", buildCommand, "build-core",
-    ...targets.flatMap(({ target, arch }) => [target, arch]),
+    ...selected.flatMap(({ target, arch: targetArch }) => [target, targetArch]),
   ], { stdio: "inherit" });
 }
 
-export function buildCore(dir = outputDir, build = buildArchives, { force = false } = {}) {
+export function buildCore(dir = outputDir, build = buildArchives, { force = false, arch } = {}) {
+  selectTargets(arch);
   return publishArchives({
-    name: "core", dir, build, force, cacheable: build === buildArchives,
-    sourceHash: () => computeCoreSourceHash(project), manifestName, createManifest, checksums, writeManifest, readOutput,
+    name: "core", dir, build: (stage) => build(stage, arch), force,
+    cacheable: build === buildArchives && !arch,
+    sourceHash: () => computeCoreSourceHash(project),
+    manifestName,
+    createManifest: (targetDir) => createManifest(targetDir, arch),
+    checksums,
+    writeManifest: (targetDir) => writeManifest(targetDir, arch),
+    readOutput,
   });
 }
 
 if (import.meta.main) {
-  const manifest = buildCore(outputDir, buildArchives, { force: process.argv.includes("--force") });
-  console.log(`Built elo-core ${manifest.version} in ${outputDir}`);
+  const { force, arch } = parseCoreArgs(process.argv.slice(2));
+  const manifest = buildCore(outputDir, buildArchives, { force, arch });
+  console.log(`Built elo-core ${manifest.version}${arch ? ` (${arch})` : ""} in ${outputDir}`);
 }

@@ -257,6 +257,7 @@ for (const [name, build, hash] of [
 set -eu
 echo "$1" >> "$TEST_ROOT/calls"
 if [ "$1" = build ]; then
+  cat >/dev/null
   echo test-image
   exit 0
 fi

@@ -239,15 +239,40 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo test --workspace --locked
 
+  linux-musl-checks:
+    needs: changes
+    if: github.event_name == 'pull_request' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Report unchanged rust checks
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "Skipping unchanged rust checks on PR"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.rust == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.changes.outputs.rust == 'true'
+        with:
+          shared-key: "linux-musl-checks"
+
       - name: Check Linux musl remote-daemon targets
-        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-24.04'
+        if: needs.changes.outputs.rust == 'true'
         run: |
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           cargo check --locked --package moshi-daemon --target x86_64-unknown-linux-musl
           cargo check --locked --package moshi-daemon --target aarch64-unknown-linux-musl
 
       - name: Check Linux musl elo-uplink targets
-        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-24.04'
+        if: needs.changes.outputs.rust == 'true'
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: clang
@@ -261,9 +286,14 @@ jobs:
 
   linux-musl-core:
     needs: changes
+    name: linux-musl-core (${{ matrix.arch }})
     if: inputs.release_tests_only != true && (github.event_name == 'pull_request' || !github.event.deleted)
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - name: Report unchanged rust checks
         if: needs.changes.outputs.rust == 'false'
@@ -281,20 +311,24 @@ jobs:
       - run: npm ci --prefer-offline --no-audit --no-fund --ignore-scripts
         if: needs.changes.outputs.rust == 'true'
       - name: Test elo-core archive and manifest checks
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust == 'true' && matrix.arch == 'x64'
         run: node --test scripts/uplink/build-core.test.mjs
       - name: Cache Docker Cargo dependencies
         if: needs.changes.outputs.rust == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/elo-docker-cargo
-          key: linux-musl-core-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/uplink/**') }}
-          restore-keys: linux-musl-core-
-      - name: Build static Linux musl elo-core for x86_64 and aarch64
+          path: |
+            ${{ runner.temp }}/elo-docker-cargo/cargo-home
+            ${{ runner.temp }}/elo-docker-cargo/target-core-${{ matrix.arch }}
+          key: linux-musl-core-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/uplink/**') }}
+          restore-keys: |
+            linux-musl-core-${{ matrix.arch }}-
+            linux-musl-core-
+      - name: Build static Linux musl elo-core (${{ matrix.arch }})
         if: needs.changes.outputs.rust == 'true'
         env:
           ELO_DOCKER_CARGO_CACHE_DIR: ${{ runner.temp }}/elo-docker-cargo
-        run: node scripts/uplink/build-core.mjs
+        run: node scripts/uplink/build-core.mjs --arch ${{ matrix.arch }}
       - name: Verify core archives and manifest
         if: needs.changes.outputs.rust == 'true'
         working-directory: out/core
