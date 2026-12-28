@@ -259,7 +259,16 @@ public struct TerminalSession: Identifiable, Codable, Equatable, Sendable {
     /// Preferred user-facing session title: semantic summary title when available, otherwise raw session name.
     public var displayTitle: String {
         if let semantic = title?.trimmingCharacters(in: .whitespacesAndNewlines), !semantic.isEmpty {
-            return semantic
+            let normalized = semantic.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let lower = normalized.lowercased()
+            let placeholders = [
+                "无标题", "新会话", "新对话", "新聊天",
+                "untitled", "untitled chat", "untitled conversation", "untitled session",
+                "new chat", "new conversation", "new session",
+            ]
+            if !placeholders.contains(lower) {
+                return normalized
+            }
         }
         return name
     }

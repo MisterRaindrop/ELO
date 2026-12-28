@@ -321,6 +321,12 @@ struct WorkspaceTopologyTests {
         )
         #expect(blankTitle.displayTitle == "claude-main")
 
+        let placeholderTitle = TerminalSession(
+            id: "s3", hostID: "mac", name: "codex-fix", kind: .tmux,
+            directory: "/work/ELO/main", state: "idle", title: "Untitled"
+        )
+        #expect(placeholderTitle.displayTitle == "codex-fix")
+
         let host = makeHost(id: "mac", name: "Studio")
         let topology = WorkspaceTopology(snapshot: makeSnapshot(hosts: [host], sessions: [decoded, blankTitle]), preferences: Preferences())
         #expect(topology.primarySummary(for: "mac") == "在线 · 修复 iOS 侧边栏会话标题")

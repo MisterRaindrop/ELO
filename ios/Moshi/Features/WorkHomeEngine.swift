@@ -467,9 +467,10 @@ extension WorkHomeEngine {
                     isArchivedBucket: resolvedBucket == .settled
                 )
 
-                let resolvedTitle = [item.summaryTitle, resolvedSession?.session.title, item.sessionId.flatMap { titleOverrides[$0] }, item.title]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .first { !$0.isEmpty } ?? item.title
+                let resolvedTitle = [item.summaryTitle, resolvedSession?.session.title, item.sessionId.flatMap { titleOverrides[$0] }]
+                    .lazy
+                    .compactMap(SessionTitleStore.cleanTitle)
+                    .first ?? item.title
 
                 let row = WorkInboxRowItem(
                     id: item.threadKey,
@@ -833,6 +834,7 @@ final class WorkInboxStore {
             inboxClient = client
             inboxSnapshot = next
             errorMessage = nil
+            SessionTitleStore.shared.ingestInbox(next, store: store)
         } catch {
             guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
@@ -852,6 +854,7 @@ final class WorkInboxStore {
             guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
             inboxClient = client
             inboxSnapshot = next
+            SessionTitleStore.shared.ingestInbox(next, store: store)
         } catch {
             // Non-fatal: keep navigation smooth even if markRead transiently fails.
         }
@@ -874,6 +877,7 @@ final class WorkInboxStore {
                 inboxClient = client
                 inboxSnapshot = next
                 errorMessage = nil
+                SessionTitleStore.shared.ingestInbox(next, store: store)
                 return
             } catch {
                 guard store.connectionGeneration == generation, connection == generation else { return }
@@ -923,6 +927,7 @@ final class WorkInboxStore {
                 inboxClient = client
                 inboxSnapshot = next
                 errorMessage = nil
+                SessionTitleStore.shared.ingestInbox(next, store: store)
             } catch {
                 guard store.connectionGeneration == generation, connection == generation else { return }
                 errorMessage = error.localizedDescription
