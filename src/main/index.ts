@@ -2467,6 +2467,8 @@ app.whenReady().then(async () => {
     aiSummary: activityAiSummary,
     getLanguage: () => coordinator.getSnapshot().language,
   });
+  const sessionTitleChangeListeners = new Set<() => void>();
+  let sessionTitlesRevision = 0;
   const sessionTitles = new SessionTitleService({
     readRecord: (input) => sessionChat.read(input),
     getSnapshot: () => coordinator.getSnapshot(),
@@ -2477,7 +2479,11 @@ app.whenReady().then(async () => {
       return host && isLocalHost(host, localUser) ? readLocalAntigravityTitle(chat.agentSessionId) : undefined;
     },
     cacheFile: join(dataDirectory, "session-titles.json"),
-    publish: (titles) => sendToWindow(activitySessionTitlesChannel, titles),
+    publish: (titles) => {
+      sessionTitlesRevision += 1;
+      sendToWindow(activitySessionTitlesChannel, titles);
+      for (const listener of sessionTitleChangeListeners) listener();
+    },
   });
   void workspaceChats.list().then((chats) => sessionTitles.observeStructuredChats(chats)).catch(() => undefined);
   const offStructuredChatTitles = workspaceChats.subscribe((patch) => {
@@ -3022,7 +3028,9 @@ app.whenReady().then(async () => {
     workspaceSourceVersion: () => JSON.stringify([
       coordinator.domainRevisions,
       coordinator.getSnapshot().hosts.map(({ host }) => uplink.store.getCachedUplinkHostId(host.id)),
+      sessionTitlesRevision,
     ]),
+    sessionTitleFor: (sessionId) => sessionTitles.peekTitle(sessionId),
     dataDirectory, initialLanguage, commandRegistry, mobileTerminal, terminalActivity: phoneActivity.terminalActivity,
     keychain, localCliHost, hostStore, askpass, mobileNotifications, getSnapshot: () => coordinator.getSnapshot(),
     localUser, mobileVoiceLibrary, voiceService, fileTransfers, checkpoints,
@@ -3030,11 +3038,14 @@ app.whenReady().then(async () => {
       const offWorkspace = coordinator.subscribe(() => emit({ type: "workspace" }), { businessOnly: true });
       const offBots = mobileBots.onSnapshotChanged(() => emit({ type: "bot" }));
       const onDailyChatChanged = (chatId?: string) => emit({ type: "daily-chat", chatId });
+      const onSessionTitlesChanged = () => emit({ type: "workspace" });
       dailyChatChangeListeners.add(onDailyChatChanged);
+      sessionTitleChangeListeners.add(onSessionTitlesChanged);
       return () => {
         offWorkspace();
         offBots();
         dailyChatChangeListeners.delete(onDailyChatChanged);
+        sessionTitleChangeListeners.delete(onSessionTitlesChanged);
       };
     },
     resolveProject: (id) => autopilotRuntime?.mobile.resolveProject(

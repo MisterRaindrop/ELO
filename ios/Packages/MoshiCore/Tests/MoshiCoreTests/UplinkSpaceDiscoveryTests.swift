@@ -245,4 +245,132 @@ struct UplinkSpaceDiscoveryTests {
         let (selectedOnlineMac, _) = try await catalogStore.discoverAndSelectForStartup(macOnline: true)
         #expect(selectedOnlineMac.activeNodeID == PairedNode(mac: mac).id)
     }
+
+    private final class BlackholeOnSecondRequestConnection: PinnedConnection, @unchecked Sendable {
+        var stateUpdateHandler: (@Sendable (NWConnection.State) -> Void)?
+        var unsatisfiedReason: NWPath.UnsatisfiedReason? { nil }
+        private let lock = NSLock()
+        private var queue: DispatchQueue?
+        private var sends = 0
+        private var cancels = 0
+        var sendCount: Int { lock.withLock { sends } }
+        var cancelCount: Int { lock.withLock { cancels } }
+
+        func start(queue: DispatchQueue) {
+            self.queue = queue
+            stateUpdateHandler?(.ready)
+        }
+        func send(_ data: Data, completion: @escaping @Sendable (NWError?) -> Void) {
+            lock.withLock { sends += 1 }
+            completion(nil)
+        }
+        func receive(completion: @escaping @Sendable (Data?, Bool, NWError?) -> Void) {
+            let count = lock.withLock { sends }
+            if count == 1 {
+                queue?.async {
+                    completion(Data("HTTP/1.1 200 OK\r\nKeep-Alive: timeout=10\r\nContent-Length: 2\r\n\r\n{}".utf8), false, nil)
+                }
+            }
+            // Second request simulates a blackholed VPN tunnel: no response bytes arrive.
+        }
+        func cancel() { lock.withLock { cancels += 1 } }
+    }
+
+    @Test func blackholedPooledDirectReadFailsFastInsteadOfWaitingFullRequestTimeout() async throws {
+        let origin = URL(string: "https://100.100.1.2:48847")!
+        let pool = PinnedConnectionPool()
+        let connection = BlackholeOnSecondRequestConnection()
+        var transport = PinnedHTTPTransport(
+            origin: origin,
+            fingerprint: phase2Pin,
+            pool: pool,
+            makeConnection: { _, _, _ in connection }
+        )
+        transport.isDirectCandidate = true
+        transport.directFirstByteTimeout = 0.08
+
+        var request = URLRequest(url: origin.appending(path: "/v1/snapshot"))
+        request.timeoutInterval = 15
+
+        // First request succeeds and puts the keep-alive socket into the pool.
+        let (firstData, _) = try await transport.data(for: request, replaySafe: true, isIdempotentRead: true)
+        #expect(firstData == Data("{}".utf8))
+        #expect(connection.sendCount == 1)
+
+        // Second request reuses the pooled socket, which now silently blackholes packets.
+        let clock = ContinuousClock()
+        let start = clock.now
+        await #expect(throws: MacTransportError.self) {
+            try await transport.data(for: request, replaySafe: true, isIdempotentRead: true)
+        }
+        let elapsed = start.duration(to: clock.now)
+        #expect(elapsed < .seconds(2))
+        #expect(connection.sendCount == 2)
+        #expect(connection.cancelCount >= 1)
+    }
+
+    @Test func blackholedFreshDirectReadFailsFastAfterReady() async throws {
+        let origin = URL(string: "https://100.100.1.2:48847")!
+        let connection = TestPinnedConnection(.scripted([]))
+        var transport = PinnedHTTPTransport(
+            origin: origin,
+            fingerprint: phase2Pin,
+            pool: PinnedConnectionPool(),
+            makeConnection: { _, _, _ in connection }
+        )
+        transport.isDirectCandidate = true
+        transport.directFirstByteTimeout = 0.08
+
+        var request = URLRequest(url: origin.appending(path: "/v1/snapshot"))
+        request.timeoutInterval = 15
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        await #expect(throws: MacTransportError.self) {
+            try await transport.data(for: request, replaySafe: true, isIdempotentRead: true)
+        }
+        #expect(start.duration(to: clock.now) < .seconds(2))
+        #expect(connection.sent.count == 1)
+    }
+
+    @MainActor private final class DiscoveryMemoryPersistence: WorkspacePersistence {
+        var document: WorkspaceDocument?
+        func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { document }
+        func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws { self.document = document }
+    }
+
+    @Test func macClientPairedNodeIDMatchesCatalogAndAppliesPerNodeRoute() async throws {
+        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            .base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let mac = PairedMac(
+            baseURL: URL(string: "https://100.64.0.10:8443")!,
+            fingerprint: phase2Pin,
+            token: "tok",
+            name: "Mac",
+            deviceID: "dev-1",
+            relay: RelayEndpointConfig(
+                serverID: "srv-1",
+                macPublicKey: key,
+                relayURL: URL(string: "wss://relay.example.com/ws")!,
+                relayFingerprint: phase2Pin,
+                relayAccessToken: "relay-tok"
+            )
+        )
+        let lan = DirectEndpoint(url: URL(string: "https://192.168.1.2:8443")!, fingerprint: phase2Pin, kind: .lan)
+        let controller = DualPathController(monitorNetwork: false, probe: { _, _ in 5 })
+        let transport = PinnedHTTPTransport(origin: mac.baseURL, fingerprint: phase2Pin)
+        let client = MacClient(credentials: mac, transport: transport, dualPath: controller)
+        #expect(client.pairedNodeID == PairedNode(mac: mac).id)
+
+        await controller.updateCandidates([lan])
+        try await waitForPhase2 { await controller.routeStatus.kind == .lan }
+
+        let store = await MainActor.run { WorkspaceStore(initialSnapshot: .empty) }
+        let persistence = await MainActor.run { DiscoveryMemoryPersistence() }
+        try await store.connect(to: client, persistence: persistence)
+        await MainActor.run {
+            store.preferences.setConnectionPath("Relay", forNodeID: client.pairedNodeID)
+        }
+        try await waitForPhase2 { await controller.routeStatus.kind == .relay }
+    }
 }

@@ -23,6 +23,7 @@ enum WorkHomeEngine {
         localBots: [Bot],
         localMessages: [ChatMessage],
         archivedSessionIDs: Set<String> = [],
+        titleOverrides: [String: String] = [:],
         now: Date = .now
     ) -> WorkHomeProjection {
         var active: [MinimalWorkHomeItem] = []
@@ -54,7 +55,8 @@ enum WorkHomeEngine {
             let date = session.activityDate ?? item.task?.updatedAt
             append(MinimalWorkHomeItem(
                 id: "session:\(item.id)", target: .session(id: item.id), hostID: session.hostID, isBot: false,
-                title: session.name, projectLabel: projectLabel(for: item), hostLabel: isLocal ? "本机" : host,
+                title: SessionTitleStore.resolveTitle(session: session, override: titleOverrides[session.id]),
+                projectLabel: projectLabel(for: item), hostLabel: isLocal ? "本机" : host,
                 status: status, timeText: relativeTimeLabel(from: date, now: now), sortDate: date ?? .distantPast
             ))
         }
@@ -168,6 +170,7 @@ enum WorkHomePhase: Equatable {
         let topologyRevision: UInt64
         let macName: String
         let archiveRevision: UInt64
+        let titleRevision: UInt64
     }
     struct HomeKey: Equatable, Sendable {
         let workspace: WorkspaceKey
@@ -208,7 +211,8 @@ enum WorkHomePhase: Equatable {
 
     func workspaceKey(_ store: WorkspaceStore) -> WorkspaceKey {
         WorkspaceKey(connection: store.connectionGeneration, topologyRevision: store.topologyRevision,
-                     macName: store.macName, archiveRevision: archiveRevision)
+                     macName: store.macName, archiveRevision: archiveRevision,
+                     titleRevision: SessionTitleStore.shared.revision)
     }
 
     func homeKey(_ store: WorkspaceStore) -> HomeKey {
@@ -260,10 +264,11 @@ enum WorkHomePhase: Equatable {
         let statuses = useMonitor ? BotMonitor.shared.statuses : [:]
         let bots = key.isRemote ? [] : store.bots
         let messages = key.isRemote ? [] : store.messages
-        let projection = await Self.prepare { [archivedIDs] in
+        let titleOverrides = SessionTitleStore.shared.titlesBySessionID
+        let projection = await Self.prepare { [archivedIDs, titleOverrides] in
             WorkHomeEngine.build(topology: topology, isRemote: key.isRemote, macName: key.workspace.macName,
                                  botSnapshot: snapshot, botStatuses: statuses, localBots: bots, localMessages: messages,
-                                 archivedSessionIDs: archivedIDs)
+                                 archivedSessionIDs: archivedIDs, titleOverrides: titleOverrides)
         }
         guard !Task.isCancelled, key == homeKey(store) else { return }
         home = (key, projection)
@@ -287,10 +292,12 @@ enum WorkHomePhase: Equatable {
         guard drawer?.key != key, key == drawerKey(store),
               let topology = await store.topology(for: key.workspace.topologyRevision),
               key == drawerKey(store) else { return }
-        let result = await Self.prepare { [archivedIDs] in
+        let titleOverrides = SessionTitleStore.shared.titlesBySessionID
+        let result = await Self.prepare { [archivedIDs, titleOverrides] in
             let groups = SidebarGroupingEngine.buildGroups(
                 topology: topology, macName: key.workspace.macName, groupBy: key.groupBy,
-                sortBy: key.sortBy, hideIdle: key.hideIdle, archivedIDs: archivedIDs
+                sortBy: key.sortBy, hideIdle: key.hideIdle, archivedIDs: archivedIDs,
+                titleOverrides: titleOverrides
             )
             let waiting = groups.reduce(0) { $0 + $1.items.count { $0.column == .waiting } }
             return (groups, waiting)
@@ -414,6 +421,7 @@ extension WorkHomeEngine {
         localArchivedEvents: [String: String] = [:],
         optimisticallyArchivedIDs: Set<String> = [],
         optimisticallyUnarchivedIDs: Set<String> = [],
+        titleOverrides: [String: String] = [:],
         now: Date = .now
     ) -> WorkInboxProjection {
         var inbox: [WorkInboxRowItem] = []
@@ -459,10 +467,15 @@ extension WorkHomeEngine {
                     isArchivedBucket: resolvedBucket == .settled
                 )
 
+                let resolvedTitle = [item.summaryTitle, resolvedSession?.session.title, item.sessionId.flatMap { titleOverrides[$0] }]
+                    .lazy
+                    .compactMap(SessionTitleStore.cleanTitle)
+                    .first ?? item.title
+
                 let row = WorkInboxRowItem(
                     id: item.threadKey,
                     target: target,
-                    title: item.title,
+                    title: resolvedTitle,
                     projectLabel: projectLabel(for: item, resolved: resolvedSession),
                     hostLabel: hostLabel(hostID: item.hostId, hostName: item.hostName, resolved: resolvedSession, macName: macName),
                     tone: tone,
@@ -504,7 +517,7 @@ extension WorkHomeEngine {
                 working.append(WorkInboxRowItem(
                     id: key,
                     target: .session(id: item.id),
-                    title: session.name,
+                    title: SessionTitleStore.resolveTitle(session: session, override: titleOverrides[session.id]),
                     projectLabel: projectText,
                     hostLabel: hostText,
                     tone: .running,
@@ -561,7 +574,7 @@ extension WorkHomeEngine {
             let row = WorkInboxRowItem(
                 id: key,
                 target: .session(id: item.id),
-                title: session.name,
+                title: SessionTitleStore.resolveTitle(session: session, override: titleOverrides[session.id]),
                 projectLabel: projectText,
                 hostLabel: hostText,
                 tone: tone,
@@ -821,6 +834,7 @@ final class WorkInboxStore {
             inboxClient = client
             inboxSnapshot = next
             errorMessage = nil
+            SessionTitleStore.shared.ingestInbox(next, store: store)
         } catch {
             guard store.connectionGeneration == generation, connection == generation, store.macClient === client, !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
@@ -840,6 +854,7 @@ final class WorkInboxStore {
             guard store.connectionGeneration == generation, connection == generation, store.macClient === client else { return }
             inboxClient = client
             inboxSnapshot = next
+            SessionTitleStore.shared.ingestInbox(next, store: store)
         } catch {
             // Non-fatal: keep navigation smooth even if markRead transiently fails.
         }
@@ -862,6 +877,7 @@ final class WorkInboxStore {
                 inboxClient = client
                 inboxSnapshot = next
                 errorMessage = nil
+                SessionTitleStore.shared.ingestInbox(next, store: store)
                 return
             } catch {
                 guard store.connectionGeneration == generation, connection == generation else { return }
@@ -911,6 +927,7 @@ final class WorkInboxStore {
                 inboxClient = client
                 inboxSnapshot = next
                 errorMessage = nil
+                SessionTitleStore.shared.ingestInbox(next, store: store)
             } catch {
                 guard store.connectionGeneration == generation, connection == generation else { return }
                 errorMessage = error.localizedDescription

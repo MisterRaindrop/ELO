@@ -337,7 +337,8 @@ public struct WorkspaceTopology: Sendable {
             let summary: String
             if let note = task?.note.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
                 summary = note
-            } else if let title = task?.title.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty, title != session.name {
+            } else if let title = task?.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !title.isEmpty, title != session.name, title != session.displayTitle {
                 summary = title
             } else if let issue {
                 switch issue {
@@ -433,6 +434,7 @@ public struct WorkspaceTopology: Sendable {
             guard !tokens.isEmpty else { return true }
             return Self.matches(tokens, fields: [
                 item.session.name,
+                item.session.title,
                 item.host?.name ?? "主机待确认",
                 item.hostNumber,
                 item.project?.name,
@@ -467,10 +469,10 @@ public struct WorkspaceTopology: Sendable {
         if let featured = hostSessions.first(where: { $0.column == .waiting })
             ?? hostSessions.first(where: { $0.column == .running })
             ?? hostSessions.first(where: { $0.isCurrent }) {
-            return "在线 · \(featured.session.name)"
+            return "在线 · \(featured.session.displayTitle)"
         }
         if let done = hostSessions.first(where: { $0.column == .done }) {
-            return "在线 · \(done.session.name)已完成"
+            return "在线 · \(done.session.displayTitle)已完成"
         }
         return "在线"
     }

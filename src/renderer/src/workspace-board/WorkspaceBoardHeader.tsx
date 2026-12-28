@@ -13,8 +13,8 @@ import {
   type WorkspaceStatusDefinition,
   type WorkspaceStatusIconId,
 } from "../../../shared/worktrees";
-import { CloseIcon, GearIcon, PlusIcon, SearchIcon } from "../shell/icons";
-import type { WorkspaceBoardRepoOption } from "./board-projection";
+import { AgentGlyph, CloseIcon, FolderIcon, GearIcon, PlusIcon, SearchIcon } from "../shell/icons";
+import type { WorkspaceBoardItem, WorkspaceBoardRepoOption } from "./board-projection";
 import {
   formatWorkspaceStatusColorLabel,
   formatWorkspaceStatusIconLabel,
@@ -58,6 +58,14 @@ const copy = {
     removeStatus: "删除状态",
     addStatus: "添加状态",
     addColumn: "新增状态列",
+    addMenu: "添加",
+    addAllToBoard: "全部加入看板",
+    addAllWithCount: (count: number) => `全部加入看板 (${count})`,
+    newTask: "新建任务",
+    addProject: "添加本地项目",
+    pickExisting: "选择已有任务加入",
+    pickPlaceholder: "搜索任务或项目",
+    noMoreToAdd: "全部任务已在看板中",
     appearance: "自定义颜色与图标",
     close: "收起工作区看板",
   },
@@ -94,6 +102,14 @@ const copy = {
     removeStatus: "Remove status",
     addStatus: "Add status",
     addColumn: "Add column",
+    addMenu: "Add",
+    addAllToBoard: "Add all to board",
+    addAllWithCount: (count: number) => `Add all to board (${count})`,
+    newTask: "New task",
+    addProject: "Add local project",
+    pickExisting: "Add existing tasks",
+    pickPlaceholder: "Filter tasks or projects",
+    noMoreToAdd: "All tasks are on the board",
     appearance: "Customize appearance",
     close: "Close workspace board",
   },
@@ -142,6 +158,20 @@ const DisplaySummaryIcon = (): React.JSX.Element => (
   </svg>
 );
 
+const AddColumnIcon = (): React.JSX.Element => (
+  <svg aria-hidden="true" viewBox="0 0 24 24" width={14} height={14} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="3" y="4" width="7" height="16" rx="1.5" />
+    <rect x="14" y="4" width="7" height="16" rx="1.5" />
+  </svg>
+);
+
+const AddAllIcon = (): React.JSX.Element => (
+  <svg aria-hidden="true" viewBox="0 0 24 24" width={14} height={14} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M9 12h6M12 9v6" />
+  </svg>
+);
+
 export interface WorkspaceBoardHeaderProps {
   language: Language;
   sidebarToggle?: ReactNode;
@@ -156,6 +186,8 @@ export interface WorkspaceBoardHeaderProps {
   display?: WorkspaceBoardDisplaySettings;
   availableRepos: readonly WorkspaceBoardRepoOption[];
   statuses: readonly WorkspaceStatusDefinition[];
+  addableItems?: readonly WorkspaceBoardItem[];
+  addAllCount?: number;
   onQueryChange(query: string): void;
   onClearQuery(): void;
   onSortByChange(sortBy: WorkspaceBoardSortBy): void;
@@ -167,6 +199,10 @@ export interface WorkspaceBoardHeaderProps {
   onMoveStatus(statusId: string, direction: -1 | 1): void;
   onRemoveStatus(statusId: string): void;
   onAddStatus(): void;
+  onAddAllToBoard?(): void;
+  onAddItemToBoard?(key: string): void;
+  onNewTask?(): void;
+  onAddProject?(): void;
   onClose(): void;
 }
 
@@ -184,6 +220,8 @@ export function WorkspaceBoardHeader({
   display,
   availableRepos,
   statuses,
+  addableItems = [],
+  addAllCount = 0,
   onQueryChange,
   onClearQuery,
   onSortByChange,
@@ -195,10 +233,15 @@ export function WorkspaceBoardHeader({
   onMoveStatus,
   onRemoveStatus,
   onAddStatus,
+  onAddAllToBoard,
+  onAddItemToBoard,
+  onNewTask,
+  onAddProject,
   onClose,
 }: WorkspaceBoardHeaderProps): React.JSX.Element {
   const t = copy[language];
-  const [openMenu, setOpenMenu] = useState<"filter" | "settings" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"add" | "filter" | "settings" | null>(null);
+  const [addFilter, setAddFilter] = useState("");
   const [appearanceStatusId, setAppearanceStatusId] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
@@ -258,6 +301,15 @@ export function WorkspaceBoardHeader({
     onFiltersChange(next);
   };
 
+  const filteredAddableItems = addFilter.trim()
+    ? addableItems.filter((item) => {
+        const needle = addFilter.trim().toLowerCase();
+        return item.label.toLowerCase().includes(needle)
+          || item.repoName.toLowerCase().includes(needle)
+          || (item.branch?.toLowerCase().includes(needle) ?? false);
+      })
+    : addableItems;
+
   return (
     <header className="wb-header">
       <div className="wb-header__left">
@@ -314,21 +366,6 @@ export function WorkspaceBoardHeader({
       </div>
 
       <div className="wb-header__actions" ref={actionsRef}>
-        <button
-          type="button"
-          className="wb-header__add-column"
-          aria-label={t.addColumn}
-          title={t.addColumn}
-          disabled={statuses.length >= MAX_WORKSPACE_STATUSES}
-          onClick={() => {
-            setOpenMenu(null);
-            setAppearanceStatusId(null);
-            onAddStatus();
-          }}
-        >
-          <PlusIcon size={14} />
-          <span>{t.addColumn}</span>
-        </button>
         <div className="wb-popover-anchor">
           <button
             type="button"
@@ -527,7 +564,16 @@ export function WorkspaceBoardHeader({
                 {statuses.map((status, index) => {
                   const visual = getWorkspaceStatusVisual(status);
                   const appearanceOpen = appearanceStatusId === status.id;
-                  return (
+                  const filteredAddableItems = addFilter.trim()
+    ? addableItems.filter((item) => {
+        const needle = addFilter.trim().toLowerCase();
+        return item.label.toLowerCase().includes(needle)
+          || item.repoName.toLowerCase().includes(needle)
+          || (item.branch?.toLowerCase().includes(needle) ?? false);
+      })
+    : addableItems;
+
+  return (
                     <div key={status.id} className="wb-status-editor-item">
                       <div className="wb-status-editor-row">
                         <button
@@ -634,6 +680,135 @@ export function WorkspaceBoardHeader({
                 <PlusIcon size={13} />
                 <span>{t.addStatus}</span>
               </button>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="wb-popover-anchor">
+          <button
+            type="button"
+            className={`wb-icon-btn${openMenu === "add" ? " wb-icon-btn--active" : ""}`}
+            data-testid="board-add-menu-btn"
+            aria-label={t.addMenu}
+            aria-expanded={openMenu === "add"}
+            title={t.addMenu}
+            onClick={() => {
+              setAppearanceStatusId(null);
+              setAddFilter("");
+              setOpenMenu((current) => (current === "add" ? null : "add"));
+            }}
+          >
+            <PlusIcon size={15} />
+          </button>
+          {openMenu === "add" ? (
+            <div ref={popoverRef} className="wb-popover wb-popover--add" role="dialog" aria-label={t.addMenu}>
+              <div className="wb-popover__section wb-add-menu__actions">
+                <button
+                  type="button"
+                  className="wb-add-menu__item"
+                  disabled={statuses.length >= MAX_WORKSPACE_STATUSES}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onAddStatus();
+                  }}
+                >
+                  <AddColumnIcon />
+                  <span>{t.addColumn}</span>
+                </button>
+                {onAddAllToBoard ? (
+                  <button
+                    type="button"
+                    className="wb-add-menu__item"
+                    disabled={addAllCount === 0}
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onAddAllToBoard();
+                    }}
+                  >
+                    <AddAllIcon />
+                    <span>{addAllCount > 0 ? t.addAllWithCount(addAllCount) : t.addAllToBoard}</span>
+                  </button>
+                ) : null}
+                {onNewTask ? (
+                  <button
+                    type="button"
+                    className="wb-add-menu__item"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onNewTask();
+                    }}
+                  >
+                    <PlusIcon size={14} />
+                    <span>{t.newTask}</span>
+                  </button>
+                ) : null}
+                {onAddProject ? (
+                  <button
+                    type="button"
+                    className="wb-add-menu__item"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onAddProject();
+                    }}
+                  >
+                    <FolderIcon size={14} />
+                    <span>{t.addProject}</span>
+                  </button>
+                ) : null}
+              </div>
+
+              {onAddItemToBoard ? (
+                <>
+                  <hr className="wb-popover__sep" />
+                  <div className="wb-popover__section">
+                    <div className="wb-popover__label">{t.pickExisting}</div>
+                    {addableItems.length > 5 ? (
+                      <div className="wb-add-menu__search">
+                        <SearchIcon size={12} className="wb-search__icon" />
+                        <input
+                          type="text"
+                          className="wb-add-menu__search-input"
+                          value={addFilter}
+                          placeholder={t.pickPlaceholder}
+                          aria-label={t.pickPlaceholder}
+                          onChange={(event) => setAddFilter(event.target.value)}
+                          onKeyDown={(event) => event.stopPropagation()}
+                        />
+                      </div>
+                    ) : null}
+                    {filteredAddableItems.length > 0 ? (
+                      <div className="wb-add-menu__picker">
+                        {filteredAddableItems.map((item) => (
+                          <button
+                            key={item.key}
+                            type="button"
+                            className="wb-add-menu__pick-row"
+                            title={`${item.label} · ${item.repoName}`}
+                            onClick={() => onAddItemToBoard(item.key)}
+                          >
+                            <span className="wb-add-menu__pick-icon">
+                              {item.primaryAgent && item.primaryAgent !== "terminal"
+                                ? <AgentGlyph agent={item.primaryAgent} />
+                                : <FolderIcon size={13} />}
+                            </span>
+                            <span className="wb-add-menu__pick-body">
+                              <span className="wb-add-menu__pick-title">{item.label}</span>
+                              <span className="wb-add-menu__pick-sub">
+                                {item.repoName}{item.branch ? ` · ${item.branch}` : ""}
+                              </span>
+                            </span>
+                            <span className="wb-add-menu__pick-plus" aria-hidden="true">
+                              <PlusIcon size={12} />
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="wb-add-menu__empty">{t.noMoreToAdd}</div>
+                    )}
+                  </div>
+                </>
+              ) : null}
             </div>
           ) : null}
         </div>

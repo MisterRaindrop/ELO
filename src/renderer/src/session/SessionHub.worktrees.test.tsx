@@ -8,8 +8,9 @@ import { worktreeCleanupChannels, type WorktreeCleanupCandidate } from "../../..
 import { worktreeChannels, type WorktreeOverview, type WorktreeOverviewInput } from "../../../shared/worktrees";
 import { canFocusTerminal } from "../focus-scope";
 import { installMenuKeys } from "../menu-keys";
+import { sessionBoardKey } from "../workspace-board/board-projection";
 import { WorkspaceBoard } from "../workspace-board/WorkspaceBoard";
-import { endSidebarWorktreeDrag, PROJECT_DRAG_MIME, WORKTREE_DRAG_MIME } from "../workspace-board/sidebar-drag-bridge";
+import { endSidebarWorktreeDrag, PROJECT_DRAG_MIME, TASK_DRAG_MIME, WORKTREE_DRAG_MIME } from "../workspace-board/sidebar-drag-bridge";
 import { endSessionDrag, SESSION_DRAG_TYPE } from "../terminal/session-drag";
 import { projectKey } from "./projects";
 import { SessionHub, type SessionHubProps } from "./SessionHub";
@@ -237,7 +238,7 @@ describe("SessionHub worktrees", () => {
     expect(before).toHaveFocus();
   });
 
-  it("drags actual project, branch and empty checkout rows onto the board, leaving session drag to panes", () => {
+  it("drags session, project, branch and empty checkout rows onto the board while preserving session pane drag", () => {
     const sessions = [session("s-main", REPO), session("s-wt", WT, { runtimeState: "working" })];
     stored.shownWorktrees = [{ hostId: "host-1", path: EXTERNAL }];
     const view = () => (
@@ -253,7 +254,7 @@ describe("SessionHub worktrees", () => {
     );
     const { rerender } = render(view());
     const lane = screen.getByRole("region", { name: "Done" });
-    const drag = (source: HTMLElement, expectedMime: string) => {
+    const drag = (source: HTMLElement, expectedMimes: readonly string[]) => {
       expect(source).toHaveAttribute("draggable", "true");
       const contents = new Map<string, string>();
       const dataTransfer = {
@@ -264,29 +265,24 @@ describe("SessionHub worktrees", () => {
       };
       fireEvent.pointerDown(source, { button: 0, pointerId: 1 });
       fireEvent.dragStart(source, { dataTransfer });
-      expect(dataTransfer.types).toEqual([expectedMime]);
+      expect(dataTransfer.types).toEqual(expectedMimes);
       fireEvent.dragOver(lane, { dataTransfer });
-      if (expectedMime === SESSION_DRAG_TYPE) {
-        expect(dataTransfer.dropEffect).toEqual("none");
-        expect(lane).not.toHaveClass("wb-lane--drag-over");
-        expect(screen.getByText(/请拖动侧栏的项目名/)).toBeVisible();
-      } else {
-        expect(lane).toHaveClass("wb-lane--drag-over");
-        expect(dataTransfer.dropEffect).toEqual("move");
-      }
+      expect(lane).toHaveClass("wb-lane--drag-over");
+      expect(dataTransfer.dropEffect).toEqual("move");
       fireEvent.drop(lane, { dataTransfer });
       fireEvent.dragEnd(source, { dataTransfer });
       rerender(view());
     };
-    drag(row("s-wt"), SESSION_DRAG_TYPE);
-    expect(stored.workspaceBoardKeys).toBeUndefined();
-    drag(within(row("s-wt")).getByText(`⎇ ${BRANCH}`), WORKTREE_DRAG_MIME);
-    expect(stored.workspaceBoardKeys).toEqual([WT_KEY]);
+    const SESSION_KEY = sessionBoardKey("host-1", "s-wt");
+    drag(row("s-wt"), [SESSION_DRAG_TYPE, TASK_DRAG_MIME]);
+    expect(stored.workspaceBoardKeys).toEqual([SESSION_KEY]);
+    drag(within(row("s-wt")).getByText(`⎇ ${BRANCH}`), [WORKTREE_DRAG_MIME]);
+    expect(stored.workspaceBoardKeys).toEqual([SESSION_KEY, WT_KEY]);
     expect(within(lane).getByText(BRANCH)).toBeVisible();
-    drag(row("review"), WORKTREE_DRAG_MIME);
-    drag(screen.getByRole("button", { name: "app ☁ dev" }), PROJECT_DRAG_MIME);
+    drag(row("review"), [WORKTREE_DRAG_MIME]);
+    drag(screen.getByRole("button", { name: "app ☁ dev" }), [PROJECT_DRAG_MIME]);
     expect(stored.worktreeStatuses).toEqual({
-      [WT_KEY]: "completed", [worktreeKey("host-1", EXTERNAL)]: "completed", [MAIN_KEY]: "completed",
+      [SESSION_KEY]: "completed", [WT_KEY]: "completed", [worktreeKey("host-1", EXTERNAL)]: "completed", [MAIN_KEY]: "completed",
     });
   });
 

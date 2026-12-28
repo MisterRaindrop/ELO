@@ -173,7 +173,7 @@ struct MinimalWorkBoardView: View {
         } label: {
             VStack(alignment: .leading, spacing: 7) {
                 layout {
-                    Text(item.session.name)
+                    Text(SessionTitleStore.shared.resolvedTitle(for: item.session))
                         .font(.subheadline.weight(.semibold))
                         .tracking(-0.2)
                         .foregroundStyle(palette.ink)

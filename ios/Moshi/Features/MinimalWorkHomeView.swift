@@ -623,16 +623,18 @@ private struct WorkHomePressOpacityStyle: ButtonStyle {
         let statuses = useMonitor ? BotMonitor.shared.statuses : [:]
         let bots = remote ? [] : store.bots
         let messages = remote ? [] : store.messages
+        let titleOverrides = SessionTitleStore.shared.titlesBySessionID
         let result = await Self.project { [archivedIDs = inbox.archivedSessionIDs,
                                            events = inbox.localArchivedEvents,
                                            archived = inbox.optimisticallyArchivedIDs,
-                                           unarchived = inbox.optimisticallyUnarchivedIDs] in
+                                           unarchived = inbox.optimisticallyUnarchivedIDs,
+                                           titleOverrides] in
             let value = WorkHomeEngine.buildInbox(
                 inboxSnapshot: snapshot, topology: topology, isRemote: remote,
                 macName: key.home.workspace.macName, botSnapshot: botSnapshot, botStatuses: statuses,
                 localBots: bots, localMessages: messages, archivedSessionIDs: archivedIDs,
                 localArchivedEvents: events, optimisticallyArchivedIDs: archived,
-                optimisticallyUnarchivedIDs: unarchived
+                optimisticallyUnarchivedIDs: unarchived, titleOverrides: titleOverrides
             )
             return Entry(key: key, value: value, offlineHosts: topology.hosts.filter { !$0.online }.map(\.name))
         }

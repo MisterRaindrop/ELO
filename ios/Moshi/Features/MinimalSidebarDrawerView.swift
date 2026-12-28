@@ -9,7 +9,7 @@ import MoshiCore
 /// - Houses the ONLY `[ Chat | Work ]` world switcher in the entire app.
 /// - Work sidebar strictly presents `搜索 / 主页 / 看板 / Bots`, hairline divider,
 ///   grouping settings popover, and collapsible Project/Host/Status folder tree
-///   with host micro-badges and conditional Git Worktree trailing icons (no `总预览`).
+///   with host micro-badges and concise session summary titles (no `总预览` or trailing worktree icon).
 /// - Chat sidebar is 100% isolated (`搜索 / 新对话`, `置顶`, `最近` — zero hosts, bots, or worktrees).
 /// - Minimalist dual-anchor footer (`54pt`): far-left mechanical gear -> full-screen Settings,
 ///   far-right concentric dual quota ring -> lightweight Quota Sheet (no host status pill).
@@ -95,11 +95,14 @@ struct MinimalSidebarDrawerView<Content: View>: View {
         .onChange(of: canOpenFromEdge) { _, allowed in
             if !allowed && !coordinator.drawerOpen { interactiveProgress = nil }
         }
-        .task(id: DrawerRefreshKey(isOpen: coordinator.drawerOpen, world: coordinator.world)) {
+        .task(id: DrawerRefreshKey(isOpen: coordinator.drawerOpen, world: coordinator.world, topologyRevision: store.topologyRevision, connection: store.connectionGeneration)) {
             guard coordinator.drawerOpen else { return }
             await quotaModel.refreshIfNeeded(store: store)
             if coordinator.world == .chat, DailyChatStore.supported(store) {
                 await dailyChats.refresh(store)
+            } else if coordinator.world == .work,
+                      let topology = await store.topology(for: store.topologyRevision) {
+                await SessionTitleStore.shared.prefetch(sessions: topology.sessions, store: store)
             }
         }
     }
@@ -107,6 +110,8 @@ struct MinimalSidebarDrawerView<Content: View>: View {
     private struct DrawerRefreshKey: Equatable {
         let isOpen: Bool
         let world: AppWorld
+        let topologyRevision: UInt64
+        let connection: UUID
     }
 }
 
@@ -580,31 +585,23 @@ private struct MinimalSidebarDrawerPanel: View {
             MoshiHaptics.play(.selection)
             coordinator.openProjectedSession(item.id, hostID: item.hostID, connection: connection, store: store)
         } label: {
-            HStack(spacing: 8) {
-                HStack(spacing: 9) {
-                    EloStatusDot(column: item.column, size: 7.5, canPulse: coordinator.drawerOpen)
+            HStack(spacing: 9) {
+                EloStatusDot(column: item.column, size: 7.5, canPulse: coordinator.drawerOpen)
 
-                    Text(item.worktreeLabel)
-                        .font(.subheadline.weight(isActive ? .semibold : .medium))
-                        .tracking(-0.2)
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(largeText ? nil : 1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                // ONLY show the Git Worktree trailing icon for genuine Git Worktree sessions.
-                if item.isWorktree {
-                    EloLineIcon(kind: .worktree, size: 12.5, lineWidth: 1.9)
-                        .foregroundStyle(palette.muted.opacity(0.78))
-                }
+                Text(item.title)
+                    .font(.subheadline.weight(isActive ? .semibold : .medium))
+                    .tracking(-0.2)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(largeText ? nil : 1)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 7.5)
             .padding(.bottom, 7.5)
             .padding(.leading, 26)
             .padding(.trailing, 10)
         }
         .buttonStyle(DrawerRowButtonStyle(isActive: isActive, cornerRadius: 9, fill: palette.fill))
-        .accessibilityLabel("\(item.worktreeLabel)，\(item.column.statusLabel)\(item.isWorktree ? "，Git Worktree" : "")")
+        .accessibilityLabel("\(item.title)，\(item.column.statusLabel)")
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 

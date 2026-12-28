@@ -219,22 +219,7 @@ struct SettingsNodeDetailView: View {
     }
 
     private func setRoute(_ next: String, for node: PairedNode) {
-        store.preferences.setConnectionPath(next, forNodeID: nodeID)
-        guard discovery.isNodeActive(node, in: store) else {
-            // The setter removes "Auto". Preserve an explicit choice over another node's global route.
-            if next == "Auto", store.preferences.resolvedConnectionPath(forNodeID: nodeID) != next {
-                var paths = store.preferences.preferredConnectionPathsByNodeID ?? [:]
-                paths[nodeID] = next
-                store.preferences.preferredConnectionPathsByNodeID = paths
-            }
-            return
-        }
-        store.preferences.preferredConnectionPath = next == "Auto" ? nil : next
-        Task {
-            guard discovery.isNodeActive(node, in: store),
-                  store.preferences.resolvedConnectionPath(forNodeID: nodeID) == next else { return }
-            await store.macClient?.setPreferredRoute(PreferredConnectionRoute(preferenceString: next))
-        }
+        discovery.setConnectionPath(next, for: node, in: store)
     }
 
     private func statusRows(_ node: PairedNode, active: Bool) -> some View {
@@ -370,40 +355,7 @@ struct SettingsNodeDetailView: View {
     }
 
     private func unpair(_ node: PairedNode) async throws {
-        switch node.endpoint {
-        case .mac:
-            if let saved = try await MacCredentials.shared.load(), PairedNode(mac: saved).id != nodeID {
-                throw UplinkSpaceError.unknownNode
-            }
-            if let client = store.macClient, !client.isUplink, PairedNode(mac: client.credentials).id == nodeID {
-                try await store.disconnect()
-                await discovery.refreshMacSpaceStatus(store: store)
-            } else {
-                // disconnect() would detach the active Uplink and leave the Mac credential intact.
-                try await MacCredentials.shared.remove()
-            }
-        case .uplink:
-            // removeSpace clears the entire signed roster. Recheck the target after confirmation.
-            let current = try await NodeCatalogStore.shared.load()
-            guard current.uplinkNodes == [node], current.account == discovery.catalog?.account else {
-                throw UplinkSpaceError.unknownNode
-            }
-            let updated: NodeCatalog
-            do {
-                updated = try await NodeCatalogStore.shared.removeSpace(unregisterPushWith: UplinkPushClient())
-            } catch {
-                let latest = try await NodeCatalogStore.shared.load()
-                guard latest.account == current.account, latest.uplinkNodes == [node] else { throw error }
-                updated = try await NodeCatalogStore.shared.removeSpace()
-            }
-            if discovery.isNodeActive(node, in: store) {
-                store.detach()
-                if let mac = updated.macNode, let client = try? updated.makeClient(for: mac.id) {
-                    try? await store.connect(to: client)
-                }
-            }
-        }
-        await discovery.reloadCatalog()
+        try await discovery.unpairNode(node, store: store, requireSingleUplink: true)
         if path.last == .nodeDetail(nodeID: nodeID) { path.removeLast() }
     }
 }

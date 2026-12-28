@@ -53,6 +53,28 @@ describe("the phone's snapshot of daemon sessions", () => {
     });
     expect(JSON.parse(JSON.stringify(sessions[1]))).not.toHaveProperty("agentType");
   });
+
+  it("attaches trimmed semantic titles from sessionTitleFor without overwriting raw session names", () => {
+    const snapshot = {
+      tasks: [], stages: [], language: "zh-CN",
+      hosts: [{
+        host: { id: "mac", displayName: "本机", address: "127.0.0.1", sshPort: 22, username: "me", authKind: "ssh-agent", preferredTransport: "ssh", createdAt: "", updatedAt: "" },
+        runtimeState: "online",
+        sessions: [
+          { id: "m", provider: "moshi", hostId: "mac", remoteSessionId: "ELO-c092361f", displayName: "ELO-c092361f", runtimeState: "idle" },
+          { id: "s", provider: "shell", hostId: "mac", remoteSessionId: "shell:1", runtimeState: "ready" },
+        ],
+      }],
+    } as unknown as AppSnapshot;
+    const titles = new Map<string, string>([
+      ["m", "  修复 iOS 侧边栏会话标题  "],
+      ["s", "   "],
+    ]);
+    const { sessions } = mobileSnapshot(snapshot, () => true, undefined, (id) => titles.get(id));
+    expect(sessions[0]).toMatchObject({ id: "m", name: "ELO-c092361f", title: "修复 iOS 侧边栏会话标题" });
+    expect(sessions[1]).toMatchObject({ id: "s", name: "shell:1" });
+    expect(sessions[1]).not.toHaveProperty("title");
+  });
 });
 
 describe("mobile project scope", () => {

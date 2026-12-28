@@ -555,6 +555,9 @@ export class SessionTitleService {
       const entry = this.parseEntry(value);
       if (entry) this.entries.set(pair[0], entry);
     }
+    if (!this.disposed && this.entries.size > 0) {
+      this.options.publish?.(this.snapshotObject());
+    }
   }
 
   private parseEntry(value: Partial<StoredTitle> | null | undefined): StoredTitle | undefined {

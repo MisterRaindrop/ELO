@@ -601,7 +601,7 @@ struct LiveTerminalScreen: View {
         case .exited: palette.secondary
         }
         let isLive: Bool = if case .connected = model.connectionState { true } else { false }
-        return SessionTitleView(name: session?.name ?? "终端", subtitle: switcher?.subtitle ?? host,
+        return SessionTitleView(name: session.map { SessionTitleStore.shared.resolvedTitle(for: $0) } ?? "终端", subtitle: switcher?.subtitle ?? host,
                                 dot: isLive && activity != .unknown ? activity.color(palette) : connectionColor,
                                 currentID: sessionID, switcher: switcher)
     }
@@ -1169,7 +1169,7 @@ struct SessionTitleView: View {
                         Haptics.select()
                         switcher.select(item.id)
                     } label: {
-                        Label(item.session.name, systemImage: item.id == currentID ? "checkmark" : item.column == .waiting ? "exclamationmark.circle" : item.column == .running ? "circle.dotted" : "terminal")
+                        Label(SessionTitleStore.shared.resolvedTitle(for: item.session), systemImage: item.id == currentID ? "checkmark" : item.column == .waiting ? "exclamationmark.circle" : item.column == .running ? "circle.dotted" : "terminal")
                         Text(group.title == nil ? item.column.statusLabel : "\(item.host?.name ?? "") · \(item.column.statusLabel)")
                     }
                     .accessibilityIdentifier("terminal.switcher.\(item.id)")

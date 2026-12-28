@@ -749,6 +749,12 @@ export class MobileServer {
   get httpsURL(): string | undefined {
     return this.server && this.boundPort ? `https://${this.options.publicHost ?? this.options.address}:${this.boundPort}` : undefined;
   }
+  get boundTailscaleAddress(): string | undefined {
+    return this.server && this.boundPort ? this.options.address : undefined;
+  }
+  get boundLanAddress(): string | undefined {
+    return this.lanServer && this.lanEndpoint ? this.options.lanAddress : undefined;
+  }
   get url(): string { return this.httpsURL ?? "https://moshi.local"; }
   directEndpoints(): MobileDirectEndpoint[] {
     if (!this.active) return [];

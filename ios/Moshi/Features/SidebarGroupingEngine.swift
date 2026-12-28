@@ -110,11 +110,12 @@ enum SidebarGroupingEngine {
 
     static func buildGroups(
         topology: WorkspaceTopology, macName: String, groupBy: SidebarGroupBy,
-        sortBy: SidebarSortBy, hideIdle: Bool, archivedIDs: Set<String> = []
+        sortBy: SidebarSortBy, hideIdle: Bool, archivedIDs: Set<String> = [],
+        titleOverrides: [String: String] = [:]
     ) -> [SidebarGroupModel] {
         let rows = topology.sessions.compactMap { resolved -> SidebarSessionRowItem? in
             guard !archivedIDs.contains(resolved.id), !hideIdle || isActive(resolved.column) else { return nil }
-            return row(for: resolved, macName: macName)
+            return row(for: resolved, macName: macName, titleOverrides: titleOverrides)
         }.sorted { left, right in
             if sortBy == .recent {
                 let leftRank = priority(left.column)
@@ -122,7 +123,7 @@ enum SidebarGroupingEngine {
                 if leftRank != rightRank { return leftRank < rightRank }
                 if left.lastActiveAt != right.lastActiveAt { return left.lastActiveAt > right.lastActiveAt }
             }
-            let order = left.worktreeLabel.localizedCaseInsensitiveCompare(right.worktreeLabel)
+            let order = left.title.localizedCaseInsensitiveCompare(right.title)
             return order == .orderedSame ? left.id < right.id : order == .orderedAscending
         }
 
@@ -165,15 +166,23 @@ enum SidebarGroupingEngine {
         return (pinned, recent)
     }
 
-    private static func row(for resolved: ResolvedSession, macName: String) -> SidebarSessionRowItem {
+    private static func row(
+        for resolved: ResolvedSession,
+        macName: String,
+        titleOverrides: [String: String]
+    ) -> SidebarSessionRowItem {
         let session = resolved.session
         let kind = hostKind(for: resolved.host, hostID: session.hostID, macName: macName)
         let worktreeName = resolved.worktree?.name ?? ""
         let projectName = resolved.project?.name ?? resolved.worktree?.projectName
             ?? (resolved.originalDirectory as NSString).lastPathComponent
+        let resolvedTitle = SessionTitleStore.resolveTitle(
+            session: session,
+            override: titleOverrides[session.id]
+        )
         return SidebarSessionRowItem(
-            id: session.id, title: session.name,
-            worktreeLabel: worktreeName.isEmpty ? session.name : worktreeName,
+            id: session.id, title: resolvedTitle,
+            worktreeLabel: worktreeName.isEmpty ? resolvedTitle : worktreeName,
             projectName: ["", "/", "~", ".", ".."].contains(projectName) ? "未分组" : projectName,
             hostID: session.hostID,
             hostLabel: hostShortLabel(for: resolved.host, hostID: session.hostID, kind: kind),
@@ -193,5 +202,305 @@ enum SidebarGroupingEngine {
         case .failed, .unavailable: 2
         case .paused, .done: 3
         }
+    }
+}
+
+/// Resolves and caches concise semantic session titles on iOS.
+///
+/// Priority:
+/// 1. `session.title` pushed directly from Mac's `SessionTitleService` in `mobileSnapshot` (0 extra RPCs).
+/// 2. `summaryTitle` from live `mobile:inbox` snapshot (0 extra RPCs).
+/// 3. Lazy background fetch via `mobile:activity-preview` (`useAiSummary: false`, returning native / locked AI / rule title)
+///    with fallback to `mobile:session-chat` (`nativeTitle` or cleaned opening user prompt) for Mac builds that do not yet
+///    attach `title` in `mobileSnapshot`.
+/// 4. Raw `session.name` fallback.
+@Observable @MainActor
+final class SessionTitleStore {
+    static let shared = SessionTitleStore()
+
+    private static let cacheKey = "elo.sessionTitleCache.v1"
+    private static let maxCachedEntries = 300
+    private static let retryCooldownSeconds: TimeInterval = 45
+    private static let maxConcurrentFetches = 4
+
+    private(set) var titlesBySessionID: [String: String] = [:] {
+        didSet {
+            if oldValue != titlesBySessionID {
+                revision &+= 1
+            }
+        }
+    }
+    private(set) var revision: UInt64 = 0
+
+    @ObservationIgnored private var activeConnectionGeneration: UUID?
+    @ObservationIgnored private var activeMacKey: String = ""
+    @ObservationIgnored private var inboxSessionIDs: Set<String> = []
+    @ObservationIgnored private var inFlight: Set<String> = []
+    @ObservationIgnored private var failedAt: [String: Date] = [:]
+    @ObservationIgnored private var defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    nonisolated static func resolveTitle(
+        session: TerminalSession,
+        override: String? = nil,
+        inboxTitle: String? = nil
+    ) -> String {
+        for candidate in [session.title, inboxTitle, override] {
+            if let cleaned = cleanTitle(candidate) {
+                return cleaned
+            }
+        }
+        return session.name
+    }
+
+    func resolvedTitle(for session: TerminalSession, inboxTitle: String? = nil) -> String {
+        Self.resolveTitle(session: session, override: titlesBySessionID[session.id], inboxTitle: inboxTitle)
+    }
+
+    func ingestInbox(_ snapshot: MobileInboxSnapshot?, store: WorkspaceStore? = nil) {
+        if let store { syncConnectionIfNeeded(store) }
+        guard let snapshot, !snapshot.isFallback else { return }
+        var changed = false
+        for item in snapshot.items {
+            guard let sessionID = item.sessionId, !sessionID.isEmpty,
+                  let title = Self.cleanTitle(item.summaryTitle) else { continue }
+            inboxSessionIDs.insert(sessionID)
+            failedAt.removeValue(forKey: sessionID)
+            if titlesBySessionID[sessionID] != title {
+                titlesBySessionID[sessionID] = title
+                changed = true
+            }
+        }
+        if changed { persistCache() }
+    }
+
+    func syncConnectionIfNeeded(_ store: WorkspaceStore) {
+        let macKey = store.macClient?.credentials.pairingCacheKey ?? ""
+        if activeConnectionGeneration != store.connectionGeneration || activeMacKey != macKey {
+            activeConnectionGeneration = store.connectionGeneration
+            activeMacKey = macKey
+            inboxSessionIDs.removeAll()
+            inFlight.removeAll()
+            failedAt.removeAll()
+            titlesBySessionID = macKey.isEmpty ? [:] : loadCache(for: macKey)
+        }
+    }
+
+    func prefetch(sessions: [ResolvedSession], store: WorkspaceStore, inboxSnapshot: MobileInboxSnapshot? = nil) async {
+        syncConnectionIfNeeded(store)
+        ingestInbox(inboxSnapshot ?? WorkInboxStore.shared.activeSnapshot(for: store))
+
+        guard store.isRemote,
+              let client = store.macClient else { return }
+        let canPreview = store.capabilities.contains("mobile:activity-preview")
+        let canChat = store.capabilities.contains("mobile:session-chat")
+        guard canPreview || canChat else { return }
+
+        let now = Date()
+        let generation = store.connectionGeneration
+        let candidates = sessions.filter { resolved in
+            let session = resolved.session
+            guard session.kind == .tmux, resolved.host?.online != false else { return false }
+            if Self.cleanTitle(session.title) != nil { return false }
+            if Self.cleanTitle(titlesBySessionID[session.id]) != nil { return false }
+            if inFlight.contains(session.id) { return false }
+            if let lastFail = failedAt[session.id], now.timeIntervalSince(lastFail) < Self.retryCooldownSeconds {
+                return false
+            }
+            return true
+        }
+        guard !candidates.isEmpty else { return }
+
+        var nextIndex = 0
+        let workerCount = min(Self.maxConcurrentFetches, candidates.count)
+        var workers: [Task<Void, Never>] = []
+        workers.reserveCapacity(workerCount)
+        for _ in 0..<workerCount {
+            let worker = Task { @MainActor in
+                while !Task.isCancelled, nextIndex < candidates.count,
+                      store.macClient === client, store.connectionGeneration == generation {
+                    let target = candidates[nextIndex]
+                    nextIndex += 1
+                    guard !self.inFlight.contains(target.id) else { continue }
+                    self.inFlight.insert(target.id)
+                    await self.fetchOne(
+                        resolved: target, store: store, client: client,
+                        generation: generation, canPreview: canPreview, canChat: canChat
+                    )
+                }
+            }
+            workers.append(worker)
+        }
+        let activeWorkers = workers
+        await withTaskCancellationHandler {
+            for worker in activeWorkers { await worker.value }
+        } onCancel: {
+            for worker in activeWorkers { worker.cancel() }
+        }
+    }
+
+    private func fetchOne(
+        resolved: ResolvedSession,
+        store: WorkspaceStore,
+        client: MacClient,
+        generation: UUID,
+        canPreview: Bool,
+        canChat: Bool
+    ) async {
+        let session = resolved.session
+        defer { inFlight.remove(session.id) }
+
+        var resolvedTitle: String?
+        if canPreview {
+            if let preview = try? await store.activityPreview(
+                hostID: session.hostID,
+                sessionID: session.id,
+                eventID: nil,
+                useAiSummary: false
+            ), preview.available {
+                resolvedTitle = Self.cleanTitle(preview.title)
+            }
+        }
+
+        if resolvedTitle == nil, canChat, !Task.isCancelled,
+           store.macClient === client, store.connectionGeneration == generation {
+            let cursor = #"{"tail":16384,"head":32768}"#
+            if let page = try? await store.command("mobile:session-chat", input: [
+                "hostId": .string(session.hostID),
+                "sessionId": .string(session.id),
+                "cursor": .string(cursor),
+            ]), page["available"].bool {
+                resolvedTitle = Self.cleanTitle(page["nativeTitle"].string)
+                    ?? Self.extractTitle(fromEvents: page["headEvents"].array)
+                    ?? Self.extractTitle(fromEvents: page["events"].array)
+            }
+        }
+
+        guard !Task.isCancelled, store.macClient === client, store.connectionGeneration == generation else { return }
+        // Never let a slower fallback fetch overwrite a fresher inbox summary title.
+        if inboxSessionIDs.contains(session.id) { return }
+        if let resolvedTitle {
+            failedAt.removeValue(forKey: session.id)
+            if titlesBySessionID[session.id] != resolvedTitle {
+                titlesBySessionID[session.id] = resolvedTitle
+                persistCache()
+            }
+        } else {
+            failedAt[session.id] = Date()
+        }
+    }
+
+    nonisolated static func cleanTitle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let collapsed = raw
+            .replacingOccurrences(of: #"[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"#, with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return nil }
+        let lower = collapsed.lowercased()
+        let placeholders = ["无标题", "新会话", "新对话", "新聊天", "untitled", "untitled chat", "untitled conversation", "untitled session", "new chat", "new conversation", "new session"]
+        if placeholders.contains(lower) { return nil }
+        return clip(collapsed, max: 48)
+    }
+
+    /// Mirrors desktop `extractActivityTitle` for Turn-1 or legacy sessions lacking a native/preview title.
+    nonisolated static func extractTitle(fromEvents events: [JSONValue]) -> String? {
+        var fallback: String?
+        for item in events {
+            guard item["kind"].string == "user", let raw = item["text"].string else { continue }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("<environment_context>") || trimmed.hasPrefix("<user_instructions>")
+                || trimmed.hasPrefix("<permissions instructions>") || trimmed.hasPrefix("# AGENTS.md instructions for ") {
+                continue
+            }
+            let withoutCode = raw.replacingOccurrences(of: #"```[\s\S]*?```"#, with: "\n", options: .regularExpression)
+            for rawLine in withoutCode.components(separatedBy: .newlines) {
+                let stripped = stripNoise(rawLine)
+                guard stripped.count >= 2 else { continue }
+                let cleaned = stripLeadingFiller(stripped)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "。！？.!?:： \t"))
+                guard !cleaned.isEmpty else { continue }
+                if isSimpleAckOrSlash(cleaned) {
+                    if fallback == nil { fallback = clip(cleaned, max: 36) }
+                    continue
+                }
+                let firstSentence = firstSentence(of: cleaned)
+                return clip(firstSentence, max: 36)
+            }
+        }
+        return fallback
+    }
+
+    nonisolated private static func stripNoise(_ raw: String) -> String {
+        var text = raw
+        text = text.replacingOccurrences(of: #"`([^`\n]+)`"#, with: "$1", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"!\[[^\]]*\]\([^)]*\)"#, with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"^[#>*\-\s]+"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"[*_~]+"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"['"]?(?:/[^\s'"]*moshi-hub-images[^\s'"]*|/[^\s'"]+\.(?:png|jpe?g|gif|webp))['"]?"#, with: " ", options: [.regularExpression, .caseInsensitive])
+        text = text.replacingOccurrences(of: #"(?:/[A-Za-z0-9._-]+){3,}(?:\.[A-Za-z0-9]+)?"#, with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"https?://\S+"#, with: " ", options: [.regularExpression, .caseInsensitive])
+        return text.split(whereSeparator: \.isWhitespace).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated private static func stripLeadingFiller(_ text: String) -> String {
+        var result = text
+        result = result.replacingOccurrences(
+            of: #"^(?:(?:请|麻烦|可以|能不能|帮我|帮忙|你可以看|你看下?|看下|看一下|首先|先|再|然后|现在|继续|请问)[，,：:\s]*)+"#,
+            with: "",
+            options: .regularExpression
+        )
+        result = result.replacingOccurrences(
+            of: #"^(?:(?:please|can you|could you|help me|let'?s)\s+)+"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated private static func isSimpleAckOrSlash(_ text: String) -> Bool {
+        if text.range(of: #"^(?:继续|好的?|行|嗯|收到|明白|可以|ok(?:ay)?|yes|sure|go ahead|continue|done|thanks?)[。！!.?？\s]*$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        return text.range(of: #"^/[a-z][a-z0-9_-]*(?:\s+\S{1,40})?$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    nonisolated private static func firstSentence(of text: String) -> String {
+        if let range = text.range(of: #"[。！？\n]|(?:\.\s)"#, options: .regularExpression) {
+            let head = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !head.isEmpty { return head }
+        }
+        return text
+    }
+
+    nonisolated private static func clip(_ text: String, max: Int) -> String {
+        guard text.count > max else { return text }
+        let prefix = String(text.prefix(max - 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(prefix)…"
+    }
+
+    private func loadCache(for macKey: String) -> [String: String] {
+        guard let stored = defaults.dictionary(forKey: Self.cacheKey) as? [String: [String: String]] else {
+            return [:]
+        }
+        return stored[macKey] ?? [:]
+    }
+
+    private func persistCache() {
+        guard !activeMacKey.isEmpty else { return }
+        var stored = defaults.dictionary(forKey: Self.cacheKey) as? [String: [String: String]] ?? [:]
+        if titlesBySessionID.count > Self.maxCachedEntries {
+            let trimmed = Dictionary(uniqueKeysWithValues: Array(titlesBySessionID.prefix(Self.maxCachedEntries)))
+            stored[activeMacKey] = trimmed
+        } else {
+            stored[activeMacKey] = titlesBySessionID
+        }
+        defaults.set(stored, forKey: Self.cacheKey)
     }
 }

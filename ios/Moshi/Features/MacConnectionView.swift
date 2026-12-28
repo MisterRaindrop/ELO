@@ -57,7 +57,8 @@ struct MacConnectionView: View {
     }
 
     private var preferredPath: ConnectionPath {
-        guard let raw = store.preferences.preferredConnectionPath else { return .auto }
+        let activeNode = discovery.activeNode(in: store)
+        let raw = discovery.effectiveConnectionPath(for: activeNode, in: store)
         return ConnectionPath(rawValue: raw) ?? .auto
     }
 
@@ -200,7 +201,7 @@ struct MacConnectionView: View {
                 Picker(lang.t("Preferred Route", zh: "首选路径偏好"), selection: Binding(
                     get: { preferredPath },
                     set: { next in
-                        store.preferences.preferredConnectionPath = next == .auto ? nil : next.rawValue
+                        discovery.setConnectionPath(next.rawValue, for: discovery.activeNode(in: store), in: store)
                     }
                 )) {
                     ForEach(ConnectionPath.allCases, id: \.self) { path in

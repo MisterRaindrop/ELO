@@ -714,14 +714,18 @@ describe("SessionHub flat projects", () => {
     expect(row("Task")).toHaveClass("flat-project-row--active");
   });
 
-  it("drags only terminal sessions to panes and releases the session at drag end", () => {
+  it("drags only terminal sessions to panes while letting chats drag onto the workspace board", () => {
     renderHub({ chats: projectChats() });
-    const transfer = { setData: vi.fn() };
+    const transfer = { setData: vi.fn(), effectAllowed: "" };
     const ended = vi.fn();
     const stop = onSessionDragEnd(ended);
     try {
-      expect(row(chat.title)).toHaveAttribute("draggable", "false");
+      expect(row(chat.title)).toHaveAttribute("draggable", "true");
       expect(row("1")).toHaveAttribute("draggable", "true");
+      fireEvent.dragStart(row(chat.title), { dataTransfer: transfer });
+      expect(transfer.setData).not.toHaveBeenCalledWith(SESSION_DRAG_TYPE, expect.anything());
+      fireEvent.dragEnd(row(chat.title));
+      transfer.setData.mockClear();
       fireEvent.dragStart(row("1"), { dataTransfer: transfer });
       expect(transfer.setData).toHaveBeenCalledWith(SESSION_DRAG_TYPE, manual.id);
       expect(ended).not.toHaveBeenCalled();
