@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { buildCore, createManifest, manifestName } from "./build-core.mjs";
+import { buildCommand, buildCore, computeCoreSourceHash, createManifest, manifestName } from "./build-core.mjs";
 
 const { test } = process.env.VITEST ? await import("vitest") : await import("node:test");
 const require = createRequire(import.meta.url);
@@ -89,3 +90,54 @@ test("rejects corrupt, swapped and incorrectly packaged binaries before replacin
   assert.deepEqual(createManifest(dir), original);
   assert.deepEqual(readdirSync(root), ["core"]);
 }));
+
+test("core invalidates the cache on workspace, packaging, toolchain and version changes", isolated((root) => {
+  mkdirSync(join(root, "scripts/uplink"), { recursive: true });
+  mkdirSync(join(root, "crates/shared"), { recursive: true });
+  const inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/uplink/build-core.mjs",
+    "scripts/uplink/build-uplink.mjs", "scripts/uplink/Dockerfile", "scripts/uplink/build-in-container.sh",
+    "crates/shared/Cargo.toml", "crates/shared/lib.rs", "crates/shared/schema.sql"];
+  for (const file of inputs) writeFileSync(join(root, file), "original");
+  const pkg = join(root, "package.json");
+  writeFileSync(pkg, '{"version":"1.0.0"}');
+  const original = computeCoreSourceHash(root);
+  writeFileSync(pkg, '{"version":"1.0.0","scripts":{}}');
+  assert.equal(computeCoreSourceHash(root), original);
+  for (const file of [...inputs, "package.json"]) {
+    writeFileSync(join(root, file), file === "package.json" ? '{"version":"1.0.1"}' : "changed");
+    assert.notEqual(computeCoreSourceHash(root), original, file);
+    if (file !== "package.json") writeFileSync(join(root, file), "original");
+  }
+}));
+
+for (const [name, command] of [
+  ["core", buildCommand], ["uplink", readFileSync(new URL("./build-in-container.sh", import.meta.url), "utf8")],
+]) {
+  test(`${name} starts both Cargo jobs in distinct targets and propagates either failure`, isolated((root) => {
+    const script = `
+uname() { echo x86_64; }
+cargo() {
+  case "$CARGO_TARGET_DIR" in
+    "$PWD/target-x64") other=arm64 ;;
+    "$PWD/target-arm64") other=x64 ;;
+    *) exit 42 ;;
+  esac
+  touch "$CARGO_TARGET_DIR/started"
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -f "$PWD/target-$other/started" ]; then break; fi
+    sleep 0.05
+  done
+  test -f "$PWD/target-$other/started" || exit 43
+  if [ "$CARGO_TARGET_DIR" = "$PWD/target-$FAIL" ]; then exit 7; fi
+  exit 0
+}
+${command.replaceAll("/tmp/target-", "$PWD/target-")}`;
+    for (const fail of ["none", "x64", "arm64"]) {
+      const cwd = join(root, fail);
+      for (const arch of ["x64", "arm64"]) mkdirSync(join(cwd, `target-${arch}`), { recursive: true });
+      const result = spawnSync("sh", ["-c", script, name, "x86_64-unknown-linux-musl", "x64", "aarch64-unknown-linux-musl", "arm64"],
+        { cwd, encoding: "utf8", timeout: 5000, env: { ...process.env, FAIL: fail } });
+      assert.equal(result.status, fail === "none" ? 0 : 7, result.stderr);
+    }
+  }));
+}

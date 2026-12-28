@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
+  chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import afterPack from "../after-pack.cjs";
 import afterSign from "../after-sign.cjs";
 import { buildLocalRustBinaries } from "../build-local-rust-binaries.mjs";
-import { buildUplink, checksums, manifestName } from "./build-uplink.mjs";
+import { buildUplink, checksums, computeUplinkSourceHash, manifestName } from "./build-uplink.mjs";
+import { buildCore, computeCoreSourceHash } from "./build-core.mjs";
 import { checkUplink } from "./check-uplink.mjs";
 
 // Vitest also discovers *.test.mjs in the full repository suite.
@@ -219,5 +222,84 @@ done
       assert.equal(files.includes(join(outDir, "elo-uplink")), included);
       assert.equal(readdirSync(join(targetDir, "x86_64-unknown-linux-gnu/release")).includes("elo-uplink"), included);
     }
+  }));
+}
+
+// Run the actual CLI in a tiny workspace. Only Docker is replaced, so a hit
+// must skip both image creation and container startup.
+for (const [name, build, hash] of [
+  ["uplink", buildUplink, computeUplinkSourceHash], ["core", buildCore, computeCoreSourceHash],
+]) {
+  test(`${name} validates the complete release before skipping Docker and honors --force`, isolated((root) => {
+    const context = join(root, "scripts/uplink");
+    const dir = join(root, "out", name);
+    const cache = join(root, "cache");
+    const cargo = join(root, "cargo");
+    const stamp = join(cache, `${name}-input-hash.txt`);
+    const log = join(root, "calls");
+    const inputs = join(root, "crates/shared/src");
+    mkdirSync(inputs, { recursive: true });
+    mkdirSync(context, { recursive: true });
+    symlinkSync(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(root, "node_modules"), "dir");
+    for (const file of ["Cargo.toml", "Cargo.lock", "package.json", "rust-toolchain.toml", "scripts/uplink/Dockerfile",
+      "scripts/uplink/build-in-container.sh", "scripts/uplink/build-core.mjs", "scripts/uplink/build-uplink.mjs"]) {
+      copyFileSync(new URL(`../../${file}`, import.meta.url), join(root, file));
+    }
+    const seed = join(root, "seed");
+    mkdirSync(seed);
+    const generate = (stage) => {
+      for (const [arch, machine] of [["x64", 62], ["arm64", 183]]) {
+        writeFileSync(join(stage, `elo-${name}-linux-${arch}.tar.gz`), archive(elf(machine), { path: `elo-${name}` }));
+      }
+    };
+    build(seed, generate);
+    writeFileSync(join(root, "docker"), `#!/bin/sh
+set -eu
+echo "$1" >> "$TEST_ROOT/calls"
+if [ "$1" = build ]; then
+  echo test-image
+  exit 0
+fi
+for arg do
+  case "$arg" in
+    *:/out) cp "$TEST_ROOT"/seed/*.tar.gz "\${arg%:/out}/" ;;
+    *:/tmp/*) echo "$arg" >> "$TEST_ROOT/mounts" ;;
+  esac
+done
+`, { mode: 0o755 });
+    const run = (...args) => execFileSync(process.execPath, [join(context, `build-${name}.mjs`), ...args], {
+      encoding: "utf8", cwd: root,
+      env: { ...process.env, TEST_ROOT: root, PATH: `${root}:${process.env.PATH}`,
+        ELO_BUILD_CACHE_DIR: cache, ELO_DOCKER_CARGO_CACHE_DIR: cargo },
+    });
+    const calls = () => readFileSync(log, "utf8").trim().split("\n").length;
+    run();
+    assert.equal(readFileSync(stamp, "utf8").trim(), hash(root));
+    assert.deepEqual(readFileSync(join(root, "mounts"), "utf8").trim().split("\n"), [
+      `${cargo}/cargo-home:/tmp/cargo`, `${cargo}/target-${name}-x64:/tmp/target-x64`,
+      `${cargo}/target-${name}-arm64:/tmp/target-arm64`,
+    ]);
+    assert.match(run(), /verified archives/u);
+    assert.equal(calls(), 2);
+    run("--force");
+    assert.equal(calls(), 4);
+    let injected = false;
+    build(dir, (stage) => {
+      injected = true;
+      generate(stage);
+    });
+    assert.ok(injected);
+    for (const file of [stamp, join(dir, "SHA256SUMS"), join(dir, `${name}-manifest.json`),
+      join(dir, `elo-${name}-linux-arm64.tar.gz`), join(inputs, "lib.rs"), join(inputs, "schema.sql")]) {
+      const before = calls();
+      writeFileSync(file, "changed");
+      run();
+      assert.equal(calls(), before + 2, file);
+    }
+    assert.equal(readdirSync(dir).length, 4);
+    writeFileSync(join(dir, "unexpected"), "extra");
+    const before = calls();
+    run();
+    assert.equal(calls(), before + 2);
   }));
 }

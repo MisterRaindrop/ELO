@@ -23,11 +23,12 @@ esac
 
 # Keep both layers independent of the checkout, Git timestamp and build clock.
 export SOURCE_DATE_EPOCH=0 LC_ALL=C
-for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-  case "$target" in
-    x86_64-*) arch=x64 ;;
-    aarch64-*) arch=arm64 ;;
-  esac
+build_one() (
+  target=$1
+  arch=$2
+  if [ -d "/tmp/target-$arch" ]; then
+    export CARGO_TARGET_DIR="/tmp/target-$arch"
+  fi
   cargo build --locked --release --package elo-uplink --bin elo-uplink --target "$target"
   dir="$CARGO_TARGET_DIR/$target/release"
   readelf -l -d "$dir/elo-uplink" > "$dir/elf-info"
@@ -38,4 +39,12 @@ for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
   tar --format=ustar --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
     --mode=0755 -cf "$dir/elo-uplink.tar" -C "$dir" elo-uplink
   gzip -n -9 -c "$dir/elo-uplink.tar" > "/out/elo-uplink-linux-$arch.tar.gz"
-done
+)
+build_one x86_64-unknown-linux-musl x64 &
+pid1=$!
+build_one aarch64-unknown-linux-musl arm64 &
+pid2=$!
+status=0
+wait "$pid1" || status=$?
+wait "$pid2" || status=$?
+exit "$status"

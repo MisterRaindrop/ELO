@@ -8,6 +8,8 @@
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
+    "incremental": true,
+    "tsBuildInfoFile": "./.vite-cache/tsbuildinfo/web.tsbuildinfo",
     "baseUrl": ".",
     "paths": {
       "@renderer/*": ["src/renderer/src/*"],

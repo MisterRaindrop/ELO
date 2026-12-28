@@ -1,11 +1,12 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { promisify } from "node:util";
+import { describe, expect, it, type TestContext } from "vitest";
 
 import type { HostRecord } from "../../shared/contracts";
 import type { SshAskpassService } from "../hosts/ssh-askpass";
@@ -37,23 +38,46 @@ const host: HostRecord = {
 const askpass = { environmentForHost: async () => ({}) } as unknown as SshAskpassService;
 const NODE_VERSION = "24.22.3";
 
-let scratch: string | undefined;
-afterEach(() => {
-  if (!scratch) return;
-  // Stop every fake daemon a test left running.
-  for (const pidFile of findFiles(scratch, (name) => /^moshi-v1-.*\.pid$/u.test(name))) {
-    const pid = Number(/"pid":(\d+)/u.exec(readFileSync(pidFile, "utf8"))?.[1]);
-    if (pid) {
+const execute = promisify(execFile);
+async function supportsProcessListing() {
+  if (process.platform !== "darwin") return true;
+  try {
+    await execute("ps", ["-ww", "-o", "args=", "-p", String(process.pid)]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+const canInspectProcesses = await supportsProcessListing();
+
+// Cache only archive bytes. Every upload still reads a private file in its host's scratch directory.
+const archives = new Map<string, Promise<Buffer>>();
+async function archive(key: string, source: string, destination: string) {
+  let bytes = archives.get(key);
+  if (!bytes) {
+    bytes = execute("tar", ["-czf", "-", "-C", source, "."], { encoding: "buffer" }).then(({ stdout }) => stdout);
+    archives.set(key, bytes);
+  }
+  writeFileSync(destination, await bytes);
+}
+
+function dispose(scratch: string) {
+  try {
+    // Only the stand-in writes these markers. Endpoint files can contain deliberately
+    // reused or invented PIDs, or disappear when an installation is pruned.
+    for (const name of readdirSync(scratch)) {
+      const pid = /^argv-(\d+)$/u.exec(name)?.[1];
+      if (!pid) continue;
       try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // Gone.
+        process.kill(Number(pid), "SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
       }
     }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
-  rmSync(scratch, { recursive: true, force: true });
-  scratch = undefined;
-});
+}
 
 function findFiles(dir: string, match: (name: string) => boolean): string[] {
   const found: string[] = [];
@@ -76,6 +100,9 @@ import { readFileSync, writeFileSync, rmSync } from 'node:fs'
 const arg = (name) => process.argv[process.argv.indexOf('--' + name) + 1]
 const runtimeDir = arg('runtime-dir'), version = arg('daemon-version')
 const name = 'moshi-v1-' + version
+const marker = process.env.MOSHI_TEST_SCRATCH + '/argv-' + process.pid
+writeFileSync(marker, process.argv.join(' '))
+process.on('exit', () => rmSync(marker, { force: true }))
 const pidPath = runtimeDir + '/' + name + '.pid'
 try {
   writeFileSync(pidPath, JSON.stringify({ pid: process.pid, startedAtMs: Date.now(), launchNonce: arg('launch-nonce') }), { flag: 'wx' })
@@ -113,17 +140,27 @@ type Fixture = {
  * A "remote host" on this machine: a stand-in ssh that runs the serialized remote command with
  * sh under a scratch HOME, and a PATH whose uname, getconf say Linux x86_64 with glibc.
  */
-function fixture(hostFacts: { os?: string; machine?: string; libc?: string } = {}, baseDir = tmpdir()): Fixture {
-  scratch = mkdtempSync(join(baseDir, "moshi-rd-"));
-  const dir = scratch;
+function fixture({ onTestFinished }: Pick<TestContext, "onTestFinished">, hostFacts: { os?: string; machine?: string; libc?: string } = {}, baseDir = tmpdir()): Fixture {
+  const dir = mkdtempSync(join(baseDir, "moshi-rd-"));
+  onTestFinished(() => dispose(dir));
   const home = join(dir, "home");
   const bin = join(dir, "bin");
   mkdirSync(home);
   mkdirSync(bin);
   writeFileSync(join(bin, "uname"), `#!/bin/sh\ncase "$1" in -s) echo ${hostFacts.os ?? "Linux"} ;; -m) echo ${hostFacts.machine ?? "x86_64"} ;; *) echo ${hostFacts.os ?? "Linux"} ;; esac\n`);
   writeFileSync(join(bin, "getconf"), `#!/bin/sh\necho '${hostFacts.libc ?? "glibc 2.39"}'\n`);
+  // A restricted macOS host may deny ps. In that case expose only the stand-in's
+  // actual argv, captured at launch. The scripts still check liveness, nonce and version.
+  if (!canInspectProcesses) {
+    writeFileSync(join(bin, "ps"), `#!/bin/sh
+for arg; do pid=$arg; done
+case "$pid" in ""|*[!0-9]*) exit 1 ;; esac
+kill -0 "$pid" 2>/dev/null || exit 1
+exec cat "$MOSHI_TEST_SCRATCH/argv-$pid"
+`, { mode: 0o755 });
+  }
   const ssh = join(bin, "ssh");
-  writeFileSync(ssh, `#!/bin/sh\nfor last; do :; done\nHOME='${home}'; PATH='${bin}':"$PATH"; export HOME PATH\nexec /bin/sh -c "$last"\n`);
+  writeFileSync(ssh, `#!/bin/sh\nfor last; do :; done\nHOME='${home}'; PATH='${bin}':/sbin:/usr/bin:/bin:/usr/sbin:"$PATH"; MOSHI_TEST_SCRATCH='${dir}'; LC_ALL=C; export HOME PATH MOSHI_TEST_SCRATCH LC_ALL\nexec /bin/sh -c "$last"\n`);
   for (const file of ["uname", "getconf", "ssh"]) chmodSync(join(bin, file), 0o755);
   const runner = new KeychainSshRunner(askpass, ssh);
   const uploads: string[] = [];
@@ -158,8 +195,10 @@ function fixture(hostFacts: { os?: string; machine?: string; libc?: string } = {
     mkdirSync(out, { recursive: true });
     const nodeFile = `node-v${NODE_VERSION}-linux-x64.tar.gz`;
     const daemonFile = `moshi-daemon-${version}-linux-x64.tar.gz`;
-    execFileSync("tar", ["-czf", join(out, nodeFile), "-C", join(stage, "node"), "."]);
-    execFileSync("tar", ["-czf", join(out, daemonFile), "-C", daemon, "."]);
+    await Promise.all([
+      archive(nodeFile, join(stage, "node"), join(out, nodeFile)),
+      archive(`${daemonFile}:${buildTag}`, daemon, join(out, daemonFile)),
+    ]);
     const describe = (file: string) => ({ file, sha256: sha256(join(out, file)), size: statSync(join(out, file)).size });
     const manifest = {
       schema: 1,
@@ -251,20 +290,20 @@ describe("parsers", () => {
 });
 
 // Each step runs real sh scripts through a stand-in ssh; a few take seconds on a busy machine.
-describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
-  it("only reports Antigravity from specific evidence, never a Gemini skills directory", () => {
-    const f = fixture();
-    const probe = () => execFileSync("/bin/sh", ["-c", PROBE_READONLY_SCRIPT, "probe", f.root], {
+describe.concurrent("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
+  it("only reports Antigravity from specific evidence, never a Gemini skills directory", async (context) => {
+    const f = fixture(context);
+    const probe = async () => (await execute("/bin/sh", ["-c", PROBE_READONLY_SCRIPT, "probe", f.root], {
       env: { HOME: f.home, PATH: join(f.scratch, "bin") + ":/usr/bin:/bin" }, encoding: "utf8",
-    });
+    })).stdout;
     mkdirSync(join(f.home, ".gemini/config/skills"), { recursive: true });
-    expect(probe()).not.toContain("MOSHI_RD agent agy");
+    expect(await probe()).not.toContain("MOSHI_RD agent agy");
     writeFileSync(join(f.home, ".gemini/config/mcp_config.json"), "{}");
-    expect(probe()).toContain("MOSHI_RD agent agy");
+    expect(await probe()).toContain("MOSHI_RD agent agy");
   });
 
-  it("preflights a missing root and a running installation without writing or changing permissions", async () => {
-    const f = fixture();
+  it("preflights a missing root and a running installation without writing or changing permissions", async (context) => {
+    const f = fixture(context);
     const installer = f.installer(await f.build("1.0.0"));
     mkdirSync(join(f.home, ".claude"));
     const codex = join(f.scratch, "bin", "codex");
@@ -291,8 +330,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     await installer.stop(host, "probe-profile");
   });
 
-  it("passes relay-only and no-restore at the end of the Node and Rust launch commands", async () => {
-    const f = fixture();
+  it("passes relay-only and no-restore at the end of the Node and Rust launch commands", async (context) => {
+    const f = fixture(context);
     const installer = f.installer(await f.build("1.0.0"));
     const { start } = await installer.ensure(host, "node-relay", "node", { relayOnly: true });
     expect(start.ready).toMatchObject({ launchFlags: ["--relay-only", "--no-restore"] });
@@ -314,8 +353,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     await installer.stop(host, "rust-relay", "rust-fake");
   });
 
-  it("probes the host and creates only the install root", async () => {
-    const f = fixture();
+  it("probes the host and creates only the install root", async (context) => {
+    const f = fixture(context);
     const installer = f.installer(await f.build("1.0.0"));
     const probe = await installer.probe(host);
     expect(probe).toMatchObject({
@@ -335,21 +374,21 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(readdirSync(join(f.root, "staging"))).toEqual([]);
   });
 
-  it("refuses hosts it cannot serve, with the reason", async () => {
-    const cases: [Parameters<typeof fixture>[0], string][] = [
+  it("refuses hosts it cannot serve, with the reason", async (context) => {
+    const cases: [Parameters<typeof fixture>[1], string][] = [
       [{ os: "Darwin" }, "unsupported-os"],
       [{ machine: "armv7l" }, "unsupported-arch"],
       [{ machine: "aarch64" }, "unsupported-arch"], // this build has only linux-x64
       [{ libc: "glibc 2.17" }, "glibc-too-old"],
     ];
-    for (const [facts, code] of cases) {
-      const f = fixture(facts);
+    const checks = await Promise.allSettled(cases.map(async ([facts, code]) => {
+      const f = fixture(context, facts);
       const installer = f.installer(await f.build("1.0.0"));
       await expect(installer.install(host)).rejects.toMatchObject({ code });
       expect(f.uploads).toEqual([]);
-      rmSync(f.scratch, { recursive: true, force: true });
-    }
-    const f = fixture();
+    }));
+    for (const check of checks) if (check.status === "rejected") throw check.reason;
+    const f = fixture(context);
     const installer = f.installer(await f.build("1.0.0"));
     const probe = await installer.probe(host);
     expect(installer.unsupportedReason({ ...probe, libc: { kind: "musl", version: "1.2", raw: "musl" } })?.code).toBe("unsupported-libc");
@@ -357,8 +396,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(installer.unsupportedReason({ ...probe, tools: ["tar", "gzip"] })?.code).toBe("missing-tool");
   });
 
-  it("never installs into the home directory or beside the hooks' files", async () => {
-    const f = fixture();
+  it("never installs into the home directory or beside the hooks' files", async (context) => {
+    const f = fixture(context);
     const artifacts = await f.build("1.0.0");
     for (const root of ["~/.moshi", "~/.moshi/hooks/x", "~/.moshi/state", "~"]) {
       await expect(f.installer(artifacts, { installRoot: root }).probe(host)).rejects.toMatchObject({ code: "bad-root" });
@@ -368,8 +407,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(existsSync(join(f.home, ".moshi"))).toBe(false);
   });
 
-  it("leaves an existing root's mode alone and refuses a root that is or leads through a link", async () => {
-    const f = fixture();
+  it("leaves an existing root's mode alone and refuses a root that is or leads through a link", async (context) => {
+    const f = fixture(context);
     const artifacts = await f.build("1.0.0");
     const shared = join(f.scratch, "shared");
     mkdirSync(shared, { mode: 0o755 });
@@ -386,8 +425,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(readdirSync(join(f.home, ".moshi", "state"))).toEqual([]);
   });
 
-  it("installs the runtime and the version once, then finds them installed", async () => {
-    const f = fixture();
+  it("installs the runtime and the version once, then finds them installed", async (context) => {
+    const f = fixture(context);
     const installer = f.installer(await f.build("1.0.0"));
     const first = await installer.install(host);
     expect(first).toMatchObject({
@@ -412,8 +451,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(f.uploads).toHaveLength(2);
   });
 
-  it("refuses an upload whose sha256 differs on the host and leaves nothing half-installed", async () => {
-    const f = fixture();
+  it("refuses an upload whose sha256 differs on the host and leaves nothing half-installed", async (context) => {
+    const f = fixture(context);
     const artifacts = await f.build("1.0.0");
     const corrupting: RemoteDaemonTransport = {
       run: f.transport.run,
@@ -429,8 +468,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(readdirSync(join(f.root, "staging"))).toEqual([]);
   });
 
-  it("waits for another client's lock, and takes over a stale one", async () => {
-    const f = fixture();
+  it("waits for another client's lock, and takes over a stale one", async (context) => {
+    const f = fixture(context);
     const artifacts = await f.build("1.0.0");
     mkdirSync(join(f.root, ".install-lock"), { recursive: true });
     writeFileSync(join(f.root, ".install-lock", "owner"), "other-client\n");
@@ -446,8 +485,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(existsSync(join(f.root, ".install-lock"))).toBe(false);
   });
 
-  it("keeps a lock its holder refreshes, and puts back a fresh lock it moved by mistake", async () => {
-    const f = fixture();
+  it("keeps a lock its holder refreshes, and puts back a fresh lock it moved by mistake", async (context) => {
+    const f = fixture(context);
     const artifacts = await f.build("1.0.0");
     const lock = join(f.root, ".install-lock");
     mkdirSync(lock, { recursive: true });
@@ -463,8 +502,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(readFileSync(join(lock, "owner"), "utf8")).toBe("slow-client\n");
   });
 
-  it("starts under the install lock, so a start waits while another client installs or prunes", async () => {
-    const f = fixture();
+  it("starts under the install lock, so a start waits while another client installs or prunes", async (context) => {
+    const f = fixture(context);
     const installer = f.installer(await f.build("1.0.0"), { lockTimeoutMs: 0 });
     const installation = await installer.install(host);
     mkdirSync(join(f.root, ".install-lock"));
@@ -474,25 +513,31 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(existsSync(join(f.root, "run", "moshi-hub"))).toBe(false);
   });
 
-  it("refuses to stop a process that is not the daemon its pid file names (a reused pid)", async () => {
-    const f = fixture();
+  it("refuses to stop a process that is not the daemon its pid file names (a reused pid)", async (context) => {
+    const f = fixture(context);
     const installer = f.installer(await f.build("1.0.0"));
     const run = join(f.root, "run", "moshi-hub");
     mkdirSync(run, { recursive: true });
     // A live process, but no daemon-entry.js with that launch nonce.
     const other = spawn("sleep", ["30"], { stdio: "ignore" });
     try {
+      if (!canInspectProcesses) writeFileSync(join(f.scratch, `argv-${other.pid}`), other.spawnargs.join(" "));
       writeFileSync(join(run, "moshi-v1-1.0.0.pid"), JSON.stringify({ pid: other.pid, startedAtMs: 1, launchNonce: "abc123" }));
       await expect(installer.stop(host, "moshi-hub")).rejects.toMatchObject({ code: "not-a-daemon" });
       expect((await installer.list(host)).daemons).toEqual([{ profile: "moshi-hub", endpointName: "moshi-v1-1.0.0", pid: other.pid, alive: false }]);
       expect(other.exitCode).toBeNull();
     } finally {
-      other.kill("SIGKILL");
+      if (other.exitCode === null && other.signalCode === null) {
+        const exited = once(other, "exit");
+        other.kill("SIGKILL");
+        await exited;
+      }
+      rmSync(join(f.scratch, `argv-${other.pid}`), { force: true });
     }
   });
 
-  it("starts the daemon detached, reports the running one on a second start, and stops it", async () => {
-    const f = fixture();
+  it("starts the daemon detached, reports the running one on a second start, and stops it", async (context) => {
+    const f = fixture(context);
     const installer = f.installer(await f.build("1.0.0"), { daemonEnv: { HOME: join(f.scratch, "daemon-home") } });
     const { installation, start } = await installer.ensure(host, "moshi-hub-dev");
     expect(start.status).toBe("started");
@@ -516,8 +561,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(await installer.stop(host, "moshi-hub-dev")).toMatchObject({ stopped: false });
   });
 
-  it("upgrades alongside: the new version starts beside the old one, which keeps running until pruned after it stops", async () => {
-    const f = fixture();
+  it("upgrades alongside: the new version starts beside the old one, which keeps running until pruned after it stops", async (context) => {
+    const f = fixture(context);
     const v1 = f.installer(await f.build("1.0.0"));
     const v2 = f.installer(await f.build("1.1.0"));
     const old = await v1.ensure(host, "moshi-hub");
@@ -547,12 +592,12 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(() => process.kill(fresh.start.ready.pid, 0)).not.toThrow();
   });
 
-  it.each([
+  it.for([
     ["an unstamped installed release", undefined, "b".repeat(64)],
     ["a stamped installed release", "a".repeat(64), "b".repeat(64)],
     ["different archives of the same stamped sources", "a".repeat(64), "a".repeat(64)],
-  ])("uploads and selects a same-version rebuild alongside %s", async (_label, oldHash, newHash) => {
-    const f = fixture();
+  ])("uploads and selects a same-version rebuild alongside %s", async ([_label, oldHash, newHash], context) => {
+    const f = fixture(context);
     const oldArtifacts = await f.build("0.9.0", oldHash, "old");
     const freshArtifacts = await f.build("0.9.0", newHash, "fresh");
     const old = f.installer(oldArtifacts);
@@ -574,8 +619,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     await fresh.stop(host, "moshi-hub");
   });
 
-  it("preserves a Rust install with unknown process evidence during a Node rollback", async () => {
-    const f = fixture();
+  it("preserves a Rust install with unknown process evidence during a Node rollback", async (context) => {
+    const f = fixture(context);
     const installer = f.installer(await f.build("1.0.0"));
     await installer.install(host);
     const profile = "moshi-hub";
@@ -598,8 +643,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(await installer.prune(host)).toMatchObject({ removedVersions: [rustId] });
   });
 
-  it("prepares a version without starting it, so a running daemon of another version can be kept", async () => {
-    const f = fixture();
+  it("prepares a version without starting it, so a running daemon of another version can be kept", async (context) => {
+    const f = fixture(context);
     const v1 = f.installer(await f.build("1.0.0"), { daemonEnv: { HOME: join(f.scratch, "daemon-home") } });
     const { start } = await v1.ensure(host, "moshi-hub");
     const progress: string[] = [];
@@ -616,8 +661,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     await v1.stop(host, "moshi-hub");
   });
 
-  it("lists a profile's running daemons with their ready lines and reads a running one's token", async () => {
-    const f = fixture();
+  it("lists a profile's running daemons with their ready lines and reads a running one's token", async (context) => {
+    const f = fixture(context);
     const progress: string[] = [];
     const v1 = f.installer(await f.build("1.0.0"), { onProgress: (event) => progress.push(event.phase) });
     const { start } = await v1.ensure(host, "moshi-hub");
@@ -633,8 +678,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     await expect(v1.readToken(host, "moshi-hub", "../x")).rejects.toMatchObject({ code: "bad-profile" });
   });
 
-  it("clears what dead daemons left, and leaves running and starting ones and the history alone", async () => {
-    const f = fixture();
+  it("clears what dead daemons left, and leaves running and starting ones and the history alone", async (context) => {
+    const f = fixture(context);
     const v1 = f.installer(await f.build("1.0.0"));
     const { start } = await v1.ensure(host, "moshi-hub");
     const run = start.runtimeDir;
@@ -653,8 +698,8 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(await v1.cleanup(host, "moshi-hub")).toEqual([]);
   });
 
-  it("removes dead MCP descriptors and their stale sockets while preserving live and out-of-scope sockets", async () => {
-    const f = fixture({}, "/tmp");
+  it("removes dead MCP descriptors and their stale sockets while preserving live and out-of-scope sockets", async (context) => {
+    const f = fixture(context, {}, "/tmp");
     const installer = f.installer(await f.build("1.0.0"));
     const profile = "test-profile-" + "x".repeat(55);
     const run = join(f.root, "run", profile);
@@ -667,10 +712,14 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     const outside = join(f.scratch, "mcp-proxy-outside.sock");
     ensureDaemonSocketDir(dead);
     const listener = createServer();
+    const reusedListener = createServer();
+    context.onTestFinished(async () => {
+      await Promise.all([listener, reusedListener].map((server) => new Promise<void>((done) => server.close(() => done()))));
+      rmSync(dead, { force: true });
+    });
     const ready = once(listener, "listening");
     listener.listen(live);
     await ready;
-    const reusedListener = createServer();
     const reusedReady = once(reusedListener, "listening");
     reusedListener.listen(reused);
     await reusedReady;
@@ -697,14 +746,16 @@ describe("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
       expect(existsSync(dead)).toBe(false);
       for (const path of [outside, live, reused]) expect(existsSync(path)).toBe(true);
     } finally {
-      child.kill("SIGKILL");
-      await Promise.all([listener, reusedListener].map((server) => new Promise<void>((done) => server.close(() => done()))));
-      rmSync(dead, { force: true });
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, "exit");
+        child.kill("SIGKILL");
+        await exited;
+      }
     }
   });
 
-  it("reports a daemon that fails to start with the tail of its output", async () => {
-    const f = fixture();
+  it("reports a daemon that fails to start with the tail of its output", async (context) => {
+    const f = fixture(context);
     const artifacts = await f.build("1.0.0");
     const installer = f.installer(artifacts);
     const installation = await installer.install(host);

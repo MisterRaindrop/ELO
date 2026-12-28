@@ -1,0 +1,12 @@
+name: "ELO CodeQL Config"
+paths-ignore:
+  - "**/*.test.ts"
+  - "**/*.test.tsx"
+  - "**/*.test.js"
+  - "**/*.test.mjs"
+  - "**/*.spec.ts"
+  - "**/*.spec.tsx"
+  - "tests/**"
+  - "docs/**"
+  - "ios/**"
+  - "crates/**"

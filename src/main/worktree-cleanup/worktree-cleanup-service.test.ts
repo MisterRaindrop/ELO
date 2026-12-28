@@ -1,19 +1,14 @@
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, vi } from "vitest";
 import type { AppSnapshot, HostRecord, HostRuntimeState, SessionRecord } from "../../shared/contracts";
 import type { StructuredChatSummary } from "../../shared/structured-chat";
 import { isWorktreeCleanupBulkSelectable, type WorktreeCleanupCandidate, type WorktreeCleanupHostScan } from "../../shared/worktree-cleanup";
 import { RemoteCommandError, type RemoteCommandOptions, type RemoteCommandRunner } from "../remote";
-import { cleanupFixture, standardRepository, type CleanupFixture } from "./worktree-cleanup-fixture";
+import { cleanupTest as it, runPython, type CleanupFixture } from "./worktree-cleanup-fixture";
 import { worktreeCleanupScript } from "./worktree-cleanup-script";
 import { WorktreeCleanupService, type WorktreeCleanupServiceOptions } from "./worktree-cleanup-service";
 import { WorktreeCleanupStore } from "./worktree-cleanup-store";
-
-let fixture: CleanupFixture;
-beforeEach(() => { fixture = cleanupFixture(); });
-afterEach(() => fixture.dispose());
 
 const host = (extra: Partial<HostRecord> = {}): HostRecord => ({
   id: "h1", displayName: "Dev box", address: "10.0.0.5", sshPort: 22, username: "dev", authKind: "ssh-agent",
@@ -25,18 +20,18 @@ const session = (id: string, extra: Partial<SessionRecord> = {}): SessionRecord 
 });
 
 /** The real script on "the host": python3 in the fixture's home, with an optional fake tmux first on PATH. */
-function pythonRunner(tmuxBin?: string): RemoteCommandRunner & { requests: Array<Record<string, unknown>> } {
+function pythonRunner(fixture: CleanupFixture, tmuxBin?: string): RemoteCommandRunner & { requests: Array<Record<string, unknown>> } {
   const requests: Array<Record<string, unknown>> = [];
   return {
     requests,
     run: vi.fn(async (_host: HostRecord, argv: readonly string[], options: RemoteCommandOptions = {}) => {
       expect(argv).toEqual(["python3", "-I", "-B", "-c", worktreeCleanupScript]);
       requests.push(JSON.parse(options.stdin ?? "{}"));
-      const result = spawnSync("python3", argv.slice(1), {
-        input: options.stdin, encoding: "utf8", cwd: fixture.home, maxBuffer: 32 * 1024 * 1024,
-        env: { ...fixture.env, PATH: tmuxBin ? `${tmuxBin}:${fixture.env.PATH}` : fixture.env.PATH },
+      const result = await runPython(argv.slice(1), options.stdin, fixture.home, {
+        ...fixture.env, PATH: tmuxBin ? `${tmuxBin}:${fixture.env.PATH}` : fixture.env.PATH,
+      }).catch((error: NodeJS.ErrnoException) => {
+        throw new RemoteCommandError("The remote SSH command failed", typeof error.code === "number" ? error.code : undefined);
       });
-      if (result.status !== 0) throw new RemoteCommandError("The remote SSH command failed", result.status ?? undefined);
       return { stdout: result.stdout, stderr: result.stderr, exitCode: 0 };
     }),
   };
@@ -50,11 +45,11 @@ interface Harness {
   runner: ReturnType<typeof pythonRunner>;
 }
 
-function harness(options: { runner?: ReturnType<typeof pythonRunner>; state?: HostRuntimeState; sessions?: SessionRecord[] } & Partial<WorktreeCleanupServiceOptions> = {}): Harness {
+function harness(fixture: CleanupFixture, options: { runner?: ReturnType<typeof pythonRunner>; state?: HostRuntimeState; sessions?: SessionRecord[] } & Partial<WorktreeCleanupServiceOptions> = {}): Harness {
   const record = host();
   const snapshot: AppSnapshot = { tasks: [], stages: [], language: "zh-CN", hosts: [{ host: record, runtimeState: options.state ?? "online", sessions: options.sessions ?? [] }] };
   const chats: StructuredChatSummary[] = [];
-  const runner = options.runner ?? pythonRunner();
+  const runner = options.runner ?? pythonRunner(fixture);
   const value: Harness = {
     snapshot, record, chats, runner,
     service: new WorktreeCleanupService({
@@ -79,10 +74,9 @@ const row = (scan: WorktreeCleanupHostScan, name: string): WorktreeCleanupCandid
 
 const actions = () => ({ endSession: vi.fn(async () => undefined), closeChat: vi.fn(async () => undefined) });
 
-describe("WorktreeCleanupService scan", () => {
-  it("turns each piece of evidence into the flag Orca would show, and offers only verified rows to 全选", async () => {
-    const { repo } = standardRepository(fixture);
-    const { service } = harness();
+describe.concurrent("WorktreeCleanupService scan", () => {
+  it("turns each piece of evidence into the flag Orca would show, and offers only verified rows to 全选", async ({ fixture, repository: { repo } }) => {
+    const { service } = harness(fixture);
     const scan = await service.scan({ hostId: "h1", directories: [repo] });
     expect(scan.state).toBe("ok");
     expect(scan.candidates.map((candidate) => candidate.path)).not.toContain(repo);
@@ -102,9 +96,8 @@ describe("WorktreeCleanupService scan", () => {
     }
   });
 
-  it("finds the repositories through the sidebar's directories and the sessions' and chats' directories", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const h = harness({ sidebarDirectories: async () => [{ hostId: "other", path: "/elsewhere" }] });
+  it("finds the repositories through the sidebar's directories and the sessions' and chats' directories", async ({ fixture, repository: { repo, wt } }) => {
+    const h = harness(fixture, { sidebarDirectories: async () => [{ hostId: "other", path: "/elsewhere" }] });
     expect((await h.service.scan({ hostId: "h1" })).candidates).toEqual([]);
     h.snapshot.hosts[0]!.sessions = [session("s1", { cwd: join(wt("wt-merged"), "deep") })];
     expect((await h.service.scan({ hostId: "h1" })).candidates.length).toBeGreaterThan(5);
@@ -113,15 +106,14 @@ describe("WorktreeCleanupService scan", () => {
     expect((await h.service.scan({ hostId: "h1" })).candidates.length).toBeGreaterThan(5);
   });
 
-  it("names the Moshi sessions and chats working in each worktree, and tmux sessions Moshi does not manage", async () => {
-    const { repo, wt } = standardRepository(fixture);
+  it("names the Moshi sessions and chats working in each worktree, and tmux sessions Moshi does not manage", async ({ fixture, repository: { repo, wt } }) => {
     const bin = fixture.fakeTmux([
       { session: "work", pane: "%1", path: wt("wt-merged") },
       { session: "theirs", pane: "%2", path: wt("wt-merged") },
       { session: "pinned", pane: "%3", path: wt("wt-unpushed") },
     ]);
-    const h = harness({
-      runner: pythonRunner(bin),
+    const h = harness(fixture, {
+      runner: pythonRunner(fixture, bin),
       sessions: [
         session("work", { cwd: wt("wt-merged"), agentType: "claude", hookState: { paneId: "%1", state: "working", seq: 1 } }),
         session("pane-target", { tmuxPane: "%3", remoteSessionId: "pinned", displayName: "Pinned" }),
@@ -155,14 +147,13 @@ describe("WorktreeCleanupService scan", () => {
     expect(h.runner.requests[0]).toMatchObject({ op: "scan", tmux: true });
   });
 
-  it("locks Bot worktrees a conversation still uses on this Mac, and all of them when the Bot's list cannot be read", async () => {
-    const { repo } = standardRepository(fixture);
+  it("locks Bot worktrees a conversation still uses on this Mac, and all of them when the Bot's list cannot be read", async ({ fixture, repository: { repo } }) => {
     const botRoot = join(fixture.root, "bot-worktrees");
     mkdirSync(botRoot);
-    fixture.git(repo, "worktree", "add", "-q", "-b", "moshi/used", join(botRoot, "repo-used"));
-    fixture.git(repo, "worktree", "add", "-q", "-b", "moshi/free", join(botRoot, "repo-free"));
+    await fixture.git(repo, "worktree", "add", "-q", "-b", "moshi/used", join(botRoot, "repo-used"));
+    await fixture.git(repo, "worktree", "add", "-q", "-b", "moshi/free", join(botRoot, "repo-free"));
     let unreferenced: () => Promise<readonly string[]> = async () => [join(botRoot, "repo-free")];
-    const h = harness({ isLocal: () => true, botWorktrees: { root: botRoot, unreferenced: () => unreferenced() } });
+    const h = harness(fixture, { isLocal: () => true, botWorktrees: { root: botRoot, unreferenced: () => unreferenced() } });
     let scan = await h.service.scan({ hostId: "h1", directories: [repo] });
     expect(row(scan, "repo-used").flags).toEqual(["bot-in-use"]);
     expect(row(scan, "repo-free").flags).toEqual([]);
@@ -172,14 +163,13 @@ describe("WorktreeCleanupService scan", () => {
     expect(row(scan, "wt-merged").flags).toEqual([]);
   });
 
-  it("locks Bot-referenced worktrees outside botRoot (including subdirectory references) in both scan and remove preflight", async () => {
-    const { repo, wt } = standardRepository(fixture);
+  it("locks Bot-referenced worktrees outside botRoot (including subdirectory references) in both scan and remove preflight", async ({ fixture, repository: { repo, wt } }) => {
     const botRoot = join(fixture.root, "bot-worktrees");
     mkdirSync(botRoot);
     const sub = join(wt("wt-merged"), "packages", "app");
     mkdirSync(sub, { recursive: true });
     let referenced: () => Promise<readonly string[]> = async () => [];
-    const h = harness({
+    const h = harness(fixture, {
       isLocal: () => true,
       botWorktrees: {
         root: botRoot,
@@ -203,12 +193,11 @@ describe("WorktreeCleanupService scan", () => {
     expect(row(scan, "wt-merged").flags).toEqual(["bot-in-use"]);
   });
 
-  it("aborts removal when a Bot conversation binds the worktree while sessions are being ended", async () => {
-    const { repo, wt } = standardRepository(fixture);
+  it("aborts removal when a Bot conversation binds the worktree while sessions are being ended", async ({ fixture, repository: { repo, wt } }) => {
     const botRoot = join(fixture.root, "bot-worktrees");
     mkdirSync(botRoot);
     let referenced: () => Promise<readonly string[]> = async () => [];
-    const h = harness({
+    const h = harness(fixture, {
       isLocal: () => true,
       sessions: [session("s1", { cwd: wt("wt-merged"), provider: "moshi" })],
       botWorktrees: {
@@ -224,7 +213,7 @@ describe("WorktreeCleanupService scan", () => {
 
     // Preflight succeeds; while endSession (or post-end orphan scan) runs, a Bot binds wt-merged. Post-end re-check must abort removal.
     let unreferencedCalls = 0;
-    const h2 = harness({
+    const h2 = harness(fixture, {
       isLocal: () => true,
       sessions: [session("s1", { cwd: wt("wt-merged"), provider: "moshi" })],
       botWorktrees: {
@@ -252,9 +241,8 @@ describe("WorktreeCleanupService scan", () => {
     expect(existsSync(wt("wt-merged"))).toBe(true);
   });
 
-  it("keeps an ignored row out of 全选 until the worktree changes, and brings it back on 取消忽略", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const { service } = harness();
+  it("keeps an ignored row out of 全选 until the worktree changes, and brings it back on 取消忽略", async ({ fixture, repository: { repo, wt } }) => {
+    const { service } = harness(fixture);
     let scan = await service.scan({ hostId: "h1", directories: [repo] });
     const ignored = await service.ignore({ id: row(scan, "wt-merged").id });
     expect(ignored.flags).toEqual(["dismissed"]);
@@ -268,15 +256,14 @@ describe("WorktreeCleanupService scan", () => {
     // A new commit is a new state: the old ignore no longer matches.
     await service.ignore({ id: row(scan, "wt-merged").id });
     fixture.write(join(wt("wt-merged"), "n.txt"), "n\n");
-    fixture.git(wt("wt-merged"), "add", "n.txt");
-    fixture.git(wt("wt-merged"), "commit", "-qm", "n");
+    await fixture.git(wt("wt-merged"), "add", "n.txt");
+    await fixture.git(wt("wt-merged"), "commit", "-qm", "n");
     scan = await service.scan({ hostId: "h1", directories: [repo] });
     expect(row(scan, "wt-merged").flags).not.toContain("dismissed");
   });
 
-  it("does not try a host that is not connected, and shows what an earlier scan found there as locked", async () => {
-    const { repo } = standardRepository(fixture);
-    const h = harness();
+  it("does not try a host that is not connected, and shows what an earlier scan found there as locked", async ({ fixture, repository: { repo } }) => {
+    const h = harness(fixture);
     const first = await h.service.scan({ hostId: "h1", directories: [repo] });
     h.snapshot.hosts[0]!.runtimeState = "disconnected";
     const calls = vi.mocked(h.runner.run).mock.calls.length;
@@ -287,7 +274,7 @@ describe("WorktreeCleanupService scan", () => {
     expect(offline.candidates.every((candidate) => candidate.flags.includes("host-offline"))).toBe(true);
   });
 
-  it("locks a row whose files a confirmation cannot cover, and names the regenerable directories that go with it", async () => {
+  it("locks a row whose files a confirmation cannot cover, and names the regenerable directories that go with it", async ({ fixture }) => {
     const answer = {
       v: 1, ok: true, truncated: false, tmux: [], probes: {},
       repos: [{ common: "/srv/app/.git", main: "/srv/app" }],
@@ -299,7 +286,7 @@ describe("WorktreeCleanupService scan", () => {
       }],
     };
     const stub = { requests: [], run: vi.fn(async () => ({ stdout: `banner\n${JSON.stringify(answer)}\n`, stderr: "", exitCode: 0 })) };
-    const { service } = harness({ runner: stub as never });
+    const { service } = harness(fixture, { runner: stub as never });
     const big = (await service.scan({ hostId: "h1", directories: ["/srv/app"] })).candidates[0]!;
     expect(big.flags).toEqual(["dirty-files", "too-many-files"]);
     expect(big.git.regenerable).toEqual({ count: 2, samples: ["node_modules/", ".venv/"] });
@@ -307,17 +294,16 @@ describe("WorktreeCleanupService scan", () => {
     expect(stub.run).toHaveBeenCalledTimes(1);
   });
 
-  it("says in plain Chinese why a host could not be scanned", async () => {
+  it("says in plain Chinese why a host could not be scanned", async ({ fixture }) => {
     const failing = { requests: [], run: vi.fn(async () => { throw new RemoteCommandError("sh: python3: command not found", 127); }) };
-    const { service } = harness({ runner: failing as never });
+    const { service } = harness(fixture, { runner: failing as never });
     expect(await service.scan({ hostId: "h1", directories: ["/srv/app"] })).toMatchObject({ state: "error", error: "主机上没有 python3，无法检查 worktree", candidates: [] });
     await expect(service.scan({ hostId: "nope" })).rejects.toThrow("这台主机已从 Moshi 中删除");
   });
 
-  it("reuses a fresh cached scan when maxAgeMs is supplied, and rescans once expired or forced", async () => {
-    const { repo } = standardRepository(fixture);
+  it("reuses a fresh cached scan when maxAgeMs is supplied, and rescans once expired or forced", async ({ fixture, repository: { repo } }) => {
     let clock = 1_000_000;
-    const h = harness({ now: () => clock });
+    const h = harness(fixture, { now: () => clock });
     const first = await h.service.scan({ hostId: "h1", directories: [repo], maxAgeMs: 300_000 });
     expect(vi.mocked(h.runner.run)).toHaveBeenCalledTimes(1);
     clock += 60_000;
@@ -338,10 +324,9 @@ describe("WorktreeCleanupService scan", () => {
   });
 });
 
-describe("WorktreeCleanupService remove", () => {
-  it("removes a confirmed row, deletes its merged branch, and forgets the row", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const { service, runner } = harness();
+describe.concurrent("WorktreeCleanupService remove", () => {
+  it("removes a confirmed row, deletes its merged branch, and forgets the row", async ({ fixture, repository: { repo, wt } }) => {
+    const { service, runner } = harness(fixture);
     const scan = await service.scan({ hostId: "h1", directories: [repo] });
     const merged = row(scan, "wt-merged");
     const result = await service.remove({ id: merged.id, token: merged.token, acknowledged: false, endSessions: false, deleteBranch: true }, actions());
@@ -352,9 +337,8 @@ describe("WorktreeCleanupService remove", () => {
     expect(await service.remove({ id: merged.id, token: merged.token, acknowledged: true, endSessions: true, deleteBranch: true }, actions())).toMatchObject({ ok: false, stale: true });
   });
 
-  it("refuses a row from an older scan, one with review facts the user did not confirm, and a locked one", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const { service } = harness();
+  it("refuses a row from an older scan, one with review facts the user did not confirm, and a locked one", async ({ fixture, repository: { repo, wt } }) => {
+    const { service } = harness(fixture);
     const first = await service.scan({ hostId: "h1", directories: [repo] });
     const second = await service.scan({ hostId: "h1", directories: [repo] });
     const old = row(first, "wt-merged");
@@ -369,9 +353,8 @@ describe("WorktreeCleanupService remove", () => {
     expect(existsSync(wt("wt-dirty"))).toBe(false);
   });
 
-  it("ends the Moshi sessions and chats in a worktree only with consent, then removes it", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const h = harness({ sessions: [
+  it("ends the Moshi sessions and chats in a worktree only with consent, then removes it", async ({ fixture, repository: { repo, wt } }) => {
+    const h = harness(fixture, { sessions: [
       session("work", { cwd: wt("wt-merged") }),
       session("pkg", { provider: "moshi", cwd: join(wt("wt-merged"), "src", "pkg") }),
       session("shell", { provider: "shell" }),
@@ -394,9 +377,8 @@ describe("WorktreeCleanupService remove", () => {
     expect(existsSync(wt("wt-merged"))).toBe(false);
   });
 
-  it("refuses a new daemon session under another record for the same SSH destination", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const h = harness();
+  it("refuses a new daemon session under another record for the same SSH destination", async ({ fixture, repository: { repo, wt } }) => {
+    const h = harness(fixture);
     const candidate = row(await h.service.scan({ hostId: "h1", directories: [repo] }), "wt-merged");
     h.snapshot.hosts.push({
       host: { ...h.record, id: "alias" }, runtimeState: "online",
@@ -408,10 +390,9 @@ describe("WorktreeCleanupService remove", () => {
     expect(existsSync(wt("wt-merged"))).toBe(true);
   });
 
-  it("refuses removal when structured sessions cannot be rechecked", async () => {
-    const { repo, wt } = standardRepository(fixture);
+  it("refuses removal when structured sessions cannot be rechecked", async ({ fixture, repository: { repo, wt } }) => {
     const chats = vi.fn().mockResolvedValueOnce([]).mockRejectedValue(new Error("chat storage unavailable"));
-    const { service, runner } = harness({ chats });
+    const { service, runner } = harness(fixture, { chats });
     const candidate = row(await service.scan({ hostId: "h1", directories: [repo] }), "wt-merged");
     await expect(service.remove({ id: candidate.id, token: candidate.token, acknowledged: true, endSessions: false }, actions()))
       .resolves.toMatchObject({ ok: false, error: expect.stringContaining("无法确认结构化会话") });
@@ -419,9 +400,8 @@ describe("WorktreeCleanupService remove", () => {
     expect(existsSync(wt("wt-merged"))).toBe(true);
   });
 
-  it("stops before ending anything when a session started in the worktree after the user confirmed", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const h = harness({ sessions: [session("work", { cwd: wt("wt-merged") })] });
+  it("stops before ending anything when a session started in the worktree after the user confirmed", async ({ fixture, repository: { repo, wt } }) => {
+    const h = harness(fixture, { sessions: [session("work", { cwd: wt("wt-merged") })] });
     const merged = row(await h.service.scan({ hostId: "h1", directories: [repo] }), "wt-merged");
     h.snapshot.hosts[0]!.sessions.push(session("late", { provider: "moshi", cwd: join(wt("wt-merged"), "src") }));
     const act = actions();
@@ -430,10 +410,9 @@ describe("WorktreeCleanupService remove", () => {
     expect(existsSync(wt("wt-merged"))).toBe(true);
   });
 
-  it("stops when a file appeared or a tmux session moved in after the user confirmed", async () => {
-    const { repo, wt } = standardRepository(fixture);
+  it("stops when a file appeared or a tmux session moved in after the user confirmed", async ({ fixture, repository: { repo, wt } }) => {
     const bin = fixture.fakeTmux([{ session: "theirs", pane: "%2", path: wt("wt-unpushed") }]);
-    const h = harness({ runner: pythonRunner(bin) });
+    const h = harness(fixture, { runner: pythonRunner(fixture, bin) });
     const scan = await h.service.scan({ hostId: "h1", directories: [repo] });
     const merged = row(scan, "wt-merged");
     fixture.write(join(wt("wt-merged"), "late.txt"), "late\n");
@@ -448,12 +427,11 @@ describe("WorktreeCleanupService remove", () => {
     expect(await h.service.remove({ id: unpushed.id, token: unpushed.token, acknowledged: true, endSessions: true, deleteBranch: true }, actions())).toMatchObject({ ok: false, stale: true });
     fixture.fakeTmux([{ session: "theirs", pane: "%2", path: wt("wt-unpushed") }]);
     expect(await h.service.remove({ id: unpushed.id, token: unpushed.token, acknowledged: true, endSessions: true, deleteBranch: true }, actions())).toMatchObject({ ok: true, branch: { name: "unpushed", outcome: "kept", reason: "unmerged" } });
-    expect(fixture.git(repo, "branch", "--list", "unpushed")).toContain("unpushed");
+    expect(await fixture.git(repo, "branch", "--list", "unpushed")).toContain("unpushed");
   });
 
-  it("refuses when the host record now points at another machine, and when ending a session fails", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const h = harness({ sessions: [session("work", { cwd: wt("wt-merged") })] });
+  it("refuses when the host record now points at another machine, and when ending a session fails", async ({ fixture, repository: { repo, wt } }) => {
+    const h = harness(fixture, { sessions: [session("work", { cwd: wt("wt-merged") })] });
     const merged = row(await h.service.scan({ hostId: "h1", directories: [repo] }), "wt-merged");
     h.record = { ...h.record, address: "10.0.0.99" };
     expect(await h.service.remove({ id: merged.id, token: merged.token, acknowledged: true, endSessions: true, deleteBranch: true }, actions())).toMatchObject({ ok: false, stale: true, error: "主机设置已改动，请重新扫描" });
@@ -466,9 +444,8 @@ describe("WorktreeCleanupService remove", () => {
     expect(await h.service.remove({ id: merged.id, token: merged.token, acknowledged: true, endSessions: true, deleteBranch: true }, actions())).toMatchObject({ ok: false, error: "主机未连接，没有删除" });
   });
 
-  it("accepts only the latest scan's rows: a host gone offline or a failed refresh retires the old ones", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const h = harness();
+  it("accepts only the latest scan's rows: a host gone offline or a failed refresh retires the old ones", async ({ fixture, repository: { repo, wt } }) => {
+    const h = harness(fixture);
     const merged = row(await h.service.scan({ hostId: "h1", directories: [repo] }), "wt-merged");
     h.snapshot.hosts[0]!.runtimeState = "offline";
     await h.service.scan({ hostId: "h1", directories: [repo] });
@@ -481,12 +458,11 @@ describe("WorktreeCleanupService remove", () => {
     expect(existsSync(wt("wt-merged"))).toBe(true);
   });
 
-  it("locks every row while a running tmux server on the host cannot be read", async () => {
-    const { repo, wt } = standardRepository(fixture);
+  it("locks every row while a running tmux server on the host cannot be read", async ({ fixture, repository: { repo, wt } }) => {
     const bin = fixture.fakeTmux([]);
     const { writeFileSync } = await import("node:fs");
     writeFileSync(join(bin, "tmux"), "#!/bin/sh\necho 'error connecting to /tmp/tmux-1/default (Permission denied)' >&2\nexit 1\n");
-    const { service } = harness({ runner: pythonRunner(bin) });
+    const { service } = harness(fixture, { runner: pythonRunner(fixture, bin) });
     const merged = row(await service.scan({ hostId: "h1", directories: [repo] }), "wt-merged");
     expect(merged.flags).toEqual(["tmux-unknown"]);
     expect(isWorktreeCleanupBulkSelectable(merged)).toBe(false);
@@ -494,17 +470,15 @@ describe("WorktreeCleanupService remove", () => {
     expect(existsSync(wt("wt-merged"))).toBe(true);
   });
 
-  it("drops the record of a worktree whose directory is gone", async () => {
-    const { repo } = standardRepository(fixture);
-    const { service } = harness();
+  it("drops the record of a worktree whose directory is gone", async ({ fixture, repository: { repo } }) => {
+    const { service } = harness(fixture);
     const gone = row(await service.scan({ hostId: "h1", directories: [repo] }), "wt-gone");
     expect(await service.remove({ id: gone.id, token: gone.token, acknowledged: false, endSessions: false, deleteBranch: true }, actions())).toMatchObject({ ok: true, branch: { name: "gone", outcome: "deleted" } });
-    expect(fixture.git(repo, "worktree", "list")).not.toContain("wt-gone");
+    expect(await fixture.git(repo, "worktree", "list")).not.toContain("wt-gone");
   });
 
-  it("measures the rows' sizes on their host", async () => {
-    const { repo } = standardRepository(fixture);
-    const { service } = harness();
+  it("measures the rows' sizes on their host", async ({ fixture, repository: { repo } }) => {
+    const { service } = harness(fixture);
     const scan = await service.scan({ hostId: "h1", directories: [repo] });
     const sizes = await service.sizes({ ids: [row(scan, "wt-merged").id, row(scan, "wt-gone").id, "nope"] });
     expect(sizes[row(scan, "wt-merged").id]).toBeGreaterThan(0);
@@ -512,10 +486,9 @@ describe("WorktreeCleanupService remove", () => {
   });
 });
 
-describe("WorktreeCleanupService inspect (the sidebar's 删除 worktree)", () => {
-  it("looks at one worktree fresh, with the evidence a scan gathers, and lets 删除 name it without touching the last scan", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const { service, runner } = harness();
+describe.concurrent("WorktreeCleanupService inspect (the sidebar's 删除 worktree)", () => {
+  it("looks at one worktree fresh, with the evidence a scan gathers, and lets 删除 name it without touching the last scan", async ({ fixture, repository: { repo, wt } }) => {
+    const { service, runner } = harness(fixture);
     const scan = await service.scan({ hostId: "h1", directories: [repo] });
     const dirty = await service.inspect({ hostId: "h1", repo, path: wt("wt-dirty") });
     expect(runner.requests.at(-1)).toMatchObject({ op: "scan", only: wt("wt-dirty"), dirs: [repo], seedRoots: [] });
@@ -530,24 +503,22 @@ describe("WorktreeCleanupService inspect (the sidebar's 删除 worktree)", () =>
     const kept = await service.remove({ id: unpushed.id, token: unpushed.token, acknowledged: true, endSessions: false, deleteBranch: true }, actions());
     expect(kept).toMatchObject({ ok: true, branch: { name: "unpushed", outcome: "kept" } });
     expect(existsSync(wt("wt-unpushed"))).toBe(false);
-    expect(fixture.git(repo, "branch", "--list", "unpushed")).toContain("unpushed");
+    expect(await fixture.git(repo, "branch", "--list", "unpushed")).toContain("unpushed");
   });
 
-  it("never offers the main checkout, and says so for a host it cannot reach", async () => {
-    const { repo } = standardRepository(fixture);
-    const { service } = harness();
+  it("never offers the main checkout, and says so for a host it cannot reach", async ({ fixture, repository: { repo } }) => {
+    const { service } = harness(fixture);
     await expect(service.inspect({ hostId: "h1", repo, path: repo })).rejects.toThrow("这是仓库的主 checkout，不能删除");
     await expect(service.inspect({ hostId: "h1", repo, path: join(fixture.root, "nope") })).rejects.toThrow("已不存在");
     await expect(service.inspect({ hostId: "h1", repo, path: "relative" })).rejects.toThrow("Invalid worktree path");
-    const offline = harness({ state: "offline" });
+    const offline = harness(fixture, { state: "offline" });
     await expect(offline.service.inspect({ hostId: "h1", repo, path: join(fixture.root, "wt-merged") })).rejects.toThrow("主机未连接");
   });
 });
 
-describe("WorktreeCleanupService inspect, asked twice at once (React StrictMode)", () => {
-  it("answers both with one look, so the row on screen can be deleted whichever finishes first", async () => {
-    const { repo, wt } = standardRepository(fixture);
-    const base = pythonRunner();
+describe.concurrent("WorktreeCleanupService inspect, asked twice at once (React StrictMode)", () => {
+  it("answers both with one look, so the row on screen can be deleted whichever finishes first", async ({ fixture, repository: { repo, wt } }) => {
+    const base = pythonRunner(fixture);
     let calls = 0;
     let releaseFirst: () => void = () => undefined;
     const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
@@ -561,7 +532,7 @@ describe("WorktreeCleanupService inspect, asked twice at once (React StrictMode)
         return answer;
       }),
     }, { requests: base.requests });
-    const { service } = harness({ runner });
+    const { service } = harness(fixture, { runner });
     // StrictMode's second request is the one the dialog shows; the first was let go.
     const [superseded, shown] = await Promise.all([
       service.inspect({ hostId: "h1", repo, path: wt("wt-merged") }),

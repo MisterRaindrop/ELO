@@ -447,7 +447,7 @@ private struct RemoteBotChat: View {
         let selected = conversation["brainModel"].string ?? ""
         let model = modelOptions.first { $0["id"].string == selected && !selected.isEmpty }
             ?? modelOptions.first { $0["isDefault"].bool && $0["provider"] == conversation["brainProvider"] }
-        if let model, let raw = model["supportedEfforts"].array {
+        if let model, case .array(let raw) = model["supportedEfforts"] {
             return ["auto"] + raw.compactMap(\.string).filter { $0 != "auto" }
         }
         return ["auto", "low", "medium", "high"]
@@ -738,7 +738,7 @@ private struct RemoteBotChat: View {
                         Button(label) {
                             var patch: [String: JSONValue] = ["brainProvider": option["provider"], "brainModel": .string(id)]
                             if reasoningEffort != "auto",
-                               let raw = option["supportedEfforts"].array,
+                               case .array(let raw) = option["supportedEfforts"],
                                !raw.compactMap(\.string).contains(reasoningEffort) {
                                 patch["reasoningEffort"] = "auto"
                             }

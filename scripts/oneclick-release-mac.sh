@@ -13,7 +13,8 @@ Usage:
   npm run release:oneclick -- [patch|minor|major|X.Y.Z] [options]
 
 Options:
-  --mode <always|draft|prerelease|never>  Publish mode (default: always)
+  --mode <local|always|draft|prerelease|never>  Publish mode (default: always)
+  --skip-tests                            Skip npm test (default: run tests)
   --summary "<English highlight>"         Custom one-line English highlight for release notes
   --publish-only                          Skip bump/build/notarize and only upload/publish existing release/ assets
   --skip-bump                             Build and publish current package.json version without bumping/committing
@@ -22,6 +23,7 @@ Options:
   -h, --help                              Show this help
 
 Examples:
+  npm run release:oneclick -- --mode local
   npm run release:oneclick -- patch
   npm run release:oneclick -- 0.21.3 --summary "Improve startup speed and fix reconnect race"
   npm run release:oneclick -- patch --mode draft
@@ -35,6 +37,7 @@ publish_mode="always"
 custom_summary=""
 publish_only=0
 skip_bump=0
+skip_tests=0
 keep_proxy=0
 dry_run=0
 
@@ -55,6 +58,10 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     --skip-bump)
       skip_bump=1
+      shift
+      ;;
+    --skip-tests)
+      skip_tests=1
       shift
       ;;
     --keep-proxy)
@@ -87,25 +94,34 @@ while [[ "$#" -gt 0 ]]; do
 done
 
 case "$publish_mode" in
+  local)
+    # Local builds must never bump the version, commit notes or push main.
+    skip_bump=1
+    ;;
   always|draft|prerelease|never) ;;
   *)
-    echo "Invalid --mode: $publish_mode (expected always|draft|prerelease|never)" >&2
+    echo "Invalid --mode: $publish_mode (expected local|always|draft|prerelease|never)" >&2
     exit 1
     ;;
 esac
+
+if [[ "$publish_only" -eq 1 && ( "$publish_mode" == local || "$publish_mode" == never ) ]]; then
+  echo "Error: --publish-only requires an upload mode (always, draft or prerelease)." >&2
+  exit 1
+fi
 
 # Enforce English git messages AND full UTF-8 (avoids zh_CN git test failures & C-locale tmux failures).
 export LC_ALL=en_US.UTF-8
 export LANG=en_US.UTF-8
 
-if [[ -f "$HOME/.moshi/signing/notarize.env" ]]; then
+if [[ "$publish_mode" != local && -f "$HOME/.moshi/signing/notarize.env" ]]; then
   # shellcheck disable=SC1090
   source "$HOME/.moshi/signing/notarize.env"
 fi
 
 # Prefer direct GitHub connectivity when reachable (avoids slow/flaky local proxies during 500+ MB uploads).
 maybe_unset_slow_proxy() {
-  if [[ "$keep_proxy" -eq 1 ]]; then
+  if [[ "$keep_proxy" -eq 1 || "$publish_mode" == local ]]; then
     return 0
   fi
   if [[ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ]]; then
@@ -118,7 +134,7 @@ maybe_unset_slow_proxy() {
 }
 
 ensure_gh_token() {
-  if [[ "$publish_mode" == "never" ]]; then
+  if [[ "$publish_mode" == "never" || "$publish_mode" == local ]]; then
     return 0
   fi
   if [[ -z "${GH_TOKEN:-}" ]]; then
@@ -341,7 +357,7 @@ if [[ "$skip_bump" -eq 0 ]]; then
   maybe_unset_slow_proxy
   git push origin main
 elif [[ "$dry_run" -eq 1 ]]; then
-  echo "[oneclick-release] Dry run (--skip-bump): would build & publish ${next_tag} with mode=${publish_mode}"
+  echo "[oneclick-release] Dry run (--skip-bump): would run the ${publish_mode} pipeline for ${next_tag}"
   exit 0
 fi
 
@@ -349,9 +365,15 @@ maybe_unset_slow_proxy
 ensure_gh_token
 
 echo "[oneclick-release] Starting signed macOS release pipeline for ${next_tag} (mode=${publish_mode})..."
+unset ELO_SKIP_TESTS
+if [[ "$skip_tests" -eq 1 ]]; then
+  export ELO_SKIP_TESTS=1
+elif [[ "$publish_mode" == local ]]; then
+  export ELO_RUN_TESTS=1
+fi
 caffeinate -i bash scripts/release-mac.sh "$publish_mode"
 
-if [[ "$publish_mode" != "never" ]]; then
+if [[ "$publish_mode" != "never" && "$publish_mode" != local ]]; then
   read -r owner repo < <(node -p 'const { owner, repo } = require("./package.json").build.publish; owner + " " + repo')
   target_repo="${MOSHI_RELEASE_OWNER:-$owner}/${MOSHI_RELEASE_REPO:-$repo}"
   echo "[oneclick-release] Verified GitHub Release:"
