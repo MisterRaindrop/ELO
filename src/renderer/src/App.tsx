@@ -2815,7 +2815,7 @@ const AppWorkspace = memo(function AppWorkspace({
   const parkingInFlightRef = useRef(new Set<string>());
   const checkParkTerminals = useCallback((): void => {
     const ctx = parkingContextRef.current;
-    const parkOptions = ctx.performanceMode ? { delayMs: 5_000, limit: 1 } : undefined;
+    const parkOptions = ctx.performanceMode ? { delayMs: 30_000, limit: 2 } : undefined;
     const ids = sessionsToPark(ctx.openedSessions.map((session) => ({
       sessionId: session.id,
       connected: !!ctx.connectionIds[session.id] && !ctx.terminalErrors[session.id],

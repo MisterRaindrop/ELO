@@ -518,6 +518,45 @@ describe("terminal grid and synchronized repaint", () => {
     }
   });
 
+  it("refreshes xterm's cached 15px fallback scrollbar width to the live CSS scrollbar width on first visible fit", async () => {
+    const onResize = vi.fn();
+    const view = render(
+      <TerminalView
+        connectionId="c1"
+        active={false}
+        subscribeData={() => () => undefined}
+        onInput={vi.fn()}
+        onResize={onResize}
+      />,
+    );
+    const terminal = xterm.instances[0] as Terminal & {
+      _core: { viewport: { scrollBarWidth: number; _viewportElement: HTMLElement; _scrollArea: HTMLElement } };
+    };
+    // Mounted hidden (display: none): xterm falls back to 15px.
+    expect(terminal._core.viewport.scrollBarWidth).toBe(15);
+
+    const pane = view.container.querySelector<HTMLElement>(".terminal-view")!;
+    // 970px width: with 15px scrollbar -> floor(955 / 8) = 119 cols; with 10px CSS scrollbar -> floor(960 / 8) = 120 cols.
+    Object.defineProperties(pane, { clientWidth: { value: 970 }, clientHeight: { value: 640 } });
+    Object.assign(pane.style, { width: "970px", height: "640px" });
+    terminal.element!.style.padding = "0px";
+    vi.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 970, 640));
+    Object.defineProperty(terminal._core.viewport._viewportElement, "offsetWidth", { configurable: true, get: () => 970 });
+    Object.defineProperty(terminal._core.viewport._scrollArea, "offsetWidth", { configurable: true, get: () => 960 });
+
+    view.rerender(
+      <TerminalView
+        connectionId="c1"
+        active
+        subscribeData={() => () => undefined}
+        onInput={vi.fn()}
+        onResize={onResize}
+      />,
+    );
+    await vi.waitFor(() => expect(onResize).toHaveBeenCalledExactlyOnceWith("c1", 120, 40));
+    expect(terminal._core.viewport.scrollBarWidth).toBe(10);
+  });
+
   it("measures and fits a real xterm opened while hidden as soon as its tab activates", () => {
     let shown = false;
     vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {

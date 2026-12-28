@@ -4,11 +4,12 @@
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
 
-/** Keep the last two grids through a short Chat or editor visit. Output is
- * still parked immediately, so idle views spend no parser or IPC budget. */
-export const parkDelayMs = 120_000;
+/** Keep recent terminal grids warm across multi-session switching and Chat/editor
+ * visits. Hidden views drop WebGL past the GPU cap and pause output immediately,
+ * so retaining them spends no parser, IPC, or extra WebGL budget. */
+export const parkDelayMs = 10 * 60_000;
 /** At most this many hidden views stay up; past it, the one hidden longest ago goes at once. */
-export const hiddenViewLimit = 2;
+export const hiddenViewLimit = 8;
 
 export interface ParkCandidate {
   sessionId: string;

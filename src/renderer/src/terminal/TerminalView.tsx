@@ -193,6 +193,27 @@ function watchCanvasScale(terminal: Terminal): () => void {
   return () => observer.disconnect();
 }
 
+/**
+ * xterm 5.5 computes `viewport.scrollBarWidth` only once in Viewport's constructor
+ * (`offsetWidth - scrollArea.offsetWidth || 15`). A terminal opened while hidden
+ * (`display: none`) permanently gets the 15 px fallback, while one remounted while
+ * visible measures the real CSS scrollbar (10 px), shifting FitAddon by a column
+ * and sending a spurious SIGWINCH on unpark. Refresh it from live layout before fit.
+ */
+function syncViewportScrollBarWidth(terminal: Terminal): number | undefined {
+  const viewport = (terminal as Terminal & {
+    _core?: { viewport?: { scrollBarWidth?: number; _viewportElement?: HTMLElement; _scrollArea?: HTMLElement } };
+  })._core?.viewport;
+  if (!viewport) return undefined;
+  const outer = viewport._viewportElement;
+  const inner = viewport._scrollArea;
+  if (outer && inner) {
+    const width = outer.offsetWidth - inner.offsetWidth;
+    if (width > 0 && viewport.scrollBarWidth !== width) viewport.scrollBarWidth = width;
+  }
+  return viewport.scrollBarWidth;
+}
+
 function resetTerminalViewport(terminal: Terminal): void {
   // FitAddon skips resize on an unchanged grid. Revalidate the canvas on scale-only changes.
   const service = renderService(terminal);
@@ -1244,14 +1265,18 @@ export function TerminalView({
     const resize = new TerminalResizeController({
       container,
       terminal,
-      fit: () => fit.fit(),
+      fit: () => {
+        syncViewportScrollBarWidth(terminal);
+        fit.fit();
+      },
       resetViewport: () => resetTerminalViewport(terminal),
       metricsKey: () => {
+        const scrollBarWidth = syncViewportScrollBarWidth(terminal);
         const cell = terminalCellSize(terminal, { width: 0, height: 0 });
         const { fontFamily, fontSize, fontWeight, fontWeightBold, lineHeight, scrollback } = terminal.options;
         const { terminalPaddingX, terminalPaddingY } = preferencesRef.current;
         return [fontRevision, fontFamily, fontSize, fontWeight, fontWeightBold, lineHeight, scrollback === 0,
-          cell.width, cell.height, terminalPaddingX, terminalPaddingY, gpuRendererState(terminal) !== "none",
+          scrollBarWidth ?? "", cell.width, cell.height, terminalPaddingX, terminalPaddingY, gpuRendererState(terminal) !== "none",
           window.devicePixelRatio].join("\0");
       },
       connectionId: () => connectionIdRef.current,
