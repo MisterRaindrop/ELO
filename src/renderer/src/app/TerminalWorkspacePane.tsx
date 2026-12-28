@@ -270,31 +270,30 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
                 onContinue={() => takeoverGuard.continueTyping(session.id)}
               />
             ) : null}
-            {parkedTerminals[session.id] ? <div className="terminal-parked" aria-hidden="true" /> : (
-              <PageBoundary language={language} label={paneName} resetKey={connectionId ?? session.id}>
-                <SessionTerminalView
-                  sessionId={session.id}
-                  hostId={session.hostId}
-                  connectionId={connectionId}
-                  subscriptionGeneration={connectionId ? terminalSubscriptionGenerations.current.get(connectionId) : undefined}
-                  recoveryActive={foreground}
-                  fileLinkCwd={terminalNotes[session.id]?.cwd ?? session.cwd}
-                  canSplit={!gone && active}
-                  reconnectPaused={reconnectPaused}
-                  retryRequest={retryRequest?.sessionId === session.id ? retryRequest : undefined}
-                  hasHistory={isKeptSession(session) && !gone}
-                  active={active}
-                  takeFocus={takeFocus}
-                  colorScheme={colorScheme}
-                  displaySettings={displaySettings}
-                  language={language}
-                  subscribeData={subscribeData}
-                  subscribeExit={subscribeExit}
-                  terminalSkinAppearance={terminalSkinAppearance}
-                  actions={actions}
-                />
-              </PageBoundary>
-            )}
+            <PageBoundary language={language} label={paneName} resetKey={connectionId ?? session.id}>
+              <SessionTerminalView
+                parked={!!parkedTerminals[session.id]}
+                sessionId={session.id}
+                hostId={session.hostId}
+                connectionId={connectionId}
+                subscriptionGeneration={connectionId ? terminalSubscriptionGenerations.current.get(connectionId) : undefined}
+                recoveryActive={foreground}
+                fileLinkCwd={terminalNotes[session.id]?.cwd ?? session.cwd}
+                canSplit={!gone && active}
+                reconnectPaused={reconnectPaused}
+                retryRequest={retryRequest?.sessionId === session.id ? retryRequest : undefined}
+                hasHistory={isKeptSession(session) && !gone}
+                active={active}
+                takeFocus={takeFocus}
+                colorScheme={colorScheme}
+                displaySettings={displaySettings}
+                language={language}
+                subscribeData={subscribeData}
+                subscribeExit={subscribeExit}
+                terminalSkinAppearance={terminalSkinAppearance}
+                actions={actions}
+              />
+            </PageBoundary>
           </section>
         );
       })}

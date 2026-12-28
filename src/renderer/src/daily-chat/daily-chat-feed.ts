@@ -1,5 +1,5 @@
 import type { DailyChatSnapshotPatch, DailyChatSnapshotResponse, DailyChatTargetBinding } from "../../../shared/daily-chat";
-import type { ChatFeed, ChatImage, ChatSnapshot } from "../chat/chat-feed";
+import type { ChatFeed, ChatImage, ChatInteractionAnswer, ChatSnapshot } from "../chat/chat-feed";
 import { applyRows } from "../chat/chat-rows";
 import { fitStructuredChatImage } from "../chat/structured-chat-feed";
 import { dailyChatError, type DailyChatClient } from "./use-daily-chats";
@@ -251,8 +251,11 @@ class DailyChatFeed implements ChatFeed {
     await this.client.stop({ chatId: this.chatId });
   }
 
-  async answer(promptId: string, optionIds: readonly string[], text?: string): Promise<void> {
-    await this.client.answer({ chatId: this.chatId, promptId, answer: { optionIds, ...(text !== undefined ? { text } : {}) } });
+  async answer(promptId: string, optionIds: readonly string[], text?: string, structured?: ChatInteractionAnswer): Promise<void> {
+    await this.client.answer({
+      chatId: this.chatId, promptId,
+      answer: { optionIds, ...(text !== undefined ? { text } : {}), ...(structured ? { structured } : {}) },
+    });
   }
 
   async recover(action: "now" | "cancel" = "now"): Promise<void> {

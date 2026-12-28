@@ -12,6 +12,7 @@ import type {
   ChatOptionState,
   ChatPlanStep,
   ChatSlashCommand,
+  ChatTurnDiff,
 } from "../../shared/structured-chat";
 import type { AgentProcessOptions } from "./agent-process";
 import type { StructuredAutoReviewerFn } from "./auto-review";
@@ -68,6 +69,8 @@ export interface ChatSink {
   optionState?(state: ChatOptionState): void;
   /** Structured plan steps for the active turn. */
   plan?(steps: readonly ChatPlanStep[]): void;
+  /** Live net diff snapshot for the active turn (undefined clears it). */
+  turnDiff?(diff: ChatTurnDiff | undefined): void;
   /** Dynamic slash commands advertised by the agent. */
   commands?(commands: readonly ChatSlashCommand[]): void;
   /** Latest context window usage reported by the agent. */
@@ -102,6 +105,10 @@ export interface ChatConnection {
   interrupt(): Promise<void>;
   /** Updates the permission mode on a live connection and reconciles any open prompts. */
   setPermission?(permission: NewSessionPermission): Promise<{ applied: "immediate" | "next_turn" | "next_restart" } | void>;
+  /** Native session/thread fork at a specific turn/message anchor when supported by the provider. */
+  forkAtTurn?(anchor: { eventId: string; turnId?: string; providerMessageId?: string }): Promise<{ sessionId: string } | undefined>;
+  /** Native session/thread revert before a specific turn/message anchor when supported by the provider. */
+  revertBeforeTurn?(anchor: { eventId: string; turnId?: string; providerMessageId?: string }): Promise<boolean>;
   /** Updates model / reasoning effort on a live connection. */
   setOptions?(options: { model?: string; effort?: NewSessionEffort | "auto" }): Promise<{
     model?: string;

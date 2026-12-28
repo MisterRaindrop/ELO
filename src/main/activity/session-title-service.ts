@@ -125,13 +125,21 @@ function probeSignature(session: SessionRecord): string {
   return `${session.hostId}\u0000${sessionAgent(session)}\u0000${session.runtimeState}\u0000${hookPart}\u0000${progPart}`;
 }
 
-function sameEntry(a: SessionTitleEntry | undefined, b: SessionTitleEntry): boolean {
+// Only a prompt observed before its first reply is eligible for an upgrade.
+// Older cache entries lack this marker and are already settled.
+type StoredTitle = SessionTitleEntry & {
+  pendingReply?: boolean;
+  automatic?: StoredTitle;
+};
+
+function sameEntry(a: StoredTitle | undefined, b: StoredTitle): boolean {
   return Boolean(
     a
     && a.title === b.title
     && a.source === b.source
     && a.conversationId === b.conversationId
-    && a.language === b.language,
+    && a.language === b.language
+    && a.pendingReply === b.pendingReply,
   );
 }
 
@@ -143,7 +151,7 @@ function sameEntry(a: SessionTitleEntry | undefined, b: SessionTitleEntry): bool
  * Persisted to disk so idle, restarted, or temporarily offline sessions keep their titles.
  */
 export class SessionTitleService {
-  private readonly entries = new Map<string, SessionTitleEntry>();
+  private readonly entries = new Map<string, StoredTitle>();
   private readonly lastProbeSignature = new Map<string, string>();
   private readonly lastFailedAt = new Map<string, number>();
   private readonly pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -187,8 +195,7 @@ export class SessionTitleService {
         for (const session of host.sessions) {
           if (!TITLE_AGENTS.has(sessionAgent(session))) continue;
           const existing = this.entries.get(session.id);
-          if (existing?.source === "custom" || existing?.source === "native") continue;
-          if (existing?.source === "llm" && existing.language === snapshot.language) continue;
+          if (existing && !existing.pendingReply) continue;
           this.lastFailedAt.delete(session.id);
           this.scheduleProbe(host.host.id, session, snapshot.language, 0);
         }
@@ -202,14 +209,18 @@ export class SessionTitleService {
     const cleaned = cleanCustomTitle(rawTitle);
     this.clearTimers(sessionId);
     this.lastFailedAt.delete(sessionId);
+    const current = this.entries.get(sessionId);
     if (cleaned) {
+      const automatic = current?.source === "custom" ? current.automatic : current;
       await this.setEntry(sessionId, {
+        automatic: automatic && { ...automatic, pendingReply: false },
         title: cleaned,
         source: "custom",
         updatedAt: this.now(),
       });
-    } else if (this.entries.has(sessionId)) {
-      this.entries.delete(sessionId);
+    } else if (current?.source === "custom") {
+      if (current.automatic) this.entries.set(sessionId, current.automatic);
+      else this.entries.delete(sessionId);
       this.lastProbeSignature.delete(sessionId);
       await this.persistAndPublish();
       this.observe();
@@ -226,6 +237,7 @@ export class SessionTitleService {
       await this.setEntry(sessionId, {
         title,
         source: "rule",
+        pendingReply: true,
         updatedAt: this.now(),
       });
     }).catch(() => undefined);
@@ -263,82 +275,11 @@ export class SessionTitleService {
     const key = `chat:${chat.id}`;
     void this.load().then(async () => {
       if (this.disposed) return;
-      const current = this.entries.get(key);
-      if (current?.source === "custom") return;
-      const language = this.options.getSnapshot().language;
       const conversationId = chat.agentSessionId?.trim() || chat.id;
-
-      if (this.options.readNativeChatTitle && chat.agentSessionId) {
-        try {
-          const nativeTitle = sanitizeNativeAgentTitle(await this.options.readNativeChatTitle(chat));
-          if (!this.disposed && nativeTitle && this.entries.get(key)?.source !== "custom") {
-            await this.setEntry(key, {
-              title: nativeTitle,
-              source: "native",
-              conversationId,
-              updatedAt: this.now(),
-            });
-            return;
-          }
-        } catch { /* Fall back to LLM/rule title. */ }
-      }
-
-      if (current?.source === "native" && current.conversationId === conversationId) return;
-      const aiService = this.options.aiSummary;
-      const aiEnabled = aiService?.isEnabled?.() === true;
-      if (current?.source === "llm" && current.conversationId === conversationId && (!aiEnabled || current.language === language)) return;
-
-      if (aiEnabled && aiService) {
-        try {
-          await aiService.loadCachedSummaries?.();
-          const locked = aiService.peekTitle?.({ sessionId: key, language, conversationId })?.trim();
-          if (locked) {
-            await this.setEntry(key, {
-              title: locked,
-              source: "llm",
-              conversationId,
-              language,
-              updatedAt: this.now(),
-            });
-            return;
-          }
-        } catch { /* Continue to rule/LLM resolution. */ }
-      }
-
-      const ruleTitle = events?.length ? extractActivityTitle(events) : undefined;
-      if (ruleTitle && (!current || current.source === "rule" || current.conversationId !== conversationId)) {
-        await this.setEntry(key, {
-          title: ruleTitle,
-          source: "rule",
-          conversationId,
-          updatedAt: this.now(),
-        });
-      }
-
-      const latestAssistant = events?.length ? latestAssistantText(events, language) : undefined;
-      if (aiEnabled && aiService && latestAssistant) {
-        try {
-          const ai = await aiService.summarize({
-            sessionId: key,
-            language,
-            conversationId,
-            events,
-            fallbackText: latestAssistant.text,
-          });
-          const aiTitle = ai?.title?.trim();
-          const after = this.entries.get(key);
-          if (!this.disposed && aiTitle && after?.source !== "custom"
-            && !(after?.source === "native" && after.conversationId === conversationId)) {
-            await this.setEntry(key, {
-              title: aiTitle,
-              source: "llm",
-              conversationId,
-              language,
-              updatedAt: this.now(),
-            });
-          }
-        } catch { /* Keep the rule title if LLM summarization fails. */ }
-      }
+      const readNative = chat.agentSessionId && this.options.readNativeChatTitle
+        ? () => this.options.readNativeChatTitle?.(chat)
+        : undefined;
+      await this.resolveInitialTitle(key, this.options.getSnapshot().language, conversationId, events, readNative);
     }).catch(() => undefined);
   }
 
@@ -376,7 +317,6 @@ export class SessionTitleService {
     const now = this.now();
     const retryCooldownMs = this.options.retryCooldownMs ?? 15_000;
     const debounceMs = this.options.probeDebounceMs ?? 600;
-    const aiEnabled = this.options.aiSummary?.isEnabled?.() === true;
 
     for (const host of snapshot.hosts) {
       if (host.runtimeState !== "online" && host.runtimeState !== "syncing") continue;
@@ -389,12 +329,11 @@ export class SessionTitleService {
         const sig = probeSignature(session);
         const previousSig = this.lastProbeSignature.get(session.id);
         const sigChanged = previousSig !== sig;
-        const needsLanguageRefresh = existing?.source === "llm" && aiEnabled && existing.language !== snapshot.language;
         const failedAt = this.lastFailedAt.get(session.id);
         const retryDue = !existing && failedAt !== undefined && now - failedAt >= retryCooldownMs;
 
-        if (!sigChanged && !needsLanguageRefresh && !retryDue) continue;
-        if (!sigChanged && !needsLanguageRefresh && failedAt !== undefined && now - failedAt < retryCooldownMs) continue;
+        if (!sigChanged && !retryDue) continue;
+        if (!sigChanged && failedAt !== undefined && now - failedAt < retryCooldownMs) continue;
 
         this.lastProbeSignature.set(session.id, sig);
         const delay = previousSig === undefined || isSettledState(session.runtimeState) ? 0 : debounceMs;
@@ -427,7 +366,7 @@ export class SessionTitleService {
       this.followUpTimers.delete(session.id);
       if (this.disposed) return;
       const current = this.entries.get(session.id);
-      if (current?.source === "custom" || current?.source === "native") return;
+      if (current && !current.pendingReply) return;
       this.startProbe(hostId, session, language, true);
     }, delayMs);
     timer.unref?.();
@@ -473,102 +412,99 @@ export class SessionTitleService {
     }
 
     const conversationId = typeof page.identity === "string" && page.identity.trim() ? page.identity.trim() : undefined;
-    const nativeTitle = sanitizeNativeAgentTitle(page.nativeTitle);
-    const ruleTitle = extractActivityTitle(page.headEvents) ?? extractActivityTitle(page.events);
-    const current = this.entries.get(session.id);
+    const head = Array.isArray(page.headEvents) && page.headEvents.length ? page.headEvents : undefined;
+    const events = Array.isArray(page.events) ? page.events : [];
+    await this.resolveInitialTitle(session.id, language, conversationId, events, () => page.nativeTitle, head);
+    const entry = this.entries.get(session.id);
+    if (entry) this.lastFailedAt.delete(session.id);
+    else this.lastFailedAt.set(session.id, this.now());
 
-    if (nativeTitle) {
-      this.lastFailedAt.delete(session.id);
-      this.clearFollowUp(session.id);
-      await this.setEntry(session.id, {
-        title: nativeTitle,
-        source: "native",
-        ...(conversationId ? { conversationId } : {}),
-        updatedAt: this.now(),
-      });
-      return;
-    }
-
-    const sameConversation = Boolean(conversationId && current?.conversationId === conversationId);
-    const aiService = this.options.aiSummary;
-    const aiEnabled = aiService?.isEnabled?.() === true;
-
-    // Keep an already-locked native or LLM title for the same conversation rather than downgrading.
-    if (sameConversation && current?.source === "native") return;
-    if (sameConversation && current?.source === "llm" && (!aiEnabled || current.language === language)) return;
-
-    if (aiEnabled && aiService) {
-      try {
-        await aiService.loadCachedSummaries?.();
-        const locked = aiService.peekTitle?.({
-          sessionId: session.id,
-          language,
-          ...(conversationId ? { conversationId } : {}),
-        })?.trim();
-        if (locked) {
-          this.lastFailedAt.delete(session.id);
-          await this.setEntry(session.id, {
-            title: locked,
-            source: "llm",
-            ...(conversationId ? { conversationId } : {}),
-            language,
-            updatedAt: this.now(),
-          });
-          return;
-        }
-      } catch { /* Continue to rule/LLM resolution. */ }
-    }
-
-    // Show the cleaned first-prompt rule title immediately so working/fresh turns never wait on LLM latency.
-    if (ruleTitle && (!sameConversation || !current || current.source === "rule")) {
-      this.lastFailedAt.delete(session.id);
-      await this.setEntry(session.id, {
-        title: ruleTitle,
-        source: "rule",
-        ...(conversationId ? { conversationId } : {}),
-        updatedAt: this.now(),
-      });
-    } else if (!ruleTitle) {
-      this.lastFailedAt.set(session.id, this.now());
-    }
-
-    // Antigravity writes conversation_summaries.db asynchronously; schedule one gentle follow-up
-    // after a settled turn if only a rule title was found.
-    if (!isFollowUp && sessionAgent(session) === "antigravity" && isSettledState(session.runtimeState)) {
+    // Antigravity may flush its initial native title just after the turn settles.
+    if (!isFollowUp && (!entry || entry.pendingReply)
+      && sessionAgent(session) === "antigravity" && isSettledState(session.runtimeState)) {
       this.scheduleAntigravityFollowUp(hostId, session, language);
-    }
-
-    // When AI summary is enabled and there is at least one assistant reply, summarize a locked title once.
-    const latestAssistant = latestAssistantText(page.events, language);
-    if (aiEnabled && aiService && latestAssistant) {
-      try {
-        const headEvents = Array.isArray(page.headEvents) && page.headEvents.length > 0 ? page.headEvents : undefined;
-        const ai = await aiService.summarize({
-          sessionId: session.id,
-          language,
-          ...(conversationId ? { conversationId } : {}),
-          events: page.events,
-          ...(headEvents ? { headEvents } : {}),
-          fallbackText: latestAssistant.text,
-        });
-        const aiTitle = ai?.title?.trim();
-        const after = this.entries.get(session.id);
-        if (!this.disposed && aiTitle && after?.source !== "custom"
-          && !(after?.source === "native" && after.conversationId === conversationId)) {
-          this.lastFailedAt.delete(session.id);
-          await this.setEntry(session.id, {
-            title: aiTitle,
-            source: "llm",
-            ...(conversationId ? { conversationId } : {}),
-            language,
-            updatedAt: this.now(),
-          });
-        }
-      } catch { /* Keep the rule title if LLM summarization fails. */ }
     }
   }
 
-  private async setEntry(sessionId: string, next: SessionTitleEntry): Promise<void> {
+  private async resolveInitialTitle(
+    key: string,
+    language: Language,
+    conversationId: string | undefined,
+    events: readonly unknown[] = [],
+    readNative?: () => unknown,
+    headEvents?: readonly unknown[],
+  ): Promise<void> {
+    const current = this.entries.get(key);
+    if (current?.source === "custom") return;
+    // A chat keeps its identity when the agent attaches or resumes. A terminal
+    // can host a different conversation, but missing IDs never imply a switch.
+    const switched = !key.startsWith("chat:") && conversationId && current?.conversationId
+      && current.conversationId !== conversationId;
+    const initial = switched ? undefined : current;
+    if (initial && !initial.pendingReply) return;
+
+    const prompt = extractActivityTitle(headEvents) ?? extractActivityTitle(events);
+    const title = initial?.title ?? prompt;
+    const reply = latestAssistantText(events, language);
+    // Chat upserts may contain just one new message. A different user prompt
+    // closes the first-turn window even if its reply was never observed.
+    const laterPrompt = title && (prompt !== undefined && prompt !== title
+      || events.some((event) => {
+        const ask = extractActivityTitle([event]);
+        return ask && ask !== title;
+      }));
+    const scope = { sessionId: key, language, conversationId };
+    let expected = current;
+    let persisted: Promise<void> | undefined;
+    if (title) {
+      const rule: StoredTitle = {
+        title,
+        source: "rule",
+        conversationId: conversationId ?? initial?.conversationId,
+        updatedAt: initial?.updatedAt ?? this.now(),
+        pendingReply: !reply && !laterPrompt,
+      };
+      // Claim the first reply synchronously, before overlapping patches can
+      // start another lookup. Only this exact entry may receive the result.
+      persisted = this.setEntry(key, rule).catch(() => undefined);
+      expected = this.entries.get(key);
+      if (laterPrompt) return persisted;
+    }
+
+    const stillCurrent = () => !this.disposed && this.entries.get(key) === expected;
+    if (readNative) {
+      try {
+        const native = sanitizeNativeAgentTitle(await readNative());
+        if (native && stillCurrent()) {
+          await this.setEntry(key, { title: native, source: "native", conversationId, updatedAt: this.now() });
+          return;
+        }
+      } catch { /* Fall back to the first prompt or its summary. */ }
+    }
+
+    const ai = this.options.aiSummary;
+    if (!title || !stillCurrent() || !ai?.isEnabled()) return persisted;
+    try {
+      await ai.loadCachedSummaries();
+      if (!stillCurrent()) return;
+      let summary = ai.peekTitle(scope)?.trim();
+      if (!summary && reply) {
+        const result = await ai.summarize({
+          ...scope,
+          events,
+          ...(headEvents ? { headEvents } : {}),
+          fallbackText: reply.text,
+        });
+        summary = result?.title?.trim();
+      }
+      if (summary && stillCurrent()) {
+        await this.setEntry(key, { title: summary, source: "llm", conversationId, language, updatedAt: this.now() });
+      }
+    } catch { /* A failed first summary leaves the initial rule title locked. */ }
+    await persisted;
+  }
+
+  private async setEntry(sessionId: string, next: StoredTitle): Promise<void> {
     const previous = this.entries.get(sessionId);
     if (sameEntry(previous, next)) return;
     this.entries.delete(sessionId);
@@ -615,26 +551,32 @@ export class SessionTitleService {
     if (!Array.isArray(rawEntries)) return;
     for (const pair of rawEntries.slice(-MAX_CACHED_SESSIONS)) {
       if (!Array.isArray(pair) || typeof pair[0] !== "string" || !pair[0]) continue;
-      const value = pair[1] as Partial<SessionTitleEntry> | null | undefined;
-      if (!value || typeof value !== "object") continue;
-      const source = value.source;
-      if (typeof source !== "string" || !VALID_SOURCES.has(source as SessionTitleSource)) continue;
-      const title = source === "custom" ? cleanCustomTitle(value.title) : sanitizeNativeAgentTitle(value.title, undefined, CUSTOM_TITLE_MAX_CHARS);
-      if (!title) continue;
-      const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) ? value.updatedAt : 0;
-      const conversationId = typeof value.conversationId === "string" && value.conversationId.trim() ? value.conversationId.trim() : undefined;
-      const language = value.language === "zh-CN" || value.language === "en" ? value.language : undefined;
-      this.entries.set(pair[0], {
-        title,
-        source: source as SessionTitleSource,
-        ...(conversationId ? { conversationId } : {}),
-        ...(language ? { language } : {}),
-        updatedAt,
-      });
+      const value = pair[1] as Partial<StoredTitle> | null | undefined;
+      const entry = this.parseEntry(value);
+      if (entry) this.entries.set(pair[0], entry);
     }
     if (!this.disposed && this.entries.size > 0) {
       this.options.publish?.(this.snapshotObject());
     }
+  }
+
+  private parseEntry(value: Partial<StoredTitle> | null | undefined): StoredTitle | undefined {
+    if (!value || typeof value !== "object") return;
+    const source = value.source;
+    if (!source || !VALID_SOURCES.has(source)) return;
+    const title = source === "custom" ? cleanCustomTitle(value.title) : sanitizeNativeAgentTitle(value.title, undefined, CUSTOM_TITLE_MAX_CHARS);
+    if (!title) return;
+    const updatedAt = typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) ? value.updatedAt : 0;
+    const conversationId = typeof value.conversationId === "string" ? value.conversationId.trim() || undefined : undefined;
+    const language = value.language === "zh-CN" || value.language === "en" ? value.language : undefined;
+    const entry: StoredTitle = { title, source, updatedAt };
+    if (conversationId) entry.conversationId = conversationId;
+    if (language) entry.language = language;
+    if (source === "rule") entry.pendingReply = value.pendingReply === true;
+    if (source === "custom" && value.automatic && value.automatic.source !== "custom") {
+      entry.automatic = this.parseEntry(value.automatic);
+    }
+    return entry;
   }
 
   private persistAndPublish(): Promise<void> {
@@ -660,7 +602,7 @@ export class SessionTitleService {
 
   private snapshotObject(): SessionTitlesSnapshot {
     const out: Record<string, SessionTitleEntry> = {};
-    for (const [id, entry] of this.entries) out[id] = { ...entry };
+    for (const [id, { automatic, pendingReply, ...entry }] of this.entries) out[id] = entry;
     return out;
   }
 

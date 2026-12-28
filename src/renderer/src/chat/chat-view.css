@@ -7,25 +7,62 @@
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
 .chat-view {
-  --chat-canvas: var(--mac-window, #1b1b1d);
-  --chat-source: var(--mac-text, rgba(255, 255, 255, 0.92));
+  --chat-canvas: var(--mac-window, #08080a);
+  --chat-source: #ffffff;
   /* Where 对比度 above 100 takes the text: white on dark, black on light. */
   --chat-sharp: #ffffff;
   --chat-mix: 100%;
   --chat-sharpen: 0%;
-  --chat-font: var(--mac-font, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif);
+  --chat-font: "ELO Sans", "ELO CJK", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  /* Mono text is light here too, so Chinese inside it needs the same pinned weights. */
+  --mac-mono: "Google Sans Code", "SF Mono", ui-monospace, Menlo, "ELO CJK", monospace;
+  --gsf-rond: 0;
+  --gsf-wdth: 94;
+  --gsf-wght: initial;
   --chat-font-size: 14px;
   --chat-code-font-size: 12px;
-  --chat-line-height: 1.6;
+  --chat-line-height: 1.58;
+  --chat-column-top: 22px;
+  --chat-column-bottom: 28px;
+  --chat-row-gap: 10px;
+  --chat-dock-top: 8px;
+  --chat-dock-bottom: 18px;
+  --chat-card-gap: 6px;
   --chat-width: 720px;
-  /* Match .bot-chat. The reading width limits individual messages, never the dock. */
-  --chat-gutter: clamp(20px, 3vw, 48px);
+  --chat-gutter: 24px;
+  container: chat-view / inline-size;
   --chat-text: color-mix(in srgb, color-mix(in srgb, var(--chat-source), var(--chat-sharp) var(--chat-sharpen)) var(--chat-mix), var(--chat-canvas));
-  --chat-faint: color-mix(in srgb, var(--chat-text) 64%, var(--chat-canvas));
-  --chat-fainter: color-mix(in srgb, var(--chat-text) 54%, var(--chat-canvas));
+  /* Dark text is white already, so 对比度 above 100 lifts the quieter tones as well. */
+  --chat-faint: color-mix(in srgb, var(--chat-text) calc(64% + 0.2 * var(--chat-sharpen)), var(--chat-canvas));
+  --chat-fainter: color-mix(in srgb, var(--chat-text) calc(54% + 0.2 * var(--chat-sharpen)), var(--chat-canvas));
   --chat-surface: color-mix(in srgb, var(--chat-text) 6%, var(--chat-canvas));
   --chat-hover: color-mix(in srgb, var(--chat-text) 5%, transparent);
   --chat-border: color-mix(in srgb, var(--chat-text) 13%, var(--chat-canvas));
+  /* Glass, for the prompt bubble and the composer: a fill, a lit top edge, a hairline ring and a
+     soft shade in place of borders. The composer also sits in a 4px frame with a line around it. */
+  --chat-bubble-fill: #131317;
+  --chat-bubble-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.06),
+    0 0 0 1px rgb(255 255 255 / 0.075),
+    0 20px 44px -12px rgb(0 0 0 / 0.375),
+    0 3px 10px -2px rgb(0 0 0 / 0.275);
+  /* Small controls that pass over messages: a step above a bubble, so they never merge with one. */
+  --chat-float-fill: #1d1d21;
+  --chat-composer-fill: #15151a;
+  --chat-composer-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.08),
+    0 0 0 1px rgb(255 255 255 / 0.075),
+    0 0 0 4px #0d0d11,
+    0 0 0 5px rgb(255 255 255 / 0.065),
+    0 18px 40px -12px rgb(0 0 0 / 0.36),
+    0 2px 8px -2px rgb(0 0 0 / 0.25);
+  --chat-composer-shadow-focus:
+    inset 0 1px 0 rgb(255 255 255 / 0.11),
+    0 0 0 1px rgb(255 255 255 / 0.105),
+    0 0 0 4px #0d0d11,
+    0 0 0 5px rgb(255 255 255 / 0.08),
+    0 20px 44px -12px rgb(0 0 0 / 0.4),
+    0 2px 8px -2px rgb(0 0 0 / 0.28);
   /* The Bot's Markdown styles, fed the chat's colours. */
   --bot-secondary: var(--chat-faint);
   --bot-tertiary: var(--chat-fainter);
@@ -40,12 +77,69 @@
   background: var(--chat-canvas);
   font-family: var(--chat-font);
   font-size: var(--chat-font-size);
+  font-weight: 350;
+  font-variant-ligatures: no-contextual;
+  font-variation-settings: "ROND" var(--gsf-rond), "wdth" var(--gsf-wdth) var(--gsf-wght,);
   line-height: var(--chat-line-height);
-  -webkit-font-smoothing: antialiased;
+  -webkit-font-smoothing: auto;
 }
 
 [data-theme="light"] .chat-view {
+  --chat-source: #1c1c1e;
   --chat-sharp: #000000;
+  --chat-bubble-fill: #f4f4f6;
+  --chat-bubble-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.4),
+    0 0 0 1px rgb(0 0 0 / 0.055),
+    0 12px 28px -14px rgb(0 0 0 / 0.1),
+    0 2px 6px -2px rgb(0 0 0 / 0.05);
+  --chat-float-fill: #ffffff;
+  --chat-composer-fill: #ffffff;
+  --chat-composer-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.9),
+    0 0 0 1px rgb(0 0 0 / 0.08),
+    0 0 0 4px #f7f7f9,
+    0 0 0 5px rgb(0 0 0 / 0.045),
+    0 16px 36px -14px rgb(0 0 0 / 0.12),
+    0 2px 8px -2px rgb(0 0 0 / 0.05);
+  --chat-composer-shadow-focus:
+    inset 0 1px 0 rgb(255 255 255 / 0.9),
+    0 0 0 1px rgb(0 0 0 / 0.13),
+    0 0 0 4px #f7f7f9,
+    0 0 0 5px rgb(0 0 0 / 0.06),
+    0 20px 42px -14px rgb(0 0 0 / 0.16),
+    0 2px 8px -2px rgb(0 0 0 / 0.06);
+}
+
+/* Bold is soft in ELO Sans (490). Chinese has no axis to follow and takes its Semibold from 600. */
+:where(.chat-view) :is(b, strong) {
+  --gsf-wght: , "wght" 490;
+  font-weight: 600;
+}
+
+/* A heading is heavier than that already. */
+:where(.chat-view) :is(h1, h2, h3, h4, h5, h6) :is(b, strong) {
+  --gsf-wght: initial;
+}
+
+.chat-view :is(h1, h2, h3, h4, h5, h6, b, strong) {
+  font-variation-settings: "ROND" var(--gsf-rond), "wdth" var(--gsf-wdth) var(--gsf-wght,);
+}
+
+.chat-view .bot-markdown :is(i, em) {
+  --gsf-slnt: -10;
+  font-variation-settings: "ROND" var(--gsf-rond), "wdth" var(--gsf-wdth), "slnt" var(--gsf-slnt) var(--gsf-wght,);
+}
+
+/* Inter, the system font, a custom family or a terminal's: their own axes, and 400 to read in. */
+.chat-view:is([data-chat-font="inter"], [data-chat-font="system"], [style*="--chat-font:"]:not([style*="ELO Sans"])) {
+  font-weight: 400;
+  font-variation-settings: normal;
+}
+
+.chat-view:is([data-chat-font="inter"], [data-chat-font="system"], [style*="--chat-font:"]:not([style*="ELO Sans"]))
+  :is(h1, h2, h3, h4, h5, h6, b, strong, i, em) {
+  font-variation-settings: normal;
 }
 
 .chat-view ::selection {
@@ -78,21 +172,89 @@
   --chat-source: var(--skin-text, var(--mac-text));
 }
 
+/* A skin or 匹配终端外观 brings its own palette, which may be light under a dark theme or the other
+   way round. The glass, its shade, the links and the focus ring are mixed from that palette. */
+.hub-layout[data-skin] .chat-view,
+.chat-view[data-matching-terminal] {
+  --chat-shade: oklch(from var(--chat-canvas) 0 0 0 / calc(0.42 - 0.32 * l));
+  --chat-ring: color-mix(in srgb, var(--chat-text) 9%, transparent);
+  --chat-frame: color-mix(in srgb, var(--chat-text) 2.5%, var(--chat-canvas));
+  --chat-bubble-fill: color-mix(in srgb, var(--chat-text) 5%, var(--chat-canvas));
+  --chat-bubble-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.05),
+    0 0 0 1px var(--chat-ring),
+    0 20px 44px -12px var(--chat-shade),
+    0 3px 10px -4px var(--chat-shade);
+  --chat-float-fill: color-mix(in srgb, var(--chat-text) 10%, var(--chat-canvas));
+  --chat-composer-fill: color-mix(in srgb, var(--chat-text) 6%, var(--chat-canvas));
+  --chat-composer-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.06),
+    0 0 0 1px var(--chat-ring),
+    0 0 0 4px var(--chat-frame),
+    0 0 0 5px color-mix(in srgb, var(--chat-text) 7%, transparent),
+    0 18px 40px -12px var(--chat-shade),
+    0 2px 8px -4px var(--chat-shade);
+  --chat-composer-shadow-focus:
+    inset 0 1px 0 rgb(255 255 255 / 0.08),
+    0 0 0 1px color-mix(in srgb, var(--chat-text) 15%, transparent),
+    0 0 0 4px var(--chat-frame),
+    0 0 0 5px color-mix(in srgb, var(--chat-text) 9%, transparent),
+    0 20px 44px -12px var(--chat-shade),
+    0 2px 8px -4px var(--chat-shade);
+  --mac-link: oklch(from var(--chat-canvas) calc(0.74 - 0.2 * l) 0.15 265);
+  --mac-focus-color: color-mix(in srgb, var(--chat-text) 45%, transparent);
+  --mac-focus-ring: 0 0 0 2px var(--mac-focus-color);
+}
+
+/* Messages dissolve into the canvas above the composer instead of being cut off by the dock. The
+   second layer keeps the scrollbar whole, and its track takes the canvas. */
 .chat-view__scroll {
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  scrollbar-color: color-mix(in srgb, var(--chat-text) 26%, transparent) transparent;
+  scrollbar-gutter: stable both-edges;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent), linear-gradient(#000, #000);
+  mask-position: 0 0, 100% 0;
+  mask-repeat: no-repeat;
+  mask-size: 100% 100%, 14px 100%;
 }
 
-.chat-view__column {
-  display: flex;
+:root[data-performance-mode="true"] .chat-view__scroll {
+  mask-image: none;
+}
+
+.chat-view__column,
+.chat-view__dock {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
+  max-width: calc(var(--chat-width) + 2 * var(--chat-gutter));
+  margin-inline: auto;
+  padding-inline: var(--chat-gutter);
+}
+
+@container chat-view (max-width: 799px) {
+  .chat-view__column, .chat-view__dock { --chat-gutter: 16px; }
+}
+
+@container chat-view (max-width: 559px) {
+  .chat-view__column, .chat-view__dock { --chat-gutter: 12px; }
+  /* 56px is the room its actions take beside it. */
+  .chat-view__column .chat-row--user { max-width: min(90%, 100% - 56px); }
+}
+
+.chat-view__column {
+  /* Classic scrollbars reserve both edges. Deduct only the space they take
+     inside the reading column so the dock and messages still line up. */
+  --column-limit: calc(var(--chat-width) + 2 * var(--chat-gutter));
+  --reserved: calc(min(100cqi, var(--column-limit)) - min(100%, var(--column-limit)));
+  padding-inline: max(0px, calc(var(--chat-gutter) - var(--reserved) / 2));
+  display: flex;
   min-height: 100%;
   flex-direction: column;
-  gap: 10px;
-  padding: 18px var(--chat-gutter) 22px;
+  gap: var(--chat-row-gap);
+  padding-block: var(--chat-column-top) var(--chat-column-bottom);
 }
 
 .chat-view__earlier {
@@ -106,10 +268,11 @@
 .chat-view__latest {
   height: 26px;
   padding: 0 12px;
-  border: 1px solid var(--chat-border);
-  border-radius: 13px;
+  border: 0;
+  border-radius: 999px;
   color: var(--chat-faint);
-  background: var(--chat-canvas);
+  background: var(--chat-float-fill);
+  box-shadow: var(--chat-bubble-shadow);
   font: inherit;
   font-size: 12px;
   line-height: 1;
@@ -118,7 +281,7 @@
 .chat-view__earlier button:hover:not(:disabled),
 .chat-view__latest:hover {
   color: var(--chat-text);
-  background: var(--chat-surface);
+  background: color-mix(in srgb, var(--chat-text) 6%, var(--chat-float-fill));
 }
 
 .chat-view__earlier small {
@@ -132,7 +295,6 @@
   bottom: calc(100% + 8px);
   left: 50%;
   transform: translateX(-50%);
-  box-shadow: var(--mac-shadow-card);
 }
 
 .chat-view__empty {
@@ -163,28 +325,51 @@
 /* Rows */
 
 .chat-row {
+  box-sizing: border-box;
   min-width: 0;
-  max-width: var(--chat-width);
+  width: 100%;
+  max-width: 100%;
   overflow-wrap: anywhere;
 }
 
+/* The row, not the bubble, is held to 80%: it shrinks to the bubble, which then wraps only at that width. */
 .chat-row--user {
   display: flex;
-  max-width: min(80%, var(--chat-width));
+  width: auto;
+  max-width: 80%;
   flex-direction: column;
   align-items: flex-end;
   align-self: flex-end;
-  gap: 3px;
-  margin: 6px 0 2px;
+  position: relative;
+  gap: 2px;
+  margin: 8px 0 10px;
+  scroll-margin-top: 24px;
+}
+
+/* A new turn stands further from the last one than the rows within a turn do from each other. */
+.chat-row--user:not(:first-child),
+.chat-turn--latest:not(:first-child) > .chat-row--user:first-child {
+  margin-top: 28px;
+}
+
+/* The latest turn reserves most of the pane, so a sent prompt settles near the top and the reply has
+   room to grow below it. It must stay unpositioned: rows are found by offsetTop from the scroller. */
+.chat-turn--latest {
+  display: flex;
+  flex-direction: column;
+  gap: var(--chat-row-gap);
+  min-height: max(0px, calc(0.75 * var(--chat-viewport-h, 0px) - 50px));
 }
 
 .chat-row__bubble {
   box-sizing: border-box;
   max-width: 100%;
-  padding: 8px 13px;
-  border: 1px solid var(--chat-border);
-  border-radius: 14px;
-  background: var(--chat-surface);
+  min-width: 0;
+  padding: 9px 14px;
+  border: 0;
+  border-radius: 20px;
+  background: var(--chat-bubble-fill);
+  box-shadow: var(--chat-bubble-shadow);
 }
 
 .chat-row--pending .chat-row__bubble {
@@ -197,9 +382,12 @@
 }
 
 .chat-row--assistant {
+  position: relative;
   content-visibility: auto;
   contain-intrinsic-block-size: auto 36px;
-  padding: 2px 0;
+  padding: 0;
+  /* The row clips its paint; leave room for the floating toolbar's edge. */
+  overflow-clip-margin: 8px;
 }
 
 .chat-view .bot-markdown :not(pre) > code {
@@ -211,17 +399,23 @@
   word-break: break-all;
 }
 
+.chat-row :is(pre, table) {
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 .chat-view .bot-markdown pre {
   border: 1px solid var(--chat-border);
 }
 
 /* Tool calls, results and reasoning: one quiet line each, opening to their detail. */
 .chat-row--line {
-  margin: -5px 0;
+  margin: calc(var(--chat-row-gap) / -2) 0;
 }
 
-.chat-row--line + .chat-row:not(.chat-row--line) {
-  margin-top: 4px;
+.chat-row--line + .chat-row:not(.chat-row--line, .chat-row--user) {
+  margin-top: calc(var(--chat-row-gap) / 2);
 }
 
 .chat-line {
@@ -254,7 +448,7 @@
 
 .chat-line:focus-visible {
   outline: none;
-  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--mac-accent, #30d158) 55%, transparent);
+  box-shadow: inset var(--mac-focus-ring);
 }
 
 .chat-line__chevron {
@@ -290,6 +484,7 @@
   overflow: hidden;
   font-family: var(--mac-mono, ui-monospace, Menlo, monospace);
   font-size: 0.92em;
+  font-weight: 400;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -446,7 +641,7 @@
 }
 
 .chat-prompt__own:focus {
-  border-color: color-mix(in srgb, var(--mac-accent, #30d158) 70%, transparent);
+  border-color: var(--mac-focus-color);
 }
 
 .chat-prompt__actions {
@@ -493,10 +688,7 @@
 /* The dock: what the Agent is doing, and the message box. */
 .chat-view__dock {
   position: relative;
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  padding: 8px var(--chat-gutter) 14px;
+  padding-block: var(--chat-dock-top) var(--chat-dock-bottom);
 }
 
 .chat-view__status {
@@ -564,11 +756,11 @@
   .chat-line__chevron { transition: none; }
 }
 
-/* Keep the same card, text metrics and toolbar as Bot, even with custom transcript fonts. */
+/* Shared by Work and Daily conversations. */
 .chat-composer-stack {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
+  gap: var(--chat-card-gap);
 }
 
 .chat-composer {
@@ -579,18 +771,41 @@
   gap: 2px;
   container-type: inline-size;
   padding: 8px 10px;
-  border: 1px solid var(--mac-field-border);
-  border-radius: var(--mac-radius-xl, 14px);
-  color: var(--mac-text);
-  background: var(--mac-card);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 4%);
+  border: 0;
+  border-radius: 20px;
+  color: var(--chat-text, var(--mac-text));
+  background: var(--chat-composer-fill, var(--mac-card));
+  box-shadow: var(--chat-composer-shadow);
   font: 13px var(--mac-font);
-  transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
+  font-variant-ligatures: no-contextual;
+  transition: box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .chat-composer:focus-within {
-  border-color: color-mix(in srgb, var(--mac-text) 22%, var(--mac-field-border));
-  box-shadow: 0 2px 10px rgb(0 0 0 / 6%);
+  box-shadow: var(--chat-composer-shadow-focus);
+}
+
+/* The frame is drawn 5px outside the box. Whatever is docked above keeps its own gap on top of that,
+   so the first of these is padding: a margin would collapse into the card's. */
+.chat-view__dock > :not(.chat-view__latest) + .chat-composer-stack {
+  padding-top: 5px;
+}
+
+.chat-composer-stack > * + .chat-composer {
+  margin-top: 5px;
+}
+
+/* The glass takes a borrowed palette's colour, so the controls on it take that palette's text. */
+.hub-layout[data-skin] .chat-composer,
+.chat-view[data-matching-terminal] .chat-composer {
+  --mac-text: var(--chat-text);
+  --mac-secondary: var(--chat-faint);
+  --mac-tertiary: var(--chat-fainter);
+  --mac-control: color-mix(in srgb, var(--chat-text) 8%, transparent);
+  --mac-control-hover: color-mix(in srgb, var(--chat-text) 13%, transparent);
+  --mac-primary: var(--chat-text);
+  --mac-primary-hover: color-mix(in srgb, var(--chat-text) 88%, var(--chat-canvas));
+  --mac-on-primary: var(--chat-canvas);
 }
 
 .chat-composer--off {
@@ -600,15 +815,15 @@
 .chat-composer > textarea {
   box-sizing: border-box;
   width: 100%;
-  min-height: 38px;
+  min-height: 30px;
   max-height: 140px;
-  padding: 7px 9px 5px;
+  padding: 4px 6px;
   border: 0;
   outline: 0;
   resize: none;
   color: inherit;
   background: transparent;
-  font: inherit;
+  font-family: var(--chat-font);
   font-size: 14px;
   line-height: 22px;
 }
@@ -1065,7 +1280,7 @@
 }
 
 .chat-composer__bar button:focus-visible {
-  outline: 3px solid color-mix(in srgb, var(--mac-accent) 45%, transparent);
+  outline: 2px solid var(--mac-focus-color);
   outline-offset: 1px;
 }
 
@@ -1172,7 +1387,7 @@
   display: grid;
   min-width: 0;
   min-height: 0;
-  background: var(--mac-window, #1b1b1d);
+  background: var(--mac-window, #08080a);
 }
 
 .structured-chat-pane--hidden {
@@ -1217,7 +1432,7 @@
 }
 
 .structured-chat-pane__action-btn:focus-visible {
-  outline: 2px solid var(--mac-blue, #3b82f6);
+  outline: 2px solid var(--mac-focus-color);
   outline-offset: 1px;
 }
 
@@ -1328,7 +1543,7 @@
   opacity: 0.5;
 }
 
-/* Row hover/focus actions (Edit from here / Rewind & Fork Side Chat) */
+/* Copy, rewind and fork. A finished turn keeps them in view; elsewhere they answer hover and focus. */
 .chat-row-actions-wrap {
   display: flex;
   flex-direction: column;
@@ -1336,34 +1551,70 @@
   margin-top: 2px;
 }
 
+/* Beside the bubble and out of the flow, so a prompt costs no height for them. The padding is part
+   of the row, which keeps the hover while the pointer crosses the gap. */
 .chat-row--user .chat-row-actions-wrap {
+  position: absolute;
+  top: 50%;
+  inset-inline-end: 100%;
   align-items: flex-end;
+  width: max-content;
+  margin: 0;
+  padding-inline-end: 6px;
+  translate: 0 -50%;
+}
+
+/* A panel or a message below the buttons needs the row's width: back into the flow. */
+.chat-row--user .chat-row-actions-wrap:has(.chat-rewind-panel, .chat-row-actions__error, .chat-row-actions__feedback) {
+  position: static;
+  width: auto;
+  max-width: 100%;
+  margin-top: 4px;
+  padding-inline-end: 0;
+  translate: none;
 }
 
 .chat-row-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
+  pointer-events: none;
   opacity: 0;
   transition: opacity 120ms ease;
 }
 
+.chat-row--turn-end .chat-row-actions,
 .chat-row:hover .chat-row-actions,
 .chat-row:focus-within .chat-row-actions {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .chat-row-actions__btn {
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid var(--chat-border);
-  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
   color: var(--chat-faint);
-  background: var(--chat-canvas);
+  background: transparent;
   font: inherit;
-  font-size: 11px;
   line-height: 1;
   cursor: pointer;
+}
+
+.chat-row-actions__btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.chat-row-actions__time {
+  margin-inline-start: 6px;
+  color: var(--chat-fainter);
+  font-size: 11.5px;
 }
 
 .chat-row-actions__btn:hover:not(:disabled) {
@@ -1381,6 +1632,21 @@
   margin: 0;
   color: var(--mac-danger-text, #ff8a84);
   font-size: 11.5px;
+}
+
+/* Mid-turn, a hidden toolbar would leave a gap in the reply. It floats over the end of the last line. */
+.chat-row--assistant .chat-row-actions-wrap[data-variant="inline"]:not(:has(.chat-row-actions__error)) {
+  position: absolute;
+  inset-inline-end: 0;
+  bottom: -2px;
+  margin: 0;
+}
+
+.chat-row-actions-wrap[data-variant="inline"] > .chat-row-actions {
+  padding: 1px;
+  border-radius: 999px;
+  background: var(--chat-float-fill);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--chat-text) 7.5%, transparent);
 }
 
 .chat-rewind-panel {
@@ -1656,43 +1922,60 @@
   }
 }
 
-/* Floating selection toolbar ("Cite") */
+/* Floating selection toolbar ("引用 ⌘L | 侧边提问 ⌘E") */
 .chat-citation-selection-bar {
   position: fixed;
   z-index: 30;
+  display: inline-flex;
+  align-items: center;
   transform: translateX(-50%);
-  padding: 3px;
+  padding: 0;
+  overflow: hidden;
   border: 1px solid var(--chat-border);
   border-radius: 999px;
-  background: var(--chat-canvas);
-  box-shadow: var(--mac-shadow-card, 0 6px 20px rgba(0, 0, 0, 0.28));
+  background: var(--mac-elevated, var(--chat-canvas));
+  box-shadow: var(--mac-shadow-card, 0 4px 18px rgba(0, 0, 0, 0.22));
 }
 
 .chat-citation-selection-bar__btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 10px;
+  gap: 6px;
+  height: 30px;
+  padding: 0 13px;
   border: 0;
-  border-radius: 999px;
+  border-radius: 0;
   color: var(--chat-text);
-  background: var(--chat-surface);
+  background: transparent;
   font: inherit;
-  font-size: 12px;
-  font-weight: 550;
+  font-size: 12.5px;
+  font-weight: 500;
   line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
 }
 
 .chat-citation-selection-bar__btn:hover {
-  color: var(--mac-on-primary, #121214);
-  background: var(--mac-primary, #f2f2f4);
+  background: var(--chat-hover);
 }
 
 .chat-citation-selection-bar__btn:focus-visible {
   outline: none;
-  box-shadow: var(--mac-focus-ring);
+  box-shadow: inset var(--mac-focus-ring);
+}
+
+.chat-citation-selection-bar__divider {
+  width: 1px;
+  height: 16px;
+  flex: none;
+  background: var(--chat-border);
+}
+
+.chat-citation-selection-bar__kbd {
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--chat-fainter);
 }
 
 /* Attached citation chips above the composer textarea */
@@ -1718,7 +2001,7 @@
 
 .chat-citation-chip--editing {
   flex: 1 1 280px;
-  border-color: color-mix(in srgb, var(--mac-accent, #30d158) 55%, var(--chat-border));
+  border-color: var(--mac-focus-color);
 }
 
 .chat-citation-chip__row {
@@ -1832,7 +2115,7 @@
 }
 
 .chat-citation-chip__input:focus {
-  border-color: color-mix(in srgb, var(--mac-accent, #30d158) 65%, var(--chat-border));
+  border-color: var(--mac-focus-color);
 }
 
 .chat-citation-chip__editor-btn {
@@ -1992,7 +2275,7 @@
 }
 
 .chat-stash__search:focus {
-  border-color: color-mix(in srgb, var(--mac-accent, #30d158) 60%, var(--chat-border));
+  border-color: var(--mac-focus-color);
 }
 
 .chat-stash__empty {
@@ -2614,8 +2897,9 @@
   line-height: 1.45;
 }
 
-/* P1-3: Off-screen chat rows skip layout & paint work; spacer holds virtualized height. */
-.chat-row {
+/* P1-3: Off-screen chat rows skip layout & paint work; spacer holds virtualized height.
+   Prompts opt out: the containment would clip the bubble's shade and the actions beside it. */
+.chat-row:where(:not(.chat-row--user)) {
   content-visibility: auto;
   contain-intrinsic-size: auto 88px;
 }
@@ -2798,17 +3082,22 @@
 
 .chat-status__action {
   margin-left: 6px;
-  padding: 2px 8px;
-  border: 1px solid var(--chat-border);
-  border-radius: 6px;
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 999px;
   color: var(--chat-text);
-  background: var(--chat-surface);
+  background: color-mix(in srgb, var(--chat-text) 7.5%, transparent);
   font-size: 11.5px;
   cursor: pointer;
 }
 
 .chat-status__action:hover:not(:disabled) {
-  background: var(--chat-hover);
+  background: color-mix(in srgb, var(--chat-text) 12%, transparent);
+}
+
+.chat-status__action:focus-visible {
+  outline: none;
+  box-shadow: var(--mac-focus-ring);
 }
 
 /* The branch joins the permission control on the left. The model and effort follow the spacer. */
@@ -2857,13 +3146,15 @@
   flex: none;
 }
 
+/* A still, soft dot: a ring with one bright side reads as a spinner. */
 .chat-control-model-mark {
-  width: 13px;
-  height: 13px;
+  width: 6px;
+  height: 6px;
   flex: 0 0 auto;
-  border: 3px solid var(--mac-control-hover);
-  border-top-color: var(--mac-secondary);
+  margin-inline: 3px;
   border-radius: 50%;
+  background: var(--mac-secondary);
+  box-shadow: 0 0 0 3px var(--mac-control-hover);
 }
 
 .chat-permission-picker__trigger:is(:hover, :focus-within):not(:disabled),
@@ -3285,4 +3576,15 @@ button.chat-control-pill:is(:hover, :focus-within):not(:disabled) {
 @keyframes chat-dictate-pulse {
   0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--mac-danger, #ff453a) 45%, transparent); }
   50% { box-shadow: 0 0 0 5px transparent; }
+}
+
+/* Forced colours drop shadows, and with them the edges that glass draws. */
+@media (forced-colors: active) {
+  .chat-row__bubble,
+  .chat-composer,
+  .chat-view__earlier button,
+  .chat-view__latest,
+  .chat-status__action {
+    border: 1px solid ButtonBorder;
+  }
 }

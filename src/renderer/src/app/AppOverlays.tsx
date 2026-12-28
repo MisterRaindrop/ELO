@@ -115,6 +115,7 @@ export interface AppOverlaysProps {
   closePalette: () => void;
   floatingChatOpen: boolean;
   setFloatingChatOpen: Dispatch<SetStateAction<boolean>>;
+  floatingChatPrefill?: { id: number; text: string };
   dailyChats: DailyChats;
   floatingChatContext?: FloatingChatContext;
   rightDrawerOpen?: boolean;
@@ -190,6 +191,7 @@ export function AppOverlays({
   closePalette,
   floatingChatOpen,
   setFloatingChatOpen,
+  floatingChatPrefill,
   dailyChats,
   floatingChatContext,
   rightDrawerOpen,
@@ -508,6 +510,7 @@ export function AppOverlays({
         dailyChats={dailyChats}
         workContext={floatingChatContext}
         rightDrawerOpen={rightDrawerOpen}
+        prefillRequest={floatingChatPrefill}
         onClose={() => setFloatingChatOpen(false)}
         onOpenSettings={(page) => {
           setFloatingChatOpen(false);

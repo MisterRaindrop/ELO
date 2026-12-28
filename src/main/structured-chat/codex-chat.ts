@@ -36,7 +36,11 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
-import type { ChatContextUsage, ChatImage, ChatOptionState, ChatPrompt } from "../../shared/structured-chat";
+import type { ChatContextUsage, ChatImage, ChatLiveModelOption, ChatOptionState, ChatPrompt } from "../../shared/structured-chat";
+import type {
+  ChatApprovalDiff, ChatDecision, ChatInteractionSource, ChatPermissionInteraction, ChatPromptAnswerOutcome,
+  ChatQuestion, ChatQuestionAnswer,
+} from "../../shared/chat-interaction";
 import { codexLimitResetsAt } from "../agents/agent-backend";
 import { agentLaunchFlags, applySandboxToCommand, readAgentSandboxSettings, type AgentSandboxSettingsStore } from "../sessions/agent-launch";
 import { AgentProcess, describeAgentExit, type AgentExit, type AgentLaunch } from "./agent-process";
@@ -56,6 +60,53 @@ const DECISION_LABELS: Record<Decision, string> = {
   decline: "拒绝",
   cancel: "拒绝并停止这一轮",
 };
+function offeredDecisions(params: Record_): readonly unknown[] {
+  if (params.availableDecisions == null) return DECISIONS;
+  return Array.isArray(params.availableDecisions) ? params.availableDecisions : [];
+}
+
+function interactionSource(params: Record_): ChatInteractionSource {
+  return {
+    agent: "codex", transport: "codex",
+    ...(typeof params.turnId === "string" ? { turnId: params.turnId } : {}),
+    ...(typeof params.itemId === "string" ? { toolCallId: params.itemId } : {}),
+  };
+}
+
+function approvalDiffs(files: unknown): ChatApprovalDiff[] {
+  if (!Array.isArray(files)) return [];
+  return files.flatMap((file) => {
+    if (typeof file?.path !== "string") return [];
+    const next = file.kind?.move_path ?? file.kind?.movePath ?? file.movePath;
+    const type = file.kind?.type ?? file.kind;
+    const kind = typeof next === "string" ? "rename" : type === "add" ? "create" : type === "delete" ? "delete" : "modify";
+    return [{
+      path: file.path, kind,
+      ...(typeof next === "string" ? { newPath: next } : {}),
+      ...(typeof file.diff === "string" ? { unifiedDiff: file.diff } : {}),
+    }];
+  });
+}
+
+function permissionGroups(permissions: Record_): ChatPermissionInteraction["permissionsSummary"] {
+  const groups = new Map<string, string[]>();
+  function collect(key: string, value: unknown): void {
+    if (value == null) return;
+    if (typeof value === "object" && !Array.isArray(value)) {
+      for (const [name, child] of Object.entries(value)) collect(key ? key + "." + name : name, child);
+      return;
+    }
+    const scope = /network/i.test(key) ? "网络" : /write/i.test(key) ? "写入" : /read/i.test(key) ? "读取" : "其他";
+    const entries = groups.get(scope) ?? [];
+    for (const entry of Array.isArray(value) ? value : [value]) {
+      entries.push(key + "：" + JSON.stringify(entry));
+    }
+    groups.set(scope, entries);
+  }
+  collect("", permissions);
+  return Array.from(groups, ([scope, entries]) => ({ scope, entries }));
+}
+
 const HANDSHAKE_TIMEOUT_MS = 60_000;
 const CALL_TIMEOUT_MS = 60_000;
 
@@ -96,6 +147,11 @@ export function codexLaunchSettings(launch: Pick<ConnectionLaunch, "model" | "ef
         "-c", "sandbox_workspace_write.network_access=false",
       );
     }
+  } else if (!launch.permission || launch.permission === "default") {
+    // Explicit "default" (Ask) policy overrides user-global ~/.codex/config.toml settings such as
+    // `approval_policy = "never"` or `sandbox_mode = "danger-full-access"`.
+    thread.sandbox = "workspace-write";
+    thread.approvalPolicy = "untrusted";
   }
   return { args, thread };
 }
@@ -182,6 +238,7 @@ export class CodexChat implements ChatConnection {
   private readonly autoReviewer = new StructuredChatAutoReviewer();
   /** Recent patch items supply paths when the approval RPC only carries an item id. */
   private readonly pendingFileChanges = new Map<string, unknown[]>();
+  private diffRevision = 0;
   private readonly ready: Promise<void>;
   private sending: Promise<unknown> = Promise.resolve();
   /** Bytes of messages sent but not written to Codex yet (waiting for the one before, or for the thread). */
@@ -344,6 +401,7 @@ export class CodexChat implements ChatConnection {
         ? {
             ...(this.settings.thread.approvalPolicy ? { approvalPolicy: this.settings.thread.approvalPolicy } : {}),
             ...(this.settings.thread.sandbox ? { sandboxPolicy: { type: this.settings.thread.sandbox === "read-only" ? "readOnly" : this.settings.thread.sandbox === "workspace-write" ? "workspaceWrite" : "dangerFullAccess" } } : {}),
+            ...(this.permission !== "full" ? { approvalsReviewer: "user" } : {}),
           }
         : {};
       const optionOverrides: Record<string, unknown> = {};
@@ -370,7 +428,7 @@ export class CodexChat implements ChatConnection {
             return;
           }
           if (seq !== undefined) this.turnSequences.set(turnId, seq);
-          this.turnId = turnId;
+          this.beginTurn(turnId);
           this.sink.activity("working");
         }
       });
@@ -387,6 +445,36 @@ export class CodexChat implements ChatConnection {
     await this.call("turn/interrupt", { threadId: this.threadId, turnId: this.turnId }, 10_000);
   }
 
+  async forkAtTurn(anchor: { eventId: string; turnId?: string; providerMessageId?: string }): Promise<{ sessionId: string } | undefined> {
+    await this.ready;
+    if (!this.threadId || this.closing || this.finished) return undefined;
+    try {
+      const result = await this.call("thread/fork", {
+        threadId: this.threadId, ...(anchor.turnId ? { lastTurnId: anchor.turnId } : {}),
+      }, CALL_TIMEOUT_MS) as Record_;
+      const sessionId = result?.thread?.id ?? result?.threadId;
+      if (typeof sessionId === "string" && sessionId && sessionId !== this.threadId) return { sessionId };
+    } catch (error) {
+      if (!(error instanceof RpcError && (error.code === -32601 || error.code === -32602))) throw error;
+    }
+    return undefined;
+  }
+
+  async revertBeforeTurn(anchor: { eventId: string; turnId?: string; providerMessageId?: string }): Promise<boolean> {
+    if (!anchor.turnId) return false;
+    await this.ready;
+    if (!this.threadId || this.turnId || this.closing || this.finished) return false;
+    try {
+      const result = await this.call("thread/revert", {
+        threadId: this.threadId, beforeTurnId: anchor.turnId,
+      }, CALL_TIMEOUT_MS) as Record_ | false;
+      return Boolean(result && result.success !== false && result.reverted !== false);
+    } catch (error) {
+      if (error instanceof RpcError && (error.code === -32601 || error.code === -32602)) return false;
+      throw error;
+    }
+  }
+
   async setPermission(permission: NewSessionPermission): Promise<{ applied: "immediate" | "next_turn" }> {
     this.permission = permission;
     this.permissionUpdated = true;
@@ -399,8 +487,7 @@ export class CodexChat implements ChatConnection {
       for (const promptIdValue of [...this.requestPrompts.values()]) {
         const pending = this.sink.prompts.find(promptIdValue);
         if (pending && pending.prompt.kind === "permission") {
-          const acceptOption = pending.prompt.options.find((opt) => opt.id === "acceptForSession")
-            ?? pending.prompt.options.find((opt) => opt.id === "accept");
+          const acceptOption = pending.prompt.options.find((opt) => opt.id === "accept");
           if (acceptOption) {
             try {
               pending.answer([acceptOption.id], undefined);
@@ -478,6 +565,8 @@ export class CodexChat implements ChatConnection {
       cwd: this.launch.cwd, ...permissions,
       ...(this.launch.dailyPolicy ? {
         approvalsReviewer: "user", runtimeWorkspaceRoots: [this.launch.cwd], config: await this.dailyThreadConfig(),
+      } : this.permission !== "full" ? {
+        approvalsReviewer: "user",
       } : {}),
     };
     const start = (): Promise<unknown> => this.call("thread/start", { ...settings, ...(model ? { model } : {}) }, HANDSHAKE_TIMEOUT_MS);
@@ -517,6 +606,59 @@ export class CodexChat implements ChatConnection {
     this.sink.started?.();
     if (typeof opened.model === "string" && opened.model) this.sink.model(opened.model);
     this.sink.changed();
+    void this.refreshLiveOptions();
+  }
+
+  private async refreshLiveOptions(): Promise<void> {
+    const validEfforts = new Set<string>(["low", "medium", "high", "xhigh", "max"]);
+    try {
+      const models: ChatLiveModelOption[] = [];
+      const seen = new Set<string>();
+      let cursor: string | undefined;
+      for (let pageIndex = 0; pageIndex < 8; pageIndex += 1) {
+        if (this.closing || this.finished) return;
+        const page = await this.call("model/list", {
+          limit: 100,
+          includeHidden: false,
+          ...(cursor ? { cursor } : {}),
+        }, HANDSHAKE_TIMEOUT_MS) as {
+          data?: Array<{
+            model?: string;
+            id?: string;
+            displayName?: string;
+            supportedReasoningEfforts?: Array<{ reasoningEffort?: string } | string>;
+          }>;
+          nextCursor?: string | null;
+        } | undefined;
+        if (this.closing || this.finished) return;
+        for (const entry of Array.isArray(page?.data) ? page.data : []) {
+          const id = (typeof entry?.model === "string" ? entry.model : typeof entry?.id === "string" ? entry.id : "").trim();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          const label = typeof entry?.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : id;
+          const supportedEfforts = Array.isArray(entry?.supportedReasoningEfforts)
+            ? [...new Set(
+                entry.supportedReasoningEfforts
+                  .map((item) => typeof item === "string" ? item : item?.reasoningEffort)
+                  .filter((effort): effort is NewSessionEffort => typeof effort === "string" && validEfforts.has(effort)),
+              )]
+            : undefined;
+          models.push({
+            id,
+            label,
+            ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
+          });
+        }
+        cursor = typeof page?.nextCursor === "string" && page.nextCursor.trim() ? page.nextCursor.trim() : undefined;
+        if (!cursor) break;
+      }
+      if (models.length > 0 && !this.closing && !this.finished) {
+        this.sink.liveOptions?.({ models });
+        this.sink.changed();
+      }
+    } catch {
+      // Older Codex app-server builds or minimal test stubs may not implement model/list.
+    }
   }
 
   private async dailyThreadConfig(): Promise<Record<string, unknown>> {
@@ -595,6 +737,15 @@ export class CodexChat implements ChatConnection {
     return typeof params.threadId !== "string" || !this.threadId || params.threadId === this.threadId;
   }
 
+  private beginTurn(turnId: string): void {
+    if (this.turnId === turnId) return;
+    if (this.turnId) this.pendingFileChanges.clear();
+    this.turnId = turnId;
+    this.diffRevision = 0;
+    this.sink.turnDiff?.(undefined);
+    this.sink.plan?.([]);
+  }
+
   private onNotification(method: string, params: Record_): void {
     // The account's limits as Codex last reported them: when a usage limit resets.
     if (method === "account/rateLimits/updated") {
@@ -602,11 +753,15 @@ export class CodexChat implements ChatConnection {
       return;
     }
     if (!this.ours(params)) return;
+    if (typeof params.turnId === "string" && (this.endedTurns.has(params.turnId) ||
+        (this.turnId && this.turnId !== params.turnId)) &&
+        (method.startsWith("turn/plan/") || method.startsWith("turn/diff/") ||
+          method === "item/plan/delta" || method.startsWith("item/fileChange/patch"))) return;
     const timeline = this.sink.timeline;
     switch (method) {
       case "turn/started":
         if (typeof params.turn?.id === "string" && this.endedTurns.has(params.turn.id)) return;
-        if (typeof params.turn?.id === "string") this.turnId = params.turn.id;
+        if (typeof params.turn?.id === "string") this.beginTurn(params.turn.id);
         this.lastError = undefined;
         this.sink.activity("working");
         return;
@@ -645,6 +800,10 @@ export class CodexChat implements ChatConnection {
         for (const id of this.requestPrompts.values()) this.sink.prompts.remove(id);
         this.requestPrompts.clear();
         this.pendingFileChanges.clear();
+        if (outcome.kind !== "completed") {
+          this.sink.plan?.([]);
+          this.sink.turnDiff?.(undefined);
+        }
         this.sink.activity("idle");
         return;
       }
@@ -671,23 +830,57 @@ export class CodexChat implements ChatConnection {
       case "item/completed":
         if (params.item && typeof params.item === "object" && typeof params.item.id === "string") this.onItem(method === "item/completed", params.item, typeof params.turnId === "string" ? params.turnId : this.turnId);
         return;
+      case "turn/plan/updated": {
+        if (!Array.isArray(params.plan)) return;
+        this.sink.plan?.(params.plan.flatMap((entry) => {
+          if (typeof entry?.step !== "string") return [];
+          const status = entry.status === "inProgress" || entry.status === "in_progress" ? "in_progress"
+            : entry.status === "completed" || entry.status === "failed" || entry.status === "skipped" ? entry.status : "pending";
+          return [{ title: entry.step, status }];
+        }));
+        return;
+      }
+      case "turn/diff/updated": {
+        const turnId = params.turnId ?? this.turnId;
+        const diff = params.diff ?? params.unifiedDiff;
+        if (typeof turnId === "string" && typeof diff === "string") {
+          this.sink.turnDiff?.({ turnId, revision: ++this.diffRevision, unifiedDiff: diff, updatedAt: new Date().toISOString() });
+        }
+        return;
+      }
+      case "item/plan/delta":
+        if (typeof params.itemId === "string" && typeof params.delta === "string") {
+          const id = "codex:" + params.itemId;
+          if (timeline.get(id)?.endedAt === undefined) {
+            timeline.appendText(id, params.delta, { kind: "assistant", turnId: params.turnId ?? this.turnId });
+          }
+        }
+        return;
       case "item/fileChange/patchUpdated":
-        if (this.launch.dailyPolicy === "approve-each" && typeof params.itemId === "string" && Array.isArray(params.changes)) {
+        if (typeof params.itemId === "string" && Array.isArray(params.changes) && timeline.get("codex:" + params.itemId)?.endedAt === undefined) {
           this.pendingFileChanges.set(params.itemId, params.changes);
         }
         return;
       case "item/agentMessage/delta":
         if (typeof params.itemId === "string" && typeof params.delta === "string") timeline.appendText(`codex:${params.itemId}`, params.delta, { kind: "assistant" });
         return;
+      case "item/reasoning/textDelta":
       case "item/reasoning/summaryTextDelta":
-        if (typeof params.itemId === "string" && typeof params.delta === "string") timeline.appendText(`codex:${params.itemId}`, params.delta, { kind: "thinking" });
+        if (typeof params.itemId === "string" && typeof params.delta === "string") {
+          const id = `codex:${params.itemId}`;
+          if (timeline.get(id)?.endedAt !== undefined) return;
+          timeline.appendText(id, params.delta, { kind: "thinking", startedAt: Date.now(), turnId: params.turnId ?? this.turnId });
+        }
         return;
       case "item/reasoning/summaryPartAdded":
         if (typeof params.itemId === "string" && timeline.get(`codex:${params.itemId}`)?.text) timeline.appendText(`codex:${params.itemId}`, "\n\n", { kind: "thinking" });
         return;
+      case "item/fileChange/outputDelta":
       case "item/commandExecution/outputDelta":
         if (typeof params.itemId === "string" && typeof params.delta === "string") {
-          timeline.appendText(`codex:${params.itemId}:result`, params.delta, { kind: "result", callID: params.itemId });
+          const tool = timeline.get(`codex:${params.itemId}`);
+          if (tool?.endedAt !== undefined) return;
+          timeline.appendText(`codex:${params.itemId}:result`, params.delta, { kind: "result", callID: params.itemId, turnId: params.turnId ?? tool?.turnId });
         }
         return;
       case "thread/tokenUsage/updated": {
@@ -705,7 +898,7 @@ export class CodexChat implements ChatConnection {
     const timeline = this.sink.timeline;
     const id = `codex:${item.id}`;
     const status = typeof item.status === "string" ? item.status : undefined;
-    const failed = completed && ((status !== undefined && status !== "completed") || (typeof item.exitCode === "number" && item.exitCode !== 0));
+    const failed = completed && (Boolean(item.error) || (status !== undefined && status !== "completed") || (typeof item.exitCode === "number" && item.exitCode !== 0));
     if (completed && turnId && !this.endedTurns.has(turnId) && (item.type === "fileChange" || item.type === "commandExecution" || item.type === "mcpToolCall")) {
       const activity = this.turnActivity.get(turnId) ?? new TurnActivityCollector();
       this.turnActivity.set(turnId, activity);
@@ -713,8 +906,19 @@ export class CodexChat implements ChatConnection {
       if (item.type === "mcpToolCall" && !failed && !item.error) activity.forge(item.server, item.tool, item.result);
       if (item.type === "commandExecution") activity.shell(item.command, item.aggregatedOutput, !failed && (status === "completed" || item.exitCode === 0));
     }
+    const previous = timeline.get(id);
+    const now = Date.now();
+    const tool = (toolKind: string, name: string, text: string): void => {
+      if (previous?.endedAt !== undefined) return;
+      timeline.upsert({
+        id, kind: "tool", name, callID: item.id, text, toolKind, turnId,
+        startedAt: previous?.startedAt ?? now,
+        toolStatus: completed ? (failed ? "failed" : "completed") : "running",
+        ...(completed ? { endedAt: now } : {}),
+      });
+    };
     const result = (text: string): void => {
-      timeline.upsert({ id: `${id}:result`, kind: "result", callID: item.id, text: clipText(text, MAX_TOOL_CHARS), ...(failed ? { failed: true } : {}) });
+      timeline.upsert({ id: `${id}:result`, kind: "result", turnId, callID: item.id, text: clipText(text, MAX_TOOL_CHARS), ...(failed ? { failed: true } : {}) });
     };
     switch (item.type) {
       case "agentMessage": {
@@ -723,38 +927,51 @@ export class CodexChat implements ChatConnection {
         return;
       }
       case "plan": {
-        const text = textOf(item.text);
-        if (completed && text.trim()) timeline.upsert({ id, kind: "assistant", text });
+        const text = textOf(item.text) || previous?.text || "";
+        if (completed && text.trim()) {
+          timeline.upsert({
+            id, kind: "assistant", turnId, text, endedAt: now,
+            artifacts: [{
+              id, revision: "1", title: "实施方案", kind: "markdown", mimeType: "text/markdown",
+              inlineContent: text.slice(0, MAX_TOOL_CHARS), truncated: text.length > MAX_TOOL_CHARS, userFacing: true,
+            }],
+          });
+        }
         return;
       }
       case "reasoning": {
         const text = textOf(item.summary) || textOf(item.content) || textOf(item.text);
-        if (completed && text.trim()) timeline.upsert({ id, kind: "thinking", text });
+        timeline.upsert({
+          id, kind: "thinking", turnId, text: text || previous?.text || "",
+          startedAt: previous?.startedAt ?? now,
+          ...(completed ? { endedAt: now } : {}),
+        });
         return;
       }
       case "commandExecution":
-        timeline.upsert({ id, kind: "tool", name: "shell", callID: item.id, text: JSON.stringify({ command: item.command ?? null, cwd: item.cwd ?? null }) });
+        tool("execute", "shell", JSON.stringify({ command: item.command ?? null, cwd: item.cwd ?? null }));
         if (completed) result(typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : timeline.get(`${id}:result`)?.text ?? "");
         return;
       case "fileChange": {
         const changes = Array.isArray(item.changes) ? item.changes as Record_[] : [];
-        if (this.launch.dailyPolicy === "approve-each") {
-          if (completed) this.pendingFileChanges.delete(item.id);
-          else this.pendingFileChanges.set(item.id, changes);
+        if (completed) this.pendingFileChanges.delete(item.id);
+        else if (!turnId || !this.endedTurns.has(turnId)) this.pendingFileChanges.set(item.id, changes);
+        tool("edit", "apply_patch", JSON.stringify({ changes: changes.map((change) => ({ path: change?.path, kind: change?.kind?.type ?? change?.kind })) }));
+        if (completed) {
+          const diff = changes.map((change) => typeof change?.diff === "string" ? change.diff : String(change?.path ?? "")).join("\n");
+          result(diff || timeline.get(`${id}:result`)?.text || status || "");
         }
-        timeline.upsert({ id, kind: "tool", name: "apply_patch", callID: item.id, text: JSON.stringify({ changes: changes.map((change) => ({ path: change?.path, kind: change?.kind?.type ?? change?.kind })) }) });
-        if (completed) result(changes.map((change) => typeof change?.diff === "string" ? change.diff : String(change?.path ?? "")).join("\n") || (status ?? ""));
         return;
       }
       case "mcpToolCall":
-        timeline.upsert({ id, kind: "tool", name: [item.server, item.tool].filter((part) => typeof part === "string").join("/") || "mcp", callID: item.id, text: JSON.stringify(item.arguments ?? null) });
+        tool("other", [item.server, item.tool].filter((part) => typeof part === "string").join("/") || "mcp", JSON.stringify(item.arguments ?? null));
         if (completed) result(typeof item.error?.message === "string" ? item.error.message : textOf(item.result?.content) || JSON.stringify(item.result ?? null));
         return;
       case "webSearch":
-        timeline.upsert({ id, kind: "tool", name: "web_search", callID: item.id, text: JSON.stringify({ query: item.query ?? item.action?.query ?? "" }) });
+        tool("search", "web_search", JSON.stringify({ query: item.query ?? item.action?.query ?? "" }));
         return;
       case "imageView":
-        timeline.upsert({ id, kind: "tool", name: "view_image", callID: item.id, text: JSON.stringify({ path: item.path ?? null }) });
+        tool("read", "view_image", JSON.stringify({ path: item.path ?? null }));
         return;
       case "contextCompaction":
         if (completed) timeline.upsert({ id, kind: "notice", text: "上下文已压缩。" });
@@ -773,6 +990,11 @@ export class CodexChat implements ChatConnection {
     // 完全访问 runs Codex with approvalPolicy "never"; anything it still asks to approve is allowed,
     // as Orca's Full access does. Questions (requestUserInput) are always the person's.
     const dailyPolicy = this.launch.dailyPolicy;
+    if (method === "mcpServer/elicitation/request" && params.mode === "url") {
+      this.respond(id, { action: "decline", content: null, _meta: null });
+      this.sink.notice("聊天暂不支持 MCP URL 授权，已拒绝请求。");
+      return;
+    }
     if ((dailyPolicy ?? this.permission) === "full" && this.autoApprove(id, method, params)) return;
     switch (method) {
       case "item/commandExecution/requestApproval": {
@@ -790,12 +1012,19 @@ export class CodexChat implements ChatConnection {
         }
         const command = Array.isArray(params.command) ? params.command.join(" ") : typeof params.command === "string" ? params.command : "";
         const detail = [command, typeof params.cwd === "string" ? `目录：${params.cwd}` : "", typeof params.reason === "string" ? params.reason : ""];
-        const show = (handoff?: string) => this.approval(id, "运行这条命令？", [handoff ?? "", ...detail], params, (decision) => ({ decision }));
+        const extraParts: string[] = [];
+        if (params.additionalPermissions != null) extraParts.push(`additionalPermissions=${clipText(JSON.stringify(params.additionalPermissions), 500)}`);
+        if (params.networkApprovalContext != null) extraParts.push(`networkApproval=${clipText(JSON.stringify(params.networkApprovalContext), 500)}`);
+        if (params.sandboxPermissions != null && params.sandboxPermissions !== "use_default") extraParts.push(`sandboxPermissions=${String(params.sandboxPermissions)}`);
+        const show = (handoff?: string) => this.approval(id, "运行这条命令？", [handoff ?? "", ...detail, ...extraParts], params,
+          (decision) => ({ decision }), {
+            category: "command",
+            command: {
+              display: command, cwd: params.cwd ?? this.launch.cwd, reason: params.reason ?? undefined,
+              networkHost: params.networkApprovalContext?.host ?? params.networkHost, extraPermissions: extraParts,
+            },
+          });
         if (!dailyPolicy && this.permission === "auto") {
-          const extraParts: string[] = [];
-          if (params.additionalPermissions != null) extraParts.push(`additionalPermissions=${clipText(JSON.stringify(params.additionalPermissions), 500)}`);
-          if (params.networkApprovalContext != null) extraParts.push(`networkApproval=${clipText(JSON.stringify(params.networkApprovalContext), 500)}`);
-          if (params.sandboxPermissions != null && params.sandboxPermissions !== "use_default") extraParts.push(`sandboxPermissions=${String(params.sandboxPermissions)}`);
           const hasExtraPermissions = extraParts.length > 0;
           this.reviewCodexAuto(id, method, params, {
             tool: "Bash",
@@ -816,22 +1045,21 @@ export class CodexChat implements ChatConnection {
       }
       case "item/fileChange/requestApproval": {
         const files = params.changes ?? this.pendingFileChanges.get(params.itemId);
+        const diffs = approvalDiffs(files);
         if (dailyPolicy === "read-only" || (dailyPolicy === "approve-each" && (
           params.grantRoot != null || !Array.isArray(files) || files.length === 0 || files.some((change) =>
             !withinDailyWorkspace(this.launch.cwd, change?.path) ||
-            ((change?.kind?.move_path ?? change?.kind?.movePath) != null &&
-              !withinDailyWorkspace(this.launch.cwd, change.kind.move_path ?? change.kind.movePath)),
+            ((change?.kind?.move_path ?? change?.kind?.movePath ?? change?.movePath) != null &&
+              !withinDailyWorkspace(this.launch.cwd, change.kind?.move_path ?? change.kind?.movePath ?? change.movePath)),
           )
         ))) {
           this.respond(id, { decision: "decline" });
           return;
         }
-        const filePaths = Array.isArray(files)
-          ? files.flatMap((change: Record_) => [change?.path, change?.kind?.move_path ?? change?.kind?.movePath]).filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-          : [];
+        const filePaths = diffs.flatMap((diff) => diff.newPath ? [diff.path, diff.newPath] : [diff.path]);
         const changes = filePaths.join("\n");
         const detail = [typeof params.reason === "string" ? params.reason : "", changes, typeof params.grantRoot === "string" ? `写入权限：${params.grantRoot}` : ""];
-        const show = (handoff?: string) => this.approval(id, "修改这些文件？", [handoff ?? "", ...detail], params, (decision) => ({ decision }));
+        const show = (handoff?: string) => this.approval(id, "修改这些文件？", [handoff ?? "", ...detail], params, (decision) => ({ decision }), { category: "fileChange", diffs });
         if (!dailyPolicy && this.permission === "auto") {
           const grantRoot = typeof params.grantRoot === "string" && params.grantRoot.trim() ? params.grantRoot.trim() : undefined;
           this.reviewCodexAuto(id, method, params, {
@@ -855,10 +1083,15 @@ export class CodexChat implements ChatConnection {
           this.respond(id, { permissions: {}, scope: "turn" });
           return;
         }
-        const detail = [typeof params.reason === "string" ? params.reason : "", clipText(JSON.stringify(params.permissions ?? {}, null, 2), 4_000)];
+        const permissions = params.permissions ?? {};
+        const json = JSON.stringify(permissions, null, 2);
+        const truncated = json.length > 4_000;
+        const detail = [truncated ? "权限预览已截断，允许将授予本轮请求的全部权限。" : "",
+          typeof params.reason === "string" ? params.reason : "", clipText(json, 4_000)];
         const show = (handoff?: string) => this.approval(id, "给 Codex 更多权限？", [handoff ?? "", ...detail],
-          { availableDecisions: ["accept", "decline"] },
-          (decision) => ({ permissions: decision === "accept" ? params.permissions ?? {} : {}, scope: "turn" }));
+          { ...params, availableDecisions: ["accept", "decline"].filter((decision) => offeredDecisions(params).includes(decision)) },
+          (decision) => ({ permissions: decision === "accept" ? permissions : {}, scope: "turn" }),
+          { category: "permissions", permissionsSummary: permissionGroups(permissions), truncated, allowApproveShortcut: !truncated });
         if (this.permission === "auto") {
           this.reviewCodexAuto(id, method, params, {
             hasExtraPermissions: true,
@@ -889,15 +1122,19 @@ export class CodexChat implements ChatConnection {
           return;
         }
         const persist = Array.isArray(meta.persist) ? meta.persist : [];
+        const choices = ["accept", "cancel"];
+        if (persist.includes("session")) choices.push("acceptForSession");
+        if (persist.includes("always")) choices.push("always");
         const tool = [meta.connector_name ?? params.serverName, meta.tool_name].filter((part) => typeof part === "string").join(" · ");
         const detail = [tool, meta.tool_params === undefined ? "" : clipText(JSON.stringify(meta.tool_params, null, 2), 4_000)];
         const show = (handoff?: string) => this.approval(id, typeof params.message === "string" && params.message ? params.message : "允许这个工具调用？",
           [handoff ?? "", ...detail],
-          { availableDecisions: ["accept", ...(persist.includes("session") || persist.includes("always") ? ["acceptForSession"] : []), "cancel"] },
-          (decision) => decision === "accept" || decision === "acceptForSession"
-            ? { action: "accept", content: null, _meta: decision === "acceptForSession" ? { persist: "session" } : null }
+          { ...params, availableDecisions: params.availableDecisions == null ? choices
+            : choices.filter((decision) => offeredDecisions(params).includes(decision)) },
+          (decision) => decision === "accept" || decision === "acceptForSession" || decision === "always"
+            ? { action: "accept", content: null, _meta: decision === "accept" ? null : { persist: decision === "always" ? "always" : "session" } }
             : { action: "cancel", content: null, _meta: { codex_approval_cancellation_reason: "user" } },
-          { cancel: "拒绝" });
+          { category: "mcpTool", mcpServer: params.serverName, mcpTool: meta.tool_name });
         if (this.permission === "auto") {
           this.reviewCodexAuto(id, method, params, {
             tool: typeof meta.tool_name === "string" ? meta.tool_name : tool || undefined,
@@ -976,11 +1213,10 @@ export class CodexChat implements ChatConnection {
 
   /** Answers an approval request with its allowing reply; false for anything else. */
   private autoApprove(id: RequestId, method: string, params: Record_): boolean {
-    const offered = (decision: string): boolean => !Array.isArray(params.availableDecisions) || params.availableDecisions.includes(decision);
+    if (!offeredDecisions(params).includes("accept")) return false;
     switch (method) {
       case "item/commandExecution/requestApproval":
       case "item/fileChange/requestApproval":
-        if (!offered("accept")) return false;
         this.respond(id, { decision: "accept" });
         return true;
       case "item/permissions/requestApproval":
@@ -988,7 +1224,7 @@ export class CodexChat implements ChatConnection {
         return true;
       case "mcpServer/elicitation/request": {
         const meta = params._meta && typeof params._meta === "object" ? params._meta as Record_ : {};
-        if (meta.codex_approval_kind !== "mcp_tool_call") return false;
+        if (this.launch.dailyPolicy || meta.codex_approval_kind !== "mcp_tool_call") return false;
         this.respond(id, { action: "accept", content: null, _meta: null });
         return true;
       }
@@ -997,82 +1233,192 @@ export class CodexChat implements ChatConnection {
     }
   }
 
-  private approval(id: RequestId, title: string, detail: string[], params: Record_, reply: (decision: Decision) => unknown, labels: Partial<Record<Decision, string>> = {}): void {
-    const dailyPolicy = this.launch.dailyPolicy;
-    const available = dailyPolicy ? DECISIONS.filter((decision) => decision !== "acceptForSession") : [...DECISIONS];
-    const offered = Array.isArray(params.availableDecisions)
-      ? available.filter((decision) => params.availableDecisions.includes(decision))
-      : available;
-    if (dailyPolicy && offered.length === 0) {
-      this.respond(id, reply("decline"));
-      return;
+  private approval(
+    id: RequestId, title: string, detail: string[], params: Record_, reply: (decision: Decision | "always") => unknown,
+    fields: Pick<ChatPermissionInteraction, "category" | "command" | "diffs" | "permissionsSummary" | "truncated" | "mcpServer" | "mcpTool" | "allowApproveShortcut">,
+  ): void {
+    const daily = this.launch.dailyPolicy;
+    const offered = offeredDecisions(params);
+    const decisions: ChatDecision[] = [];
+    const replies = new Map<string, unknown>();
+    for (const decision of DECISIONS) {
+      if (!offered.includes(decision) || (daily && decision === "acceptForSession")) continue;
+      replies.set(decision, reply(decision));
+      decisions.push({
+        id: decision, label: DECISION_LABELS[decision], comment: "none",
+        effect: decision === "decline" ? "deny" : decision === "cancel" ? "cancel" : "allow",
+        scope: decision === "acceptForSession" ? "session" : "once",
+        ...(decision === "acceptForSession" ? { requiresConfirmation: true } : {}),
+      });
     }
-    const decisions = offered.length > 0 ? offered : available;
+    if (!daily && fields.category === "mcpTool" && offered.includes("always")) {
+      replies.set("always", reply("always"));
+      decisions.push({
+        id: "always", label: "始终允许", effect: "allow", scope: "persistent", comment: "none", requiresConfirmation: true,
+      });
+    }
+    // Only the main process can bind a rule button to a server-issued policy change.
+    if (!daily && fields.category === "command") {
+      for (const raw of offered) {
+        if (!raw || typeof raw !== "object" || Object.keys(raw).length !== 1) continue;
+        const [key] = Object.keys(raw);
+        const network = key === "applyNetworkPolicyAmendment";
+        if (!network && key !== "acceptWithExecpolicyAmendment") continue;
+        const payload = (raw as Record_)[key];
+        if (!payload || typeof payload !== "object" || !Object.keys(payload).length) continue;
+        const description = JSON.stringify(payload);
+        if (description.length > 4_000) continue;
+        const optionId = "rule-" + replies.size;
+        replies.set(optionId, { decision: raw });
+        decisions.push({
+          id: optionId, label: network ? "应用网络规则" : "允许并保存命令规则", description,
+          effect: network && (payload.network_policy_amendment ?? payload.networkPolicyAmendment ?? payload).action === "deny"
+            ? "deny" : "allow",
+          scope: "persistent", comment: "none", requiresConfirmation: true,
+        });
+      }
+    }
+    if (!decisions.length) {
+      if (daily) {
+        this.respond(id, reply("decline"));
+        return;
+      }
+      decisions.push({ id: "decline", label: DECISION_LABELS.decline, effect: "deny", scope: "once", comment: "none" });
+      replies.set("decline", reply("decline"));
+    }
+    const source = interactionSource(params);
+    const promptIdValue = promptId();
+    const description = detail.filter((part) => part && part.trim()).join("\n\n");
+    const preview = clipText(description, 8_000);
     const prompt: ChatPrompt = {
-      id: promptId(),
-      kind: "permission",
-      title,
-      detail: detail.filter((part) => part && part.trim()).join("\n\n").slice(0, 8_000),
-      options: decisions.map((decision) => ({ id: decision, label: labels[decision] ?? DECISION_LABELS[decision], ...(decision === "accept" ? { recommended: true } : {}) })),
+      id: promptIdValue, kind: "permission", title, detail: preview, toolCallId: source.toolCallId,
+      options: decisions.map(({ id, label, description }) => ({ id, label, description })),
+      interaction: {
+        id: promptIdValue, revision: 1, source, kind: "permission", title, detail: preview, decisions,
+        ...fields, truncated: fields.truncated || description.length > 8_000,
+        ...(decisions.some((decision) => decision.requiresConfirmation) ? { allowApproveShortcut: false } : {}),
+      },
     };
     this.show(id, {
       prompt,
-      answer: (optionIds) => {
-        const decision = optionIds[0] as Decision | undefined;
-        if (optionIds.length !== 1 || !decision || !decisions.includes(decision)) throw new Error("请选择一项");
+      answer: (optionIds, _text, structured): ChatPromptAnswerOutcome => {
+        if (structured && structured.kind !== "permission") throw new Error("请选择一项");
+        const selected = structured ? [structured.decisionId] : optionIds;
+        const decision = decisions.find((entry) => entry.id === selected[0]);
+        if (selected.length !== 1 || !decision || !replies.has(decision.id)) throw new Error("请选择一项");
+        this.settle(id, prompt.id, replies.get(decision.id));
         this.autoReviewer.resetConsecutive();
-        this.sink.prompts.remove(prompt.id);
-        if (!this.respond(id, reply(decision))) throw new Error("Codex 已停止，这个回答没有送到");
+        return { effect: decision.effect, scope: decision.scope, answerLabel: decision.label };
       },
     });
   }
 
+  private settle(id: RequestId, current: string, result: unknown): void {
+    if (this.requestPrompts.get(JSON.stringify(id)) !== current || !this.respond(id, result)) {
+      throw new Error("Codex 已停止，这个回答没有送到");
+    }
+    this.sink.prompts.remove(current);
+  }
+
   private questions(id: RequestId, params: Record_): void {
-    const questions = (Array.isArray(params.questions) ? params.questions as Record_[] : []).filter((question) =>
-      question && typeof question.id === "string" && (typeof question.question === "string" || typeof question.header === "string"));
-    if (questions.length === 0) {
-      this.respondError(id, -32602, "Moshi 读不懂这个问题");
+    const raw: Record_[] = Array.isArray(params.questions) ? params.questions : [];
+    if (!raw.length || raw.some((q) => !q || typeof q.id !== "string" || !q.id ||
+        (typeof q.question !== "string" && typeof q.header !== "string")) ||
+        new Set(raw.map((q) => q.id)).size !== raw.length) {
+      this.respondError(id, -32602, "Codex 的问题格式无效或编号重复");
       return;
     }
-    const answers: Record<string, { answers: string[] }> = {};
-    let current: string | undefined;
-    const ask = (index: number): void => {
-      const question = questions[index];
-      const options = (Array.isArray(question.options) ? question.options as Record_[] : [])
-        .filter((option) => option && typeof option.label === "string" && option.isOther !== true).slice(0, 20);
+    const questions: ChatQuestion[] = raw.map((q) => {
+      const choices: Record_[] = Array.isArray(q.options) ? q.options : [];
+      const options = choices.filter((o) => typeof o?.label === "string" && o.isOther !== true)
+        .map((o, index) => {
+          const rawLabel = String(o.label);
+          const leadingRec = /^\s*(?:\(Recommended\)|\[Recommended\])\s+(.+)$/iu.exec(rawLabel);
+          const trailingRec = !leadingRec ? /^(.+?)\s*(?:\(Recommended\)|\[Recommended\])\s*$/iu.exec(rawLabel) : null;
+          const label = (leadingRec?.[1] ?? trailingRec?.[1] ?? rawLabel).trim();
+          return {
+            id: "option-" + index,
+            label,
+            ...(leadingRec || trailingRec ? { recommended: true } : {}),
+            ...(typeof o.description === "string" ? { description: o.description } : {}),
+          };
+        });
+      return {
+        id: q.id, header: typeof q.header === "string" ? q.header : undefined,
+        question: typeof q.question === "string" ? q.question : q.header, options,
+        selection: !options.length ? "text" : q.multiSelect === true || q.isMultiSelect === true ? "multiple" : "single",
+        allowOther: !options.length || q.isOther === true || q.isSecret === true || choices.some((o) => o?.isOther === true),
+        isSecret: q.isSecret === true, required: true,
+      };
+    });
+    const source = interactionSource(params);
+    const secret = questions.some((q) => q.isSecret);
+    const legacyAnswers = new Map<string, { answers: string[] }>();
+    const validate = (question: ChatQuestion, answer: ChatQuestionAnswer): string[] => {
+      const ids = answer.optionIds;
+      if (answer.skipped || !Array.isArray(ids) || new Set(ids).size !== ids.length) throw new Error("回答无效");
+      const rawText = answer.otherText ?? "";
+      if (typeof rawText !== "string") throw new Error("回答无效");
+      const text = question.isSecret ? rawText : rawText.trim();
+      if (text.length && !question.allowOther) throw new Error("这个问题只能从选项里选");
+      if (question.selection !== "multiple" && ids.length + Number(text.length > 0) > 1) throw new Error("这个问题只能选一项");
+      const values = ids.map((optionId) => {
+        const option = question.options.find((entry) => entry.id === optionId);
+        if (!option) throw new Error("所选的选项不在这个问题里");
+        return option.label;
+      });
+      if (text.length) values.push(text);
+      if (!values.length) throw new Error("请选择一项或填写回答");
+      return values;
+    };
+    // V2 submits all questions atomically. Only legacy callers advance one question at a time.
+    const ask = (index: number, previousId?: string): void => {
+      const current = questions[index];
       const prompt: ChatPrompt = {
-        id: promptId(),
-        kind: "question",
-        title: String(question.question ?? question.header).slice(0, 2_000),
-        ...(typeof question.header === "string" || questions.length > 1
-          ? { detail: [typeof question.header === "string" ? question.header : "", questions.length > 1 ? `第 ${index + 1}/${questions.length} 个问题` : ""].filter(Boolean).join(" · ") }
-          : {}),
-        options: options.map((option, at) => ({ id: `option-${at}`, label: String(option.label).slice(0, 500), ...(typeof option.description === "string" ? { description: option.description.slice(0, 1_000) } : {}) })),
-        allowsText: options.length === 0 || question.isOther === true || (Array.isArray(question.options) && question.options.some((option: Record_) => option?.isOther === true)),
+        id: promptId(), kind: "question", title: current.question, detail: current.header, toolCallId: source.toolCallId,
+        options: current.options, allowsText: current.allowOther, multiSelect: current.selection === "multiple",
+      };
+      prompt.interaction = {
+        id: prompt.id, revision: 1, source, title: prompt.title, kind: "question",
+        submission: "batch", canSkip: false, canDecline: true, questions,
       };
       const pending: PendingPrompt = {
         prompt,
-        answer: (optionIds, text) => {
-          const typed = text?.trim();
-          if (optionIds.length > 1) throw new Error("这个问题只能选一项");
-          const option = optionIds[0] ? prompt.options.find((item) => item.id === optionIds[0]) : undefined;
-          if (optionIds[0] && !option) throw new Error("所选的选项不在这个问题里");
-          if (typed && !prompt.allowsText) throw new Error("这个问题只能从选项里选");
-          const answer = typed || option?.label;
-          if (!answer) throw new Error("请选择一项或填写回答");
-          answers[question.id] = { answers: [answer] };
-          if (index + 1 < questions.length) {
-            ask(index + 1);
-            return;
+        answer: (optionIds, text, structured) => {
+          if (this.requestPrompts.get(JSON.stringify(id)) !== prompt.id) throw new Error("问题已失效");
+          if (structured && structured.kind !== "question") throw new Error("回答类型错误");
+          if (structured?.action === "cancel" || structured?.action === "decline") {
+            this.settle(id, prompt.id, { answers: {} });
+            return { effect: structured.action === "cancel" ? "cancel" : "deny", answerLabel: "已取消回答", isSecret: secret };
           }
-          this.sink.prompts.remove(prompt.id);
-          if (!this.respond(id, { answers })) throw new Error("Codex 已停止，这个回答没有送到");
+          const answers = structured ? new Map<string, { answers: string[] }>() : legacyAnswers;
+          if (structured) {
+            if (!Array.isArray(structured.answers) || (structured.action && structured.action !== "accept")) throw new Error("回答无效");
+            const batch = new Map(structured.answers.map((answer) => [answer.questionId, answer]));
+            if (batch.size !== questions.length || structured.answers.length !== questions.length) throw new Error("请回答全部问题");
+            for (const question of questions) {
+              const answer = batch.get(question.id);
+              if (!answer) throw new Error("请回答全部问题");
+              answers.set(question.id, { answers: validate(question, answer) });
+            }
+          } else {
+            answers.set(current.id, { answers: validate(current, { questionId: current.id, optionIds, otherText: text }) });
+            if (index + 1 < questions.length) {
+              ask(index + 1, prompt.id);
+              return;
+            }
+          }
+          this.settle(id, prompt.id, { answers: Object.fromEntries(answers) });
+          return {
+            effect: "continue", isSecret: secret,
+            answerLabel: secret ? "已填写敏感回答" : Array.from(answers.values(), (value) => value.answers.join("、")).join(" · "),
+          };
         },
       };
-      if (current) this.sink.prompts.replace(current, pending);
-      else this.show(id, pending);
-      current = prompt.id;
-      this.requestPrompts.set(JSON.stringify(id), prompt.id);
+      if (previousId) {
+        this.sink.prompts.replace(previousId, pending);
+        this.requestPrompts.set(JSON.stringify(id), prompt.id);
+      } else this.show(id, pending);
     };
     ask(0);
   }

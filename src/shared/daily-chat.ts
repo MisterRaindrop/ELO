@@ -1,7 +1,7 @@
 import type { StructuredChatAgentId, TerminalAgentId } from "./agent-catalog";
 import type { ReasoningEffort } from "./bot-contracts";
 import type { NewSessionPermission } from "./contracts";
-import type { ChatEvent, ChatImage, ChatPrompt, ChatSnapshot } from "./structured-chat";
+import type { ChatEvent, ChatImage, ChatInteractionAnswer, ChatPrompt, ChatSnapshot } from "./structured-chat";
 
 export type DailyChatNativeDriver = "codex" | "claude";
 export type DailyChatHeadlessCliDriver = "gemini" | "antigravity" | "opencode";
@@ -211,7 +211,7 @@ export interface DailyChatRecoverRequest {
 }
 export type DailyChatRecoverResponse = DailyChatCreateAndSendResponse;
 
-export interface DailyChatPromptAnswer { optionIds?: readonly string[]; text?: string }
+export interface DailyChatPromptAnswer { optionIds?: readonly string[]; text?: string; structured?: ChatInteractionAnswer }
 export interface DailyChatAnswerRequest { chatId: string; promptId: string; answer: DailyChatPromptAnswer }
 export type DailyChatAnswerResponse = void;
 

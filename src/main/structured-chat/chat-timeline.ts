@@ -3,6 +3,7 @@
 // text, a tool's output), and prepended when earlier history is read from the Agent's record.
 // Bounded: the oldest rows are dropped past MAX_ROWS (or MAX_TOTAL_CHARS); each row's text is
 // clipped.
+import type { ChatInteractionAnswer, ChatPromptAnswerOutcome } from "../../shared/chat-interaction";
 import type { ChatEvent, ChatPrompt } from "../../shared/structured-chat";
 
 /** Rows kept while the conversation grows; older ones are dropped. */
@@ -84,8 +85,13 @@ export class ChatTimeline {
       this.trim();
       return;
     }
-    this.totalChars += eventChars(clipped) - eventChars(this.rows[at]);
-    this.rows[at] = clipped;
+    const previous = this.rows[at];
+    this.totalChars += eventChars(clipped) - eventChars(previous);
+    this.rows[at] = {
+      ...clipped,
+      ...(previous.startedAt !== undefined ? { startedAt: previous.startedAt } : {}),
+      ...(previous.turnId !== undefined && clipped.turnId === undefined ? { turnId: previous.turnId } : {}),
+    };
     this.dirty.add(clipped.id);
   }
 
@@ -206,8 +212,12 @@ export class ChatTimeline {
 /** A prompt the Agent waits on, and how to answer it. */
 export interface PendingPrompt {
   prompt: ChatPrompt;
-  /** Throws a user-facing Error for an answer that does not fit the prompt. */
-  answer(optionIds: readonly string[], text: string | undefined): void;
+  /** Throws a user-facing Error for an answer that does not fit the prompt; may return explicit receipt semantics. */
+  answer(
+    optionIds: readonly string[],
+    text: string | undefined,
+    structured?: ChatInteractionAnswer,
+  ): ChatPromptAnswerOutcome | boolean | void;
 }
 
 /** Prompts in the order the Agent asked; the window shows the first. */

@@ -36,9 +36,16 @@ function parseUnifiedPatch(patch: string): { blocks: DiffBlock[]; truncated: boo
   return { blocks, truncated };
 }
 
+function splitDiffLines(text: string): string[] {
+  if (!text) return [];
+  const lines = text.split("\n");
+  if (lines.length > 1 && lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
 function buildBeforeAfterBlocks(oldText: string, newText: string): { blocks: DiffBlock[]; truncated: boolean } {
-  const oldLines = oldText ? oldText.split("\n") : [];
-  const newLines = newText ? newText.split("\n") : [];
+  const oldLines = splitDiffLines(oldText);
+  const newLines = splitDiffLines(newText);
   // Trim shared prefix & suffix lines to keep inline tool diffs focused.
   let prefix = 0;
   while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) {

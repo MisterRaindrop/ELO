@@ -1,8 +1,10 @@
+import "../markdown/rich-text.css";
 import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isBuiltinAgent, terminalAgentLabel } from "../../../shared/agent-catalog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Root } from "mdast";
+import { visit } from "unist-util-visit";
 import { incrementalMarkdown, markdownChildren, markdownParseDelay, type MarkdownStream } from "./incremental-markdown";
 import type { HostSnapshot, Language, SessionRecord } from "../../../shared/contracts";
 import { activeLanguage, localeTag } from "../locale";
@@ -969,6 +971,37 @@ export const RichText = memo(function RichText({ text, streaming = false }: { te
   return <div className="bot-markdown">{stream?.children ?? markdownElement(text)}</div>;
 });
 
+function remarkTrimCjkAutolinks() {
+  return (tree: Root) => {
+    visit(tree, "link", (link, index, parent) => {
+      const [label] = link.children;
+      if (!parent || index === undefined || link.children.length !== 1 || label.type !== "text") return;
+      // Only bare literals start at their label. Explicit links can repeat the URL as their label.
+      if (!link.position || link.position.start.offset !== label.position?.start.offset) return;
+      const value = label.value;
+      const boundary = value.search(/[\u3000-\u303F\uFF00-\uFFEF\u4E00-\u9FFF\u3400-\u4DBF]/u);
+      if (boundary < 0) return;
+      const scheme = link.url === value ? "" : link.url === `http://${value}` ? "http://" : "mailto:";
+      if (link.url !== scheme + value) return;
+
+      let prefix = value.slice(0, boundary);
+      if (prefix.endsWith(")")) {
+        const unmatched = prefix.split(")").length - prefix.split("(").length;
+        const trailing = prefix.match(/\)+$/u)?.[0].length ?? 0;
+        if (unmatched > 0) prefix = prefix.slice(0, -Math.min(unmatched, trailing));
+      }
+      const url = scheme + prefix;
+      if (!prefix || !URL.canParse(url)) {
+        parent.children[index] = label;
+        return;
+      }
+      link.url = url;
+      label.value = prefix;
+      parent.children.splice(index + 1, 0, { type: "text", value: value.slice(prefix.length) });
+    });
+  };
+}
+
 type MarkdownNode = { type: string; value?: string; children?: MarkdownNode[] };
 
 /** Turns every newline inside a paragraph into a hard break (what remark-breaks does). */
@@ -986,7 +1019,7 @@ function keepLineBreaks() {
   return (tree: MarkdownNode) => visit(tree);
 }
 
-const markdownPlugins = [remarkGfm, keepLineBreaks];
+const markdownPlugins = [remarkGfm, remarkTrimCjkAutolinks, keepLineBreaks];
 // Links open in the browser: the window's open handler sends `_blank` to shell.openExternal.
 const markdownComponents = { a: ({ node: _node, ...props }: React.ComponentProps<"a"> & { node?: unknown }) => <a {...props} target="_blank" rel="noreferrer" /> };
 

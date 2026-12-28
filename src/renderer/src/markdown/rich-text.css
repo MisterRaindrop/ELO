@@ -1,0 +1,43 @@
+/* Markdown in a reply: spacing in em so it follows the text size setting; headings get more room above than below. */
+.bot-markdown {
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+.bot-markdown :is(p, ul, ol, blockquote, pre) { margin: 0 0 0.6em; }
+.bot-markdown :is(h1, h2) { margin: 1.1em 0 0.4em; font-size: 1.14em; font-weight: 600; line-height: 1.35; letter-spacing: -0.015em; text-wrap: balance; }
+.bot-markdown h1 { font-size: 1.22em; }
+.bot-markdown :is(h3, h4, h5, h6) { margin: 1em 0 0.35em; font-size: 1em; font-weight: 600; line-height: 1.4; letter-spacing: -0.008em; }
+.bot-markdown :is(ul, ol) { padding-left: 1.35em; }
+.bot-markdown li { padding-left: 0.15em; }
+.bot-markdown li + li { margin-top: 0.28em; }
+.bot-markdown li::marker { color: var(--bot-tertiary); }
+.bot-markdown li > :is(ul, ol) { margin: 0.28em 0 0; }
+.bot-markdown li > p { margin: 0; }
+.bot-markdown strong { font-weight: 600; }
+.bot-markdown blockquote { padding-left: 0.9em; border-left: 1px solid var(--bot-separator, rgba(127, 127, 127, .35)); color: var(--bot-secondary); }
+.bot-markdown a { color: var(--mac-link, #7aa2ff); text-decoration: none; text-underline-offset: 0.2em; }
+.bot-markdown a:hover { text-decoration: underline; }
+.bot-markdown hr { margin: 1em 0; border: 0; border-top: 0.5px solid var(--bot-separator, rgba(127, 127, 127, .35)); }
+/* Tables: horizontal hairlines only, a quiet header, the first column kept on one line. */
+.bot-markdown table { display: block; max-width: 100%; margin: 0.25em 0 1em; overflow-x: auto; border-collapse: collapse; font-size: 0.93em; line-height: 1.5; }
+.bot-markdown :is(th, td) { padding: 0.45em 1.1em 0.45em 0; border-bottom: 0.5px solid var(--bot-separator, rgba(127, 127, 127, .35)); text-align: left; vertical-align: top; }
+.bot-markdown th { padding-top: 0; color: var(--bot-secondary); font-size: 0.92em; font-weight: 500; white-space: nowrap; }
+.bot-markdown td:first-child { font-weight: 500; white-space: nowrap; }
+.bot-markdown tr:last-child td { border-bottom: 0; }
+.bot-markdown pre {
+  padding: 0.75em 0.95em;
+  border-radius: 10px;
+  background: var(--bot-fill, rgba(127, 127, 127, 0.1));
+  font-family: var(--mac-mono, ui-monospace, "SF Mono", Menlo, monospace);
+  font-size: var(--chat-code-font-size, 0.88em);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.bot-markdown pre code { padding: 0; background: none; font: inherit; }
+
+/* Reset the outer edges after block spacing, including nested quotes and lists. */
+.bot-markdown > :first-child,
+.bot-markdown :is(blockquote, li) > :first-child:not(ul, ol) { margin-top: 0; }
+.bot-markdown > :last-child,
+.bot-markdown :is(blockquote, li) > :last-child { margin-bottom: 0; }

@@ -1,0 +1,395 @@
+/*
+ * The cards an Agent leaves in the transcript, and the turn's diff bar in the dock.
+ * Every colour is taken from the chat's own canvas and text instead of the app theme, because
+ * 匹配终端外观 can put a dark palette under a light theme and the other way round.
+ */
+.chat-artifact,
+.chat-turn-diff {
+  --card-blue: #3e63d8;
+  --card-green: color-mix(in srgb, #2fae5d 72%, var(--chat-text));
+  --card-red: color-mix(in srgb, #e5534b 72%, var(--chat-text));
+  --card-soft: color-mix(in srgb, var(--chat-text) 72%, var(--chat-canvas));
+  --card-line: color-mix(in srgb, var(--chat-text) 10%, transparent);
+  /* One step lighter than the canvas, and never below 0.19, so the card still lifts off a black
+     terminal. The tint fades out towards white, where it would no longer fit in sRGB and turn
+     green. The shadow deepens as the canvas darkens. */
+  --card-fill: oklch(from var(--chat-canvas) max(0.19, l + 0.035) calc(c * min(1, 8 - 8 * l)) h);
+  --card-shade: oklch(from var(--chat-canvas) 0 0 0 / calc(0.36 - 0.3 * l));
+  min-width: 0;
+  border: 1px solid var(--card-line);
+  color: var(--chat-text);
+  background: var(--card-fill);
+}
+
+.chat-artifact > * > :is(button, summary):focus-visible,
+.chat-turn-diff > button:focus-visible,
+:is(.chat-artifact, .chat-turn-diff) .chat-code:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--card-blue) 65%, transparent);
+  outline-offset: 2px;
+}
+
+:is(.chat-artifact, .chat-turn-diff) > :is(header, button, details, [role="status"]) svg {
+  flex: none;
+}
+
+/* A preview and a patch read alike, in a well of the canvas colour. The scrollbar stays clear of
+   the rounded corners. */
+:is(.chat-artifact > details, .chat-turn-diff > .chat-diff) .chat-code {
+  max-height: min(36vh, 380px);
+  padding: 12px 14px;
+  border-color: var(--card-line);
+  background: var(--chat-canvas);
+  line-height: 1.65;
+  overscroll-behavior: contain;
+}
+
+:is(.chat-artifact, .chat-turn-diff) .chat-code::-webkit-scrollbar {
+  width: 8px;
+}
+
+:is(.chat-artifact, .chat-turn-diff) .chat-code::-webkit-scrollbar-track {
+  margin-block: 7px;
+}
+
+:is(.chat-artifact, .chat-turn-diff) .chat-code::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--chat-text) 20%, transparent) padding-box;
+}
+
+/* A plan, a document or a patch, with the decision it waits on. */
+
+/* Rows contain their paint. Leave room around this one for the card's shadow. */
+.chat-row--artifact {
+  overflow-clip-margin: 32px;
+}
+
+.chat-artifact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-block: 2px 6px;
+  padding: 16px 18px;
+  border-radius: 16px;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 4%),
+    0 1px 2px var(--card-shade),
+    0 10px 24px -14px var(--card-shade);
+  font-size: 13.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.chat-artifact > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px 8px;
+  margin-bottom: -4px;
+  line-height: 20px;
+}
+
+/* The drawing is narrower than its box. Line it up with the text below and draw the title in. */
+.chat-artifact > header > svg {
+  margin: 2px -3px 0 -2px;
+}
+
+.chat-artifact > header strong {
+  flex: 1 1 10em;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.chat-artifact__file {
+  max-width: min(100%, 300px);
+  margin-block: -2px;
+  overflow: hidden;
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 999px;
+  color: var(--chat-faint);
+  background: var(--chat-hover);
+  font-size: 12px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.chat-artifact__file {
+  cursor: pointer;
+  text-decoration: underline transparent;
+  text-underline-offset: 3px;
+  transition: color 120ms ease, background-color 120ms ease, text-decoration-color 120ms ease;
+}
+
+button.chat-artifact__file:hover {
+  color: var(--chat-text);
+  background: color-mix(in srgb, var(--chat-text) 9%, transparent);
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+
+.chat-artifact > p {
+  margin: 0;
+  color: var(--card-soft);
+  white-space: pre-wrap;
+}
+
+.chat-artifact summary {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  width: fit-content;
+  margin-left: -9px;
+  padding: 3px 10px 3px 4px;
+  border-radius: 999px;
+  color: var(--chat-faint);
+  font-size: 12.5px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.chat-artifact summary:hover {
+  color: var(--chat-text);
+  background: var(--chat-hover);
+}
+
+.chat-artifact summary svg,
+.chat-turn-diff-chevron {
+  transition: rotate 180ms var(--ease-out, ease-out);
+}
+
+.chat-artifact details[open] > summary svg {
+  rotate: 90deg;
+}
+
+.chat-artifact > details .chat-code {
+  margin-top: 8px;
+  border-radius: 10px;
+  color: var(--card-soft);
+}
+
+.chat-artifact > footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.chat-artifact > :is(footer, [role="status"]) {
+  margin-top: 2px;
+}
+
+/* The decision and its receipt share one capsule height, so confirming never moves the page. */
+.chat-artifact > footer > button,
+.chat-artifact > [role="status"] {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  padding: 6px 16px;
+  border: 0;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+/* The button's own text names it in one string and takes no room. Its children draw it, with the
+   shortcut smaller and quieter than the action. */
+.chat-artifact > footer > button {
+  color: #ffffff;
+  background: var(--card-blue);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%), 0 1px 2px var(--card-shade);
+  font-size: 0;
+  transition: background-color 140ms ease, box-shadow 140ms ease, scale 140ms var(--ease-out, ease-out);
+}
+
+.chat-artifact > footer > button > span {
+  font-size: 13px;
+}
+
+.chat-artifact > footer > button > kbd {
+  margin-left: 8px;
+  color: rgb(255 255 255 / 66%);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+}
+
+.chat-artifact > footer > button:enabled {
+  cursor: pointer;
+}
+
+.chat-artifact > footer > button:enabled:hover {
+  background: color-mix(in srgb, var(--card-blue) 90%, #000000);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%), 0 4px 14px -4px color-mix(in srgb, var(--card-blue) 60%, transparent);
+}
+
+.chat-artifact > footer > button:enabled:active {
+  scale: 0.98;
+}
+
+.chat-artifact > footer > button:disabled {
+  opacity: 0.5;
+}
+
+.chat-artifact > footer > [role="alert"] {
+  color: var(--card-red);
+  font-size: 12.5px;
+}
+
+.chat-artifact > [role="status"] {
+  gap: 3px;
+  padding-inline: 10px 14px;
+  color: var(--card-green);
+  background: color-mix(in srgb, var(--card-green) 12%, transparent);
+  font-weight: 550;
+}
+
+/* An embedded page is the card. The artifact adds a file name above it and no second frame. */
+.chat-artifact--embed {
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.chat-artifact--embed > header {
+  align-items: center;
+  gap: 0;
+  margin: 0;
+  color: var(--chat-faint);
+}
+
+.chat-artifact--embed > header > svg {
+  margin: 0;
+}
+
+:where(.chat-artifact--embed) .chat-artifact__file {
+  margin: 0;
+  padding-inline: 7px;
+  background: none;
+}
+
+.chat-artifact--embed > .visual-reply-card {
+  margin: 0;
+  border-color: var(--card-line);
+  border-radius: 16px;
+  background: var(--card-fill);
+  box-shadow: 0 1px 2px var(--card-shade), 0 10px 24px -14px var(--card-shade);
+}
+
+.chat-artifact--embed > .visual-reply-card > .visual-reply-card__header {
+  padding: 8px 10px 8px 16px;
+  border-color: var(--card-line);
+  background: none;
+}
+
+/* What the running turn has changed so far. */
+.chat-turn-diff {
+  margin-bottom: var(--chat-card-gap, 6px);
+  overflow: clip;
+  border-radius: 12px;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 4%), 0 1px 2px var(--card-shade);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.chat-turn-diff > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 11px;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.chat-turn-diff[data-compact="true"] > button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.chat-turn-diff > button:hover {
+  background: var(--chat-hover);
+}
+
+/* The bar clips what it holds, so its focus rings are drawn inside. */
+.chat-turn-diff :is(button, .chat-code):focus-visible {
+  outline-offset: -2px;
+}
+
+.chat-turn-diff > button > svg,
+.chat-turn-diff-files {
+  color: var(--chat-faint);
+}
+
+.chat-turn-diff strong {
+  font-weight: 550;
+}
+
+.chat-turn-diff-files {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-turn-diff :is(.chat-turn-diff-added, .chat-turn-diff-removed) {
+  font-family: var(--mac-mono, ui-monospace, Menlo, monospace);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-turn-diff-added {
+  margin-left: auto;
+  color: var(--card-green);
+}
+
+.chat-turn-diff-removed {
+  color: var(--card-red);
+}
+
+.chat-turn-diff > button[aria-expanded="true"] > .chat-turn-diff-chevron {
+  rotate: 180deg;
+}
+
+.chat-turn-diff > .chat-diff > .chat-code {
+  border-width: 1px 0 0;
+  border-radius: 0;
+}
+
+.chat-turn-diff .chat-diff__truncated {
+  margin: 0;
+  padding: 2px 14px 8px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-turn-diff > .chat-diff {
+    overflow: clip;
+    interpolate-size: allow-keywords;
+    animation: chat-turn-diff-open 180ms var(--ease-out, ease-out);
+  }
+}
+
+@keyframes chat-turn-diff-open {
+  from { height: 0; opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-artifact > * > :is(button, summary),
+  .chat-artifact summary svg,
+  .chat-turn-diff > button,
+  .chat-turn-diff-chevron {
+    transition: none;
+  }
+}

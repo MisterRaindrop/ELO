@@ -185,4 +185,31 @@ describe("DailyChatSidebarSection", () => {
     expect(screen.getByRole("button", { name: "Recent" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByRole("button", { name: "New chat" })).toBeInTheDocument();
   });
+
+  it("displays Agy-style compact relative last-activity time without changing accessible row names", () => {
+    vi.useFakeTimers();
+    const now = Date.UTC(2026, 11, 27, 12, 0, 0);
+    vi.setSystemTime(now);
+    try {
+      render(<DailyChatSidebarSection {...props({
+        chats: [
+          chat("Active", 27, { status: "working", updatedAt: new Date(now - 2 * 3600_000).toISOString() }),
+          chat("HourAgo", 27, { updatedAt: new Date(now - 3600_000).toISOString() }),
+          chat("ThreeDaysAgo", 24, { updatedAt: new Date(now - 3 * 24 * 3600_000).toISOString() }),
+        ],
+      })} />);
+
+      const activeBtn = screen.getByRole("button", { name: /Active/ });
+      expect(activeBtn.querySelector(".daily-chat-sidebar__time")).toHaveTextContent("now");
+      expect(activeBtn.querySelector(".daily-chat-sidebar__time")).toHaveAttribute("aria-hidden", "true");
+
+      const hourBtn = screen.getByRole("button", { name: "HourAgo" });
+      expect(hourBtn.querySelector(".daily-chat-sidebar__time")).toHaveTextContent("1h");
+
+      const daysBtn = screen.getByRole("button", { name: "ThreeDaysAgo" });
+      expect(daysBtn.querySelector(".daily-chat-sidebar__time")).toHaveTextContent("3d");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

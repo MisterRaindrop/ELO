@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExecutionRecord } from "../../../shared/execution-contracts";
 import type { BotScheduleRecord } from "../../../shared/bot-contracts";
 import { localeTag } from "../locale";
-import { RuntimeCenterDialog, ScheduleDialog } from "./ExecutionViews";
+import { RichText, RuntimeCenterDialog, ScheduleDialog } from "./ExecutionViews";
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
@@ -19,6 +19,40 @@ const schedule = (overrides: Partial<BotScheduleRecord> = {}): BotScheduleRecord
   timeZone: "Asia/Shanghai", weekdaysOnly: true, enabled: true, retryLimit: 3, retryInitialMinutes: 1, retryMaxMinutes: 30,
   misfirePolicy: "run_once", misfireGraceMinutes: 60, notifyOnFailure: true, lastExecutionIds: [],
   nextRunAt: "2026-10-26T01:00:00.000Z", createdAt: "", updatedAt: "", ...overrides,
+});
+
+describe("RichText GFM autolinks", () => {
+  it.each([
+    ["curl -sI ", "https://example.com", "，并直接申请"],
+    ["访问 ", "https://example.com/path?a=1", "。下一句"],
+    ["", "https://example.com", "直接访问"],
+    ["", "https://example.com/a(b)?x=1&y=2#part", "！完成"],
+    ["", "https://example.com/a(b)", ")，继续"],
+  ])("keeps the tail outside %s%s%s", (before, url, tail) => {
+    render(<RichText text={before + url + tail} />);
+    const link = screen.getByRole("link", { name: url });
+    expect(link).toHaveAttribute("href", url);
+    expect(link.nextSibling?.nodeType).toBe(Node.TEXT_NODE);
+    expect(link.nextSibling?.textContent).toBe(tail);
+  });
+
+  it("preserves normalized www targets inside nested streaming content", () => {
+    render(<RichText streaming text="> www.example.com，继续" />);
+    const link = screen.getByRole("link", { name: "www.example.com" });
+    expect(link).toHaveAttribute("href", "http://www.example.com");
+    expect(link.nextSibling?.textContent).toBe("，继续");
+  });
+
+  it.each(["中文标题", "https://example.com/路径"])("preserves explicit links labelled %s", (label) => {
+    render(<RichText text={`[${label}](https://example.com/路径)`} />);
+    expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", encodeURI("https://example.com/路径"));
+  });
+
+  it("leaves the whole literal as text when the prefix has no host", () => {
+    const { container } = render(<RichText text="https://中文.example" />);
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(container.textContent).toBe("https://中文.example");
+  });
 });
 
 describe("ScheduleDialog guided schedule", () => {

@@ -5,6 +5,7 @@
 import { useSyncExternalStore } from "react";
 import { isStructuredChatAgentId, structuredChatAgentIds, type StructuredChatAgentId } from "../../../shared/agent-catalog";
 import type { NewSessionAgent } from "../../../shared/contracts";
+import { fontPresets, normalizeFontFamily } from "../display-settings";
 
 /** What a new Agent session shows first: the chat view or its own CLI in the terminal. */
 export type ChatSurface = "chat" | "cli";
@@ -29,7 +30,7 @@ export interface ChatSettings {
   matchTerminal: boolean;
   /** How bright chat text is: 50 softer … 100 Moshi's own colours … 150 sharpest. */
   contrast: number;
-  /** Chat UI typography overrides (Orca AppearanceChatSection). */
+  /** A preset stack or custom family. Empty legacy values follow the default. */
   fontFamily: string;
   fontSize: number;
   codeFontSize: number;
@@ -67,7 +68,7 @@ export const defaultChatSettings: ChatSettings = {
   agents: {},
   matchTerminal: false,
   contrast: 100,
-  fontFamily: "",
+  fontFamily: fontPresets["google-sans"],
   fontSize: 14,
   codeFontSize: 12,
   width: "standard",
@@ -116,7 +117,7 @@ function normalize(value: unknown): ChatSettings {
     agents,
     matchTerminal: input.matchTerminal === true,
     contrast: clampInt(input.contrast, chatContrastRange, defaultChatSettings.contrast),
-    fontFamily: typeof input.fontFamily === "string" ? input.fontFamily.trim().slice(0, 200) : "",
+    fontFamily: normalizeFontFamily(input.fontFamily),
     fontSize: clampInt(input.fontSize, chatFontSizeRange, defaultChatSettings.fontSize),
     codeFontSize: clampInt(input.codeFontSize, chatCodeFontSizeRange, defaultChatSettings.codeFontSize),
     width,

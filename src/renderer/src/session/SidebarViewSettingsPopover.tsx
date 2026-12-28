@@ -8,8 +8,8 @@ import { hasActiveSidebarViewSettings } from "./sidebar-view";
 import "./sidebar-view.css";
 
 const copy = {
-  "zh-CN": { title: "侧栏视图设置", scope: "选择范围", hosts: "主机", projects: "项目", allHosts: "所有主机", allProjects: "所有项目", group: "分组依据", groups: ["项目", "状态", "无分组"], sort: "排序方式", sorts: ["最近活跃", "手动排序", "名称"], depth: "目录路径层级", depths: ["自动", "1 级", "2 级", "3 级"], filters: "筛选条件", sleeping: "隐藏休眠项", main: "隐藏默认分支", detached: "隐藏游离 HEAD", hidden: "隐藏「隐藏的 worktree」入口", emptyWorktrees: "折叠久未用的空 worktree", inactive: "隐藏不活跃项", off: "关闭", reset: "重置筛选", days: (n: number) => `${n}天`, selected: (n: number) => `已选 ${n} 个` },
-  en: { title: "Sidebar view settings", scope: "Scope", hosts: "Hosts", projects: "Projects", allHosts: "All hosts", allProjects: "All projects", group: "Group by", groups: ["Project", "Status", "None"], sort: "Sort by", sorts: ["Recent activity", "Manual", "Name"], depth: "Folder path depth", depths: ["Auto", "1 level", "2 levels", "3 levels"], filters: "Filters", sleeping: "Hide sleeping", main: "Hide default branch", detached: "Hide detached HEAD", hidden: "Hide hidden-worktrees row", emptyWorktrees: "Fold stale empty worktrees", inactive: "Hide inactive", off: "Off", reset: "Reset", days: (n: number) => `${n}d`, selected: (n: number) => `${n} selected` },
+  "zh-CN": { title: "侧栏视图设置", scope: "选择范围", hosts: "主机", projects: "项目", allHosts: "所有主机", allProjects: "所有项目", group: "分组依据", groups: ["项目", "状态", "无分组"], sort: "排序方式", sorts: ["最近活跃", "手动排序", "名称"], depth: "目录路径层级", depths: ["自动", "1 级", "2 级", "3 级"], filters: "筛选条件", worktrees: "显示 Worktree", sleeping: "隐藏休眠项", main: "隐藏默认分支", detached: "隐藏游离 HEAD", hidden: "隐藏「隐藏的 worktree」入口", emptyWorktrees: "折叠久未用的空 worktree", inactive: "隐藏不活跃项", off: "关闭", reset: "重置筛选", days: (n: number) => `${n}天`, selected: (n: number) => `已选 ${n} 个` },
+  en: { title: "Sidebar view settings", scope: "Scope", hosts: "Hosts", projects: "Projects", allHosts: "All hosts", allProjects: "All projects", group: "Group by", groups: ["Project", "Status", "None"], sort: "Sort by", sorts: ["Recent activity", "Manual", "Name"], depth: "Folder path depth", depths: ["Auto", "1 level", "2 levels", "3 levels"], filters: "Filters", worktrees: "Show worktrees", sleeping: "Hide sleeping", main: "Hide default branch", detached: "Hide detached HEAD", hidden: "Hide hidden-worktrees row", emptyWorktrees: "Fold stale empty worktrees", inactive: "Hide inactive", off: "Off", reset: "Reset", days: (n: number) => `${n}d`, selected: (n: number) => `${n} selected` },
 } as const;
 
 const iconProps = {
@@ -25,6 +25,7 @@ const iconProps = {
 };
 
 const FilterIcons = {
+  showWorktrees: <svg {...iconProps}><circle cx="6" cy="6" r="2" /><circle cx="18" cy="6" r="2" /><circle cx="6" cy="18" r="2" /><path d="M6 8v8M18 8c0 4-4 5-12 5" /></svg>,
   hideSleeping: <svg {...iconProps}><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" /></svg>,
   hideMainCheckout: <svg {...iconProps}><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="7" r="2" /><path d="M6 7v10M18 9c0 5-6 4-11 8" /></svg>,
   hideDetachedHead: <svg {...iconProps}><circle cx="12" cy="12" r="3" /><path d="M3 12h6M15 12h6" /></svg>,
@@ -38,6 +39,7 @@ function normalizePatch(next: SidebarViewSettings): SidebarViewSettings {
   if (next.groupBy === "status" || next.groupBy === "none") clean.groupBy = next.groupBy;
   if (next.sortBy === "manual" || next.sortBy === "name") clean.sortBy = next.sortBy;
   if (next.directoryPathDepth === "auto" || next.directoryPathDepth === 2 || next.directoryPathDepth === 3) clean.directoryPathDepth = next.directoryPathDepth;
+  if (next.hideWorktrees) clean.hideWorktrees = true;
   if (next.hideSleeping) clean.hideSleeping = true;
   if (next.hideMainCheckout) clean.hideMainCheckout = true;
   if (next.hideDetachedHead) clean.hideDetachedHead = true;
@@ -115,6 +117,13 @@ export function SidebarViewSettingsPopover({ language, value, hosts, projects, o
       <Segments label={t.depth} values={["auto", 1, 2, 3] as const} labels={t.depths} value={value.directoryPathDepth ?? 1} onChange={(directoryPathDepth) => patch({ directoryPathDepth })} />
       <hr className="sidebar-view__sep" />
       <div className="sidebar-view__heading">{t.filters}</div>
+      <label className="sidebar-view__switch"
+        title={language === "zh-CN" ? "在侧栏会话行右侧显示或隐藏 worktree 分支与未提交标记" : "Show or hide worktree branch and dirty indicators on sidebar rows"}>
+        <span className="sidebar-view__switch-icon">{FilterIcons.showWorktrees}</span>
+        <span>{t.worktrees}</span>
+        <input type="checkbox" role="switch" aria-label={t.worktrees} checked={value.hideWorktrees !== true}
+          onChange={(event) => patch({ hideWorktrees: event.target.checked ? undefined : true })} />
+      </label>
       {([["hideSleeping", t.sleeping], ["hideMainCheckout", t.main], ["hideDetachedHead", t.detached], ["hideHiddenWorktreesSection", t.hidden]] as const).map(([key, label]) => (
         <label key={key} className="sidebar-view__switch"
           title={key === "hideMainCheckout" ? (language === "zh-CN" ? "隐藏主 checkout 的分支标签，保留会话" : "Hide the main checkout label and branch, keeping its sessions") : undefined}>

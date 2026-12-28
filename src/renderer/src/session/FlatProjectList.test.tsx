@@ -4,12 +4,15 @@ import "@testing-library/jest-dom/vitest";
 import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useLayoutEffect } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostSnapshot, SessionRecord } from "../../../shared/contracts";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorktreeEntry } from "../../../shared/worktrees";
 import { SessionRuntimeContext, SessionRuntimeStore } from "../app/session-runtime";
+import { FolderIcon } from "../shell/icons";
 import { FlatProjectList } from "./FlatProjectList";
+import { formatCompactRelativeTime } from "./compact-time";
 import { buildFlatProjectGroups, type FlatProjectGroup } from "./flat-project-groups";
 import { deriveFolders } from "./folders";
 import { groupWorktrees, worktreeKey } from "./worktree-groups";
@@ -41,7 +44,7 @@ function machine(id: string, displayName: string, sessions: SessionRecord[]): Ho
   };
 }
 
-function groups(): FlatProjectGroup[] {
+function workspace() {
   const hosts = [
     machine(hostId, "test-245", [working, { ...working, id: "done", remoteSessionId: "Tests", runtimeState: "completed" }]),
     machine("vm-2", "test-169", [{ ...working, hostId: "vm-2", id: "s2", remoteSessionId: "Deploy", cwd: repo }]),
@@ -50,17 +53,20 @@ function groups(): FlatProjectGroup[] {
   const folders = deriveFolders(hosts, { directories: [{ hostId, path: "/src/empty" }] }, [
     waiting, { ...waiting, id: "past", title: "History", cwd: "/src/archive", status: "stopped" },
   ]);
-  const grouped = groupWorktrees(folders, {
+  const machines = groupWorktrees(folders, {
     [hostId]: {
       hostId, checkedAt: 1, directories: { [topic]: { repo, worktree: topic } },
       repos: [{ path: repo, worktrees: [entry(repo, "main"), entry(topic, "feature"), entry(empty, "review")] }],
     },
   }, { worktreeParents: { [worktreeKey(hostId, empty)]: worktreeKey(hostId, topic) } });
-  return buildFlatProjectGroups({
-    folders: grouped, localUser: "me", sessionNamesById: new Map(), unreadCompletedSessionIds: new Set(["done"]),
+  const groups = buildFlatProjectGroups({
+    folders: machines, localUser: "me", sessionNamesById: new Map(), unreadCompletedSessionIds: new Set(["done"]),
     language: "en",
   });
+  return { machines, groups };
 }
+
+const groups = (): FlatProjectGroup[] => workspace().groups;
 
 function props() {
   return {
@@ -77,6 +83,7 @@ function props() {
 }
 
 const row = (title: string) => screen.getByText(title).closest("button")!;
+const stylesheet = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
 
 function runtimeGroups(count: number): FlatProjectGroup[] {
   const project = groups().find((group) => group.items.some((item) => item.id === "run"))!;
@@ -138,6 +145,7 @@ describe("FlatProjectList runtime subscriptions", () => {
     </SessionRuntimeContext.Provider>);
     const button = row("quiet-0");
     expect(button).toHaveAttribute("aria-description", "completed");
+    expect(within(button).queryByText("completed")).toBeNull();
     act(() => store.setState("quiet-0", "working"));
     expect(button).not.toHaveAttribute("aria-description");
     expect(within(button).queryByText("completed")).toBeNull();
@@ -158,18 +166,18 @@ describe("FlatProjectList runtime subscriptions", () => {
         folders={filed ? [{ key: "folder", name: "Filed", groups: [quiet], items: [] }] : []}
         selectedSessionId="quiet-0" isGroupCollapsed={collapsed} />
     </SessionRuntimeContext.Provider>);
-    expect(screen.getByText("▸ Show 3 more")).toBeInTheDocument();
+    expect(screen.getByText("Show 3 more")).toBeInTheDocument();
     collapsed.mockClear();
     act(() => store.setState("quiet-7", "working"));
     expect(within(row("quiet-7")).getByLabelText("Working")).toBeInTheDocument();
     act(() => store.setUnread("quiet-6", true));
     expect(within(row("quiet-6")).getByLabelText("Unread")).toBeInTheDocument();
-    expect(screen.getByText("▸ Show 1 more")).toBeInTheDocument();
+    expect(screen.getByText("Show 1 more")).toBeInTheDocument();
     act(() => store.setState("quiet-7", "idle"));
     act(() => store.setUnread("quiet-6", false));
     expect(screen.queryByText("quiet-7")).toBeNull();
     expect(screen.queryByText("quiet-6")).toBeNull();
-    expect(screen.getByText("▸ Show 3 more")).toBeInTheDocument();
+    expect(screen.getByText("Show 3 more")).toBeInTheDocument();
     expect(collapsed).not.toHaveBeenCalled();
   });
 
@@ -216,9 +224,88 @@ describe("FlatProjectList", () => {
     expect(within(row("Check plan")).getByLabelText("等待处理")).toBeInTheDocument();
   });
 
-  it("reveals the add action on header hover and uses the v6 spacing and status colors", () => {
-    const styles = ["../shell/redesign-tokens.css", "./flat-project-list.css"]
-      .map((file) => readFileSync(new URL(file, import.meta.url), "utf8")).join("\n");
+  it("shows whether a project is open with its folder icon alone", () => {
+    render(<FlatProjectList {...props()} />);
+    const toggle = screen.getByRole("button", { name: "cloudberry · local" });
+    const icon = (open: boolean) => renderToStaticMarkup(<FolderIcon size={16} open={open} />);
+    expect(icon(true)).not.toBe(icon(false));
+    expect(toggle.firstElementChild).toContainHTML(icon(true));
+    expect(toggle.textContent).toBe("cloudberry· local");
+    fireEvent.click(toggle);
+    expect(toggle.firstElementChild).toContainHTML(icon(false));
+    expect(toggle.textContent).toBe("cloudberry· local");
+  });
+
+  it("labels a local project with its host only in a list it shares with other hosts", () => {
+    const { groups: all, machines } = workspace();
+    const active = all.filter((group) => group.active);
+    const local = active.filter((group) => group.isLocal);
+    const hosts = () => [...document.querySelectorAll(".flat-project-group__host")].map((node) => node.textContent);
+    const filed = (list: FlatProjectGroup[]) => [{ key: "folder", name: "Filed", groups: list, items: [] }];
+    const { rerender } = render(<FlatProjectList {...props()} machines={machines} />);
+    expect(hosts()).toEqual(["☁ test-245", "☁ test-169"]);
+    const toggle = screen.getByRole("button", { name: "cloudberry · local" });
+    expect(toggle.textContent).toBe("cloudberry");
+    expect(within(toggle.parentElement!).getByRole("button", { name: "New session here · cloudberry · local" })).toBeInTheDocument();
+    rerender(<FlatProjectList {...props()} groups={local} />);
+    expect(hosts()).toEqual([]);
+    rerender(<FlatProjectList {...props()} groups={[]} folders={filed(local)} />);
+    expect(hosts()).toEqual([]);
+    rerender(<FlatProjectList {...props()} groups={[]} folders={filed(active)} />);
+    expect(hosts()).toEqual(["☁ test-245", "☁ test-169", "· local"]);
+  });
+
+  it("spells out only states worth a look, and keeps the time and optional worktree badge beside them", () => {
+    const [project] = runtimeGroups(1);
+    const resting = ["ready", "idle", "completed"] as const;
+    const notable = ["connecting", "failed", "disconnected", "unavailable", "unknown"] as const;
+    const items = [...resting, ...notable].map((runtimeState) => ({
+      ...project.items[0], id: runtimeState, title: `${runtimeState} row`, activityMs: Date.now() - 3 * 60 * 60_000,
+      session: { ...working, id: runtimeState, runtimeState },
+    }));
+    const list = (hideWorktrees: boolean) => <FlatProjectList {...props()} groups={[{ ...project, items }]} foldIdleGroups={false}
+      maxVisibleItemsPerGroup={0} hideWorktrees={hideWorktrees} sessionState={(session) => `is ${session.runtimeState}`} />;
+    const meta = (state: string) => [...row(`${state} row`).querySelectorAll(".flat-project-row__meta > *")].map((node) => node.textContent);
+    const { rerender } = render(list(true));
+    for (const state of resting) expect(meta(state)).toEqual(["3h"]);
+    for (const state of notable) expect(meta(state)).toEqual([`is ${state}`, "3h"]);
+    for (const state of [...resting, ...notable]) {
+      expect(row(`${state} row`)).toHaveAttribute("aria-description", `is ${state}`);
+      expect(row(`${state} row`).title).toContain(`is ${state}`);
+    }
+    rerender(list(false));
+    expect(meta("idle")).toEqual(["⎇ feature", "3h"]);
+    expect(meta("failed")).toEqual(["⎇ feature", "is failed", "3h"]);
+  });
+
+  it("lines a project's label, sessions and overflow up on one edge", () => {
+    render(<style>{stylesheet("./flat-project-list.css")}</style>);
+    const [project] = runtimeGroups(8);
+    const px = (element: Element, property: string) => parseFloat(getComputedStyle(element).getPropertyValue(property));
+    const { container, rerender } = render(<FlatProjectList {...props()} groups={[project]} selectedSessionId="quiet-0" />);
+    const toggle = container.querySelector(".flat-project-group__toggle")!;
+    const label = px(toggle.parentElement!, "padding-left") + Number(toggle.querySelector("svg")!.getAttribute("width")) + px(toggle, "gap");
+    expect(label).toBe(34);
+    expect(px(row("quiet-0"), "padding-left")).toBe(label);
+    expect(px(screen.getByRole("button", { name: "Show 3 more sessions" }), "padding-left")).toBe(label);
+    // Selecting a row must not change its weight, or its title would change width.
+    expect(row("quiet-0")).toHaveClass("flat-project-row--active");
+    expect(getComputedStyle(row("quiet-0")).fontWeight).toBe(getComputedStyle(row("quiet-1")).fontWeight);
+    // Without a project header above it, a row keeps the list's own inset.
+    rerender(<FlatProjectList {...props()} sections={[{ key: "todo", label: "Todo", items: project.items.slice(0, 1) }]} />);
+    expect(px(row("quiet-0"), "padding-left")).toBe(10);
+  });
+
+  it("sets the tree's type size with two classes, since the sidebar's button reset outranks one", () => {
+    // jsdom ignores specificity, so a computed size would pass even when Chromium never paints it.
+    expect(stylesheet("./session-hub.css")).toMatch(/\n\.session-hub button \{\s*font: inherit;/);
+    for (const name of ["flat-project-group__toggle", "flat-project-group__more", "flat-project-row"]) {
+      expect(stylesheet("./flat-project-list.css")).toMatch(new RegExp(`\\n\\.flat-projects \\.${name}(,[^{}]*)? \\{\\s*font-size: 13\\.5px;`));
+    }
+  });
+
+  it("reveals the add action on header hover and uses the tree spacing and status colors", () => {
+    const styles = ["../shell/redesign-tokens.css", "./flat-project-list.css"].map(stylesheet).join("\n");
     render(<style>{styles}</style>);
     const { container } = render(<FlatProjectList {...props()} />);
     const header = container.querySelector(".flat-project-group__header")!;
@@ -228,8 +315,9 @@ describe("FlatProjectList", () => {
     // jsdom caches computed styles across mouseover until the DOM changes.
     header.setAttribute("data-test-refresh", "");
     expect(getComputedStyle(add).opacity).toBe("1");
-    expect(getComputedStyle(row("Build")).minHeight).toContain("--elo-row-min-height");
-    expect(getComputedStyle(document.querySelector(".flat-projects")!).gap).toContain("--elo-group-gap");
+    expect(getComputedStyle(row("Build")).minHeight).toBe("32px");
+    expect(getComputedStyle(row("Build").parentElement!).gap).toBe("1px");
+    expect(getComputedStyle(document.querySelector(".flat-projects")!).gap).toBe("14px");
     const dot = (title: string) => getComputedStyle(within(row(title)).getByRole("img"));
     expect(dot("Build").background).toBe("var(--elo-blue)");
     expect(dot("Build").animation).toContain("elo-dot-pulse");
@@ -333,9 +421,9 @@ describe("FlatProjectList", () => {
   });
 
   it.each([
-    ["zh-CN", "▸ 展开其余 3 个会话", "⌄ 收起"],
-    ["en", "▸ Show 3 more", "⌄ Show less"],
-  ] as const)("folds overflow idle sessions past 5 per project and expands/collapses in %s", (language, moreLabel, lessLabel) => {
+    ["zh-CN", "展开其余 3 个", "展开其余 3 个会话", "收起"],
+    ["en", "Show 3 more", "Show 3 more sessions", "Show less"],
+  ] as const)("folds overflow idle sessions past 5 per project and expands/collapses in %s", (language, moreText, moreLabel, lessLabel) => {
     const items = Array.from({ length: 8 }, (_, index) => ({
       id: `s-${index + 1}`,
       kind: "session" as const,
@@ -365,6 +453,7 @@ describe("FlatProjectList", () => {
     expect(screen.queryByText("Conversation 8")).toBeNull();
 
     const more = screen.getByRole("button", { name: moreLabel });
+    expect(more.textContent).toBe(moreText);
     expect(more).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(more);
     expect(screen.getByText("Conversation 6")).toBeInTheDocument();
@@ -406,6 +495,68 @@ describe("FlatProjectList", () => {
     expect(screen.queryByText("Conversation 6")).toBeNull();
     expect(screen.getByText("Conversation 7")).toBeInTheDocument();
     expect(screen.getByText("Conversation 8")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "▸ 展开其余 1 个会话" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "展开其余 1 个会话" })).toBeInTheDocument();
+  });
+
+  it("formats and displays Agy-style compact relative last-activity timestamps on sidebar rows", () => {
+    const now = Date.UTC(2026, 11, 27, 12, 0, 0);
+    expect(formatCompactRelativeTime(0, now)).toBeUndefined();
+    expect(formatCompactRelativeTime(now - 30_000, now)).toBe("now");
+    expect(formatCompactRelativeTime(now - 5 * 60_000, now)).toBe("5m");
+    expect(formatCompactRelativeTime(now - 60 * 60_000, now)).toBe("1h");
+    expect(formatCompactRelativeTime(now - 2 * 24 * 60 * 60_000, now)).toBe("2d");
+    expect(formatCompactRelativeTime(now - 65 * 24 * 60 * 60_000, now)).toBe("2mo");
+    expect(formatCompactRelativeTime(now - 400 * 24 * 60 * 60_000, now)).toBe("1y");
+
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    try {
+      const timedGroup: FlatProjectGroup = {
+        key: "mac\0/src/cloudberry",
+        directoryKey: "mac\0/src/cloudberry",
+        repo: "cloudberry",
+        hostId: "mac",
+        hostName: "Laptop",
+        isLocal: true,
+        directoryPath: repo,
+        active: true,
+        items: [
+          {
+            id: "active-now", kind: "session", title: "Chinese Greeting", status: "working",
+            hostId: "mac", directoryPath: repo, directoryKey: "mac\0/src/cloudberry",
+            session: { ...working, id: "active-now", hostId: "mac", runtimeState: "working", lastActivityAt: new Date(now - 3 * 3600_000).toISOString() },
+            activityMs: now - 3 * 3600_000,
+          },
+          {
+            id: "hour-ago", kind: "chat", title: "Simple Greeting", status: "idle",
+            hostId: "mac", directoryPath: repo, directoryKey: "mac\0/src/cloudberry",
+            chat: { ...waiting, id: "hour-ago", hostId: "mac", title: "Simple Greeting", status: "idle", updatedAt: new Date(now - 60 * 60_000).toISOString() },
+            activityMs: now - 60 * 60_000,
+          },
+          {
+            id: "days-ago", kind: "chat", title: "iOS UI Redesign Planning", status: "idle",
+            hostId: "mac", directoryPath: repo, directoryKey: "mac\0/src/cloudberry",
+            chat: { ...waiting, id: "days-ago", hostId: "mac", title: "iOS UI Redesign Planning", status: "idle", updatedAt: new Date(now - 2 * 24 * 60 * 60_000).toISOString() },
+            activityMs: now - 2 * 24 * 60 * 60_000,
+          },
+          {
+            id: "no-timestamp", kind: "chat", title: "Untimed", status: "idle",
+            hostId: "mac", directoryPath: repo, directoryKey: "mac\0/src/cloudberry",
+            chat: { ...waiting, id: "no-timestamp", hostId: "mac", title: "Untimed", status: "idle" },
+            activityMs: 0,
+          },
+        ],
+      };
+
+      render(<FlatProjectList {...props()} groups={[timedGroup]} hideWorktrees />);
+      const activeTime = row("Chinese Greeting").querySelector(".flat-project-row__time");
+      expect(activeTime).toHaveTextContent("now");
+      expect(activeTime).toHaveAttribute("aria-hidden", "true");
+      expect(row("Simple Greeting").querySelector(".flat-project-row__time")).toHaveTextContent("1h");
+      expect(row("iOS UI Redesign Planning").querySelector(".flat-project-row__time")).toHaveTextContent("2d");
+      expect(row("Untimed").querySelector(".flat-project-row__time")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -9,6 +9,8 @@ export interface CitationSelectionBarProps {
   /** Label shown for assistant citations (e.g. active agent name). */
   assistantLabel?: string;
   onCite(citation: ChatCitation): void;
+  /** Opens a side ask / floating chat prefilled with the selected quote. */
+  onSideAsk?(citation: ChatCitation): void;
 }
 
 interface SelectionCandidate {
@@ -24,12 +26,14 @@ const copy = {
   "zh-CN": {
     toolbar: "引用选中内容",
     cite: "引用",
+    sideAsk: "侧边提问",
     user: "你",
     assistant: "助手",
   },
   en: {
     toolbar: "Cite selected text",
     cite: "Cite",
+    sideAsk: "Ask on side",
     user: "You",
     assistant: "Assistant",
   },
@@ -54,6 +58,7 @@ export function CitationSelectionBar({
   language,
   assistantLabel,
   onCite,
+  onSideAsk,
 }: CitationSelectionBarProps): React.JSX.Element | null {
   const t = copy[language] ?? copy["zh-CN"];
   const [candidate, setCandidate] = useState<SelectionCandidate | null>(null);
@@ -115,13 +120,27 @@ export function CitationSelectionBar({
 
     const viewportWidth = typeof window !== "undefined" && window.innerWidth ? window.innerWidth : 800;
     const rawLeft = anchorRect ? anchorRect.left + anchorRect.width / 2 : 120;
-    const left = Math.max(48, Math.min(viewportWidth - 48, rawLeft));
+    const margin = onSideAsk ? 108 : 56;
+    const left = Math.max(margin, Math.min(viewportWidth - margin, rawLeft));
     const minTop = containerRect && containerRect.top > 0 ? containerRect.top + 8 : 8;
-    const aboveTop = anchorRect ? anchorRect.top - 36 : minTop;
-    const top = aboveTop >= minTop ? aboveTop : (anchorRect ? anchorRect.bottom + 6 : minTop);
+    const aboveTop = anchorRect ? anchorRect.top - 40 : minTop;
+    const top = aboveTop >= minTop ? aboveTop : (anchorRect ? anchorRect.bottom + 8 : minTop);
 
     setCandidate({ messageId, role, rawText, sourceLabel, top, left });
-  }, [containerRef, assistantLabel, t.assistant, t.user]);
+  }, [containerRef, assistantLabel, onSideAsk, t.assistant, t.user]);
+
+  const emitCitation = useCallback((action: (citation: ChatCitation) => void): void => {
+    if (!candidate) return;
+    const citation = createChatCitation({
+      messageId: candidate.messageId,
+      role: candidate.role,
+      rawText: candidate.rawText,
+      sourceLabel: candidate.sourceLabel,
+    });
+    if (citation) action(citation);
+    window.getSelection?.()?.removeAllRanges();
+    setCandidate(null);
+  }, [candidate]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -129,40 +148,44 @@ export function CitationSelectionBar({
       readSelection();
     };
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape") setCandidate(null);
+      if (event.key === "Escape") {
+        setCandidate(null);
+        return;
+      }
+      if (!candidate || event.repeat || event.isComposing) return;
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
+        const key = event.key.toLowerCase();
+        if (key === "l" || event.code === "KeyL") {
+          event.preventDefault();
+          event.stopPropagation();
+          emitCitation(onCite);
+        } else if (onSideAsk && (key === "e" || event.code === "KeyE")) {
+          event.preventDefault();
+          event.stopPropagation();
+          emitCitation(onSideAsk);
+        }
+      }
     };
     const handleScroll = (): void => {
       setCandidate(null);
     };
 
     document.addEventListener("selectionchange", handleSelectionChange);
-    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("keydown", handleKeyDown, true);
     container?.addEventListener("mouseup", handleSelectionChange);
     container?.addEventListener("keyup", handleSelectionChange);
     container?.addEventListener("scroll", handleScroll, { passive: true });
 
     return () => {
       document.removeEventListener("selectionchange", handleSelectionChange);
-      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("keydown", handleKeyDown, true);
       container?.removeEventListener("mouseup", handleSelectionChange);
       container?.removeEventListener("keyup", handleSelectionChange);
       container?.removeEventListener("scroll", handleScroll);
     };
-  }, [containerRef, readSelection]);
+  }, [candidate, containerRef, emitCitation, onCite, onSideAsk, readSelection]);
 
   if (!candidate) return null;
-
-  const handleCite = (): void => {
-    const citation = createChatCitation({
-      messageId: candidate.messageId,
-      role: candidate.role,
-      rawText: candidate.rawText,
-      sourceLabel: candidate.sourceLabel,
-    });
-    if (citation) onCite(citation);
-    window.getSelection?.()?.removeAllRanges();
-    setCandidate(null);
-  };
 
   return (
     <div
@@ -175,24 +198,25 @@ export function CitationSelectionBar({
         type="button"
         className="chat-citation-selection-bar__btn"
         onMouseDown={(event) => event.preventDefault()}
-        onClick={handleCite}
+        onClick={() => emitCitation(onCite)}
       >
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 24 24"
-          width="12"
-          height="12"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1Z" />
-          <path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1Z" />
-        </svg>
         <span>{t.cite}</span>
+        <kbd className="chat-citation-selection-bar__kbd" aria-hidden="true">⌘L</kbd>
       </button>
+      {onSideAsk ? (
+        <>
+          <span className="chat-citation-selection-bar__divider" aria-hidden="true" />
+          <button
+            type="button"
+            className="chat-citation-selection-bar__btn"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => emitCitation(onSideAsk)}
+          >
+            <span>{t.sideAsk}</span>
+            <kbd className="chat-citation-selection-bar__kbd" aria-hidden="true">⌘E</kbd>
+          </button>
+        </>
+      ) : null}
     </div>
   );
 }

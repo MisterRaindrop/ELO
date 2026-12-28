@@ -3,14 +3,15 @@
  *
  * Bridges Claude Desktop's calm, spacious light/dark surfaces with ELO's native
  * --mac-* system and optional Skin overrides. All redesigned components consume
- * --elo-* tokens so dark, warm-light, performance-mode, and custom skins stay
- * cohesive.
+ * --elo-* tokens so dark, light, performance-mode, and custom skins stay cohesive.
  */
 
 :root {
-  /* Core Surfaces (Dark — Deep Obsidian Charcoal) */
-  --elo-bg: #161618;
-  --elo-sidebar: #111113;
+  /* Core surfaces (dark): an obsidian content well recessed into a lighter shell */
+  --elo-shell: #111114;
+  --elo-sidebar: #111114;
+  --elo-bg: #08080a;
+  --elo-card-edge: rgba(255, 255, 255, 0.1);
   --elo-card: #1d1d20;
   --elo-card-hover: #222226;
   --elo-elevated: #26262a;
@@ -72,12 +73,14 @@
 }
 
 [data-theme="light"] {
-  /* Core Surfaces (Warm Alabaster — Claude Desktop Inspired) */
-  --elo-bg: #fcfcfa;
-  --elo-sidebar: #f4f3ef;
+  /* Core surfaces (light): a white content well in a neutral shell */
+  --elo-shell: #f5f5f7;
+  --elo-sidebar: #f5f5f7;
+  --elo-bg: #ffffff;
+  --elo-card-edge: rgba(0, 0, 0, 0.08);
   --elo-card: #ffffff;
-  --elo-card-hover: #f9f8f5;
-  --elo-elevated: #ebeae4;
+  --elo-card-hover: #f9f9fa;
+  --elo-elevated: #ebebed;
   --elo-menu: rgba(255, 255, 255, 0.96);
   --elo-float-bg: rgba(255, 255, 255, 0.92);
 
@@ -134,8 +137,10 @@
 
 /* Bridge core surfaces gently with active Skins when present (avoid self-referential CSS var cycles) */
 .hub-layout[data-skin] {
-  --elo-bg: var(--skin-base, #161618);
-  --elo-sidebar: var(--skin-panel, #111113);
+  --elo-shell: var(--skin-panel, #111114);
+  --elo-sidebar: var(--skin-panel, #111114);
+  --elo-bg: var(--skin-base, #08080a);
+  --elo-card-edge: var(--skin-border, rgba(255, 255, 255, 0.1));
   --elo-card: var(--skin-card, #1d1d20);
   --elo-border: var(--skin-border, rgba(255, 255, 255, 0.075));
   --elo-fg: var(--skin-text, rgba(255, 255, 255, 0.94));
@@ -143,8 +148,10 @@
 }
 
 [data-theme="light"] .hub-layout[data-skin] {
-  --elo-bg: var(--skin-base, #fcfcfa);
-  --elo-sidebar: var(--skin-panel, #f4f3ef);
+  --elo-shell: var(--skin-panel, #f5f5f7);
+  --elo-sidebar: var(--skin-panel, #f5f5f7);
+  --elo-bg: var(--skin-base, #ffffff);
+  --elo-card-edge: var(--skin-border, rgba(0, 0, 0, 0.08));
   --elo-card: var(--skin-card, #ffffff);
   --elo-border: var(--skin-border, rgba(20, 20, 19, 0.08));
   --elo-fg: var(--skin-text, #141413);

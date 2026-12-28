@@ -109,7 +109,9 @@ export class NativeDailyChatAdapter implements DailyChatAdapterContract {
     const slot = this.active?.slot;
     const current = slot?.prompts.current;
     if (!slot || slot.closed || current?.prompt.id !== promptId) throw new Error("这个问题已结束。");
-    current.answer(answer.optionIds ?? [], answer.text);
+    const ids = answer.optionIds ?? [];
+    if (answer.structured) current.answer(ids, answer.text, answer.structured);
+    else current.answer(ids, answer.text);
     this.changed(slot);
   }
 
@@ -173,6 +175,11 @@ export class NativeDailyChatAdapter implements DailyChatAdapterContract {
       notice: (text) => {
         if (text) slot.timeline.upsert({ id: `notice:${randomUUID()}`, kind: "notice", text });
         this.changed(slot);
+      },
+      plan: (steps) => {
+        // Daily's event delta carries transient plan metadata alongside timeline rows.
+        const delta = { kind: "events" as const, upsert: [], plan: steps };
+        emit(delta);
       },
       model: (value) => emit({ kind: "model", model: value }),
       session: (id) => {

@@ -1,13 +1,39 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CheckpointDiffResult, CheckpointRestoreResult } from "../../../shared/checkpoints";
+import { ipcChannels } from "../../../shared/contracts";
 import type { ChatEvent, ChatFeed, ChatSnapshot } from "./chat-feed";
 import { ChatMessageActions } from "./ChatMessageActions";
 import { ChatView, parseSideChatCommand } from "./ChatView";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+it("hides pending and streaming actions, then copies the completed reply without a fork handler", async () => {
+  vi.useFakeTimers();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  const event: ChatEvent = { id: "a", kind: "assistant", text: "**Done**", at: new Date(Date.now() - 180_000).toISOString() };
+  const { rerender, container } = render(<ChatMessageActions event={event} language="en" streaming />);
+  expect(container).toBeEmptyDOMElement();
+  rerender(<ChatMessageActions event={{ ...event, pending: true }} language="en" />);
+  expect(container).toBeEmptyDOMElement();
+  rerender(<ChatMessageActions event={event} language="en" />);
+  expect(screen.getByText("3m ago")).toBeVisible();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Copy reply" })); });
+  expect(writeText).toHaveBeenCalledWith(event.text);
+  expect(screen.getByRole("button", { name: "Copied" })).toBeVisible();
+  act(() => vi.advanceTimersByTime(1500));
+  expect(screen.getByRole("button", { name: "Copy reply" })).toBeVisible();
+  rerender(<ChatMessageActions event={{ ...event, at: "bad" }} language="zh-CN" />);
+  expect(screen.getByRole("button", { name: "复制回复" })).toBeVisible();
+  expect(container.querySelector(".chat-row-actions__time")).toBeNull();
+});
 
 const sampleCheckpoint = {
   id: "cp-123",
@@ -23,12 +49,38 @@ const sampleCheckpoint = {
 };
 
 describe("ChatMessageActions", () => {
-  it("puts prompt back into composer immediately when user message has no checkpointId", () => {
+  it("keeps copy and fork on inline replies and shows the timestamp only at turn end", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const event: ChatEvent = { id: "a", kind: "assistant", text: "Checking", at: new Date(Date.now() - 7_200_000).toISOString() };
+    const onForkFromHere = vi.fn();
+    const { rerender, container } = render(
+      <ChatMessageActions event={event} language="en" variant="inline" onForkFromHere={onForkFromHere} />,
+    );
+    expect(container.querySelector(".chat-row-actions__time")).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Copy reply" })); });
+    expect(writeText).toHaveBeenCalledWith(event.text);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Fork side chat" })); });
+    expect(onForkFromHere).toHaveBeenCalledWith(event);
+
+    rerender(<ChatMessageActions event={event} language="en" variant="turn-end" onForkFromHere={onForkFromHere} />);
+    expect(screen.getByText("2h ago")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Fork side chat" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copied" })).toBeVisible();
+  });
+
+  it("copies user messages and omits fork on user rows, while exposing undo-to-here icon action", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
     const event: ChatEvent = { id: "u1", kind: "user", text: "Explain the parser" };
     const onEditFromHere = vi.fn();
-    render(<ChatMessageActions event={event} language="en" onEditFromHere={onEditFromHere} />);
+    const onForkFromHere = vi.fn();
+    render(<ChatMessageActions event={event} language="en" onEditFromHere={onEditFromHere} onForkFromHere={onForkFromHere} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit from here" }));
+    expect(screen.queryByRole("button", { name: "Fork side chat" })).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Copy message" })); });
+    expect(writeText).toHaveBeenCalledWith("Explain the parser");
+    fireEvent.click(screen.getByRole("button", { name: "Undo to here" }));
     expect(onEditFromHere).toHaveBeenCalledWith(event, { restoredFiles: false });
   });
 
@@ -60,7 +112,7 @@ describe("ChatMessageActions", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit from here" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo to here" }));
     await waitFor(() => expect(fetchCheckpointDiff).toHaveBeenCalledWith("cp-123"));
     expect(await screen.findByText("2 files changed since then (+10 / -4)")).toBeTruthy();
 
@@ -106,7 +158,7 @@ describe("ChatMessageActions", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit from here" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo to here" }));
     await screen.findByText("1 file changed since then (+2 / -0)");
     fireEvent.click(screen.getByRole("checkbox"));
     fireEvent.click(screen.getByRole("button", { name: "Put in composer" }));
@@ -125,7 +177,11 @@ describe("ChatMessageActions", () => {
       agent: "codex",
       status: "working",
       hasEarlier: false,
-      events: [{ id: "a1", kind: "assistant", text: "Working on refactor" }],
+      events: [
+        { id: "a1", kind: "assistant", text: "Refactor plan" },
+        { id: "u2", kind: "user", text: "Go ahead" },
+        { id: "a2", kind: "assistant", text: "Working on refactor" },
+      ],
     };
     const feed: ChatFeed = {
       subscribe: (listener) => {
@@ -141,8 +197,12 @@ describe("ChatMessageActions", () => {
 
     render(<ChatView feed={feed} language="en" onForkSideChat={onForkSideChat} />);
 
-    // Fork from assistant row
-    fireEvent.click(screen.getByRole("button", { name: "Fork side chat" }));
+    expect(screen.getAllByRole("button", { name: "Copy reply" })).toHaveLength(1);
+    // Fork from the completed assistant row uses an icon-only button with no visible text label.
+    const completed = screen.getByRole("toolbar", { name: "Reply actions" });
+    const forkButton = within(completed).getByRole("button", { name: "Fork side chat" });
+    expect(forkButton.textContent).toBe("");
+    fireEvent.click(forkButton);
     await waitFor(() => expect(onForkSideChat).toHaveBeenCalledWith({ upToEventId: "a1" }));
 
     // /side command while parent is working forks without calling feed.send or feed.stop
@@ -152,5 +212,23 @@ describe("ChatMessageActions", () => {
     await waitFor(() => expect(onForkSideChat).toHaveBeenCalledWith({ question: "how does caching work?" }));
     expect(feed.send).not.toHaveBeenCalled();
     expect(feed.stop).not.toHaveBeenCalled();
+  });
+
+  it("falls back to Electron clipboard IPC when navigator.clipboard rejects in an unfocused window", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("Document is not focused"));
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    (window as unknown as { moshi?: { invoke: typeof invoke } }).moshi = { invoke };
+    try {
+      const event: ChatEvent = { id: "u-ipc", kind: "user", text: "Copy without focus" };
+      render(<ChatMessageActions event={event} language="zh-CN" />);
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "复制消息" })); });
+      expect(writeText).toHaveBeenCalledWith("Copy without focus");
+      expect(invoke).toHaveBeenCalledWith(ipcChannels.clipboardWriteText, { text: "Copy without focus" });
+      expect(screen.getByRole("button", { name: "已复制" })).toBeVisible();
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      delete (window as unknown as { moshi?: unknown }).moshi;
+    }
   });
 });

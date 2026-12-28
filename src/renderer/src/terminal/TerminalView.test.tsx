@@ -391,7 +391,7 @@ describe("TerminalView activation", () => {
     vi.stubGlobal("requestAnimationFrame", requestFrame);
     afterLayout.mockImplementation(() => {
       expect(terminalMock.fit).not.toHaveBeenCalled();
-      expect(terminal.scrollToBottom).toHaveBeenCalledTimes(1);
+      expect(terminal.scrollToBottom).toHaveBeenCalledTimes(line ? 0 : 1);
       expect(terminal.buffer.active.viewportY).toBe(line || 540);
       expect(terminal.textarea).toHaveFocus();
       expect(onResize).not.toHaveBeenCalled();

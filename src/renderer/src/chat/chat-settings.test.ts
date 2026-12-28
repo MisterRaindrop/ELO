@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentDefaultSurface, chatUiEnabled, defaultChatSettings, loadChatSettings, newSessionView, saveChatSettings, CHAT_SETTINGS_STORAGE_KEY } from "./chat-settings";
+import { chatWidthPixels, agentDefaultSurface, chatUiEnabled, defaultChatSettings, loadChatSettings, newSessionView, saveChatSettings, CHAT_SETTINGS_STORAGE_KEY } from "./chat-settings";
 import { CHAT_SURFACES_STORAGE_KEY, loadChatSessions, rememberChatSession } from "./chat-surfaces";
 
 function memory(initial: Record<string, string> = {}) {
@@ -8,6 +8,11 @@ function memory(initial: Record<string, string> = {}) {
 }
 
 describe("聊天界面 settings", () => {
+  it("defaults to the 720px standard conversation and composer width", () => {
+    expect(defaultChatSettings.width).toBe("standard");
+    expect(chatWidthPixels).toEqual({ compact: 560, standard: 720, wide: 920, full: 1400 });
+  });
+
   it("opens Agents in the terminal on a fresh install, as Orca does", () => {
     const settings = loadChatSettings(memory());
     expect(settings).toEqual(defaultChatSettings);

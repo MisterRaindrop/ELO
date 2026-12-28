@@ -27,7 +27,7 @@ import { ReleasedTerminalSelection } from "./released-terminal-selection";
 import { TerminalFrameWriter } from "./TerminalFrameWriter";
 import { hasTerminalGap, TerminalRecovery, type TerminalDeliveryStatus } from "./terminal-recovery";
 import { TerminalResizeController } from "./TerminalResizeController";
-import { attachSynchronizedOutput, type SynchronizedOutputGate } from "./synchronized-output";
+import { attachSynchronizedOutput, terminalViewport, type SynchronizedOutputGate } from "./synchronized-output";
 import { attachXtermFontMetrics, notifyXtermFontMetricsChanged } from "./xterm-font-metrics";
 import {
   resolveTerminalFontFamily,
@@ -77,6 +77,7 @@ export interface TerminalViewProps {
   onSplitDown?: () => void;
   /** On mount, draw an existing connection. A lost live view must be parked before requesting its mirror. */
   restoreFromMirror?: boolean | "park-first";
+  parkedScroll?: React.RefObject<{ connectionId: string; intent: ScrollIntent } | undefined>;
   /** Foreground according to the owner of the subscription, including overlays hiding the tab. */
   recoveryActive?: boolean;
   /** Floating views use a stable daemon reattach callback instead of workspace mirror IPC. */
@@ -281,15 +282,7 @@ function openExternalLink(event: MouseEvent, uri: string): void {
 }
 
 function disposeTerminalSafely(terminal: Terminal): void {
-  const viewport = (terminal as unknown as {
-    _core?: {
-      viewport?: {
-        syncScrollArea?: () => void;
-        _innerRefresh?: () => void;
-        _refreshAnimationFrame?: number | null;
-      };
-    };
-  })._core?.viewport;
+  const viewport = terminalViewport(terminal);
   if (viewport) {
     if (viewport._refreshAnimationFrame != null) {
       cancelAnimationFrame(viewport._refreshAnimationFrame);
@@ -309,6 +302,7 @@ export function TerminalView({
   pasteImageHostId,
   onBeforePasteImage,
   restoreFromMirror,
+  parkedScroll,
   onReattach,
   subscriptionGeneration,
   fileLinkHostId,
@@ -2225,6 +2219,10 @@ export function TerminalView({
 
     return () => {
       detachFontMetrics();
+      const hidden = hiddenIntentRef.current;
+      if (parkedScroll && connectionIdRef.current && hidden?.mode === "reading") {
+        parkedScroll.current = { connectionId: connectionIdRef.current, intent: hidden };
+      }
       writerRef.current = null;
       resize.dispose();
       writer.dispose();
@@ -2487,7 +2485,9 @@ export function TerminalView({
         if (terminalRef.current !== terminal) return;
         // A warm snapshot may start long after activation consumed its marker. Read the
         // current viewport here so intervening user navigation wins, even on a late reset.
-        intent = hiddenIntentRef.current ?? captureScrollIntent(terminal);
+        const parked = parkedScroll?.current;
+        intent = parked?.connectionId === chunk.connectionId && !scrollGeneration.current
+          ? parked.intent : hiddenIntentRef.current ?? captureScrollIntent(terminal);
         replayScrollGeneration = scrollGeneration.current;
         snapshotTerminalRef.current = terminal;
         releaseReplay = synchronizedOutputRef.current?.holdReplay();
@@ -2526,6 +2526,7 @@ export function TerminalView({
           finishSnapshot?.();
           if (snapshotTerminalRef.current === terminal) snapshotTerminalRef.current = null;
           if (parsed && intent && terminalRef.current === terminal && connectionIdRef.current === chunk.connectionId) {
+            if (parkedScroll) parkedScroll.current = undefined;
             if (replayScrollGeneration === scrollGeneration.current) restoreScrollIntent(terminal, intent);
             const current = terminal.buffer.active;
             setShowLatest(current.viewportY < current.baseY);
@@ -2659,9 +2660,6 @@ export function TerminalView({
       terminal.resize(terminal.cols, terminal.rows);
       // Fit the local grid now, and let the resize controller report the settled grid to the PTY.
       resize.activate(width, height);
-      repaint(terminal);
-      // A hidden viewport loses its scroll offset, and xterm only puts it back when the view moves.
-      terminal.scrollToBottom();
       const marker = leftAtRef.current;
       const intent = hiddenIntentRef.current;
       leftAtRef.current = undefined;
@@ -2671,6 +2669,10 @@ export function TerminalView({
       marker?.dispose();
       if (line !== undefined && line < terminal.buffer.active.baseY) terminal.scrollToLine(line);
       else if (!marker && intent?.mode === "reading") restoreScrollIntent(terminal, intent);
+      else terminal.scrollToBottom();
+      // A hidden viewport can lose its DOM scrollTop even if the buffer never moved.
+      terminalViewport(terminal)?.syncScrollArea(true);
+      repaint(terminal);
       setShowLatest(terminal.buffer.active.viewportY < terminal.buffer.active.baseY);
       focusShownView();
     };

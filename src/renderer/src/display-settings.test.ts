@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { CHAT_SETTINGS_STORAGE_KEY, loadChatSettings, saveChatSettings } from "./chat/chat-settings";
 import {
   DISPLAY_SETTINGS_STORAGE_KEY,
   defaultDisplaySettings,
+  fontPresets,
   loadDisplaySettings,
   resolveColorScheme,
   saveDisplaySettings,
@@ -21,6 +23,43 @@ function memoryStorage(initial?: string): Storage {
 }
 
 describe("display settings", () => {
+  it("defaults UI and chat to Google Sans Flex and preserves the CJK line height across saves", () => {
+    const stack = '"ELO Sans", "ELO CJK", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif';
+    for (const initial of [undefined, {}, { appFontFamily: "", fontFamily: "" }, { appFontFamily: null, fontFamily: 42 }]) {
+      const storage = memoryStorage(JSON.stringify(initial));
+      if (initial) storage.setItem(CHAT_SETTINGS_STORAGE_KEY, JSON.stringify(initial));
+      const display = loadDisplaySettings(storage);
+      const chat = loadChatSettings(storage);
+      expect(display.appFontFamily).toBe(stack);
+      expect(chat.fontFamily).toBe(stack);
+      saveDisplaySettings(display, storage);
+      saveChatSettings(chat, storage);
+      expect(loadDisplaySettings(storage)).toMatchObject({ appFontFamily: stack, messageLineHeight: 1.58 });
+      expect(loadChatSettings(storage).fontFamily).toBe(stack);
+    }
+  });
+
+  it("switches both font fields between Inter, macOS and Google Sans Flex", () => {
+    const storage = memoryStorage();
+    expect(fontPresets.inter).toMatch(/^"Inter Variable", "Inter",/u);
+    expect(fontPresets.system).toMatch(/^-apple-system,/u);
+    for (const preset of ["inter", "system", "google-sans"] as const) {
+      saveDisplaySettings({ ...loadDisplaySettings(storage), appFontFamily: preset }, storage);
+      saveChatSettings({ ...loadChatSettings(storage), fontFamily: preset }, storage);
+      expect(loadDisplaySettings(storage).appFontFamily).toBe(fontPresets[preset]);
+      expect(loadChatSettings(storage).fontFamily).toBe(fontPresets[preset]);
+    }
+  });
+
+  it("retains independent legacy families and terminal preferences", () => {
+    const display = { appFontFamily: "Inter", terminalFontFamily: "Menlo", messageLineHeight: 1.7 };
+    const chat = { fontFamily: '"My Font", serif', matchTerminal: true };
+    const storage = memoryStorage(JSON.stringify(display));
+    storage.setItem(CHAT_SETTINGS_STORAGE_KEY, JSON.stringify(chat));
+    expect(loadDisplaySettings(storage)).toMatchObject(display);
+    expect(loadChatSettings(storage)).toMatchObject(chat);
+  });
+
   it("migrates terminal preferences without changing existing behaviour", () => {
     const settings = loadDisplaySettings(memoryStorage('{"terminalTheme":"tokyo-night","terminalFontSize":17}'));
     expect(settings).toMatchObject({
@@ -93,7 +132,7 @@ describe("display settings", () => {
       revealBots: true,
       trackpadSwipeNavigation: true,
       messageFontSize: 14,
-      messageLineHeight: 1.7,
+      messageLineHeight: 1.58,
       messageWidth: 640,
     });
     expect(loadDisplaySettings(memoryStorage("not-json"))).toEqual({
@@ -115,7 +154,7 @@ describe("display settings", () => {
       revealBots: true,
       trackpadSwipeNavigation: true,
       messageFontSize: 14,
-      messageLineHeight: 1.7,
+      messageLineHeight: 1.58,
       messageWidth: 640,
     });
   });
@@ -199,7 +238,7 @@ describe("display settings", () => {
       revealBots: true,
       trackpadSwipeNavigation: true,
       messageFontSize: 14,
-      messageLineHeight: 1.7,
+      messageLineHeight: 1.58,
       messageWidth: 640,
     });
   });

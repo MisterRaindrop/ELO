@@ -1,4 +1,4 @@
-import { isStructuredChatAgentId, isTerminalAgentId, terminalAgent, type StructuredChatAgentId, type TerminalAgentId } from "../../shared/agent-catalog";
+import { isStructuredChatAgentId, isTerminalAgentId, structuredChatPermissions, terminalAgent, type StructuredChatAgentId, type TerminalAgentId } from "../../shared/agent-catalog";
 import { resolveAgentPermission } from "../../shared/agent-launch-defaults";
 import { sessionAgent } from "../../shared/activity-session";
 import type { AppSnapshot, HostRecord, RemoteGitStatus, StartSessionResult } from "../../shared/contracts";
@@ -11,21 +11,32 @@ import {
   type HandoffSource,
   type HandoffSummaryResponse,
 } from "../../shared/handoff";
-import type { CreateStructuredChatInput, CreateStructuredChatResult, StructuredChatRecord, StructuredChatSnapshotResult } from "../../shared/structured-chat";
+import type { CreateStructuredChatInput, CreateStructuredChatResult, StructuredChatRecord, StructuredChatSnapshotResult, StructuredChatSummary } from "../../shared/structured-chat";
 import { buildHandoffPrompt, buildSideChatPrompt, summarizeTranscriptEntries, type TranscriptEntry } from "../mobile/mobile-handoff";
 import type { AgentChatTail } from "../mobile/mobile-session-chat";
 
 type Handle = (channel: string, listener: (event: Electron.IpcMainInvokeEvent, value: unknown) => unknown) => void;
 
+export interface TerminalHandoffOrigin {
+  accountId?: string;
+  model?: string;
+  effort?: StructuredChatRecord["effort"];
+  permission?: StructuredChatRecord["permission"];
+  agent?: string;
+  initialPrompt?: string;
+}
+
 export interface HandoffIpcDependencies {
   getSnapshot(): AppSnapshot;
   getHost(hostId: string): Promise<HostRecord | undefined>;
   readTerminalTranscript?: (input: { hostId: string; sessionId: string }) => Promise<AgentChatTail | undefined>;
+  getTerminalLaunchContext?: (sessionId: string) => TerminalHandoffOrigin | undefined;
   inspectGit?: (host: HostRecord, directory: string) => Promise<RemoteGitStatus | undefined>;
   structuredChats?: {
     getRecord?(chatId: string): Promise<StructuredChatRecord | undefined>;
     snapshot(value: unknown, options?: { waitForHistory?: boolean }): Promise<StructuredChatSnapshotResult>;
     create(value: CreateStructuredChatInput): Promise<CreateStructuredChatResult>;
+    forkChatAt?(chatId: string, upToEventId: string, title?: string): Promise<StructuredChatSummary | undefined>;
     send?(value: { chatId: string; text: string }): Promise<unknown>;
   };
   startSession(value: unknown): Promise<StartSessionResult>;
@@ -92,18 +103,12 @@ function sliceUpToEvent<T extends { id: string }>(entries: readonly T[], upToEve
 interface ResolvedSourceContext {
   summary: HandoffSummaryResponse;
   transcriptAvailable: boolean;
+  /** Raw initial prompt recorded at terminal launch, used when switching before the CLI flushes its transcript. */
+  directPrompt?: string;
   accountId?: string;
   model?: string;
   effort?: StructuredChatRecord["effort"];
   permission?: StructuredChatRecord["permission"];
-}
-
-interface TerminalHandoffOrigin {
-  accountId?: string;
-  model?: string;
-  effort?: StructuredChatRecord["effort"];
-  permission?: StructuredChatRecord["permission"];
-  agent?: string;
 }
 
 const MAX_TERMINAL_ORIGINS = 200;
@@ -199,13 +204,26 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
       }))
       : [];
     const entries = sliceUpToEvent(rawEntries, upToEventId);
-    const compacted = summarizeTranscriptEntries(entries, {
+    const launchedOrigin = deps.getTerminalLaunchContext?.(session.id);
+    const storedOrigin = terminalOrigins.get(session.id);
+    const origin: TerminalHandoffOrigin | undefined = storedOrigin || launchedOrigin
+      ? { ...launchedOrigin, ...storedOrigin }
+      : undefined;
+    const hasTranscriptEntries = Boolean(transcript?.available && entries.length > 0);
+    const directPrompt = !hasTranscriptEntries && origin?.initialPrompt?.trim()
+      ? origin.initialPrompt.trim()
+      : undefined;
+    const summaryEntries: readonly TranscriptEntry[] = hasTranscriptEntries
+      ? entries
+      : directPrompt
+        ? [{ id: "initial-prompt", kind: "user", text: directPrompt }]
+        : entries;
+    const compacted = summarizeTranscriptEntries(summaryEntries, {
       isTail: transcript?.available ? transcript.start > 0 : false,
       gitChangedFiles: git?.changedFiles,
     });
     const transcriptAgent = transcript?.available ? transcript.agent : undefined;
-    const origin = terminalOrigins.get(session.id);
-    const resolvedAgent = transcriptAgent === "agy" ? "antigravity" : transcriptAgent ?? sessionAgent(session);
+    const resolvedAgent = transcriptAgent === "agy" ? "antigravity" : transcriptAgent ?? origin?.agent ?? sessionAgent(session);
     const sameOriginAgent = !origin?.agent || origin.agent === resolvedAgent;
     return {
       summary: {
@@ -220,7 +238,8 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
         latestConclusion: compacted.latestConclusion,
         agentType: resolvedAgent,
       },
-      transcriptAvailable: Boolean(transcript?.available && entries.length > 0),
+      transcriptAvailable: hasTranscriptEntries || Boolean(directPrompt),
+      ...(directPrompt ? { directPrompt } : {}),
       ...(origin?.accountId && sameOriginAgent ? { accountId: origin.accountId } : {}),
       ...(origin?.model && sameOriginAgent ? { model: origin.model } : {}),
       ...(origin?.effort && sameOriginAgent ? { effort: origin.effort } : {}),
@@ -281,13 +300,18 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
           : "codex";
       const targetModel = requestedModel ?? (requestedAgent && requestedAgent !== summary.agentType ? undefined : context.model);
       const targetEffort = rawEffort === "auto" ? undefined : (requestedEffort ?? context.effort);
-      const targetPermission = requestedPermission ?? context.permission;
+      const targetPermission = requestedPermission
+        ?? context.permission
+        ?? (source.kind === "terminal" && structuredChatPermissions(agent).includes("auto") ? "auto" : undefined);
       const cleanSourceName = summary.sourceName.replace(/\s*\(handoff\)\s*$/iu, "").trim() || summary.sourceName;
       const chatTitle = source.kind === "terminal"
         ? cleanSourceName.slice(0, 200)
         : `${cleanSourceName} (handoff)`.slice(0, 200);
-      // Only send a Handoff Compaction prompt when there is actual conversation history or
-      // explicit user instruction; otherwise open a clean chat without burning an empty turn.
+      // Only send a prompt when there is actual conversation history, a recorded launch prompt,
+      // or explicit user instruction; otherwise open a clean chat without burning an empty turn.
+      const chatPrompt = context.directPrompt
+        ? (extraInstruction ? `${context.directPrompt}\n\n${extraInstruction}` : context.directPrompt)
+        : prompt;
       const shouldSendPrompt = source.kind !== "terminal" || context.transcriptAvailable || Boolean(extraInstruction);
       // Defer prompt delivery for instant UI switching; the renderer retires the source terminal
       // only after the new chat confirms startup/dispatch via live status patches.
@@ -295,7 +319,7 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
         hostId: summary.hostId,
         directory: summary.directory,
         agent,
-        ...(shouldSendPrompt ? { prompt } : {}),
+        ...(shouldSendPrompt ? { prompt: chatPrompt } : {}),
         deferDelivery: true,
         title: chatTitle,
         ...(targetModel ? { model: targetModel } : {}),
@@ -308,7 +332,7 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
         sourceId: source.id,
         targetMode: "chat",
         summary: summary.summary,
-        prompt: shouldSendPrompt ? prompt : "",
+        prompt: shouldSendPrompt ? chatPrompt : "",
         transcriptAvailable: context.transcriptAvailable,
         chat: created.chat,
         ...(created.deliveryPending ? { deliveryPending: true } : {}),
@@ -342,6 +366,7 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
     if (started.startedSessionId) {
       rememberTerminalOrigin(started.startedSessionId, {
         agent,
+        initialPrompt: prompt,
         ...(context.accountId && sameAgent ? { accountId: context.accountId } : {}),
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
@@ -394,6 +419,31 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
     });
     const title = customTitle
       || (question ? `Side: ${question.split("\n")[0]!.slice(0, 56)}` : `${summary.sourceName} (side)`).slice(0, 200);
+    if (source.kind === "chat" && upToEventId && agent === summary.agentType
+        && deps.structuredChats.forkChatAt && (!question || deps.structuredChats.send)) {
+      let fork: StructuredChatSummary | undefined;
+      try {
+        fork = await deps.structuredChats.forkChatAt(source.id, upToEventId, title);
+      } catch {
+        // Continue with the compacted transcript when the native operation is unavailable.
+      }
+      if (fork) {
+        // After a native fork, retrying via summary would create a second chat.
+        let sendError: string | undefined;
+        if (question) {
+          try {
+            await deps.structuredChats.send!({ chatId: fork.id, text: question });
+          } catch (error) {
+            sendError = error instanceof Error ? error.message : String(error);
+          }
+        }
+        return {
+          sourceKind: source.kind, sourceId: source.id, chat: fork,
+          summary: summary.summary, prompt: question ?? "",
+          ...(sendError ? { sendError } : {}),
+        };
+      }
+    }
     const created = await deps.structuredChats.create({
       hostId: summary.hostId,
       directory: summary.directory,

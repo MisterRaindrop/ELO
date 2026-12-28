@@ -4,8 +4,9 @@
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
 
-/** A terminal switched away from keeps its view this long, so quick switching back stays instant. */
-export const parkDelayMs = 10_000;
+/** Keep the last two grids through a short Chat or editor visit. Output is
+ * still parked immediately, so idle views spend no parser or IPC budget. */
+export const parkDelayMs = 120_000;
 /** At most this many hidden views stay up; past it, the one hidden longest ago goes at once. */
 export const hiddenViewLimit = 2;
 

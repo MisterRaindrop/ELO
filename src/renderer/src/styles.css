@@ -1,3 +1,83 @@
+@import "@fontsource-variable/inter";
+
+/*
+ * The default type ships with the app, so it looks the same offline (licences: fonts/OFL-NOTICE.txt).
+ * Inter stays imported for people who pick it in Settings.
+ *
+ * "ELO Sans" is Google Sans Flex. A `font:` shorthand resets font-variation-settings, so the reading
+ * width (94) is part of the face; an explicit "wdth" still wins.
+ */
+@font-face {
+  font-family: "ELO Sans";
+  src: url("./fonts/GoogleSansFlex-latin.woff2") format("woff2");
+  font-weight: 100 1000;
+  font-stretch: 94%;
+  font-display: block;
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-2013, U+2015-2025, U+2027-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/*
+ * Weight 400 draws at 350, the reading weight, in every view that sets this family. A root
+ * `font-weight: 350` would also reach views with their own stack (Bot mode), where macOS answers
+ * 350 with PingFang Light.
+ */
+@font-face {
+  font-family: "ELO Sans";
+  src: url("./fonts/GoogleSansFlex-latin.woff2") format("woff2");
+  font-weight: 400;
+  font-stretch: 94%;
+  font-variation-settings: "wght" 350;
+  font-display: block;
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-2013, U+2015-2025, U+2027-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Google Sans Code";
+  src: url("./fonts/GoogleSansCode-latin.woff2") format("woff2");
+  font-weight: 300 800;
+  font-display: block;
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/*
+ * Chinese beside a light Latin stays Regular, Medium or Semibold, never Light. The range also takes
+ * arrows, maths, box drawing, Greek and Cyrillic, which the Latin files lack and PingFang would
+ * otherwise draw in Light too, and the dash and ellipsis, so that —— joins up and …… keeps its
+ * spacing. The YaHei and Noto names do the same job on Windows and Linux.
+ */
+@font-face {
+  font-family: "ELO CJK";
+  src: local("PingFangSC-Regular"), local("MicrosoftYaHei"), local("NotoSansCJKsc-Regular");
+  font-weight: 100 449;
+  unicode-range:
+    U+0100-024F, U+0370-052F, U+2014, U+2026, U+2070-2BFF, U+2E80-9FFF, U+F900-FAFF, U+FE10-FE1F, U+FE30-FE6F,
+    U+FF00-FFEF, U+20000-323AF;
+}
+
+@font-face {
+  font-family: "ELO CJK";
+  src: local("PingFangSC-Medium"), local("MicrosoftYaHei"), local("NotoSansCJKsc-Medium");
+  font-weight: 450 549;
+  unicode-range:
+    U+0100-024F, U+0370-052F, U+2014, U+2026, U+2070-2BFF, U+2E80-9FFF, U+F900-FAFF, U+FE10-FE1F, U+FE30-FE6F,
+    U+FF00-FFEF, U+20000-323AF;
+}
+
+@font-face {
+  font-family: "ELO CJK";
+  src: local("PingFangSC-Semibold"), local("MicrosoftYaHei-Bold"), local("NotoSansCJKsc-Bold");
+  font-weight: 550 1000;
+  unicode-range:
+    U+0100-024F, U+0370-052F, U+2014, U+2026, U+2070-2BFF, U+2E80-9FFF, U+F900-FAFF, U+FE10-FE1F, U+FE30-FE6F,
+    U+FF00-FFEF, U+20000-323AF;
+}
+
 /*
  * Design tokens. `:root` is the dark appearance and [data-theme="light"] overrides it; both follow
  * the approved Orca-style redesign: neutral greys, hairline separators, one green accent for state
@@ -9,8 +89,14 @@
  * Names are a contract with every view and skin: add tokens, never rename one.
  */
 :root {
-  --mac-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
-  --mac-mono: "SF Mono", ui-monospace, Menlo, monospace;
+  --mac-font: "ELO Sans", "ELO CJK", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --mac-mono: "Google Sans Code", "SF Mono", ui-monospace, Menlo, monospace;
+  /* The chat sets its own family on .chat-view; other chat windows follow the app's. */
+  --chat-font: var(--mac-font);
+  /* ELO Sans's axes. They act where font-variation-settings is declared: headings and .chat-view. */
+  --gsf-rond: 0;
+  --gsf-wdth: 94;
+  --gsf-wght: initial;
   /* Motion: one curve; exits are shorter than entries; no overshoot anywhere. */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --dur-press: 160ms;
@@ -58,11 +144,11 @@
   --mac-primary-hover: #ffffff;
   --mac-on-primary: #121214;
 
-  /* Surfaces, from the back: side panels, the window, cards, sheets, menus. */
-  --mac-panel: #111113;
-  --mac-window: #161618;
-  --mac-sidebar: rgba(17, 17, 19, 0.68);
-  --mac-toolbar: rgba(22, 22, 24, 0.88);
+  /* Surfaces: the frame and side panels, the content well recessed into it, cards, sheets, menus. */
+  --mac-panel: #111114;
+  --mac-window: #08080a;
+  --mac-sidebar: rgba(17, 17, 20, 0.68);
+  --mac-toolbar: rgba(17, 17, 20, 0.88);
   --mac-card: #1d1d20;
   --mac-elevated: #26262a;
   --mac-menu: rgba(34, 34, 39, 0.96);
@@ -79,18 +165,23 @@
   --mac-text: rgba(255, 255, 255, 0.92);
   --mac-secondary: rgba(235, 235, 245, 0.7);
   --mac-tertiary: rgba(235, 235, 245, 0.55);
+  --mac-link: #7aa2ff;
 
   --mac-shadow-card: 0 0 0 1px rgba(255, 255, 255, 0.075), 0 1px 2px rgba(0, 0, 0, 0.3);
   --mac-shadow-popover: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 14px 40px rgba(0, 0, 0, 0.55);
   --mac-shadow-sheet: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 24px 70px rgba(0, 0, 0, 0.55);
-  --mac-focus-ring: 0 0 0 3px rgba(48, 209, 88, 0.32);
+  --mac-focus-color: color-mix(in srgb, var(--chat-text, #fff) 45%, transparent);
+  /* One outer shadow layer: callers put `inset` in front of it. */
+  --mac-focus-ring: 0 0 0 2px var(--mac-focus-color);
   --mac-backdrop: rgba(0, 0, 0, 0.4);
   font-family: var(--mac-font);
   color: var(--mac-text);
   background: transparent;
   font-synthesis: none;
+  /* Contextual alternates would draw `=>` as an arrow. */
+  font-variant-ligatures: no-contextual;
   text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
+  -webkit-font-smoothing: auto;
 }
 
 [data-reduce-effects="true"] *,
@@ -104,16 +195,16 @@
 }
 
 :root[data-performance-mode="true"] {
-  background: var(--mac-window, #141416);
-  --mac-sidebar: #18181b;
-  --mac-toolbar: #161618;
+  background: var(--mac-window, #08080a);
+  --mac-sidebar: #111114;
+  --mac-toolbar: #111114;
   --mac-menu: #1e1e22;
 }
 
 :root[data-performance-mode="true"][data-theme="light"] {
-  background: var(--mac-window, #f5f5f7);
-  --mac-sidebar: #f0f0f2;
-  --mac-toolbar: #f7f7f8;
+  background: var(--mac-window, #ffffff);
+  --mac-sidebar: #f5f5f7;
+  --mac-toolbar: #f5f5f7;
   --mac-menu: #ffffff;
 }
 
@@ -150,12 +241,12 @@
   --mac-primary: #141413;
   --mac-primary-hover: #2c2b28;
   --mac-on-primary: #fcfcfa;
-  --mac-panel: #f4f3ef;
-  --mac-window: #fcfcfa;
-  --mac-sidebar: rgba(244, 243, 239, 0.72);
-  --mac-toolbar: rgba(252, 252, 250, 0.88);
+  --mac-panel: #f5f5f7;
+  --mac-window: #ffffff;
+  --mac-sidebar: rgba(245, 245, 247, 0.72);
+  --mac-toolbar: rgba(245, 245, 247, 0.88);
   --mac-card: #ffffff;
-  --mac-elevated: #ebeae4;
+  --mac-elevated: #ebebed;
   --mac-menu: rgba(255, 255, 255, 0.97);
   --mac-fill: rgba(20, 20, 19, 0.04);
   --mac-control: rgba(20, 20, 19, 0.055);
@@ -168,10 +259,12 @@
   --mac-text: #141413;
   --mac-secondary: #3d3c38;
   --mac-tertiary: #62615b;
+  --mac-link: #3e63d8;
   --mac-shadow-card: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.05);
   --mac-shadow-popover: 0 0 0 1px rgba(0, 0, 0, 0.07), 0 12px 32px rgba(0, 0, 0, 0.13);
   --mac-shadow-sheet: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 24px 70px rgba(0, 0, 0, 0.18);
-  --mac-focus-ring: 0 0 0 3px rgba(31, 157, 71, 0.26);
+  --mac-focus-color: color-mix(in srgb, #3e63d8 55%, transparent);
+  --mac-focus-ring: 0 0 0 2px var(--mac-focus-color);
   --mac-backdrop: rgba(0, 0, 0, 0.18);
   color: var(--mac-text);
   background: transparent;
@@ -293,6 +386,38 @@ select {
 }
 
 /*
+ * Headings are rounder and wider than the text rather than much heavier. An axis changed through its
+ * variable only acts where font-variation-settings is declared again, hence the shared rule.
+ */
+:is(h1, h2) {
+  --gsf-rond: 20;
+  --gsf-wdth: 100;
+  letter-spacing: -0.015em;
+}
+
+:is(h3, h4, h5, h6) {
+  --gsf-rond: 20;
+  --gsf-wdth: 96;
+  letter-spacing: -0.008em;
+}
+
+:is(h1, h2, h3, h4, h5, h6) {
+  font-variation-settings: "ROND" var(--gsf-rond), "wdth" var(--gsf-wdth) var(--gsf-wght,);
+}
+
+/* The axes are ELO Sans's. The system font has a width axis too, so other stacks opt out. */
+:where(.bot-workspace, :root[style*="--mac-font:"]:not([style*="ELO Sans"])) :is(h1, h2, h3, h4, h5, h6) {
+  letter-spacing: normal;
+  font-variation-settings: normal;
+}
+
+:is(code, pre, kbd, samp, .xterm) {
+  font-weight: 400;
+  font-variant-ligatures: none;
+  font-variation-settings: normal;
+}
+
+/*
  * A native app's chrome: the arrow cursor, and no text selected when a control is clicked or
  * double-clicked. Messages, documents and fields stay selectable.
  */
@@ -331,6 +456,12 @@ time,
 /* Focus rings are for the keyboard; a click does not leave one behind. */
 :focus:not(:focus-visible) {
   outline: none;
+}
+
+/* A control that draws no ring of its own gets the app's. The browser's takes the system accent colour. */
+:where(:focus-visible) {
+  outline: 2px solid var(--mac-focus-color);
+  outline-offset: 1px;
 }
 
 .app-shell {
@@ -443,6 +574,12 @@ time,
   transition: opacity 120ms ease;
 }
 
+/* The workspace continues the sidebar's tone and its sheet has an edge of its own. A line here would
+   run alongside that edge and cross the shell above it. */
+.hub-layout:where(:has(> .workspace:not([hidden]) > .workspace__main)) > .hub-resizer {
+  background: var(--elo-shell, var(--mac-panel));
+}
+
 .hub-layout--sidebar-hidden .hub-resizer {
   pointer-events: none;
   opacity: 0;
@@ -462,7 +599,7 @@ time,
   left: 0;
   width: 2px;
   pointer-events: none;
-  background: color-mix(in srgb, var(--mac-accent) 55%, transparent);
+  background: color-mix(in srgb, var(--mac-text) 24%, transparent);
   opacity: 0;
   content: "";
   transition: opacity 150ms ease, background 150ms ease;
@@ -475,9 +612,10 @@ time,
 
 .hub-layout--resizing .hub-resizer::after {
   opacity: 1;
-  background: color-mix(in srgb, var(--mac-accent) 85%, transparent);
+  background: color-mix(in srgb, var(--mac-text) 45%, transparent);
 }
 
+/* The frame: the sidebar's tone, with the content recessed into it. */
 .workspace {
   position: relative;
   display: flex;
@@ -486,7 +624,24 @@ time,
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  background: var(--mac-window);
+  background: var(--elo-shell, var(--mac-panel));
+}
+
+/* A native sidebar is glass over the desktop. The frame is the same pane, and so is a panel docked in
+   it, so no seam runs between them. */
+.hub-layout[data-sidebar-material="native"] {
+  --elo-shell: var(--mac-sidebar);
+}
+
+.hub-layout[data-sidebar-material="native"]
+  .right-surface-panel:not(.right-surface-panel--dock-floating, .right-surface-panel--maximized, .right-surface-panel--dragging) {
+  --elo-sidebar: transparent;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .hub-layout[data-sidebar-material="native"] {
+    --elo-shell: var(--elo-sidebar);
+  }
 }
 
 /* Hidden (still mounted) while a Bot conversation is shown. */
@@ -537,10 +692,66 @@ time,
   flex: 1 1 100%;
 }
 
+/* The content well: a rounded sheet inset into the frame. The pages inside scroll themselves. */
 .workspace__content {
+  position: relative;
   min-width: 0;
   min-height: 0;
-  overflow: auto;
+  margin: 0 8px 8px 0;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--elo-bg, var(--mac-window));
+}
+
+/* The sheet's edge, above every page in it. */
+.workspace__content::after {
+  position: absolute;
+  z-index: 45;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 0.5px var(--elo-card-edge, var(--mac-separator));
+  content: "";
+  pointer-events: none;
+}
+
+.hub-layout--sidebar-hidden .workspace__content {
+  margin: 0 8px 8px 8px;
+}
+
+/* That left margin comes and goes with the hidden layout, so it is held, like the columns, until the
+   sidebar's slide ends. Moving the sheet across it keeps its edge from jumping at either end. */
+@media (prefers-reduced-motion: no-preference) {
+  .hub-layout[data-sidebar-motion="hiding"] .workspace__content {
+    animation: workspace-sheet-follow-out 220ms var(--ease-out);
+  }
+
+  .hub-layout[data-sidebar-motion="showing"] .workspace__content {
+    margin-left: 8px;
+    animation: workspace-sheet-follow-in 220ms var(--ease-out) forwards;
+  }
+}
+
+@keyframes workspace-sheet-follow-out {
+  from {
+    transform: translateX(-8px);
+  }
+}
+
+@keyframes workspace-sheet-follow-in {
+  to {
+    transform: translateX(-8px);
+  }
+}
+
+/* With a panel docked on its left, the sheet stands off that edge too, whatever the sidebar does. */
+.workspace--dock-left:has(> .right-surface-panel:not([hidden])) .workspace__content {
+  margin-left: 8px;
+  animation: none;
+}
+
+/* A skin's wallpaper shows through the sheet as it does through the rest of the workspace. */
+.hub-layout[data-skin] .workspace__content {
+  background: transparent;
 }
 
 .workspace__content--terminal {

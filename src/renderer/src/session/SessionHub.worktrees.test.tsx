@@ -1323,6 +1323,17 @@ describe("sidebar view settings", () => {
     expect(within(row("s-main")).getByLabelText("有未提交的改动")).toBeVisible();
     expect(within(row("s-wt")).getByText(`⎇ ${BRANCH}`)).toBeVisible();
     expect(within(row("Main chat")).getByRole("img", { name: "工作中" })).toHaveClass("elo-status-dot--working");
+    const showWorktrees = screen.getByRole("switch", { name: "显示 Worktree" });
+    expect(showWorktrees).toBeChecked();
+    fireEvent.click(showWorktrees);
+    rerender(hub(props));
+    expect(stored.sidebarViewSettings).toEqual({ hideMainCheckout: true, hideWorktrees: true });
+    expect(within(row("s-wt")).queryByText(`⎇ ${BRANCH}`)).toBeNull();
+    expect(within(row("s-main")).queryByLabelText("有未提交的改动")).toBeNull();
+    expect(within(row("Main chat")).getByRole("img", { name: "工作中" })).toHaveClass("elo-status-dot--working");
+    fireEvent.click(showWorktrees);
+    rerender(hub(props));
+    expect(within(row("s-wt")).getByText(`⎇ ${BRANCH}`)).toBeVisible();
     fireEvent.click(screen.getByRole("switch", { name: "隐藏休眠项" }));
     rerender(hub(props));
     expect(rowTitles(projectGroup())).toEqual(["Main chat", "s-main"]);

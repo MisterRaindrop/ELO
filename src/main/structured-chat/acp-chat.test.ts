@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import { AgentProcess } from "./agent-process";
 import { mkdtemp, writeFile, chmod, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,7 +34,11 @@ rl.on("line", (line) => {
     }
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-ses-1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } } } });
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-ses-1", update: { sessionUpdate: "tool_call", toolCallId: "tc-1", title: "Read file", rawInput: { path: "README.md" } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-ses-1", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "in_progress", kind: "read", rawInput: { path: "updated.md" } } } });
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-ses-1", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed", rawOutput: "ok" } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-ses-1", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed", rawOutput: "duplicate" } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-ses-1", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-2", kind: "move", title: "Move", locations: [{ path: "moved.ts" }] } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-ses-1", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-2", status: "failed" } } });
     pendingPerm = msg.id;
     send({ jsonrpc: "2.0", id: 99, method: "session/request_permission", params: { toolCall: { title: "Run build" }, options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }] } });
   } else if (msg.id === 99 && pendingPerm !== null) {
@@ -144,7 +150,15 @@ describe("AcpChat", () => {
 
       expect(sessions).toEqual(["acp-ses-1"]);
       expect(timeline.events.some((e) => e.kind === "thinking" && e.text.includes("thinking..."))).toBe(true);
-      expect(timeline.events.some((e) => e.kind === "tool" && e.name === "Read file")).toBe(true);
+      expect(timeline.get("acp-tool:tc-2")).toMatchObject({
+        toolKind: "edit", toolStatus: "failed", text: expect.stringContaining("moved.ts"),
+      });
+      expect(timeline.get("acp-result:tc-1")?.text).toBe("ok");
+      expect(timeline.get("acp-tool:tc-1")).toMatchObject({
+        toolKind: "read", toolStatus: "completed", text: expect.stringContaining("updated.md"),
+        startedAt: expect.any(Number), endedAt: expect.any(Number),
+      });
+      expect(timeline.events.find((e) => e.kind === "thinking")?.startedAt).toEqual(expect.any(Number));
       expect(timeline.events.some((e) => e.kind === "result" && e.text === "ok")).toBe(true);
       expect(timeline.events.some((e) => e.kind === "assistant" && e.text === "Done: allow_once")).toBe(true);
 
@@ -181,6 +195,7 @@ describe("AcpChat", () => {
 
     try {
       await vi.waitFor(() => expect(sessions).toEqual(["acp-saved-1"]), { timeout: 5_000 });
+      expect(timeline.events.every((e) => e.startedAt === undefined)).toBe(true);
       const rows = timeline.events.map((e) => ({ kind: e.kind, text: e.text }));
       expect(rows).toEqual([
         { kind: "user", text: "First question" },
@@ -462,6 +477,470 @@ rl.on("line", (line) => {
       chat.close(0);
       await vi.waitFor(() => expect(chat.ended).toBe(true), { timeout: 5_000 });
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits empty efforts and resets currentEffort when ACP configOptions switches to a model without effort", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "acp-chat-efforts-"));
+    const scriptPath = join(dir, "fake-acp-efforts.cjs");
+    const script = `#!/usr/bin/env node
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const modelOpt = (currentValue) => ({
+  id: "model", category: "model", currentValue,
+  options: [
+    { value: "gemini-neon", name: "Gemini Neon" },
+    { value: "orchestrator-neon", name: "Orchestrator (Neon)" },
+  ],
+});
+const effortOpt = {
+  id: "effort", category: "thought_level", currentValue: "xhigh",
+  options: [{ value: "low" }, { value: "medium" }, { value: "high" }, { value: "xhigh" }],
+};
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  else if (msg.method === "session/new") send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-eff-1", configOptions: [modelOpt("gemini-neon"), effortOpt] } });
+  else if (msg.method === "session/set_config_option") {
+    const next = msg.params.value === "orchestrator-neon" ? [modelOpt("orchestrator-neon")] : [modelOpt("gemini-neon"), effortOpt];
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: next } });
+  }
+});
+`;
+    await writeFile(scriptPath, script, "utf8");
+    await chmod(scriptPath, 0o755);
+
+    const { sink } = makeSink();
+    const liveUpdates: Array<{ models?: readonly unknown[]; efforts?: readonly unknown[] }> = [];
+    const efforts: string[] = [];
+    sink.liveOptions = (live) => { liveUpdates.push(live); };
+    sink.effort = (effort) => { efforts.push(effort); };
+    const chat = new AcpChat("antigravity", {
+      host: localHost,
+      local: true,
+      cwd: dir,
+      executable: scriptPath,
+      env: process.env,
+      permission: "auto",
+      process: {},
+    }, sink);
+
+    try {
+      await vi.waitFor(() => expect(liveUpdates.length).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+      expect(liveUpdates[0]).toMatchObject({
+        efforts: ["low", "medium", "high", "xhigh"],
+        models: [
+          { id: "gemini-neon", supportedEfforts: ["low", "medium", "high", "xhigh"] },
+          { id: "orchestrator-neon" },
+        ],
+      });
+      expect((liveUpdates[0]!.models![1] as { supportedEfforts?: unknown }).supportedEfforts).toBeUndefined();
+
+      await chat.setOptions({ model: "orchestrator-neon" });
+      expect(liveUpdates.at(-1)).toMatchObject({
+        efforts: [],
+        models: [
+          { id: "gemini-neon" },
+          { id: "orchestrator-neon", supportedEfforts: [] },
+        ],
+      });
+      expect(efforts.at(-1)).toBe("auto");
+    } finally {
+      chat.close(0);
+      await vi.waitFor(() => expect(chat.ended).toBe(true), { timeout: 5_000 });
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Exercise both directions of JSON-RPC without a CLI installation or timers.
+async function acpFixture(agentCapabilities = {}, permission: "default" | "read-only" | "auto" = "default") {
+  const state = makeSink();
+  const sent: Array<{ id: number; method?: string; params?: unknown; result?: unknown }> = [];
+  const processStub = Object.assign(new EventEmitter(), {
+    write(line: string) {
+      sent.push(JSON.parse(line));
+      return true;
+    },
+    stop: vi.fn(),
+    kill: vi.fn(),
+  });
+  const receive = (value: Record<string, unknown>): void => {
+    processStub.emit("line", { kind: "frame", value, line: JSON.stringify(value) });
+  };
+  const start = vi.spyOn(AgentProcess, "start").mockReturnValue(processStub as unknown as AgentProcess);
+  const reviewAutoAction = vi.fn(async () => ({ allow: true, reason: "approved by reviewer" }));
+  const chat = new AcpChat("antigravity", {
+    host: localHost, local: true, cwd: "/project", permission, reviewAutoAction, process: {},
+  }, state.sink);
+  start.mockRestore();
+  const respond = (result: unknown): void => receive({ id: sent.at(-1)!.id, result });
+  respond({ agentCapabilities });
+  await vi.waitFor(() => expect(sent.at(-1)?.method).toBe("session/new"));
+  respond({ sessionId: "parent" });
+  await vi.waitFor(() => expect(state.sessions).toEqual(["parent"]));
+  const update = (data: object): void => receive({ method: "session/update", params: { sessionId: "parent", update: data } });
+  const form = (properties: object, required: string[] = [], id = 901): void => receive({
+    id, method: "elicitation/create",
+    params: { mode: "form", message: "项目设置", requestedSchema: { type: "object", properties, required } },
+  });
+  const request = (toolCall: object): void => receive({
+    id: 902, method: "session/request_permission",
+    params: { toolCall, options: [
+      { optionId: "opt_1", kind: "allow_always", name: "Always" },
+      { optionId: "opt_3", kind: "reject_once", name: "No" },
+    ] },
+  });
+  const results = (id: number) => sent.filter((message) => message.id === id).map((message) => message.result);
+  return { ...state, sent, receive, chat, update, form, request, results, respond, reviewAutoAction };
+}
+
+describe("Agy ACP interactions", () => {
+  it("negotiates forms, validates a batch before settlement and restores typed constants without exposing secrets", async () => {
+    const { chat, form, sent, prompts, results } = await acpFixture();
+    try {
+      expect(sent[0].params).toMatchObject({ clientCapabilities: { elicitation: { form: {} } } });
+      form({
+        edition: { type: "string", title: "版本", oneOf: [{ const: "pro", title: "专业" }, { type: "string" }] },
+        flags: { type: "array", items: { anyOf: [{ const: "red", title: "红" }, { const: "blue", title: "蓝" }] } },
+        active: { type: "boolean" }, count: { type: "integer" }, password: { type: "string", writeOnly: true },
+        note: { type: "string" },
+      }, ["edition", "active", "password", "count"]);
+      const pending = prompts.current!;
+      const interaction = pending.prompt.interaction;
+      if (interaction?.kind !== "question") throw new Error("missing question");
+      expect(interaction).toMatchObject({ submission: "batch", canSkip: true, canDecline: true });
+      const [edition, flags, active] = interaction.questions;
+      expect(edition).toMatchObject({ selection: "single", allowOther: true, options: [{ label: "专业" }] });
+      expect(flags.selection).toBe("multiple");
+      expect(interaction.questions[4].isSecret).toBe(true);
+      expect(() => pending.answer([], undefined, { kind: "question", answers: [] })).toThrow();
+      expect(prompts.size).toBe(1);
+      expect(results(901)).toEqual([]);
+      const receipt = pending.answer([], undefined, {
+        kind: "question", answers: [
+          { questionId: "active", optionIds: [active.options[1].id] },
+          { questionId: "flags", optionIds: flags.options.map((item) => item.id) },
+          { questionId: "edition", optionIds: [edition.options[0].id] },
+          { questionId: "count", optionIds: [], otherText: "42" },
+          { questionId: "password", optionIds: [], otherText: "secret-value" },
+          { questionId: "note", optionIds: [], skipped: true },
+        ],
+      });
+      expect(receipt).toEqual({ effect: "allow", isSecret: true });
+      expect(results(901)).toEqual([{ action: "accept", content: {
+        edition: "pro", flags: ["red", "blue"], active: false, count: 42, password: "secret-value",
+      } }]);
+      expect(prompts.size).toBe(0);
+    } finally { chat.kill(); }
+  });
+
+  it("returns the original enum value for legacy callers and rejects invalid free text without closing the prompt", async () => {
+    const { chat, prompts, form, results } = await acpFixture();
+    try {
+      form({ target: { type: "string", enum: ["prod", "dev"], enumNames: ["正式", "开发"] } }, ["target"]);
+      const pending = prompts.current!;
+      expect(pending.prompt.options[1].label).toBe("开发");
+      expect(() => pending.answer([], "anything")).toThrow();
+      expect(() => pending.answer([], undefined, {
+        kind: "question", answers: [{ questionId: "target", optionIds: [], skipped: true }],
+      })).toThrow();
+      pending.answer([pending.prompt.options[1].id], undefined);
+      expect(results(901)).toEqual([{ action: "accept", content: { target: "dev" } }]);
+    } finally { chat.kill(); }
+  });
+
+  it("handles V1, URL decline, explicit decline and cancel", async () => {
+    const { chat, prompts, form, receive, results, sink } = await acpFixture();
+    try {
+      receive({ id: 900, method: "elicitation/create", params: { mode: "url" } });
+      await vi.waitFor(() => expect(results(900)).toEqual([{ action: "decline" }]));
+      expect(sink.notice).toHaveBeenCalled();
+      form({ value: { type: "number" } });
+      prompts.current!.answer([], "1.25");
+      expect(results(901)).toEqual([{ action: "accept", content: { value: 1.25 } }]);
+      for (const action of ["decline", "cancel"] as const) {
+        form({ value: { type: "string" } }, ["value"], 903);
+        expect(prompts.current!.answer([], undefined, { kind: "question", action, answers: [] }))
+          .toMatchObject({ effect: action === "decline" ? "deny" : "cancel" });
+      }
+      expect(results(903)).toEqual([{ action: "decline" }, { action: "cancel" }]);
+    } finally { chat.kill(); }
+  });
+
+  it.each(["interrupt", "close", "kill"] as const)("settles every waiting request exactly once on %s", async (stop) => {
+    const { chat, form, request, prompts, results } = await acpFixture();
+    form({ answer: { type: "string" } });
+    const stale = prompts.current!;
+    request({ kind: "read" });
+    expect(prompts.size).toBe(2);
+    await chat[stop]();
+    stale.answer([], "late");
+    expect(prompts.size).toBe(0);
+    expect(results(901)).toEqual([{ action: "cancel" }]);
+    expect(results(902)).toEqual([{ outcome: { outcome: "cancelled" } }]);
+    chat.kill();
+  });
+
+  it("keeps persistent approvals manual and records an opaque rejection", async () => {
+    const { chat, request, prompts, results } = await acpFixture({}, "read-only");
+    try {
+      request({ kind: "execute", rawInput: { CommandLine: "pwd", Cwd: "/project", networkAccess: true } });
+      expect(prompts.current?.prompt.interaction).toMatchObject({
+        category: "command", command: { display: "pwd", cwd: "/project", extraPermissions: ["networkAccess"] },
+        decisions: [{ effect: "allow", scope: "persistent" }, { effect: "deny", scope: "once" }],
+      });
+      expect(results(902)).toEqual([]);
+      expect(prompts.current!.answer([], undefined, { kind: "permission", decisionId: "opt_3" }))
+        .toEqual({ effect: "deny", scope: "once", answerLabel: "No" });
+      expect(results(902)).toEqual([{ outcome: { outcome: "selected", optionId: "opt_3" } }]);
+    } finally { chat.kill(); }
+  });
+
+  it("keeps a classifier approval manual when the server only offers allow_always", async () => {
+    const { chat, request, prompts, results, reviewAutoAction } = await acpFixture({}, "auto");
+    try {
+      request({ kind: "execute", rawInput: { CommandLine: "ls /external | head" } });
+      await vi.waitFor(() => expect(prompts.size).toBe(1));
+      expect(reviewAutoAction).toHaveBeenCalledOnce();
+      expect(results(902)).toEqual([]);
+      expect(prompts.current!.answer(["opt_1"], undefined)).toMatchObject({ effect: "allow", scope: "persistent" });
+    } finally { chat.kill(); }
+  });
+
+  it("previews Agy edits and leaves an existing card open when Auto lacks allow_once", async () => {
+    const { chat, request, prompts } = await acpFixture();
+    try {
+      request({ kind: "edit", rawInput: { TargetFile: "/project/a.ts", TargetContent: "old", ReplacementContent: "new" } });
+      await chat.setPermission("auto");
+      expect(prompts.current?.prompt.interaction).toMatchObject({
+        category: "fileChange", diffs: [{ path: "/project/a.ts", oldText: "old", newText: "new" }],
+      });
+    } finally { chat.kill(); }
+  });
+
+  it("merges terminal artifact data, preserves output and clips previews at a UTF-8 boundary", async () => {
+    const { chat, update, timeline } = await acpFixture();
+    try {
+      update({ sessionUpdate: "tool_call", toolCallId: "a", rawInput: { TargetFile: "/project/plan.md", Content: "方案" }, rawOutput: "saved" });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed",
+        rawInput: { ArtifactMetadata: { UserFacing: true, Summary: "概要" } } });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed",
+        rawInput: { artifactMetadata: { requestFeedback: true } } });
+      expect(timeline.get("acp-result:a")?.text).toBe("saved");
+      expect(timeline.get("acp-tool:a")?.artifacts).toMatchObject([{
+        fileName: "plan.md", kind: "markdown", inlineContent: "方案", summary: "概要", userFacing: true, requestFeedback: true,
+      }]);
+      update({ sessionUpdate: "tool_call", toolCallId: "b", rawInput: { Path: "page.html", artifactMetadata: { userFacing: true } } });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "completed", rawInput: { content: "中".repeat(100000) } });
+      const html = timeline.get("acp-tool:b")?.artifacts?.[0];
+      expect(html).toMatchObject({ kind: "html", truncated: true });
+      expect(Buffer.byteLength(html!.inlineContent!)).toBeLessThanOrEqual(256 * 1024);
+      expect(html!.inlineContent).not.toContain("�");
+    } finally { chat.kill(); }
+  });
+
+  it("retains content, locations and output metadata across sparse tool updates", async () => {
+    const { chat, update, timeline } = await acpFixture();
+    try {
+      update({ sessionUpdate: "tool_call", toolCallId: "late", locations: [{ path: "demo.html" }],
+        content: [{ type: "content", content: { type: "text", text: "<main>Hi</main>" } }] });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "late",
+        rawOutput: { artifactMetadata: { summary: "demo" } } });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "late", status: "completed",
+        content: [], locations: [], rawOutput: { artifactMetadata: { userFacing: true } } });
+      expect(timeline.get("acp-tool:late")?.artifacts).toMatchObject([{
+        path: "demo.html", inlineContent: "<main>Hi</main>", summary: "demo", userFacing: true,
+      }]);
+    } finally { chat.kill(); }
+  });
+
+  it("negotiates fork, preserves native ids across chunks and falls back on errors", async () => {
+    const { chat, update, timeline, sent, respond, receive } = await acpFixture({ session_capabilities: { fork: {} } });
+    try {
+      update({ sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "A" } });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "B" } });
+      const event = timeline.events.at(-1)!;
+      expect(event).toMatchObject({ providerMessageId: "m1", text: "AB" });
+      const anchor = { eventId: event.id, providerMessageId: event.providerMessageId };
+      const fork = chat.forkAtTurn(anchor);
+      await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({
+        method: "session/fork", params: { sessionId: "parent", cwd: "/project", messageId: "m1" },
+      }));
+      respond({ sessionId: "child" });
+      expect(await fork).toEqual({ sessionId: "child" });
+      const failed = chat.forkAtTurn({ eventId: "local" });
+      await Promise.resolve();
+      expect(sent.at(-1)?.params).toEqual({ sessionId: "parent", cwd: "/project" });
+      receive({ id: sent.at(-1)!.id, error: { code: -32601, message: "unsupported" } });
+      expect(await failed).toBeUndefined();
+    } finally { chat.kill(); }
+  });
+
+  it("forks at the current head with camelCase capabilities and refuses invalid replies", async () => {
+    const { chat, sent, respond } = await acpFixture({ sessionCapabilities: { fork: true } });
+    try {
+      const fork = chat.forkAtTurn({ eventId: "local" });
+      await Promise.resolve();
+      expect(sent.at(-1)).toMatchObject({ method: "session/fork", params: { sessionId: "parent", cwd: "/project" } });
+      respond({ sessionId: "parent" });
+      expect(await fork).toBeUndefined();
+    } finally { chat.kill(); }
+  });
+
+  it("skips session/fork without an advertised capability", async () => {
+    const { chat, sent } = await acpFixture();
+    try {
+      expect(await chat.forkAtTurn({ eventId: "local" })).toBeUndefined();
+      expect(sent.some((message) => message.method === "session/fork")).toBe(false);
+    } finally { chat.kill(); }
+  });
+
+  it("prefers exact native auto mode over accept-edits and surfaces escalated permissions immediately", async () => {
+    const state = makeSink();
+    const sent: Array<{ id: number; method?: string; params?: unknown; result?: unknown }> = [];
+    const processStub = Object.assign(new EventEmitter(), {
+      write(line: string) {
+        sent.push(JSON.parse(line));
+        return true;
+      },
+      stop: vi.fn(),
+      kill: vi.fn(),
+    });
+    const receive = (value: Record<string, unknown>): void => {
+      processStub.emit("line", { kind: "frame", value, line: JSON.stringify(value) });
+    };
+    const start = vi.spyOn(AgentProcess, "start").mockReturnValue(processStub as unknown as AgentProcess);
+    const reviewAutoAction = vi.fn(async () => ({ allow: true, reason: "should not be called" }));
+    const chat = new AcpChat("antigravity", {
+      host: localHost, local: true, cwd: "/project", permission: "auto", reviewAutoAction, process: {},
+    }, state.sink);
+    start.mockRestore();
+    try {
+      const respond = (result: unknown): void => receive({ id: sent.at(-1)!.id, result });
+      respond({ agentCapabilities: { _meta: { antigravity: { autoReview: true } } } });
+      await vi.waitFor(() => expect(sent.at(-1)?.method).toBe("session/new"));
+      respond({
+        sessionId: "agy-native-auto",
+        modes: {
+          currentModeId: "default",
+          availableModes: [
+            { id: "default", name: "Default" },
+            { id: "accept-edits", name: "Accept edits" },
+            { id: "auto", name: "Auto" },
+            { id: "plan", name: "Plan" },
+          ],
+        },
+      });
+      await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({
+        method: "session/set_mode",
+        params: { sessionId: "agy-native-auto", modeId: "auto" },
+      }));
+      respond({});
+      await vi.waitFor(() => expect(state.activities).toContain("idle"));
+
+      receive({
+        id: 950,
+        method: "session/request_permission",
+        params: {
+          sessionId: "agy-native-auto",
+          toolCall: { kind: "execute", rawInput: { CommandLine: "mkdir -p /tmp/test && rm -rf /tmp/test" } },
+          options: [
+            { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+            { optionId: "reject_once", kind: "reject_once", name: "Reject once" },
+          ],
+        },
+      });
+      await vi.waitFor(() => expect(state.prompts.size).toBe(1));
+      expect(reviewAutoAction).not.toHaveBeenCalled();
+      expect(state.prompts.current?.prompt.interaction).toMatchObject({
+        kind: "permission",
+        category: "command",
+        command: { display: "mkdir -p /tmp/test && rm -rf /tmp/test" },
+      });
+      expect(state.prompts.current!.answer(["allow_once"], undefined)).toMatchObject({
+        effect: "allow",
+        scope: "once",
+      });
+      expect(sent.filter((message) => message.id === 950).map((message) => message.result)).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow_once" } },
+      ]);
+    } finally {
+      chat.kill();
+    }
+  });
+
+  it("merges paired Agy *_other elicitation fields into inline allowOther and extracts (Recommended) badges", async () => {
+    const { chat, form, prompts, results } = await acpFixture();
+    try {
+      form({
+        q1: {
+          type: "string",
+          title: "单选问题",
+          oneOf: [
+            { const: "1", title: "(Recommended) 方案 A" },
+            { const: "2", title: "方案 B" },
+          ],
+        },
+        q1_other: {
+          type: "string",
+          title: "Other",
+          description: "Optional free-form answer to: 单选问题",
+        },
+        q2: {
+          type: "array",
+          title: "多选问题",
+          items: {
+            anyOf: [
+              { const: "1", title: "选项 X" },
+              { const: "2", title: "选项 Y" },
+            ],
+          },
+        },
+        q2_other: {
+          type: "string",
+          title: "Other",
+          description: "Optional free-form answer to: 多选问题",
+        },
+      });
+      const interaction = prompts.current?.prompt.interaction;
+      expect(interaction?.kind).toBe("question");
+      if (interaction?.kind !== "question") throw new Error("expected question interaction");
+      expect(interaction.questions).toHaveLength(2);
+      expect(interaction.questions[0]).toMatchObject({
+        id: "q1",
+        selection: "single",
+        allowOther: true,
+        options: [
+          { id: "option_0", label: "方案 A", recommended: true },
+          { id: "option_1", label: "方案 B" },
+        ],
+      });
+      expect(interaction.questions[1]).toMatchObject({
+        id: "q2",
+        selection: "multiple",
+        allowOther: true,
+      });
+
+      prompts.current!.answer([], undefined, {
+        kind: "question",
+        action: "accept",
+        answers: [
+          { questionId: "q1", optionIds: [], otherText: "自定义方案 C" },
+          { questionId: "q2", optionIds: ["option_0", "option_1"], otherText: "补充说明" },
+        ],
+      });
+      expect(results(901)).toEqual([{
+        action: "accept",
+        content: {
+          q1_other: "自定义方案 C",
+          q2: ["1", "2"],
+          q2_other: "补充说明",
+        },
+      }]);
+    } finally {
+      chat.kill();
     }
   });
 });

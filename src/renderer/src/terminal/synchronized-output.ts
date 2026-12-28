@@ -14,6 +14,19 @@ interface RenderService {
   setRenderer(renderer: ScreenRenderer): void;
 }
 
+// xterm 5.5 scrolls a native DOM viewport independently of renderRows.
+// scrollToBottom() is synchronous, but the scrollbar normally follows on rAF.
+interface ScrollViewport {
+  syncScrollArea(immediate?: boolean): void;
+  _innerRefresh?: () => void;
+  _refreshAnimationFrame?: number | null;
+}
+
+export function terminalViewport(terminal: Terminal): ScrollViewport | undefined {
+  const viewport = (terminal as Terminal & { _core?: { viewport?: ScrollViewport } })._core?.viewport;
+  return typeof viewport?.syncScrollArea === "function" ? viewport : undefined;
+}
+
 export interface SynchronizedOutputGate {
   readonly active: boolean;
   /** Suppress intermediate paints across a multi-slice snapshot replay until the returned callback runs. */
@@ -39,6 +52,8 @@ export function attachSynchronizedOutput(
   const setRenderer = service.setRenderer;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let replayHolds = 0;
+  const viewport = terminalViewport(terminal);
+  const syncScrollArea = viewport?.syncScrollArea;
   let disposed = false;
   let restoreRenderer: (() => void) | undefined;
   let clearBeforePaint: (() => void) | undefined;
@@ -122,6 +137,15 @@ export function attachSynchronizedOutput(
     holdReplay() {
       if (disposed) return () => undefined;
       onHold?.();
+      // RIS and parser scroll events schedule native scrolls even with both
+      // renderers frozen. Commit the thumb only after reflow and intent restore.
+      if (!replayHolds && viewport && syncScrollArea) {
+        if (viewport._refreshAnimationFrame != null) {
+          cancelAnimationFrame(viewport._refreshAnimationFrame);
+          viewport._refreshAnimationFrame = null;
+        }
+        viewport.syncScrollArea = () => undefined;
+      }
       replayHolds += 1;
       ensureRendererHeld();
       let released = false;
@@ -129,11 +153,16 @@ export function attachSynchronizedOutput(
         if (released) return;
         released = true;
         if (replayHolds > 0) replayHolds -= 1;
+        if (!disposed && !replayHolds && viewport && syncScrollArea) {
+          viewport.syncScrollArea = syncScrollArea;
+          viewport.syncScrollArea(true);
+        }
         flushIfReleased(true);
       };
     },
     dispose() {
       disposed = true;
+      if (replayHolds && viewport && syncScrollArea) viewport.syncScrollArea = syncScrollArea;
       replayHolds = 0;
       if (deadline !== undefined) clearTimeout(deadline);
       deadline = undefined;

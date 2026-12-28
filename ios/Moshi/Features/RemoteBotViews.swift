@@ -442,12 +442,15 @@ private struct RemoteBotChat: View {
         return RemoteBotConversationView.effortNames[reasoningEffort] ?? reasoningEffort
     }
     private var canAttachImages: Bool { store.capabilities.contains("mobile:bot-image-save") }
-    /// The selected model's own effort list, else every level.
+    /// The selected model's own effort list; an explicit empty array means no effort picker.
     private var supportedEfforts: [String] {
         let selected = conversation["brainModel"].string ?? ""
-        let model = modelOptions.first { $0["id"].string == selected && !selected.isEmpty } ?? modelOptions.first { $0["isDefault"].bool && $0["provider"] == conversation["brainProvider"] }
-        let efforts = model?["supportedEfforts"].array.compactMap(\.string) ?? []
-        return ["auto"] + (efforts.isEmpty ? ["low", "medium", "high", "xhigh", "max"] : efforts.filter { $0 != "auto" })
+        let model = modelOptions.first { $0["id"].string == selected && !selected.isEmpty }
+            ?? modelOptions.first { $0["isDefault"].bool && $0["provider"] == conversation["brainProvider"] }
+        if let model, let raw = model["supportedEfforts"].array {
+            return ["auto"] + raw.compactMap(\.string).filter { $0 != "auto" }
+        }
+        return ["auto", "low", "medium", "high"]
     }
     private var isReplying: Bool { snapshot["replying"].array.contains { $0["conversationId"].string == conversationID } }
 
@@ -732,13 +735,23 @@ private struct RemoteBotChat: View {
                 Button("Mac 默认模型") { Task { await setOptions(["brainProvider": "codex", "brainModel": ""]) } }
                 ForEach(Array(modelOptions.enumerated()), id: \.offset) { _, option in
                     if let id = option["id"].string, let label = option["label"].string {
-                        Button(label) { Task { await setOptions(["brainProvider": option["provider"], "brainModel": .string(id)]) } }
+                        Button(label) {
+                            var patch: [String: JSONValue] = ["brainProvider": option["provider"], "brainModel": .string(id)]
+                            if reasoningEffort != "auto",
+                               let raw = option["supportedEfforts"].array,
+                               !raw.compactMap(\.string).contains(reasoningEffort) {
+                                patch["reasoningEffort"] = "auto"
+                            }
+                            Task { await setOptions(patch) }
+                        }
                     }
                 }
             }
-            Section("思考深度") {
-                ForEach(supportedEfforts, id: \.self) { effort in
-                    Button(RemoteBotConversationView.effortNames[effort] ?? effort) { Task { await setOptions(["reasoningEffort": .string(effort)]) } }
+            if supportedEfforts.count > 1 || reasoningEffort != "auto" {
+                Section("思考深度") {
+                    ForEach(supportedEfforts, id: \.self) { effort in
+                        Button(RemoteBotConversationView.effortNames[effort] ?? effort) { Task { await setOptions(["reasoningEffort": .string(effort)]) } }
+                    }
                 }
             }
         } label: {

@@ -1,7 +1,93 @@
+// @vitest-environment jsdom
+import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { computeVirtualWindow } from "./use-virtual-rows";
+import { computeVirtualWindow, useVirtualRows } from "./use-virtual-rows";
 
 describe("computeVirtualWindow", () => {
+  it.each([5, 40, 41, 200])("keeps real rows mounted in reserved space with %i rows", (count) => {
+    const keys = Array.from({ length: count }, (_, i) => String(i));
+    const input = {
+      keys,
+      heights: new Map(),
+      estimatedRowHeight: 50,
+      viewportHeight: 500,
+      tailReservePx: 1500,
+      overscan: 2,
+    };
+    for (const scrollTop of [count * 50, count * 50 + 500, 1e6]) {
+      expect(computeVirtualWindow({ ...input, scrollTop })).toEqual({
+        virtualized: count > 40,
+        startIndex: count > 40 ? count - 3 : 0,
+        endIndex: count,
+        topSpacerPx: count > 40 ? (count - 3) * 50 : 0,
+        bottomSpacerPx: 0,
+      });
+      const anchored = computeVirtualWindow({ ...input, scrollTop, latestTurnKey: keys[count - 5] });
+      expect(anchored.startIndex).toBe(count > 40 ? count - 5 : 0);
+      expect(anchored.endIndex).toBe(count);
+      expect(anchored.topSpacerPx).toBe(anchored.startIndex * 50);
+    }
+  });
+
+  it("clamps pinTail to the physical bottom and never drops the final row with zero overscan", () => {
+    const input = {
+      keys: Array.from({ length: 200 }, (_, i) => String(i)),
+      heights: new Map(),
+      estimatedRowHeight: 100,
+      viewportHeight: 500,
+      scrollTop: 0,
+      pinTail: true,
+      overscan: 0,
+    };
+    expect(computeVirtualWindow({ ...input, tailReservePx: 300 }).startIndex).toBe(198);
+    for (const tailReservePx of [500, 1500]) {
+      expect(computeVirtualWindow({ ...input, tailReservePx })).toMatchObject({
+        startIndex: 199, endIndex: 200, bottomSpacerPx: 0,
+      });
+    }
+    for (const tailReservePx of [-100, NaN, Infinity]) {
+      expect(computeVirtualWindow({ ...input, tailReservePx })).toEqual(computeVirtualWindow(input));
+    }
+  });
+
+  it("prioritizes a history jump and releases a missing or long turn anchor", () => {
+    const input = {
+      keys: Array.from({ length: 200 }, (_, i) => String(i)),
+      heights: new Map(),
+      estimatedRowHeight: 100,
+      viewportHeight: 500,
+      scrollTop: 20500,
+      tailReservePx: 1000,
+      pinTail: true,
+      overscan: 1,
+      latestTurnKey: "195",
+    };
+    expect(computeVirtualWindow(input).startIndex).toBe(195);
+    expect(computeVirtualWindow({ ...input, targetKey: "12" })).toEqual({
+      virtualized: true, startIndex: 11, endIndex: 18, topSpacerPx: 1100, bottomSpacerPx: 18200,
+    });
+    for (const latestTurnKey of ["missing", "0"]) {
+      expect(computeVirtualWindow({ ...input, latestTurnKey }).startIndex).toBe(198);
+    }
+  });
+
+  it("excludes both the final gap and reserve from unmounted row heights", () => {
+    const input = {
+      keys: Array.from({ length: 41 }, (_, i) => String(i)),
+      heights: new Map([["40", 60]]),
+      estimatedRowHeight: 100,
+      rowGap: 10,
+      viewportHeight: 500,
+      scrollTop: 0,
+      tailReservePx: 450,
+      overscan: 0,
+    };
+    expect(computeVirtualWindow(input).bottomSpacerPx).toBe(4050 - 500);
+    expect(computeVirtualWindow({ ...input, pinTail: true })).toMatchObject({
+      startIndex: 40, endIndex: 41, topSpacerPx: 4000, bottomSpacerPx: 0,
+    });
+  });
+
   it("bypasses virtualization only below the threshold, even before layout", () => {
     const smallKeys = Array.from({ length: 20 }, (_, i) => `r-${i}`);
     expect(computeVirtualWindow({
@@ -62,5 +148,142 @@ describe("computeVirtualWindow", () => {
     expect(win.endIndex).toBe(300);
     expect(win.bottomSpacerPx).toBe(0);
     expect(win.endIndex - win.startIndex).toBeLessThanOrEqual(24);
+  });
+});
+
+describe("useVirtualRows measurements", () => {
+  it("counts only inter-row gaps, retaining margins across measurement and reset", () => {
+    const scroller = document.createElement("div");
+    Object.defineProperties(scroller, { clientHeight: { value: 400 }, clientWidth: { value: 600 } });
+    const column = document.createElement("div");
+    column.style.rowGap = "10px";
+    for (const [id, height] of [["a", 40], ["b", 70]] as const) {
+      const node = document.createElement("div");
+      node.dataset.row = id;
+      node.style.margin = "2px 0 3px";
+      Object.defineProperty(node, "offsetHeight", { value: height });
+      column.append(node);
+    }
+    const { result, rerender, unmount } = renderHook(({ keys, resetKey }) => useVirtualRows(
+      keys, { current: scroller }, { current: column }, { visible: true, pinTail: true, tailReservePx: 800, resetKey },
+    ), { initialProps: { keys: ["a", "b"], resetKey: "first" } });
+    expect(result.current.getRowOffset("b")).toBe(55);
+    expect(result.current.totalHeight).toBe(130);
+    column.replaceChildren();
+    rerender({ keys: ["a", "b", "c"], resetKey: "first" });
+    expect(result.current.totalHeight).toBe(130 + 96);
+    rerender({ keys: ["a"], resetKey: "first" });
+    expect(result.current.totalHeight).toBe(45);
+    rerender({ keys: ["a"], resetKey: "second" });
+    expect(result.current.totalHeight).toBe(96 - 10);
+    rerender({ keys: [], resetKey: "second" });
+    expect(result.current.totalHeight).toBe(0);
+    unmount();
+  });
+
+  it("includes margins and gap, ignores zero geometry, and invalidates offscreen heights on layout changes", () => {
+    const keys = Array.from({ length: 100 }, (_, index) => String(index));
+    const scroller = document.createElement("div");
+    const column = document.createElement("div");
+    column.style.rowGap = "10px";
+    const node = document.createElement("div");
+    node.dataset.row = "0";
+    node.style.margin = "2px 0 3px";
+    column.append(node);
+    let width = 600;
+    let height = 480;
+    let measured = 110;
+    Object.defineProperties(scroller, { clientWidth: { get: () => width }, clientHeight: { get: () => height } });
+    Object.defineProperty(node, "offsetHeight", { get: () => measured });
+    const { result, rerender, unmount } = renderHook((layoutSignature: string) => useVirtualRows(
+      keys, { current: scroller }, { current: column }, { visible: true, pinTail: true, layoutSignature },
+    ), { initialProps: "small" });
+    const spacer = () => result.current.window.topSpacerPx;
+    const initial = spacer();
+    expect(result.current.getRowOffset("1")).toBe(125);
+    expect(result.current.findIndexAtOffset(124.9)).toBe(0);
+    expect(result.current.findIndexAtOffset(125)).toBe(1);
+    width = 0;
+    measured = 400;
+    rerender("small");
+    expect(spacer()).toBe(initial);
+    width = 600;
+    height = 0;
+    rerender("small");
+    expect(spacer()).toBe(initial);
+    height = 480;
+    node.remove();
+    rerender("large");
+    expect(result.current.getRowOffset("1")).toBe(96);
+    expect(result.current.findIndexAtOffset(124)).toBe(1);
+    expect(initial - spacer()).toBe(125 - 96);
+    unmount();
+  });
+});
+
+describe("logical row coordinates", () => {
+  it("updates the reserved window and anchor without changing logical offsets", () => {
+    const keys = Array.from({ length: 200 }, (_, i) => String(i));
+    const ref = { current: null };
+    const initialProps: { tailReservePx: number; anchorKey?: string } = { tailReservePx: 0 };
+    const { result, rerender, unmount } = renderHook(
+      (options) => useVirtualRows(keys, ref, ref, { visible: true, pinTail: false, ...options }),
+      { initialProps },
+    );
+    const { getRowOffset, totalHeight } = result.current;
+    expect(totalHeight).toBe(200 * 96);
+    act(() => result.current.onScrollMetrics(totalHeight + 100, 1200));
+    expect(result.current.window.startIndex).toBe(179);
+    rerender({ tailReservePx: 1600 });
+    expect(result.current.window.startIndex).toBe(191);
+    rerender({ tailReservePx: 1600, anchorKey: "188" });
+    expect(result.current.window.startIndex).toBe(188);
+    expect(result.current.window.endIndex).toBe(200);
+    expect(result.current.totalHeight).toBe(totalHeight);
+    expect(result.current.getRowOffset).toBe(getRowOffset);
+    expect(result.current.findIndexAtOffset(totalHeight + 100)).toBe(199);
+    act(() => result.current.onScrollMetrics(0, 1200));
+    expect(result.current.window.endIndex).toBe(21);
+    unmount();
+  });
+
+  it("uses exact boundaries independent of overscan and scroll position", () => {
+    const keys = Array.from({ length: 200 }, (_, i) => String(i));
+    const ref = { current: null };
+    const { result, unmount } = renderHook(() => useVirtualRows(keys, ref, ref, { visible: true, pinTail: false }));
+    const lookup = result.current.findIndexAtOffset;
+    act(() => result.current.onScrollMetrics(9600, 480));
+    expect(result.current.findIndexAtOffset).toBe(lookup);
+    expect(result.current.rowIndexByKey.get("100")).toBe(100);
+    expect(result.current.getRowOffset("100")).toBe(9600);
+    expect(result.current.getRowOffset("missing")).toBeUndefined();
+    expect(lookup(-10)).toBe(0);
+    expect(lookup(9599)).toBe(99);
+    expect(lookup(9600)).toBe(100);
+    expect(lookup(1e6)).toBe(199);
+    expect(result.current.window.startIndex).toBeLessThan(100);
+    unmount();
+  });
+
+  it("measures short lists and drops stale anchors on paging", () => {
+    const scroller = document.createElement("div");
+    Object.defineProperties(scroller, { clientHeight: { value: 500 }, clientWidth: { value: 500 } });
+    const column = document.createElement("div");
+    const row = document.createElement("div");
+    row.dataset.row = "a";
+    Object.defineProperty(row, "offsetHeight", { value: 38 });
+    column.append(row);
+    const { result, rerender, unmount } = renderHook((keys: string[]) => useVirtualRows(
+      keys, { current: scroller }, { current: column }, { visible: true, pinTail: false },
+    ), { initialProps: ["a", "b"] });
+    expect(result.current.getRowOffset("b")).toBe(38);
+    expect(result.current.findIndexAtOffset(38)).toBe(1);
+    row.remove();
+    rerender(["b"]);
+    expect(result.current.rowIndexByKey.has("a")).toBe(false);
+    expect(result.current.getRowOffset("b")).toBe(0);
+    rerender([]);
+    expect(result.current.findIndexAtOffset(0)).toBe(-1);
+    unmount();
   });
 });

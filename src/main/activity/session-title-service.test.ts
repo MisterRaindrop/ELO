@@ -205,23 +205,25 @@ describe("SessionTitleService", () => {
   it("upgrades rule titles to LLM summaries when AI summary is enabled, respects custom renames, and updates on conversation switch", async () => {
     const codex = makeSession("s-codex", { agentType: "codex", displayName: "ELO-codex" });
     let snapshot = makeSnapshot([codex]);
-    let aiEnabled = false;
+    let aiEnabled = true;
     let identity = "conv-a";
     let userText = "修复构建脚本超时问题";
-    let assistantText = "已定位超时原因并修复。";
+    let assistantText = "";
 
     const summarize = vi.fn(async ({ language }: { language?: Language }) => ({
       title: language === "en" ? "Fix build timeout" : "修复构建超时",
     }));
+    const readRecord = vi.fn(async () => ({
+      available: true,
+      identity,
+      nativeTitle: userText.startsWith("新需求") ? userText : undefined,
+      events: [
+        { kind: "user", text: userText },
+        { kind: "assistant", text: assistantText },
+      ],
+    }));
     const service = new SessionTitleService({
-      readRecord: async () => ({
-        available: true,
-        identity,
-        events: [
-          { kind: "user", text: userText },
-          { kind: "assistant", text: assistantText },
-        ],
-      }),
+      readRecord,
       getSnapshot: () => snapshot,
       aiSummary: {
         isEnabled: () => aiEnabled,
@@ -242,9 +244,9 @@ describe("SessionTitleService", () => {
     });
     expect(summarize).not.toHaveBeenCalled();
 
-    // Turning on AI summary upgrades the rule title to a locked LLM title.
-    aiEnabled = true;
-    service.notifyAiSummarySettingsChanged();
+    assistantText = "已定位超时原因并修复。";
+    snapshot = makeSnapshot([{ ...codex, runtimeState: "completed" }]);
+    service.observe(snapshot);
     await vi.waitFor(async () => {
       expect((await service.getSnapshot())["s-codex"]).toMatchObject({
         title: "修复构建超时",
@@ -253,16 +255,17 @@ describe("SessionTitleService", () => {
       });
     });
 
-    // Switching UI language re-summarizes LLM titles in the new language.
-    snapshot = makeSnapshot([codex], "en");
-    service.observe(snapshot);
-    await vi.waitFor(async () => {
-      expect((await service.getSnapshot())["s-codex"]).toMatchObject({
-        title: "Fix build timeout",
-        source: "llm",
-        language: "en",
-      });
-    });
+    // Later native titles, different prompts and UI language changes cannot retitle the conversation.
+    for (const [index, turn] of [2, 3, 20].entries()) {
+      userText = `新需求 ${turn}`;
+      assistantText = `新回答 ${turn}`;
+      snapshot = makeSnapshot([{ ...codex, runtimeState: turn === 3 ? "working" : "idle" }], "en");
+      service.observe(snapshot);
+      service.notifyAiSummarySettingsChanged();
+      await vi.waitFor(() => expect(readRecord).toHaveBeenCalledTimes(index + 3));
+      expect(service.peekTitle(codex.id)).toBe("修复构建超时");
+      expect(summarize).toHaveBeenCalledTimes(1);
+    }
 
     // User manual rename wins over everything and is never overwritten by auto probes.
     await service.setCustomTitle("s-codex", "  发布前回归排查  ");
@@ -292,6 +295,141 @@ describe("SessionTitleService", () => {
       });
     });
     service.dispose();
+  });
+
+  it("locks the first chat summary across overlapping patches, agent attachment, rename and restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "elo-chat-title-"));
+    tempDirs.push(dir);
+    const chat: StructuredChatSummary = {
+      id: "live", agent: "codex", cwd: "/app", hostId: "mac",
+      title: "app-codex", status: "idle", createdAt: "2026-12-01T00:00:00.000Z",
+    };
+    const attached = { ...chat, agentSessionId: "thread" };
+    const first = { kind: "user", text: "回复收到即可" } as const;
+    const reply = { kind: "assistant", text: "收到" } as const;
+    let finish!: (value: { title: string }) => void;
+    const pending = new Promise<{ title: string }>((resolve) => { finish = resolve; });
+    const summarize = vi.fn(() => pending);
+    const readNativeChatTitle = vi.fn((): string | undefined => undefined);
+    const options = {
+      readRecord: async () => ({ available: false }),
+      cacheFile: join(dir, "titles.json"),
+      getSnapshot: () => makeSnapshot([]),
+      readNativeChatTitle,
+      aiSummary: {
+        isEnabled: () => true,
+        summarize,
+        peekTitle: () => undefined,
+        loadCachedSummaries: async () => undefined,
+      },
+    };
+    const key = "chat:live";
+    const service = new SessionTitleService(options);
+    service.observeStructuredChat(chat, [first]);
+    await vi.waitFor(() => expect(service.peekTitle(key)).toBe(first.text));
+    service.observeStructuredChat(attached, [reply]);
+    service.observeStructuredChat(attached, [{ ...reply, text: "收到。" }]);
+    await vi.waitFor(() => expect(summarize).toHaveBeenCalledTimes(1));
+    service.observeStructuredChat(attached, [{ ...first, text: "立刻调用 AskUserQuestion" }]);
+    await service.getSnapshot();
+    expect(service.peekTitle(key)).toBe(first.text);
+    finish({ title: "首轮确认" });
+    await vi.waitFor(() => expect(service.peekTitle(key)).toBe("首轮确认"));
+
+    readNativeChatTitle.mockReturnValue("后续原生标题");
+    for (const text of ["立刻调用 Bash", "立刻调用 Write", "你现在处于 Plan 模式"]) {
+      service.observeStructuredChat(attached, [{ kind: "user", text }]);
+      service.observeStructuredChat(attached, [{ kind: "assistant", text: text + " 完成" }]);
+      expect((await service.getSnapshot())[key]).toMatchObject({ title: "首轮确认", source: "llm" });
+    }
+    await service.setCustomTitle(key, "手动命名");
+    await service.setCustomTitle(key, "再次命名");
+    service.dispose();
+
+    const restarted = new SessionTitleService(options);
+    expect((await restarted.getSnapshot())[key]?.title).toBe("再次命名");
+    expect((await restarted.setCustomTitle(key, ""))[key]).toMatchObject({ title: "首轮确认", source: "llm" });
+    restarted.observeStructuredChat(attached, [{ kind: "user", text: "新任务" }, reply]);
+    expect((await restarted.getSnapshot())[key]?.title).toBe("首轮确认");
+    expect(summarize).toHaveBeenCalledTimes(1);
+    expect(readNativeChatTitle).toHaveBeenCalledTimes(1);
+    restarted.dispose();
+  });
+
+  it("does not summarize a later reply when the first completion was missed", async () => {
+    const session = makeSession("seeded", { agentType: "claude" });
+    const initial = "检查打包配置";
+    const summarize = vi.fn(async () => ({ title: "第二轮" }));
+    const readRecord = vi.fn(async () => ({
+      available: true,
+      identity: "attached",
+      nativeTitle: "第二轮原生标题",
+      headEvents: [{ kind: "user", text: initial }],
+      events: [{ kind: "user", text: "更新发布文档" }, { kind: "assistant", text: "已更新" }],
+    }));
+    const service = new SessionTitleService({
+      getSnapshot: () => makeSnapshot([session]),
+      readRecord,
+      aiSummary: {
+        isEnabled: () => true,
+        summarize,
+        peekTitle: () => "第二轮缓存标题",
+        loadCachedSummaries: async () => undefined,
+      },
+    });
+    service.seedInitialTitle(session.id, initial);
+    service.observe();
+    await vi.waitFor(() => expect(readRecord).toHaveBeenCalledOnce());
+    expect(service.peekTitle(session.id)).toBe(initial);
+    expect(summarize).not.toHaveBeenCalled();
+    service.dispose();
+  });
+
+  it("keeps the first rule after a failed summary, including an online restart without a record identity", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "elo-terminal-title-"));
+    tempDirs.push(dir);
+    const session = makeSession("term", { agentType: "codex" });
+    let snapshot = makeSnapshot([session]);
+    let prompt = "检查发布脚本";
+    const summarize = vi.fn(async () => undefined);
+    const readRecord = vi.fn(async () => ({
+      available: true,
+      events: [{ kind: "user", text: prompt }, { kind: "assistant", text: prompt + " 已完成" }],
+    }));
+    const options = {
+      cacheFile: join(dir, "titles.json"),
+      getSnapshot: () => snapshot,
+      readRecord,
+      probeDebounceMs: 0,
+      aiSummary: {
+        isEnabled: () => true,
+        summarize,
+        peekTitle: () => undefined,
+        loadCachedSummaries: async () => undefined,
+      },
+    };
+    const service = new SessionTitleService(options);
+    service.observe();
+    await vi.waitFor(() => expect(summarize).toHaveBeenCalledOnce());
+    const first = (await service.getSnapshot()).term;
+    expect(first).toMatchObject({ title: prompt, source: "rule" });
+    prompt = "创建新分支";
+    snapshot = makeSnapshot([{ ...session, runtimeState: "working" }]);
+    service.observe();
+    await vi.waitFor(() => expect(readRecord).toHaveBeenCalledTimes(2));
+    expect((await service.getSnapshot()).term).toEqual(first);
+    await service.setCustomTitle("term", "人工标题");
+    await service.setCustomTitle("term", "");
+    await vi.waitFor(() => expect(readRecord).toHaveBeenCalledTimes(3));
+    expect((await service.getSnapshot()).term).toEqual(first);
+    service.dispose();
+
+    const restarted = new SessionTitleService(options);
+    restarted.observe();
+    await vi.waitFor(() => expect(readRecord).toHaveBeenCalledTimes(4));
+    expect((await restarted.getSnapshot()).term).toEqual(first);
+    expect(summarize).toHaveBeenCalledOnce();
+    restarted.dispose();
   });
 
   it("handles structured chats and prunes removed sessions and chats separately", async () => {

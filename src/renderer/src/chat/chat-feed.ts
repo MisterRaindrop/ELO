@@ -10,7 +10,11 @@
 import type { ChatTurnActivity } from "../../../shared/chat-turn-activity";
 import type { NewSessionEffort, NewSessionPermission } from "../../../shared/contracts";
 import type {
+  ChatActiveTurn,
   ChatApprovalReceipt,
+  ChatArtifact,
+  ChatInteraction,
+  ChatInteractionAnswer,
   ChatLiveOptions,
   ChatOptionState,
   ChatPendingSubmission,
@@ -18,13 +22,19 @@ import type {
   ChatSlashCommand,
   ChatStopReason,
   ChatTargetSelection,
+  ChatToolStatus,
+  ChatTurnDiff,
   QueuedChatMessage,
   SetStructuredChatOptionsResult,
   StructuredChatTurnResult,
 } from "../../../shared/structured-chat";
 
 export type {
+  ChatActiveTurn,
   ChatApprovalReceipt,
+  ChatArtifact,
+  ChatInteraction,
+  ChatInteractionAnswer,
   ChatLiveOptions,
   ChatOptionState,
   ChatPendingSubmission,
@@ -32,6 +42,8 @@ export type {
   ChatSlashCommand,
   ChatStopReason,
   ChatTargetSelection,
+  ChatToolStatus,
+  ChatTurnDiff,
   QueuedChatMessage,
   SetStructuredChatOptionsResult,
   StructuredChatTurnResult,
@@ -61,6 +73,20 @@ export interface ChatEvent {
   approvalReceipt?: ChatApprovalReceipt;
   /** Shadow checkpoint captured right before this user turn ran, for rewind / diff preview. */
   checkpointId?: string;
+  /** Turn identifier linking events produced within the same execution turn. */
+  turnId?: string;
+  /** Epoch milliseconds when this event/tool/thought first began. */
+  startedAt?: number;
+  /** Epoch milliseconds when this event/tool/thought completed. */
+  endedAt?: number;
+  /** Normalized tool category kind (e.g. "read", "search", "execute", "edit", "fetch", "other"). */
+  toolKind?: string;
+  /** Explicit lifecycle status for tool events so streaming output never prematurely marks a tool finished. */
+  toolStatus?: ChatToolStatus;
+  /** Native provider message / turn UUID for exact fork or rewind anchors when available. */
+  providerMessageId?: string;
+  /** User-facing or reviewable artifacts produced by this event. */
+  artifacts?: readonly ChatArtifact[];
 }
 
 /** A permission request or a question the Agent is waiting on an answer to. */
@@ -75,6 +101,8 @@ export interface ChatPrompt {
   multiSelect?: boolean;
   /** A free-text answer is accepted besides the options. */
   allowsText?: boolean;
+  /** Rich V2 interaction model (multi-question wizard, structured permission diff, plan/artifact review). */
+  interaction?: ChatInteraction;
 }
 
 export type ChatStatus =
@@ -143,11 +171,17 @@ export interface ChatSnapshot {
   recovery?: ChatRecovery;
   /** Outcome of the last turn reported by the live structured chat. */
   lastTurn?: StructuredChatTurnResult;
+  /** Live metadata for the currently active turn (working or waiting), omitted when idle/stopped. */
+  activeTurn?: ChatActiveTurn;
   /** Oldest first. */
   events: readonly ChatEvent[];
   /** Earlier rows exist before `events[0]`; `loadEarlier` fetches them. */
   hasEarlier: boolean;
   prompt?: ChatPrompt;
+  /** Total number of pending prompts waiting in the queue (including `prompt`). */
+  pendingPromptCount?: number;
+  /** Live aggregated net diff for the currently running turn (e.g. Codex `turn/diff/updated`). */
+  turnDiff?: ChatTurnDiff;
   /** Queued follow-up messages waiting to run FIFO after the active turn completes. */
   queuedMessages?: readonly QueuedChatMessage[];
   /** True when the queue auto-paused after a failed, interrupted, or usage-limited turn. */
@@ -192,8 +226,8 @@ export interface ChatFeed {
     images?: readonly ChatImage[],
     options?: { mode?: "queue" | "steer"; target?: ChatTargetSelection; clientMessageId?: string },
   ): Promise<void>;
-  /** Answers the open `prompt` with the chosen option ids, or with text when `allowsText`. */
-  answer(promptId: string, optionIds: readonly string[], text?: string): Promise<void>;
+  /** Answers the open `prompt` with the chosen option ids, free text, and/or structured V2 answer payload. */
+  answer(promptId: string, optionIds: readonly string[], text?: string, structured?: ChatInteractionAnswer): Promise<void>;
   /** Interrupts the running turn (Esc in a terminal Agent, interrupt in a structured chat). */
   stop(): Promise<void>;
   /** Updates the active permission mode for a structured chat at runtime. */

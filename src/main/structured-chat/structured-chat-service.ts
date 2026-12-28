@@ -33,6 +33,8 @@ import type {
   ChatLiveOptions,
   ChatOptionState,
   ChatPendingSubmission,
+  ChatInteractionAnswer,
+  ChatTurnDiff,
   ChatPlanStep,
   ChatRecovery,
   ChatSlashCommand,
@@ -63,6 +65,7 @@ import type { AgentProcessOptions } from "./agent-process";
 import type { StructuredAutoReviewerFn } from "./auto-review";
 import { buildBackgroundHandoff } from "./background-handoff";
 import { ChatMessageQueue, type QueuedMessageEntry } from "./chat-queue";
+import { isChatPromptAnswerOutcome } from "../../shared/chat-interaction";
 import { ChatTimeline, PromptQueue, type PendingPrompt } from "./chat-timeline";
 import { AcpChat } from "./acp-chat";
 import { ClaudeChat } from "./claude-chat";
@@ -297,6 +300,7 @@ function classifyChange(
 }
 
 interface Outstanding {
+  userEventId: string;
   seq: number;
   auto: boolean;
   state: "sending" | "turn" | "ended";
@@ -316,11 +320,14 @@ interface Chat {
   /** Bumped for every connection; callbacks of an older one are ignored. */
   generation: number;
   activity: ChatActivity;
+  activeTurn?: ChatSnapshot["activeTurn"];
+  activeTurnSeq: number;
   model?: string;
   effort?: NewSessionEffort | "auto";
   liveOptions?: ChatLiveOptions;
   optionState?: ChatOptionState;
   plan?: readonly ChatPlanStep[];
+  turnDiff?: ChatTurnDiff;
   availableCommands?: readonly ChatSlashCommand[];
   permissionPendingRestart?: boolean;
   pendingInitialDelivery?: boolean;
@@ -397,6 +404,38 @@ interface Chat {
   triedFailoverAccounts: Set<string>;
   /** Prevents overlapping failover attempts for the same cut. */
   failoverInProgress?: boolean;
+}
+
+function providerAnchor(events: readonly ChatEvent[], event: ChatEvent) {
+  let turnId = event.turnId;
+  // A locally echoed user row precedes the provider's first turn-tagged row.
+  if (!turnId && event.kind === "user") {
+    for (let i = events.indexOf(event) + 1; i < events.length; i++) {
+      const next = events[i]!;
+      if (next.kind === "user") break;
+      if (next.turnId) {
+        turnId = next.turnId;
+        break;
+      }
+    }
+  }
+  return { eventId: event.id, turnId, providerMessageId: event.providerMessageId };
+}
+
+function validInteractionAnswer(value: unknown): value is ChatInteractionAnswer {
+  if (!isRecord(value)) return false;
+  const optionalText = (text: unknown) => text === undefined || (typeof text === "string" && text.length <= 20_000);
+  if (value.kind === "question") {
+    return (value.action === undefined || value.action === "accept" || value.action === "decline" || value.action === "cancel")
+      && Array.isArray(value.answers) && value.answers.length <= 100
+      && value.answers.every((item) => isRecord(item) && typeof item.questionId === "string"
+        && Array.isArray(item.optionIds) && item.optionIds.length <= 50
+        && item.optionIds.every((id) => typeof id === "string" && id.length <= 200)
+        && optionalText(item.otherText) && (item.skipped === undefined || typeof item.skipped === "boolean"));
+  }
+  return (value.kind === "permission" || value.kind === "review")
+    && typeof value.decisionId === "string" && optionalText(value.comment)
+    && (value.kind !== "review" || (optionalText(value.artifactRevision) && optionalText(value.executionMode)));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1116,7 +1155,7 @@ export class StructuredChatService {
 
   async answer(value: unknown): Promise<void> {
     const chat = await this.chat(requireChatId(value));
-    const input = value as { promptId?: unknown; optionIds?: unknown; text?: unknown };
+    const input = value as { promptId?: unknown; optionIds?: unknown; text?: unknown; structured?: unknown };
     if (typeof input.promptId !== "string") throw new Error("无效的问题");
     const optionIds = input.optionIds ?? [];
     if (!Array.isArray(optionIds) || optionIds.length > 50 || optionIds.some((id) => typeof id !== "string" || id.length > 200)) throw new Error("无效的选择");
@@ -1124,19 +1163,42 @@ export class StructuredChatService {
     const pending = chat.prompts.find(input.promptId);
     if (!pending) throw new Error("这个问题已经不在等回答了（可能已回答、已取消，或 Agent 已停止）");
     const text = typeof input.text === "string" ? input.text : undefined;
-    pending.answer(optionIds as string[], text);
-    const labels = (optionIds as string[]).map((id) => pending.prompt.options.find((option) => option.id === id)?.label).filter(Boolean);
-    const said = [...labels, ...(text?.trim() ? ["（填写了回答）"] : [])].join("、");
-    const denied = pending.prompt.kind === "permission" && (optionIds as string[]).some((id) => /reject|deny|decline|cancel/iu.test(id));
+    const { structured } = input;
+    if (structured !== undefined && !validInteractionAnswer(structured)) throw new Error("无效的回答");
+    const { interaction } = pending.prompt;
+    const result = structured
+      ? pending.answer(optionIds, text, structured)
+      : pending.answer(optionIds, text);
+    const outcome = isChatPromptAnswerOutcome(result) ? result : undefined;
+    const decisionId = structured && structured.kind !== "question" ? structured.decisionId : optionIds[0];
+    const decision = interaction?.kind === "permission" || interaction?.kind === "review"
+      ? interaction.decisions.find((item) => item.id === decisionId)
+      : undefined;
+    const effect = outcome?.effect ?? decision?.effect;
+    const scope = outcome ? outcome.scope : decision?.scope;
+    const secretQuestion = interaction?.kind === "question" && interaction.questions.some((q) => q.isSecret);
+    const isSecret = secretQuestion || outcome?.isSecret;
+    const denied = effect
+      ? effect === "deny" || effect === "cancel"
+      : pending.prompt.kind === "permission" && (
+        (optionIds.length === 0 && Boolean(text?.trim()))
+        || optionIds.some((id) => /^(?:reject|deny|decline|cancel)(?:$|[-_:])/iu.test(id))
+      );
+    const labels = optionIds.map((id) => pending.prompt.options.find((option) => option.id === id)?.label).filter(Boolean);
+    const legacyLabel = [...labels, ...(text?.trim() ? ["（填写了回答）"] : [])].join("、");
+    const said = isSecret ? "已填写敏感回答" : outcome?.answerLabel || decision?.label || legacyLabel || "已处理";
     const receiptEvent: ChatEvent = {
       id: `answer:${randomUUID()}`,
       kind: "notice",
       text: `${pending.prompt.title} → ${said}`,
-      ...(pending.prompt.kind === "permission" ? {
+      ...(pending.prompt.kind === "permission" || isSecret || interaction?.kind === "review" ? {
         approvalReceipt: {
           ...(pending.prompt.toolCallId ? { toolCallId: pending.prompt.toolCallId } : {}),
           title: pending.prompt.title,
-          answer: said || "已处理",
+          answer: said,
+          ...(effect ? { effect } : {}),
+          ...(scope ? { scope } : {}),
+          ...(isSecret !== undefined ? { isSecret } : {}),
           ...(denied ? { denied: true } : {}),
         },
       } : {}),
@@ -1375,6 +1437,7 @@ export class StructuredChatService {
       chat.recordChanged = true;
       chat.clearAgentSessionIdOnPatch = true;
       chat.plan = undefined;
+      chat.turnDiff = undefined;
       chat.contextUsage = undefined;
       chat.recovery = undefined;
       chat.pendingSubmission = undefined;
@@ -1384,6 +1447,7 @@ export class StructuredChatService {
       chat.permissionPendingRestart = false;
       chat.stopReason = undefined;
       chat.stoppedReason = undefined;
+      chat.activeTurn = undefined;
       chat.activity = "idle";
 
       const nowIso = this.now().toISOString();
@@ -1420,11 +1484,39 @@ export class StructuredChatService {
     });
   }
 
-  /**
-   * Dual Rewind (conversation side): truncates the timeline strictly before `upToEventId`, stops
-   * the active provider session, opens a new segment, and prepares a clean pre-rewind handoff so
-   * the next message continues cleanly from that point without leaking truncated turns.
-   */
+  async forkChatAt(chatId: string, upToEventId: string, title?: string): Promise<StructuredChatSummary | undefined> {
+    return this.withChatLock(chatId, async () => {
+      const chat = await this.chat(chatId);
+      const connection = chat.connection;
+      const event = chat.timeline.get(upToEventId);
+      if (!event || !connection?.forkAtTurn || connection.ended || chat.ending || chat.removed) return undefined;
+      const anchor = providerAnchor(chat.timeline.events, event);
+      if (!anchor.turnId && !anchor.providerMessageId) return undefined;
+      if (chat.record.agent === "codex" && !anchor.turnId) return undefined;
+      if (chat.record.agent !== "codex" && chat.record.agent !== "claude" && !anchor.providerMessageId) return undefined;
+      let fork: { sessionId: string } | undefined;
+      try {
+        fork = await connection.forkAtTurn(anchor);
+      } catch {
+        return undefined;
+      }
+      const source = chat.record;
+      if (!fork?.sessionId || !AGENT_SESSION_ID.test(fork.sessionId) || fork.sessionId === source.agentSessionId) return undefined;
+      const record = await this.options.store.put({
+        id: randomUUID(), hostId: source.hostId, cwd: source.cwd, agent: source.agent,
+        title: title || (source.title + " (side)").slice(0, 200),
+        agentSessionId: fork.sessionId, createdAt: this.now().toISOString(),
+        model: source.model, effort: source.effort, permission: source.permission, accountId: source.accountId,
+      });
+      const child = this.adopt(record);
+      child.countStart = true;
+      child.recordChanged = true;
+      this.schedule(child, true);
+      return summarizeChat(record, this.head(child));
+    });
+  }
+
+  /** Prefer provider rewind. A fresh segment with a truncated handoff is the fallback. */
   async rewind(value: unknown): Promise<void> {
     if (!isRecord(value)) throw new Error("无效的回溯参数");
     const chatId = requireChatId(value);
@@ -1446,6 +1538,30 @@ export class StructuredChatService {
       if (targetIndex < 0) throw new Error("找不到要回溯的消息");
 
       const keptEvents = chat.timeline.events.slice(0, targetIndex);
+      const target = chat.timeline.events[targetIndex]!;
+      const connection = chat.connection;
+      if (connection?.revertBeforeTurn && !connection.ended) {
+        let reverted = false;
+        try {
+          reverted = await connection.revertBeforeTurn(providerAnchor(chat.timeline.events, target));
+        } catch {
+          // Unsupported provider versions may throw instead of returning false.
+        }
+        if (reverted && chat.connection === connection && !connection.ended) {
+          chat.timeline.replaceAll(keptEvents, [], chat.timeline.earlier);
+          chat.pendingRewindHandoff = undefined;
+          chat.plan = undefined;
+          chat.turnDiff = undefined;
+          chat.contextUsage = undefined;
+          chat.lastTurn = undefined;
+          chat.activeTurn = undefined;
+          chat.recovery = undefined;
+          this.clearRecoveryTimer(chat);
+          this.syncIdleTimer(chat);
+          this.schedule(chat, true);
+          return;
+        }
+      }
       const rewindHandoff = keptEvents.length > 0
         ? buildBackgroundHandoff({
           sourceAgentLabel: terminalAgent(chat.record.agent).label,
@@ -1478,6 +1594,7 @@ export class StructuredChatService {
       chat.recordChanged = true;
       chat.clearAgentSessionIdOnPatch = true;
       chat.plan = undefined;
+      chat.turnDiff = undefined;
       chat.contextUsage = undefined;
       chat.recovery = undefined;
       chat.pendingSubmission = undefined;
@@ -1487,6 +1604,7 @@ export class StructuredChatService {
       chat.permissionPendingRestart = false;
       chat.stopReason = undefined;
       chat.stoppedReason = undefined;
+      chat.activeTurn = undefined;
       chat.activity = "idle";
 
       const nowIso = this.now().toISOString();
@@ -1769,6 +1887,7 @@ export class StructuredChatService {
       removed: false,
       outstanding: [],
       turnSeq: 0,
+      activeTurnSeq: 0,
       queue,
       pendingQueueWrites: [],
       triedFailoverAccounts: new Set(),
@@ -1777,10 +1896,38 @@ export class StructuredChatService {
     return chat;
   }
 
+  private syncActiveTurn(chat: Chat, finished?: Outstanding): void {
+    const waiting = chat.prompts.size > 0;
+    if (!waiting && chat.activity !== "working") {
+      chat.activeTurn = undefined;
+      return;
+    }
+    if (!chat.activeTurn) {
+      const entry = chat.outstanding.find((item) => item !== finished && item.submitted && !item.joined && item.state !== "ended");
+      chat.activeTurn = {
+        id: `${chat.record.id}:turn:${++chat.activeTurnSeq}`,
+        ...(entry ? { userEventId: entry.userEventId } : {}),
+        startedAt: this.now().getTime(), waitedMs: 0,
+      };
+    }
+    const turn = chat.activeTurn;
+    if (waiting && turn.waitingSince === undefined) {
+      chat.activeTurn = { ...turn, waitingSince: this.now().getTime() };
+    } else if (!waiting && turn.waitingSince !== undefined) {
+      const { waitingSince, ...running } = turn;
+      chat.activeTurn = { ...running, waitedMs: (turn.waitedMs ?? 0) + Math.max(0, this.now().getTime() - waitingSince) };
+    }
+  }
+
   private head(chat: Chat): Omit<ChatSnapshot, "events"> {
     const running = !!chat.connection && !chat.connection.ended;
     const status = chat.unavailable ? "unavailable"
-      : running ? (chat.prompts.size > 0 ? "waiting" : chat.activity)
+      : running
+        ? (chat.prompts.size > 0
+            ? "waiting"
+            : chat.pendingInitialDelivery && chat.timeline.size === 0
+              ? "starting"
+              : chat.activity)
       : chat.history === "loading" || chat.starting || chat.pendingInitialDelivery ? "starting" : "stopped";
     const reason = status === "unavailable" ? chat.unavailable
       : status === "stopped" ? chat.stoppedReason ?? (chat.record.agentSessionId ? STOPPED_REASON : NOT_STARTED_REASON) : undefined;
@@ -1798,6 +1945,7 @@ export class StructuredChatService {
           : undefined;
     return {
       agent: chat.record.agent,
+      ...((status === "working" || status === "waiting") && chat.activeTurn ? { activeTurn: chat.activeTurn } : {}),
       ...(chat.model ? { model: chat.model } : {}),
       ...(chat.effort ? { effort: chat.effort } : {}),
       permission: chat.record.permission ?? "default",
@@ -1818,6 +1966,8 @@ export class StructuredChatService {
       ...(chat.lastTurn ? { lastTurn: chat.lastTurn } : {}),
       hasEarlier: chat.timeline.hasEarlier || (chat.localEarlierOffset !== undefined && chat.localEarlierOffset > 0),
       ...(prompt ? { prompt } : {}),
+      ...(chat.prompts.size > 0 ? { pendingPromptCount: chat.prompts.size } : {}),
+      ...(chat.turnDiff ? { turnDiff: chat.turnDiff } : {}),
       ...(queuedMessages ? { queuedMessages } : {}),
       ...(queuePaused ? { queuePaused } : {}),
       ...(queuePauseReason ? { queuePauseReason } : {}),
@@ -1952,11 +2102,13 @@ export class StructuredChatService {
     const oldConnection = chat.connection;
     chat.generation += 1;
     chat.connection = undefined;
+    chat.activeTurn = undefined;
     chat.activity = "idle";
     chat.prompts.clear();
     chat.liveOptions = undefined;
     chat.optionState = undefined;
     chat.plan = undefined;
+    chat.turnDiff = undefined;
     chat.availableCommands = undefined;
     chat.permissionPendingRestart = false;
     this.clearIdleTimer(chat);
@@ -2134,7 +2286,7 @@ export class StructuredChatService {
     // The turn is marked running, on disk, before the Agent is told: a quit or crash then leaves it
     // marked as cut, and its end may be read before the send itself returns.
     const entry: Outstanding = {
-      seq: ++chat.turnSeq, auto: options.auto === true, state: "sending", clientMessageId, queued: options.queued === true,
+      userEventId: rowId, seq: ++chat.turnSeq, auto: options.auto === true, state: "sending", clientMessageId, queued: options.queued === true,
     };
     chat.outstanding.push(entry);
     chat.pendingSubmission = undefined;
@@ -2365,6 +2517,10 @@ export class StructuredChatService {
         chat.timeline.prepend(events, offsets, earlier);
       },
     };
+    const promptsChanged = (): void => {
+      this.syncActiveTurn(chat);
+      this.schedule(chat, true);
+    };
     const scopedPrompts: ScopedPrompts = {
       get size() {
         return current() ? chat.prompts.size : 0;
@@ -2376,28 +2532,28 @@ export class StructuredChatService {
         if (!current()) return;
         ownedPromptIds.add(prompt.prompt.id);
         chat.prompts.add(prompt);
-        this.schedule(chat, true);
+        promptsChanged();
       },
       replace: (id: string, next: PendingPrompt) => {
         if (!current()) return;
         ownedPromptIds.delete(id);
         ownedPromptIds.add(next.prompt.id);
         chat.prompts.replace(id, next);
-        this.schedule(chat, true);
+        promptsChanged();
       },
       find: (id: string) => (current() ? chat.prompts.find(id) : undefined),
       remove: (id: string) => {
         if (!current()) return false;
         ownedPromptIds.delete(id);
         const removed = chat.prompts.remove(id);
-        if (removed) this.schedule(chat, true);
+        if (removed) promptsChanged();
         return removed;
       },
       clear: () => {
         if (!current()) return;
         for (const id of ownedPromptIds) chat.prompts.remove(id);
         ownedPromptIds.clear();
-        this.schedule(chat, true);
+        promptsChanged();
       },
     };
     return {
@@ -2433,6 +2589,11 @@ export class StructuredChatService {
       optionState: (state) => {
         if (!current()) return;
         chat.optionState = { ...chat.optionState, ...state };
+        this.schedule(chat);
+      },
+      turnDiff: (diff) => {
+        if (!current()) return;
+        chat.turnDiff = diff;
         this.schedule(chat);
       },
       plan: (steps) => {
@@ -2477,7 +2638,9 @@ export class StructuredChatService {
       },
       activity: (activity) => {
         if (!current() || chat.activity === activity) return;
+        if (activity === "working" && chat.activity === "idle") chat.turnDiff = undefined;
         chat.activity = activity;
+        this.syncActiveTurn(chat);
         if (activity === "idle") chat.idleSince = this.now().getTime();
         else chat.idleSince = undefined;
         this.syncIdleTimer(chat);
@@ -2512,6 +2675,7 @@ export class StructuredChatService {
         void this.persistLocalAcpEvents(chat);
         // A turn the Agent's own exit cut is offered to pick up; one Moshi's quit cut stays marked for the next start.
         chat.outstanding = [];
+        chat.turnDiff = undefined;
         chat.held = undefined;
         if (chat.record.turn && !this.quitting) {
           chat.lastTurn = { status: reason ? "failed" : "interrupted", endedAt: this.now().toISOString() };
@@ -2529,6 +2693,7 @@ export class StructuredChatService {
         chat.permissionPendingRestart = false;
         for (const id of ownedPromptIds) chat.prompts.remove(id);
         ownedPromptIds.clear();
+        chat.activeTurn = undefined;
         chat.activity = "idle";
         const stopReason: ChatStopReason = this.quitting
           ? "app_quit"
@@ -2758,7 +2923,17 @@ export class StructuredChatService {
     const ended = seq === undefined
       ? eligible.find((item) => item.state === "turn") ?? eligible[0]
       : eligible.find((item) => item.seq === seq);
-    if (!ended) return;
+    if (!ended) {
+      if (seq === undefined && !eligible.length) chat.turnDiff = undefined;
+      return;
+    }
+    chat.turnDiff = undefined;
+    if (chat.activeTurn?.userEventId === ended.userEventId) {
+      chat.activeTurn = undefined;
+      if (eligible.some((item) => item !== ended) && chat.activity === "working") {
+        this.syncActiveTurn(chat, ended);
+      }
+    }
     if (ended.accepted || outcome.kind === "completed") {
       this.recordReceipt(chat, ended, "completed");
     } else if (outcome.kind !== "interrupted") {
@@ -2943,6 +3118,7 @@ export class StructuredChatService {
       chat.connection = undefined;
       chat.outstanding = [];
       chat.held = undefined;
+      chat.activeTurn = undefined;
       chat.activity = "idle";
       chat.prompts.clear();
       oldConnection?.close();

@@ -102,6 +102,43 @@ describe("Claude Code structured chat", () => {
     await chat.send("ok", []);
   });
 
+  it("retains streamed thinking and text starts across confirmation", async () => {
+    const { chat, sink, fake } = startClaude();
+    await chat.send("think", []);
+    await until(() => !!fake() && fake().users.length === 1);
+    fake().send({ type: "stream_event", event: { type: "message_start", message: { id: "msg" } } });
+    for (const [index, type] of ["thinking", "text"].entries()) {
+      fake().send({ type: "stream_event", event: { type: "content_block_start", index, content_block: { type } } });
+      const delta = { type: `${type}_delta`, [type]: "draft" };
+      fake().send({ type: "stream_event", event: { type: "content_block_delta", index, delta } });
+      const id = `claude:msg:${index}`;
+      await until(() => sink.timeline.has(id));
+      const start = sink.timeline.get(id)?.startedAt;
+      expect(start).toEqual(expect.any(Number));
+      fake().send({ type: "assistant", message: { id: "msg", content: [{ type, [type]: "final" }] } });
+      await until(() => sink.timeline.get(id)?.text === "final");
+      expect(sink.timeline.get(id)).toMatchObject({ startedAt: start, endedAt: expect.any(Number) });
+    }
+  });
+
+  it("confirms streamed tools in place and ends them on results", async () => {
+    const { chat, sink, fake } = startClaude();
+    await chat.send("run", []);
+    await until(() => !!fake() && fake().users.length === 1);
+    const block = { type: "tool_use", id: "id", name: "Bash", input: {} };
+    fake().send({ type: "stream_event", event: { type: "message_start", message: { id: "m" } } });
+    fake().send({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: block } });
+    await until(() => sink.timeline.has("claude:m:0"));
+    const first = sink.timeline.get("claude:m:0")!;
+    expect(first).toMatchObject({ toolStatus: "running", toolKind: "execute", startedAt: expect.any(Number) });
+    fake().send({ type: "assistant", uuid: "a", message: { id: "m", content: [{ ...block, input: { command: "false" } }] } });
+    fake().send({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "id", is_error: true, content: "error" }] } });
+    await until(() => sink.timeline.has("claude:result:id"));
+    expect(rows(sink).filter((event) => event.kind === "tool")).toEqual([
+      expect.objectContaining({ id: first.id, text: expect.stringContaining("false"), startedAt: first.startedAt, endedAt: expect.any(Number), toolStatus: "failed" }),
+    ]);
+  });
+
   it("attaches only successful top-level file tool receipts to the final assistant message", async () => {
     const { chat, sink, fake } = startClaude();
     const receipts = vi.fn();
@@ -356,9 +393,9 @@ describe("Claude Code structured chat", () => {
     fake().onUser = async () => { answers = await fake().replay([request, second]); };
     await chat.send("go", []);
     await until(() => sink.prompts.size === 1);
-    sink.prompts.current!.answer(["allow-session"], undefined);
+    expect(sink.prompts.current!.answer(["allow-session"], undefined)).toMatchObject({ effect: "allow", scope: "session" });
     await until(() => sink.prompts.size === 1);
-    sink.prompts.current!.answer([], "use mkdir instead");
+    expect(sink.prompts.current!.answer([], "use mkdir instead")).toMatchObject({ effect: "deny", scope: "once" });
     await until(() => answers.length === 2);
     const session = answers[0].response.response;
     expect(session.behavior).toBe("allow");
@@ -367,7 +404,7 @@ describe("Claude Code structured chat", () => {
     expect(answers[1].response.response).toMatchObject({ behavior: "deny", message: expect.stringContaining("use mkdir instead") });
   });
 
-  it("asks AskUserQuestion's questions one at a time and answers with the tool's answers", async () => {
+  it("submits all AskUserQuestion pages together by question ID", async () => {
     const { chat, sink, fake } = startClaude();
     await until(() => !!fake());
     const ask = {
@@ -385,11 +422,21 @@ describe("Claude Code structured chat", () => {
     expect(first).toMatchObject({ kind: "question", title: "Which database?", allowsText: true });
     expect(first.options[1]).toMatchObject({ label: "SQLite", description: "file based" });
     expect(() => sink.prompts.current!.answer(["option-0", "option-1"], undefined)).toThrow("只能选一项");
-    sink.prompts.current!.answer(["option-1"], undefined);
-    const second = sink.prompts.current!.prompt;
-    expect(second).toMatchObject({ title: "Which extras?", multiSelect: true });
-    expect(second.id).not.toBe(first.id);
-    sink.prompts.current!.answer(["option-0", "option-1"], "Search");
+    expect(first.interaction).toMatchObject({
+      kind: "question", submission: "batch", canSkip: false,
+      questions: [
+        { id: "q-0", header: "DB", selection: "single", required: true, allowOther: true },
+        { id: "q-1", header: "Extras", selection: "multiple", required: true },
+      ],
+    });
+    const pending = sink.prompts.current!;
+    expect(() => pending.answer([], undefined, { kind: "question", answers: [] })).toThrow();
+    expect(sink.prompts.current).toBe(pending);
+    expect(pending.answer([], undefined, { kind: "question", answers: [
+      { questionId: "q-1", optionIds: ["option-0", "option-1"], otherText: "Search" },
+      { questionId: "q-0", optionIds: ["option-1"] },
+    ] })).toEqual({ effect: "allow", answerLabel: "SQLite；Auth, Billing, Search" });
+    expect(sink.prompts.size).toBe(0);
     await until(() => answers.length === 1);
     expect(answers[0].response.response).toEqual({
       behavior: "allow", toolUseID: "toolu_ask",
@@ -409,9 +456,182 @@ describe("Claude Code structured chat", () => {
     expect(sink.prompts.current!.prompt).toMatchObject({ title: "批准这个计划？", detail: "1. Edit\n2. Test" });
     sink.prompts.current!.answer(["allow"], undefined);
     await until(() => answers.length === 1);
+    expect(chat.currentPermission).toBe("default");
     const mode = await fake().next((frame) => frame.request?.subtype === "set_permission_mode");
     expect(mode.request.mode).toBe("default");
     expect(fake().received.indexOf(mode)).toBeLessThan(fake().received.findIndex((frame) => frame.type === "control_response"));
+  });
+
+  it("keeps one prompt ID when legacy callers answer multiple pages", async () => {
+    const { sink, fake } = startClaude();
+    await until(() => !!fake());
+    const reply = fake().replay([{
+      type: "control_request", request_id: "legacy",
+      request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: "legacy",
+        input: { questions: [
+          { question: "DB?", options: [{ label: "SQLite" }] },
+          { question: "Extras?", multiSelect: true, options: [{ label: "Auth" }] },
+        ] } },
+    }]);
+    await until(() => sink.prompts.size === 1);
+    const pending = sink.prompts.current!;
+    expect(pending.answer(["option-0"], undefined)).toBe(false);
+    expect(sink.prompts.current).toBe(pending);
+    expect(pending.prompt.title).toBe("Extras?");
+    expect(pending.answer(["option-0"], "Search")).toMatchObject({ effect: "allow" });
+    expect((await reply)[0].response.response.updatedInput.answers).toEqual({ "DB?": "SQLite", "Extras?": "Auth, Search" });
+  });
+
+  it("preserves long question keys and labels and denies cancelled questionnaires", async () => {
+    const { sink, fake } = startClaude();
+    await until(() => !!fake());
+    const question = "Q".repeat(1200);
+    const label = "L".repeat(750);
+    for (const action of ["accept", "cancel", "decline"] as const) {
+      const reply = fake().replay([{
+        type: "control_request", request_id: action,
+        request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: action,
+          input: { questions: [{ question, options: [{ label }] }] } },
+      }]);
+      await until(() => sink.prompts.size === 1);
+      const outcome = sink.prompts.current!.answer([], undefined, {
+        kind: "question", action, answers: action === "accept" ? [{ questionId: "q-0", optionIds: ["option-0"] }] : [],
+      });
+      const result = (await reply)[0].response.response;
+      if (action === "accept") {
+        expect(outcome).toEqual({ effect: "allow", answerLabel: label });
+        expect(result.updatedInput.answers).toEqual({ [question]: label });
+      } else {
+        expect(outcome).toEqual({ effect: "deny" });
+        expect(result).toMatchObject({ behavior: "deny", message: "用户取消了问题回答" });
+      }
+    }
+  });
+
+  it("reviews the entire plan and forwards revision feedback in plan mode", async () => {
+    const { chat, sink, fake } = startClaude({ permission: "full" });
+    await until(() => !!fake());
+    fake().send({ type: "system", subtype: "status", status: null, permissionMode: "plan" });
+    await until(() => chat.currentPermission === "read-only");
+    const plan = "# Plan\n" + "a".repeat(22000);
+    const reply = fake().replay([{
+      type: "control_request", request_id: "revision",
+      request: { subtype: "can_use_tool", tool_name: "ExitPlanMode", tool_use_id: "review", input: { plan } },
+    }]);
+    await until(() => sink.prompts.size === 1);
+    expect(sink.prompts.current!.prompt.interaction).toMatchObject({
+      kind: "review", artifact: { kind: "markdown", inlineContent: plan, truncated: false },
+      decisions: [{ id: "approve", effect: "continue" }, { id: "revise", effect: "revise" }],
+    });
+    expect(sink.prompts.current!.answer([], undefined, {
+      kind: "review", decisionId: "revise", comment: "先补集成测试",
+    })).toMatchObject({ effect: "revise" });
+    expect((await reply)[0].response.response).toMatchObject({ behavior: "deny", message: "先补集成测试" });
+    expect(chat.currentPermission).toBe("read-only");
+  });
+
+  it.each([
+    ["Edit", { file_path: "a", old_string: "old", new_string: "new" }, { diffs: [{ path: "a", oldText: "old", newText: "new" }] }],
+    ["MultiEdit", { file_path: "b", edits: [{ old_string: "a", new_string: "b" }, { old_string: "c", new_string: "d" }] },
+      { diffs: [{ path: "b", newText: "b" }, { path: "b", newText: "d" }] }],
+    ["Write", { file_path: "c", content: "created" }, { diffs: [{ path: "c", kind: "create", newText: "created" }] }],
+    ["Write", { file_path: "src/main/structured-chat/claude-chat.ts", content: "replacement" },
+      { diffs: [{ kind: "modify", newText: "replacement" }] }],
+    ["Bash", { command: "pwd" }, { command: { display: "pwd" } }],
+    ["WebFetch", { url: "https://example.org" }, { permissionsSummary: [{ entries: ["https://example.org"] }] }],
+    ["mcp__demo__list", {}, { mcpServer: "demo", mcpTool: "list" }],
+  ] as const)("previews %s and sends denial comments", async (tool, input, preview) => {
+    const { sink, fake } = startClaude({ cwd: process.cwd() });
+    await until(() => !!fake());
+    const reply = fake().replay([{
+      type: "control_request", request_id: "preview",
+      request: { subtype: "can_use_tool", tool_name: tool, tool_use_id: "preview", input, default_to_no: true },
+    }]);
+    await until(() => sink.prompts.size === 1);
+    expect(sink.prompts.current!.prompt.interaction).toMatchObject({
+      kind: "permission", ...preview, allowApproveShortcut: false,
+      decisions: [{ id: "allow", requiresConfirmation: true }, { id: "deny", defaultFocus: true, recommended: true }],
+    });
+    expect(sink.prompts.current!.answer([], undefined, {
+      kind: "permission", decisionId: "deny", comment: "请先解释",
+    })).toEqual({ effect: "deny", scope: "once", answerLabel: "拒绝：请先解释" });
+    expect((await reply)[0].response.response).toMatchObject({ behavior: "deny", message: "请先解释" });
+  });
+
+  it.each(["auto_mode_unchecked", "suppress_always_allow_rule"])("blocks full access and session grants for %s", async (flag) => {
+    const { sink, fake } = startClaude({ permission: "full" });
+    await until(() => !!fake());
+    const frame = permissionCapture("fg-allow").find((item) => item.type === "control_request")!;
+    const reply = fake().replay([{ ...frame, request: { ...frame.request, [flag]: true } }]);
+    await until(() => sink.prompts.size === 1);
+    const pending = sink.prompts.current!;
+    expect(pending.prompt.options.map(({ id }) => id)).toEqual(["allow", "deny"]);
+    expect(() => pending.answer([], undefined, { kind: "permission", decisionId: "allow-session" })).toThrow();
+    expect(pending.answer(["deny"], "stop")).toMatchObject({ effect: "deny", scope: "once" });
+    expect((await reply)[0].response.response).toMatchObject({ behavior: "deny", message: "stop" });
+  });
+
+  it("publishes todos and reconciles parallel task IDs, failed updates and deletion", async () => {
+    const { sink, fake } = startClaude();
+    const plan = vi.fn();
+    sink.plan = plan;
+    await until(() => !!fake());
+    const use = (id: string, name: string, input: object) => fake().send({
+      type: "assistant", uuid: id, message: { id, content: [{ type: "tool_use", id, name, input }] },
+    });
+    const result = (id: string, taskId?: string, failed = false) => fake().send({
+      type: "user", tool_use_result: taskId ? { task: { id: taskId } } : {},
+      message: { content: [{ type: "tool_result", tool_use_id: id, content: "ok", is_error: failed }] },
+    });
+    use("todos", "TodoWrite", { todos: [{ content: "Plan", status: "in_progress" }] });
+    await until(() => plan.mock.calls.length === 1);
+    expect(plan).toHaveBeenLastCalledWith([expect.objectContaining({ title: "Plan", status: "in_progress" })]);
+    result("todos");
+    use("clear", "TodoWrite", { todos: [] });
+    result("clear");
+    use("a", "TaskCreate", { subject: "Test" });
+    use("b", "TaskCreate", { subject: "Ship" });
+    result("b", "2");
+    result("a", "1");
+    use("edit", "TaskUpdate", { taskId: "1", subject: "Run tests", status: "completed" });
+    result("edit");
+    use("bad", "TaskUpdate", { taskId: "2", status: "completed" });
+    result("bad", undefined, true);
+    use("remove", "TaskUpdate", { taskId: "1", status: "deleted" });
+    await until(() => plan.mock.calls.length >= 13);
+    expect(plan).toHaveBeenCalledWith([
+      { id: "1", title: "Run tests", status: "completed" }, { id: "2", title: "Ship", status: "pending" },
+    ]);
+    expect(plan).toHaveBeenLastCalledWith([{ id: "2", title: "Ship", status: "pending" }]);
+  });
+
+  it("links the pending timeline row to the SDK UUID and keeps interrupt receipts", async () => {
+    const { chat, sink, fake } = startClaude();
+    sink.timeline.upsert({ id: "user:test", kind: "user", text: "go", pending: true });
+    await chat.send("go", []);
+    await until(() => !!fake() && fake().users.length === 1);
+    const uuid = fake().users[0].uuid;
+    expect(sink.timeline.get("user:test")?.providerMessageId).toBe(uuid);
+    const original = fake().onFrame;
+    fake().onFrame = (frame) => {
+      if (frame.request?.subtype === "interrupt") {
+        fake().send({ type: "control_response", response: {
+          subtype: "success", request_id: frame.request_id, response: { still_queued: [uuid] },
+        } });
+      } else original?.(frame);
+    };
+    await chat.interrupt();
+    expect(chat.lastInterruptReceipt).toMatchObject({ still_queued: [uuid] });
+    fake().onFrame = (frame) => {
+      if (frame.request?.subtype === "interrupt") {
+        fake().send({ type: "control_response", response: {
+          subtype: "error", request_id: frame.request_id, error: "interrupt failed",
+        } });
+      } else original?.(frame);
+    };
+    await expect(chat.interrupt()).rejects.toThrow("interrupt failed");
+    expect(chat.lastInterruptReceipt).toBeUndefined();
+    expect(sink.notices.at(-1)).toContain("interrupt failed");
   });
 
   it("interrupts: Claude Code withdraws the open request, and the prompt goes", async () => {
@@ -565,5 +785,57 @@ describe("Claude Code structured chat", () => {
     expect(sink.models).not.toContain("<synthetic>");
     expect(rows(sink).some((row) => row.text.includes("HTTP 403"))).toBe(true);
     expect(rows(sink).every((row) => row.model !== "<synthetic>")).toBe(true);
+  });
+
+  it("reports per-model supportedEfforts from supportedModels without unioning across models", async () => {
+    let fake: FakeClaude | undefined;
+    const { sink } = startClaude({
+      process: {
+        spawnLocal: (command, args) => {
+          const child = new FakeClaude(command, args);
+          const original = child.onFrame;
+          child.onFrame = (frame) => {
+            if (frame.type === "control_request" && frame.request?.subtype === "initialize") {
+              child.send({
+                type: "control_response",
+                response: {
+                  subtype: "success",
+                  request_id: frame.request_id,
+                  response: {
+                    commands: [],
+                    models: [
+                      { value: "claude-opus-4-6", displayName: "Claude Opus 4.6", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "max"] },
+                      { value: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] },
+                      { value: "claude-haiku-4-5", displayName: "Claude Haiku 4.5", supportsEffort: false },
+                    ],
+                  },
+                },
+              });
+              return;
+            }
+            original?.(frame);
+          };
+          fake = child;
+          return child.asChild();
+        },
+      },
+    });
+    const liveUpdates: Array<{ models?: readonly unknown[]; efforts?: readonly unknown[] }> = [];
+    sink.liveOptions = (live) => { liveUpdates.push(live); };
+    await until(() => Boolean(fake));
+    fake!.send({
+      type: "system",
+      subtype: "init",
+      session_id: "11111111-2222-3333-4444-555555555555",
+      model: "claude-sonnet-4-6",
+    });
+    await until(() => liveUpdates.length >= 1);
+    expect(liveUpdates.at(-1)).toEqual({
+      models: [
+        { id: "claude-opus-4-6", label: "Claude Opus 4.6", supportedEfforts: ["low", "medium", "high", "max"] },
+        { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", supportedEfforts: ["low", "medium", "high"] },
+        { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", supportedEfforts: [] },
+      ],
+    });
   });
 });

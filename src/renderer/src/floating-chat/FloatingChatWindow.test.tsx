@@ -228,6 +228,9 @@ describe("FloatingChatWindow", () => {
     });
     expect(part("bubble-assistant")).toHaveTextContent("One");
     expect(log.scrollTop).toBe(540);
+    expect(log).not.toHaveTextContent("Working…");
+    log.scrollTop = 100;
+    fireEvent.scroll(log);
     expect(log).not.toHaveTextContent("internal");
     type("Details?");
     await enter();
@@ -236,6 +239,7 @@ describe("FloatingChatWindow", () => {
       chatId: "floating", snapshotVersion: 3, head: { agent: "codex", status: "idle" },
       upsert: [{ id: "reply", kind: "assistant", text: "One file changed." }],
     });
+    expect(log.scrollTop).toBe(100);
     expect(log.querySelectorAll(".floating-chat__bubble-assistant")).toHaveLength(1);
     await show({ suppressed: true });
     expect(client.listeners.size).toBe(0);
@@ -308,9 +312,11 @@ describe("FloatingChatWindow", () => {
     const patch = (snapshotVersion: number, status: "working" | "waiting" | "stopped") =>
       client.push({ chatId: "floating", snapshotVersion, head: { agent: "codex", status } });
     patch(2, "working");
+    expect(screen.getByRole("log")).toHaveTextContent("正在处理");
     expect(screen.getByRole("status")).toHaveTextContent("正在工作…");
     type("下一轮");
     patch(3, "waiting");
+    expect(screen.getByRole("log")).not.toHaveTextContent("正在处理");
     expect(screen.getByRole("status")).toHaveTextContent("等待你在 Chat 中回答");
     client.stop.mockRejectedValueOnce(new Error("Offline"));
     const stop = screen.getByRole("button", { name: "停止" });

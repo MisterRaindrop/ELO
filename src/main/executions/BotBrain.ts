@@ -1586,15 +1586,15 @@ export function claudeModelOptionsFromCatalog(value: unknown): BrainModelOption[
   const currentModel = models.find((model) => model.id === current);
   const defaultOption: BrainModelOption = currentModel
     ? { ...currentModel, id: "", label: `${currentModel.label}（默认）`, labelEn: `${currentModel.labelEn ?? currentModel.label} (default)`, isDefault: true }
-    : { provider: "claude", id: "", label: "Claude（默认）", labelEn: "Claude (default)", isDefault: true, supportedEfforts: ["low", "medium", "high", "xhigh", "max"] };
+    : { provider: "claude", id: "", label: "Claude（默认）", labelEn: "Claude (default)", isDefault: true, supportedEfforts: ["low", "medium", "high"] };
 
   // Keep the aliases as explicit "latest" choices. Existing conversations may
   // already have one saved, and an alias follows future Claude releases.
   return [
     defaultOption,
     ...models,
-    { provider: "claude", id: "opus", catalogSource: "fallback", label: "Claude Opus（最新）", labelEn: "Claude Opus (latest)", supportedEfforts: ["low", "medium", "high", "xhigh", "max"] },
-    { provider: "claude", id: "sonnet", catalogSource: "fallback", label: "Claude Sonnet（最新）", labelEn: "Claude Sonnet (latest)", supportedEfforts: ["low", "medium", "high", "xhigh", "max"] },
+    { provider: "claude", id: "opus", catalogSource: "fallback", label: "Claude Opus（最新）", labelEn: "Claude Opus (latest)", supportedEfforts: ["low", "medium", "high", "max"] },
+    { provider: "claude", id: "sonnet", catalogSource: "fallback", label: "Claude Sonnet（最新）", labelEn: "Claude Sonnet (latest)", supportedEfforts: ["low", "medium", "high"] },
     { provider: "claude", id: "haiku", catalogSource: "fallback", label: "Claude Haiku（最新）", labelEn: "Claude Haiku (latest)", supportedEfforts: ["low", "medium", "high"] },
   ];
 }

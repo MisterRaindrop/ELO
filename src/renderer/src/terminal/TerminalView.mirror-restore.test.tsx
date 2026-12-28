@@ -8,7 +8,7 @@ import type { Terminal } from "@xterm/xterm";
 import headless from "@xterm/headless";
 import { modernUnicodeWidths } from "../../../shared/unicode-widths";
 import { ipcChannels } from "../../../shared/contracts";
-import { synchronizedOutputTimeoutMs } from "./synchronized-output";
+import { synchronizedOutputTimeoutMs, terminalViewport } from "./synchronized-output";
 import type { TerminalChunk, TerminalHistoryPageRequest } from "../../../shared/contracts";
 import { TerminalDelivery, TerminalMirrors } from "../../../main/terminal/terminal-mirror";
 
@@ -75,7 +75,7 @@ afterEach(() => {
 type XtermWithCore = Terminal & { _core: { coreMouseService: { activeEncoding: string } } };
 
 /** A session's view fed through the main process's mirror, as App wires it. */
-async function mountSession(props: Pick<React.ComponentProps<typeof TerminalView>, "historySource" | "scrollback"> = {}) {
+async function mountSession(props: Pick<React.ComponentProps<typeof TerminalView>, "historySource" | "scrollback" | "parkedScroll"> = {}) {
   const mirrors = new TerminalMirrors();
   let listener: ((chunk: TerminalChunk) => void) | undefined;
   mirrors.open("c1", 80, 24);
@@ -138,7 +138,7 @@ async function mountSession(props: Pick<React.ComponentProps<typeof TerminalView
     await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     return [...screen.querySelectorAll(".xterm-rows > div")].map((row) => (row.textContent ?? "").replace(/\u00a0/gu, " ").trimEnd());
   };
-  return { terminal, mirrors, onInput, binary, print, receive, painted, wheelUp, switchAwayAndBack, setActive, context: () => context?.() };
+  return { terminal, mirrors, onInput, binary, print, receive, painted, wheelUp, switchAwayAndBack, setActive, unmount: view.unmount, context: () => context?.() };
 }
 
 function serveHistory(mirrors: TerminalMirrors): void {
@@ -149,6 +149,28 @@ function serveHistory(mirrors: TerminalMirrors): void {
 }
 
 describe("terminal parking", () => {
+  it("restores a reader directly on the first snapshot after the hidden grid was evicted", async () => {
+    const parkedScroll = { current: undefined };
+    const previous = await mountSession({ parkedScroll });
+    const data = Array.from({ length: 300 }, (_, i) => `record ${i}`).join("\r\n");
+    try {
+      await previous.print(data);
+      act(() => previous.terminal.scrollToLine(120));
+      previous.setActive(false);
+      previous.unmount();
+      const next = await mountSession({ parkedScroll });
+      try {
+        await next.receive({ connectionId: "c1", reset: true, data: data + "\r\nnew output" });
+        expect((await next.painted())[0]).toBe("record 120");
+        expect(parkedScroll.current).toBeUndefined();
+      } finally {
+        next.mirrors.dispose();
+      }
+    } finally {
+      previous.mirrors.dispose();
+    }
+  });
+
   it.each([true, false])("retains the same reading anchor across a truncated mirror replay (after activation %s)", async (late) => {
     const session = await mountSession();
     try {
@@ -612,6 +634,13 @@ describe("terminal grid and synchronized repaint", () => {
     await session.print("before switch");
     expect((await session.painted())[0]).toBe("before switch");
 
+    const viewport = terminalViewport(session.terminal)!;
+    const refresh = viewport._innerRefresh!.bind(viewport);
+    const positions: number[] = [];
+    vi.spyOn(viewport, "_innerRefresh").mockImplementation(() => {
+      positions.push(session.terminal.buffer.active.viewportY);
+      refresh();
+    });
     const screen = session.terminal.element!.querySelector<HTMLElement>(".xterm-screen")!;
     const seenFirstRows: string[] = [];
     const observer = new MutationObserver(() => {
@@ -624,7 +653,13 @@ describe("terminal grid and synchronized repaint", () => {
       const lines = Array.from({ length: 600 }, (_, index) => `history-line-${String(index).padStart(4, "0")} ${"x".repeat(60)}`);
       const payload = lines.join("\r\n");
       await session.receive({ connectionId: "c1", reset: true, data: payload });
+      // The native scrollbar must already be at the bottom at parse completion,
+      // before a later animation frame can display the restored rows.
+      const bottom = session.terminal.buffer.active.baseY;
+      expect(bottom).toBeGreaterThan(0);
+      expect(positions).toEqual([bottom]);
       const rows = await session.painted();
+      expect(positions.every((position) => position === bottom)).toBe(true);
       const buffer = session.terminal.buffer.active;
       expect(buffer.viewportY).toBe(buffer.baseY);
       expect(rows.some((line) => line.startsWith("history-line-0599"))).toBe(true);
