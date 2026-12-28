@@ -66,7 +66,7 @@ jobs:
             fi
           }
           {
-            changed rust '^(Cargo\.(toml|lock)|rust-toolchain\.toml|crates/|scripts/uplink/|scripts/remote-daemon/|\.github/workflows/ci\.yml)'
+            changed rust '^(Cargo\.(toml|lock)|rust-toolchain\.toml|crates/|scripts/ci/|scripts/uplink/|scripts/remote-daemon/|\.github/workflows/ci\.yml)'
             changed go '^(services/moshi-relay/|\.github/workflows/ci\.yml)'
             changed python '^(services/(qwen-voice|livekit-voice)/|\.github/workflows/ci\.yml)'
             changed js '^(src/|scripts/|tests/|plugins/|package(-lock)?\.json|tsconfig.*\.json|.*vite.*\.ts|\.github/workflows/ci\.yml)'
@@ -239,9 +239,27 @@ jobs:
         # Keep compiler errors blocking while the existing lint warnings are addressed.
         run: cargo clippy --workspace --all-targets --locked
 
-      - name: Test the Rust workspace
-        if: needs.changes.outputs.rust == 'true'
-        run: cargo test --workspace --locked
+      - name: Test the Rust workspace (Linux full workspace in parallel)
+        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-24.04'
+        run: |
+          node scripts/ci/run-rust-tests-parallel.mjs --workspace --lib --tests --bins
+          cargo test --workspace --doc --locked
+
+      - name: Check full workspace compilation and test macOS-specific crates in parallel
+        if: needs.changes.outputs.rust == 'true' && matrix.os == 'macos-15'
+        run: |
+          # Ubuntu tests all 20 crates; macOS verifies full-workspace compilation plus every crate with macOS cfg/runtime code in parallel.
+          cargo check --locked --workspace
+          node scripts/ci/run-rust-tests-parallel.mjs --jobs 3 --test-threads 4 --lib --tests --bins \
+            -p moshi-daemon \
+            -p elo-uplink \
+            -p elo-cli \
+            -p elo-core-infra \
+            -p elo-core-net \
+            -p elo-core-runtime \
+            -p elo-mobile \
+            -p elo-agent-hub \
+            -p elo-voice-control
 
   linux-musl-checks:
     needs: changes
@@ -439,13 +457,6 @@ jobs:
           node-version: "24"
           cache: npm
 
-      - name: Cache Electron downloads
-        if: needs.changes.outputs.js == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.os == 'macOS' && '~/Library/Caches/electron' || '~/.cache/electron' }}
-          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
-
       - name: Cache TypeScript and Vite
         if: needs.changes.outputs.js == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -456,26 +467,75 @@ jobs:
 
       - name: Install dependencies
         if: needs.changes.outputs.js == 'true'
-        run: npm ci --prefer-offline --no-audit --no-fund
+        run: |
+          npm ci --prefer-offline --no-audit --no-fund --ignore-scripts
+          node ./scripts/patch-xterm-daemon.cjs
 
-      - name: Check Uplink packaging and manifest integrity
+      - name: Typecheck, build, and test Uplink in parallel (Ubuntu)
         if: needs.changes.outputs.js == 'true' && matrix.os == 'ubuntu-24.04'
-        run: node --test scripts/uplink/build-uplink.test.mjs
+        run: |
+          run_parallel() {
+            local pids=() names=() logs=() failed=0
+            while (($# >= 2)); do
+              local name="$1" cmd="$2"
+              shift 2
+              local log="$RUNNER_TEMP/ci-${name}.log"
+              names+=("$name")
+              logs+=("$log")
+              bash -c "$cmd" >"$log" 2>&1 &
+              pids+=($!)
+            done
+            for i in "${!pids[@]}"; do
+              if wait "${pids[$i]}"; then
+                echo "::group::✓ ${names[$i]}"
+                cat "${logs[$i]}"
+                echo "::endgroup::"
+              else
+                echo "::error::Parallel check failed: ${names[$i]}"
+                cat "${logs[$i]}"
+                failed=1
+              fi
+            done
+            return "$failed"
+          }
+          run_parallel \
+            "typecheck" "npm run typecheck" \
+            "build-app" "npm run build:app" \
+            "uplink-tests" "node --test scripts/uplink/build-uplink.test.mjs scripts/ci/run-rust-tests-parallel.test.mjs"
 
-      - name: Typecheck
-        if: needs.changes.outputs.js == 'true'
-        run: npm run typecheck
-
-      - name: Build the app
-        if: needs.changes.outputs.js == 'true'
-        run: npm run build:app
-
-      - name: Run macOS model, isolation, and E2E script suites
+      - name: Typecheck and run macOS suites in parallel
         if: needs.changes.outputs.js == 'true' && matrix.os == 'macos-15'
         run: |
-          npm run test:models
-          npm run test:e2e-scripts
-          npx --no-install vitest run --configLoader runner src/main/moshi-home.test.ts
+          # Ubuntu verifies the platform-independent Vite bundle; macOS runs typecheck and native macOS suites in parallel.
+          run_parallel() {
+            local pids=() names=() logs=() failed=0
+            while (($# >= 2)); do
+              local name="$1" cmd="$2"
+              shift 2
+              local log="$RUNNER_TEMP/ci-${name}.log"
+              names+=("$name")
+              logs+=("$log")
+              bash -c "$cmd" >"$log" 2>&1 &
+              pids+=($!)
+            done
+            for i in "${!pids[@]}"; do
+              if wait "${pids[$i]}"; then
+                echo "::group::✓ ${names[$i]}"
+                cat "${logs[$i]}"
+                echo "::endgroup::"
+              else
+                echo "::error::Parallel check failed: ${names[$i]}"
+                cat "${logs[$i]}"
+                failed=1
+              fi
+            done
+            return "$failed"
+          }
+          run_parallel \
+            "typecheck" "npm run typecheck" \
+            "test-models" "npm run test:models" \
+            "test-e2e-scripts" "npm run test:e2e-scripts" \
+            "test-moshi-home" "npx --no-install vitest run --configLoader runner src/main/moshi-home.test.ts"
 
   test:
     needs: changes
@@ -515,13 +575,6 @@ jobs:
             sudo apt-get update
             sudo apt-get install --no-install-recommends -y tmux xvfb xauth
           fi
-
-      - name: Cache Electron downloads
-        if: needs.changes.outputs.js == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.os == 'macOS' && '~/Library/Caches/electron' || '~/.cache/electron' }}
-          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
         if: needs.changes.outputs.js == 'true'
@@ -565,29 +618,39 @@ jobs:
             sudo apt-get install --no-install-recommends -y tmux
           fi
 
-      - name: Cache Electron downloads
-        if: needs.changes.outputs.js == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.os == 'macOS' && '~/Library/Caches/electron' || '~/.cache/electron' }}
-          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
-
       - name: Install dependencies
         if: needs.changes.outputs.js == 'true'
         run: npm ci --prefer-offline --no-audit --no-fund
 
-      - name: Test flywheel and E2E scripts
+      - name: Run flywheel, model, pipeline, and L1 suites in parallel
         if: needs.changes.outputs.js == 'true'
-        run: npm run test:e2e-scripts
-
-      - name: Run fault-chain model suites
-        if: needs.changes.outputs.js == 'true'
-        run: npm run test:models
-
-      - name: Run L4 flywheel pipeline tests
-        if: needs.changes.outputs.js == 'true'
-        run: npm run test:nightly:pipeline
-
-      - name: Run L1 specs and autotest infrastructure tests
-        if: needs.changes.outputs.js == 'true'
-        run: npm run test:nightly:code
+        run: |
+          run_parallel() {
+            local pids=() names=() logs=() failed=0
+            while (($# >= 2)); do
+              local name="$1" cmd="$2"
+              shift 2
+              local log="$RUNNER_TEMP/ci-${name}.log"
+              names+=("$name")
+              logs+=("$log")
+              bash -c "$cmd" >"$log" 2>&1 &
+              pids+=($!)
+            done
+            for i in "${!pids[@]}"; do
+              if wait "${pids[$i]}"; then
+                echo "::group::✓ ${names[$i]}"
+                cat "${logs[$i]}"
+                echo "::endgroup::"
+              else
+                echo "::error::Parallel check failed: ${names[$i]}"
+                cat "${logs[$i]}"
+                failed=1
+              fi
+            done
+            return "$failed"
+          }
+          run_parallel \
+            "e2e-scripts" "npm run test:e2e-scripts" \
+            "models" "npm run test:models" \
+            "nightly-pipeline" "npm run test:nightly:pipeline" \
+            "nightly-code" "npm run test:nightly:code"
