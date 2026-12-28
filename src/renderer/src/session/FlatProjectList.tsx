@@ -5,8 +5,9 @@ import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import { SessionRuntimeContext, useSessionActivity } from "../app/session-runtime";
 import { ChevronIcon, FolderIcon, GripDotsIcon, MoreIcon } from "../shell/icons";
 import { endSessionDrag, startSessionDrag } from "../terminal/session-drag";
+import { chatBoardKey, sessionBoardKey } from "../workspace-board/board-projection";
 import {
-  endSidebarWorktreeDrag, startSidebarProjectDrag, startSidebarWorktreeDrag,
+  endSidebarWorktreeDrag, startSidebarProjectDrag, startSidebarTaskDrag, startSidebarWorktreeDrag,
 } from "../workspace-board/sidebar-drag-bridge";
 import type { SidebarFolderView } from "./folders";
 import {
@@ -224,14 +225,29 @@ function workspaceDrag(kind: "worktree" | "project", key: string) {
 
 function rowDrag(item: FlatProjectItem) {
   if (item.kind === "worktree") return workspaceDrag("worktree", item.id);
+  if (item.kind === "directory") return workspaceDrag("project", item.directoryKey);
+  if (item.kind === "chat" && item.chat) {
+    const taskKey = chatBoardKey(item.hostId, item.chat.id);
+    return {
+      draggable: true,
+      onDragStart(event: DragEvent) {
+        startSidebarTaskDrag([taskKey], event.dataTransfer);
+      },
+      onDragEnd: endSidebarWorktreeDrag,
+    };
+  }
   if (item.kind !== "session" || !item.session) return { draggable: false };
+  const taskKey = sessionBoardKey(item.hostId, item.session.id);
   return {
     draggable: true,
     onDragStart(event: DragEvent) {
-      endSidebarWorktreeDrag();
       startSessionDrag(event.dataTransfer, item.id);
+      startSidebarTaskDrag([taskKey], event.dataTransfer);
     },
-    onDragEnd: endSessionDrag,
+    onDragEnd() {
+      endSessionDrag();
+      endSidebarWorktreeDrag();
+    },
   };
 }
 

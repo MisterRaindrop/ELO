@@ -111,6 +111,7 @@ import { WorktreeContextMenu } from "./WorktreeContextMenu";
 import { WorktreeDetailsDialog, WorktreeParentPickerDialog, WorktreeProjectGroupDialog } from "./WorktreeDetailsDialog";
 import { WorktreeDeleteDialog, type WorktreeDeleteTarget } from "./WorktreeDeleteDialog";
 import { WorktreeSettingsDialog } from "./WorktreeSettingsDialog";
+import { chatBoardKey, sessionBoardKey } from "../workspace-board";
 import {
   resolveWorktreeLaunchMode,
   worktreeChannels,
@@ -1694,10 +1695,21 @@ export function SessionHub({
       }
       const hasCustomChatTitle = sessionTitleEntries[chatTitleKey]?.source === "custom";
       const running = chat.status !== "stopped" && chat.status !== "unavailable";
+      const chatKey = chatBoardKey(chat.hostId, chat.id);
+      const chatInBoard = Boolean(projects.workspaceBoardKeys?.includes(chatKey));
       return (
         <>
           {canRenameSession ? <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameSession}</button> : null}
           {canRenameSession && hasCustomChatTitle ? <button type="button" role="menuitem" onClick={run(() => { void setSessionCustomTitle(chatTitleKey, "").catch(() => undefined); })}>{t.restoreAutoTitle}</button> : null}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={run(() => commitProjects((current) => (
+              chatInBoard ? removeWorkspaceBoardKeys(current, [chatKey]) : addWorkspaceBoardKeys(current, [chatKey])
+            )))}
+          >
+            {chatInBoard ? t.removeFromBoard : t.addToBoard}
+          </button>
           {chats.onForkSideChat
             ? <button type="button" role="menuitem" onClick={run(() => chats.onForkSideChat?.(chat))}>{t.sideChat}</button> : null}
           {chats.onHandoff
@@ -1740,11 +1752,22 @@ export function SessionHub({
         && isKeptSession(session)
         && isStructuredChatAgentId(sessionAgent(session)),
       );
+      const sessionKey = sessionBoardKey(session.hostId, session.id);
+      const sessionInBoard = Boolean(projects.workspaceBoardKeys?.includes(sessionKey));
       return (
         <>
           {linkedTask && onOpenTask ? <button type="button" role="menuitem" onClick={run(() => onOpenTask(linkedTask))}>{t.openTask}: {linkedTask.title}</button> : null}
           {canRenameSession ? <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameSession}</button> : null}
           {canRenameSession && hasCustomTitle ? <button type="button" role="menuitem" onClick={run(() => { void setSessionCustomTitle(session.id, "").catch(() => undefined); })}>{t.restoreAutoTitle}</button> : null}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={run(() => commitProjects((current) => (
+              sessionInBoard ? removeWorkspaceBoardKeys(current, [sessionKey]) : addWorkspaceBoardKeys(current, [sessionKey])
+            )))}
+          >
+            {sessionInBoard ? t.removeFromBoard : t.addToBoard}
+          </button>
           {canContinueInChat ? <button type="button" role="menuitem" title={t.continueInChatHint} onClick={run(() => onContinueSessionInChat?.(session))}>{t.continueInChat}</button> : null}
           {unread ? <button type="button" role="menuitem" onClick={run(() => onAcknowledgeSession(session.id))}>{t.markRead}</button> : null}
           {onHandToBot ? <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: currentTitle, sessions: [session] }))}>{t.handToBot}</button> : null}

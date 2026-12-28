@@ -121,24 +121,33 @@ const copy = {
     retry: "重试",
     dismiss: "关闭提示",
     noMatches: "无匹配项",
-    available: (count: number) => `有 ${count} 个项目工作区可加入看板`,
-    addAll: "全部加入看板",
-    createHint: "点击列标题旁的「＋」新建任务",
-    filteredOut: "当前筛选条件下没有工作区",
-    clearFilters: "清除筛选条件",
     newWorkspaceIn: (status: string) => `在「${status}」中新建工作区`,
     resizeColumn: "调整工作区看板列宽",
     defaultNewStatus: (n: number) => `状态 ${n}`,
-    batchMoveToStatus: (count: number) => `将 ${count} 个工作区移至状态`,
+    moveToStatus: "移至状态",
+    batchMoveToStatus: (count: number) => `将 ${count} 项移至状态`,
     batchPin: (count: number) => `固定 ${count} 个工作区`,
     batchUnpin: (count: number) => `取消固定 ${count} 个工作区`,
     batchSleep: (count: number) => `休眠 ${count} 个工作区`,
     batchWake: (count: number) => `唤醒 ${count} 个工作区`,
-    batchRemove: (count: number) => `从看板移出 ${count} 个工作区`,
-    batchMenu: "批量工作区操作",
+    batchArchive: (count: number) => `归档 ${count} 项（移出看板）`,
+    archiveCard: "归档（移出看板）",
+    archiveHint: "仅从看板清理，不影响左侧侧边栏和本地文件",
+    clearLane: (label: string) => `清理「${label}」列`,
+    clearLaneHint: "仅将此列任务移出看板，不影响左侧侧边栏",
+    clearBoard: "清理整个看板",
+    clearBoardHint: "清空看板内全部卡片，不影响左侧侧边栏任务",
+    addColumn: "新增状态列",
+    addAllToBoard: "全部加入看板",
+    removeColumn: "删除状态列",
+    batchMenu: "批量看板操作",
     itemMenu: "工作区操作",
+    taskMenu: "看板任务操作",
+    laneMenu: "状态列操作",
+    boardMenu: "看板操作",
     sessionMenu: "会话操作",
     chatMenu: "对话操作",
+    openTask: "打开任务",
     openSession: "打开会话",
     openChat: "打开对话",
     deleteSession: "删除会话",
@@ -157,24 +166,33 @@ const copy = {
     retry: "Retry",
     dismiss: "Dismiss message",
     noMatches: "No matches",
-    available: (count: number) => `${count} project ${count === 1 ? "workspace is" : "workspaces are"} available to add`,
-    addAll: "Add all to board",
-    createHint: "Click + next to a column title to create a task",
-    filteredOut: "No workspaces match your filters",
-    clearFilters: "Clear filters",
     newWorkspaceIn: (status: string) => `New workspace in ${status}`,
     resizeColumn: "Resize workspace board columns",
     defaultNewStatus: (n: number) => `Status ${n}`,
-    batchMoveToStatus: (count: number) => `Move ${count} workspaces to status`,
+    moveToStatus: "Move to status",
+    batchMoveToStatus: (count: number) => `Move ${count} items to status`,
     batchPin: (count: number) => `Pin ${count} workspaces`,
     batchUnpin: (count: number) => `Unpin ${count} workspaces`,
     batchSleep: (count: number) => `Sleep ${count} workspaces`,
     batchWake: (count: number) => `Wake ${count} workspaces`,
-    batchRemove: (count: number) => `Remove ${count} ${count === 1 ? "workspace" : "workspaces"} from board`,
-    batchMenu: "Workspace batch actions",
+    batchArchive: (count: number) => `Archive ${count} ${count === 1 ? "item" : "items"} from board`,
+    archiveCard: "Archive (remove from board)",
+    archiveHint: "Removes from board only; sidebar tasks and files are untouched",
+    clearLane: (label: string) => `Clear "${label}" column`,
+    clearLaneHint: "Removes all cards in this column from the board without affecting the sidebar",
+    clearBoard: "Clear entire board",
+    clearBoardHint: "Clears all cards from the board without affecting sidebar tasks",
+    addColumn: "Add column",
+    addAllToBoard: "Add all to board",
+    removeColumn: "Remove column",
+    batchMenu: "Board batch actions",
     itemMenu: "Workspace actions",
+    taskMenu: "Board task actions",
+    laneMenu: "Column actions",
+    boardMenu: "Board actions",
     sessionMenu: "Session actions",
     chatMenu: "Chat actions",
+    openTask: "Open task",
     openSession: "Open session",
     openChat: "Open chat",
     deleteSession: "Delete session",
@@ -191,6 +209,8 @@ type BoardDialogState =
 
 type BoardContextMenuState = { x: number; y: number } & (
   | { kind: "workspace"; primaryKey: string; targetKeys: readonly string[] }
+  | { kind: "lane"; status: WorkspaceStatusDefinition }
+  | { kind: "board" }
   | { kind: "session"; session: SessionRecord }
   | { kind: "chat"; chat: StructuredChatSummary }
 );
@@ -210,6 +230,7 @@ export interface WorkspaceBoardProps {
   activeChatId?: string;
   connectedSessionIds: ReadonlySet<string>;
   unreadCompletedSessionIds: ReadonlySet<string>;
+  sessionTitlesById?: ReadonlyMap<string, string>;
   worktreeInvoke?: WorktreeInvoke;
   onRefreshWorktrees?(hostId: string): void;
   onWorktreeDeleted?(target: WorktreeDeleteTarget, result?: WorktreeCleanupRemoveResult): void;
@@ -222,6 +243,7 @@ export interface WorkspaceBoardProps {
   onDeleteChat?(chat: StructuredChatSummary): void;
   onAcknowledgeSession?(sessionId: string): void;
   onNewSession(context?: NewSessionContext & { initialWorktreeStatusLabel?: string }): void;
+  onAddLocalFolder?(): void;
   onSleepWorktrees?(targets: readonly SidebarWorktreeView[]): void | Promise<void>;
   onRemoveProject?(project: {
     hostId: string;
@@ -250,6 +272,7 @@ export function WorkspaceBoard({
   activeChatId,
   connectedSessionIds,
   unreadCompletedSessionIds,
+  sessionTitlesById,
   worktreeInvoke,
   onRefreshWorktrees,
   onWorktreeDeleted,
@@ -261,6 +284,7 @@ export function WorkspaceBoard({
   onDeleteChat,
   onAcknowledgeSession,
   onNewSession,
+  onAddLocalFolder,
   onSleepWorktrees,
   onRemoveProject,
   onHandToBot,
@@ -306,6 +330,7 @@ export function WorkspaceBoard({
   }, []);
   const [query, setQuery] = useState("");
   const [dragOverStatus, setDragOverStatus] = useState<WorkspaceStatus | null>(null);
+  const [swipedCardKey, setSwipedCardKey] = useState<string | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
   const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<BoardContextMenuState | null>(null);
@@ -350,6 +375,7 @@ export function WorkspaceBoard({
     where: { notes, found },
     connectedSessionIds,
     unreadCompletedSessionIds,
+    sessionTitlesById,
     sortBy,
     filters: projects.workspaceBoardFilters,
     display: projects.workspaceBoardDisplay,
@@ -362,6 +388,7 @@ export function WorkspaceBoard({
     overviews,
     paneParents,
     projects,
+    sessionTitlesById,
     sortBy,
     unreadCompletedSessionIds,
     notes,
@@ -384,9 +411,11 @@ export function WorkspaceBoard({
       setDragOverStatus(null);
       setDropHint(undefined);
       setFailure(undefined);
+      setSwipedCardKey(null);
       removeCardDropIndicator();
       return;
     }
+    setSwipedCardKey((prev) => (prev && allBoardIds.includes(prev) ? prev : null));
     setSelectedKeys((prev) => {
       if (prev.size === 0) return prev;
       const pruned = pruneSelection(prev, selectionAnchorId, allBoardIds);
@@ -397,7 +426,9 @@ export function WorkspaceBoard({
 
   const menuKey = contextMenu && (contextMenu.kind === "workspace"
     ? `workspace:${contextMenu.primaryKey}:${contextMenu.targetKeys.join(",")}`
-    : contextMenu.kind === "session" ? `session:${contextMenu.session.id}` : `chat:${contextMenu.chat.id}`);
+    : contextMenu.kind === "lane" ? `lane:${contextMenu.status.id}`
+      : contextMenu.kind === "board" ? "board"
+        : contextMenu.kind === "session" ? `session:${contextMenu.session.id}` : `chat:${contextMenu.chat.id}`);
   useFocusScope(contextMenuRef, {
     kind: "menu", enabled: open && Boolean(contextMenu), initialFocus: "first",
     focusKey: menuKey ?? undefined, onEscape: () => setContextMenu(null),
@@ -454,15 +485,46 @@ export function WorkspaceBoard({
     [renderedIds, selectedKeys],
   );
 
+  useEffect(() => {
+    if (!swipedCardKey) return;
+    const onPointerDown = (event: Event): void => {
+      const target = event.target;
+      if (target instanceof Element) {
+        const card = target.closest<HTMLElement>("[data-workspace-board-card-id]");
+        if (card?.dataset.workspaceBoardCardId === swipedCardKey) return;
+      }
+      setSwipedCardKey(null);
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setSwipedCardKey(null);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [swipedCardKey]);
+
   const workspaceKeys = useMemo(() => {
     const sessions = new Map<string, string>();
     const chats = new Map<string, string>();
+    // Prefer single-task cards when active, falling back to owning workspace cards.
+    for (const item of projection.allTaskItems) {
+      if (item.inBoard) {
+        if (item.taskSession) sessions.set(item.taskSession.id, item.key);
+        if (item.taskChat) chats.set(item.taskChat.id, item.key);
+      }
+    }
     for (const item of projection.allItems) {
       for (const session of item.sessions) if (!sessions.has(session.id)) sessions.set(session.id, item.key);
       for (const chat of item.chats) if (!chats.has(chat.id)) chats.set(chat.id, item.key);
     }
     return { sessions, chats };
-  }, [projection.allItems]);
+  }, [projection.allItems, projection.allTaskItems]);
   const activeItemKey = activeChatId ? workspaceKeys.chats.get(activeChatId)
     : selectedSessionId ? workspaceKeys.sessions.get(selectedSessionId) : undefined;
 
@@ -584,8 +646,30 @@ export function WorkspaceBoard({
       const item = projection.itemByKey.get(key);
       return item ? workspaceBoardMembershipKeys(item) : [key];
     });
+    setSwipedCardKey((current) => (current && keys.includes(current) ? null : current));
     commitProjects((current) => removeWorkspaceBoardKeys(current, membershipKeys));
   }, [commitProjects, projection.itemByKey]);
+
+  const clearLane = useCallback((statusId: WorkspaceStatus) => {
+    const laneItems = projection.itemsByStatus.get(statusId) ?? [];
+    const boardKeysToRemove = laneItems.filter((item) => item.inBoard).map((item) => item.key);
+    if (!boardKeysToRemove.length) return;
+    removeFromBoard(boardKeysToRemove);
+  }, [projection.itemsByStatus, removeFromBoard]);
+
+  const clearBoard = useCallback(() => {
+    setSwipedCardKey(null);
+    commitProjects((current) => {
+      let next = current.workspaceBoardKeys?.length
+        ? removeWorkspaceBoardKeys(current, current.workspaceBoardKeys)
+        : current;
+      if (next.workspaceBoardFilters?.showAllWorkspaces) {
+        const { showAllWorkspaces: _old, ...restFilters } = next.workspaceBoardFilters;
+        next = setWorkspaceBoardFilters(next, restFilters);
+      }
+      return next;
+    });
+  }, [commitProjects]);
 
   const handleRemoveCard = useCallback((item: WorkspaceBoardItem) => {
     removeFromBoard([item.key]);
@@ -764,6 +848,14 @@ export function WorkspaceBoard({
       return;
     }
 
+    if (item.itemKind === "session" && item.taskSession) {
+      onOpenSession(item.taskSession);
+      return;
+    }
+    if (item.itemKind === "chat" && item.taskChat) {
+      onOpenChat(item.taskChat);
+      return;
+    }
     if (item.sleeping) {
       wakeKeysSafe([item.key]);
     }
@@ -782,6 +874,7 @@ export function WorkspaceBoard({
   }, [onNewSession, onOpenChat, onOpenSession, wakeKeysSafe]);
 
   const handleCardContextMenu = useCallback((event: React.MouseEvent<HTMLElement>, item: WorkspaceBoardItem) => {
+    setSwipedCardKey(null);
     const { renderedIds, selectedKeys } = selectionRef.current;
     let targetKeys: string[];
     if (selectedKeys.has(item.key) && selectedKeys.size > 1) {
@@ -794,6 +887,26 @@ export function WorkspaceBoard({
     const left = Math.max(8, Math.min(event.clientX, window.innerWidth - 230));
     const top = Math.max(8, Math.min(event.clientY, window.innerHeight - 360));
     setContextMenu({ kind: "workspace", x: left, y: top, primaryKey: item.key, targetKeys });
+  }, []);
+
+  const handleLaneContextMenu = useCallback((event: React.MouseEvent<HTMLElement>, status: WorkspaceStatusDefinition) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setSwipedCardKey(null);
+    const left = Math.max(8, Math.min(event.clientX, window.innerWidth - 230));
+    const top = Math.max(8, Math.min(event.clientY, window.innerHeight - 240));
+    setContextMenu({ kind: "lane", x: left, y: top, status });
+  }, []);
+
+  const handleBoardContextMenu = useCallback((event: React.MouseEvent<HTMLElement>) => {
+    if (event.target instanceof Element && event.target.closest("[data-workspace-board-card-id], [data-workspace-status-drop-target]")) {
+      return;
+    }
+    event.preventDefault();
+    setSwipedCardKey(null);
+    const left = Math.max(8, Math.min(event.clientX, window.innerWidth - 230));
+    const top = Math.max(8, Math.min(event.clientY, window.innerHeight - 200));
+    setContextMenu({ kind: "board", x: left, y: top });
   }, []);
 
   const handleSessionContextMenu = useCallback((event: React.MouseEvent<HTMLElement>, session: SessionRecord) => {
@@ -902,6 +1015,86 @@ export function WorkspaceBoard({
       setContextMenu(null);
       action();
     };
+    const totalBoardMembers = projection.filteredItems.filter((item) => item.inBoard).length
+      || (projects.workspaceBoardKeys?.length ?? 0)
+      || (projects.workspaceBoardFilters?.showAllWorkspaces ? projection.filteredItems.length : 0);
+
+    if (contextMenu.kind === "lane") {
+      const laneItems = projection.itemsByStatus.get(contextMenu.status.id) ?? [];
+      const laneBoardCount = laneItems.filter((item) => item.inBoard).length;
+      return (
+        <>
+          <button type="button" role="menuitem" onClick={run(() => handleCreateWorktreeForStatus(contextMenu.status))}>
+            <span className="sidebar-menu__label">{t.newWorkspaceIn(contextMenu.status.label)}</span>
+          </button>
+          <hr />
+          <button
+            type="button"
+            role="menuitem"
+            className="sidebar-menu__danger"
+            disabled={laneBoardCount === 0}
+            title={t.clearLaneHint}
+            onClick={run(() => clearLane(contextMenu.status.id))}
+          >
+            <span className="sidebar-menu__label">{t.clearLane(contextMenu.status.label)}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="sidebar-menu__danger"
+            disabled={totalBoardMembers === 0}
+            title={t.clearBoardHint}
+            onClick={run(clearBoard)}
+          >
+            <span className="sidebar-menu__label">{t.clearBoard}</span>
+          </button>
+          <hr />
+          <button
+            type="button"
+            role="menuitem"
+            disabled={projection.statuses.length <= 1}
+            onClick={run(() => handleRemoveStatus(contextMenu.status.id))}
+          >
+            <span className="sidebar-menu__label">{t.removeColumn}</span>
+          </button>
+        </>
+      );
+    }
+
+    if (contextMenu.kind === "board") {
+      return (
+        <>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={projection.statuses.length >= MAX_WORKSPACE_STATUSES}
+            onClick={run(handleAddStatus)}
+          >
+            <span className="sidebar-menu__label">{t.addColumn}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={projection.addAllKeys.length === 0}
+            onClick={run(() => commitProjects((current) => addWorkspaceBoardKeys(current, projection.addAllKeys)))}
+          >
+            <span className="sidebar-menu__label">{t.addAllToBoard}</span>
+          </button>
+          <hr />
+          <button
+            type="button"
+            role="menuitem"
+            className="sidebar-menu__danger"
+            disabled={totalBoardMembers === 0}
+            title={t.clearBoardHint}
+            onClick={run(clearBoard)}
+          >
+            <span className="sidebar-menu__label">{t.clearBoard}</span>
+          </button>
+        </>
+      );
+    }
+
     if (contextMenu.kind !== "workspace") {
       const isSession = contextMenu.kind === "session";
       const onOpen = isSession
@@ -931,10 +1124,11 @@ export function WorkspaceBoard({
 
     // Multi-selection batch context menu
     if (targets.length > 1) {
-      const allPinned = targets.every((item) => item.pinned);
-      const anySleeping = targets.some((item) => item.sleeping);
+      const workspaceTargets = targets.filter((item) => item.itemKind === "workspace");
+      const allPinned = workspaceTargets.length > 0 && workspaceTargets.every((item) => item.pinned);
+      const anySleeping = workspaceTargets.some((item) => item.sleeping);
       const boardKeys = targets.filter((item) => item.inBoard).map((item) => item.key);
-      const allWorktreeTargets = targets.map(itemToWorktreeView);
+      const allWorktreeTargets = workspaceTargets.map(itemToWorktreeView);
       return (
         <>
           <div className="sidebar-menu__heading">{t.batchMoveToStatus(targets.length)}</div>
@@ -957,39 +1151,115 @@ export function WorkspaceBoard({
               </button>
             );
           })}
-          <hr />
-          <button
-            type="button"
-            role="menuitem"
-            onClick={run(() => commitProjects((current) => setWorktreesPinned(
-              current,
-              targets.map((item) => ({ hostId: item.hostId, path: item.path })),
-              !allPinned,
-            )))}
-          >
-            <PinIcon />
-            <span className="sidebar-menu__label">
-              {allPinned ? t.batchUnpin(targets.length) : t.batchPin(targets.length)}
-            </span>
-          </button>
+          {workspaceTargets.length > 0 ? (
+            <>
+              <hr />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={run(() => commitProjects((current) => setWorktreesPinned(
+                  current,
+                  workspaceTargets.map((item) => ({ hostId: item.hostId, path: item.path })),
+                  !allPinned,
+                )))}
+              >
+                <PinIcon />
+                <span className="sidebar-menu__label">
+                  {allPinned ? t.batchUnpin(workspaceTargets.length) : t.batchPin(workspaceTargets.length)}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={run(() => {
+                  if (anySleeping) {
+                    wakeKeysSafe(workspaceTargets.map((item) => item.key));
+                  } else {
+                    sleepTargetsSafe(allWorktreeTargets);
+                  }
+                })}
+              >
+                <span className="sidebar-menu__label">
+                  {anySleeping ? t.batchWake(workspaceTargets.length) : t.batchSleep(workspaceTargets.length)}
+                </span>
+              </button>
+            </>
+          ) : null}
+          {boardKeys.length > 0 ? (
+            <>
+              <hr />
+              <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.archiveHint} onClick={run(() => removeFromBoard(boardKeys))}>
+                <span className="sidebar-menu__label">{t.batchArchive(boardKeys.length)}</span>
+              </button>
+            </>
+          ) : null}
+        </>
+      );
+    }
+
+    // Single task card (session or structured chat): strictly board-only, non-destructive to sidebar!
+    if (primary.itemKind === "session" || primary.itemKind === "chat") {
+      const currentStatusDef = projection.statuses.find((s) => s.id === primary.workspaceStatus);
+      const laneItems = projection.itemsByStatus.get(primary.workspaceStatus) ?? [];
+      const laneBoardCount = laneItems.filter((item) => item.inBoard).length;
+      return (
+        <>
           <button
             type="button"
             role="menuitem"
             onClick={run(() => {
-              if (anySleeping) {
-                wakeKeysSafe(targets.map((item) => item.key));
-              } else {
-                sleepTargetsSafe(allWorktreeTargets);
-              }
+              if (primary.itemKind === "session" && primary.taskSession) onOpenSession(primary.taskSession);
+              else if (primary.itemKind === "chat" && primary.taskChat) onOpenChat(primary.taskChat);
             })}
           >
-            <span className="sidebar-menu__label">
-              {anySleeping ? t.batchWake(targets.length) : t.batchSleep(targets.length)}
-            </span>
+            <span className="sidebar-menu__label">{t.openTask}</span>
           </button>
-          {boardKeys.length > 0 ? (
-            <button type="button" role="menuitem" onClick={run(() => removeFromBoard(boardKeys))}>
-              <span className="sidebar-menu__label">{t.batchRemove(boardKeys.length)}</span>
+          <hr />
+          <div className="sidebar-menu__heading">{t.moveToStatus}</div>
+          {projection.statuses.map((status) => {
+            const visual = getWorkspaceStatusVisual(status);
+            const active = status.id === primary.workspaceStatus;
+            return (
+              <button
+                key={status.id}
+                type="button"
+                role="menuitem"
+                aria-current={active || undefined}
+                onClick={run(() => {
+                  commitProjects((current) => applyWorkspaceBoardMetaUpdates(current, {
+                    statusByKey: new Map([[primary.key, status.id]]),
+                  }));
+                })}
+              >
+                <span style={{ color: visual.color.accent, display: "inline-flex" }}>
+                  <WorkspaceStatusIcon iconId={visual.iconId} size={13} />
+                </span>
+                <span className="sidebar-menu__label">{status.label}</span>
+              </button>
+            );
+          })}
+          <hr />
+          {primary.inBoard ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="sidebar-menu__danger"
+              title={t.archiveHint}
+              onClick={run(() => removeFromBoard([primary.key]))}
+            >
+              <span className="sidebar-menu__label">{t.archiveCard}</span>
+            </button>
+          ) : null}
+          {currentStatusDef ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="sidebar-menu__danger"
+              disabled={laneBoardCount === 0}
+              title={t.clearLaneHint}
+              onClick={run(() => clearLane(currentStatusDef.id))}
+            >
+              <span className="sidebar-menu__label">{t.clearLane(currentStatusDef.label)}</span>
             </button>
           ) : null}
         </>
@@ -1135,6 +1405,7 @@ export function WorkspaceBoard({
       language={language}
       isActive={item.key === activeItemKey}
       isSelected={selectedKeys.has(item.key)}
+      isSwipeRevealed={swipedCardKey === item.key}
       isBoardOpen={open}
       directoryPathDepth={display?.directoryPathDepth}
       showHost={display?.showHost}
@@ -1144,22 +1415,23 @@ export function WorkspaceBoard({
       onCardClick={handleCardClick}
       onCardContextMenu={handleCardContextMenu}
       onRemoveFromBoard={handleRemoveCard}
+      onSwipeRevealChange={setSwipedCardKey}
       onSessionContextMenu={handleSessionContextMenu}
       onChatContextMenu={handleChatContextMenu}
       onOpenSession={onOpenSession}
       onOpenChat={onOpenChat}
     />
-  ), [language, activeItemKey, selectedKeys, open, display, unreadCompletedSessionIds, hostSessionsById,
+  ), [language, activeItemKey, selectedKeys, swipedCardKey, open, display, unreadCompletedSessionIds, hostSessionsById,
     handleCardClick, handleCardContextMenu, handleRemoveCard, handleSessionContextMenu, handleChatContextMenu,
     onOpenSession, onOpenChat]);
 
   const contextMenuLabel = contextMenu?.kind === "workspace"
-    ? contextMenu.targetKeys.length > 1 ? t.batchMenu : t.itemMenu
-    : contextMenu?.kind === "session" ? t.sessionMenu : t.chatMenu;
-
-  const candidates = projection.emptyBoardCandidateKeys;
-  const showEmptyGuide = projection.totalCount === 0 && !query.trim();
-  const filteredOut = projection.allItems.length > 0 && candidates.length === 0;
+    ? contextMenu.targetKeys.length > 1
+      ? t.batchMenu
+      : (projection.itemByKey.get(contextMenu.primaryKey)?.itemKind !== "workspace" ? t.taskMenu : t.itemMenu)
+    : contextMenu?.kind === "lane" ? t.laneMenu
+      : contextMenu?.kind === "board" ? t.boardMenu
+        : contextMenu?.kind === "session" ? t.sessionMenu : t.chatMenu;
 
   return (
     <div
@@ -1193,6 +1465,8 @@ export function WorkspaceBoard({
         display={projects.workspaceBoardDisplay}
         availableRepos={projection.availableRepos}
         statuses={projection.statuses}
+        addableItems={projection.addableItems}
+        addAllCount={projection.addAllKeys.length}
         onQueryChange={setQuery}
         onClearQuery={() => setQuery("")}
         onSortByChange={(nextSort) => commitProjects((current) => setWorkspaceBoardSortBy(current, nextSort))}
@@ -1204,32 +1478,20 @@ export function WorkspaceBoard({
         onMoveStatus={handleMoveStatus}
         onRemoveStatus={handleRemoveStatus}
         onAddStatus={handleAddStatus}
+        onAddAllToBoard={() => {
+          if (projection.addAllKeys.length > 0) {
+            commitProjects((current) => addWorkspaceBoardKeys(current, projection.addAllKeys));
+          }
+        }}
+        onAddItemToBoard={(key) => commitProjects((current) => addWorkspaceBoardKeys(current, [key]))}
+        onNewTask={() => {
+          const defaultStatus = projection.statuses[0];
+          if (defaultStatus) handleCreateWorktreeForStatus(defaultStatus);
+          else onNewSession();
+        }}
+        onAddProject={onAddLocalFolder}
         onClose={onClose}
       />
-
-      {showEmptyGuide ? (
-        <div className="wb-empty-guide">
-          {candidates.length > 0 ? (
-            <>
-              <strong>{t.available(candidates.length)}</strong>
-              <button type="button" onClick={() => commitProjects((current) => addWorkspaceBoardKeys(current, candidates))}>
-                <PlusIcon size={13} />
-                {t.addAll}
-              </button>
-            </>
-          ) : filteredOut ? (
-            <>
-              <strong>{t.filteredOut}</strong>
-              <button type="button" onClick={() => commitProjects((current) => setWorkspaceBoardFilters(
-                current, current.workspaceBoardFilters?.showAllWorkspaces ? { showAllWorkspaces: true } : undefined,
-              ))}>
-                {t.clearFilters}
-              </button>
-            </>
-          ) : null}
-          {!filteredOut ? <span>{t.createHint}</span> : null}
-        </div>
-      ) : null}
 
       {failure ? (
         <div role="alert" className="wb-action-error">
@@ -1245,6 +1507,7 @@ export function WorkspaceBoard({
         data-workspace-board-selection-surface=""
         onPointerDownCapture={onCardPointerDownCapture}
         onPointerDown={handleAreaSelectionPointerDown}
+        onContextMenu={handleBoardContextMenu}
         onDragOver={(event) => {
           if (event.defaultPrevented || !hasSidebarWorkspaceDrag(event.dataTransfer)) return;
           const status = getSidebarStatusDropTarget(event.currentTarget, event.clientX);
@@ -1282,6 +1545,7 @@ export function WorkspaceBoard({
                   data-workspace-status-drop-target=""
                   data-workspace-status={status.id}
                   aria-label={status.label}
+                  onContextMenu={(event) => handleLaneContextMenu(event, status)}
                   onDragOver={(event) => handleLaneNativeDragOver(event, status.id)}
                   onDragLeave={handleLaneNativeDragLeave}
                   onDrop={(event) => handleLaneNativeDrop(event, status.id)}
