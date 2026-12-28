@@ -9,6 +9,7 @@ import { worktreeCleanupChannels, type WorktreeCleanupCandidate } from "../../..
 import { DEFAULT_WORKSPACE_STATUSES, MAX_WORKSPACE_STATUSES, worktreeChannels, type WorktreeEntry, type WorktreeOverview } from "../../../shared/worktrees";
 import { projectKey } from "../session/projects";
 import { worktreeKey } from "../session/worktree-groups";
+import { chatBoardKey, sessionBoardKey } from "./board-projection";
 import { endSidebarWorktreeDrag, startSidebarWorktreeDrag, WORKTREE_DRAG_MIME } from "./sidebar-drag-bridge";
 import { WorkspaceBoard } from "./WorkspaceBoard";
 import { BoardDropGeometry, getCardDropTarget, resolveCardDropIndexFromRects, resolveCardDropIndicatorY } from "./use-board-pointer-drag";
@@ -577,48 +578,53 @@ describe("WorkspaceBoard opt-in and card details", () => {
     expect(onToggle).toHaveBeenCalledOnce();
   });
 
-  it("offers existing workspaces once and adds their canonical keys without changing status or filters", () => {
+  it("removes the empty-board banner and exposes Add all + existing tasks inside the header + menu", () => {
+    const c1 = sessionBoardKey("local", "claude-1");
+    const c2 = sessionBoardKey("local", "claude-2");
     const initial: SidebarProjectsState = {
       directories: [], expanded: [], workspaceBoardKeys: [],
-      worktreeStatuses: { [keyB]: "in-review" },
+      worktreeStatuses: { [c2]: "in-review" },
       workspaceBoardFilters: { hideMainCheckout: true },
     };
     const view = renderControlledBoard(initial, { language: "zh-CN" });
-    expect(screen.getByText("有 2 个项目工作区可加入看板")).toBeVisible();
-    expect(view.projects()).toBe(initial);
-    fireEvent.change(screen.getByTestId("board-search-input"), { target: { value: "salmon" } });
-    expect(screen.queryByRole("button", { name: "全部加入看板" })).toBeNull();
-    fireEvent.click(screen.getByTestId("board-search-clear"));
-    fireEvent.click(screen.getByRole("button", { name: "全部加入看板" }));
-    expect(view.projects()).toEqual({ ...initial, workspaceBoardKeys: expect.arrayContaining([keyA, keyB]) });
-    expect(view.projects().workspaceBoardKeys).toHaveLength(2);
-    expect(screen.getByRole("region", { name: "In review" })).toContainElement(view.card(keyB));
+    // Top green banner and standalone 新增状态列 button should NOT exist.
     expect(screen.queryByText(/个项目工作区可加入看板/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "新增状态列" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "全部加入看板" })).toBeNull();
+    expect(view.projects()).toBe(initial);
+
+    // Open the unified '+' dropdown menu on the right.
+    fireEvent.click(screen.getByTestId("board-add-menu-btn"));
+    const addDialog = screen.getByRole("dialog", { name: "添加" });
+    expect(within(addDialog).getByRole("button", { name: "新增状态列" })).toBeVisible();
+    fireEvent.click(within(addDialog).getByRole("button", { name: /全部加入看板/ }));
+    expect(view.projects().workspaceBoardKeys).toEqual(expect.arrayContaining([c1, c2]));
+    expect(screen.getByRole("region", { name: "In review" })).toContainElement(view.card(c2));
     expect(view.onNewSession).not.toHaveBeenCalled();
   });
 
-  it("gives creation guidance for a truly empty library without offering to add workspaces", () => {
+  it("disables Add all in the + menu for a truly empty library without rendering an empty banner", () => {
     renderControlledBoard({ directories: [], expanded: [] }, { hosts: [], overviews: {} });
-    expect(screen.getByText(/Click \+ next to a column title/)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Add all to board" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+    expect(screen.queryByText(/Click \+ next to a column title/)).toBeNull();
+    fireEvent.click(screen.getByTestId("board-add-menu-btn"));
+    expect(screen.getByRole("button", { name: "Add all to board" })).toBeDisabled();
   });
 
-  it("clears restrictive filters without changing membership or the Show all scope", () => {
+  it("clears restrictive filters via the filter popover without changing membership or Show all scope", () => {
     const view = renderControlledBoard({
       ...populatedBoardProjects, workspaceBoardKeys: [keyB],
       workspaceBoardFilters: { hostIds: ["unavailable"], showAllWorkspaces: true },
     });
     expect(screen.queryByRole("button", { name: "Add all to board" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    expect(view.projects().workspaceBoardFilters).toEqual({ showAllWorkspaces: true });
+    fireEvent.click(screen.getByRole("button", { name: "Filter workspaces" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(view.projects().workspaceBoardFilters).toBeUndefined();
     expect(view.projects().workspaceBoardKeys).toEqual([keyB]);
-    expect(view.card(keyA)).toBeVisible();
+    expect(view.card(keyB)).toBeVisible();
   });
 
-  it("keeps Show all workspaces separate from adding workspaces to the board", () => {
+  it("keeps Show all workspaces separate from adding tasks to the board", () => {
     const view = renderControlledBoard({ directories: [], expanded: [], workspaceBoardKeys: [] });
-    expect(screen.getByRole("button", { name: "Add all to board" })).toBeVisible();
     expect(view.container.querySelector("[data-workspace-pin-drop-target]")).toBeNull();
     expect(screen.queryByRole("button", { name: "aaa" })).not.toBeInTheDocument();
 
@@ -626,7 +632,6 @@ describe("WorkspaceBoard opt-in and card details", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Show all workspaces" }));
 
     expect(view.projects().workspaceBoardFilters).toEqual({ showAllWorkspaces: true });
-    expect(screen.queryByRole("button", { name: "Add all to board" })).toBeNull();
     expect(screen.getByRole("button", { name: "aaa" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Remove from board" })).not.toBeInTheDocument();
 
@@ -915,6 +920,7 @@ describe("WorkspaceBoard interaction paths", () => {
     dispatchPointer(document, "pointerup", { pointerId: 1, clientX: 315, clientY: 20 });
     expect(view.projects().workspaceBoardColumnWidth).toBe(303);
     expect(disconnect).toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("board-add-menu-btn"));
     fireEvent.click(screen.getByRole("button", { name: "Add column" }));
     expect(screen.getByRole("region", { name: "Status 5" })).toBeVisible();
     expect(resize).toHaveAttribute("aria-valuenow", "303");
@@ -939,18 +945,20 @@ describe("WorkspaceBoard interaction paths", () => {
     expect(view.onClose).not.toHaveBeenCalled();
   });
 
-  it("keeps the toolbar add action reachable and respects the status limit", () => {
+  it("keeps the add-column action inside the + menu and respects the status limit", () => {
     const workspaceStatuses = Array.from({ length: MAX_WORKSPACE_STATUSES - 1 }, (_, i) => ({
       ...DEFAULT_WORKSPACE_STATUSES[0]!, id: `s-${i}`, label: `Lane ${i}`,
     }));
     const view = renderControlledBoard({ ...populatedBoardProjects, workspaceStatuses }, { language: "zh-CN" });
     const scroller = view.container.querySelector<HTMLElement>(".wb-lanes-scroller")!;
     Object.defineProperty(scroller, "scrollWidth", { value: 5556 });
-    const add = screen.getByRole("button", { name: "新增状态列" });
-    fireEvent.click(add);
+    expect(screen.queryByRole("button", { name: "新增状态列" })).toBeNull();
+    fireEvent.click(screen.getByTestId("board-add-menu-btn"));
+    fireEvent.click(screen.getByRole("button", { name: "新增状态列" }));
     expect(view.projects().workspaceStatuses).toHaveLength(MAX_WORKSPACE_STATUSES);
     expect(scroller.scrollLeft).toBe(scroller.scrollWidth);
-    expect(add).toBeDisabled();
+    fireEvent.click(screen.getByTestId("board-add-menu-btn"));
+    expect(screen.getByRole("button", { name: "新增状态列" })).toBeDisabled();
   });
 
   it("persists filtering, sort, status appearance, column order, and keyboard and pointer resizing", () => {
@@ -1029,7 +1037,7 @@ describe("WorkspaceBoard interaction paths", () => {
 
     const batch = (name: string) => {
       fireEvent.contextMenu(view.card(keyA), { clientX: 90, clientY: 110 });
-      const menu = screen.getByRole("menu", { name: "Workspace batch actions" });
+      const menu = screen.getByRole("menu", { name: "Board batch actions" });
       const item = within(menu).getByRole("menuitem", { name });
       fireEvent.click(item);
     };
@@ -1048,7 +1056,7 @@ describe("WorkspaceBoard interaction paths", () => {
     expect(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Todo" })).toHaveFocus();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("menu")).toBeNull();
-    batch("Remove 2 workspaces from board");
+    batch("Archive 2 items from board");
     expect(view.projects().workspaceBoardKeys).toEqual([keyMain]);
     expect(view.projects().worktreeStatuses).toEqual({ [keyA]: "completed", [keyB]: "completed" });
   });
@@ -1492,5 +1500,113 @@ describe("WorkspaceBoard drag feedback", () => {
     fireEvent.click(within(card).getByRole("button", { name: "Remove from board" }));
     expect(card).not.toBeInTheDocument();
     expect(view.projects().workspaceBoardKeys ?? []).toEqual([]);
+  });
+
+  it("supports dragging a single session or chat from the sidebar onto a lane and opening it directly", () => {
+    const chat: StructuredChatSummary = {
+      id: "chat-solo",
+      hostId: "local",
+      agent: "claude",
+      title: "Fix login redirect",
+      cwd: WT_A,
+      status: "waiting",
+      createdAt: "2026-11-26T10:00:00.000Z",
+      updatedAt: "2026-11-26T10:05:00.000Z",
+    };
+    const sKey = sessionBoardKey("local", "claude-1");
+    const cKey = chatBoardKey("local", "chat-solo");
+    const view = renderControlledBoard(
+      { directories: [{ hostId: "local", path: REPO }], expanded: [], workspaceBoardKeys: [] },
+      { chats: [chat] },
+    );
+
+    const todoLane = screen.getByRole("region", { name: "Todo" });
+    const reviewLane = screen.getByRole("region", { name: "In review" });
+
+    startSidebarWorktreeDrag({ keys: [sKey] });
+    fireEvent.dragOver(todoLane, { dataTransfer: { types: [WORKTREE_DRAG_MIME], dropEffect: "move" } });
+    fireEvent.drop(todoLane, { dataTransfer: { types: [WORKTREE_DRAG_MIME], getData: () => JSON.stringify([sKey]) } });
+    expect(todoLane).toContainElement(view.card(sKey));
+    expect(view.card(sKey)).toHaveAttribute("data-workspace-board-card-kind", "session");
+
+    startSidebarWorktreeDrag({ keys: [cKey] });
+    fireEvent.dragOver(reviewLane, { dataTransfer: { types: [WORKTREE_DRAG_MIME], dropEffect: "move" } });
+    fireEvent.drop(reviewLane, { dataTransfer: { types: [WORKTREE_DRAG_MIME], getData: () => JSON.stringify([cKey]) } });
+    expect(reviewLane).toContainElement(view.card(cKey));
+    expect(view.card(cKey)).toHaveAttribute("data-workspace-board-card-kind", "chat");
+
+    fireEvent.click(within(view.card(cKey)).getByRole("button", { name: "Fix login redirect" }));
+    expect(view.onOpenChat).toHaveBeenCalledWith(chat);
+  });
+
+  it("reveals a red archive button on left-to-right swipe and archives only from the board without affecting sidebar state", () => {
+    vi.useFakeTimers();
+    const sA = sessionBoardKey("local", "claude-1");
+    const sB = sessionBoardKey("local", "claude-2");
+    const initial: SidebarProjectsState = {
+      directories: [{ hostId: "local", path: REPO }],
+      expanded: ["host:local"],
+      workspaceBoardKeys: [sA, sB],
+      worktreeStatuses: { [sA]: "todo", [sB]: "todo" },
+    };
+    const onDeleteSession = vi.fn();
+    const view = renderControlledBoard(initial, { language: "zh-CN", onDeleteSession });
+
+    const card = view.card(sA);
+    // Swipe left-to-right (macOS natural scroll wheel: deltaX < 0 slides content right to reveal left Archive button).
+    fireEvent.wheel(card, { deltaX: -60, deltaY: 0 });
+    act(() => { vi.advanceTimersByTime(150); });
+    expect(card).toHaveClass("wb-card--swipe-revealed");
+
+    const archiveBtn = within(card).getByTestId(`board-card-archive-${sA}`);
+    expect(archiveBtn).toHaveAccessibleName("归档");
+    fireEvent.click(archiveBtn);
+
+    expect(view.projects().workspaceBoardKeys).toEqual([sB]);
+    // Sidebar directories and expanded state are completely untouched.
+    expect(view.projects().directories).toEqual([{ hostId: "local", path: REPO }]);
+    expect(view.projects().expanded).toEqual(["host:local"]);
+    expect(onDeleteSession).not.toHaveBeenCalled();
+  });
+
+  it("supports right-click cleanup on single-task cards, status lanes, and blank board areas without affecting the sidebar", () => {
+    const sA = sessionBoardKey("local", "claude-1");
+    const sB = sessionBoardKey("local", "claude-2");
+    const initial: SidebarProjectsState = {
+      directories: [{ hostId: "local", path: REPO }],
+      expanded: ["host:local"],
+      workspaceBoardKeys: [sA, sB],
+      worktreeStatuses: { [sA]: "todo", [sB]: "in-review" },
+    };
+    const view = renderControlledBoard(initial, { language: "zh-CN" });
+
+    // Right-click a single-task card to clear its current lane.
+    fireEvent.contextMenu(view.card(sA), { clientX: 100, clientY: 100 });
+    const taskMenu = screen.getByRole("menu", { name: "看板任务操作" });
+    expect(within(taskMenu).getByRole("menuitem", { name: "归档（移出看板）" })).toBeVisible();
+    fireEvent.click(within(taskMenu).getByRole("menuitem", { name: "清理「Todo」列" }));
+    expect(view.projects().workspaceBoardKeys).toEqual([sB]);
+
+    // Right-click a lane to clear that lane.
+    const reviewLane = screen.getByRole("region", { name: "In review" });
+    fireEvent.contextMenu(reviewLane, { clientX: 300, clientY: 120 });
+    const laneMenu = screen.getByRole("menu", { name: "状态列操作" });
+    fireEvent.click(within(laneMenu).getByRole("menuitem", { name: "清理「In review」列" }));
+    expect(view.projects().workspaceBoardKeys ?? []).toEqual([]);
+
+    // Right-click blank board surface to add all, then clear entire board.
+    const boardBody = view.container.querySelector<HTMLElement>(".wb-body")!;
+    fireEvent.contextMenu(boardBody, { clientX: 10, clientY: 10 });
+    const boardMenu1 = screen.getByRole("menu", { name: "看板操作" });
+    fireEvent.click(within(boardMenu1).getByRole("menuitem", { name: "全部加入看板" }));
+    expect(view.projects().workspaceBoardKeys?.length).toBeGreaterThan(0);
+
+    fireEvent.contextMenu(boardBody, { clientX: 10, clientY: 10 });
+    const boardMenu2 = screen.getByRole("menu", { name: "看板操作" });
+    fireEvent.click(within(boardMenu2).getByRole("menuitem", { name: "清理整个看板" }));
+    expect(view.projects().workspaceBoardKeys ?? []).toEqual([]);
+    // Sidebar state untouched.
+    expect(view.projects().directories).toEqual([{ hostId: "local", path: REPO }]);
+    expect(view.projects().expanded).toEqual(["host:local"]);
   });
 });

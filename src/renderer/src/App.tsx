@@ -95,9 +95,10 @@ const LazyTaskBotWorkspace = memo(function LazyTaskBotWorkspace(
   return <LazyBotWorkspace {...props} tasks={tasks} stages={stages} />;
 });
 
-function RuntimeWorkspaceBoard(props: Omit<ComponentProps<typeof LazyWorkspaceBoard>, "unreadCompletedSessionIds" | "hosts"> & { hosts: AppSnapshot["hosts"] }) {
+function RuntimeWorkspaceBoard(props: Omit<ComponentProps<typeof LazyWorkspaceBoard>, "unreadCompletedSessionIds" | "hosts" | "sessionTitlesById"> & { hosts: AppSnapshot["hosts"] }) {
   const runtime = useRuntimeHosts(props.hosts, props.open);
-  return <LazyWorkspaceBoard {...props} hosts={runtime.hosts} unreadCompletedSessionIds={runtime.unread} />;
+  const { titlesById } = useSessionTitles(props.open);
+  return <LazyWorkspaceBoard {...props} hosts={runtime.hosts} unreadCompletedSessionIds={runtime.unread} sessionTitlesById={titlesById} />;
 }
 
 function WorkspacePageFrame({ label, sidebarToggle, closeLabel, closeTestId, onClose, children }: {
@@ -181,6 +182,7 @@ import {
   type DeletedWorktreeEntry,
 } from "./session/new-session-draft";
 import { buildSessionDisplayNameMap, nextDaemonTerminalName, nextShellDisplayName, sessionDisplayName } from "./session/labels";
+import { useSessionTitles } from "./session/use-session-titles";
 import { layoutWithout, leafIds, mergeLoadedLayouts, moveSessionToPane, neighbor, splitLeaf, tabHandover, type PaneDirection } from "./terminal/split-layout";
 import { dropAllGpuRenderers, setGpuBudgetMode } from "./terminal/gpu-preferences";
 import { rearmInlineImages, rearmLigatures } from "./terminal/terminal-addons";
@@ -4945,6 +4947,7 @@ const AppWorkspace = memo(function AppWorkspace({
                 onDeleteChat={deleteStructuredChat}
                 onAcknowledgeSession={readSession}
                 onNewSession={openNewSession}
+                onAddLocalFolder={() => void addLocalFolderToWorkspace()}
                 onSleepWorktrees={sleepWorktrees}
                 onRemoveProject={removeProjectFromSidebar}
                 onHandToBot={botsEnabled ? handSessionsToBot : undefined}
