@@ -36,7 +36,8 @@
   grid-template-rows: var(--elo-topbar-height, 46px) minmax(0, 1fr);
 }
 
-/* Title bar of every main-area page (single-layer 46px v6 bar) */
+/* Title bar of every main-area page (single-layer 46px v6 bar): part of the frame, so the edge of
+   the sheet below is the only line between them. */
 .workspace__titlebar {
   z-index: 5;
   display: flex;
@@ -45,9 +46,20 @@
   align-items: center;
   gap: 6px;
   padding: 0 14px 0 16px;
-  border-bottom: 1px solid var(--elo-border, var(--mac-separator));
-  background: var(--elo-bg, var(--mac-window));
+  background: var(--elo-shell, var(--mac-panel));
   -webkit-app-region: drag;
+}
+
+/* The sheet's edge and a chat pane both stack at 45, and an open menu hangs over them. */
+.workspace__titlebar:has(.workspace__titlebar-menu) {
+  z-index: 46;
+}
+
+/* Two places where the surface behind the bar is already the right one: native glass, painted once by
+   the workspace, and the pages that fill the main area without a sheet. */
+.hub-layout[data-sidebar-material="native"] .workspace__main > .workspace__titlebar,
+:is(.tasks-page, .plugin-workspace) > .workspace__titlebar {
+  background: transparent;
 }
 
 .workspace__titlebar--v6 {
@@ -72,14 +84,15 @@
   color: var(--elo-fg, var(--mac-text));
 }
 
+/* A ghost pill: the margin takes the padding back, so the crumbs stay evenly spaced. */
 .workspace-breadcrumb__host {
+  margin-inline: -8px;
   padding: 2px 8px;
-  border-radius: 6px;
-  background: var(--elo-elevated, var(--mac-control));
-  color: var(--elo-secondary, var(--mac-secondary));
-  font-family: var(--mac-mono);
-  font-size: 11.5px;
-  font-weight: 500;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--elo-muted, var(--mac-tertiary));
+  font-family: inherit;
   flex: 0 0 auto;
   white-space: nowrap;
 }
@@ -653,7 +666,7 @@
 }
 
 .page-filter:focus-within {
-  box-shadow: inset 0 0 0 1px var(--mac-accent-strong, var(--mac-accent)), var(--mac-focus-ring);
+  box-shadow: inset 0 0 0 1px var(--mac-separator-strong), var(--mac-focus-ring);
 }
 
 .page-filter input {

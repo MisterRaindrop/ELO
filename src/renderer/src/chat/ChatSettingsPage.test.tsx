@@ -41,12 +41,14 @@ describe("设置 › 聊天界面", () => {
     render(<ChatSettingsPage language="en" />);
 
     expect(screen.getByText("Default open mode moved to AI › Agent Client")).toBeInTheDocument();
+    expect(screen.getByText(/centered conversation and composer/)).toBeInTheDocument();
     expect(screen.getByText(/Current default: Chat UI/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Open Agent Client settings" })).toBeNull();
   });
 
   it("exposes Orca Chat UI appearance, turn activity, behavior, and chat naming controls", () => {
     render(<ChatSettingsPage language="zh-CN" />);
+    expect(screen.getByText(/对话内容和输入框/)).toBeInTheDocument();
     const contrast = screen.getByRole("slider", { name: "对比度" }) as HTMLInputElement;
     fireEvent.change(contrast, { target: { value: "120" } });
     expect(chatSettings().contrast).toBe(120);

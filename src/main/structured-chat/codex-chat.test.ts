@@ -103,6 +103,219 @@ describe("Codex OS sandbox launch", () => {
   });
 });
 
+describe("Codex V2 interactions", () => {
+  async function connected(launch: Partial<ConnectionLaunch> = {}) {
+    const { chat, sink, fake } = startCodex(launch);
+    await until(() => sink.sessions.length === 1);
+    const server = fake();
+    async function prompt(method: string, params: Record<string, unknown>) {
+      const response = server.request(method, params);
+      await until(() => sink.prompts.size === 1);
+      return { pending: sink.prompts.current!, response };
+    }
+    return { chat, server, sink, prompt };
+  }
+
+  it.each([
+    { availableDecisions: [] },
+    { availableDecisions: ["futureDecision"] },
+    { availableDecisions: [{ unknown: {} }] },
+  ])("never restores approval for an unsupported offer %#", async ({ availableDecisions }) => {
+    const { prompt } = await connected();
+    const { pending, response } = await prompt("item/commandExecution/requestApproval", {
+      command: "ls", availableDecisions,
+    });
+    expect(pending.prompt.options.map((opt) => opt.id)).toEqual(["decline"]);
+    expect(() => pending.answer(["accept"], undefined)).toThrow();
+    expect(pending.answer(["decline"], undefined)).toMatchObject({ effect: "deny" });
+    expect((await response).result).toEqual({ decision: "decline" });
+  });
+
+  it("cannot forge a one-time grant in full access or by switching back to it", async () => {
+    const { chat, prompt } = await connected({ permission: "full" });
+    const { pending, response } = await prompt("item/commandExecution/requestApproval", { command: "ls", availableDecisions: ["acceptForSession", "decline"] });
+    await chat.setPermission("full");
+    expect(() => pending.answer([], undefined, { kind: "permission", decisionId: "accept" })).toThrow();
+    pending.answer(["decline"], undefined);
+    expect((await response).result).toEqual({ decision: "decline" });
+  });
+
+  it("restricts permissions even when the connection would normally auto-approve", async () => {
+    const { prompt } = await connected({ permission: "full" });
+    const { pending, response } = await prompt("item/permissions/requestApproval", { permissions: { network: true }, availableDecisions: [] });
+    expect(pending.prompt.options.map((opt) => opt.id)).toEqual(["decline"]);
+    pending.answer(["decline"], undefined);
+    expect((await response).result).toEqual({ permissions: {}, scope: "turn" });
+  });
+
+  it("round trips the exact server rule selected by id and rejects forged choices", async () => {
+    const { prompt } = await connected();
+    const exec = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["npm", "test"] } };
+    const network = { applyNetworkPolicyAmendment: { network_policy_amendment: { host: "example.org", action: "deny" } } };
+    for (const [index, raw] of [exec, network].entries()) {
+      const { pending, response } = await prompt("item/commandExecution/requestApproval", {
+        command: "npm test", cwd: "/tmp", reason: "test", itemId: "cmd", availableDecisions: [exec, network],
+        additionalPermissions: { network: true }, networkApprovalContext: { host: "example.org" },
+      });
+      expect(pending.prompt).toMatchObject({
+        toolCallId: "cmd", interaction: {
+          kind: "permission", category: "command",
+          command: { display: "npm test", cwd: "/tmp", reason: "test", networkHost: "example.org", extraPermissions: expect.any(Array) },
+        },
+      });
+      expect(() => pending.answer(["accept"], undefined)).toThrow();
+      const decisionId = pending.prompt.options[index].id;
+      expect(pending.answer([], undefined, { kind: "permission", decisionId })).toMatchObject({
+        effect: index ? "deny" : "allow", scope: "persistent", answerLabel: expect.any(String),
+      });
+      expect((await response).result).toEqual({ decision: raw });
+    }
+  });
+
+  it("uses one-time approval when switching to full access", async () => {
+    const { chat, prompt } = await connected();
+    const { response } = await prompt("item/commandExecution/requestApproval", { command: "ls" });
+    await chat.setPermission("full");
+    expect((await response).result).toEqual({ decision: "accept" });
+  });
+
+  it("submits a complete batch by question id, preserving long labels and secret whitespace", async () => {
+    const { prompt } = await connected();
+    const label = "x".repeat(700);
+    const { pending, response } = await prompt("item/tool/requestUserInput", { itemId: "ask", questions: [
+      { id: "many", header: "Pick", question: "Which?", isMultiSelect: true, isOther: true,
+        options: Array.from({ length: 22 }, (_, i) => ({ label: i === 21 ? label : String(i) })) },
+      { id: "token", question: "Token?", isSecret: true },
+    ] });
+    expect(pending.prompt.interaction).toMatchObject({
+      kind: "question", submission: "batch", questions: [
+        { id: "many", header: "Pick", selection: "multiple", allowOther: true }, { id: "token", isSecret: true },
+      ],
+    });
+    const many = { questionId: "many", optionIds: ["option-21", "option-1"] };
+    const token = { questionId: "token", optionIds: [], otherText: "  key  " };
+    expect(() => pending.answer([], undefined, { kind: "question", answers: [many, many] })).toThrow();
+    expect(() => pending.answer([], undefined, { kind: "question", answers: [many, { ...token, otherText: "" }] })).toThrow();
+    expect(pending.answer([], undefined, { kind: "question", answers: [token, many] })).toEqual({
+      effect: "continue", isSecret: true, answerLabel: "已填写敏感回答",
+    });
+    expect((await response).result).toEqual({ answers: { many: { answers: [label, "1"] }, token: { answers: ["  key  "] } } });
+  });
+
+  it("preserves a whitespace-only legacy secret and masks the receipt", async () => {
+    const { prompt } = await connected();
+    const { pending, response } = await prompt("item/tool/requestUserInput", { questions: [{ id: "k", question: "Key?", isSecret: true }] });
+    expect(pending.answer([], "   ")).toMatchObject({ isSecret: true, answerLabel: "已填写敏感回答" });
+    expect((await response).result.answers.k.answers).toEqual(["   "]);
+  });
+
+  it.each(["cancel", "decline"] as const)("settles a question batch on %s", async (action) => {
+    const { prompt } = await connected();
+    const { pending, response } = await prompt("item/tool/requestUserInput", { questions: [{ id: "q", question: "?" }] });
+    expect(pending.answer([], undefined, { kind: "question", action, answers: [] })).toMatchObject({ effect: action === "cancel" ? "cancel" : "deny" });
+    expect((await response).result).toEqual({ answers: {} });
+  });
+
+  it("previews the latest patch in ordinary chat and forgets completed items", async () => {
+    const { server, prompt } = await connected();
+    const item = { type: "fileChange", id: "edit", changes: [{ path: "a", kind: { type: "update" }, diff: "old" }] };
+    server.notify("item/started", { item });
+    server.notify("item/fileChange/patchUpdated", {
+      itemId: item.id, changes: [{ path: "a", kind: { type: "update", move_path: "b" }, diff: "@@\n-a\n+b" }],
+    });
+    const first = await prompt("item/fileChange/requestApproval", { itemId: item.id });
+    expect(first.pending.prompt).toMatchObject({
+      toolCallId: item.id, interaction: {
+        category: "fileChange", diffs: [{ path: "a", newPath: "b", kind: "rename", unifiedDiff: "@@\n-a\n+b" }],
+      },
+    });
+    first.pending.answer(["decline"], undefined);
+    await first.response;
+    server.notify("item/completed", { item });
+    const next = await prompt("item/fileChange/requestApproval", { itemId: item.id });
+    expect(next.pending.prompt.interaction).toMatchObject({ diffs: [] });
+    next.pending.answer(["decline"], undefined);
+    await next.response;
+  });
+
+  it("groups permissions and warns before granting an abbreviated request", async () => {
+    const { prompt } = await connected();
+    const permissions = { fileSystem: { read: ["/a"], write: ["/b"] }, network: { enabled: true }, extra: "x".repeat(5000) };
+    const { pending, response } = await prompt("item/permissions/requestApproval", { permissions });
+    expect(pending.prompt.detail).toContain("截断");
+    expect(pending.prompt.interaction).toMatchObject({
+      category: "permissions", truncated: true, permissionsSummary: [
+        { scope: "读取" }, { scope: "写入" }, { scope: "网络" }, { scope: "其他" },
+      ],
+    });
+    pending.answer(["accept"], undefined);
+    expect((await response).result).toEqual({ permissions, scope: "turn" });
+  });
+
+  it("rejects URL mode even with tool metadata in full access", async () => {
+    const { server, sink } = await connected({ permission: "full" });
+    const result = await server.request("mcpServer/elicitation/request", { mode: "url", _meta: { codex_approval_kind: "mcp_tool_call" } });
+    expect(result.result.action).toBe("decline");
+    expect(sink.notices.at(-1)).toContain("URL");
+    expect(sink.prompts.size).toBe(0);
+  });
+
+  it("distinguishes persistent MCP grants from session grants", async () => {
+    const { prompt } = await connected();
+    const { pending, response } = await prompt("mcpServer/elicitation/request", {
+      _meta: { codex_approval_kind: "mcp_tool_call", persist: ["always"] },
+    });
+    expect(pending.prompt.options.map((o) => o.id)).not.toContain("acceptForSession");
+    expect(pending.answer(["always"], undefined)).toMatchObject({ effect: "allow", scope: "persistent" });
+    expect((await response).result._meta).toEqual({ persist: "always" });
+  });
+
+  it("streams steps, publishes one Markdown plan and replaces net diffs per turn", async () => {
+    const { server, sink } = await connected();
+    const plan = vi.fn();
+    const diff = vi.fn();
+    sink.plan = plan;
+    sink.turnDiff = diff;
+    const turnId = server.turnId;
+    server.notify("turn/started", { turn: { id: turnId } });
+    server.notify("turn/plan/updated", { turnId, plan: [{ step: "Read", status: "completed" }, { step: "Edit", status: "inProgress" }] });
+    server.notify("item/plan/delta", { turnId, itemId: "p", delta: "# " });
+    server.notify("item/plan/delta", { turnId, itemId: "p", delta: "Plan" });
+    await until(() => sink.timeline.get("codex:p")?.text === "# Plan");
+    server.notify("item/completed", { turnId, item: { id: "p", type: "plan" } });
+    server.notify("turn/diff/updated", { turnId, diff: "a" });
+    server.notify("turn/diff/updated", { turnId, diff: "b" });
+    server.notify("turn/completed", { turn: { id: turnId, status: "completed" } });
+    await until(() => sink.activities.at(-1) === "idle" && diff.mock.calls.length === 3);
+    expect(plan).toHaveBeenLastCalledWith([{ title: "Read", status: "completed" }, { title: "Edit", status: "in_progress" }]);
+    expect(sink.timeline.get("codex:p")?.artifacts).toMatchObject([{ kind: "markdown", userFacing: true, inlineContent: "# Plan" }]);
+    expect(diff).toHaveBeenLastCalledWith({ turnId, revision: 2, unifiedDiff: "b", updatedAt: expect.any(String) });
+    server.notify("turn/started", { turn: { id: "next" } });
+    server.notify("turn/diff/updated", { turnId, diff: "late" });
+    server.notify("turn/plan/updated", { turnId, plan: [{ step: "Late", status: "completed" }] });
+    server.notify("item/agentMessage/delta", { turnId: "next", itemId: "sentinel", delta: "ok" });
+    await until(() => sink.timeline.has("codex:sentinel"));
+    expect(diff).toHaveBeenCalledTimes(4);
+    expect(diff).toHaveBeenLastCalledWith(undefined);
+    expect(plan).toHaveBeenLastCalledWith([]);
+  });
+
+  it("uses native thread anchors and falls back for method-not-found", async () => {
+    const { chat, server } = await connected();
+    const anchor = { eventId: "e", turnId: "t" };
+    expect(await chat.forkAtTurn(anchor)).toBeUndefined();
+    expect(await chat.revertBeforeTurn(anchor)).toBe(false);
+    server.onFrame = (frame) => {
+      if (frame.method === "thread/fork") server.send({ id: frame.id, result: { thread: { id: "forked" } } });
+      if (frame.method === "thread/revert") server.send({ id: frame.id, result: { success: true } });
+    };
+    expect(await chat.forkAtTurn(anchor)).toEqual({ sessionId: "forked" });
+    expect(await chat.revertBeforeTurn(anchor)).toBe(true);
+    expect(server.received.at(-2)?.params).toEqual({ threadId: server.threadId, lastTurnId: "t" });
+    expect(server.received.at(-1)?.params).toEqual({ threadId: server.threadId, beforeTurnId: "t" });
+  });
+});
+
 describe("Codex structured chat", () => {
   it("starts app-server and a thread with the new-session page's options", async () => {
     const { sink, fake } = startCodex({ model: "gpt-5.5", effort: "high", permission: "read-only" });
@@ -113,7 +326,9 @@ describe("Codex structured chat", () => {
     expect(initialize.params.clientInfo).toMatchObject({ name: "ELO", title: "ELO" });
     await fake().next((frame) => frame.method === "initialized");
     const start = await fake().next((frame) => frame.method === "thread/start");
-    expect(start.params).toEqual({ cwd: "/srv/app", sandbox: "read-only", approvalPolicy: "on-request", model: "gpt-5.5" });
+    expect(start.params).toEqual({
+      cwd: "/srv/app", sandbox: "read-only", approvalPolicy: "on-request", approvalsReviewer: "user", model: "gpt-5.5",
+    });
     await until(() => sink.activities.at(-1) === "idle");
     expect(sink.activities).toEqual(["starting", "idle"]);
     expect(sink.sessions).toEqual([fake().threadId]);
@@ -141,7 +356,25 @@ describe("Codex structured chat", () => {
   it("maps every permission to the thread's sandbox and approval policy", () => {
     expect(codexLaunchSettings({ permission: "auto" }).thread).toEqual({ sandbox: "workspace-write", approvalPolicy: "on-request" });
     expect(codexLaunchSettings({ permission: "full" }).thread).toEqual({ sandbox: "danger-full-access", approvalPolicy: "never" });
-    expect(codexLaunchSettings({ permission: "default" })).toEqual({ args: ["app-server"], thread: {} });
+    expect(codexLaunchSettings({ permission: "default" })).toEqual({
+      args: ["app-server"],
+      thread: { sandbox: "workspace-write", approvalPolicy: "untrusted" },
+    });
+  });
+
+  it("overrides user config when switching live from auto to default permission", async () => {
+    const { chat, fake } = startCodex({ permission: "auto" });
+    await until(() => !!fake());
+    const start = await fake().next((frame) => frame.method === "thread/start");
+    expect(start.params).toMatchObject({ sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user" });
+    await chat.setPermission("default");
+    await chat.send("run curl", []);
+    const turn = await fake().next((frame) => frame.method === "turn/start");
+    expect(turn.params).toMatchObject({
+      approvalPolicy: "untrusted",
+      sandboxPolicy: { type: "workspaceWrite" },
+      approvalsReviewer: "user",
+    });
   });
 
   it("uses read-only and never on a resumed daily thread and declines unexpected approvals", async () => {
@@ -309,6 +542,39 @@ describe("Codex structured chat", () => {
     ]);
   });
 
+  it("keeps streamed output live until completion and times reasoning and standalone tools", async () => {
+    const { sink, fake } = startCodex();
+    await until(() => !!fake());
+    const turnId = "turn";
+    const items = [
+      { id: "cmd", type: "commandExecution", command: "ls" },
+      { id: "file", type: "fileChange", changes: [] },
+      { id: "view", type: "imageView", path: "a.png" },
+      { id: "search", type: "webSearch", query: "hello" },
+      { id: "thought", type: "reasoning" },
+    ];
+    for (const item of items) fake().notify("item/started", { item, turnId });
+    for (const item of items.slice(0, 2)) {
+      fake().notify(`item/${item.type}/outputDelta`, { itemId: item.id, turnId, delta: "partial" });
+    }
+    fake().notify("item/reasoning/summaryTextDelta", { itemId: "thought", turnId, delta: "idea" });
+    await until(() => sink.timeline.get("codex:thought")?.text === "idea");
+    const starts = items.map((item) => sink.timeline.get(`codex:${item.id}`)!.startedAt);
+    for (const item of items.slice(0, 4)) {
+      expect(sink.timeline.get(`codex:${item.id}`)?.toolStatus).toBe("running");
+      expect(sink.timeline.get(`codex:${item.id}`)?.endedAt).toBeUndefined();
+    }
+    for (const item of items) fake().notify("item/completed", { item: { ...item, status: "completed" }, turnId });
+    await until(() => sink.timeline.get("codex:thought")?.endedAt !== undefined);
+    items.forEach((item, index) => {
+      const event = sink.timeline.get(`codex:${item.id}`)!;
+      expect(event).toMatchObject({ startedAt: starts[index], endedAt: expect.any(Number), turnId });
+      if (item.type !== "reasoning") expect(event.toolStatus).toBe("completed");
+    });
+    expect(sink.timeline.get("codex:thought")?.text).toBe("idea");
+    expect(sink.timeline.get("codex:file:result")?.text).toBe("partial");
+  });
+
   it("pairs a command with its output, and a file change with its diff", async () => {
     const { chat, sink, fake } = startCodex();
     const receipts = vi.fn();
@@ -332,6 +598,8 @@ describe("Codex structured chat", () => {
       ["tool", "shell", "exec-1", false], ["result", "", "exec-1", true],
       ["tool", "apply_patch", "patch-1", false], ["result", "", "patch-1", false],
     ]);
+    expect(rows(sink)[0]).toMatchObject({ toolKind: "execute", toolStatus: "failed", turnId: fake().turnId, startedAt: expect.any(Number), endedAt: expect.any(Number) });
+    expect(rows(sink)[2]).toMatchObject({ toolKind: "edit", toolStatus: "completed" });
     expect(JSON.parse(rows(sink)[0].text)).toEqual({ command: "/bin/zsh -lc 'ls'", cwd: "/srv/app" });
     expect(rows(sink)[1].text).toBe("a.txt\nls: b: No such file\n");
     expect(rows(sink)[3].text).toContain("+b");
@@ -612,5 +880,37 @@ describe("Codex structured chat", () => {
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(sink.prompts.size).toBe(0);
     expect(fake().received.some((frame) => frame.id === 88)).toBe(false);
+  });
+
+  it("queries model/list after opening and emits per-model supportedEfforts in liveOptions", async () => {
+    const liveUpdates: Array<{ models?: readonly unknown[]; efforts?: readonly unknown[] }> = [];
+    const { sink, fake } = startCodex({}, (child) => {
+      const original = child.onFrame;
+      child.onFrame = (frame) => {
+        if (frame.method === "model/list") {
+          child.send({
+            id: frame.id,
+            result: {
+              data: [
+                { model: "gpt-5.4", displayName: "GPT-5.4", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }, { reasoningEffort: "xhigh" }] },
+                { model: "gpt-5.4-mini", displayName: "GPT-5.4 Mini", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }] },
+              ],
+              nextCursor: null,
+            },
+          });
+          return;
+        }
+        original?.(frame);
+      };
+    });
+    sink.liveOptions = (live) => { liveUpdates.push(live); };
+    await until(() => !!fake());
+    await until(() => liveUpdates.length >= 1);
+    expect(liveUpdates.at(-1)).toEqual({
+      models: [
+        { id: "gpt-5.4", label: "GPT-5.4", supportedEfforts: ["low", "medium", "high", "xhigh"] },
+        { id: "gpt-5.4-mini", label: "GPT-5.4 Mini", supportedEfforts: ["low", "medium", "high"] },
+      ],
+    });
   });
 });

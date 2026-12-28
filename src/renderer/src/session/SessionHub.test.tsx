@@ -334,22 +334,15 @@ describe("SessionHub navigation", () => {
     expect(button(/前进/)).toBeDisabled();
   });
 
-  it("opens automation directly through the existing settings callback", () => {
-    const onOpenSettings = vi.fn();
-    renderHub({ onOpenSettings });
-    fireEvent.click(button("自动化"));
-    expect(onOpenSettings).toHaveBeenCalledWith("automation");
-  });
-
-  it("keeps conversation history and automation separate from the global search entry", () => {
+  it("omits conversation search and automation shortcuts from the primary sidebar while keeping global search", () => {
     const onSearch = vi.fn(), onOpenSearch = vi.fn(), onOpenAutomation = vi.fn();
     renderHub({ onSearch, onOpenSearch, onOpenAutomation, searchActive: true });
-    expect(button("对话搜索")).toHaveAttribute("aria-current", "page");
-    fireEvent.click(button("对话搜索"));
-    fireEvent.click(button("自动化"));
-    expect(onSearch).not.toHaveBeenCalled();
-    expect(onOpenSearch).toHaveBeenCalledOnce();
-    expect(onOpenAutomation).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("button", { name: "对话搜索" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "自动化" })).toBeNull();
+    fireEvent.click(button(/搜索/));
+    expect(onSearch).toHaveBeenCalledOnce();
+    expect(onOpenSearch).not.toHaveBeenCalled();
+    expect(onOpenAutomation).not.toHaveBeenCalled();
   });
 
   it("routes history and collapse controls and hides collapse with the sidebar", () => {

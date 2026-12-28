@@ -4,6 +4,7 @@ import type { Language } from "../../../../shared/contracts";
 import type { AgentBackendDescription, AgentBackendId } from "../../../../shared/execution-contracts";
 import type { BotClient } from "../bot-client";
 import { botRunsOnBackends } from "../bot-runs-on";
+import { brainModel } from "../workspace/workspace-helpers";
 import { botSettingsCopy } from "./bot-settings-copy";
 import type { UpdateBot } from "./BotIdentitySettings";
 
@@ -31,7 +32,7 @@ export function BotAgentSettings({ bot, client, language, update }: { bot: BotRe
   // A saved or just-selected choice stays visible if discovery is unavailable or changes.
   if (!options.has(choice)) options.set(choice, choice.replace("|", " · "));
   const [agent, model = ""] = choice.split("|");
-  const supported = models.find((option) => option.provider === agent && option.id === model)?.supportedEfforts ?? reasoningEfforts;
+  const supported = (agent ? brainModel(models, agent, model)?.supportedEfforts : undefined) ?? reasoningEfforts;
   const efforts = [...new Set(["auto", ...supported, ...(effort ? [effort] : [])])];
   return <form className="bot-settings__form" onSubmit={(event) => {
     event.preventDefault();
@@ -42,7 +43,7 @@ export function BotAgentSettings({ bot, client, language, update }: { bot: BotRe
     <label>{t.model}<select value={choice} onChange={(event) => {
       setChoice(event.target.value);
       const [provider, id] = event.target.value.split("|");
-      const next = models.find((option) => option.provider === provider && option.id === id)?.supportedEfforts;
+      const next = provider ? brainModel(models, provider, id)?.supportedEfforts : undefined;
       if (next && effort && effort !== "auto" && !next.includes(effort as ReasoningEffort)) setEffort("");
     }}>{[...options].map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
     <label>{t.effort}<select value={effort} onChange={(event) => setEffort(event.target.value)}><option value="">{t.followChat}</option>{efforts.map((value) => <option key={value} value={value}>{value}</option>)}</select></label>

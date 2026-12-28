@@ -75,6 +75,7 @@ const COPY = {
 } as const;
 
 const ALL_EFFORTS: readonly NewSessionEffort[] = ["low", "medium", "high", "xhigh", "max"];
+const CONSERVATIVE_FALLBACK_EFFORTS: readonly NewSessionEffort[] = ["low", "medium", "high"];
 const MODEL_OPTIONS_TTL_MS = 60_000;
 const DETECT_TTL_MS = 60_000;
 const GIT_BRANCH_TTL_MS = 15_000;
@@ -156,27 +157,53 @@ function modelsForAgent(
   return list;
 }
 
-function effortsForAgent(
+function normalizeEfforts(list: readonly string[]): EffortOption[] {
+  const result: EffortOption[] = ["auto"];
+  for (const effort of list) {
+    if (effort === "auto") continue;
+    if ((ALL_EFFORTS as readonly string[]).includes(effort) && !result.includes(effort as EffortOption)) {
+      result.push(effort as EffortOption);
+    }
+  }
+  return result;
+}
+
+export function effortsForAgent(
   agent: StructuredChatAgentId,
   liveSnapshot: ChatSnapshot | undefined,
   discoveredModels: readonly BrainModelOption[],
   activeModel?: string,
 ): EffortOption[] {
-  const result: EffortOption[] = ["auto"];
-  const add = (effort: string): void => {
-    if (effort === "auto") return;
-    if ((ALL_EFFORTS as readonly string[]).includes(effort) && !result.includes(effort as EffortOption)) {
-      result.push(effort as EffortOption);
+  // 1. Live session options from the active agent are authoritative (never unioned with fallbacks).
+  if (liveSnapshot && liveSnapshot.agent === agent && liveSnapshot.liveOptions) {
+    const { models: liveModels, efforts: liveEfforts } = liveSnapshot.liveOptions;
+    if (liveModels?.length) {
+      const matchedLive = activeModel
+        ? liveModels.find((m) => m.id === activeModel)
+        : liveModels.find((m) => m.id === liveSnapshot.model);
+      if (matchedLive?.supportedEfforts !== undefined) {
+        return normalizeEfforts(matchedLive.supportedEfforts);
+      }
     }
-  };
-  if (liveSnapshot && liveSnapshot.agent === agent && liveSnapshot.liveOptions?.efforts?.length) {
-    for (const e of liveSnapshot.liveOptions.efforts) add(e);
+    if (liveEfforts !== undefined && (!activeModel || !liveSnapshot.model || activeModel === liveSnapshot.model)) {
+      return normalizeEfforts(liveEfforts);
+    }
   }
-  const matched = discoveredModels.find((m) => m.provider === agent && (m.id === activeModel || m.isDefault));
-  for (const e of matched?.supportedEfforts ?? []) add(e);
+
+  // 2. Discovered CLI/provider model catalog (exact activeModel match first; default only when unset).
+  const agentCatalog = discoveredModels.filter((m) => m.provider === agent);
+  const matchedCatalog = activeModel
+    ? agentCatalog.find((m) => m.id === activeModel)
+    : (agentCatalog.find((m) => m.isDefault) ?? agentCatalog.find((m) => !m.id));
+  if (matchedCatalog?.supportedEfforts !== undefined) {
+    return normalizeEfforts(matchedCatalog.supportedEfforts);
+  }
+
+  // 3. Static catalog fallback: only for effort-capable agents, capped conservatively so
+  // unverified xhigh/max tiers are never fabricated without live or catalog evidence.
   const spec = terminalAgent(agent);
-  for (const e of spec?.efforts ?? []) add(e);
-  return result;
+  if (!spec?.efforts?.length) return ["auto"];
+  return normalizeEfforts(spec.efforts.filter((e) => CONSERVATIVE_FALLBACK_EFFORTS.includes(e)));
 }
 
 export interface StructuredChatComposerControlsProps {
@@ -384,9 +411,11 @@ export function StructuredChatComposerControls({
     setPendingConfirm(null);
     store.setPendingTarget(undefined);
     if (!feed.setOptions) return;
+    const nextEfforts = effortsForAgent(activeAgent, snapshot, discoveredModels, modelId);
+    const shouldResetEffort = currentEffort !== "auto" && !nextEfforts.includes(currentEffort);
     setBusy(true);
     try {
-      await feed.setOptions({ model: modelId });
+      await feed.setOptions({ model: modelId, ...(shouldResetEffort ? { effort: "auto" } : {}) });
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : String(error));
     } finally {
@@ -406,10 +435,12 @@ export function StructuredChatComposerControls({
       setFeedback(verdict.reason);
       return;
     }
+    const nextEfforts = effortsForAgent(targetAgent, undefined, discoveredModels, modelId);
+    const carryEffort = currentEffort !== "auto" && nextEfforts.includes(currentEffort) ? currentEffort : undefined;
     const nextTarget: ChatTargetSelection = {
       agent: targetAgent,
       ...(modelId ? { model: modelId } : {}),
-      ...(currentEffort !== "auto" ? { effort: currentEffort } : {}),
+      ...(carryEffort ? { effort: carryEffort } : {}),
     };
     if (verdict.requiresConfirmation) {
       setPendingConfirm({ target: { ...nextTarget, confirmedRelaxation: true }, warning: verdict.warning ?? "" });
@@ -739,6 +770,7 @@ export function TerminalChatComposerControls({
     return installedSet.size > 0 ? installedSet.has(id) : (id === "claude" || id === "codex" || id === "antigravity" || id === "gemini");
   });
   const availableEfforts = effortsForAgent(activeAgent, snapshot, discoveredModels, currentModel);
+  const showEffortPicker = availableEfforts.length > 1 || currentEffort !== "auto";
   const activeModelOption = activeAgentModels.find((m) => m.id === currentModel);
   const activeAgentLabel = terminalAgent(activeAgent)?.label ?? activeAgent;
   const modelButtonText = activeModelOption?.label ?? currentModel ?? `${activeAgentLabel} · ${t.defaultModel}`;
@@ -877,42 +909,44 @@ export function TerminalChatComposerControls({
         ) : null}
       </div>
 
-      <div className="chat-control-picker chat-control-picker--effort">
-        <button
-          type="button"
-          className="chat-control-pill chat-control-pill--effort"
-          aria-label={t.effortAria}
-          aria-haspopup="menu"
-          aria-expanded={openMenu === "effort"}
-          disabled={busy || switching}
-          onClick={() => setOpenMenu((cur) => (cur === "effort" ? null : "effort"))}
-        >
-          <span className="chat-control-pill__label">{EFFORT_LABELS[language][currentEffort]}</span>
-          <svg aria-hidden="true" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-            <path d="m3 4.5 3 3 3-3" />
-          </svg>
-        </button>
-        {openMenu === "effort" ? (
-          <div className="chat-control-menu chat-control-menu--compact" role="menu" aria-label={t.effortAria}>
-            {availableEfforts.map((effort) => {
-              const active = effort === currentEffort;
-              return (
-                <button
-                  key={effort}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={active}
-                  className={`chat-control-menu__item${active ? " chat-control-menu__item--active" : ""}`}
-                  onClick={() => void runSwitch({ targetAgentType: activeAgent, ...(currentModel ? { model: currentModel } : {}), effort })}
-                >
-                  <span>{EFFORT_LABELS[language][effort]}</span>
-                  {active ? <span aria-hidden="true">✓</span> : null}
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
-      </div>
+      {showEffortPicker ? (
+        <div className="chat-control-picker chat-control-picker--effort">
+          <button
+            type="button"
+            className="chat-control-pill chat-control-pill--effort"
+            aria-label={t.effortAria}
+            aria-haspopup="menu"
+            aria-expanded={openMenu === "effort"}
+            disabled={busy || switching}
+            onClick={() => setOpenMenu((cur) => (cur === "effort" ? null : "effort"))}
+          >
+            <span className="chat-control-pill__label">{EFFORT_LABELS[language][currentEffort]}</span>
+            <svg aria-hidden="true" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+              <path d="m3 4.5 3 3 3-3" />
+            </svg>
+          </button>
+          {openMenu === "effort" ? (
+            <div className="chat-control-menu chat-control-menu--compact" role="menu" aria-label={t.effortAria}>
+              {availableEfforts.map((effort) => {
+                const active = effort === currentEffort;
+                return (
+                  <button
+                    key={effort}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={active}
+                    className={`chat-control-menu__item${active ? " chat-control-menu__item--active" : ""}`}
+                    onClick={() => void runSwitch({ targetAgentType: activeAgent, ...(currentModel ? { model: currentModel } : {}), effort })}
+                  >
+                    <span>{EFFORT_LABELS[language][effort]}</span>
+                    {active ? <span aria-hidden="true">✓</span> : null}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {feedback ? <small className="chat-control-error" role="alert">{feedback}</small> : null}
     </div>

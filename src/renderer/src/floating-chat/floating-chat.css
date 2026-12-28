@@ -5,6 +5,7 @@
  */
 
 .floating-chat {
+  font-family: var(--chat-font, Inter, "PingFang SC", sans-serif);
   position: fixed;
   container-type: size;
   z-index: 75;
@@ -113,13 +114,48 @@
 .floating-chat__messages {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 12px 14px;
+  padding: 10px 12px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   font-size: 12.5px;
   line-height: 1.55;
+}
+
+.floating-chat__messages > * {
+  flex-shrink: 0;
+}
+
+.floating-chat__messages .bot-markdown pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.floating-chat__interaction {
+  flex: 0 1 auto;
+  max-height: 46cqh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-inline: 10px;
+}
+
+.floating-chat__interaction + .floating-chat__composer-wrap .floating-chat__input {
+  max-height: 40px;
+}
+
+.floating-chat__toolbar:has(.floating-chat__open-main) .floating-chat__pickers {
+  display: none;
+}
+
+.floating-chat__open-main {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .floating-chat__messages::-webkit-scrollbar {
@@ -145,6 +181,12 @@
   opacity: 0.78;
 }
 
+.floating-chat__working {
+  color: var(--elo-muted);
+  font-size: 12px;
+  padding-block: 2px;
+}
+
 .floating-chat__msg--user {
   display: flex;
   justify-content: flex-end;
@@ -156,7 +198,7 @@
   border-radius: 14px 14px 4px 14px;
   background: var(--elo-elevated);
   color: var(--elo-fg);
-  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -174,7 +216,7 @@
 
 .floating-chat__bubble-assistant {
   color: var(--elo-fg);
-  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -198,7 +240,7 @@
   border-radius: 13px;
   background: var(--elo-elevated);
   border: 1px solid var(--elo-card-border);
-  padding: 10px 11px 8px;
+  padding: 6px 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -214,7 +256,7 @@
   width: 100%;
   field-sizing: content;
   height: auto;
-  min-height: 38px;
+  min-height: 30px;
   /* Leave room for the transcript and controls even at the 270px window minimum. */
   max-height: clamp(76px, 100cqh - 192px, 200px);
   overflow-y: auto;

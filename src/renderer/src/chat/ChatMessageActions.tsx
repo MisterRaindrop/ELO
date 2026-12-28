@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   checkpointChannels,
   type CheckpointDiffResult,
   type CheckpointRestoreResult,
 } from "../../../shared/checkpoints";
-import type { Language } from "../../../shared/contracts";
+import { ipcChannels, type Language } from "../../../shared/contracts";
 import type { ChatEvent } from "./chat-feed";
 
 export interface RewindOutcome {
@@ -17,6 +17,10 @@ export interface RewindOutcome {
 export interface ChatMessageActionsProps {
   event: ChatEvent;
   language: Language;
+  /** True while the assistant message is actively streaming; hides actions until complete. */
+  streaming?: boolean;
+  /** Only the final assistant chunk in a turn needs a timestamp. */
+  variant?: "turn-end" | "inline";
   /** When true, offers conversation-history rewind alongside optional workspace file restore. */
   canRewindConversation?: boolean;
   onEditFromHere?(event: ChatEvent, outcome?: RewindOutcome): void | Promise<void>;
@@ -27,10 +31,16 @@ export interface ChatMessageActionsProps {
 
 const copy = {
   "zh-CN": {
-    editFromHere: "从这里编辑",
+    userActions: "消息操作",
+    replyActions: "回复操作",
+    copyMessage: "复制消息",
+    copyReply: "复制回复",
+    copied: "已复制",
+    copyFailed: "复制失败",
+    undoToHere: "撤销到此处",
     forkSideChat: "分叉侧聊",
     forking: "正在分叉…",
-    rewindTitle: "从这条消息重新编辑",
+    rewindTitle: "撤销到这条消息并重新编辑",
     loadingDiff: "正在检查工作区变更…",
     noFileChanges: "工作区文件与当时快照一致，无需还原文件。",
     diffStats: (files: number, add: number, del: number) => `之后变更了 ${files} 个文件（+${add} / -${del}）`,
@@ -48,10 +58,16 @@ const copy = {
     restoredFeedback: (label: string) => `已还原工作区文件（安全备份：${label}）`,
   },
   en: {
-    editFromHere: "Edit from here",
+    userActions: "Message actions",
+    replyActions: "Reply actions",
+    copyMessage: "Copy message",
+    copyReply: "Copy reply",
+    copied: "Copied",
+    copyFailed: "Copy failed",
+    undoToHere: "Undo to here",
     forkSideChat: "Fork side chat",
     forking: "Forking…",
-    rewindTitle: "Rewind & edit from this message",
+    rewindTitle: "Undo to this message & edit",
     loadingDiff: "Checking workspace changes…",
     noFileChanges: "Workspace matches this turn's snapshot; no file changes to restore.",
     diffStats: (files: number, add: number, del: number) => `${files} file${files === 1 ? "" : "s"} changed since then (+${add} / -${del})`,
@@ -82,9 +98,39 @@ function defaultRestore(checkpointId: string): Promise<CheckpointRestoreResult> 
   return invoke<CheckpointRestoreResult>(checkpointChannels.restore, { checkpointId });
 }
 
+async function writeClipboardText(text: string): Promise<void> {
+  const browserWrite = (globalThis as { navigator?: { clipboard?: { writeText?(value: string): Promise<void> } } }).navigator?.clipboard?.writeText;
+  if (typeof browserWrite === "function") {
+    try {
+      await browserWrite.call(navigator.clipboard, text);
+      return;
+    } catch {
+      // Unfocused Electron windows reject navigator.clipboard.writeText; fall back to Electron's native clipboard IPC.
+    }
+  }
+  const invoke = (globalThis as { window?: { moshi?: { invoke<T>(ch: string, payload?: unknown): Promise<T> } } }).window?.moshi?.invoke;
+  if (!invoke) throw new Error("Clipboard unavailable");
+  await invoke(ipcChannels.clipboardWriteText, { text });
+}
+
+function relativeTime(at: string, language: Language): string | null {
+  const elapsed = Date.now() - Date.parse(at);
+  if (!Number.isFinite(elapsed)) return null;
+  const zh = language === "zh-CN";
+  const minutes = Math.floor(elapsed / 60_000);
+  if (minutes < 1) return zh ? "刚刚" : "just now";
+  if (minutes < 60) return zh ? `${minutes} 分钟前` : `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return zh ? `${hours} 小时前` : `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return zh ? `${days} 天前` : `${days}d ago`;
+}
+
 export function ChatMessageActions({
   event,
   language,
+  streaming,
+  variant = "turn-end",
   canRewindConversation = false,
   onEditFromHere,
   onForkFromHere,
@@ -106,10 +152,28 @@ export function ChatMessageActions({
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
 
-  if ((!isUser && !isAssistant) || event.pending) return null;
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
+
+  if (streaming || (!isUser && !isAssistant) || event.pending) return null;
   const canEdit = isUser && Boolean(onEditFromHere);
-  const canFork = Boolean(onForkFromHere);
-  if (!canEdit && !canFork) return null;
+  const canFork = isAssistant && Boolean(onForkFromHere);
+  const time = isAssistant && variant === "turn-end" && event.at ? relativeTime(event.at, language) : null;
+  const copyLabel = isUser ? t.copyMessage : t.copyReply;
+
+  const copyReply = async (): Promise<void> => {
+    setError("");
+    try {
+      await writeClipboardText(event.text);
+      clearTimeout(copyTimer.current);
+      setCopied(true);
+      copyTimer.current = setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setCopied(false);
+      setError(t.copyFailed);
+    }
+  };
 
   const openRewind = async (): Promise<void> => {
     setError("");
@@ -188,16 +252,37 @@ export function ChatMessageActions({
   };
 
   return (
-    <div className="chat-row-actions-wrap">
-      <div className="chat-row-actions" role="toolbar" aria-label={isUser ? t.editFromHere : t.forkSideChat}>
+    <div className="chat-row-actions-wrap" data-variant={isAssistant ? variant : undefined}>
+      <div className="chat-row-actions" role="toolbar" aria-label={isUser ? t.userActions : t.replyActions}>
+        <button
+          type="button"
+          className="chat-row-actions__btn"
+          onClick={() => void copyReply()}
+          aria-label={copied ? t.copied : copyLabel}
+          title={copied ? t.copied : copyLabel}
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            {copied ? <path d="M2.5 8.5 6 12l7.5-8.5" /> : (
+              <>
+                <rect x="5.5" y="5.5" width="8.5" height="9" rx="1.5" />
+                <path d="M10.5 4V3A1.5 1.5 0 0 0 9 1.5H3A1.5 1.5 0 0 0 1.5 3v6A1.5 1.5 0 0 0 3 10.5h1" />
+              </>
+            )}
+          </svg>
+        </button>
         {canEdit ? (
           <button
             type="button"
             className="chat-row-actions__btn"
             disabled={restoring || loadingDiff}
+            aria-label={t.undoToHere}
+            title={t.undoToHere}
             onClick={() => void openRewind()}
           >
-            {t.editFromHere}
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M5.5 4.5 2.5 7.5l3 3" />
+              <path d="M2.5 7.5h6.5a4 4 0 0 1 0 8H7" />
+            </svg>
           </button>
         ) : null}
         {canFork ? (
@@ -205,11 +290,19 @@ export function ChatMessageActions({
             type="button"
             className="chat-row-actions__btn"
             disabled={forking}
+            aria-label={forking ? t.forking : t.forkSideChat}
+            title={forking ? t.forking : t.forkSideChat}
             onClick={() => void triggerFork()}
           >
-            {forking ? t.forking : t.forkSideChat}
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M9.5 13.5V4.5" />
+              <path d="M7 7 9.5 4.5 12 7" />
+              <path d="M9.5 10.5H7.2a2.7 2.7 0 0 1-2.7-2.7V6" />
+              <path d="M2.7 7.8 4.5 6l1.8 1.8" />
+            </svg>
           </button>
         ) : null}
+        {time ? <span className="chat-row-actions__time" title={event.at}>{time}</span> : null}
       </div>
 
       {feedback ? <p className="chat-row-actions__feedback" role="status">{feedback}</p> : null}

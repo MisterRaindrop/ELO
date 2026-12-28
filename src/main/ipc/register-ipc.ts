@@ -145,7 +145,7 @@ import { registerWorktreesIpc } from "./register-worktrees-ipc";
 import { checkpointInvokeChannels } from "../../shared/checkpoints";
 import { registerCheckpointsIpc, type CheckpointsIpcService } from "./register-checkpoints-ipc";
 import { handoffInvokeChannels } from "../../shared/handoff";
-import { registerHandoffIpc } from "./register-handoff-ipc";
+import { registerHandoffIpc, type TerminalHandoffOrigin } from "./register-handoff-ipc";
 import { snapshotDeltaChannels } from "../../shared/snapshot-delta";
 import { localPerformance } from "../health/local-performance";
 import { SnapshotDelivery } from "./snapshot-delivery";
@@ -917,6 +917,17 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     await linkCreatedSession(input.taskId, session.id);
     return { ...coordinator.getSnapshot(), createdSessionId: session.id };
   });
+  // Track recently launched terminal agent contexts so switching to Chat while a CLI is still
+  // cold-booting (before its transcript JSONL exists on disk) still hands off the user's prompt.
+  const terminalLaunches = new Map<string, TerminalHandoffOrigin>();
+  const rememberTerminalLaunch = (sessionId: string, context: TerminalHandoffOrigin): void => {
+    terminalLaunches.delete(sessionId);
+    terminalLaunches.set(sessionId, context);
+    if (terminalLaunches.size > 200) {
+      const oldest = terminalLaunches.keys().next().value;
+      if (oldest !== undefined) terminalLaunches.delete(oldest);
+    }
+  };
   // The new-session page (desktop only; the phone is not given this channel).
   const startSession = async (value: unknown): Promise<StartSessionResult> => {
     const input = parseStartSessionInput(value);
@@ -977,6 +988,16 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     }, host, input, taken).finally(pending.release);
     // 「已启动 Agent」: a session that starts Claude Code or Codex, not a plain shell.
     if (input.agent !== "shell" && outcome.launch === "sent") dependencies.usageStats?.sessionStarted();
+    if (input.agent !== "shell") {
+      rememberTerminalLaunch(outcome.session.id, {
+        agent: input.agent,
+        ...(input.prompt?.trim() ? { initialPrompt: input.prompt.trim() } : {}),
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.effort ? { effort: input.effort } : {}),
+        ...(input.permission && input.permission !== "default" ? { permission: input.permission } : {}),
+        ...(chatRecord?.accountId ? { accountId: chatRecord.accountId } : {}),
+      });
+    }
     dependencies.onSessionStarted?.({
       sessionId: outcome.session.id,
       agent: input.agent,
@@ -1012,6 +1033,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     if (!session) throw new Error("Session not found");
     const removed = await manualSessionStore.remove(sessionId);
     if (!removed) throw new Error("Connection not found");
+    terminalLaunches.delete(sessionId);
     // The renderer closes the connection it knows of; one still opening it cannot see.
     terminal.closeSession(sessionId);
     for (const task of snapshot.tasks.filter((candidate) => candidate.sessionId === sessionId)) {
@@ -1959,6 +1981,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     getSnapshot: () => coordinator.getSnapshot(),
     getHost: (hostId) => hostStore.get(hostId),
     ...(dependencies.agentHistory ? { readTerminalTranscript: (input) => dependencies.agentHistory!(input) } : {}),
+    getTerminalLaunchContext: (sessionId) => terminalLaunches.get(sessionId),
     inspectGit: (host, directory) => gitRead.inspect(host, directory),
     ...(chats ? { structuredChats: chats } : {}),
     startSession,

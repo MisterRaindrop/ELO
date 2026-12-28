@@ -8,6 +8,7 @@ import { endSessionDrag, startSessionDrag } from "../terminal/session-drag";
 import {
   endSidebarWorktreeDrag, startSidebarProjectDrag, startSidebarWorktreeDrag,
 } from "../workspace-board/sidebar-drag-bridge";
+import { formatCompactRelativeTime, useMinuteClock } from "./compact-time";
 import type { SidebarFolderView } from "./folders";
 import {
   type FlatFolder, type FlatSection, type FlatItemStatus, type FlatProjectGroup, type FlatProjectItem,
@@ -24,6 +25,7 @@ export interface FlatProjectListProps {
   folders?: readonly FlatFolder[];
   machines?: readonly SidebarFolderView[];
   sections?: readonly FlatSection[];
+  hideWorktrees?: boolean;
   hideMainCheckout?: boolean;
   sessionState?(session: SessionRecord): string;
   onFolderMenu?(folderKey: string, x: number, y: number): void;
@@ -53,6 +55,9 @@ const statusLabels = {
   en: { working: "Working", waiting: "Waiting", unread: "Unread" },
   "zh-CN": { working: "工作中", waiting: "等待处理", unread: "未读" },
 };
+
+/** Quiet states a row does not spell out: its time already says how long it has rested. */
+const restingStates: ReadonlySet<SessionRecord["runtimeState"]> = new Set(["ready", "idle", "completed"]);
 
 function StatusDot({ status, language }: { status: FlatItemStatus; language: Language }) {
   return status === "idle" ? null : (
@@ -109,10 +114,16 @@ function OverflowRows({ items, overflow, expanded, onToggle, zh, renderRow }: {
   return <>
     {rows.map((item) => renderRow(item))}
     {hidden > 0 && (
-      <button type="button" className="flat-project-group__more" aria-expanded={expanded} onClick={onToggle}>
+      <button
+        type="button"
+        className="flat-project-group__more"
+        aria-expanded={expanded}
+        aria-label={expanded ? undefined : zh ? `展开其余 ${hidden} 个会话` : `Show ${hidden} more sessions`}
+        onClick={onToggle}
+      >
         {expanded
-          ? zh ? "⌄ 收起" : "⌄ Show less"
-          : zh ? `▸ 展开其余 ${hidden} 个会话` : `▸ Show ${hidden} more`}
+          ? zh ? "收起" : "Show less"
+          : zh ? `展开其余 ${hidden} 个` : `Show ${hidden} more`}
       </button>
     )}
   </>;
@@ -238,6 +249,7 @@ function rowDrag(item: FlatProjectItem) {
 export function FlatProjectList(props: FlatProjectListProps) {
   const { active, overflows } = useProjectActivity(props);
   const { groups, language, isGroupCollapsed, onToggleGroup, onNewSession } = props;
+  const nowMs = useMinuteClock(true);
   const [collapsedKeys, setCollapsedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [expandedItemGroups, setExpandedItemGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [showIdle, setShowIdle] = useState(false);
@@ -288,10 +300,13 @@ export function FlatProjectList(props: FlatProjectListProps) {
 
   function renderButton(item: FlatProjectItem, showLocation: boolean, status: FlatItemStatus, session?: SessionRecord) {
     const checkout = item.checkout ?? item.worktree?.entry;
-    const hideBranch = props.hideMainCheckout && checkout?.main;
+    const hideWorktreeMeta = Boolean(props.hideWorktrees);
+    const hideBranch = hideWorktreeMeta || (props.hideMainCheckout && checkout?.main);
     const state = session && status === "idle" ? props.sessionState?.(session) : undefined;
+    const stateLabel = session && !restingStates.has(session.runtimeState) ? state : undefined;
     const main = checkout?.main && !hideBranch ? (zh ? "主 checkout" : "Main checkout") : undefined;
-    const dirty = checkout?.status?.dirty ? (zh ? "有未提交的改动" : "Uncommitted changes") : undefined;
+    const dirtyTooltip = checkout?.status?.dirty ? (zh ? "有未提交的改动" : "Uncommitted changes") : undefined;
+    const dirty = !hideWorktreeMeta ? dirtyTooltip : undefined;
     const location = showLocation ? [hostNames.get(item.hostId), item.directoryPath].filter(Boolean).join(" · ") : undefined;
     const locationLabel = showLocation ? [item.directoryPath.split("/").at(-1), hostNames.get(item.hostId)].filter(Boolean).join(" · ") : undefined;
     const selected = isFlatItemSelected(item, props);
@@ -299,6 +314,14 @@ export function FlatProjectList(props: FlatProjectListProps) {
     const checkoutKey = item.worktree?.key ?? (item.branch ? item.directoryKey : undefined);
     const branch = item.branch || (checkoutKey && (zh ? "工作树" : "Worktree"));
     const dragHint = zh ? "拖动工作树到工作区看板" : "Drag worktree to the workspace board";
+    const liveActivityMs = session
+      ? Math.max(
+          item.activityMs,
+          Date.parse(session.lastActivityAt ?? "") || 0,
+          session.programStatus?.stateSince ?? 0,
+        )
+      : item.activityMs;
+    const timeLabel = status === "working" ? "now" : formatCompactRelativeTime(liveActivityMs, nowMs);
     return (
       <button
         type="button"
@@ -309,7 +332,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
         data-worktree-key={item.worktree?.key}
         aria-current={selected || undefined}
         aria-description={state}
-        title={item.tooltip ?? [item.title, location, main, dirty, state].filter(Boolean).join("\n")}
+        title={item.tooltip ?? [item.title, location, main, dirtyTooltip, state].filter(Boolean).join("\n")}
         {...rowDrag(item)}
         onClick={() => select(item)}
         onMouseDown={openMenu && preserveContextFocus}
@@ -335,14 +358,21 @@ export function FlatProjectList(props: FlatProjectListProps) {
               {...workspaceDrag("worktree", checkoutKey)}
             >⎇ {branch}</span>
           )}
-          {state && <span className="flat-project-row__state" aria-hidden="true">{state}</span>}
+          {stateLabel && <span className="flat-project-row__state" aria-hidden="true">{stateLabel}</span>}
+          {timeLabel && <span className="flat-project-row__time" aria-hidden="true">{timeLabel}</span>}
           <StatusDot status={status} language={language} />
         </span>
       </button>
     );
   }
 
-  function renderGroup(group: FlatProjectGroup) {
+  /** A local project names its host only in a list it shares with other hosts' projects. */
+  function renderGroups(list: readonly FlatProjectGroup[]) {
+    const mixedHosts = list.some((group) => group.hostId !== list[0].hostId);
+    return list.map((group) => renderGroup(group, mixedHosts));
+  }
+
+  function renderGroup(group: FlatProjectGroup, mixedHosts: boolean) {
     const collapsed = isCollapsed(group.key);
     const split = Math.max(group.repo.lastIndexOf("/"), group.repo.lastIndexOf("\\"));
     const host = group.isLocal ? "· local" : `☁ ${group.hostName}`;
@@ -363,16 +393,17 @@ export function FlatProjectList(props: FlatProjectListProps) {
             type="button"
             className="flat-project-group__toggle"
             aria-expanded={!collapsed}
+            aria-label={`${group.repo} ${host}`}
             title={group.directoryPath}
             {...(group.directoryPath ? workspaceDrag("project", group.directoryKey) : {})}
             onClick={() => toggleGroup(group.key)}
           >
+            <FolderIcon size={16} open={!collapsed} />
             <span className="flat-project-group__repo" data-tooltip={group.directoryPath}>
               {split > 0 && <span className="flat-project-group__prefix">{group.repo.slice(0, split + 1)}</span>}
               <span className="flat-project-group__leaf">{split > 0 ? group.repo.slice(split + 1) : group.repo}</span>
             </span>
-            <span className="flat-project-group__host" title={group.hostName}>{host}</span>
-            <span className="flat-project-group__chevron" aria-hidden="true">{collapsed ? "▸" : "⌄"}</span>
+            {(!group.isLocal || mixedHosts) && <span className="flat-project-group__host" title={group.hostName}>{host}</span>}
           </button>
           <button
             type="button"
@@ -451,7 +482,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
           ><GripDotsIcon /></span>
         )}
         <button type="button" className="flat-folder__toggle" aria-expanded={open} onClick={toggle}>
-          {machine ? <ChevronIcon size={13} open={open} /> : <FolderIcon size={14} />}
+          {machine ? <ChevronIcon size={13} open={open} /> : <FolderIcon size={14} open={open} />}
           <span className="flat-folder__name" data-tooltip={name}>{name}</span>
           {state && <span className="flat-folder__state" data-state={state}>{hostStates[language][state]}</span>}
           <span className="flat-folder__count">{count}</span>
@@ -492,7 +523,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
           {renderFolderHeader(folder.key, folder.name, folder.items.length + folder.groups.length)}
           {!isCollapsed(folder.key) && <>
             {folder.items.map((item) => renderRow(item, true))}
-            {folder.groups.map(renderGroup)}
+            {renderGroups(folder.groups)}
           </>}
         </section>
       ))}
@@ -506,10 +537,10 @@ export function FlatProjectList(props: FlatProjectListProps) {
         return (
           <Fragment key={machine.key}>
             {renderFolderHeader(machine.key, machine.name, projectCounts.get(machine.id) ?? 0, machine)}
-            {!isCollapsed(machine.key) && projects.map(renderGroup)}
+            {!isCollapsed(machine.key) && renderGroups(projects)}
           </Fragment>
         );
-      }) : [...byHost.values()].flat().map(renderGroup)}
+      }) : renderGroups([...byHost.values()].flat())}
       {idleCount > 0 && (
         <button type="button" className="flat-projects__idle-toggle" aria-expanded={showIdle}
           onClick={() => setShowIdle((value) => !value)}>

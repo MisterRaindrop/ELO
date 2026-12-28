@@ -1,0 +1,980 @@
+/*
+ * What the Agent is waiting on, above the composer: a question, an approval or a plan to review.
+ * Colours are mixed from the chat's own text and canvas instead of the app theme, because
+ * 匹配终端外观 can put a dark palette under a light theme and the other way round. The floating
+ * chat sets no such palette and falls back to the window's tokens.
+ */
+.chat-prompt.chat-interaction-dock {
+  --ci-canvas: var(--chat-canvas, var(--elo-card));
+  --ci-text: var(--chat-text, var(--elo-fg));
+  --ci-soft: color-mix(in srgb, var(--ci-text) 78%, transparent);
+  --ci-faint: color-mix(in srgb, var(--ci-text) 60%, transparent);
+  --ci-line: color-mix(in srgb, var(--ci-text) 9%, transparent);
+  --ci-fill: color-mix(in srgb, var(--ci-text) 7.5%, transparent);
+  --ci-wash: color-mix(in srgb, var(--ci-text) 4.5%, transparent);
+  --ci-blue: #3e63d8;
+  --ci-blue-lit: #4a6fe2;
+  --ci-tint: color-mix(in srgb, var(--ci-blue) 12%, transparent);
+  --ci-red: color-mix(in srgb, #e5534b 72%, var(--ci-text));
+  --ci-amber: color-mix(in srgb, #e08a12 68%, var(--ci-text));
+  --ci-green: color-mix(in srgb, #2fae5d 72%, var(--ci-text));
+  /* One step above the canvas: plain white over any light one, and never lost on pure black.
+     The shadow deepens as the canvas darkens. */
+  --ci-surface: oklch(from var(--ci-canvas) calc(max(l, 0.13) + 0.04) calc(c * (1 - pow(l, 3))) h);
+  --ci-shade: oklch(from var(--ci-canvas) 0 0 0 / calc(0.4 - 0.33 * l));
+  --ci-mono: 12.5px/20px var(--mac-mono, ui-monospace, Menlo, monospace);
+  /* How far a row's hover and selected fill reaches past its text. */
+  --ci-bleed: 10px;
+  --ci-fade: 28px;
+  --bot-secondary: var(--ci-faint);
+  --bot-tertiary: var(--ci-faint);
+  --bot-separator: var(--ci-line);
+  --bot-fill: var(--ci-wash);
+  position: relative;
+  display: block;
+  margin: 0 0 8px;
+  padding: 16px 18px 14px;
+  border: 1px solid var(--ci-line);
+  border-radius: 18px;
+  outline: none;
+  color: var(--ci-text);
+  background: var(--ci-surface);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 5%),
+    0 1px 2px var(--ci-shade),
+    0 12px 28px -14px var(--ci-shade);
+  font-size: 13.5px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.ci-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: min(400px, 46vh);
+}
+
+.ci-card > * {
+  flex: none;
+}
+
+.chat-interaction-dock svg {
+  flex: none;
+}
+
+.chat-interaction-dock :where(button, select, textarea, .ci-field input) {
+  box-sizing: border-box;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: none;
+  font: inherit;
+}
+
+.chat-interaction-dock :where(button, select, summary, .ci-option) {
+  cursor: pointer;
+}
+
+/* Text fields grow with what is typed. */
+.chat-interaction-dock :where(textarea, .ci-field input) {
+  field-sizing: content;
+  outline: none;
+  resize: none;
+  scrollbar-width: thin;
+}
+
+.chat-interaction-dock ::placeholder {
+  color: var(--ci-faint);
+  opacity: 1;
+}
+
+.chat-interaction-dock :is(button, select, .ci-option, .ci-field, .ci-note, summary) {
+  transition: color 120ms ease, background-color 120ms ease, box-shadow 120ms ease, scale 120ms ease;
+}
+
+.chat-interaction-dock :is(button:not(.ci-summary), select, summary, a, pre):focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ci-blue) 60%, transparent);
+}
+
+.chat-interaction-dock :disabled {
+  cursor: default;
+}
+
+/* Hidden from the eye only: the control keeps its focus, keys and name. */
+.ci-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* First line. The tools float, so a long title has the full width from its second line on. */
+.ci-head {
+  position: relative;
+  max-height: 132px;
+  /* Room for the round buttons and their focus ring, which it would otherwise clip. */
+  margin: -6px -12px -6px 0;
+  overflow: hidden auto;
+  padding: 6px 12px 6px 29px;
+}
+
+.ci-title,
+.ci-summary {
+  font-size: 14px;
+  font-weight: 550;
+  /* A leading 【 lines up with the options below instead of hanging half a character in. */
+  text-spacing-trim: trim-start;
+}
+
+.ci-title {
+  text-wrap: pretty;
+}
+
+.ci-title strong {
+  font-weight: inherit;
+}
+
+.ci-mark {
+  position: absolute;
+  top: 6px;
+  left: 0;
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  color: var(--ci-soft);
+}
+
+.ci-mark[data-kind="question"]::after,
+.ci-mark[data-kind="permission"]::after {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 5px;
+  height: 5px;
+  border: 1.5px solid var(--ci-surface);
+  border-radius: 50%;
+  background: var(--ci-blue);
+  content: "";
+}
+
+.ci-mark[data-kind="permission"]::after {
+  background: #e79a2b;
+}
+
+.ci-mark[data-kind="done"] {
+  color: var(--ci-green);
+}
+
+.ci-tools {
+  display: flex;
+  align-items: center;
+  float: right;
+  gap: 2px;
+  margin: -3px -9px -3px 14px;
+  color: var(--ci-soft);
+}
+
+.ci-pager {
+  display: flex;
+  align-items: center;
+}
+
+.ci-pager > span {
+  min-width: 26px;
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.ci-waiting {
+  margin-inline: 4px 8px;
+  color: var(--ci-faint);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ci-icon {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  place-items: center;
+}
+
+.ci-icon:enabled:hover {
+  color: var(--ci-text);
+  background: var(--ci-fill);
+}
+
+.ci-icon:enabled:active {
+  scale: 0.92;
+}
+
+.ci-icon:disabled {
+  opacity: 0.4;
+}
+
+.ci-icon[aria-expanded="false"] svg {
+  rotate: 180deg;
+}
+
+.ci-tag,
+.ci-file {
+  display: inline-block;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin-inline-start: 8px;
+  overflow: hidden;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--ci-soft);
+  background: var(--ci-fill);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.ci-hint {
+  margin-inline-start: 8px;
+  color: var(--ci-faint);
+  font-size: 12px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+/* What scrolls fades out at an edge that has more beyond it. */
+@property --ci-above { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --ci-below { syntax: "<length>"; inherits: false; initial-value: 0px; }
+
+.ci-body,
+.ci-command {
+  overflow: hidden auto;
+  scrollbar-color: color-mix(in srgb, var(--ci-text) 18%, transparent) transparent;
+  scrollbar-width: thin;
+  mask-image: linear-gradient(transparent, #000000 var(--ci-above), #000000 calc(100% - var(--ci-below)), transparent);
+  animation: ci-edges linear both;
+  animation-timeline: scroll(self);
+}
+
+@keyframes ci-edges {
+  0% { --ci-above: 0px; --ci-below: var(--ci-fade); }
+  12% { --ci-above: var(--ci-fade); }
+  88% { --ci-below: var(--ci-fade); }
+  100% { --ci-above: var(--ci-fade); --ci-below: 0px; }
+}
+
+.ci-body {
+  display: grid;
+  flex: 0 1 auto;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-inline: calc(-1 * var(--ci-bleed));
+  overscroll-behavior: contain;
+  padding-inline: var(--ci-bleed);
+  outline: none;
+}
+
+.ci-body:empty {
+  display: none;
+}
+
+/* Prose carries its own leading, so it needs less air below the title than a block does. */
+.ci-card:has(> .ci-body > :is(.bot-markdown, .ci-detail):first-child) > .ci-body {
+  margin-top: -4px;
+}
+
+.ci-detail {
+  margin: 0;
+  color: var(--ci-soft);
+  white-space: pre-wrap;
+}
+
+/* Choices */
+.ci-options {
+  display: grid;
+  gap: 2px;
+  margin-inline: calc(-1 * var(--ci-bleed));
+}
+
+.ci-option {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px var(--ci-bleed);
+  border-radius: 10px;
+  color: color-mix(in srgb, var(--ci-text) 88%, transparent);
+}
+
+.ci-option > span:last-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.ci-option:hover {
+  background: var(--ci-wash);
+}
+
+.ci-option:has(input:checked) {
+  color: var(--ci-text);
+  background: var(--ci-tint);
+}
+
+.ci-option:has(input:focus-visible) {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ci-blue) 55%, transparent);
+}
+
+.ci-option:has(input:disabled) {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.ci-number {
+  display: grid;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  color: var(--ci-soft);
+  background: var(--ci-fill);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  place-items: center;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.ci-number > * {
+  grid-area: 1 / 1;
+  font-style: normal;
+  transition: opacity 140ms ease, scale 200ms var(--ease-out, ease-out);
+}
+
+.ci-number > svg {
+  opacity: 0;
+  scale: 0.4;
+  stroke-width: 2.6;
+}
+
+:checked + .ci-number {
+  color: #ffffff;
+  background: var(--ci-blue);
+}
+
+:checked + .ci-number > i:not(:last-child) {
+  opacity: 0;
+  scale: 0.4;
+}
+
+:checked + .ci-number > svg {
+  opacity: 1;
+  scale: 1;
+}
+
+.ci-description {
+  display: block;
+  color: var(--ci-faint);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.ci-option pre {
+  margin: 8px 0 2px;
+  overflow-x: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  color: var(--ci-soft);
+  background: var(--ci-wash);
+  font: var(--ci-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* The user's own answer sits on the same line as the buttons and opens in place. */
+.ci-other {
+  flex: 1 1 15em;
+  gap: 0;
+  margin-inline-start: calc(-1 * var(--ci-bleed));
+  padding: 0;
+}
+
+.ci-other > label {
+  position: relative;
+  display: flex;
+  flex: 1;
+  gap: 9px;
+  padding: 8px var(--ci-bleed);
+  color: var(--ci-faint);
+  cursor: inherit;
+}
+
+.ci-other:has(textarea) > label {
+  flex: none;
+  padding-inline-end: 9px;
+}
+
+.ci-other textarea {
+  flex: 1;
+  max-height: 116px;
+  padding: 8px var(--ci-bleed) 8px 0;
+}
+
+.ci-field,
+.ci-note {
+  background: var(--ci-wash);
+  box-shadow: inset 0 0 0 1px var(--ci-line);
+}
+
+:is(.ci-field, .ci-note):focus,
+.ci-field:has(input:focus) {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ci-blue) 60%, transparent);
+}
+
+textarea.ci-field {
+  min-height: 58px;
+}
+
+.ci-field {
+  max-height: 160px;
+  padding: 9px 12px;
+  border-radius: 12px;
+}
+
+div.ci-field {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--ci-faint);
+}
+
+.ci-field input {
+  flex: 1;
+  color: var(--ci-text);
+}
+
+.ci-field input[type="password"]:not(:placeholder-shown) {
+  letter-spacing: 0.14em;
+}
+
+.ci-field > .ci-icon {
+  margin: -3px -7px -3px 0;
+}
+
+.ci-note {
+  flex: 1 1 13em;
+  max-height: 96px;
+  padding: 5px 13px;
+  border-radius: 15px;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+/* What an approval would do */
+.ci-console {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--ci-wash);
+}
+
+.ci-command,
+pre.ci-console {
+  font: var(--ci-mono);
+  white-space: pre-wrap;
+}
+
+/* A long command scrolls in place, so the warnings under it are never pushed out of sight. */
+.ci-command {
+  max-height: 120px;
+  margin: 0;
+  padding-inline-start: 2ch;
+  text-indent: -2ch;
+}
+
+.ci-command::before {
+  color: var(--ci-faint);
+  content: "$ ";
+}
+
+.ci-cwd {
+  display: flex;
+  gap: 6px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ci-line);
+  color: var(--ci-faint);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.ci-cwd small {
+  flex: none;
+  font-size: inherit;
+}
+
+.chat-interaction-dock :is(.ci-cwd, .ci-facts) code {
+  color: var(--ci-soft);
+  font: var(--ci-mono);
+  font-size: 12px;
+}
+
+.ci-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ci-chips .ci-file {
+  margin: 0;
+}
+
+.ci-warning {
+  display: flex;
+  min-width: 0;
+  gap: 5px;
+  padding: 3px 10px 3px 8px;
+  border-radius: 12px;
+  color: var(--ci-amber);
+  background: color-mix(in srgb, var(--ci-amber) 11%, transparent);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.ci-cwd svg,
+.ci-warning svg {
+  margin-top: 2px;
+}
+
+.ci-caution,
+.ci-alert {
+  display: flex;
+  gap: 9px;
+  color: var(--ci-amber);
+  font-size: 12.5px;
+}
+
+.ci-caution svg,
+.ci-alert svg {
+  margin: 2px;
+}
+
+.ci-alert {
+  max-height: 72px;
+  overflow: auto;
+  color: var(--ci-red);
+}
+
+.ci-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 14px;
+  margin: 0;
+}
+
+.ci-facts > div {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: baseline;
+}
+
+.ci-facts dt {
+  color: var(--ci-faint);
+  font-size: 12.5px;
+}
+
+.ci-facts dd {
+  grid-column: 2;
+  margin: 0;
+}
+
+/* Diffs and previews */
+.ci-fold {
+  min-width: 0;
+}
+
+.ci-fold > summary {
+  display: flex;
+  width: fit-content;
+  align-items: flex-start;
+  gap: 4px;
+  margin-inline-start: -8px;
+  padding: 2px 10px 2px 5px;
+  border-radius: 12px;
+  color: var(--ci-soft);
+  font-size: 12.5px;
+  list-style: none;
+}
+
+.ci-fold > summary:hover {
+  color: var(--ci-text);
+  background: var(--ci-wash);
+}
+
+.ci-fold > summary svg {
+  margin-top: 3px;
+  transition: rotate 180ms var(--ease-out, ease-out);
+}
+
+.ci-fold[open] > summary svg {
+  rotate: 90deg;
+}
+
+.ci-fold > summary small {
+  color: var(--ci-faint);
+  font-size: inherit;
+}
+
+.ci-fold > :not(summary) {
+  margin-top: 6px;
+}
+
+.chat-interaction-dock .chat-diff > .chat-code {
+  max-height: none;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 12px;
+  color: var(--ci-soft);
+  background: var(--ci-wash);
+  font: var(--ci-mono);
+  font-size: 12px;
+}
+
+.chat-interaction-dock .chat-turn-patch--add { color: var(--ci-green); }
+.chat-interaction-dock .chat-turn-patch--remove { color: var(--ci-red); }
+.chat-interaction-dock .chat-turn-patch--hunk { color: var(--ci-faint); }
+
+.chat-interaction-dock .bot-markdown {
+  color: var(--ci-soft);
+  line-height: 1.6;
+}
+
+.chat-interaction-dock .bot-markdown :is(h1, h2, h3, h4, strong) {
+  color: var(--ci-text);
+}
+
+/* Headings inside the card stay below its own title. */
+.chat-interaction-dock .bot-markdown :is(h1, h2) {
+  font-size: 1em;
+  letter-spacing: 0;
+}
+
+.chat-interaction-dock .ci-body .bot-markdown pre {
+  border: 0;
+}
+
+.chat-interaction-dock .bot-markdown a {
+  color: color-mix(in srgb, var(--ci-blue) 82%, var(--ci-text));
+}
+
+button.ci-file:hover {
+  color: var(--ci-text);
+  background: color-mix(in srgb, var(--ci-text) 12%, transparent);
+}
+
+.ci-tests > b {
+  color: var(--ci-faint);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.ci-tests > ul {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 9px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ci-tests li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: start;
+}
+
+.ci-tests [data-status] {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  justify-self: start;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--ci-soft);
+  background: var(--ci-fill);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.ci-tests [data-status]::before {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ci-faint);
+  content: "";
+}
+
+.ci-tests [data-status="running"]::before { background: var(--ci-blue); }
+.ci-tests [data-status="passed"]::before { background: var(--ci-green); }
+.ci-tests [data-status="failed"]::before { background: var(--ci-red); }
+
+/* Last line */
+.ci-foot,
+.ci-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 6px 14px;
+}
+
+.ci-actions {
+  align-items: center;
+  gap: 2px;
+}
+
+.ci-foot--review {
+  justify-content: flex-start;
+}
+
+/* Runs on from the list above it. */
+.ci-foot:has(.ci-other) {
+  margin-block: -8px -6px;
+}
+
+.ci-other + .ci-actions {
+  margin-block: 4px;
+}
+
+.ci-actions button {
+  padding: 6px 14px;
+  border-radius: 999px;
+  color: var(--ci-soft);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.ci-actions button:not(.ci-primary):enabled:hover {
+  color: var(--ci-text);
+  background: var(--ci-fill);
+}
+
+.ci-actions button:enabled:active {
+  scale: 0.98;
+}
+
+.ci-actions button:disabled {
+  opacity: 0.45;
+}
+
+.ci-actions :is(small, kbd) {
+  margin-inline-start: 3px;
+  opacity: 0.66;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+/* The answer the Agent asked to default to, or the one a typed note goes with. */
+.ci-actions button:is([data-default-focus], [data-noted]) {
+  color: var(--ci-text);
+  background: var(--ci-fill);
+}
+
+.chat-interaction-dock .ci-actions .ci-primary {
+  padding-inline: 16px;
+  color: #ffffff;
+  background: var(--ci-blue);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 14%), 0 1px 2px var(--ci-shade);
+  font-weight: 600;
+}
+
+.chat-interaction-dock .ci-actions .ci-primary:enabled:hover {
+  background: var(--ci-blue-lit);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 18%), 0 4px 14px -4px color-mix(in srgb, var(--ci-blue) 70%, transparent);
+}
+
+.chat-interaction-dock .ci-actions .ci-primary[data-blocked] {
+  background: color-mix(in srgb, var(--ci-blue) 52%, var(--ci-surface));
+  box-shadow: none;
+}
+
+.ci-mode {
+  position: relative;
+  margin-inline-start: auto;
+  color: var(--ci-soft);
+}
+
+.ci-mode > select {
+  field-sizing: content;
+  padding: 5px 26px 5px 12px;
+  border-radius: 999px;
+  appearance: none;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.ci-mode > select:enabled:hover {
+  color: var(--ci-text);
+  background: var(--ci-fill);
+}
+
+.ci-mode > svg {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  pointer-events: none;
+}
+
+/* Collapsed to one line, all of which opens the card again. */
+.chat-prompt.chat-interaction-dock[data-collapsed] {
+  padding: 6px 8px 6px 14px;
+  border-radius: 999px;
+}
+
+.ci-bar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.ci-bar > .ci-mark {
+  position: relative;
+  top: 0;
+  flex: none;
+}
+
+.ci-bar > .ci-tools {
+  position: relative;
+  margin: 0;
+}
+
+.ci-summary {
+  flex: 1;
+  overflow: hidden;
+  line-height: 26px;
+  outline: none;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ci-summary::before {
+  position: absolute;
+  border-radius: 999px;
+  content: "";
+  inset: 0;
+  transition: background-color 120ms ease;
+}
+
+.ci-summary:hover::before {
+  background: var(--ci-wash);
+}
+
+.ci-summary:focus-visible::before {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ci-blue) 55%, transparent);
+}
+
+@container (max-width: 480px) {
+  .chat-prompt.chat-interaction-dock:not([data-collapsed]) {
+    padding: 14px 14px 12px;
+  }
+
+  /* Short of room, the count alone says it. */
+  .ci-waiting::before {
+    content: "+" attr(data-count);
+  }
+
+  .ci-waiting > span {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+}
+
+/* The floating chat gives the card 46cqh, its own margin and padding included. */
+.chat-prompt.chat-interaction-dock[data-compact="true"] {
+  --ci-bleed: 8px;
+  --ci-fade: 12px;
+  margin-bottom: 6px;
+  border-radius: 16px;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 5%), 0 1px 3px var(--ci-shade);
+  font-size: 13px;
+}
+
+.chat-prompt.chat-interaction-dock[data-compact="true"]:not([data-collapsed]) {
+  padding: 11px 13px 10px;
+}
+
+[data-compact="true"] .ci-card {
+  gap: 7px;
+  max-height: calc(46cqh - 29px);
+}
+
+[data-compact="true"] .ci-console {
+  padding-block: 7px;
+}
+
+[data-compact="true"] .ci-command {
+  max-height: none;
+}
+
+[data-compact="true"] .ci-head {
+  max-height: 72px;
+}
+
+[data-compact="true"] :is(.ci-options .ci-option, .ci-other > label) {
+  padding-block: 5px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-prompt.chat-interaction-dock {
+    animation: ci-rise 220ms var(--ease-out, ease-out);
+  }
+
+  .ci-body > *,
+  .ci-bar,
+  .ci-alert,
+  .ci-other textarea {
+    animation: ci-appear 180ms ease-out;
+  }
+}
+
+@keyframes ci-rise {
+  from {
+    opacity: 0;
+    translate: 0 8px;
+  }
+}
+
+@keyframes ci-appear {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (forced-colors: active) {
+  .ci-option:has(input:checked) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

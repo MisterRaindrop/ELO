@@ -296,6 +296,8 @@ describe("unified brain model catalog", () => {
   it.skipIf(process.platform === "win32")("falls back to Claude aliases with no cache and skips Claude when its CLI is absent", async () => {
     const result = await buildBrainModelCatalog({ ...deps, readClaudeModels: undefined, findCli: async () => "/bin/cli" });
     expect(result.filter((model) => model.provider === "claude").map((model) => model.id)).toEqual(["", "opus", "sonnet", "haiku"]);
+    expect(result.find((model) => model.id === "sonnet")).toMatchObject({ supportedEfforts: ["low", "medium", "high"], catalogSource: "fallback" });
+    expect(result.find((model) => model.id === "opus")).toMatchObject({ supportedEfforts: ["low", "medium", "high", "max"], catalogSource: "fallback" });
     expect(result.find((model) => model.id === "haiku")).toMatchObject({ supportedEfforts: ["low", "medium", "high"], catalogSource: "fallback" });
     const reader = vi.fn(async () => [option("claude", "should-not-read")]);
     await buildBrainModelCatalog({ ...deps, readClaudeModels: reader });
@@ -345,11 +347,19 @@ describe("unified brain model catalog", () => {
   it.skipIf(process.platform === "win32")("discovers AGY by its executable name and emits its default and deduplicated model choices", async () => {
     const base = { HOME: directory, PATH: "fixture-path" };
     const findCli = vi.fn(async (name: string) => name === "agy" ? "/test/agy" : undefined);
-    const readAntigravityModels = vi.fn(async (_env: NodeJS.ProcessEnv) => [option("antigravity", "neon"), option("antigravity", "neon"), option("antigravity", "opus")]);
+    const readAntigravityModels = vi.fn(async (_env: NodeJS.ProcessEnv) => [
+      option("antigravity", "neon"),
+      option("antigravity", "neon"),
+      option("antigravity", "opus"),
+      option("antigravity", "orchestrator-neon"),
+    ]);
     const result = agyOptions(await buildBrainModelCatalog({ ...deps, loginEnv: async () => base, findCli, readAntigravityModels }));
-    expect(result.map((model) => model.id)).toEqual(["", "neon", "opus"]);
-    expect(result[0]).toMatchObject({ label: "Antigravity（默认）", labelEn: "Antigravity (default)", isDefault: true });
-    for (const model of result) expect(model).toMatchObject({ providerLabel: "Antigravity (AGY)", providerLabelEn: "Antigravity (AGY)", catalogSource: "cli", supportedEfforts: ["low", "medium", "high", "xhigh", "max"] });
+    expect(result.map((model) => model.id)).toEqual(["", "neon", "opus", "orchestrator-neon"]);
+    expect(result[0]).toMatchObject({ label: "Antigravity（默认）", labelEn: "Antigravity (default)", isDefault: true, supportedEfforts: ["low", "medium", "high"] });
+    for (const model of result.filter((m) => m.id !== "orchestrator-neon")) {
+      expect(model).toMatchObject({ providerLabel: "Antigravity (AGY)", providerLabelEn: "Antigravity (AGY)", catalogSource: "cli", supportedEfforts: ["low", "medium", "high"] });
+    }
+    expect(result.find((m) => m.id === "orchestrator-neon")).toMatchObject({ supportedEfforts: [], catalogSource: "cli" });
     expect(findCli.mock.calls.some(([name]) => name === "antigravity")).toBe(false);
     expect(readAntigravityModels).toHaveBeenCalledWith(base);
     expect(base).toEqual({ HOME: directory, PATH: "fixture-path" });

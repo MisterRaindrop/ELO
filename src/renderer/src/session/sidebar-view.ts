@@ -72,7 +72,7 @@ export function hasActiveSidebarViewSettings(settings: SidebarViewSettings = {})
     || (settings.groupBy && settings.groupBy !== "project")
     || (settings.sortBy && settings.sortBy !== "recent")
     || (settings.directoryPathDepth && settings.directoryPathDepth !== 1)
-    || settings.hideSleeping || settings.hideMainCheckout || settings.hideDetachedHead
+    || settings.hideWorktrees || settings.hideSleeping || settings.hideMainCheckout || settings.hideDetachedHead
     || settings.hideHiddenWorktreesSection || settings.hideInactiveDays || settings.hideEmptyWorktreesDays,
   );
 }

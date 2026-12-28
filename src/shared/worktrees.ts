@@ -131,6 +131,7 @@ export interface SidebarViewSettings {
   groupBy?: "project" | "status" | "none";
   sortBy?: "manual" | "recent" | "name";
   directoryPathDepth?: "auto" | 1 | 2 | 3;
+  hideWorktrees?: boolean;
   hideMainCheckout?: boolean;
   hideHiddenWorktreesSection?: boolean;
   hideSleeping?: boolean;

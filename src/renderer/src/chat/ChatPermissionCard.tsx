@@ -1,0 +1,123 @@
+import { useState } from "react";
+import type { ChatDecision, ChatPermissionInteraction } from "../../../shared/chat-interaction";
+import { ChevronIcon, FolderIcon, WarnIcon } from "../shell/icons";
+import { ChatDiffView } from "./ChatDiffView";
+import type { InteractionCardProps } from "./ChatInteractionDock";
+import { Glyph } from "./ChatQuestionWizard";
+
+const approves = (decision: ChatDecision) => decision.effect === "allow" || decision.effect === "continue";
+
+/** Agents repeat the command, directory and reason in the detail. Drops the paragraphs already on the card. */
+function unshown(detail: string | undefined, shown: ReadonlyArray<string | undefined>): string {
+  let rest = `\n\n${detail ?? ""}\n\n`;
+  for (const text of shown) if (text) rest = rest.replaceAll(`\n\n${text}\n\n`, "\n\n");
+  return rest.trim();
+}
+
+/** The folder steps back so that the file name is what the eye lands on. */
+function FilePath({ path }: { path: string }): React.JSX.Element {
+  const name = path.split(/[\\/]/).pop() || path;
+  return <span><small>{path.slice(0, path.length - name.length)}</small>{name}</span>;
+}
+
+export function ChatPermissionCard({
+  interaction, head, zh, busy, error, submit,
+}: InteractionCardProps<ChatPermissionInteraction>): React.JSX.Element {
+  const [feedback, setFeedback] = useState("");
+  const { command, diffs, decisions, permissionsSummary, mcpServer, mcpTool, detail, title } = interaction;
+  const scope = zh ? { once: "仅此次", session: "本次会话", persistent: "持久规则" }
+    : { once: "Once", session: "This session", persistent: "Persistent rule" };
+  const labelAlreadyShowsScope = (label: string, s: NonNullable<ChatDecision["scope"]>): boolean => {
+    const lower = label.toLowerCase();
+    if (s === "once") return /一次|仅此|\bonce\b/u.test(lower);
+    if (s === "session") return /会话|\bsession\b/u.test(lower);
+    return /始终|永久|持久|\balways\b|\bpersist/u.test(lower);
+  };
+  const truncated = zh ? "内容已截断，请核对完整请求后再审批。" : "Content truncated. Check the full request before approving.";
+  const placeholder = zh ? "拒绝或修改说明" : "Reason for rejection or changes";
+  const group = (name: string) => (zh && ({ read: "读取", write: "写入", network: "网络", url: "网址" } as Record<string, string>)[name]) || name;
+  const facts = [
+    ...(mcpServer || mcpTool ? [{ name: "MCP", values: [[mcpServer, mcpTool].filter(Boolean).join(" / ")] }] : []),
+    ...(permissionsSummary ?? []).map(({ scope: name, entries }) => ({ name: group(name), values: entries })),
+  ];
+  const paths = (diffs ?? []).flatMap(diff => diff.newPath ? [diff.path, diff.newPath] : [diff.path]);
+  const more = unshown(detail, [title, command?.display, command?.reason, command?.cwd && `目录：${command.cwd}`,
+    ...(command?.extraPermissions ?? []), paths.join("\n"), ...paths]);
+
+  // One button leads, at the far end: the Agent's own default, else the narrowest approval.
+  const hasDefault = decisions.some(d => d.defaultFocus);
+  const lead = decisions.find(d => d.defaultFocus)
+    ?? decisions.find(d => approves(d) && d.scope === "once")
+    ?? decisions.find(d => approves(d) && d.scope !== "persistent");
+  const rank = (d: ChatDecision) => d === lead ? 5 : d.effect === "cancel" ? 0 : !approves(d) ? 1
+    : d.scope === "persistent" ? 2 : d.scope === "session" ? 3 : 4;
+  const ordered = [...decisions].sort((a, b) => rank(a) - rank(b));
+
+  function decide(decision: ChatDecision) {
+    const comment = decision.comment === "none" || !feedback.trim() ? undefined : feedback;
+    submit([decision.id], comment, { kind: "permission", decisionId: decision.id, comment });
+  }
+
+  return (
+    <div className="ci-card">
+      {head(<strong>{title}</strong>)}
+      <div className="ci-body">
+        {command && <div className="ci-console">
+          <pre className="ci-command" dir="ltr">{command.display}</pre>
+          {command.cwd && <div className="ci-cwd">
+            <FolderIcon size={14} /><small>{zh ? "工作目录" : "Working directory"}</small><code>{command.cwd}</code>
+          </div>}
+        </div>}
+        {command?.reason && <p className="ci-detail">{command.reason}</p>}
+        {(command?.networkHost || !!command?.extraPermissions?.length) && <div className="ci-chips">
+          {command.networkHost && <span className="ci-warning">
+            <Glyph name="globe" size={14} />{zh ? "网络" : "Network"} · {command.networkHost}
+          </span>}
+          {command.extraPermissions?.map(value => <span className="ci-warning" key={value}>
+            <Glyph name="shield" size={14} />{zh ? "额外权限" : "Extra permission"} · {value}
+          </span>)}
+        </div>}
+        {facts.length > 0 && <dl className="ci-facts">
+          {facts.map(({ name, values }) => <div key={name}>
+            <dt>{name}</dt>{values.map(value => <dd key={value}><code>{value}</code></dd>)}
+          </div>)}
+        </dl>}
+        {more && (command || diffs?.length ? <p className="ci-detail">{more}</p> : <pre className="ci-console">{more}</pre>)}
+        {diffs?.map((diff, index) => (
+          <details className="ci-fold" key={`${index} ${diff.path}`} open={index === 0}>
+            <summary>
+              <ChevronIcon size={14} /><FilePath path={diff.path} />{diff.newPath && <>→<FilePath path={diff.newPath} /></>}
+            </summary>
+            <ChatDiffView diff={{ ...diff, patch: diff.unifiedDiff }} />
+            {!diff.unifiedDiff && diff.oldText === undefined && diff.newText === undefined &&
+              <p className="ci-detail">{zh ? "未提供差异内容" : "No diff provided"}</p>}
+            {diff.truncated && <div className="ci-caution"><WarnIcon size={16} />{truncated}</div>}
+          </details>
+        ))}
+      </div>
+      {interaction.truncated && <div className="ci-caution" role="alert"><WarnIcon size={16} />{truncated}</div>}
+      {error && <div className="ci-alert" role="alert"><WarnIcon size={16} />{error}</div>}
+      <div className="ci-foot">
+        {decisions.some(d => d.comment !== "none") && <textarea className="ci-note" rows={1} aria-label={placeholder}
+          placeholder={placeholder} disabled={busy} value={feedback} onChange={e => setFeedback(e.target.value)} />}
+        <div className="ci-actions">
+          {ordered.map(d => {
+            const guard = approves(d) && (hasDefault || d.requiresConfirmation || !interaction.allowApproveShortcut || d.scope === "persistent");
+            const scoped = d.scope && !(d.scope === "once" && !approves(d)) && !labelAlreadyShowsScope(d.label, d.scope);
+            return <button type="button" key={d.id} title={d.description}
+              data-default-focus={d.defaultFocus || undefined}
+              data-noted={d.comment !== "none" && !!feedback.trim() || undefined}
+              className={d === lead && !hasDefault ? "ci-primary" : undefined}
+              disabled={busy || (d.comment === "required" && !feedback.trim())}
+              onKeyDown={event => {
+                if (event.key === "Enter" && (guard || event.nativeEvent.isComposing || event.repeat)) event.preventDefault();
+              }}
+              onClick={() => decide(d)}>
+              {d.label}{scoped && <> <small>{scope[d.scope!]}</small></>}
+            </button>;
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}

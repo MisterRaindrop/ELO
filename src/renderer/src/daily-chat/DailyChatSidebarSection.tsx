@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import type { Language } from "../../../shared/contracts";
 import { compareDailyChatSummaries, DAILY_CHAT_MAX_TITLE_CHARS, type DailyChatSummary } from "../../../shared/daily-chat";
 import { InlineTextEdit } from "../InlineTextEdit";
+import { formatCompactRelativeTime, useMinuteClock } from "../session/compact-time";
 import { PinIcon } from "../session/WorktreeContextMenu";
 import { ChevronIcon, MoreIcon } from "../shell/icons";
 import { dailyChatError, dailyChatOverlaySkin } from "./use-daily-chats";
@@ -63,6 +64,7 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
   const [menu, setMenu] = useState<MenuPosition>();
   const [error, setError] = useState("");
   const menuRef = useRef<HTMLDivElement>(null);
+  const nowMs = useMinuteClock(sidebarVisible);
 
   const sorted = useMemo(() => {
     const unique = new Map<string, DailyChatSummary>();
@@ -130,7 +132,7 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
   }, [onRename, run]);
 
   const renderRow = (chat: DailyChatSummary) => (
-    <DailyChatRow key={chat.id} chat={chat} t={t} active={chat.id === activeChatId}
+    <DailyChatRow key={chat.id} chat={chat} t={t} nowMs={nowMs} active={chat.id === activeChatId}
       renaming={renaming === chat.id} menuOpen={menuChat?.id === chat.id} menuId={menuId}
       sidebarVisible={sidebarVisible} onMenu={setMenu} onOpenChat={onOpenChat}
       onPin={togglePin} onFinishRename={finishRename} />
@@ -212,10 +214,11 @@ export const DailyChatSidebarSection = memo(function DailyChatSidebarSection({
 });
 
 const DailyChatRow = memo(function DailyChatRow({
-  chat, t, active, renaming, menuOpen, menuId, sidebarVisible, onMenu, onOpenChat, onPin, onFinishRename,
+  chat, t, nowMs, active, renaming, menuOpen, menuId, sidebarVisible, onMenu, onOpenChat, onPin, onFinishRename,
 }: {
   chat: DailyChatSummary;
   t: (typeof copy)[Language];
+  nowMs: number;
   active: boolean;
   renaming: boolean;
   menuOpen: boolean;
@@ -230,6 +233,8 @@ const DailyChatRow = memo(function DailyChatRow({
   const tone = waiting ? "waiting" : chat.status === "working" ? "working" : chat.unread ? "unread" : undefined;
   const status = waiting ? t.wait : tone === "working" ? t.write : t.unread;
   const pin = chat.pinned ? t.unpin : t.pin;
+  const activityMs = Math.max(Date.parse(chat.updatedAt ?? "") || 0, Date.parse(chat.createdAt ?? "") || 0);
+  const timeLabel = tone === "working" ? "now" : formatCompactRelativeTime(activityMs, nowMs);
   return (
     <li className="daily-chat-sidebar__row" data-active={active || undefined} data-menu-open={menuOpen || undefined}
       onContextMenu={(event) => {
@@ -247,6 +252,7 @@ const DailyChatRow = memo(function DailyChatRow({
           title={chat.title} onClick={() => onOpenChat(chat.id)}>
           {chat.pinned ? <PinIcon size={13} /> : null}
           <span className="daily-chat-sidebar__name">{chat.title}</span>
+          {timeLabel ? <span className="daily-chat-sidebar__time" aria-hidden="true">{timeLabel}</span> : null}
           {tone ? <span className="daily-chat-sidebar__dot" data-tone={tone}
             data-unread={chat.unread || undefined} role="img" aria-label={status} title={status} /> : null}
         </button>

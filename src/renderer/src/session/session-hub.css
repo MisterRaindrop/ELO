@@ -6,6 +6,7 @@
 .sidebar-menu {
   --sidebar-hover: var(--mac-hover, var(--mac-control));
   --sidebar-active: var(--mac-selection);
+  --sidebar-selected: rgba(255, 255, 255, 0.09);
   --sidebar-waiting: var(--mac-orange, #ff9f0a);
   --sidebar-waiting-text: var(--mac-orange-text, color-mix(in srgb, var(--mac-orange, #ff9f0a) 82%, var(--mac-text)));
   --sidebar-working: var(--mac-blue, #0a84ff);
@@ -15,6 +16,10 @@
   --sidebar-done: var(--mac-accent, #30d158);
   --sidebar-done-text: var(--mac-accent-text, var(--mac-accent-strong));
   --sidebar-done-read: color-mix(in srgb, var(--mac-accent, #30d158) 42%, var(--mac-tertiary));
+}
+
+[data-theme="light"] .session-hub {
+  --sidebar-selected: rgba(20, 20, 19, 0.075);
 }
 
 .session-hub {
@@ -183,36 +188,6 @@
   flex-direction: column;
   gap: 2px;
   padding: 2px 0 6px;
-}
-
-.sidebar-workspace-links {
-  display: flex;
-  gap: 4px;
-  padding-bottom: 6px;
-}
-
-.sidebar-workspace-links button {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  height: 30px;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  font: inherit;
-  font-size: 12px;
-  color: var(--elo-secondary);
-  background: transparent;
-  border: 1px solid var(--elo-border);
-  border-radius: 7px;
-  white-space: nowrap;
-  padding: 0 2px;
-}
-
-.sidebar-workspace-links button:hover,
-.sidebar-workspace-links button[aria-current] {
-  background: var(--elo-hover);
-  color: var(--elo-fg);
 }
 
 .sidebar-nav-item {
@@ -811,14 +786,16 @@
 .session-hub__list--projects {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   overflow-y: hidden;
   padding-bottom: 0;
 }
 
-.session-hub__list--projects > :is(.sidebar-nav-list, .sidebar-workspace-links, .sidebar-workspaces-head) {
+/* Rows 1–2 sit outside .session-hub__projects's scroll viewport, so keeping them
+   transparent preserves the sidebar's native vibrancy and skin material cleanly. */
+.session-hub__list--projects > :is(.sidebar-nav-list, .sidebar-workspaces-head) {
   z-index: 1;
-  background: var(--elo-sidebar, var(--mac-sidebar));
+  background: transparent;
 }
 
 .session-hub__projects {
@@ -845,8 +822,9 @@
   background: transparent;
 }
 
-.glide--sidebar {
-  border-radius: 7px;
+.session-hub__list .glide--sidebar {
+  border-radius: 10px;
+  background: var(--sidebar-selected);
 }
 
 .sidebar-empty {
@@ -1985,6 +1963,7 @@
   --mac-text: var(--skin-text);
   --mac-secondary: var(--skin-muted);
   --mac-tertiary: var(--skin-muted);
+  --elo-secondary: color-mix(in srgb, var(--skin-text), var(--skin-muted));
   color: var(--skin-text);
 }
 

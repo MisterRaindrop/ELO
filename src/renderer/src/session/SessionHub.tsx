@@ -30,8 +30,6 @@ import { Presence } from "../Presence";
 import {
   AutopilotIcon,
   BotCompanionIcon,
-  CalendarClockIcon,
-  ChatIcon,
   ChatModeIcon,
   ChevronIcon,
   EloBrandIcon,
@@ -322,8 +320,6 @@ const copy = {
   "zh-CN": {
     sidebar: "侧栏",
     search: "搜索",
-    searchChats: "对话搜索",
-    automation: "自动化",
     locate: "在侧栏定位当前会话",
     modeSwitch: "模式切换",
     back: "后退 (⌘[)",
@@ -407,8 +403,6 @@ const copy = {
   en: {
     sidebar: "Sidebar",
     search: "Search",
-    searchChats: "Chat search",
-    automation: "Automations",
     locate: "Locate current session in sidebar",
     modeSwitch: "Mode switch",
     back: "Back (⌘[)",
@@ -646,10 +640,7 @@ export function SessionHub({
   onCleanupWorktrees,
   onWorktreeDeleted,
   onSearch,
-  searchActive,
-  onOpenSearch,
   onOpenSettings,
-  onOpenAutomation = () => onOpenSettings("automation"),
   sidebarVisible = true,
   collapseSidebarRef,
   onCollapseSidebar,
@@ -2123,15 +2114,6 @@ export function SessionHub({
                     }} />
                 ) : null}
               </div>
-              <div className="sidebar-workspace-links">
-                {onOpenSearch && <button type="button" aria-current={searchActive ? "page" : undefined}
-                  title={`${t.searchChats} (⇧⌘F)`} onClick={onOpenSearch}>
-                  <ChatIcon size={14} />{t.searchChats}
-                </button>}
-                <button type="button" title={t.automation} onClick={onOpenAutomation}>
-                  <CalendarClockIcon size={14} />{t.automation}
-                </button>
-              </div>
               <div className="sidebar-workspaces-head">
                 <span className="sidebar-workspaces-head__title" title={filteredHosts.join(", ") || undefined}>
                   {projectsTitle}
@@ -2218,6 +2200,7 @@ export function SessionHub({
                   machines={visibleFolders}
                   onMoveHost={moveHost}
                   onFolderMenu={(id, x, y) => openMenu({ kind: "folder", id, x, y })}
+                  hideWorktrees={viewSettings.hideWorktrees}
                   hideMainCheckout={viewSettings.hideMainCheckout}
                   sessionState={(session) => runtimeLabel(session, language, connectedSessionIds.has(session.id))}
                   language={language}

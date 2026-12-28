@@ -19,6 +19,9 @@ export const ChatTab = memo(function ChatTab({ chat, actions, ...props }: ChatTa
   const onForkSideChat = useCallback<NonNullable<ChatViewProps["onForkSideChat"]>>(
     (options) => actions.current.fork(id, options), [actions, id],
   );
+  const onSideAsk = useCallback<NonNullable<ChatViewProps["onSideAsk"]>>(
+    (citation) => actions.current.sideAsk(citation), [actions],
+  );
   const onPromptRevealed = useCallback((request: number) => actions.current.promptRevealed(request), [actions]);
   const onShareOpened = useCallback((request: number) => actions.current.shareOpened(request), [actions]);
   const onOpenQuota = useCallback(() => actions.current.openQuota(), [actions]);
@@ -38,6 +41,7 @@ export const ChatTab = memo(function ChatTab({ chat, actions, ...props }: ChatTa
         onShareOpened={onShareOpened}
         onOpenQuota={onOpenQuota}
         onForkSideChat={onForkSideChat}
+        onSideAsk={onSideAsk}
         onHandoff={onHandoff}
         onContinueInTerminal={onContinue}
       />

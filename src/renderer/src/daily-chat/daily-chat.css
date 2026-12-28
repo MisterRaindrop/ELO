@@ -115,6 +115,19 @@
   white-space: nowrap;
 }
 
+.daily-chat-sidebar__time {
+  flex: none;
+  margin-inline-start: auto;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--elo-muted, var(--mac-tertiary));
+  white-space: nowrap;
+}
+
+.daily-chat-sidebar__row:is(:hover, :focus-within, [data-menu-open="true"]) .daily-chat-sidebar__time {
+  display: none;
+}
+
 .daily-chat-sidebar__dot {
   width: 7px;
   height: 7px;
@@ -122,6 +135,14 @@
   margin-inline-start: auto;
   border-radius: 50%;
   background: var(--sidebar-waiting, var(--mac-orange));
+}
+
+.daily-chat-sidebar__time + .daily-chat-sidebar__dot {
+  margin-inline-start: 0;
+}
+
+.daily-chat-sidebar__row:is(:hover, :focus-within, [data-menu-open="true"]) .daily-chat-sidebar__dot {
+  margin-inline-start: auto;
 }
 
 .daily-chat-sidebar__dot[data-tone="working"] { background: var(--sidebar-working, var(--mac-blue)); }
@@ -236,6 +257,7 @@
  * order, so the change animates layer by layer instead of snapping.
  */
 .daily-chat {
+  container: daily-chat / inline-size;
   --fc-ink: var(--elo-fg, var(--mac-text));
   --fc-ink-hover: var(--mac-primary-hover, var(--fc-ink));
   --fc-on-ink: var(--elo-bg, var(--mac-on-primary));
@@ -328,7 +350,7 @@
    the top, so its heading stays within reach. */
 .daily-chat .new-session__page {
   justify-content: safe center;
-  padding: 20px 28px clamp(56px, 11vh, 116px);
+  padding: 20px var(--chat-gutter, 24px) clamp(56px, 11vh, 116px);
 }
 
 .daily-chat .new-session__heading {
@@ -397,13 +419,28 @@
 .daily-chat__targets button:hover { text-decoration: underline; }
 .daily-chat__notice { padding-inline: 12px; }
 /* The dismiss button lines up with the dock's card above it and shares its capsule shape. */
-.daily-chat__recovery { padding: 0 clamp(20px, 3vw, 48px) 10px; text-align: end; }
+@container daily-chat (max-width: 799px) {
+  .daily-chat-draft, .daily-chat__recovery { --chat-gutter: 16px; }
+}
+
+@container daily-chat (max-width: 559px) {
+  .daily-chat-draft, .daily-chat__recovery { --chat-gutter: 12px; }
+}
+
+.daily-chat__recovery {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: calc(var(--chat-width, 720px) + 2 * var(--chat-gutter, 24px));
+  margin-inline: auto;
+  padding: 0 var(--chat-gutter, 24px) 10px;
+  text-align: end;
+}
 .daily-chat__recovery .daily-chat-button { padding-inline: 12px; border-radius: 999px; }
 
 .daily-chat-draft__content {
   container-type: inline-size;
   anchor-scope: all;
-  width: min(660px, 100%);
+  width: min(var(--chat-width, 720px), 100%);
 }
 
 .daily-chat-draft__composer {
@@ -534,17 +571,11 @@
   background: var(--mac-danger-soft);
 }
 
-/* The dock card keeps one 14px inset for everything it holds. The message box adds the rest of the
-   text inset, and the bar sits flush, which puts its controls where the draft card has them. */
+/* Existing conversations share Work Chat’s composer and textarea metrics. */
 .daily-chat .chat-composer {
   grid-template-columns: minmax(0, 1fr);
   container-type: inline-size;
-  padding: 12px 14px 14px;
-}
-
-.daily-chat .chat-composer > textarea {
-  min-height: 30px;
-  padding: 4px 8px;
+  border-radius: 16px;
 }
 
 .daily-chat .chat-composer :is(.chat-citations, .chat-composer__snapshots, .chat-composer__images-wrap) { padding: 4px 8px 6px; }
@@ -554,11 +585,11 @@
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
-  padding: 6px 0 0 2px;
+  padding: 0 0 0 2px;
 }
 
 /* The line above the dock card starts where the card's text does. */
-.daily-chat .chat-view__status { padding-inline: 23px; }
+.daily-chat .chat-view__status { padding-inline: 17px; }
 
 /*
  * The send circle, and the dock's stop circle beside it. Crisp ink that lifts a touch on hover and

@@ -41,6 +41,16 @@ function setup(initial = page(1, [row("first")]), getBinding?: () => DailyChatTa
 }
 
 describe("daily chat feed", () => {
+  it("applies active turn metadata and clears it when the next head omits it", async () => {
+    const { push, current } = setup();
+    await vi.waitFor(() => expect(current().status).toBe("idle"));
+    const activeTurn = { id: "turn", startedAt: 10, waitedMs: 5 };
+    push({ chatId: "chat", snapshotVersion: 2, head: { ...base, status: "working", activeTurn } });
+    expect(current().activeTurn).toEqual(activeTurn);
+    push({ chatId: "chat", snapshotVersion: 3, head: base });
+    expect(current().activeTurn).toBeUndefined();
+  });
+
   it("begins with a snapshot and merges incremental events by id in transcript order", async () => {
     const { feed, current, push, client } = setup(page(1, [row("a"), row("b")], "older"));
     expect(current().status).toBe("starting");

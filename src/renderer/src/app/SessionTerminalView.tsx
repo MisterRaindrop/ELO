@@ -1,6 +1,7 @@
 import { memo, useLayoutEffect, useRef, type RefObject } from "react";
 import { ipcChannels, type OpenTerminalInput, type TerminalOpenReply } from "../../../shared/contracts";
 import { TerminalView } from "../terminal";
+import type { ScrollIntent } from "../terminal/scroll-intent";
 import type { TerminalWorkspacePaneProps } from "./TerminalWorkspacePane";
 import { isTransientTerminalError, terminalRetryDelay } from "./terminal-reconnect";
 import { terminalOpenFailureMessage } from "./workspace-helpers";
@@ -8,6 +9,7 @@ import { terminalOpenFailureMessage } from "./workspace-helpers";
 interface SessionTerminalViewProps extends Pick<TerminalWorkspacePaneProps,
   "colorScheme" | "displaySettings" | "language" | "subscribeData" | "subscribeExit" | "terminalSkinAppearance"> {
   sessionId: string;
+  parked?: boolean;
   hostId: string;
   connectionId: string | null;
   subscriptionGeneration?: number;
@@ -27,8 +29,10 @@ interface SessionTerminalViewProps extends Pick<TerminalWorkspacePaneProps,
 export const SessionTerminalView = memo(function SessionTerminalView({
   sessionId, hostId, connectionId, subscriptionGeneration, recoveryActive, fileLinkCwd, canSplit,
   reconnectPaused, retryRequest, hasHistory, active, takeFocus, actions, colorScheme, displaySettings, language,
-  subscribeData, subscribeExit, terminalSkinAppearance,
+  subscribeData, subscribeExit, terminalSkinAppearance, parked,
 }: SessionTerminalViewProps) {
+  // Retain just the reading anchor when the parking policy evicts the grid.
+  const parkedScroll = useRef<{ connectionId: string; intent: ScrollIntent } | undefined>(undefined);
   // TerminalView still measures the grid and initiates reconnect after an exit.
   // While an open is backing off, its periodic ready calls only refresh the grid.
   const retry = useRef<{
@@ -133,11 +137,14 @@ export const SessionTerminalView = memo(function SessionTerminalView({
     if (retry.grid) retry.open?.(...retry.grid);
   }, [retryRequest]);
 
+  if (parked) return <div className="terminal-parked" aria-hidden="true" />;
+
   // New connections arrive after onReady. A connection already present at mount
   // belongs to a prior view, including views lost to an error boundary.
   return (
     <TerminalView
       restoreFromMirror="park-first"
+      parkedScroll={parkedScroll}
       recoveryActive={recoveryActive}
       subscriptionGeneration={subscriptionGeneration}
       fileLinkHostId={hostId}

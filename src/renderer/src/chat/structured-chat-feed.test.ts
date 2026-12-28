@@ -23,6 +23,22 @@ const head = (status: ChatSnapshot["status"] = "idle") => ({ agent: "codex", sta
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("a structured chat's feed", () => {
+  it("applies active turn metadata and clears it when the next head omits it", async () => {
+    const ipc = bridge(() => ({ version: 1, snapshot: { ...head(), events: [] } }));
+    const feed = new StructuredChatFeed("c", { bridge: ipc.value });
+    feed.subscribe(vi.fn());
+    await flush();
+    const current = () => feed.getSnapshot();
+    const push = ipc.push;
+    const base = head();
+    const activeTurn = { id: "turn", startedAt: 10, waitedMs: 5 };
+    push({ chatId: "c", version: 2, head: { ...base, status: "working", activeTurn } });
+    expect(current().activeTurn).toEqual(activeTurn);
+    push({ chatId: "c", version: 3, head: base });
+    expect(current().activeTurn).toBeUndefined();
+    feed.dispose();
+  });
+
   it("isolates the same chat id on different window bridges", async () => {
     const windows = [0, 1].map(() => bridge(() => ({ version: 0, snapshot: { ...head(), events: [] } })));
     const feeds = windows.map(({ value }) => new StructuredChatFeed("c", { bridge: value }));

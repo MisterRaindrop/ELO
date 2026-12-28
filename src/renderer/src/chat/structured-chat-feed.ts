@@ -10,6 +10,7 @@ import type {
   ChatPrompt as SharedChatPrompt,
   ChatSnapshot as SharedChatSnapshot,
   ChatStatus as SharedChatStatus,
+  ChatInteractionAnswer,
   ChatTargetSelection,
   CreateStructuredChatInput,
   CreateStructuredChatResult,
@@ -162,9 +163,13 @@ export class StructuredChatFeed implements ChatFeed {
     }
   }
 
-  async answer(promptId: string, optionIds: readonly string[], text?: string): Promise<void> {
+  async answer(promptId: string, optionIds: readonly string[], text?: string, structured?: ChatInteractionAnswer): Promise<void> {
     try {
-      await this.bridge.invoke(ipcChannels.structuredChatAnswer, { chatId: this.chatId, promptId, optionIds: [...optionIds], ...(text !== undefined ? { text } : {}) });
+      await this.bridge.invoke(ipcChannels.structuredChatAnswer, {
+        chatId: this.chatId, promptId, optionIds: [...optionIds],
+        ...(text !== undefined ? { text } : {}),
+        ...(structured ? { structured } : {}),
+      });
     } catch (error) {
       throw userError(error);
     }

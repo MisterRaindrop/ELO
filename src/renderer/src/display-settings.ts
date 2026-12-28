@@ -126,6 +126,20 @@ export const uiZoomRange = { min: 75, max: 150, step: 5 } as const;
 
 export const DISPLAY_SETTINGS_STORAGE_KEY = "moshi-hub.display-settings";
 
+// Both font pickers accept free-form CSS stacks. Keep their stored values usable as CSS.
+export const fontPresets = {
+  "google-sans": '"ELO Sans", "ELO CJK", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif',
+  inter: '"Inter Variable", "Inter", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif',
+  system: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif',
+} as const;
+
+export function normalizeFontFamily(value: unknown): string {
+  const family = typeof value === "string" ? value.trim().slice(0, 200) : "";
+  if (!family || family === "google-sans") return fontPresets["google-sans"];
+  if (family === "inter" || family === "system") return fontPresets[family];
+  return family;
+}
+
 export const defaultDisplaySettings: DisplaySettings = {
   ...defaultTerminalPreferences,
   appearance: "system",
@@ -134,7 +148,7 @@ export const defaultDisplaySettings: DisplaySettings = {
   editorThemeLight: "same-as-app",
   editorThemeDark: "same-as-app",
   uiZoomPercent: 100,
-  appFontFamily: "",
+  appFontFamily: fontPresets["google-sans"],
   showTitlebarAppName: true,
   reduceVisualEffects: false,
   performanceMode: false,
@@ -174,7 +188,7 @@ export const defaultDisplaySettings: DisplaySettings = {
   showClassicStatusBar: false,
   showGitIgnoredFiles: true,
   messageFontSize: 14,
-  messageLineHeight: 1.7,
+  messageLineHeight: 1.58,
   messageWidth: 640,
   profileDisplayName: "",
   profileAvatarDataUrl: "",
@@ -208,6 +222,7 @@ function normalizeTerminalFontSize(value: unknown): number {
 
 function inRange(value: unknown, range: { min: number; max: number; step: number }, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  if (value === fallback) return fallback;
   const snapped = Math.round((value - range.min) / range.step) * range.step + range.min;
   const rounded = Math.round(snapped * 100) / 100;
   return rounded < range.min || rounded > range.max ? fallback : rounded;
@@ -295,7 +310,7 @@ function normalizeDisplaySettings(parsed: Partial<DisplaySettings>): DisplaySett
     editorThemeDark: typeof parsed.editorThemeDark === "string" && editorThemes.has(parsed.editorThemeDark)
       ? parsed.editorThemeDark as EditorThemeSlotMode : "same-as-app",
     uiZoomPercent: inRange(parsed.uiZoomPercent, uiZoomRange, defaultDisplaySettings.uiZoomPercent),
-    appFontFamily: typeof parsed.appFontFamily === "string" ? parsed.appFontFamily.trim().slice(0, 200) : "",
+    appFontFamily: normalizeFontFamily(parsed.appFontFamily),
     showTitlebarAppName: parsed.showTitlebarAppName !== false,
     reduceVisualEffects: parsed.reduceVisualEffects === true,
     performanceMode: parsed.performanceMode === true,

@@ -12,7 +12,7 @@ export interface LaunchModelOption {
 }
 
 export function launchModelOptions(agent: TerminalAgentSpec, local: readonly BrainModelOption[]): LaunchModelOption[] {
-  if (agent.id === "claude" || agent.id === "codex") {
+  if (agent.id === "claude" || agent.id === "codex" || agent.id === "antigravity") {
     const unique = new Map<string, BrainModelOption>();
     for (const option of local.filter((entry) => entry.provider === agent.id)) {
       const previous = unique.get(option.id);
@@ -21,7 +21,7 @@ export function launchModelOptions(agent: TerminalAgentSpec, local: readonly Bra
     const options = [...unique.values()];
     if (options.length) return options.map((option) => ({ ...option, supportedEfforts: option.supportedEfforts.filter((effort): effort is NewSessionEffort => effort !== "auto"), fallback: option.catalogSource === "fallback" }));
     if (agent.id === "claude") return ["opus", "sonnet", "haiku"].map((id) => ({ id, label: id, fallback: true,
-      supportedEfforts: id === "haiku" ? ["low", "medium", "high"] : agent.efforts }));
+      supportedEfforts: id === "opus" ? ["low", "medium", "high", "max"] : ["low", "medium", "high"] }));
   }
   return (agent.models ?? []).map((option) => ({ ...option, fallback: true }));
 }

@@ -107,6 +107,7 @@ interface Runtime {
   record: DailyChatRecord;
   status: DailyChatStatus;
   prompt?: ChatPrompt;
+  plan?: ChatSnapshot["plan"];
   model?: string;
   turn?: ActiveTurn;
   adapter?: AdapterSlot;
@@ -548,12 +549,36 @@ export class DailyChatService implements DailyChatOperations {
       if (chat.prompt?.id !== req.promptId || !slot?.adapter.answerPrompt || chat.turn?.cancel) {
         throw new Error("这个问题已结束。");
       }
-      const { optionIds, text } = req.answer;
+      let answer = req.answer;
+      // Decode only the explicit preload frame. Direct service clients use the typed request.
+      if (!answer.structured && answer.optionIds?.length === 1 && answer.optionIds[0] === "elo:interaction:v2") {
+        if (typeof answer.text !== "string" || answer.text.length > 100_000) throw new Error("这个回答无效。");
+        try {
+          answer = JSON.parse(answer.text);
+        } catch {
+          throw new Error("这个回答无效。");
+        }
+        if (!answer?.structured) throw new Error("这个回答无效。");
+      }
+      const { optionIds, text, structured } = answer;
+      if (structured !== undefined) {
+        if (structured?.kind === "question") {
+          if (!Array.isArray(structured.answers) || !structured.answers.every((item) =>
+            validKey(item?.questionId) && Array.isArray(item.optionIds) && item.optionIds.every(validKey)
+            && (item.otherText === undefined || typeof item.otherText === "string"))) {
+            throw new Error("这个回答无效。");
+          }
+        } else if ((structured?.kind !== "permission" && structured?.kind !== "review")
+          || !validKey(structured.decisionId)
+          || (structured.comment !== undefined && typeof structured.comment !== "string")) {
+          throw new Error("这个回答无效。");
+        }
+      }
       if ((optionIds !== undefined && (!Array.isArray(optionIds) || !optionIds.every(validKey))) ||
           (text !== undefined && (typeof text !== "string" || text.length > 100_000 || text.includes("\0")))) {
         throw new Error("这个回答无效。");
       }
-      await slot.adapter.answerPrompt(req.promptId, req.answer);
+      await slot.adapter.answerPrompt(req.promptId, answer);
       if (chat.prompt?.id === req.promptId && chat.turn) this.setPrompt(chat, undefined);
     });
   }
@@ -746,6 +771,7 @@ export class DailyChatService implements DailyChatOperations {
     chat.live = true;
     chat.status = "working";
     chat.prompt = undefined;
+    chat.plan = undefined;
     chat.recovery = undefined;
     chat.lastActive = ++this.activityOrder;
     this.clearIdleTimer(chat);
@@ -839,6 +865,7 @@ export class DailyChatService implements DailyChatOperations {
       }
       chat.turn = undefined;
       chat.prompt = undefined;
+      chat.plan = undefined;
       chat.status = outcome.state === "completed" ? "idle" : outcome.state === "failed" ? "error" : "stopped";
       chat.lastActive = ++this.activityOrder;
       this.publishSummary(chat);
@@ -935,10 +962,11 @@ export class DailyChatService implements DailyChatOperations {
     ];
   }
 
-  private onUpdate(chat: Runtime, turn: ActiveTurn, update: DailyChatAdapterUpdate): void {
+  private onUpdate(chat: Runtime, turn: ActiveTurn, update: DailyChatAdapterUpdate & { plan?: ChatSnapshot["plan"] }): void {
     if (!this.isCurrent(chat, turn)) return;
     switch (update.kind) {
       case "events":
+        if (update.plan) chat.plan = update.plan;
         for (const id of update.remove ?? []) {
           if (turn.rows.delete(id)) {
             chat.dirty.delete(id);
@@ -1018,6 +1046,7 @@ export class DailyChatService implements DailyChatOperations {
     return {
       agent: chat.record.binding.provider, model: model ?? chat.model ?? chat.record.binding.model, status,
       ...(status === "stopped" ? { resumable: true } : {}), prompt: chat.prompt,
+      ...(chat.plan?.length ? { plan: chat.plan } : {}),
       ...(recovery ? { recovery: recovery.view, reason: recovery.view.text } : {}),
     };
   }

@@ -1,20 +1,30 @@
 /*
  * ELO v6 Flat (repo, host) Project List
- * Spacious 284px sidebar rhythm: 16px group gaps, 36px row min-height,
- * zero nested tree boxes, zero leading row clutter icons.
+ * A project and its sessions share one 34px spine: 10px inset + 16px folder + 8px gap.
+ * 32px rows sit 1px apart inside a project and 14px of air separates projects.
  */
 
 .flat-projects {
   display: flex;
   flex-direction: column;
-  gap: var(--elo-group-gap, 16px);
+  gap: 14px;
   padding: 4px 0 14px;
 }
 
+/* One type size for the whole tree; the folder, indentation and ink carry the hierarchy.
+   Two classes, because `.session-hub button { font: inherit }` outranks one. */
+.flat-projects .flat-project-group__toggle,
+.flat-projects .flat-project-group__more,
+.flat-projects .flat-project-row {
+  font-size: 13.5px;
+  line-height: 20px;
+}
+
+/* The 30px header and its first row keep the 33px pitch of the rows below them. */
 .flat-project-group {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 
 .flat-project-group__header {
@@ -22,10 +32,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  height: 28px;
-  padding: 0 4px 0 10px;
+  height: 30px;
+  padding: 0 6px 0 10px;
   border-radius: 7px;
-  color: var(--elo-muted);
+  color: var(--elo-secondary);
   transition: color 130ms var(--ease-out);
 }
 
@@ -36,7 +46,7 @@
 .flat-project-group__toggle {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
   flex: 1 1 0;
   min-width: 0;
   height: 100%;
@@ -45,9 +55,14 @@
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 12.5px;
   text-align: left;
   cursor: pointer;
+}
+
+/* The draggable toggle owns a drag that starts on its folder. */
+.flat-project-group__toggle svg {
+  flex: none;
+  pointer-events: none;
 }
 
 .flat-project-group__toggle:focus-visible {
@@ -60,8 +75,8 @@
   display: flex;
   min-width: 0;
   flex: 1 1 0;
-  font-weight: 600;
-  letter-spacing: -0.005em;
+  font-weight: 500;
+  letter-spacing: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -85,19 +100,13 @@
 
 .flat-project-group__host {
   font-size: 11.5px;
+  color: var(--elo-muted);
   flex: 0 1 auto;
   max-width: 32%;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.flat-project-group__chevron {
-  font-size: 11px;
-  opacity: 0.62;
-  margin-left: 1px;
-  flex: 0 0 auto;
 }
 
 .flat-project-group__add {
@@ -129,19 +138,18 @@
 .flat-project-group__items {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
 .flat-project-group__more {
   width: 100%;
   min-height: 30px;
-  padding: 4px 10px;
+  padding: 4px 10px 4px 34px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
   color: var(--elo-muted);
   font: inherit;
-  font-size: 12px;
   text-align: left;
   cursor: pointer;
   transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
@@ -157,19 +165,16 @@
   box-shadow: var(--mac-focus-ring);
 }
 
-/* Spacious 36px session row — Claude Desktop 13.5px optical density, NO leading clutter icon */
 .flat-project-row {
   min-width: 0;
   width: 100%;
-  min-height: var(--elo-row-min-height, 36px);
+  min-height: 32px;
   padding: 6px 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
-  color: var(--elo-fg);
+  color: var(--elo-secondary);
   font: inherit;
-  font-size: 13.5px;
-  line-height: 1.35;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -179,14 +184,20 @@
   transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
 }
 
-.flat-project-row:hover {
-  background: var(--elo-hover);
+/* Status sections and filed rows have no project header above them, so they keep the 10px inset. */
+.flat-project-group .flat-project-row {
+  padding: 6px 10px 6px 34px;
 }
 
+.flat-project-row:hover {
+  background: var(--elo-hover);
+  color: var(--elo-fg);
+}
+
+/* Selection changes the fill and the ink, never the weight, so a title keeps its width. */
 .flat-project-row--active,
 .flat-project-row--active:hover {
-  background: var(--elo-active);
-  font-weight: 500;
+  background: var(--sidebar-selected, var(--elo-active));
   color: var(--elo-fg);
 }
 
@@ -210,6 +221,12 @@
   min-width: 0;
   flex: none;
   max-width: 50%;
+  line-height: 16px;
+}
+
+/* The main checkout carries one badge more; let `main` keep its last letters despite the indent. */
+.flat-project-group .flat-project-row__meta:has(.flat-project-row__main) {
+  max-width: 56%;
 }
 
 .flat-project-row__branch[draggable="true"],
@@ -231,23 +248,28 @@
   white-space: nowrap;
 }
 
+/* A failed or disconnected row with a branch: the branch above, the state and its time below. */
 .flat-project-row__meta:has(.flat-project-row__state):has(.flat-project-row__branch) {
   display: grid;
-  grid-template-columns: auto auto minmax(0, 1fr);
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
   gap: 1px 4px;
   align-items: center;
   justify-items: end;
 }
 
 .flat-project-row__meta:has(.flat-project-row__state) .flat-project-row__branch {
-  grid-column: 3;
+  grid-column: 3 / -1;
   max-width: 100%;
 }
 
 .flat-project-row__meta:has(.flat-project-row__branch) .flat-project-row__state {
-  grid-column: 1 / -1;
+  grid-column: 1 / 4;
   grid-row: 2;
   max-width: 100%;
+}
+
+.flat-project-row__meta:has(.flat-project-row__branch) .flat-project-row__state:last-child {
+  grid-column: 1 / -1;
 }
 
 .flat-projects__idle-toggle {
@@ -255,7 +277,7 @@
   min-height: 34px;
   padding: 6px 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
   color: var(--elo-muted);
   font: inherit;
@@ -310,7 +332,12 @@
 }
 
 .flat-projects > .flat-folder__header:has(+ .flat-project-group, + .flat-projects__idle-toggle) {
-  margin-bottom: calc(3px - var(--elo-group-gap, 16px));
+  margin-bottom: calc(3px - 14px);
+}
+
+/* Projects filed in a folder breathe like the ones in the list. */
+.flat-folder > :is(.flat-project-row, .flat-project-group) + .flat-project-group {
+  margin-top: 14px;
 }
 
 .flat-folder__header[data-drop="before"] { box-shadow: 0 -2px var(--elo-blue); }
@@ -358,12 +385,18 @@
 .flat-folder__count,
 .flat-folder__state,
 .flat-project-row__state,
+.flat-project-row__time,
 .flat-project-row__location,
 .flat-project-row__main {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--elo-muted);
   white-space: nowrap;
+}
+
+.flat-project-row__time {
+  flex: none;
+  font-size: 11.5px;
 }
 
 .flat-folder__state::before,
@@ -385,13 +418,17 @@
 .flat-project-row__identity {
   display: grid;
   min-width: 0;
-  gap: 2px;
 }
 
+.flat-project-row__location {
+  line-height: 14px;
+}
+
+/* Shares its line with the time, so a narrow sidebar shortens the word, not the time. */
 .flat-project-row__state {
   overflow: hidden;
   text-overflow: ellipsis;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   max-width: 100%;
 }
 

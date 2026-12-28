@@ -1,8 +1,14 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { defaultDisplaySettings, fontPresets, loadDisplaySettings } from "./display-settings";
 
 const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+const tokens = readFileSync(new URL("./shell/redesign-tokens.css", import.meta.url), "utf8");
 const shell = readFileSync(new URL("./shell/app-shell.css", import.meta.url), "utf8");
+const chat = readFileSync(new URL("./chat/chat-view.css", import.meta.url), "utf8");
+const turnRail = readFileSync(new URL("./chat/chat-turn-rail.css", import.meta.url), "utf8");
+const processRow = readFileSync(new URL("./chat/chat-process-row.css", import.meta.url), "utf8");
+const rich = readFileSync(new URL("./markdown/rich-text.css", import.meta.url), "utf8");
 const terminal = readFileSync(new URL("./terminal/TerminalView.css", import.meta.url), "utf8");
 const rail = readFileSync(new URL("./shell/activity-rail.css", import.meta.url), "utf8");
 const panel = readFileSync(new URL("./session/session-hub.css", import.meta.url), "utf8");
@@ -15,7 +21,174 @@ function rule(selector: string, source = styles): string {
   return source.match(new RegExp(`${escaped}\\s*\\{([^}]*)}`, "s"))?.[1] ?? "";
 }
 
+/** The declarations a rule should hold but does not. */
+function missing(body: string, ...declarations: string[]): string[] {
+  return declarations.filter((declaration) => !body.includes(declaration));
+}
+
+function fontFaces(family: string): string[] {
+  return [...styles.matchAll(/@font-face\s*\{([^}]*)}/g)].map((face) => face[1]!).filter((face) => face.includes(`font-family: "${family}";`));
+}
+
+/** Whether a face's unicode-range covers a character. */
+function claims(face: string, character: string): boolean {
+  const point = character.codePointAt(0)!;
+  return [...face.matchAll(/U\+([0-9A-F]+)(?:-([0-9A-F]+))?/g)]
+    .some(([, from, to]) => parseInt(from!, 16) <= point && point <= parseInt(to ?? from!, 16));
+}
+
 describe("App workspace containment styles", () => {
+  it("loads Markdown with RichText before any Bot workspace opens", () => {
+    const views = readFileSync(new URL("./bot/ExecutionViews.tsx", import.meta.url), "utf8");
+    expect(views).toContain('import "../markdown/rich-text.css";');
+    expect(bot).not.toContain(".bot-markdown pre {");
+    expect(rich).toMatch(/\.bot-markdown > :first-child,[^{]+\{ margin-top: 0; }/);
+    expect(rich).toMatch(/\.bot-markdown > :last-child,[^{]+\{ margin-bottom: 0; }/);
+    expect(rule(".bot-markdown :is(p, ul, ol, blockquote, pre)", rich)).toContain("margin: 0 0 0.6em;");
+    expect(rule(".bot-markdown pre", rich)).toContain("background: var(--bot-fill");
+  });
+
+  it("bundles its type and keeps Chinese Regular or heavier beside light Latin", () => {
+    // Inter stays available to people who pick it.
+    expect(styles).toContain('@import "@fontsource-variable/inter";');
+    const [sans, reading] = fontFaces("ELO Sans");
+    const [code] = fontFaces("Google Sans Code");
+    expect(missing(sans!, './fonts/GoogleSansFlex-latin.woff2"', "font-weight: 100 1000;")).toEqual([]);
+    expect(missing(reading!, "font-weight: 400;", 'font-variation-settings: "wght" 350;')).toEqual([]);
+    expect(missing(code!, './fonts/GoogleSansCode-latin.woff2"', "font-weight: 300 800;")).toEqual([]);
+    const cjk = fontFaces("ELO CJK");
+    expect(cjk.map((face) => [face.match(/local\("([^"]+)"\)/)?.[1], face.match(/font-weight: ([\d ]+);/)?.[1]])).toEqual([
+      ["PingFangSC-Regular", "100 449"],
+      ["PingFangSC-Medium", "450 549"],
+      ["PingFangSC-Semibold", "550 1000"],
+    ]);
+    for (const face of cjk) {
+      expect([..."中，。「！—…→✓Ωж"].filter((character) => claims(sans!, character) || !claims(face, character))).toEqual([]);
+      expect([..."Agé09“”·"].filter((character) => !claims(sans!, character) || claims(face, character))).toEqual([]);
+    }
+    expect(missing(rule(":root"), `--mac-font: ${fontPresets["google-sans"]};`,
+      '--mac-mono: "Google Sans Code", "SF Mono", ui-monospace, Menlo, monospace;', "-webkit-font-smoothing: auto;")).toEqual([]);
+    // Every bundled file is credited, with the licence itself.
+    const notice = readFileSync(new URL("./fonts/OFL-NOTICE.txt", import.meta.url), "utf8");
+    const files = [...styles.matchAll(/url\("\.\/fonts\/([^"]+)"\)/g)].map((match) => match[1]!);
+    expect(missing(notice, ...files, "Google Sans Flex", "Google Sans Code", "SIL OPEN FONT LICENSE Version 1.1")).toEqual([]);
+  });
+
+  it("sets the chat in light Google Sans Flex, with its own axes for headings, bold, italics and code", () => {
+    const axes = 'font-variation-settings: "ROND" var(--gsf-rond), "wdth" var(--gsf-wdth) var(--gsf-wght,);';
+    expect(missing(rule(".chat-view", chat), `--chat-font: ${fontPresets["google-sans"]};`, "--gsf-rond: 0;", "--gsf-wdth: 94;",
+      "--gsf-wght: initial;", "font-weight: 350;", axes, "font-variant-ligatures: no-contextual;", "-webkit-font-smoothing: auto;")).toEqual([]);
+    expect(missing(rule(":is(h1, h2)"), "--gsf-rond: 20;", "--gsf-wdth: 100;", "letter-spacing: -0.015em;")).toEqual([]);
+    expect(missing(rule(":is(h3, h4, h5, h6)"), "--gsf-rond: 20;", "--gsf-wdth: 96;", "letter-spacing: -0.008em;")).toEqual([]);
+    // An axis changed through its variable does nothing until the settings are declared again.
+    expect(rule(":is(h1, h2, h3, h4, h5, h6)")).toContain(axes);
+    expect(rule(".chat-view :is(h1, h2, h3, h4, h5, h6, b, strong)", chat)).toContain(axes);
+    expect(missing(rule(":where(.chat-view) :is(b, strong)", chat), "font-weight: 600;", '--gsf-wght: , "wght" 490;')).toEqual([]);
+    expect(missing(rule(".chat-view .bot-markdown :is(i, em)", chat), "--gsf-slnt: -10;", '"slnt" var(--gsf-slnt)')).toEqual([]);
+    expect(missing(rule(":is(code, pre, kbd, samp, .xterm)"), "font-variation-settings: normal;", "font-weight: 400;", "font-variant-ligatures: none;")).toEqual([]);
+    expect(missing(rule(".chat-process__detail", processRow), "font-family: var(--mac-mono", "font-variant-ligatures: none;")).toEqual([]);
+    // Inter, the system font and custom families read at 400, on their own axes.
+    expect(missing(rule('.chat-view:is([data-chat-font="inter"], [data-chat-font="system"], [style*="--chat-font:"]:not([style*="ELO Sans"]))', chat),
+      "font-weight: 400;", "font-variation-settings: normal;")).toEqual([]);
+  });
+
+  it("shares compact text metrics across the transcript and composer", () => {
+    expect(rule(".chat-view", chat)).toContain("--chat-line-height: 1.58;");
+    expect(defaultDisplaySettings.messageLineHeight).toBe(1.58);
+    const storage = { getItem: () => JSON.stringify(defaultDisplaySettings), setItem: () => {} };
+    expect(loadDisplaySettings(storage).messageLineHeight).toBe(1.58);
+    expect(missing(rule(".chat-composer > textarea", chat), "font-family: var(--chat-font);", "min-height: 30px;", "line-height: 22px;")).toEqual([]);
+  });
+
+  it("recesses the content as a rounded sheet in the shell, with no line under the title bar", () => {
+    expect(missing(rule(":root", tokens), "--elo-shell: #111114;", "--elo-sidebar: #111114;", "--elo-bg: #08080a;")).toEqual([]);
+    expect(missing(rule('[data-theme="light"]', tokens), "--elo-shell: #f5f5f7;", "--elo-bg: #ffffff;", "--elo-card-edge: rgba(0, 0, 0, 0.08);")).toEqual([]);
+    // The chat's canvas is the same well.
+    expect(rule(":root")).toContain("--mac-window: #08080a;");
+    expect(rule(".chat-view", chat)).toContain("--chat-source: #ffffff;");
+    const titlebar = rule(".workspace__titlebar", shell);
+    expect(titlebar).toContain("background: var(--elo-shell");
+    expect(titlebar).not.toContain("border");
+    expect(missing(rule(".workspace__content"), "position: relative;", "margin: 0 8px 8px 0;", "border-radius: 12px;", "overflow: hidden;", "background: var(--elo-bg")).toEqual([]);
+    const edge = rule(".workspace__content::after");
+    expect(missing(edge, "inset: 0;", "border-radius: inherit;", "box-shadow: inset 0 0 0 0.5px var(--elo-card-edge", "pointer-events: none;", "z-index: 45;")).toEqual([]);
+    expect(rule(".hub-layout--sidebar-hidden .workspace__content")).toContain("margin: 0 8px 8px 8px;");
+    // An open title bar menu hangs over the sheet's edge and over a chat pane.
+    const level = (body: string) => Number(body.match(/z-index: (\d+);/)?.[1]);
+    expect(level(rule(".workspace__titlebar:has(.workspace__titlebar-menu)", shell)))
+      .toBeGreaterThan(Math.max(level(edge), level(rule(".structured-chat-pane", chat))));
+  });
+
+  it("draws the prompt bubble and the composer as glass, without borders", () => {
+    expect(rule("\n.chat-row--user", chat)).toContain("max-width: 80%;");
+    expect(missing(rule(".chat-row__bubble", chat), "border: 0;", "border-radius: 20px;", "padding: 9px 14px;", "box-shadow: var(--chat-bubble-shadow);")).toEqual([]);
+    expect(missing(rule(".chat-composer", chat), "border: 0;", "border-radius: 20px;", "box-shadow: var(--chat-composer-shadow);",
+      "transition: box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);")).toEqual([]);
+    expect(rule(".chat-composer:focus-within", chat)).toContain("box-shadow: var(--chat-composer-shadow-focus);");
+    expect(missing(rule(".chat-view", chat), "0 20px 44px -12px rgb(0 0 0 / 0.375)", "0 3px 10px -2px rgb(0 0 0 / 0.275)", "--chat-composer-fill: #15151a;",
+      "0 0 0 1px rgb(255 255 255 / 0.075)", "0 0 0 4px #0d0d11", "0 0 0 5px rgb(255 255 255 / 0.065)")).toEqual([]);
+    // Light, a skin and 匹配终端外观 each bring their own glass; none may inherit the dark one.
+    const glass = ["--chat-bubble-fill:", "--chat-bubble-shadow:", "--chat-float-fill:", "--chat-composer-fill:", "--chat-composer-shadow:", "--chat-composer-shadow-focus:"];
+    expect(missing(rule('[data-theme="light"] .chat-view', chat), ...glass)).toEqual([]);
+    expect(missing(rule("way round. The glass, its shade, the links and the focus ring are mixed from that palette. */\n.hub-layout[data-skin] .chat-view,\n.chat-view[data-matching-terminal]", chat), ...glass)).toEqual([]);
+    expect(rule(".chat-view__scroll", chat)).toContain("linear-gradient(to bottom, #000 calc(100% - 24px), transparent)");
+  });
+
+  it("sets turns apart and keeps a prompt's actions beside its bubble, out of the flow", () => {
+    expect(missing(rule(".chat-view", chat), "--chat-row-gap: 10px;", "--chat-column-top: 22px;", "--chat-column-bottom: 28px;", "--chat-dock-top: 8px;", "--chat-dock-bottom: 18px;")).toEqual([]);
+    expect(missing(rule("\n.chat-row--user", chat), "flex-direction: column;", "align-items: flex-end;", "margin: 8px 0 10px;", "scroll-margin-top: 24px;")).toEqual([]);
+    expect(rule(".chat-row--user:not(:first-child),\n.chat-turn--latest:not(:first-child) > .chat-row--user:first-child", chat)).toContain("margin-top: 28px;");
+    const latest = rule(".chat-turn--latest", chat);
+    expect(missing(latest, "gap: var(--chat-row-gap);", "min-height: max(0px, calc(0.75 * var(--chat-viewport-h, 0px) - 50px));")).toEqual([]);
+    // ChatView finds rows by offsetTop from the scroller, which a positioned turn would break.
+    expect(latest).not.toContain("position");
+    expect(missing(rule(".chat-row--user .chat-row-actions-wrap", chat), "position: absolute;", "inset-inline-end: 100%;", "padding-inline-end: 6px;", "top: 50%;", "translate: 0 -50%;", "margin: 0;")).toEqual([]);
+    expect(missing(rule(".chat-row--user .chat-row-actions-wrap:has(.chat-rewind-panel, .chat-row-actions__error, .chat-row-actions__feedback)", chat),
+      "position: static;", "translate: none;", "padding-inline-end: 0;", "margin-top: 4px;")).toEqual([]);
+    // Only a finished turn, the pointer and the keyboard bring actions into view.
+    const revealing = [...chat.replace(/\/\*.*?\*\//gs, "").matchAll(/([^{}]*)\{([^}]*)}/g)]
+      .filter(([, selector, body]) => selector!.includes(".chat-row-actions") && body!.includes("opacity: 1;"))
+      .flatMap(([, selector]) => selector!.split(",").map((part) => part.trim()));
+    expect(revealing).toEqual([".chat-row--turn-end .chat-row-actions", ".chat-row:hover .chat-row-actions", ".chat-row:focus-within .chat-row-actions"]);
+    expect(rule(".chat-row-actions__btn", chat)).toContain("height: 24px;");
+  });
+
+  it("rests the turn rail behind the text and marks the current turn by brightness alone", () => {
+    expect(missing(rule(".chat-turn-rail__track", turnRail), "opacity: 0.55;", "transition: opacity 300ms ease;")).toEqual([]);
+    expect(rule(".chat-turn-rail:is(:hover, :focus-within) .chat-turn-rail__track", turnRail)).toContain("opacity: 1;");
+    expect(rule(".chat-turn-rail__track button", turnRail)).toContain("height: 12px;");
+    expect(missing(rule(".chat-turn-rail__track button::before", turnRail), "width: 6px;", "height: 6px;", "border-radius: 999px;", "200ms cubic-bezier(0.16, 1, 0.3, 1)")).toEqual([]);
+    expect(missing(rule(".chat-turn-rail__track button[aria-current]::before", turnRail), "background: var(--chat-text);", "scale: 1;", "box-shadow: none;")).toEqual([]);
+    expect(rule(".chat-turn-rail__track button:is(:hover, :focus-visible)::before", turnRail)).toContain("scale: 1.25;");
+    expect(missing(rule(".chat-turn-rail__preview", turnRail), "left: calc(100% + 10px);", "border-radius: 16px;", "border: 0;")).toEqual([]);
+  });
+
+  it("keeps focus rings, links and small chrome calm", () => {
+    const light = rule('\n[data-theme="light"]');
+    expect(missing(rule(":root"), "--mac-focus-color: color-mix(in srgb, var(--chat-text, #fff) 45%, transparent);", "--mac-link: #7aa2ff;")).toEqual([]);
+    expect(missing(light, "--mac-focus-color: color-mix(in srgb, #3e63d8 55%, transparent);", "--mac-link: #3e63d8;")).toEqual([]);
+    for (const sheet of [styles, shell, chat, turnRail]) {
+      const green = [...sheet.matchAll(/([^{}]*:focus[^{}]*)\{([^}]*)}/g)].filter(([, , body]) => body!.includes("--mac-accent"));
+      expect(green.map(([, selector]) => selector!.trim())).toEqual([]);
+    }
+    expect(rule(".bot-markdown a", rich)).toContain("color: var(--mac-link");
+    expect(rule(".bot-markdown a:hover", rich)).toContain("text-decoration: underline;");
+    expect(missing(rule(".workspace-breadcrumb__host", shell), "border: 0;", "border-radius: 999px;", "background: transparent;", "font-family: inherit;")).toEqual([]);
+    expect(missing(rule(".chat-status__action", chat), "border: 0;", "border-radius: 999px;", "padding: 3px 10px;")).toEqual([]);
+    // A ring with one bright side reads as a spinner.
+    expect(rule(".chat-control-model-mark", chat)).toContain("background: var(--mac-secondary);");
+    expect(rule(".chat-control-model-mark", chat)).not.toMatch(/border(?:-top|-color)?\s*:|animation/);
+  });
+
+  it("centers the chat stream and dock with identical reading widths and gutters", () => {
+    expect(rule(".chat-view", chat)).toContain("container: chat-view / inline-size;");
+    const shared = rule(".chat-view__column,\n.chat-view__dock", chat);
+    expect(shared).toContain("max-width: calc(var(--chat-width) + 2 * var(--chat-gutter));");
+    expect(shared).toContain("margin-inline: auto;");
+    expect(shared).toContain("padding-inline: var(--chat-gutter);");
+    expect(rule(".chat-composer", chat)).toContain("container-type: inline-size;");
+  });
+
   it("isolates xterm rows and measurement descendants from CJK contextual spacing", () => {
     // All hosts (including floating terminals and skin previews) use TerminalView.
     // Put these inherited properties on .xterm, above both .xterm-rows and helpers.
@@ -69,5 +242,14 @@ describe("App workspace containment styles", () => {
       expect(sheet).not.toMatch(/transition:[^;]*padding-left/);
     }
     expect(rule(".hub-layout--sidebar-hidden .hub-sidebar-shell")).toContain("transform: translateX(calc(-1 * var(--sidebar-width");
+  });
+
+  it("keeps non-scrolling sidebar header blocks transparent so native vibrancy shows uniformly", () => {
+    const projectList = rule(".session-hub__list--projects", panel);
+    expect(projectList).toContain("grid-template-rows: auto auto minmax(0, 1fr);");
+    const fixedRows = rule(".session-hub__list--projects > :is(.sidebar-nav-list, .sidebar-workspaces-head)", panel);
+    expect(fixedRows).toContain("background: transparent;");
+    expect(fixedRows).not.toContain("--elo-sidebar");
+    expect(panel).not.toContain(".sidebar-workspace-links");
   });
 });

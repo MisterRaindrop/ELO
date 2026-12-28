@@ -31,7 +31,12 @@ export interface BrainModelCatalogDeps {
 }
 
 const allEfforts: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
+const standardEfforts: ReasoningEffort[] = ["low", "medium", "high"];
 const antigravityCache = new Map<string, { expiresAt: number; models: Promise<BrainModelOption[]> }>();
+
+function antigravityEfforts(id: string): ReasoningEffort[] {
+  return /orchestrator/iu.test(id) ? [] : [...standardEfforts];
+}
 
 async function readAntigravityModels(env: NodeJS.ProcessEnv, executable: string): Promise<BrainModelOption[]> {
   const cached = antigravityCache.get(executable);
@@ -45,7 +50,7 @@ async function readAntigravityModels(env: NodeJS.ProcessEnv, executable: string)
         const label = fields[1]?.trim();
         // Progress messages (including "Fetching available models...") are not TSV rows.
         if (fields.length !== 2 || !id || /\s/u.test(id) || !label) return [];
-        return [{ provider: "antigravity", id, label, catalogSource: "cli", supportedEfforts: [...allEfforts] }];
+        return [{ provider: "antigravity", id, label, catalogSource: "cli", supportedEfforts: antigravityEfforts(id) }];
       }));
     }).stdin?.end();
   });
@@ -128,11 +133,11 @@ async function readCodexModels(env: NodeJS.ProcessEnv): Promise<BrainModelOption
 
 function claudeFallback(): BrainModelOption[] {
   return [
-    defaultOption("claude", "Claude（默认）", "Claude (default)", [...allEfforts]),
+    defaultOption("claude", "Claude（默认）", "Claude (default)", [...standardEfforts]),
     ...["opus", "sonnet", "haiku"].map((id): BrainModelOption => ({
       provider: "claude", id, label: `Claude ${id[0]!.toUpperCase()}${id.slice(1)}（最新）`,
       labelEn: `Claude ${id[0]!.toUpperCase()}${id.slice(1)} (latest)`, catalogSource: "fallback",
-      supportedEfforts: id === "haiku" ? ["low", "medium", "high"] : [...allEfforts],
+      supportedEfforts: id === "opus" ? ["low", "medium", "high", "max"] : [...standardEfforts],
     })),
   ];
 }
@@ -225,9 +230,13 @@ export async function buildBrainModelCatalog(deps: BrainModelCatalogDeps): Promi
         if (!executable) return [];
         const discovered = await (deps.readAntigravityModels ? deps.readAntigravityModels(env) : readAntigravityModels(env, executable)).catch(() => []);
         options = [
-          defaultOption(provider, "Antigravity（默认）", "Antigravity (default)", [...allEfforts]),
-          ...discovered.filter((option) => option.id.trim()).map((option) => ({ ...option, isDefault: false })),
-        ].map((option) => ({ ...option, catalogSource: "cli", supportedEfforts: [...allEfforts] }));
+          defaultOption(provider, "Antigravity（默认）", "Antigravity (default)", [...standardEfforts]),
+          ...discovered.filter((option) => option.id.trim()).map((option) => ({
+            ...option,
+            isDefault: false,
+            supportedEfforts: option.supportedEfforts.length ? option.supportedEfforts : antigravityEfforts(option.id),
+          })),
+        ].map((option) => ({ ...option, catalogSource: "cli" }));
       } else {
         const env = { ...baseEnv };
         const launch = await deps.providerAccounts?.resolveLaunchEnv(provider);

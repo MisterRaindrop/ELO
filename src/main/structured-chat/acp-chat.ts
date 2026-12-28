@@ -3,7 +3,10 @@
 // Enables all ACP-capable catalog agents (Grok, Copilot, OpenCode, OpenCode 2, MiMo Code, Pi, OMP,
 // Gemini, Antigravity, Goose, Kilocode, Kiro, Auggie, Cline, Cursor, Kimi, Qwen Code, Droid,
 // Hermes, Devin, CodeBuddy) to run directly in Moshi's Chat UI on this Mac or over SSH.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import type {
+  ChatArtifact, ChatDecision, ChatPermissionInteraction, ChatQuestion, ChatQuestionAnswer,
+} from "../../shared/chat-interaction";
 import { terminalAgent } from "../../shared/agent-catalog";
 import type { NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
 import { needsRestartToApplyPermission } from "../../shared/structured-chat-capabilities";
@@ -34,6 +37,246 @@ import {
 import type { FramedLine } from "./json-lines";
 import { acpFileEdits, TurnActivityCollector } from "./turn-activity";
 
+type JsonObject = Record<string, unknown>;
+
+function isRecord(value: unknown): value is JsonObject {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function record(value: unknown): JsonObject {
+  return isRecord(value) ? value : {};
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function mergeToolValue(previous: unknown, next: unknown): unknown {
+  if (next == null) return previous;
+  if (Array.isArray(previous) && Array.isArray(next)) {
+    // ACP content and locations are snapshots. Keep omitted entries on sparse updates.
+    if (!next.length) return previous;
+    return previous.map((part, index) => {
+      const patch = next[index];
+      if (isRecord(part) && isRecord(patch) && part.type === patch.type) {
+        return { ...part, ...patch, content: mergeToolValue(part.content, patch.content) };
+      }
+      return patch ?? part;
+    }).concat(next.slice(previous.length));
+  }
+  if (!isRecord(previous) || !isRecord(next)) return next;
+  const merged = { ...previous, ...next };
+  const before = previous.ArtifactMetadata ?? previous.artifactMetadata;
+  const after = next.ArtifactMetadata ?? next.artifactMetadata;
+  if (isRecord(before) && isRecord(after)) {
+    merged.ArtifactMetadata = { ...before, ...after };
+    delete merged.artifactMetadata;
+  }
+  return merged;
+}
+
+function artifactFromTool(callID: string, input: unknown, output: unknown, content: unknown, locations: unknown): ChatArtifact | undefined {
+  const parts = Array.isArray(content) ? content.map(record) : [record(content)];
+  const nested = parts.map((part) => record(part.content));
+  const sources = [record(input), record(output), ...parts, ...nested];
+  const metadata: JsonObject = {};
+  for (const source of sources) {
+    const fields = record(source.ArtifactMetadata ?? source.artifactMetadata);
+    for (const key of ["Title", "Summary", "Path", "Content", "UserFacing", "RequestFeedback"]) {
+      const value = fields[key] ?? fields[key[0].toLowerCase() + key.slice(1)];
+      if (value !== undefined) metadata[key] = value;
+    }
+  }
+  if (!Object.keys(metadata).length) return undefined;
+  const path = [...sources, metadata].map((source) => extractCallPaths({ rawInput: source })[0]).find(Boolean)
+    ?? extractCallPaths({ locations })[0];
+  const fileName = path?.split(/[\\/]/u).at(-1);
+  const ext = fileName?.match(/\.([^.]+)$/u)?.[1]?.toLowerCase();
+  const kind = ext === "html" || ext === "htm" ? "html" : ext === "md" ? "markdown"
+    : ext === "diff" || ext === "patch" ? "diff" : "text";
+  const mimeType = { html: "text/html", markdown: "text/markdown", diff: "text/x-diff", text: "text/plain" }[kind];
+  const body = [...sources, metadata].map((item) => stringValue(item.Content ?? item.content)).find((value) => value !== undefined)
+    ?? nested.map((part) => stringValue(part.text)).find((text) => text !== undefined)
+    ?? stringValue(content) ?? stringValue(output);
+  const summary = stringValue(metadata.Summary);
+  const requestFeedback = metadata.RequestFeedback === true;
+  const artifact: ChatArtifact = {
+    id: `acp-artifact:${path || callID}`, revision: createHash("sha256").update(body ?? callID).digest("hex"),
+    title: stringValue(metadata.Title) || fileName || summary || "Artifact",
+    toolCallId: callID, fileName, path, mimeType, kind, summary,
+    userFacing: metadata.UserFacing === true,
+    requestFeedback, reviewState: requestFeedback ? "pending" : undefined,
+  };
+  if ((kind === "html" || kind === "markdown") && body !== undefined) {
+    const bytes = Buffer.from(body);
+    let end = Math.min(bytes.length, 256 * 1024);
+    while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
+    artifact.inlineContent = bytes.toString("utf8", 0, end);
+    artifact.truncated = end < bytes.length;
+  }
+  return artifact;
+}
+
+function formField(
+  id: string,
+  schema: JsonObject,
+  required: boolean,
+  pairedOther?: { id: string; schema: JsonObject },
+) {
+  const multiple = schema.type === "array";
+  const item = multiple ? record(schema.items) : schema;
+  const values = new Map<string, unknown>();
+  const options: Array<{ id: string; label: string; description?: string; recommended?: boolean }> = [];
+  const add = (value: unknown, title?: unknown, description?: unknown): void => {
+    const optionId = `option_${options.length}`;
+    values.set(optionId, value);
+    const rawLabel = stringValue(title) ?? String(value);
+    const leadingRec = /^\s*(?:\(Recommended\)|\[Recommended\])\s+(.+)$/iu.exec(rawLabel);
+    const trailingRec = !leadingRec ? /^(.+?)\s*(?:\(Recommended\)|\[Recommended\])\s*$/iu.exec(rawLabel) : null;
+    const label = (leadingRec?.[1] ?? trailingRec?.[1] ?? rawLabel).trim();
+    options.push({
+      id: optionId,
+      label,
+      ...(stringValue(description) ? { description: stringValue(description) } : {}),
+      ...(leadingRec || trailingRec ? { recommended: true } : {}),
+    });
+  };
+  const variants = item.oneOf ?? item.anyOf;
+  let freeform = false;
+  if (Array.isArray(variants)) {
+    for (const variant of variants.map(record)) {
+      if (Object.hasOwn(variant, "const")) add(variant.const, variant.title, variant.description);
+      else if (Array.isArray(variant.enum)) variant.enum.forEach((value) => add(value));
+      else if (variant.type === "string") freeform = true;
+    }
+  } else if (Array.isArray(item.enum)) {
+    const labels = Array.isArray(item.enumNames) ? item.enumNames : [];
+    item.enum.forEach((value, index) => add(value, labels[index]));
+  } else if (item.type === "boolean") {
+    add(true, "是");
+    add(false, "否");
+  }
+  const title = stringValue(schema.title) || id;
+  const question: ChatQuestion = {
+    id, header: title, question: stringValue(schema.description) || title,
+    options, required,
+    selection: multiple ? "multiple" : options.length ? "single" : "text",
+    allowOther: Boolean(pairedOther) || !options.length || freeform || item.allowOther === true || schema.allowOther === true,
+    isSecret: schema.format === "password" || schema.writeOnly === true || item.format === "password" || item.writeOnly === true,
+    minSelections: finiteNonNeg(schema.minItems),
+    maxSelections: finiteNonNeg(schema.maxItems),
+    maxLength: finiteNonNeg(pairedOther?.schema.maxLength) ?? finiteNonNeg(schema.maxLength),
+  };
+
+  function decode(answer?: ChatQuestionAnswer): Array<[string, unknown]> {
+    const missing = (): Array<[string, unknown]> => {
+      if (required) throw new Error(`请回答必填项：${title}`);
+      return [];
+    };
+    if (!answer || answer.skipped) return missing();
+    if (!Array.isArray(answer.optionIds) || (answer.otherText != null && typeof answer.otherText !== "string")) {
+      throw new Error("无效的表单回答");
+    }
+    const selected = answer.optionIds.map((key) => {
+      if (!values.has(key)) throw new Error("无效的表单选项");
+      return values.get(key);
+    });
+    const text = answer.otherText;
+    let pairedOtherValue: string | undefined;
+    if (text !== undefined && text !== "") {
+      if (!question.allowOther) throw new Error("此题不允许自定义输入");
+      if (pairedOther) {
+        if ((typeof pairedOther.schema.maxLength === "number" && text.length > pairedOther.schema.maxLength)
+          || (typeof pairedOther.schema.minLength === "number" && text.length < pairedOther.schema.minLength)) {
+          throw new Error(`输入长度无效：${title}`);
+        }
+        pairedOtherValue = text;
+      } else if (item.type === "number" || item.type === "integer") {
+        const number = Number(text);
+        if (!text.trim() || !Number.isFinite(number) || (item.type === "integer" && !Number.isInteger(number))
+          || (typeof item.minimum === "number" && number < item.minimum)
+          || (typeof item.maximum === "number" && number > item.maximum)) throw new Error(`数字无效：${title}`);
+        selected.push(number);
+      } else {
+        if ((typeof item.maxLength === "number" && text.length > item.maxLength)
+          || (typeof item.minLength === "number" && text.length < item.minLength)) throw new Error(`输入长度无效：${title}`);
+        selected.push(text);
+      }
+    }
+    const totalCount = selected.length + (pairedOtherValue !== undefined ? 1 : 0);
+    if (!totalCount) return missing();
+    if (multiple && selected.some((value) => typeof value !== "string")) {
+      throw new Error("无效的数组选项");
+    }
+    if (totalCount < (question.minSelections ?? 0) || totalCount > (multiple ? question.maxSelections ?? Infinity : 1)
+      || new Set(answer.optionIds).size !== answer.optionIds.length) throw new Error(`选择数量无效：${title}`);
+    const entries: Array<[string, unknown]> = [];
+    if (selected.length) entries.push([id, multiple ? selected : selected[0]]);
+    if (pairedOther && pairedOtherValue !== undefined) entries.push([pairedOther.id, pairedOtherValue]);
+    return entries;
+  }
+  return { question, decode };
+}
+
+function permissionPreview(call: JsonObject): Pick<ChatPermissionInteraction, "category" | "command" | "diffs" | "permissionsSummary"> {
+  const raw = record(call.rawInput);
+  const kind = String(call.kind ?? "").trim().toLowerCase();
+  const extraPermissions = ["BypassSandbox", "bypassSandbox", "networkAccess", "network_access", "BypassApproval"]
+    .filter((key) => raw[key] === true);
+  const extras = raw.extraPermissions ?? raw.extra_permissions ?? raw.permissions ?? raw.ExtraPermissions;
+  if (typeof extras === "string") extraPermissions.push(extras);
+  else if (Array.isArray(extras)) extraPermissions.push(...extras.filter((item): item is string => typeof item === "string"));
+  else if (isRecord(extras)) extraPermissions.push(...Object.keys(extras).filter((key) => extras[key]));
+  if (kind === "execute" || kind === "command" || raw.CommandLine != null || raw.command != null || raw.cmd != null) {
+    return { category: "command", command: { display: extractCommandString(call), cwd: extractCommandCwd(call), extraPermissions } };
+  }
+  const oldText = stringValue(raw.old_string ?? raw.TargetContent ?? raw.oldText);
+  const newText = stringValue(raw.new_string ?? raw.ReplacementContent ?? raw.Content ?? raw.content ?? raw.newText);
+  const unifiedDiff = stringValue(raw.patch ?? raw.diff ?? raw.Patch ?? raw.unifiedDiff);
+  const paths = [...new Set(extractCallPaths(call))];
+  const chunks = Array.isArray(raw.ReplacementChunks) ? raw.ReplacementChunks.map(record) : [];
+  const patchPath = unifiedDiff?.match(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/mu)?.[1]
+    ?? unifiedDiff?.match(/^\+\+\+ (?:b\/)?([^\n\t]+)/mu)?.[1];
+  if (!paths.length && patchPath) paths.push(patchPath);
+  if (chunks.length) {
+    return {
+      category: "fileChange",
+      diffs: chunks.map((chunk) => ({
+        path: paths[0] ?? "文件", kind: "modify",
+        oldText: stringValue(chunk.TargetContent), newText: stringValue(chunk.ReplacementContent),
+      })),
+    };
+  }
+  if (["edit", "write", "delete", "move"].includes(kind) || oldText != null || newText != null || unifiedDiff) {
+    return {
+      category: "fileChange",
+      diffs: (paths.length ? paths : ["文件"]).map((path) => ({
+        path, oldText, newText, unifiedDiff,
+        kind: kind === "delete" ? "delete" : kind === "move" ? "rename" : "modify",
+      })),
+    };
+  }
+  if (paths.length || extraPermissions.length || raw.permissions || ["permission", "permissions", "read", "search", "fetch"].includes(kind)) {
+    return { category: "permissions", permissionsSummary: [{ scope: kind || "权限", entries: [...paths, ...extraPermissions] }] };
+  }
+  return { category: "generic" };
+}
+
+function permissionDecision(option: AcpPermissionOption): ChatDecision {
+  const kind = option.kind ?? "";
+  const scope = kind.endsWith("_always") ? "persistent" : kind.endsWith("_session") ? "session" : "once";
+  const effect = kind.startsWith("allow") ? "allow" : /^(reject|deny)/u.test(kind) ? "deny" : "cancel";
+  return {
+    id: option.optionId, label: option.name ?? ACP_OPTION_LABELS[kind] ?? option.optionId,
+    effect, scope, comment: "none", recommended: kind === "allow_once",
+    ...(effect === "allow" && scope === "persistent" ? { requiresConfirmation: true } : {}),
+  };
+}
+
+const ACP_OPTION_LABELS: Record<string, string> = {
+  allow_once: "允许一次", allow_always: "始终允许", reject_once: "拒绝一次", reject_always: "始终拒绝",
+};
+
 type RpcWaiter = {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
@@ -46,7 +289,6 @@ type AcpConfigOptionValue = { value: string; name?: string; group?: string };
 type AcpConfigOption = { id: string; category?: string; currentValue?: string; options?: AcpConfigOptionValue[] };
 type AcpModelEntry = { modelId: string; name?: string };
 type PendingAcpPermission = {
-  promptId: string;
   call: Record<string, unknown>;
   options: AcpPermissionOption[];
   resolve: (result: unknown) => void;
@@ -171,12 +413,42 @@ function parseAvailableCommands(update: Record<string, unknown>): ChatSlashComma
 
 const ACP_TOOL_KINDS = new Set(["execute", "read", "edit", "write", "delete", "move", "search", "fetch"]);
 
-const MODE_PATTERNS: Record<NewSessionPermission, RegExp> = {
-  full: /^(?:bypass|bypass[-_]?permissions|yolo|full|full[-_]?access|auto[-_]?approve|dangerously|unrestricted|dont[-_]?ask)$/iu,
-  auto: /^(?:auto|auto[-_]?edit|accept[-_]?edits|workspace[-_]?write|agent)$/iu,
-  "read-only": /^(?:plan|read[-_]?only|readonly|ask[-_]?only|chat)$/iu,
-  default: /^(?:default|normal|standard|ask|code)$/iu,
+const MODE_PATTERNS: Record<NewSessionPermission, readonly RegExp[]> = {
+  full: [
+    /^(?:bypass|bypass[-_]?permissions|yolo|full|full[-_]?access)$/iu,
+    /^(?:auto[-_]?approve|dangerously|unrestricted|dont[-_]?ask)$/iu,
+  ],
+  auto: [
+    /^auto$/iu,
+    /^(?:auto[-_]?edit|accept[-_]?edits|workspace[-_]?write|agent)$/iu,
+  ],
+  "read-only": [
+    /^(?:plan|read[-_]?only|readonly)$/iu,
+    /^(?:ask[-_]?only|chat)$/iu,
+  ],
+  default: [
+    /^default$/iu,
+    /^(?:normal|standard|ask|code)$/iu,
+  ],
 };
+
+function findBestModeMatch<T>(
+  entries: readonly T[],
+  permission: NewSessionPermission,
+  idOf: (entry: T) => string,
+  nameOf: (entry: T) => string | undefined,
+): T | undefined {
+  for (const pattern of MODE_PATTERNS[permission]) {
+    const byId = entries.find((entry) => pattern.test(idOf(entry)));
+    if (byId) return byId;
+    const byName = entries.find((entry) => {
+      const name = nameOf(entry);
+      return name ? pattern.test(name) : false;
+    });
+    if (byName) return byName;
+  }
+  return undefined;
+}
 
 export function buildAcpArgs(agent: StructuredChatAgent, launch: Pick<ConnectionLaunch, "permission" | "model">): string[] {
   const spec = terminalAgent(agent);
@@ -428,8 +700,8 @@ function selectAcpPermissionOption(
   if (decision === "allow") {
     const chosen = (permission === "full" ? options.find((opt) => opt.kind === "allow_always") : undefined)
       ?? options.find((opt) => opt.kind === "allow_once")
-      ?? options.find((opt) => opt.kind === "allow_always")
-      ?? options.find((opt) => opt.kind?.startsWith("allow"));
+      ?? (permission === "full" ? options.find((opt) => opt.kind?.startsWith("allow")) : undefined);
+    if (!chosen && permission !== "full") return undefined;
     return chosen ? { outcome: { outcome: "selected", optionId: chosen.optionId } } : { outcome: { outcome: "cancelled" } };
   }
   const rejected = options.find((opt) => opt.kind === "reject_once")
@@ -530,6 +802,8 @@ export class AcpChat implements ChatConnection {
   private readonly calls = new Map<number, RpcWaiter>();
   private nextId = 0;
   private sessionId = "";
+  private supportsFork = false;
+  private nativeSession = false;
   private readyPromise: Promise<void>;
   private closing = false;
   private finished = false;
@@ -542,13 +816,13 @@ export class AcpChat implements ChatConnection {
   private activeUserText = "";
   private activeAssistantId?: string;
   private activeAssistantText = "";
+  private assistantStart?: number;
+  private thoughtStart?: number;
   private activeThinkingId?: string;
   private activeThinkingText = "";
-  private readonly toolTitles = new Map<string, string>();
-  private readonly toolMeta = new Map<string, { rawInput: unknown; locations: unknown }>();
+  private readonly toolMeta = new Map<string, { rawKind: string; title: string; rawInput: unknown; locations: unknown; rawOutput: unknown; content: unknown }>();
   private readonly pendingCancels = new Set<() => void>();
   private readonly pendingPermissions = new Map<string, PendingAcpPermission>();
-  private readonly ownedPromptIds = new Set<string>();
   private readonly autoReviewer = new StructuredChatAutoReviewer();
   private permission: NewSessionPermission;
   private availableModes: AcpModeEntry[] = [];
@@ -558,6 +832,7 @@ export class AcpChat implements ChatConnection {
   private currentEffort?: NewSessionEffort | "auto";
   private lastContextMaxTokens?: number;
   private configOptions: AcpConfigOption[] = [];
+  private hasConfigOptions = false;
   private turnInFlight = false;
   readonly asyncTurnAcceptance = true;
   private turnSeq?: number;
@@ -691,12 +966,17 @@ export class AcpChat implements ChatConnection {
     const requestId = message.id;
     const method = message.method;
     const params = message.params && typeof message.params === "object" ? message.params as Record<string, unknown> : undefined;
+    // Flush prompt replies synchronously, before close() ends stdin.
+    let replied = false;
+    const reply = (result: unknown): void => {
+      if (!replied && !this.finished && !this.closing) {
+        replied = true;
+        this.writeJson({ jsonrpc: "2.0", id: requestId, result: result ?? null });
+      }
+    };
     void (async () => {
       try {
-        const result = await this.handleRequest(method, params);
-        if (!this.finished && !this.closing) {
-          this.writeJson({ jsonrpc: "2.0", id: requestId, result: result ?? null });
-        }
+        reply(await this.handleRequest(method, params, reply));
       } catch (error) {
         const code = error instanceof AcpError && error.code !== undefined ? error.code : -32603;
         if (!this.finished && !this.closing) {
@@ -722,12 +1002,14 @@ export class AcpChat implements ChatConnection {
   private async bootstrap(): Promise<void> {
     const initResult = await this.rpcCall<Record<string, unknown>>("initialize", {
       protocolVersion: 1,
-      clientCapabilities: {},
+      clientCapabilities: { elicitation: { form: {} } },
       clientInfo: { name: "moshi-hub", version: "1.0.0" },
     }, 60_000);
     const agentCaps = initResult?.agentCapabilities && typeof initResult.agentCapabilities === "object"
       ? initResult.agentCapabilities as Record<string, unknown>
       : undefined;
+    const fork = record(agentCaps?.sessionCapabilities).fork ?? record(agentCaps?.session_capabilities).fork;
+    this.supportsFork = fork === true || isRecord(fork);
     const supportsLoadSession = agentCaps?.loadSession !== false;
 
     let loaded = false;
@@ -788,6 +1070,7 @@ export class AcpChat implements ChatConnection {
     }
 
     this.captureSessionMeta(sessionMeta);
+    this.nativeSession = loaded || typeof sessionMeta?.sessionId === "string" && !!sessionMeta.sessionId.trim();
     this.sink.session(this.sessionId);
     this.sink.started?.();
 
@@ -817,8 +1100,10 @@ export class AcpChat implements ChatConnection {
           .map((item) => ({ id: item.id as string, ...(typeof item.name === "string" ? { name: item.name } : {}) }));
       }
     }
-    if (Array.isArray(meta.configOptions)) {
-      this.configOptions = meta.configOptions
+    const rawConfigOptions = Array.isArray(meta.configOptions) ? meta.configOptions : undefined;
+    if (rawConfigOptions) {
+      this.hasConfigOptions = true;
+      this.configOptions = rawConfigOptions
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string"))
         .map((item) => ({
           id: item.id as string,
@@ -849,6 +1134,14 @@ export class AcpChat implements ChatConnection {
     if (detectedEffort) {
       this.currentEffort = detectedEffort;
       this.sink.effort?.(detectedEffort);
+    } else if (rawConfigOptions && this.currentEffort && this.currentEffort !== "auto") {
+      const supported = effortConfig?.options
+        ? effortConfig.options.map((o) => normalizeEffortToken(o.value)).filter((v): v is NewSessionEffort | "auto" => Boolean(v))
+        : [];
+      if (!supported.includes(this.currentEffort)) {
+        this.currentEffort = "auto";
+        this.sink.effort?.("auto");
+      }
     }
     this.emitLiveOptions();
   }
@@ -856,28 +1149,30 @@ export class AcpChat implements ChatConnection {
   private emitLiveOptions(): void {
     const modelConfig = this.configOptions.find(isModelConfigOption);
     const effortConfig = this.configOptions.find(isEffortConfigOption);
-    const efforts = effortConfig?.options
-      ? [...new Set(effortConfig.options.map((o) => normalizeEffortToken(o.value)).filter((v): v is NewSessionEffort | "auto" => Boolean(v)))]
-      : undefined;
+    const efforts = effortConfig
+      ? [...new Set((effortConfig.options ?? []).map((o) => normalizeEffortToken(o.value)).filter((v): v is NewSessionEffort | "auto" => Boolean(v)))]
+      : this.hasConfigOptions
+        ? []
+        : undefined;
     let models: ChatLiveModelOption[] | undefined;
     if (modelConfig?.options?.length) {
       models = modelConfig.options.map((opt) => ({
         id: opt.value,
         label: opt.name || opt.value,
         ...(opt.group ? { group: opt.group } : {}),
-        ...(efforts?.length ? { supportedEfforts: efforts } : {}),
+        ...(efforts !== undefined && opt.value === this.currentModel ? { supportedEfforts: efforts } : {}),
       }));
     } else if (this.availableModels.length > 0) {
       models = this.availableModels.map((entry) => ({
         id: entry.modelId,
         label: entry.name || entry.modelId,
-        ...(efforts?.length ? { supportedEfforts: efforts } : {}),
+        ...(efforts !== undefined && entry.modelId === this.currentModel ? { supportedEfforts: efforts } : {}),
       }));
     }
-    if (!models?.length && !efforts?.length) return;
+    if (!models?.length && efforts === undefined) return;
     const live: ChatLiveOptions = {
       ...(models?.length ? { models } : {}),
-      ...(efforts?.length ? { efforts } : {}),
+      ...(efforts !== undefined ? { efforts } : {}),
       ...(modelConfig ? { modelConfigId: modelConfig.id } : {}),
       ...(effortConfig ? { effortConfigId: effortConfig.id } : {}),
     };
@@ -976,10 +1271,18 @@ export class AcpChat implements ChatConnection {
     });
   }
 
+  private hasNativeAutoModeActive(): boolean {
+    if (this.permission !== "auto") return false;
+    if (this.currentModeId && /^auto$/iu.test(this.currentModeId)) return true;
+    const modeConfig = this.configOptions.find((opt) =>
+      opt.category === "mode" || /^(?:mode|approval[-_]?mode|permission[-_]?mode)$/iu.test(opt.id),
+    );
+    return Boolean(modeConfig?.currentValue && /^auto$/iu.test(modeConfig.currentValue));
+  }
+
   private async syncAcpPermissionMode(permission: NewSessionPermission): Promise<boolean> {
     if (this.finished || this.closing || !this.sessionId) return true;
-    const pattern = MODE_PATTERNS[permission];
-    const matchedMode = this.availableModes.find((mode) => pattern.test(mode.id) || (mode.name ? pattern.test(mode.name) : false));
+    const matchedMode = findBestModeMatch(this.availableModes, permission, (mode) => mode.id, (mode) => mode.name);
     if (matchedMode && matchedMode.id !== this.currentModeId) {
       try {
         await this.rpcCall("session/set_mode", {
@@ -995,7 +1298,9 @@ export class AcpChat implements ChatConnection {
     const modeConfig = this.configOptions.find((opt) =>
       opt.category === "mode" || /^(?:mode|approval[-_]?mode|permission[-_]?mode)$/iu.test(opt.id),
     );
-    const matchedOption = modeConfig?.options?.find((opt) => pattern.test(opt.value) || (opt.name ? pattern.test(opt.name) : false));
+    const matchedOption = modeConfig?.options
+      ? findBestModeMatch(modeConfig.options, permission, (opt) => opt.value, (opt) => opt.name)
+      : undefined;
     if (modeConfig && matchedOption && matchedOption.value !== modeConfig.currentValue) {
       try {
         await this.rpcCall("session/set_config_option", {
@@ -1017,42 +1322,45 @@ export class AcpChat implements ChatConnection {
     if (needsRestartToApplyPermission(this.agent, this.launchPermission, permission)) {
       return { applied: "next_restart" };
     }
-    // Re-evaluate any open permission cards so switching to Auto / Full immediately unblocks the turn.
+    let synced = true;
+    if (!this.finished && !this.closing && this.sessionId) {
+      synced = await this.syncAcpPermissionMode(permission);
+    }
+    // Re-evaluate any open permission cards so switching to Auto (client-reviewed) / Full
+    // immediately unblocks the turn. When the ACP server runs its own native Auto mode, any
+    // open permission prompt was already escalated by the agent and stays visible for the user.
     let changed = false;
-    for (const [promptIdKey, pending] of [...this.pendingPermissions]) {
-      const decision = decideAcpPermission(pending.call, permission, this.launch.cwd);
-      if (decision !== "ask") {
-        if (decision === "allow") this.autoReviewer.resetConsecutive();
-        this.pendingPermissions.delete(promptIdKey);
-        this.ownedPromptIds.delete(pending.promptId);
-        this.sink.prompts.remove(pending.promptId);
-        pending.resolve(selectAcpPermissionOption(pending.options, decision, permission));
-        changed = true;
-        continue;
-      }
-      if (permission === "auto" && this.launch.reviewAutoAction) {
-        const instructions = recentUserInstructions(this.sink.timeline.events);
-        const request = buildAcpAutoReviewRequest(pending.call, this.launch.cwd, this.agent, instructions, this.launch.reviewAutoAction);
-        void this.autoReviewer.evaluate(request).then((verdict) => {
-          if (this.finished || this.closing || this.permission !== "auto" || !this.pendingPermissions.has(promptIdKey)) return;
-          if (verdict.decision === "ask") return;
-          this.pendingPermissions.delete(promptIdKey);
-          this.ownedPromptIds.delete(pending.promptId);
-          this.sink.prompts.remove(pending.promptId);
-          if (verdict.decision === "deny") {
-            const summary = acpPermissionPromptText(pending.call);
-            this.sink.notice(`Auto 拒绝了：${summary.detail ?? summary.title}${verdict.reason ? `（${verdict.reason}）` : ""}`);
-          }
-          pending.resolve(selectAcpPermissionOption(pending.options, verdict.decision === "allow" ? "allow" : "reject", "auto"));
-          this.sink.changed();
-        }).catch(() => undefined);
+    if (!this.hasNativeAutoModeActive()) {
+      for (const [promptIdKey, pending] of [...this.pendingPermissions]) {
+        const decision = decideAcpPermission(pending.call, permission, this.launch.cwd);
+        if (decision !== "ask") {
+          const result = selectAcpPermissionOption(pending.options, decision, permission);
+          if (!result) continue;
+          if (decision === "allow") this.autoReviewer.resetConsecutive();
+          pending.resolve(result);
+          changed = true;
+          continue;
+        }
+        if (permission === "auto" && this.launch.reviewAutoAction) {
+          const instructions = recentUserInstructions(this.sink.timeline.events);
+          const request = buildAcpAutoReviewRequest(pending.call, this.launch.cwd, this.agent, instructions, this.launch.reviewAutoAction);
+          void this.autoReviewer.evaluate(request).then((verdict) => {
+            if (this.finished || this.closing || this.permission !== "auto" || this.hasNativeAutoModeActive() || !this.pendingPermissions.has(promptIdKey)) return;
+            if (verdict.decision === "ask") return;
+            const result = selectAcpPermissionOption(pending.options, verdict.decision === "allow" ? "allow" : "reject", "auto");
+            if (!result) return;
+            if (verdict.decision === "deny") {
+              const summary = acpPermissionPromptText(pending.call);
+              this.sink.notice(`Auto 拒绝了：${summary.detail ?? summary.title}${verdict.reason ? `（${verdict.reason}）` : ""}`);
+            }
+            pending.resolve(result);
+            this.sink.changed();
+          }).catch(() => undefined);
+        }
       }
     }
     if (changed) this.sink.changed();
-    if (!this.finished && !this.closing && this.sessionId) {
-      const synced = await this.syncAcpPermissionMode(permission);
-      if (!synced) return { applied: "next_restart" };
-    }
+    if (!synced) return { applied: "next_restart" };
     return { applied: "immediate" };
   }
 
@@ -1138,40 +1446,53 @@ export class AcpChat implements ChatConnection {
     );
   }
 
+  async forkAtTurn(anchor: { eventId: string; turnId?: string; providerMessageId?: string }): Promise<{ sessionId: string } | undefined> {
+    try {
+      await this.readyPromise;
+      if (!this.supportsFork || !this.nativeSession || !this.sessionId) return undefined;
+      const result = await this.rpcCall<{ sessionId?: string }>("session/fork", {
+        sessionId: this.sessionId,
+        cwd: this.launch.cwd,
+        ...(anchor.providerMessageId ? { messageId: anchor.providerMessageId } : {}),
+      });
+      const id = result?.sessionId;
+      if (typeof id === "string" && id.trim() && id !== this.sessionId) return { sessionId: id };
+    } catch {
+      // The caller can still start a side chat from a summary.
+    }
+    return undefined;
+  }
+
   async interrupt(): Promise<void> {
     this.interrupted = true;
-    // Cancel any pending permission requests so stopping from "waiting" unblocks the agent immediately.
-    if (this.pendingPermissions.size > 0) {
-      for (const [id, pending] of [...this.pendingPermissions]) {
-        this.pendingPermissions.delete(id);
-        this.sink.prompts.remove(pending.promptId);
-        pending.resolve({ outcome: { outcome: "cancelled" } });
-      }
-      this.sink.changed();
-    }
+    this.cancelPrompts();
     if (this.sessionId) {
       this.rpcNotify("session/cancel", { sessionId: this.sessionId });
     }
   }
 
   close(graceMs?: number): void {
+    this.cancelPrompts();
     this.closing = true;
     this.cancelPending(new Error("ACP 连接已关闭"));
     this.process.stop(graceMs);
   }
 
   kill(): void {
+    this.cancelPrompts();
     this.closing = true;
     this.cancelPending(new Error("ACP 连接已关闭"));
     this.process.kill();
   }
 
-  private cancelPending(error: Error): void {
+  private cancelPrompts(): void {
+    const changed = this.pendingCancels.size > 0;
     for (const cancel of this.pendingCancels) cancel();
     this.pendingCancels.clear();
-    // Only remove prompts created by this connection; never clear a newer connection's prompts.
-    for (const id of this.ownedPromptIds) this.sink.prompts.remove(id);
-    this.ownedPromptIds.clear();
+    if (changed) this.sink.changed();
+  }
+
+  private cancelPending(error: Error): void {
     for (const waiter of this.calls.values()) {
       if (waiter.timer) clearTimeout(waiter.timer);
       waiter.reject(error);
@@ -1187,6 +1508,7 @@ export class AcpChat implements ChatConnection {
     const reason = this.closing
       ? undefined
       : this.failure ?? describeAcpExit(spec.label, spec.launch[0], exit, !this.launch.local);
+    this.cancelPrompts();
     this.cancelPending(new Error(reason ?? "ACP 连接已关闭"));
     const waiters = this.exitWaiters.splice(0);
     for (const done of waiters) done();
@@ -1211,10 +1533,13 @@ export class AcpChat implements ChatConnection {
     if (this.sessionId && params.sessionId && params.sessionId !== this.sessionId) return;
     const update = (params.update && typeof params.update === "object" ? params.update : {}) as Record<string, unknown>;
     const kind = update.sessionUpdate;
+    const nativeId = update.messageId ?? update.message_id ?? record(update._meta).messageId
+      ?? record(update.content).messageId ?? params.messageId ?? record(params._meta).messageId;
+    const providerMessageId = typeof nativeId === "string" && nativeId ? nativeId : undefined;
     // Session metadata can arrive independently, even for a prompt the provider then rejects.
     if (!this.replaying && this.turnInFlight && !this.turnAcceptedReported
       && (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "thought_chunk"
-        || kind === "tool_call" || kind === "plan")) {
+        || kind === "tool_call" || kind === "tool_call_update" || kind === "plan")) {
       this.turnAcceptedReported = true;
       this.sink.turnAccepted?.(this.turnSeq);
     }
@@ -1246,20 +1571,32 @@ export class AcpChat implements ChatConnection {
       this.activeAssistantText = "";
       this.activeThinkingId = undefined;
       this.activeThinkingText = "";
-      if (!this.replaying) return;
+      if (!this.replaying) {
+        if (providerMessageId && this.turnInFlight) {
+          const user = [...this.sink.timeline.events].reverse().find((event) => event.kind === "user");
+          if (user && !user.providerMessageId) {
+            this.sink.timeline.upsert({ ...user, providerMessageId });
+            this.sink.changed();
+          }
+        }
+        return;
+      }
       const chunkText = content.type === "text" && typeof content.text === "string"
         ? content.text
         : content.type === "image"
           ? "（图片）"
           : "";
       if (!chunkText) return;
-      if (!this.activeUserId) {
+      const previous = this.replayBuffer?.at(-1);
+      const priorId = previous?.id === this.activeUserId ? previous?.providerMessageId : undefined;
+      if (!this.activeUserId || (providerMessageId && priorId && providerMessageId !== priorId)) {
         this.activeUserId = `acp-user:${randomUUID()}`;
         this.activeUserText = "";
       }
       this.activeUserText += chunkText;
       this.recordTimelineEvent({
         id: this.activeUserId,
+        providerMessageId: providerMessageId ?? priorId,
         kind: "user",
         text: this.activeUserText,
         at: new Date().toISOString(),
@@ -1272,15 +1609,20 @@ export class AcpChat implements ChatConnection {
       this.activeUserText = "";
       this.activeThinkingId = undefined;
       this.activeThinkingText = "";
-      if (!this.activeAssistantId) {
+      const previous = this.replaying ? this.replayBuffer?.at(-1) : this.sink.timeline.events.at(-1);
+      const priorId = previous?.id === this.activeAssistantId ? previous?.providerMessageId : undefined;
+      if (!this.activeAssistantId || (providerMessageId && priorId && providerMessageId !== priorId)) {
+        this.assistantStart = this.replaying ? undefined : Date.now();
         this.activeAssistantId = `acp-assistant:${randomUUID()}`;
         this.activeAssistantText = "";
       }
       this.activeAssistantText += content.text;
       this.recordTimelineEvent({
         id: this.activeAssistantId,
+        providerMessageId: providerMessageId ?? priorId,
         kind: "assistant",
         text: this.activeAssistantText,
+        startedAt: this.assistantStart,
         at: new Date().toISOString(),
       });
       return;
@@ -1292,6 +1634,7 @@ export class AcpChat implements ChatConnection {
       this.activeAssistantId = undefined;
       this.activeAssistantText = "";
       if (!this.activeThinkingId) {
+        this.thoughtStart = this.replaying ? undefined : Date.now();
         this.activeThinkingId = `acp-thought:${randomUUID()}`;
         this.activeThinkingText = "";
       }
@@ -1300,6 +1643,7 @@ export class AcpChat implements ChatConnection {
         id: this.activeThinkingId,
         kind: "thinking",
         text: this.activeThinkingText,
+        startedAt: this.thoughtStart,
         at: new Date().toISOString(),
       });
       return;
@@ -1320,44 +1664,51 @@ export class AcpChat implements ChatConnection {
       return;
     }
 
-    if (kind === "tool_call" && typeof update.toolCallId === "string") {
-      this.resetStreamingChunks();
+    if ((kind === "tool_call" || kind === "tool_call_update") && typeof update.toolCallId === "string") {
       const callID = update.toolCallId;
-      const rawKind = typeof update.kind === "string" ? update.kind.toLowerCase() : "";
-      const title = typeof update.title === "string" ? update.title.trim() : "";
+      const id = `acp-tool:${callID}`;
+      const previous = this.replaying ? this.replayBuffer?.find((row) => row.id === id) : this.sink.timeline.get(id);
+      const ended = previous?.toolStatus === "completed" || previous?.toolStatus === "failed";
+      if (ended && update.rawInput == null && update.locations == null && update.content == null && !isRecord(update.rawOutput)) return;
+      if (!previous) this.resetStreamingChunks();
+      const prior = previous ? this.toolMeta.get(callID) : undefined;
+      const rawKind = typeof update.kind === "string" ? update.kind.trim().toLowerCase() : prior?.rawKind ?? "";
+      const title = typeof update.title === "string" ? update.title.trim() : prior?.title ?? "";
+      const rawInput = mergeToolValue(prior?.rawInput, update.rawInput);
+      const rawOutput = mergeToolValue(prior?.rawOutput, update.rawOutput);
+      const toolContent = mergeToolValue(prior?.content, update.content);
+      const locations = mergeToolValue(prior?.locations, update.locations);
       const name = ACP_TOOL_KINDS.has(rawKind) ? rawKind : (title || rawKind || "Tool");
-      const hasRawInput = update.rawInput !== undefined && update.rawInput !== null && update.rawInput !== "";
-      const text = hasRawInput
-        ? toolInputText(update.rawInput)
-        : ACP_TOOL_KINDS.has(rawKind) && title
-          ? title
-          : toolInputText(update.locations ?? "");
-      this.toolTitles.set(callID, name);
-      this.toolMeta.set(callID, { rawInput: update.rawInput, locations: update.locations });
-      this.recordTimelineEvent({
-        id: `acp-tool:${callID}`,
-        kind: "tool",
-        name,
-        callID,
-        text,
-        at: new Date().toISOString(),
-      });
-      return;
-    }
-
-    if (kind === "tool_call_update" && typeof update.toolCallId === "string") {
-      const callID = update.toolCallId;
+      const toolKind = ["write", "delete", "move"].includes(rawKind) ? "edit"
+        : ACP_TOOL_KINDS.has(rawKind) ? rawKind : "other";
+      const input = rawInput != null && rawInput !== "" ? toolInputText(rawInput)
+        : locations != null ? toolInputText(locations)
+          : ACP_TOOL_KINDS.has(rawKind) ? title : "";
       const status = update.status;
-      if (status === "completed" || status === "failed") {
-        const name = this.toolTitles.get(callID) ?? String(update.title ?? "Tool");
-        const meta = this.toolMeta.get(callID);
-        this.toolMeta.delete(callID);
-        const rawOutput = update.rawOutput ?? update.content;
-        const text = typeof rawOutput === "string"
-          ? rawOutput
-          : Array.isArray(rawOutput)
-            ? rawOutput.map((part) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : JSON.stringify(part))).join("\n")
-            : rawOutput !== undefined ? JSON.stringify(rawOutput, null, 2) : (status === "failed" ? "Failed" : "Done");
+      const terminal = status === "completed" || status === "failed";
+      const now = this.replaying ? undefined : Date.now();
+      // Agy may attach metadata after completion. Bound retained inputs for late updates.
+      this.toolMeta.delete(callID);
+      this.toolMeta.set(callID, { rawKind, title, rawInput, locations, rawOutput, content: toolContent });
+      if (this.toolMeta.size > 64) this.toolMeta.delete(this.toolMeta.keys().next().value!);
+      const artifact = artifactFromTool(callID, rawInput, rawOutput, toolContent, locations);
+      const artifacts = artifact ? [artifact] : previous?.artifacts;
+      this.recordTimelineEvent({
+        id, kind: "tool", name, callID, toolKind,
+        ...(artifacts ? { artifacts } : {}),
+        text: input || previous?.text || "",
+        startedAt: previous?.startedAt ?? now,
+        toolStatus: ended ? previous.toolStatus : terminal ? status : "running",
+        ...(ended ? { endedAt: previous.endedAt } : terminal ? { endedAt: now } : {}),
+        at: previous?.at ?? new Date().toISOString(),
+      });
+      if (terminal && !ended) {
+        const result = rawOutput ?? toolContent;
+        const text = typeof result === "string"
+          ? result
+          : Array.isArray(result)
+            ? result.map((part) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : JSON.stringify(part))).join("\n")
+            : result !== undefined ? JSON.stringify(result, null, 2) : (status === "failed" ? "Failed" : "Done");
         this.recordTimelineEvent({
           id: `acp-result:${callID}`,
           kind: "result",
@@ -1371,9 +1722,9 @@ export class AcpChat implements ChatConnection {
           const edits = acpFileEdits(
             this.launch.cwd,
             name,
-            update.rawInput ?? meta?.rawInput,
-            rawOutput,
-            update.locations ?? meta?.locations,
+            rawInput,
+            result,
+            locations,
           );
           if (edits.length > 0) {
             this.turnActivityCollector ??= new TurnActivityCollector();
@@ -1389,16 +1740,111 @@ export class AcpChat implements ChatConnection {
     }
   }
 
-  private async handleRequest(method: string, params: Record<string, unknown> | undefined): Promise<unknown> {
+  private handleElicitation(params: JsonObject, reply?: (result: unknown) => void): Promise<unknown> | { action: "decline" } {
+    if (params.mode === "url") {
+      this.sink.notice("当前不支持 URL 表单，已拒绝此次请求。");
+      this.sink.changed();
+      return { action: "decline" };
+    }
+    const schema = record(params.requestedSchema);
+    const properties = record(schema.properties);
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    if ([...required].some((key) => typeof key !== "string" || !Object.hasOwn(properties, key))) return { action: "decline" };
+    const propertyEntries = Object.entries(properties);
+    const pairedOtherKeys = new Set<string>();
+    const otherPairByBase = new Map<string, { id: string; schema: JsonObject }>();
+    for (const [key, prop] of propertyEntries) {
+      const otherKey = `${key}_other`;
+      if (!Object.hasOwn(properties, otherKey) || required.has(otherKey)) continue;
+      const baseSchema = record(prop);
+      const otherSchema = record(properties[otherKey]);
+      const baseItem = baseSchema.type === "array" ? record(baseSchema.items) : baseSchema;
+      const baseHasChoices = Array.isArray(baseItem.oneOf) || Array.isArray(baseItem.anyOf)
+        || Array.isArray(baseItem.enum) || baseItem.type === "boolean";
+      const otherIsPlainString = otherSchema.type === "string"
+        && !Array.isArray(otherSchema.oneOf)
+        && !Array.isArray(otherSchema.anyOf)
+        && !Array.isArray(otherSchema.enum);
+      if (baseHasChoices && otherIsPlainString) {
+        pairedOtherKeys.add(otherKey);
+        otherPairByBase.set(key, { id: otherKey, schema: otherSchema });
+      }
+    }
+    const fields = propertyEntries
+      .filter(([key]) => !pairedOtherKeys.has(key))
+      .map(([key, property]) => formField(key, record(property), required.has(key), otherPairByBase.get(key)));
+    const validQuestionIds = new Set(fields.map((field) => field.question.id));
+    const questions = fields.map((field) => field.question);
+    const first = questions[0];
+    if (!first || (params.mode != null && params.mode !== "form")) return { action: "decline" };
+    const id = promptId();
+    const title = stringValue(params.message) || stringValue(schema.title) || "请填写表单";
+    const detail = [schema.title, schema.description].filter((value) => typeof value === "string" && value !== title).join("\n") || undefined;
+    const single = questions.length === 1;
+    return new Promise((resolve) => {
+      const done = (result: unknown): void => {
+        this.pendingCancels.delete(cancel);
+        this.sink.prompts.remove(id);
+        reply?.(result);
+        resolve(result);
+        this.sink.changed();
+      };
+      const cancel = (): void => done({ action: "cancel" });
+      this.pendingCancels.add(cancel);
+      this.sink.prompts.add({
+        prompt: {
+          id, kind: "question", title, detail,
+          options: single ? first.options : [],
+          allowsText: single && first.allowOther,
+          multiSelect: single && first.selection === "multiple",
+          interaction: {
+            id, revision: 1, title, detail, source: { agent: this.agent, transport: "acp" },
+            kind: "question", submission: "batch", questions,
+            canSkip: questions.some((question) => !question.required), canDecline: true,
+          },
+        },
+        answer: (optionIds, text, structured) => {
+          if (!this.pendingCancels.has(cancel)) return;
+          if (structured && structured.kind !== "question") throw new Error("无效的表单回答");
+          if (structured?.action === "decline") {
+            done({ action: "decline" });
+            return { effect: "deny", answerLabel: "已拒绝填写" };
+          }
+          if (structured?.action === "cancel") {
+            cancel();
+            return { effect: "cancel", answerLabel: "已取消" };
+          }
+          if (!structured && !single) throw new Error("请使用支持多题表单的客户端");
+          if (structured && structured.action != null && structured.action !== "accept") throw new Error("无效的表单操作");
+          const answers = structured?.answers ?? [{ questionId: first.id, optionIds, otherText: text }];
+          const byId = new Map(answers.map((answer) => [answer.questionId, answer]));
+          if (byId.size !== answers.length || answers.some((answer) => !validQuestionIds.has(answer.questionId))) {
+            throw new Error("表单问题重复或无效");
+          }
+          const content = Object.fromEntries(fields.flatMap(({ question, decode }) => decode(byId.get(question.id))));
+          done({ action: "accept", content });
+          return { effect: "allow", isSecret: questions.some((question) => question.isSecret) };
+        },
+      });
+      this.sink.changed();
+    });
+  }
+
+  private async handleRequest(method: string, params: Record<string, unknown> | undefined, reply?: (result: unknown) => void): Promise<unknown> {
     if (this.finished || this.closing) {
       throw new AcpError("ACP 连接已关闭", -32000);
     }
-    if (method !== "session/request_permission") {
+    if (method !== "session/request_permission" && method !== "elicitation/create") {
       throw new AcpError(`不支持的请求：${method}`, -32601);
     }
     if (typeof params?.sessionId === "string" && this.sessionId && params.sessionId !== this.sessionId) {
       throw new AcpError("权限请求的会话标识不匹配", -32602);
     }
+    if (method === "elicitation/create") {
+      if (this.interrupted) return { action: "cancel" };
+      return this.handleElicitation(params ?? {}, reply);
+    }
+    if (this.interrupted) return { outcome: { outcome: "cancelled" } };
     const call = (params?.toolCall && typeof params.toolCall === "object" ? params.toolCall : {}) as Record<string, unknown>;
     const toolCallId = typeof call.toolCallId === "string" && call.toolCallId.trim() ? call.toolCallId.trim() : undefined;
     const rawOptions = Array.isArray(params?.options) ? params.options as Array<{ optionId?: string; name?: string; kind?: string }> : [];
@@ -1408,14 +1854,20 @@ export class AcpChat implements ChatConnection {
       return { outcome: { outcome: "cancelled" } };
     }
 
-    const decision = decideAcpPermission(call, this.permission, this.launch.cwd);
+    // When the ACP agent runs its own native Auto mode (e.g. Antigravity's `auto` mode), safe
+    // edits and sandboxed commands are already approved by the agent itself; any permission RPC
+    // that still arrives was explicitly escalated for human review and must pop up immediately
+    // rather than being swallowed by a second client-side LLM reviewer.
+    const nativeAuto = this.hasNativeAutoModeActive();
+    const decision = nativeAuto ? "ask" : decideAcpPermission(call, this.permission, this.launch.cwd);
     if (decision !== "ask") {
       if (decision === "allow") this.autoReviewer.resetConsecutive();
-      return selectAcpPermissionOption(options, decision, this.permission);
+      const result = selectAcpPermissionOption(options, decision, this.permission);
+      if (result) return result;
     }
 
     let handoffReason: string | undefined;
-    if (this.permission === "auto" && this.launch.reviewAutoAction) {
+    if (!nativeAuto && decision === "ask" && this.permission === "auto" && this.launch.reviewAutoAction) {
       const instructions = recentUserInstructions(this.sink.timeline.events);
       const request = buildAcpAutoReviewRequest(call, this.launch.cwd, this.agent, instructions, this.launch.reviewAutoAction);
       const verdict = await this.autoReviewer.evaluate(request);
@@ -1428,10 +1880,12 @@ export class AcpChat implements ChatConnection {
       }
       if (livePermission === "read-only") {
         const ro = decideAcpPermission(call, "read-only", this.launch.cwd);
-        if (ro !== "ask") return selectAcpPermissionOption(options, ro, "read-only");
+        const result = ro === "ask" ? undefined : selectAcpPermissionOption(options, ro, "read-only");
+        if (result) return result;
       } else if (livePermission === "auto") {
         if (verdict.decision === "allow") {
-          return selectAcpPermissionOption(options, "allow", "auto");
+          const result = selectAcpPermissionOption(options, "allow", "auto");
+          if (result) return result;
         }
         if (verdict.decision === "deny") {
           const summary = acpPermissionPromptText(call);
@@ -1439,19 +1893,15 @@ export class AcpChat implements ChatConnection {
           this.sink.changed();
           return selectAcpPermissionOption(options, "reject", "auto");
         }
-        handoffReason = verdict.handoffReason;
+        if (verdict.decision === "ask") handoffReason = verdict.handoffReason;
       }
     }
 
     const { title, detail: baseDetail } = acpPermissionPromptText(call);
     const detail = [handoffReason, baseDetail].filter(Boolean).join("\n\n") || undefined;
     const id = promptId();
-    const validOptionIds = new Set(options.map((opt) => opt.optionId));
-    const promptOptions = options.map((opt) => ({
-      id: opt.optionId,
-      label: opt.name ?? (opt.kind === "allow_once" ? "允许一次" : opt.kind === "allow_always" ? "始终允许" : opt.kind === "reject_once" ? "拒绝" : opt.optionId),
-      recommended: opt.kind === "allow_once",
-    }));
+    const decisions = options.map(permissionDecision);
+    const promptOptions = decisions.map(({ id, label, recommended }) => ({ id, label, recommended }));
 
     return new Promise((resolve) => {
       let settled = false;
@@ -1460,16 +1910,13 @@ export class AcpChat implements ChatConnection {
         settled = true;
         this.pendingCancels.delete(onCancel);
         this.pendingPermissions.delete(id);
-        this.ownedPromptIds.delete(id);
+        this.sink.prompts.remove(id);
+        reply?.(result);
         resolve(result);
       };
-      const onCancel = (): void => {
-        this.sink.prompts.remove(id);
-        done({ outcome: { outcome: "cancelled" } });
-      };
+      const onCancel = (): void => done({ outcome: { outcome: "cancelled" } });
       this.pendingCancels.add(onCancel);
-      this.pendingPermissions.set(id, { promptId: id, call, options, resolve: done });
-      this.ownedPromptIds.add(id);
+      this.pendingPermissions.set(id, { call, options, resolve: done });
       this.sink.prompts.add({
         prompt: {
           id,
@@ -1478,17 +1925,24 @@ export class AcpChat implements ChatConnection {
           ...(detail ? { detail } : {}),
           ...(toolCallId ? { toolCallId } : {}),
           options: promptOptions,
+          interaction: {
+            id, revision: 1, title, detail, kind: "permission", decisions,
+            source: { agent: this.agent, transport: "acp", toolCallId },
+            ...permissionPreview(call),
+          },
         },
-        answer: (selected) => {
+        answer: (selected, _text, structured) => {
           if (settled) return;
-          const chosen = selected[0];
-          if (chosen !== undefined && !validOptionIds.has(chosen)) {
-            throw new Error("无效的权限选项");
-          }
+          if (structured && structured.kind !== "permission") throw new Error("无效的权限回答");
+          const chosen = structured?.decisionId ?? selected[0];
+          const decision = decisions.find((item) => item.id === chosen);
+          if (chosen !== undefined && !decision) throw new Error("无效的权限选项");
           this.autoReviewer.resetConsecutive();
-          this.sink.prompts.remove(id);
-          this.sink.changed();
           done(chosen ? { outcome: { outcome: "selected", optionId: chosen } } : { outcome: { outcome: "cancelled" } });
+          this.sink.changed();
+          return decision
+            ? { effect: decision.effect, scope: decision.scope, answerLabel: decision.label }
+            : { effect: "cancel", answerLabel: "已取消" };
         },
       });
       this.sink.changed();

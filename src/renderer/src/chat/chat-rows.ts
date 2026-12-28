@@ -2,65 +2,111 @@
  * The transcript's rows, after Orca's native chat (https://github.com/stablyai/orca,
  * src/renderer/src/components/native-chat/tools/lines and messages/rows): a tool call is one line
  * naming what it did and on what, with its result paired under it; consecutive tool calls fold into
- * a compact ToolRun; reasoning folds away.
+ * a compact process row; reasoning folds away.
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
 import type { Language } from "../../../shared/contracts";
-import type { ChatApprovalReceipt, ChatEvent } from "./chat-feed";
+import type { ChatApprovalReceipt, ChatArtifact, ChatEvent, ChatSnapshot } from "./chat-feed";
 import type { InlineDiffInput } from "./ChatDiffView";
 
 export interface ToolChatRow {
   kind: "tool";
   event: ChatEvent;
   result?: ChatEvent;
+  receiptId?: string;
+  running?: boolean;
   approvalReceipt?: ChatApprovalReceipt;
 }
 
-export type ToolRunItem =
+export type ProcessItem =
   | ToolChatRow
   | { kind: "thinking"; event: ChatEvent };
 
-export interface ToolRunRow {
-  kind: "tool-run";
+export type ProcessPhase = "processing" | "thinking" | "exploring" | "running" | "editing" | "calling";
+
+export interface ProcessRow {
+  thinkingCount: number;
+  waiting: boolean;
+  placeholder: boolean;
+  phase: ProcessPhase;
+  activeDetail?: string;
+  startedAt?: number;
+  endedAt?: number;
+  waitingSince?: number;
+  waitedMs?: number;
+  interrupted?: boolean;
+  kind: "process";
   id: string;
-  items: readonly ToolRunItem[];
+  items: readonly ProcessItem[];
   toolCount: number;
   running: boolean;
   failedCount: number;
 }
 
+export interface ArtifactChatRow {
+  kind: "artifact";
+  id: string;
+  eventId: string;
+  artifact: ChatArtifact;
+}
+
 export type ChatRow =
+  | ArtifactChatRow
   | { kind: "message"; event: ChatEvent }
-  | ToolChatRow
-  | ToolRunRow
+  | ProcessRow
   /** A result whose call is not among the rows (it came before the first page read). */
   | { kind: "result"; event: ChatEvent }
-  | { kind: "thinking"; event: ChatEvent }
   | { kind: "notice"; event: ChatEvent };
 
 /** Stable top-level DOM / virtualization key for any ChatRow. */
 export function rowKey(row: ChatRow): string {
-  return row.kind === "tool-run" ? row.id : row.event.id;
+  return row.kind === "process" || row.kind === "artifact" ? row.id : row.event.id;
 }
 
-/** Maps every event id (including items grouped inside a ToolRunRow) to its top-level rowKey. */
+export function latestTurnStartIndex(rows: readonly ChatRow[]): number {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    if (row.kind === "message" && row.event.kind === "user") return i;
+  }
+  return -1;
+}
+
+/** Select footer anchors before virtualization, including a partially loaded first turn. */
+export function computeTurnEndRowKeys(rows: readonly ChatRow[], status: ChatSnapshot["status"] | "error"): ReadonlySet<string> {
+  const keys = new Set<string>();
+  let lastAssistant: string | undefined;
+  for (const row of rows) {
+    if (row.kind !== "message") continue;
+    if (row.event.kind === "user") {
+      if (lastAssistant !== undefined) keys.add(lastAssistant);
+      lastAssistant = undefined;
+    } else if (row.event.kind === "assistant" && !row.event.pending) {
+      lastAssistant = rowKey(row);
+    }
+  }
+  if (lastAssistant !== undefined && status !== "working" && status !== "waiting") keys.add(lastAssistant);
+  return keys;
+}
+
+/** Maps every event id (including items grouped inside a ProcessRow) to its top-level rowKey. */
 export function buildEventToRowKeyMap(rows: readonly ChatRow[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const row of rows) {
     const key = rowKey(row);
-    if (row.kind === "tool-run") {
+    if (row.kind === "process") {
       map.set(row.id, key);
       for (const item of row.items) {
         map.set(item.event.id, key);
+        if (item.kind === "tool" && item.receiptId) map.set(item.receiptId, key);
         if (item.kind === "tool" && item.result) {
           map.set(item.result.id, key);
         }
       }
+    } else if (row.kind === "artifact") {
+      map.set(row.id, key);
+      if (!map.has(row.eventId)) map.set(row.eventId, key);
     } else {
       map.set(row.event.id, key);
-      if (row.kind === "tool" && row.result) {
-        map.set(row.result.id, key);
-      }
     }
   }
   return map;
@@ -103,131 +149,208 @@ export function applyRows(events: readonly ChatEvent[], patch: EventPatch): read
   return rows;
 }
 
-function standaloneRow(event: ChatEvent): ChatRow | undefined {
-  switch (event.kind) {
-    case "user":
-    case "assistant":
-      return event.text.trim() ? { kind: "message", event } : undefined;
-    case "thinking":
-      return event.text.trim() ? { kind: "thinking", event } : undefined;
-    default:
-      return { kind: "notice", event };
+type ProjectionOptions = Partial<Pick<ChatSnapshot, "status" | "activeTurn" | "lastTurn">>;
+
+export function classifyProcessPhase(event: ChatEvent): ProcessPhase {
+  if (event.kind === "thinking") return "thinking";
+  switch (event.toolKind) {
+    case "read": case "search": case "fetch": return "exploring";
+    case "execute": return "running";
+    case "other": return "calling";
+    case "edit": case "move": case "delete": return "editing";
+  }
+  switch (toolCategory(event.name)) {
+    case "read": case "searched": case "listed": case "fetched": case "searchedWeb": case "viewed": return "exploring";
+    case "ran": return "running";
+    case "edited": case "wrote": return "editing";
+    default: return "calling";
   }
 }
 
-function groupToolRuns(rawRows: readonly ChatRow[]): ChatRow[] {
-  const grouped: ChatRow[] = [];
-  let buffer: ToolRunItem[] = [];
+export function projectTurnProcess(id: string, items: ProcessItem[], options: ProjectionOptions = {}): ProcessRow {
+  const running = options.status === "working";
+  const waiting = options.status === "waiting";
+  const active = running || waiting;
+  const turn = options.activeTurn;
+  let lastTool: ToolChatRow | undefined;
+  let current: ToolChatRow | undefined;
   let toolCount = 0;
-
-  const flush = (): void => {
-    if (buffer.length === 0) return;
-    if (toolCount >= 2) {
-      // Trim leading/trailing thinking rows so only thinking interleaved between tool calls stays inside the run.
-      let start = 0;
-      while (start < buffer.length && buffer[start]!.kind === "thinking") {
-        grouped.push(buffer[start]!);
-        start += 1;
-      }
-      let end = buffer.length;
-      const trailingThinking: ToolRunItem[] = [];
-      while (end > start && buffer[end - 1]!.kind === "thinking") {
-        trailingThinking.unshift(buffer[end - 1]!);
-        end -= 1;
-      }
-      const runItems = buffer.slice(start, end);
-      const firstTool = runItems.find((item): item is ToolChatRow => item.kind === "tool")!;
-      let running = false;
-      let failedCount = 0;
-      for (const item of runItems) {
-        if (item.kind === "tool") {
-          if (!item.result) running = true;
-          if (item.result?.failed) failedCount += 1;
-        }
-      }
-      grouped.push({
-        kind: "tool-run",
-        id: `tool-run:${firstTool.event.id}`,
-        items: runItems,
-        toolCount,
-        running,
-        failedCount,
-      });
-      for (const item of trailingThinking) grouped.push(item);
-    } else {
-      for (const item of buffer) grouped.push(item);
-    }
-    buffer = [];
-    toolCount = 0;
+  let failedCount = 0;
+  let startedAt: number | undefined;
+  let endedAt: number | undefined;
+  for (const item of items) {
+    const start = item.event.startedAt;
+    const end = item.kind === "tool" ? item.result?.endedAt ?? item.event.endedAt : item.event.endedAt;
+    if (start !== undefined) startedAt = Math.min(startedAt ?? start, start);
+    if (end !== undefined) endedAt = Math.max(endedAt ?? end, end);
+    if (item.kind !== "tool") continue;
+    lastTool = item;
+    toolCount++;
+    const status = item.event.toolStatus ?? item.result?.toolStatus;
+    item.running = active && (status ? status === "running" : !item.result);
+    if (item.running) current = item;
+    if (status === "failed" || (!status && item.result?.failed)) failedCount++;
+  }
+  const target = current ?? lastTool;
+  const thinkingCount = items.length - toolCount;
+  const phaseTool = active ? current : lastTool;
+  const phase = phaseTool ? classifyProcessPhase(phaseTool.event) : thinkingCount ? "thinking" : "processing";
+  const last = options.lastTurn;
+  const finish = last && Date.parse(last.endedAt);
+  return {
+    kind: "process", id, items, toolCount, thinkingCount, failedCount, running, waiting,
+    placeholder: !items.length, phase,
+    activeDetail: target && clip(toolSummary(target.event.name, target.event.text, "en").target, 48),
+    startedAt: turn?.startedAt ?? startedAt,
+    endedAt: active ? undefined : endedAt ?? (Number.isFinite(finish) ? finish : undefined),
+    waitingSince: turn?.waitingSince, waitedMs: turn?.waitedMs,
+    interrupted: last?.status === "interrupted" || last?.status === "failed",
   };
-
-  for (const row of rawRows) {
-    if (row.kind === "tool") {
-      buffer.push(row);
-      toolCount += 1;
-    } else if (row.kind === "thinking" && toolCount > 0) {
-      buffer.push(row);
-    } else {
-      flush();
-      grouped.push(row);
-    }
-  }
-  flush();
-  return grouped;
 }
 
-function pairedRows(events: readonly ChatEvent[]): ChatRow[] {
-  const calls = new Set<string>();
-  const results = new Map<string, ChatEvent>();
-  const receiptsByCallId = new Map<string, ChatApprovalReceipt>();
+// Pair forwards within a user turn. A later call can never capture an earlier orphan result.
+function pairedRows(events: readonly ChatEvent[], options: ProjectionOptions): ChatRow[] {
+  const calls = new Map<string, ToolChatRow>();
+  const raw: (ProcessItem | Exclude<ChatRow, ProcessRow | ArtifactChatRow>)[] = [];
+  const latest = new Map<string, ArtifactChatRow>();
+  let userId: string | undefined;
   for (const event of events) {
-    if (event.kind === "tool" && event.callID) calls.add(event.callID);
-    if (event.kind === "result" && event.callID) results.set(event.callID, event);
-    if (event.kind === "notice" && event.approvalReceipt?.toolCallId) {
-      receiptsByCallId.set(event.approvalReceipt.toolCallId, event.approvalReceipt);
+    if (event.kind === "user" && event.text.trim()) {
+      calls.clear();
+      userId = event.id;
     }
-  }
-  const rows: ChatRow[] = [];
-  for (const event of events) {
+    if (event.kind === "tool" || event.kind === "assistant") {
+      for (const artifact of event.artifacts ?? []) {
+        latest.set(artifact.id, { kind: "artifact", id: `artifact:${artifact.id}`, eventId: event.id, artifact });
+      }
+    }
     if (event.kind === "tool") {
-      const result = event.callID ? results.get(event.callID) : undefined;
-      const approvalReceipt = event.callID ? receiptsByCallId.get(event.callID) : undefined;
-      rows.push({
-        kind: "tool",
-        event,
-        ...(result ? { result } : {}),
-        ...(approvalReceipt ? { approvalReceipt } : {}),
-      });
-    } else if (event.kind === "result") {
-      if (!event.callID || !calls.has(event.callID)) rows.push({ kind: "result", event });
-    } else if (event.kind === "notice" && event.approvalReceipt?.toolCallId && calls.has(event.approvalReceipt.toolCallId)) {
-      // Bound inline onto the corresponding tool row; omit duplicate standalone notice.
+      const tool: ToolChatRow = { kind: "tool", event };
+      if (event.callID) calls.set(event.callID, tool);
+      raw.push(tool);
       continue;
+    }
+    const callId = event.approvalReceipt?.toolCallId ?? event.callID;
+    const call = callId && calls.get(callId);
+    if (call && (!event.turnId || !call.event.turnId || event.turnId === call.event.turnId)) {
+      if (event.kind === "result") {
+        call.result = event;
+        continue;
+      }
+      if (event.kind === "notice" && event.approvalReceipt) {
+        call.approvalReceipt = event.approvalReceipt;
+        call.receiptId = event.id;
+        continue;
+      }
+    }
+    if (event.kind === "assistant" || event.kind === "user") {
+      if (event.text.trim() || event.artifacts?.length) raw.push({ kind: "message", event });
+    } else raw.push({ kind: event.kind, event });
+  }
+
+  const rows: ChatRow[] = [];
+  const appendCards = (event: ChatEvent) => {
+    for (const artifact of event.artifacts ?? []) {
+      const card = latest.get(artifact.id);
+      if (card?.eventId !== event.id || card.artifact !== artifact) continue;
+      if (artifact.userFacing || artifact.requestFeedback) rows.push(card);
+      latest.delete(artifact.id);
+    }
+  };
+  let items: ProcessItem[] = [];
+  let anchor: string | undefined;
+  // Only a segment at the beginning of a partial transcript can use the bare turn ID.
+  // After a notice/result boundary the same turn may already have a process row.
+  let atStart = true;
+  const turn = options.activeTurn;
+  const flush = (final: boolean): void => {
+    const first = items[0]?.event;
+    if (!first) return;
+    const matches = (!turn?.userEventId || !userId || turn.userEventId === userId)
+      && (!first.turnId || !turn || turn.id === first.turnId);
+    const active = final && matches && (options.status === "working" || options.status === "waiting");
+    const turnAnchor = atStart ? first.turnId ?? (active ? turn?.id : undefined) : undefined;
+    const id = anchor ?? turnAnchor ?? first.id;
+    rows.push(projectTurnProcess(`process:${id}`, items, active ? options : final && !turn ? { lastTurn: options.lastTurn } : {}));
+    for (const item of items) {
+      if (item.kind === "tool") appendCards(item.event);
+    }
+    items = [];
+    anchor = undefined;
+    atStart = false;
+  };
+  for (const row of raw) {
+    if (row.kind === "thinking" || row.kind === "tool") {
+      if (items.length && row.event.turnId && items[0]?.event.turnId && row.event.turnId !== items[0].event.turnId) flush(false);
+      items.push(row);
     } else {
-      const row = standaloneRow(event);
-      if (row) rows.push(row);
+      flush(false);
+      atStart = false;
+      anchor = row.kind === "message" ? row.event.id : undefined;
+      if (row.kind !== "message" || row.event.text.trim()) rows.push(row);
+      if (row.kind === "message" && row.event.kind === "assistant") appendCards(row.event);
     }
   }
-  return groupToolRuns(rows);
+  flush(true);
+  return rows;
 }
 
-/** A trailing message can stream independently. A tool/result/receipt notice can change an earlier row. */
-export function projectChatRows(events: readonly ChatEvent[]): { history: readonly ChatRow[]; tail?: ChatRow } {
+/** Cache only settled history. A streaming assistant always closes the previous segment. */
+export function projectChatRows(events: readonly ChatEvent[], options: ProjectionOptions = {}): { history: readonly ChatRow[]; tail?: Exclude<ChatRow, ArtifactChatRow> } {
   const last = events.at(-1);
-  if (!last || last.kind === "tool" || last.kind === "result" || last.kind === "thinking" || last.approvalReceipt?.toolCallId) {
-    return { history: pairedRows(events) };
+  const { status, activeTurn } = options;
+  if (!last || (last.kind === "user" && last.text.trim())) {
+    const active = status === "working" || status === "waiting";
+    if (active && (last ? !activeTurn?.userEventId || activeTurn.userEventId === last.id : status === "working" && activeTurn)) {
+      return {
+        history: pairedRows(events, {}),
+        tail: projectTurnProcess(`process:${last?.id ?? activeTurn!.id}`, [], options),
+      };
+    }
+  }
+  // An artifact-bearing tail may replace a card anywhere in settled history.
+  if (last?.kind === "assistant" && last.artifacts?.length) {
+    return { history: pairedRows(events, options) };
+  }
+  if (!last || (last.kind !== "assistant" && last.kind !== "user" && last.kind !== "notice") || last.approvalReceipt) {
+    return { history: pairedRows(events, options) };
   }
   let history = historyRows.get(events);
   if (!history) {
-    history = pairedRows(events.slice(0, -1));
+    history = pairedRows(events.slice(0, -1), {});
     historyRows.set(events, history);
   }
-  return { history, tail: standaloneRow(last) };
+  const tail = last.kind === "notice" ? { kind: "notice" as const, event: last }
+    : last.text.trim() ? { kind: "message" as const, event: last } : undefined;
+  return { history, tail };
 }
 
-export function chatRows(events: readonly ChatEvent[]): ChatRow[] {
-  const { history, tail } = projectChatRows(events);
+export function chatRows(events: readonly ChatEvent[], options?: ProjectionOptions): ChatRow[] {
+  const { history, tail } = projectChatRows(events, options);
   return tail ? [...history, tail] : [...history];
+}
+
+const phases = {
+  processing: ["正在处理", "Processing", "已执行", "Completed"],
+  thinking: ["正在思考", "Thinking", "已思考", "Thought"],
+  exploring: ["正在探索", "Exploring", "已探索", "Explored"],
+  running: ["正在运行", "Running", "已运行", "Ran"],
+  editing: ["正在编辑", "Editing", "已编辑", "Edited"],
+  calling: ["正在调用工具", "Using tools", "已执行", "Completed"],
+};
+
+export function summarizeProcessRow(row: ProcessRow, language: Language, labelOnly = false): string {
+  const zh = language === "zh-CN";
+  if (row.waiting) return zh ? "等待回答" : "Waiting for input";
+  if (row.running && row.phase === "processing" && row.toolCount) return zh ? "正在整理" : "Wrapping up";
+  if (row.interrupted) return zh ? "已中断" : "Interrupted";
+  const label = phases[row.phase][(row.running ? 0 : 2) + (zh ? 0 : 1)]!;
+  if (labelOnly || row.running || !row.toolCount) return label;
+  return label + " · " + processSteps(row.toolCount, language);
+}
+
+export function processSteps(count: number, language: Language): string {
+  return language === "zh-CN" ? `${count} 步` : `${count} ${count === 1 ? "step" : "steps"}`;
 }
 
 export type ToolVerb = "ran" | "read" | "edited" | "wrote" | "searched" | "listed" | "fetched" | "searchedWeb" | "subagent" | "todos" | "plan" | "asked" | "viewed" | "called";
@@ -328,12 +451,12 @@ function patchFiles(text: string, cwd?: string): string {
 export function toolCategory(name: string | undefined): ToolVerb {
   switch (name ?? "") {
     case "Bash": case "BashOutput": case "shell": case "exec_command": case "local_shell":
-    case "终端": case "execute": case "run_command": case "write_stdin":
+    case "终端": case "commandExecution": case "execute": case "run_command": case "write_stdin":
       return "ran";
     case "Read": case "read": case "read_file": case "view_file":
       return "read";
     case "Edit": case "MultiEdit": case "NotebookEdit": case "edit": case "edit_file":
-    case "replace_file_content": case "multi_replace_file_content": case "delete": case "move": case "apply_patch":
+    case "replace_file_content": case "multi_replace_file_content": case "delete": case "move": case "fileChange": case "apply_patch":
       return "edited";
     case "Write": case "write": case "write_file": case "write_to_file":
       return "wrote";
@@ -343,7 +466,7 @@ export function toolCategory(name: string | undefined): ToolVerb {
       return "listed";
     case "WebFetch": case "fetch": case "read_url_content":
       return "fetched";
-    case "WebSearch": case "search_web":
+    case "WebSearch": case "web_search": case "webSearch": case "search_web":
       return "searchedWeb";
     case "Task": case "Agent":
       return "subagent";
@@ -353,11 +476,42 @@ export function toolCategory(name: string | undefined): ToolVerb {
       return "plan";
     case "AskUserQuestion":
       return "asked";
-    case "view_image":
+    case "imageView": case "view_image":
       return "viewed";
     default:
       return "called";
   }
+}
+
+/** Read literal arguments only. Expressions and incomplete calls stay in the expanded input. */
+function wrappedToolCall(source: string): { name: string; args: Record<string, string> } | undefined {
+  const call = /\btools\.(\w+)\s*\(\s*(\{[\s\S]*?\}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)\s*\)/u.exec(source);
+  if (!call) return undefined;
+  const name = call[1]!;
+  const body = call[2]!;
+  const args: Record<string, string> = {};
+  // Skip other literal values as a whole so a command containing e.g. 'path:' stays intact.
+  const literal = /(?:^|[{,])\s*(?:(?:"(\w+)"|'(\w+)'|(\w+))\s*:\s*)?("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)(?=\s*[,}]|\s*$)/gu;
+  for (const match of body.matchAll(literal)) {
+    const key = match[1] ?? match[2] ?? match[3] ?? "input";
+    const value = match[4]!;
+    if (value.startsWith("`") && value.includes("${")) continue;
+    if (value.startsWith('"')) {
+      try {
+        args[key] = JSON.parse(value);
+      } catch {
+        // Ignore malformed literals.
+      }
+    } else {
+      const escapes: Record<string, string> = { n: "\n", r: "\r", t: "\t" };
+      args[key] = value.slice(1, -1).replace(/\\([\\'"`nrt])/gu, (_, char: string) => escapes[char] ?? char);
+    }
+  }
+  return { name, args };
+}
+
+function looksLikeScript(value: string): boolean {
+  return /[\r\n]|=>|\b(?:await|const|let|var|return|import|throw)\s|\bfunction\s*[\w$]*\s*\(|\b(?:tools|ALL_TOOLS|console|JSON|Promise)\s*\.|^\s*[\w$.]+\s*\(/u.test(value);
 }
 
 /** What a tool call did, in a few words, and what on: "运行 make test", "编辑 src/app.ts". */
@@ -396,11 +550,11 @@ export function toolSummary(
     }
     case "ExitPlanMode": return pick("plan", "");
     // Codex & ACP / Antigravity
-    case "shell": case "exec_command": case "local_shell": case "终端": case "execute": case "run_command":
+    case "shell": case "exec_command": case "local_shell": case "终端": case "commandExecution": case "execute": case "run_command":
       return pickCmd(shellCommand(args) || field(args, "command", "CommandLine", "cmd", "description") || firstLine(input));
     case "read": case "read_file": case "view_file":
       return pickPath("read", field(args, "file_path", "filePath", "path", "Path", "AbsolutePath") || firstLine(input));
-    case "edit": case "edit_file": case "replace_file_content": case "multi_replace_file_content": case "delete": case "move":
+    case "edit": case "edit_file": case "replace_file_content": case "multi_replace_file_content": case "delete": case "move": case "fileChange":
       return pickPath("edited", field(args, "file_path", "filePath", "path", "Path", "TargetFile") || firstLine(input));
     case "write": case "write_file": case "write_to_file":
       return pickPath("wrote", field(args, "file_path", "filePath", "path", "Path", "TargetFile") || firstLine(input));
@@ -410,11 +564,12 @@ export function toolSummary(
     }
     case "fetch": case "read_url_content":
       return pick("fetched", field(args, "url", "Url") || firstLine(input));
-    case "search_web":
+    case "web_search": case "webSearch": case "search_web":
       return pick("searchedWeb", field(args, "query", "Query") || firstLine(input));
     case "apply_patch": return pick("edited", patchFiles(args ? field(args, "input", "patch") : input, cwd) || firstLine(input));
     case "update_plan": return pick("plan", field(args, "explanation"));
-    case "view_image": return pickPath("viewed", field(args, "path"));
+    case "imageView": case "view_image": return pickPath("viewed", field(args, "path", "filePath") || firstLine(input));
+    case "mcpToolCall": return pick("called", [field(args, "server"), field(args, "tool", "name")].filter(Boolean).join(" · ") || firstLine(input));
     case "write_stdin": return pick("ran", field(args, "chars", "session_id"));
     default: {
       const mcp = /^mcp__(.+?)__(.+)$/u.exec(tool);
@@ -425,6 +580,22 @@ export function toolSummary(
           || Object.values(args).find((value): value is string => typeof value === "string" && value.trim() !== "")
           || ""
         : input;
+      const source = field(args, "code", "script", "js") || first;
+      const call = wrappedToolCall(source);
+      if (call) {
+        const command = shellCommand(call.args);
+        if (command) return pickCmd(command);
+        const path = field(call.args, "path", "file_path", "filePath", "Path", "AbsolutePath", "TargetFile");
+        if (call.name === "apply_patch") {
+          return pick("edited", patchFiles(field(call.args, "input", "patch"), cwd) || shortenPathForDisplay(path, cwd));
+        }
+        if (path) return pickPath(toolCategory(call.name), path);
+        return pick("called", "");
+      }
+      if (/\bALL_TOOLS\b/u.test(source)) {
+        return language === "zh-CN" ? { verb: "检查", target: "可用工具" } : { verb: "Inspect", target: "available tools" };
+      }
+      if (looksLikeScript(first) || looksLikeScript(tool)) return pick("called", "");
       const verbText = firstLine(tool);
       const targetText = unwrapShellCommand(firstLine(first), cwd);
       // Avoid repeating the same command/path in both verb and target (e.g. ACP agents sending full command as title).
@@ -499,8 +670,8 @@ export function toolInlineDiff(name: string | undefined, input: string, cwd?: st
   return undefined;
 }
 
-/** Compact one-line summary for a collapsed ToolRunRow (Orca-style). */
-export function summarizeToolRun(row: ToolRunRow, language: Language): string {
+/** Compact one-line summary for a collapsed ProcessRow (Orca-style). */
+export function summarizeToolRun(row: ProcessRow, language: Language): string {
   const counts = new Map<ToolVerb, number>();
   for (const item of row.items) {
     if (item.kind !== "tool") continue;
@@ -543,7 +714,7 @@ export function toolInputText(name: string | undefined, input: string): string {
   if (!args) return input;
   if (name === "Bash" && typeof args.command === "string") return args.command;
   const command = shellCommand(args);
-  if (command && (name === "shell" || name === "exec_command" || name === "local_shell" || name === "终端" || name === "execute" || name === "run_command")) return command;
+  if (command && (name === "shell" || name === "exec_command" || name === "local_shell" || name === "终端" || name === "commandExecution" || name === "execute" || name === "run_command")) return command;
   if (name === "apply_patch" && typeof args.input === "string") return args.input;
   return JSON.stringify(args, null, 2);
 }

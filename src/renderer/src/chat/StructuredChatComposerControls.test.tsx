@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrainModelOption } from "../../../shared/bot-contracts";
 import type { ChatFeed, ChatSnapshot } from "./chat-feed";
 import { ChatView } from "./ChatView";
-import { StructuredChatComposerControls, TerminalChatComposerControls } from "./StructuredChatComposerControls";
+import { StructuredChatComposerControls, TerminalChatComposerControls, effortsForAgent } from "./StructuredChatComposerControls";
 
 afterEach(cleanup);
 
@@ -293,5 +293,81 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
     } finally {
       Object.defineProperty(window, "moshi", { configurable: true, value: prevMoshi });
     }
+  });
+
+  it("never fabricates xhigh/max efforts beyond what the live agent or selected model supports", async () => {
+    // 1. Live ACP configOptions (e.g. Gemini Neon: low/medium/high/xhigh, no max) must not union agent-catalog's max.
+    expect(effortsForAgent("antigravity", {
+      agent: "antigravity",
+      model: "gemini-neon",
+      status: "idle",
+      events: [],
+      hasEarlier: false,
+      liveOptions: {
+        models: [
+          { id: "gemini-neon", label: "Gemini Neon", supportedEfforts: ["low", "medium", "high", "xhigh"] },
+          { id: "orchestrator-neon", label: "Orchestrator (Neon)", supportedEfforts: [] },
+        ],
+        efforts: ["low", "medium", "high", "xhigh"],
+      },
+    }, DISCOVERED_MODELS, "gemini-neon")).toEqual(["auto", "low", "medium", "high", "xhigh"]);
+
+    // 2. Explicit empty live efforts (e.g. Orchestrator or non-thinking model) yields only ["auto"].
+    expect(effortsForAgent("antigravity", {
+      agent: "antigravity",
+      model: "orchestrator-neon",
+      status: "idle",
+      events: [],
+      hasEarlier: false,
+      liveOptions: {
+        models: [{ id: "orchestrator-neon", label: "Orchestrator (Neon)", supportedEfforts: [] }],
+        efforts: [],
+      },
+    }, DISCOVERED_MODELS, "orchestrator-neon")).toEqual(["auto"]);
+
+    // 3. Discovered catalog exact activeModel beats earlier isDefault model (gpt-5.4-mini must NOT inherit gpt-5.4's xhigh or catalog's max).
+    expect(effortsForAgent("codex", undefined, DISCOVERED_MODELS, "gpt-5.4-mini")).toEqual(["auto", "low", "medium", "high"]);
+
+    // 4. Switching from xhigh-capable model to a model without xhigh resets effort to auto automatically.
+    const { feed, setOptions } = makeFeed({
+      agent: "codex",
+      model: "gpt-5.4",
+      effort: "xhigh",
+      status: "idle",
+      events: [],
+      hasEarlier: false,
+    });
+    render(
+      <StructuredChatComposerControls
+        chat={{ id: "c-effort", hostId: "local", cwd: "/repo", agent: "codex", model: "gpt-5.4", effort: "xhigh" }}
+        feed={feed}
+        language="zh-CN"
+        discoveredModels={DISCOVERED_MODELS}
+        installedAgents={["codex", "gemini"]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "选择思考深度" }));
+    expect(screen.getAllByRole("menuitemradio").map((el) => el.textContent?.replace("✓", "").trim())).toEqual(["Auto", "低", "中", "高", "超高"]);
+    expect(screen.queryByRole("menuitemradio", { name: "最大" })).toBeNull();
+
+    // Switch same-agent to gpt-5.4-mini (only supports low/medium/high) -> resets effort to auto.
+    fireEvent.click(screen.getByRole("button", { name: "选择模型或切换 Agent" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /GPT-5\.4 Mini/ }));
+    await waitFor(() => expect(setOptions).toHaveBeenCalledWith({ model: "gpt-5.4-mini", effort: "auto" }));
+  });
+
+  it("hides the effort picker in TerminalChatComposerControls when the agent/model has no effort options", () => {
+    const { feed } = makeFeed({ agent: "gemini", model: "gemini-2.5-pro", status: "idle", events: [], hasEarlier: false });
+    render(
+      <TerminalChatComposerControls
+        feed={feed}
+        language="zh-CN"
+        onOpenTerminal={vi.fn()}
+        onSwitchOptions={vi.fn(async () => undefined)}
+        discoveredModels={[{ provider: "gemini", id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", supportedEfforts: [] }]}
+        installedAgents={["gemini"]}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "选择思考深度" })).toBeNull();
   });
 });

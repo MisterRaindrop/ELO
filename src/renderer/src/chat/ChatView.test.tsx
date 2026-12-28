@@ -35,6 +35,166 @@ function fakeFeed(initial: Partial<ChatSnapshot> = {}) {
 }
 
 describe("ChatView", () => {
+  it("shows a timestamp only on the last assistant row of each settled turn", () => {
+    const at = new Date().toISOString();
+    const events: ChatSnapshot["events"] = [
+      { id: "u1", kind: "user", text: "Check" },
+      { id: "mid", kind: "assistant", text: "Checking", at },
+      { id: "tool", kind: "tool", name: "Bash", text: "ls", callID: "c" },
+      { id: "result", kind: "result", text: "ok", callID: "c" },
+      { id: "a1", kind: "assistant", text: "Checked", at },
+      { id: "u2", kind: "user", text: "Again" },
+      { id: "a2", kind: "assistant", text: "Second answer", at },
+    ];
+    const { feed, push } = fakeFeed({ events, status: "working" });
+    const { container } = render(<ChatView feed={feed} language="en" />);
+    const footers = () => [...container.querySelectorAll<HTMLElement>(".chat-row--turn-end")].map((row) => row.dataset.row);
+    expect(footers()).toEqual(["a1"]);
+    const middle = container.querySelector('[data-row="mid"]')!;
+    expect(middle.querySelector('[data-variant="inline"]')).toBeTruthy();
+    expect(middle.querySelector(".chat-row-actions__time")).toBeNull();
+    expect(container.querySelector('[data-row="a1"] [data-variant="turn-end"] .chat-row-actions__time')).toBeTruthy();
+    push({ status: "idle" });
+    expect(footers()).toEqual(["a1", "a2"]);
+    expect(container.querySelectorAll(".chat-row-actions__time")).toHaveLength(2);
+    const latest = container.querySelector(".chat-turn.chat-turn--latest")!;
+    expect([...latest.querySelectorAll<HTMLElement>("[data-row]")].map((row) => row.dataset.row)).toEqual(["u2", "a2"]);
+  });
+
+  it("measures the viewport on reveal and leaves a virtualized long turn flat past its user row", () => {
+    const { feed, push } = fakeFeed({ events: [{ id: "u", kind: "user", text: "Start" }] });
+    const { container, rerender } = render(<ChatView feed={feed} language="en" visible={false} />);
+    const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
+    Object.defineProperties(scroll, { clientHeight: { value: 600 }, scrollHeight: { value: 10000 } });
+    rerender(<ChatView feed={feed} language="en" />);
+    expect(scroll.style.getPropertyValue("--chat-viewport-h")).toBe("600px");
+    expect(scroll.querySelector('.chat-turn--latest [data-row="u"]')).toBeTruthy();
+    push({ events: [
+      { id: "u", kind: "user", text: "Start" },
+      ...Array.from({ length: 100 }, (_, i) => ({ id: `r${i}`, kind: "assistant" as const, text: `Reply ${i}` })),
+    ] });
+    expect(scroll.querySelector('[data-row="r99"]')).toBeTruthy();
+    expect(scroll.querySelector(".chat-turn--latest")).toBeNull();
+  });
+
+  it.each([false, true])("glides once on the new user row and respects reduced effects (%s)", async (reduced) => {
+    const { feed, push } = fakeFeed();
+    const { container } = render(<ChatView feed={feed} language="en" />);
+    const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
+    const column = container.querySelector<HTMLElement>(".chat-view__column")!;
+    const cancel = vi.fn();
+    const animate = vi.fn(() => ({ cancel }));
+    Object.defineProperty(column, "animate", { value: animate });
+    let height = 800;
+    Object.defineProperties(scroll, { clientHeight: { value: 500 }, scrollHeight: { get: () => height } });
+    scroll.scrollTop = height;
+    const root = document.documentElement;
+    const previous = root.dataset.reduceEffects;
+    root.dataset.reduceEffects = String(reduced);
+    try {
+      const box = screen.getByRole("textbox");
+      fireEvent.change(box, { target: { value: "Next turn" } });
+      await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+      expect(feed.send).toHaveBeenCalledOnce();
+      expect(animate).not.toHaveBeenCalled();
+      height = 1500;
+      const user = { id: "new", kind: "user" as const, text: "Next turn" };
+      push({ events: [user] });
+      expect(scroll.scrollTop).toBe(height);
+      push({ events: [user, { id: "answer", kind: "assistant", text: "Done" }] });
+      expect(animate).toHaveBeenCalledTimes(reduced ? 0 : 1);
+      if (!reduced) {
+        expect(animate).toHaveBeenCalledWith(
+          [{ transform: "translateY(500px)" }, { transform: "translateY(0)" }],
+          { duration: 400, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        );
+        fireEvent.wheel(scroll, { deltaY: -1 });
+        expect(cancel).toHaveBeenCalledOnce();
+      }
+    } finally {
+      if (previous === undefined) delete root.dataset.reduceEffects;
+      else root.dataset.reduceEffects = previous;
+    }
+  });
+
+  it("uses the pre-pin position when the turn arrives before acknowledgement and cancels on a feed switch", async () => {
+    const { feed, push } = fakeFeed();
+    let acknowledge!: () => void;
+    feed.send.mockImplementationOnce(() => new Promise<undefined>((resolve) => { acknowledge = () => resolve(undefined); }));
+    const { container, rerender } = render(<ChatView feed={feed} language="en" />);
+    const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
+    const column = container.querySelector<HTMLElement>(".chat-view__column")!;
+    const cancel = vi.fn();
+    const animate = vi.fn(() => ({ cancel }));
+    Object.defineProperty(column, "animate", { value: animate });
+    Object.defineProperties(scroll, { clientHeight: { value: 500 }, scrollHeight: { value: 950 } });
+    scroll.scrollTop = 800;
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "Early" } });
+    await act(async () => { fireEvent.keyDown(box, { key: "Enter" }); });
+    push({ events: [{ id: "early", kind: "user", text: "Early" }] });
+    expect(scroll.scrollTop).toBe(950);
+    expect(animate).not.toHaveBeenCalled();
+    await act(async () => { acknowledge(); });
+    expect(animate).toHaveBeenCalledWith(
+      [{ transform: "translateY(150px)" }, { transform: "translateY(0)" }],
+      expect.objectContaining({ duration: 400 }),
+    );
+    rerender(<ChatView feed={fakeFeed().feed} language="en" />);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("releases on upward input before streaming can re-pin and reattaches within 24px", () => {
+    const { feed, push } = fakeFeed();
+    const { container } = render(<ChatView feed={feed} language="en" />);
+    const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
+    Object.defineProperties(scroll, { clientHeight: { value: 500 }, scrollHeight: { value: 1500 } });
+    scroll.scrollTop = 1000;
+    expect(scroll.style.overflowAnchor).toBe("none");
+    fireEvent.wheel(scroll, { deltaY: -1 });
+    expect(scroll.style.overflowAnchor).toBe("auto");
+    expect(container.querySelector(".chat-view__latest")).toBeTruthy();
+    push({ events: [{ id: "a", kind: "assistant", text: "Incoming" }] });
+    expect(scroll.scrollTop).toBe(1000);
+    scroll.scrollTop = 976;
+    fireEvent.scroll(scroll);
+    expect(scroll.style.overflowAnchor).toBe("auto");
+    scroll.scrollTop = 977;
+    fireEvent.scroll(scroll);
+    expect(scroll.style.overflowAnchor).toBe("none");
+    expect(container.querySelector(".chat-view__latest")).toBeNull();
+    fireEvent.keyDown(scroll, { key: "PageUp" });
+    expect(scroll.style.overflowAnchor).toBe("auto");
+  });
+
+  it("selects the chat font preset only for matching non-terminal families", () => {
+    const { feed } = fakeFeed();
+    const appearance = { fontSize: 14, width: 720, contrast: 100, lineHeight: 1.5 };
+    const { container, rerender } = render(<ChatView feed={feed} language="en" />);
+    const view = container.querySelector(".chat-view")!;
+    expect(view).not.toHaveAttribute("data-chat-font");
+    for (const [fontFamily, preset] of [['"Inter Variable", sans-serif', "inter"], ["-apple-system, sans-serif", "system"], ["Custom", null]] as const) {
+      rerender(<ChatView feed={feed} language="en" appearance={{ ...appearance, fontFamily }} />);
+      expect(view.getAttribute("data-chat-font")).toBe(preset);
+    }
+    const terminal = { fontFamily: "Mono", fontSize: 14, background: "#fff", foreground: "#000" };
+    rerender(<ChatView feed={feed} language="en" appearance={{ ...appearance, fontFamily: "inter", terminal }} />);
+    expect(view).not.toHaveAttribute("data-chat-font");
+  });
+
+  it.each([
+    ["zh-CN", "Agent 已停止", "已停止，发消息会接着这段对话继续", "发消息会接着这段对话继续"],
+    ["en", "The Agent stopped", "Stopped. Send a message to continue.", "Send a message to continue."],
+  ] as const)("removes a redundant stopped prefix in %s", (language, label, reason, detail) => {
+    const { feed, push } = fakeFeed({ status: "stopped", reason, events: [{ id: "u", kind: "user", text: "Hi" }] });
+    const { container } = render(<ChatView feed={feed} language={language} />);
+    const line = container.querySelector(".chat-view__status--stopped")!;
+    expect(line.querySelector("span")?.textContent).toBe(label);
+    expect(line.querySelector("small")?.textContent).toBe(detail);
+    push({ reason: "Agent 已停止。" });
+    expect(line.querySelector("small")).toBeNull();
+  });
+
   it("opens the patch on its own reply and independently applies all three activity preferences", () => {
     const initial = chatSettings();
     try {
@@ -74,6 +234,7 @@ describe("ChatView", () => {
     const { container } = render(<ChatView feed={feed} language="zh-CN" />);
     expect(container.querySelector(".chat-row--user strong")?.textContent).toBe("构建");
     expect(container.querySelector(".chat-row--assistant li code")?.textContent).toBe("a.test");
+    fireEvent.click(screen.getByRole("button", { name: /已运行/u }));
     const line = screen.getByRole("button", { name: /运行\s*make test/u });
     expect(line.getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByText("2 tests failed")).toBeNull();
@@ -266,9 +427,9 @@ describe("ChatView", () => {
   });
 
   it("offers Stop while a turn runs and holds the send with the reason; an Agent it can only read turns the box off", () => {
-    const { feed, push } = fakeFeed({ status: "working", cannotSend: "Agent 正在工作。等这一轮结束再发，或者先停止它。" });
+    const { feed, push } = fakeFeed({ status: "working", events: [{ id: "u", kind: "user", text: "go" }], cannotSend: "Agent 正在工作。等这一轮结束再发，或者先停止它。" });
     render(<ChatView feed={feed} language="zh-CN" />);
-    expect(screen.getByRole("status").textContent).toContain("正在工作");
+    expect(screen.getByRole("status").textContent).toContain("正在处理");
     const box = screen.getByRole("textbox") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "下一条" } });
     expect(box.disabled).toBe(false);
@@ -288,8 +449,10 @@ describe("ChatView", () => {
       id: "q1", kind: "question", title: "先做哪个？", options: [{ id: "1", label: "修复" }, { id: "2", label: "测试" }],
     } });
     render(<ChatView feed={feed} language="zh-CN" onOpenTerminal={onOpenTerminal} />);
-    const submit = screen.getByRole("button", { name: "提交" }) as HTMLButtonElement;
-    expect(submit.disabled).toBe(true);
+    const submit = screen.getByRole("button", { name: /提交/u }) as HTMLButtonElement;
+    fireEvent.click(submit);
+    expect(feed.answer).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("radio", { name: "测试" }));
     fireEvent.click(submit);
     expect(feed.answer).toHaveBeenCalledWith("q1", ["2"]);
@@ -298,7 +461,7 @@ describe("ChatView", () => {
     fireEvent.click(await screen.findByRole("button", { name: "拒绝" }));
     expect(feed.answer).toHaveBeenLastCalledWith("p1", ["deny"]);
     push({ prompt: { id: "p2", kind: "permission", title: "这个提示 ELO 不能代为回答，请在终端里处理。", detail: "(y/n)", options: [] } });
-    fireEvent.click(await screen.findByRole("button", { name: "切到终端" }));
+    fireEvent.click(await screen.findByRole("button", { name: "打开终端" }));
     expect(onOpenTerminal).toHaveBeenCalledOnce();
   });
 
@@ -313,10 +476,48 @@ describe("ChatView", () => {
     expect(feed.subscribe).toHaveBeenCalledTimes(2);
   });
 
+  it("replaces inline progress in place and settles before the streaming answer", () => {
+    vi.useFakeTimers();
+    try {
+      const user = { id: "u", kind: "user" as const, text: "go" };
+      const activeTurn = { id: "turn", userEventId: "u", startedAt: Date.now() - 16000 };
+      const { feed, push } = fakeFeed({ status: "working", activeTurn, events: [user] });
+      const { container } = render(<ChatView feed={feed} language="zh-CN" />);
+      const process = container.querySelector(".chat-view__column [data-row='u'] + [data-row='process:u']")!;
+      expect(process.querySelector('[role="status"]')).toHaveTextContent("正在处理");
+      expect(process.querySelector("button")).toBeNull();
+      expect(container.querySelector(".chat-view__dock .chat-view__status")).toBeNull();
+      const events = [user, { id: "read", kind: "tool" as const, name: "Read", text: "example.ts", startedAt: activeTurn.startedAt }];
+      push({ events, status: "waiting", activeTurn: { ...activeTurn, waitingSince: Date.now() },
+        prompt: { id: "approval", title: "Approve?", kind: "permission", options: [] } });
+      expect(screen.getByText("Approve?")).toBeTruthy();
+      expect(container.querySelector(".chat-view__dock .chat-view__status--waiting")).toBeNull();
+      act(() => vi.advanceTimersByTime(5000));
+      expect(process).toHaveTextContent("16s");
+      push({ status: "working", prompt: undefined, activeTurn: { ...activeTurn, waitedMs: 5000 }, permissionPendingRestart: true });
+      expect(container.querySelector(".chat-view__dock .chat-view__status--warning")).toBeTruthy();
+      expect(process).toHaveTextContent("正在探索16s›");
+      expect(process.querySelector("[data-run-item]")).toBeNull();
+      fireEvent.click(process.querySelector("button")!);
+      expect(process.querySelector("[data-run-item='read']")).toBeTruthy();
+      fireEvent.click(process.querySelector("button")!);
+      push({ status: "idle", activeTurn: undefined, events: [user, { ...events[1]!, endedAt: Date.now() },
+        { id: "reply", kind: "assistant", text: "Done" }] });
+      act(() => vi.advanceTimersByTime(5000));
+      expect(process).toHaveTextContent("已探索16s");
+      expect(process.querySelector("button")).toHaveAttribute("aria-expanded", "false");
+      expect(container.querySelectorAll(".chat-row--process")).toHaveLength(1);
+      push({ events: [user] });
+      expect(container.querySelector(".chat-row--process")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("pauses the working elapsed timer while hidden and catches up from its start time when shown", () => {
     vi.useFakeTimers();
     try {
-      const { feed } = fakeFeed({ status: "working", events: [{ id: "start", kind: "assistant", text: "working" }] });
+      const { feed } = fakeFeed({ status: "working", activeTurn: { id: "turn", startedAt: Date.now() }, events: [{ id: "start", kind: "thinking", text: "working" }] });
       const view = render(<ChatView feed={feed} language="en" visible />);
       act(() => { vi.advanceTimersByTime(1_000); });
       expect(screen.getByText("1s")).toBeInTheDocument();
@@ -372,13 +573,35 @@ describe("ChatView", () => {
     const { container } = render(<ChatView feed={feed} language="zh-CN" />);
     const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
     expect(scroll.querySelector('[data-row="m159"]')).toBeTruthy();
-    Object.defineProperties(scroll, { clientHeight: { value: 480 }, scrollHeight: { value: 14400 } });
+    Object.defineProperties(scroll, { clientWidth: { value: 800 }, clientHeight: { value: 480 }, scrollHeight: { value: 14400 } });
     fireEvent.scroll(scroll);
     expect(container.querySelector(".chat-row--assistant")?.textContent).toBe("第 10 条");
     fireEvent.click(screen.getByRole("button", { name: "加载更早的消息" }));
     expect(container.querySelector(".chat-row--assistant")?.textContent).toBe("第 0 条");
     expect(screen.queryByRole("button", { name: "加载更早的消息" })).toBeNull();
     expect(feed.loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("preserves the first visible row offset when an earlier disclosure grows", () => {
+    const { feed } = fakeFeed({ events: [
+      { id: "t", kind: "thinking", text: "older thought" },
+      { id: "a", kind: "assistant", text: "reading here" },
+    ] });
+    const { container } = render(<ChatView feed={feed} language="en" />);
+    const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
+    Object.defineProperties(scroll, { clientWidth: { value: 800 }, clientHeight: { value: 480 }, scrollHeight: { value: 2000 } });
+    scroll.scrollTop = 500;
+    fireEvent.scroll(scroll);
+    const first = scroll.querySelector<HTMLElement>('[data-row="a"]')!;
+    const summary = scroll.querySelector<HTMLButtonElement>(".chat-process__summary")!;
+    first.getBoundingClientRect = () => {
+      const y = 490 + (summary.getAttribute("aria-expanded") === "true" ? 80 : 0) - scroll.scrollTop;
+      return new DOMRect(0, y, 500, 120);
+    };
+    fireEvent.click(summary);
+    expect(scroll.scrollTop).toBe(580);
+    fireEvent.click(summary);
+    expect(scroll.scrollTop).toBe(500);
   });
 
   it("freezes the measured middle window while hidden, including late zero-height scroll events", () => {
@@ -388,7 +611,7 @@ describe("ChatView", () => {
     const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
     let height = 768;
     const measure = vi.fn(() => height);
-    Object.defineProperties(scroll, { clientHeight: { get: measure }, scrollHeight: { value: 14400 } });
+    Object.defineProperties(scroll, { clientWidth: { value: 800 }, clientHeight: { get: measure }, scrollHeight: { value: 14400 } });
     scroll.scrollTop = 4800;
     fireEvent.scroll(scroll);
     const rows = () => [...scroll.querySelectorAll<HTMLElement>("[data-row]")];
@@ -415,7 +638,7 @@ describe("ChatView", () => {
     const { feed } = fakeFeed({ events });
     const { container } = render(<ChatView feed={feed} language="zh-CN" />);
     const scroll = container.querySelector<HTMLElement>(".chat-view__scroll")!;
-    Object.defineProperties(scroll, { clientHeight: { value: 480 }, scrollHeight: { value: 14400 } });
+    Object.defineProperties(scroll, { clientWidth: { value: 800 }, clientHeight: { value: 480 }, scrollHeight: { value: 14400 } });
     const top = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
       const spacer = this.parentElement?.querySelector<HTMLElement>(".chat-view__virtual-spacer");
       return spacer && (spacer.compareDocumentPosition(this) & Node.DOCUMENT_POSITION_FOLLOWING)
@@ -566,9 +789,10 @@ describe("ChatView", () => {
     const { feed, push } = fakeFeed();
     render(<ChatView feed={feed} language="zh-CN" />);
     push({ status: "waiting", prompt: { id: "q", kind: "question", title: "部署到哪里？", options: [], allowsText: true } });
-    const own = screen.getByRole("textbox", { name: "或者写下你的回答…" });
-    const submit = screen.getByRole("button", { name: "提交" });
-    expect((submit as HTMLButtonElement).disabled).toBe(true);
+    const own = screen.getByRole("textbox", { name: "部署到哪里？" });
+    const submit = screen.getByRole("button", { name: /提交/u });
+    fireEvent.click(submit);
+    expect(feed.answer).not.toHaveBeenCalled();
     fireEvent.change(own, { target: { value: "staging" } });
     fireEvent.click(submit);
     await waitFor(() => expect(feed.answer).toHaveBeenCalledWith("q", [], "staging"));
@@ -579,14 +803,12 @@ describe("ChatView", () => {
     render(<ChatView feed={feed} language="zh-CN" />);
     push({ status: "waiting", prompt: { id: "p", kind: "permission", title: "批准这个计划？", detail: "1. Edit", allowsText: true,
       options: [{ id: "allow", label: "批准，开始执行", recommended: true }, { id: "deny", label: "继续规划" }] } });
-    const reply = screen.getByRole("button", { name: "回复" });
-    expect((reply as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.change(screen.getByRole("textbox", { name: /告诉 Agent 该怎么做/u }), { target: { value: "先写测试" } });
-    fireEvent.click(reply);
-    await waitFor(() => expect(feed.answer).toHaveBeenCalledWith("p", [], "先写测试"));
+    fireEvent.change(screen.getByRole("textbox", { name: /拒绝或修改说明/u }), { target: { value: "先写测试" } });
+    fireEvent.click(screen.getByRole("button", { name: "继续规划" }));
+    await waitFor(() => expect(feed.answer).toHaveBeenCalledWith("p", ["deny"], "先写测试"));
     // A permission without words (the terminal chat's) has no box.
     push({ prompt: { id: "q", kind: "permission", title: "允许？", options: [{ id: "allow", label: "允许" }] } });
-    await waitFor(() => expect(screen.queryByRole("textbox", { name: /告诉 Agent 该怎么做/u })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: /拒绝或修改说明/u })).toBeNull());
   });
 
   it("opens an enlarged lightbox when clicking a pasted image and closes it when hidden", async () => {

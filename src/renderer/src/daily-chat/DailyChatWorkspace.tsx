@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { terminalAgentLabel } from "../../../shared/agent-catalog";
 import type { ReasoningEffort } from "../../../shared/bot-contracts";
@@ -64,7 +64,12 @@ const copy = {
 
 const permissions: DailyChatPermission[] = ["read-only", "approve-each", "full"];
 
-type ViewOptions = Pick<ChatViewProps, "language" | "visible" | "takeFocus" | "appearance" | "revealPromptRequest" | "onPromptRevealed">;
+function chatWidthStyle(appearance: ChatViewProps["appearance"]): CSSProperties | undefined {
+  if (appearance?.width == null) return undefined;
+  return { "--chat-width": `${Math.max(480, appearance.width)}px` } as CSSProperties;
+}
+
+type ViewOptions = Pick<ChatViewProps, "language" | "visible" | "takeFocus" | "appearance" | "revealPromptRequest" | "onPromptRevealed" | "onSideAsk">;
 
 interface CommonProps extends ViewOptions {
   dailyChats: DailyChats;
@@ -295,7 +300,7 @@ function Draft({
   };
 
   return (
-    <section className="daily-chat" hidden={!visible}>
+    <section className="daily-chat" hidden={!visible} style={chatWidthStyle(appearance)}>
       <Header sidebarToggle={sidebarToggle}><h1>{t.newChat}</h1></Header>
       <div className="new-session__page daily-chat-draft">
         <div className="daily-chat-draft__content">
@@ -386,7 +391,7 @@ function Draft({
 }
 
 function Conversation({
-  dailyChats, summary, language, visible = true, takeFocus, appearance, revealPromptRequest, onPromptRevealed,
+  dailyChats, summary, language, visible = true, takeFocus, appearance, revealPromptRequest, onPromptRevealed, onSideAsk,
   sidebarToggle, hosts = [], projects = [], onPromote, onOpenTarget, onOpenSettings,
 }: ConversationProps): React.JSX.Element {
   const t = copy[language];
@@ -461,7 +466,7 @@ function Conversation({
   };
 
   return (
-    <section className="daily-chat" hidden={!visible}>
+    <section className="daily-chat" hidden={!visible} style={chatWidthStyle(appearance)}>
       <Header sidebarToggle={sidebarToggle} action={visible ? (
         <ConversationMenu language={language} pinned={summary.pinned}
           onPromote={() => onPromote ? onPromote(summary.id) : setPromoteOpen(true)}
@@ -494,7 +499,7 @@ function Conversation({
         </div>
       ) : null}
       <ChatView key={feed.draftKey} feed={feed} language={language} visible={visible} takeFocus={takeFocus}
-        appearance={appearance} revealPromptRequest={revealPromptRequest} onPromptRevealed={onPromptRevealed}
+        appearance={appearance} revealPromptRequest={revealPromptRequest} onPromptRevealed={onPromptRevealed} onSideAsk={onSideAsk}
         composerControls={<>
           {native ? (
             <PermissionPicker language={language} permission={selectedPermission ?? summary.permission ?? "read-only"}

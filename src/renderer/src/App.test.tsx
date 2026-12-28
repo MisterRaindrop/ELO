@@ -3468,7 +3468,7 @@ describe("App daily chat workflow", () => {
     fireEvent.click(bell);
     fireEvent.click(within(screen.getByRole("region", { name: "收件箱" })).getByRole("button", { name: `${recent.title} · 等批准` }));
     const question = await within(workspace()).findByRole("region", { name: prompt.title });
-    await waitFor(() => expect(document.activeElement).toBe(question));
+    await waitFor(() => expect(question.contains(document.activeElement)).toBe(true));
     fireEvent.click(within(question).getByRole("button", { name: "允许一次" }));
     expect(invoke).toHaveBeenCalledWith(dailyChatChannels.answer, { chatId: recent.id, promptId: prompt.id, answer: { optionIds: ["yes"] } });
     await waitFor(() => expect(invoke.mock.calls.filter(([channel]) => channel === activityChannels.badge).at(-1)?.[1]).toEqual({ count: 0 }));
@@ -4919,7 +4919,7 @@ describe("App activity: session notifications and the Dock badge", () => {
     fireEvent.click(bell);
     fireEvent.click(await screen.findByRole("button", { name: /检查构建.*允许执行回归测试/u }));
     const question = await screen.findByRole("region", { name: prompt.title });
-    await waitFor(() => expect(document.activeElement).toBe(question));
+    await waitFor(() => expect(question.contains(document.activeElement)).toBe(true));
     fireEvent.click(within(question).getByRole("button", { name: "允许一次" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(ipcChannels.structuredChatAnswer, { chatId: chat.id, promptId: prompt.id, optionIds: ["yes"] }));
     await waitFor(() => expect(invoke.mock.calls.filter(([channel]) => channel === activityChannels.badge).at(-1)?.[1]).toEqual({ count: 0 }));

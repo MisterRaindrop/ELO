@@ -324,8 +324,81 @@ describe("registerHandoffIpc", () => {
     expect(result).toMatchObject({ targetMode: "chat", sendError: "ACP dispatch failed", transcriptAvailable: true });
     expect(deps.createChat).toHaveBeenCalledWith(expect.objectContaining({
       agent: "antigravity",
+      permission: "auto",
       prompt: expect.stringContaining("# Handoff Compaction"),
     }));
+  });
+
+  it("defaults terminal -> chat handoff permission to auto when none is explicitly requested or inherited", async () => {
+    const deps = makeDeps();
+    const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, value: unknown) => unknown>();
+    registerHandoffIpc((ch, fn) => handlers.set(ch, fn), deps);
+    const ev = {} as Electron.IpcMainInvokeEvent;
+
+    await handlers.get(handoffChannels.handoff)!(ev, {
+      source: { kind: "terminal", id: "term-1" },
+      targetMode: "chat",
+    });
+    expect(deps.createChat).toHaveBeenCalledWith(expect.objectContaining({
+      agent: "claude",
+      permission: "auto",
+    }));
+  });
+
+  it("carries a freshly launched terminal's initial prompt into chat when switched before transcript_full.jsonl exists", async () => {
+    const deps = makeDeps();
+    deps.getSnapshot().hosts[0]!.sessions[0]!.agentType = "antigravity";
+    deps.readTerminalTranscript = vi.fn(async () => ({
+      available: false as const,
+      reason: "没找到这个 Antigravity 的会话记录",
+    }));
+    const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, value: unknown) => unknown>();
+    registerHandoffIpc((ch, fn) => handlers.set(ch, fn), {
+      ...deps,
+      getTerminalLaunchContext: (sessionId) => sessionId === "term-1"
+        ? { agent: "antigravity", initialPrompt: "分析一下代码", model: "gemini-4-neon", effort: "high" }
+        : undefined,
+    });
+    const ev = {} as Electron.IpcMainInvokeEvent;
+
+    const result = await handlers.get(handoffChannels.handoff)!(ev, {
+      source: { kind: "terminal", id: "term-1" },
+      targetMode: "chat",
+    });
+    expect(result).toMatchObject({
+      targetMode: "chat",
+      transcriptAvailable: true,
+      prompt: "分析一下代码",
+    });
+    expect(deps.createChat).toHaveBeenCalledWith(expect.objectContaining({
+      agent: "antigravity",
+      permission: "auto",
+      model: "gemini-4-neon",
+      effort: "high",
+      prompt: "分析一下代码",
+      deferDelivery: true,
+    }));
+  });
+
+  it("sends only the side question on a native fork and falls back when unavailable", async () => {
+    const deps = makeDeps();
+    const fork = { ...await deps.structuredChats!.getRecord!("chat-1")!, id: "child", status: "stopped" as const };
+    const forkChatAt = vi.fn().mockResolvedValueOnce(fork).mockRejectedValueOnce(new Error("unsupported"));
+    const send = vi.fn();
+    Object.assign(deps.structuredChats!, { forkChatAt, send });
+    const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, value: unknown) => unknown>();
+    registerHandoffIpc((ch, fn) => handlers.set(ch, fn), deps);
+    const invoke = handlers.get(handoffChannels.forkSideChat)!;
+    const input = { chatId: "chat-1", upToEventId: "a1", title: "Branch", question: "Why?" };
+    const ev = {} as Electron.IpcMainInvokeEvent;
+    expect(await invoke(ev, input)).toMatchObject({ chat: { id: "child" }, prompt: "Why?" });
+    expect(forkChatAt).toHaveBeenCalledWith("chat-1", "a1", "Branch");
+    expect(send).toHaveBeenCalledWith({ chatId: "child", text: "Why?" });
+    expect(deps.createChat).not.toHaveBeenCalled();
+    await invoke(ev, input);
+    expect(deps.createChat).toHaveBeenCalledWith(expect.objectContaining({ prompt: expect.stringContaining("Header refactored") }));
+    await invoke(ev, { ...input, targetAgentType: "claude" });
+    expect(forkChatAt).toHaveBeenCalledTimes(2);
   });
 
   it("forks a side chat with compacted context and side question while carrying pinned accountId", async () => {

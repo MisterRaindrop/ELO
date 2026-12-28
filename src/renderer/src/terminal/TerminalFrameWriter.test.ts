@@ -108,6 +108,28 @@ describe("TerminalFrameWriter", () => {
     expect(t.ack.mock.calls).toEqual([["a", 3, 1], ["a", 123, 2], ["a", 4, 3]]);
   });
 
+  it("parses a megabyte reset from one display tick with one outstanding slice and paces the live tail", () => {
+    const t = fixture();
+    const replay = { before: vi.fn(), after: vi.fn() };
+    const snapshot = "界".repeat(1_048_576);
+    t.writer.enqueue({ connectionId: "a", data: snapshot, reset: true, ack: { chars: 100, epoch: 2 } }, replay);
+    t.send("live", 3);
+    t.tick();
+    while (t.parsed.length) {
+      expect(t.parsed).toHaveLength(1);
+      expect(t.frames.size).toBe(0);
+      expect(t.ack).not.toHaveBeenCalled();
+      t.parsed.shift()!();
+    }
+    expect(t.writes.join("")).toBe(snapshot);
+    expect(replay.after).toHaveBeenCalledExactlyOnceWith(true);
+    expect(t.ack.mock.calls).toEqual([["a", 100, 2]]);
+    t.tick();
+    expect(t.writes.at(-1)).toBe("live");
+    t.parsed.shift()!();
+    t.writer.dispose();
+  });
+
   it.each(["flush", "dispose"] as const)("returns only the remaining reset credit on %s after a partial ACK", (action) => {
     const t = fixture();
     const replay = { before: vi.fn(), after: vi.fn() };
@@ -115,13 +137,12 @@ describe("TerminalFrameWriter", () => {
     t.advance(2_500);
     t.tick(6);
     expect(t.ack).not.toHaveBeenCalled();
+    t.advance(2_500);
     t.parsed.shift()!();
     expect(t.ack.mock.calls).toEqual([["a", 128, 4]]);
-    t.advance(2_500);
-    t.tick(6);
     t.writer[action]();
     for (const done of t.parsed.splice(0)) done();
-    expect(t.ack.mock.calls).toEqual([["a", 128, 4], ["a", 128, 4], ["a", 9_744, 4]]);
+    expect(t.ack.mock.calls).toEqual([["a", 128, 4], ["a", 1_024, 4], ["a", 8_848, 4]]);
     expect(replay.after).toHaveBeenCalledExactlyOnceWith(action === "flush");
   });
 

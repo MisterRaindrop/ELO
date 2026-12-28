@@ -3,6 +3,10 @@ import { createPortal } from "react-dom";
 import type { ReasoningEffort } from "../../../shared/bot-contracts";
 import type { Language } from "../../../shared/contracts";
 import { isNativeDailyChatDriver, type DailyChatModelOption, type DailyChatTargetBinding } from "../../../shared/daily-chat";
+import { workspaceHistoryState } from "../app/workspace-helpers";
+import { RichText } from "../bot/ExecutionViews";
+import { ChatInteractionDock } from "../chat/ChatInteractionDock";
+import { ChatMarkdownContent } from "../chat/ChatMarkdownContent";
 import type { ChatSnapshot } from "../chat/chat-feed";
 import { createDailyChatFeed } from "../daily-chat/daily-chat-feed";
 import { dailyChatAccountLabels, DailyChatModelPicker, isSelectableDailyChatModel } from "../daily-chat/DailyChatModelPicker";
@@ -31,6 +35,8 @@ export interface FloatingChatWindowProps {
   dailyChats: DailyChats;
   workContext?: FloatingChatContext;
   rightDrawerOpen?: boolean;
+  /** Prefills the composer draft (e.g. from text-selection "Ask on side") and focuses it. */
+  prefillRequest?: { id: number; text: string };
   onClose(): void;
   onOpenSettings(page: SettingsPage): void;
 }
@@ -41,7 +47,8 @@ const copy = {
     empty: "借用当前上下文临时提问，不打断主执行流。",
     hint: "按住顶部标题栏可任意拖动位置，右下角可自由拉伸大小。",
     message: "输入消息", placeholder: "借用当前上下文提问…", send: "发送",
-    sending: "正在发送…", working: "正在工作…", waiting: "等待你在 Chat 中回答", stop: "停止",
+    openMain: "在主聊天中打开", reply: "等待回答",
+    sending: "正在发送…", working: "正在工作…", processing: "正在处理", waiting: "等待你在 Chat 中回答", stop: "停止",
     stopping: "正在停止…", stopped: "已中断这一轮",
   },
   en: {
@@ -49,7 +56,8 @@ const copy = {
     empty: "Ask a quick side question with current workspace context without interrupting the main flow.",
     hint: "Drag the header to move anywhere, or resize from the bottom-right corner.",
     message: "Write a message", placeholder: "Ask a question…", send: "Send",
-    sending: "Sending…", working: "Working…", waiting: "Waiting for your reply in Chat", stop: "Stop",
+    openMain: "Open in main chat", reply: "Awaiting reply",
+    sending: "Sending…", working: "Working…", processing: "Working…", waiting: "Waiting for your reply in Chat", stop: "Stop",
     stopping: "Stopping…", stopped: "Turn stopped",
   },
 };
@@ -158,6 +166,10 @@ function freshThread(): FloatingThread {
   return { draftId: crypto.randomUUID(), draft: "", sending: false };
 }
 
+function renderMarkdown(text: string, key: string): React.JSX.Element {
+  return <RichText key={key} text={text} />;
+}
+
 // Keep the transcript out of pointer-move and draft updates.
 const FloatingMessages = memo(function FloatingMessages({ language, first, snapshot, error }: {
   language: Language;
@@ -166,13 +178,32 @@ const FloatingMessages = memo(function FloatingMessages({ language, first, snaps
   error?: string;
 }) {
   const messages = useRef<HTMLDivElement>(null);
-  const firstUser = snapshot?.events.find((event) => event.kind === "user");
+  const pinned = useRef(true);
+  let firstUser: ChatSnapshot["events"][number] | undefined;
+  let lastUserId: string | undefined;
+  let awaitingReply = Boolean(first && !snapshot?.hasEarlier);
+  for (const event of snapshot?.events ?? []) {
+    if (event.kind === "user") {
+      firstUser ??= event;
+      lastUserId = event.id;
+      awaitingReply = true;
+    } else if (event.kind === "assistant" && event.text.trim()) {
+      awaitingReply = false;
+    }
+  }
+  const working = snapshot?.status === "working" && awaitingReply;
   useLayoutEffect(() => {
-    if (messages.current) messages.current.scrollTop = messages.current.scrollHeight;
-  }, [snapshot?.events, first, error]);
+    pinned.current = true;
+  }, [first, lastUserId]);
+  useLayoutEffect(() => {
+    if (messages.current && pinned.current) messages.current.scrollTop = messages.current.scrollHeight;
+  }, [snapshot?.events, first, error, working]);
 
   return (
-    <div className="floating-chat__messages" role="log" ref={messages}>
+    <div className="floating-chat__messages" role="log" ref={messages}
+      onScroll={({ currentTarget }) => {
+        pinned.current = currentTarget.scrollHeight - currentTarget.clientHeight - currentTarget.scrollTop <= 40;
+      }}>
       {!first ? (
         <div className="floating-chat__empty">
           <span>{copy[language].empty}</span>
@@ -180,14 +211,14 @@ const FloatingMessages = memo(function FloatingMessages({ language, first, snaps
         </div>
       ) : null}
       {first && !firstUser && !snapshot?.hasEarlier ? (
-        <div className="floating-chat__msg--user"><div className="floating-chat__bubble-user">{first.prompt}</div></div>
+        <div className="floating-chat__msg--user"><div className="floating-chat__bubble-user"><RichText text={first.prompt} /></div></div>
       ) : null}
       {snapshot?.events.map((event) => {
         if (event.kind === "user") {
           const text = first && event === firstUser && event.text === first.prefix + first.prompt ? first.prompt : event.text;
           return (
             <div key={event.id} className="floating-chat__msg--user">
-              <div className="floating-chat__bubble-user">{text}</div>
+              <div className="floating-chat__bubble-user"><RichText text={text} /></div>
             </div>
           );
         }
@@ -195,17 +226,22 @@ const FloatingMessages = memo(function FloatingMessages({ language, first, snaps
         return (
           <div key={event.id} className="floating-chat__msg--assistant">
             {event.model ? <div className="floating-chat__msg-meta">{event.model}</div> : null}
-            <div className="floating-chat__bubble-assistant">{event.text}</div>
+            <div className="floating-chat__bubble-assistant">
+              <ChatMarkdownContent content={event.text} language={language} renderMarkdown={renderMarkdown} />
+            </div>
           </div>
         );
       })}
+      {working ? (
+        <div className="floating-chat__working">{copy[language].processing}</div>
+      ) : null}
       {error ? <p className="floating-chat__error" role="alert">{error}</p> : null}
     </div>
   );
 });
 
 export function FloatingChatWindow({
-  open, suppressed, language, dailyChats, workContext, rightDrawerOpen = false, onClose, onOpenSettings,
+  open, suppressed, language, dailyChats, workContext, rightDrawerOpen = false, prefillRequest, onClose, onOpenSettings,
 }: FloatingChatWindowProps): React.JSX.Element | null {
   const visible = open && !suppressed;
   const { bounds, className, begin, toggleExpand, expanded } = useFloatingGeometry(visible, rightDrawerOpen);
@@ -238,10 +274,27 @@ export function FloatingChatWindow({
   useEffect(() => {
     if (visible && feed) return feed.subscribe(setSnapshot);
   }, [visible, feed]);
+  const appliedPrefillRef = useRef<number>(0);
+  useEffect(() => {
+    if (!prefillRequest || prefillRequest.id === appliedPrefillRef.current) return;
+    appliedPrefillRef.current = prefillRequest.id;
+    const text = prefillRequest.text;
+    if (!text) return;
+    setThread((current) => ({
+      ...current,
+      draft: current.draft.trim() ? `${current.draft.trimEnd()}\n\n${text}` : text,
+    }));
+  }, [prefillRequest]);
   const shown = visible && Boolean(bounds);
   useLayoutEffect(() => {
-    if (shown) input.current?.focus({ preventScroll: true });
-  }, [shown, thread.draftId]);
+    if (!shown) return;
+    const el = input.current;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (prefillRequest && el.value.length > 0) {
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
+  }, [shown, thread.draftId, prefillRequest]);
 
   if (!visible || !bounds) return null;
 
@@ -304,15 +357,22 @@ export function FloatingChatWindow({
   };
 
   const context = [workContext?.repo, workContext?.branch && `⎇ ${workContext.branch}`].filter(Boolean).join(" · ");
+  const openMainChat = (): void => {
+    if (!chatId) return;
+    const state = workspaceHistoryState({ mode: "terminal", dailyChat: { chatId } });
+    window.history.pushState(state, "");
+    window.dispatchEvent(new PopStateEvent("popstate", { state }));
+    onClose();
+  };
   const status = thread.stopping ? t.stopping : thread.sending ? t.sending
-    : snapshot?.status === "waiting" ? t.waiting : t.working;
+    : snapshot?.prompt ? t.reply : snapshot?.status === "waiting" ? t.waiting : t.working;
   return createPortal(
     <div className={className} role="dialog" aria-modal="false" aria-label="Chat" style={bounds}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        if (!snapshot?.prompt) onClose();
       }}>
       <div className="floating-chat__header" data-floating-chat-handle="" style={{ touchAction: "none" }}
         onPointerDown={(event) => begin(event, "move")}
@@ -334,6 +394,13 @@ export function FloatingChatWindow({
         </div>
       </div>
       <FloatingMessages language={language} first={thread.first} snapshot={snapshot} error={error} />
+      {snapshot?.prompt && feed ? (
+        <div className="floating-chat__interaction">
+          <ChatInteractionDock key={snapshot.prompt.id} prompt={snapshot.prompt} agent={snapshot.agent}
+            language={language} compact
+            onAnswer={(id, optionIds, text, structured) => feed.answer(id, optionIds, text, structured)} />
+        </div>
+      ) : null}
       <form className="floating-chat__composer-wrap" onSubmit={(event) => { event.preventDefault(); void send(); }}>
         <div className="floating-chat__composer" style={{ containerType: "inline-size" }}>
           <textarea className="floating-chat__input" ref={input} rows={2} aria-label={t.message} placeholder={t.placeholder}
@@ -354,6 +421,9 @@ export function FloatingChatWindow({
             </div>
             {busy ? (
               <>
+                {(snapshot?.prompt || snapshot?.status === "waiting") && chatId ? (
+                  <button type="button" className="floating-chat__open-main" onClick={openMainChat}>{t.openMain}</button>
+                ) : null}
                 <span className="floating-chat__status" role="status">
                   <span className="new-session__spinner" aria-hidden="true" />{status}
                 </span>

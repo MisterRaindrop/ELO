@@ -113,3 +113,13 @@ describe("open prompts", () => {
     expect(queue.find("a")).toBeUndefined();
   });
 });
+
+it("retains first-seen timing and turn identity through deltas and confirmation", () => {
+  const timeline = new ChatTimeline();
+  timeline.appendText("t", "a", { kind: "tool", startedAt: 10, turnId: "turn", toolKind: "read", toolStatus: "running" });
+  timeline.appendText("t", "b", { kind: "tool" });
+  expect(timeline.get("t")).toMatchObject({ text: "ab", toolKind: "read", toolStatus: "running" });
+  timeline.upsert({ id: "t", kind: "tool", text: "abc", startedAt: 20 });
+  timeline.upsert({ id: "t", kind: "tool", text: "done" });
+  expect(timeline.get("t")).toMatchObject({ startedAt: 10, turnId: "turn" });
+});

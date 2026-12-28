@@ -31,8 +31,12 @@ it("applies scope, grouping, sorting, path depth, inactivity and reset independe
   fireEvent.click(within(screen.getByRole("group", { name: "Folder path depth" })).getByRole("button", { name: "Auto" }));
   fireEvent.click(within(screen.getByRole("group", { name: "Fold stale empty worktrees" })).getByRole("button", { name: "7d" }));
   fireEvent.click(within(screen.getByRole("group", { name: "Hide inactive" })).getByRole("button", { name: "14d" }));
+  const showWorktrees = screen.getByRole("switch", { name: "Show worktrees" });
+  expect(showWorktrees).toBeChecked();
+  fireEvent.click(showWorktrees);
+  expect(showWorktrees).not.toBeChecked();
   fireEvent.click(screen.getByRole("switch", { name: "Hide sleeping" }));
-  expect(onChange).toHaveBeenLastCalledWith({ hostIds: ["one"], repoKeys: ["one\0/a"], groupBy: "status", sortBy: "name", directoryPathDepth: "auto", hideEmptyWorktreesDays: 7, hideInactiveDays: 14, hideSleeping: true });
+  expect(onChange).toHaveBeenLastCalledWith({ hostIds: ["one"], repoKeys: ["one\0/a"], groupBy: "status", sortBy: "name", directoryPathDepth: "auto", hideEmptyWorktreesDays: 7, hideInactiveDays: 14, hideWorktrees: true, hideSleeping: true });
   expect(trigger.querySelector("i")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Reset" }));
   expect(onChange).toHaveBeenLastCalledWith({});

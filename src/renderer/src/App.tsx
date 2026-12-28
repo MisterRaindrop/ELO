@@ -361,7 +361,17 @@ const AppWorkspace = memo(function AppWorkspace({
     experienceMode === "daily-chat" ? "sessions" : experienceMode,
   );
   const [floatingChatOpen, setFloatingChatOpen] = useState(false);
+  const [floatingChatPrefill, setFloatingChatPrefill] = useState<{ id: number; text: string }>();
+  const floatingChatPrefillSeq = useRef(0);
   const toggleFloatingChat = useCallback(() => setFloatingChatOpen((open) => !open), []);
+  const openSideAskWithCitation = useCallback((citation: { quotedText: string }) => {
+    const quoted = citation.quotedText
+      .split("\n")
+      .map((line) => `> ${line}`)
+      .join("\n");
+    setFloatingChatPrefill({ id: ++floatingChatPrefillSeq.current, text: `${quoted}\n\n` });
+    setFloatingChatOpen(true);
+  }, []);
   const dailyChats = useDailyChats();
   const [dailyChatRoute, setDailyChatRoute] = useState<DailyChatRoute | undefined>(() => dailyChatMode
     ? readWorkspaceHistory(window.history.state)?.route.dailyChat ?? { draftId: crypto.randomUUID() }
@@ -936,7 +946,7 @@ const AppWorkspace = memo(function AppWorkspace({
       fontSize: chatSettings.fontSize !== defaultChatSettings.fontSize ? chatSettings.fontSize : displaySettings.messageFontSize,
       codeFontSize: chatSettings.codeFontSize,
       lineHeight: displaySettings.messageLineHeight,
-      width: chatSettings.width !== defaultChatSettings.width ? chatWidthPixels[chatSettings.width] : displaySettings.messageWidth,
+      width: chatWidthPixels[chatSettings.width],
       contrast: chatSettings.contrast,
       composerSpellcheck: chatSettings.composerSpellcheck,
       scrollToLatestOnSend: chatSettings.scrollToLatestOnSend,
@@ -961,7 +971,7 @@ const AppWorkspace = memo(function AppWorkspace({
     };
   }, [chatSettings.codeFontSize, chatSettings.composerSpellcheck, chatSettings.contrast, chatSettings.fontFamily, chatSettings.fontSize,
     chatSettings.matchTerminal, chatSettings.scrollToLatestOnSend, chatSettings.width, colorScheme, displaySettings.messageFontSize,
-    displaySettings.messageLineHeight, displaySettings.messageWidth, displaySettings.terminalFont, displaySettings.terminalFontFamily,
+    displaySettings.messageLineHeight, displaySettings.terminalFont, displaySettings.terminalFontFamily,
     displaySettings.terminalFontSize, displaySettings.terminalTheme, displaySettings.terminalThemeDark, displaySettings.terminalThemeLight,
     displaySettings.terminalUseSeparateLightTheme, displaySettings.terminalCustomThemes, displaySettings.terminalColorOverrides,
     displaySettings.terminalColorOverridesLight]);
@@ -3958,6 +3968,7 @@ const AppWorkspace = memo(function AppWorkspace({
       void invoke(ipcChannels.remoteVsCodeOpen, { hostId, remotePath }).catch(() => undefined);
     },
     fork: (id, options) => forkSideChatFromSource({ kind: "chat", id }, options),
+    sideAsk: openSideAskWithCitation,
     handoff: (chat, target) => target === "terminal"
       ? continueOrHandoffChatInTerminal(chat) : handoffToChat({ kind: "chat", id: chat.id }),
     promptRevealed: (request) => setChatPromptTarget((pending) => pending?.request === request ? undefined : pending),
@@ -4245,8 +4256,6 @@ const AppWorkspace = memo(function AppWorkspace({
           onOpenBots={activateBots}
           onBackFromBots={() => { setExperienceMode("sessions"); setMode("terminal"); }}
           onToggleBoard={toggleBoard}
-          onOpenSearch={openSearchPage}
-          searchActive={searchPage.open}
           footer={
             <SidebarFooter
               language={language}
@@ -4819,6 +4828,7 @@ const AppWorkspace = memo(function AppWorkspace({
                 revealPromptRequest={dailyChatPromptTarget?.chatId === activeDailyChat.id ? dailyChatPromptTarget.request : undefined}
                 onPromptRevealed={(request) => setDailyChatPromptTarget((current) => current?.request === request ? undefined : current)}
                 onPromote={setDailyChatPromoteId}
+                onSideAsk={openSideAskWithCitation}
                 onOpenSettings={openSettings}
                 onOpenTarget={(target) => void openDailyChatPromotedTarget(activeDailyChat.id, target)}
               />
@@ -5034,6 +5044,7 @@ const AppWorkspace = memo(function AppWorkspace({
         closePalette={closePalette}
         floatingChatOpen={floatingChatOpen}
         setFloatingChatOpen={setFloatingChatOpen}
+        floatingChatPrefill={floatingChatPrefill}
         dailyChats={dailyChats}
         floatingChatContext={!dailyChatMode && (activeHostName || activeRepoName || activeBranch)
           ? { hostName: activeHostName, repo: activeRepoName, branch: activeBranch }

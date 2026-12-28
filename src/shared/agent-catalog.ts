@@ -92,7 +92,7 @@ const specs: Record<TerminalAgentId, Omit<TerminalAgentSpec, "id">> = {
   codex: {
     label: "Codex", glyph: "◎", homepage: "https://github.com/openai/codex",
     detect: ["codex"], launch: ["codex"], process: "codex", prompt: "argv",
-    modelFlag: "--model", efforts: ALL_EFFORTS,
+    modelFlag: "--model", efforts: ["low", "medium", "high", "xhigh"],
     permissions: {
       "read-only": ["--sandbox", "read-only", "--ask-for-approval", "on-request"],
       auto: ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"],

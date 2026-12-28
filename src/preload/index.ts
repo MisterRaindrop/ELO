@@ -66,7 +66,7 @@ import {
 } from "../shared/secret-requests";
 import { customAgentsAndDiagnosticsInvokeChannels } from "../shared/custom-agents";
 import type { StructuredChatPatch } from "../shared/structured-chat";
-import { dailyChatEventChannels, dailyChatInvokeChannels, type DailyChatSnapshotPatch, type DailyChatSummaryPatch } from "../shared/daily-chat";
+import { dailyChatChannels, dailyChatEventChannels, dailyChatInvokeChannels, type DailyChatAnswerRequest, type DailyChatSnapshotPatch, type DailyChatSummaryPatch } from "../shared/daily-chat";
 import {
   ipcChannels,
   structuredChatInvokeChannels,
@@ -538,6 +538,17 @@ const bridge = {
         throw new Error("Unsupported device tool");
       }
       return ipcRenderer.invoke("elo-core:invoke", { method, params: args ?? {} });
+    }
+    // The Daily v1 IPC parser projects answers onto optionIds and text. Frame V2
+    // only on this channel so free-form answers are never interpreted as JSON.
+    if (channel === dailyChatChannels.answer) {
+      const request = payload as DailyChatAnswerRequest;
+      if (request?.answer?.structured) {
+        payload = {
+          ...request,
+          answer: { optionIds: ["elo:interaction:v2"], text: JSON.stringify(request.answer) },
+        };
+      }
     }
     const method = coreInvokeRoutes.get(channel);
     return method

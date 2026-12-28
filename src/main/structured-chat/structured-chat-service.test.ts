@@ -50,6 +50,7 @@ class FakeConnection implements ChatConnection {
 }
 
 async function service(options: {
+  now?: () => Date;
   history?: (argv: readonly string[]) => unknown;
   runtimeSettings?: StructuredChatServiceOptions["runtimeSettings"];
 } = {}) {
@@ -72,6 +73,7 @@ async function service(options: {
     store,
     runtimeSettingsFile,
     runtimeSettings: options.runtimeSettings,
+    now: options.now,
     onAgentStarted: () => starts.push("started"),
     host: async (id) => [MAC, BOX].find((host) => host.id === id),
     isLocal: (host) => host.id === "mac",
@@ -105,6 +107,37 @@ function applied(patches: StructuredChatPatch[], chatId: string): ChatEvent[] {
 }
 
 describe("structured chats", () => {
+  it("tracks execution and permission pauses on the same user turn", async () => {
+    let clock = Date.now();
+    const { chats, connections, patches } = await service({ now: () => new Date(clock) });
+    const { chat } = await chats.create({ hostId: "mac", agent: "codex", prompt: "hello" });
+    const snapshot = async () => (await chats.snapshot({ chatId: chat.id })).snapshot;
+    const initial = await snapshot();
+    const turn = initial.activeTurn!;
+    expect(turn).toMatchObject({ startedAt: expect.any(Number), waitedMs: 0, userEventId: initial.events.find((row) => row.kind === "user")!.id });
+    const sink = connections[0].sink;
+    clock += 100;
+    sink.prompts.add({
+      prompt: { id: "p", kind: "permission", title: "OK?", options: [{ id: "yes", label: "Yes" }] },
+      answer: () => sink.prompts.remove("p"),
+    });
+    const waiting = (await snapshot()).activeTurn!;
+    expect(waiting.waitingSince).toBe(clock);
+    expect(patches.at(-1)?.head.activeTurn).toEqual(waiting);
+    clock += 350;
+    sink.prompts.remove("p");
+    const resumed = (await snapshot()).activeTurn!;
+    expect(resumed.id).toBe(turn.id);
+    expect(resumed.waitingSince).toBeUndefined();
+    expect(resumed.waitedMs).toBe(350);
+    expect(waiting.waitingSince).toEqual(expect.any(Number));
+    sink.turnEnded?.({ kind: "completed" });
+    expect((await snapshot()).activeTurn).toBeUndefined();
+    sink.activity("idle");
+    expect((await snapshot()).activeTurn).toBeUndefined();
+    await chats.closeAll();
+  });
+
   it("publishes every timeline patch but wakes inbox subscribers only for business changes", async () => {
     const { chats, connections, patches } = await service();
     const { chat } = await chats.create({ hostId: "mac", agent: "codex", prompt: "hello" });
@@ -359,6 +392,137 @@ describe("structured chats", () => {
     await chats.send({ chatId: chat.id, text: "third question" });
     expect(first.connections.at(-1)!.launch.resume).toBe("0f0e0d0c-1111-4222-8333-444455556666");
     expect((await chats.snapshot({ chatId: chat.id })).snapshot.events.map((row) => row.text)).toEqual(["first question", "second question", "second answer", "third question"]);
+  });
+
+  it("uses explicit outcomes, masks secrets and reports the prompt queue and live diff", async () => {
+    const { chats, connections, patches } = await service();
+    const { chat } = await chats.create({ hostId: "mac", agent: "codex", prompt: "hello" });
+    const { sink } = connections[0];
+    const answer = vi.fn(() => {
+      sink.prompts.remove("p");
+      return { effect: "allow" as const, scope: "session" as const };
+    });
+    sink.prompts.add({
+      prompt: { id: "p", kind: "permission", title: "OK?", options: [{ id: "deny-list", label: "Allow" }] },
+      answer,
+    });
+    sink.prompts.add({
+      prompt: { id: "q", kind: "question", title: "Token?", options: [] },
+      answer: () => {
+        sink.prompts.remove("q");
+        return { effect: "continue" as const, isSecret: true, answerLabel: "raw-secret" };
+      },
+    });
+    const turnDiff = { turnId: "turn", revision: 1, unifiedDiff: "+test", updatedAt: new Date().toISOString() };
+    sink.turnDiff!(turnDiff);
+    const snapshot = async () => (await chats.snapshot({ chatId: chat.id })).snapshot;
+    expect(await snapshot()).toMatchObject({ pendingPromptCount: 2, turnDiff });
+    const structured = { kind: "permission", decisionId: "deny-list" };
+    await chats.answer({ chatId: chat.id, promptId: "p", optionIds: ["deny-list"], structured });
+    expect(answer).toHaveBeenCalledWith(["deny-list"], undefined, structured);
+    expect(patches.at(-1)?.head).toMatchObject({ pendingPromptCount: 1, turnDiff });
+    const receipt = (await snapshot()).events.at(-1)?.approvalReceipt;
+    expect(receipt).toMatchObject({ effect: "allow", scope: "session" });
+    expect(receipt?.denied).toBeFalsy();
+    await chats.answer({ chatId: chat.id, promptId: "q", text: "raw-secret" });
+    expect(JSON.stringify(patches)).not.toContain("raw-secret");
+    expect((await snapshot()).events.at(-1)?.approvalReceipt).toMatchObject({ answer: "已填写敏感回答", isSecret: true });
+    expect(patches.at(-1)?.head.pendingPromptCount).toBeUndefined();
+    sink.turnEnded?.({ kind: "completed" });
+    expect((await snapshot()).turnDiff).toBeUndefined();
+  });
+
+  it("resolves opaque permission decisions and legacy text refusals without adapter outcomes", async () => {
+    const { chats, connections } = await service();
+    const { chat } = await chats.create({ hostId: "mac", agent: "codex" });
+    const { prompts } = connections[0].sink;
+    prompts.add({
+      prompt: {
+        id: "p", title: "Run?", kind: "permission", options: [],
+        interaction: {
+          kind: "permission", id: "p", title: "Run?", revision: 1, source: { agent: "codex", transport: "codex" },
+          decisions: [{ id: "x", label: "No", effect: "deny", comment: "none" }],
+        },
+      },
+      answer: () => prompts.remove("p"),
+    });
+    await chats.answer({ chatId: chat.id, promptId: "p", structured: { kind: "permission", decisionId: "x" } });
+    prompts.add({
+      prompt: { id: "old", kind: "permission", title: "Run?", options: [] },
+      answer: () => prompts.remove("old"),
+    });
+    await chats.answer({ chatId: chat.id, promptId: "old", optionIds: [], text: "stop" });
+    const events = (await chats.snapshot({ chatId: chat.id })).snapshot.events;
+    expect(events.at(-2)?.approvalReceipt).toMatchObject({ denied: true, effect: "deny", answer: "No" });
+    expect(events.at(-1)?.approvalReceipt?.denied).toBe(true);
+  });
+
+  it("masks secret question metadata even when a legacy callback returns nothing", async () => {
+    const { chats, connections } = await service();
+    const { chat } = await chats.create({ hostId: "mac", agent: "codex" });
+    const { prompts } = connections[0].sink;
+    const answer = vi.fn(() => { prompts.remove("q"); });
+    prompts.add({
+      prompt: {
+        id: "q", title: "Token?", kind: "question", options: [{ id: "token", label: "raw-secret" }],
+        interaction: {
+          kind: "question", id: "q", title: "Token?", revision: 1, source: { agent: "codex", transport: "codex" },
+          submission: "batch", canSkip: false,
+          questions: [{
+            id: "item", question: "Token?", options: [], selection: "text", allowOther: true, isSecret: true, required: true,
+          }],
+        },
+      },
+      answer,
+    });
+    const structured = { kind: "question", answers: [{ questionId: "item", optionIds: [], otherText: "raw-secret" }] };
+    await chats.answer({ chatId: chat.id, promptId: "q", optionIds: ["token"], structured });
+    expect(answer).toHaveBeenCalledWith(["token"], undefined, structured);
+    const events = (await chats.snapshot({ chatId: chat.id })).snapshot.events;
+    expect(JSON.stringify(events)).not.toContain("raw-secret");
+    expect(events.at(-1)?.approvalReceipt?.isSecret).toBe(true);
+  });
+
+  it("falls back to a truncated handoff when native revert throws", async () => {
+    const { chats, connections } = await service();
+    const { chat } = await chats.create({ hostId: "mac", agent: "codex" });
+    const conn = connections[0];
+    conn.sink.session("original-thread");
+    conn.sink.timeline.upsert({ id: "first", kind: "user", text: "kept question" });
+    conn.sink.timeline.upsert({ id: "second", kind: "user", text: "removed question" });
+    conn.sink.timeline.upsert({ id: "reply", kind: "assistant", text: "removed answer", turnId: "t2" });
+    const revertBeforeTurn = vi.fn().mockRejectedValue(new Error("unsupported"));
+    Object.assign(conn, { revertBeforeTurn });
+    await chats.rewind({ chatId: chat.id, upToEventId: "second" });
+    expect(revertBeforeTurn).toHaveBeenCalledWith(expect.objectContaining({ eventId: "second", turnId: "t2" }));
+    expect(conn.ended).toBe(true);
+    await chats.send({ chatId: chat.id, text: "follow-up" });
+    expect(connections[1].launch.resume).toBeUndefined();
+    expect(connections[1].sent[0].text).toContain("kept question");
+    expect(connections[1].sent[0].text).not.toContain("removed question");
+  });
+
+  it("forks and reverts at provider anchors while keeping the original connection", async () => {
+    const { chats, connections, store } = await service();
+    const { chat } = await chats.create({ hostId: "mac", agent: "codex" });
+    const conn = connections[0];
+    conn.sink.session("original-thread");
+    const anchor = { eventId: "a", turnId: "turn", providerMessageId: "msg" };
+    conn.sink.timeline.upsert({ id: "before", kind: "user", text: "keep" });
+    conn.sink.timeline.upsert({ id: "a", kind: "assistant", text: "drop", turnId: "turn", providerMessageId: "msg" });
+    const forkAtTurn = vi.fn().mockResolvedValue({ sessionId: "forked-thread" });
+    const revertBeforeTurn = vi.fn().mockResolvedValue(true);
+    Object.assign(conn, { forkAtTurn, revertBeforeTurn });
+    const child = await chats.forkChatAt(chat.id, "a");
+    expect(forkAtTurn).toHaveBeenCalledWith(anchor);
+    expect((await store.list()).find((r) => r.id === child?.id)?.agentSessionId).toBe("forked-thread");
+    await chats.rewind({ chatId: chat.id, upToEventId: "a" });
+    expect(revertBeforeTurn).toHaveBeenCalledWith(anchor);
+    expect((await chats.snapshot({ chatId: chat.id })).snapshot.events.map((e) => e.id)).toEqual(["before"]);
+    expect((await chats.getRecord(chat.id))?.agentSessionId).toBe("original-thread");
+    await chats.send({ chatId: chat.id, text: "next" });
+    expect(conn.sent.at(-1)?.text).toBe("next");
+    expect(conn.ended).toBe(false);
   });
 
   it("answers only the prompt still open, and records the answer", async () => {

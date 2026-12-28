@@ -12,14 +12,21 @@ function statusSymbol(status: ChatPlanStep["status"]): string {
   }
 }
 
-export function ChatPlanDock({
-  plan,
-  language,
-}: {
+export interface ChatPlanDockProps {
   plan?: readonly ChatPlanStep[];
   language: Language;
+  compact?: boolean;
+}
+
+export function ChatPlanDock({ compact = false, ...props }: ChatPlanDockProps): React.JSX.Element | null {
+  // Reset the manual toggle only when entering or leaving compact mode.
+  return <PlanChecklist key={compact ? "compact" : "normal"} {...props} initiallyExpanded={!compact} />;
+}
+
+function PlanChecklist({ plan, language, initiallyExpanded }: ChatPlanDockProps & {
+  initiallyExpanded: boolean;
 }): React.JSX.Element | null {
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(initiallyExpanded);
   if (!plan?.length) return null;
   const zh = language === "zh-CN";
   const done = plan.filter((step) => step.status === "completed").length;

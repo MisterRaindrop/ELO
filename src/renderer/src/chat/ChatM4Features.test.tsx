@@ -73,7 +73,7 @@ describe("M4 ChatView features (/clear, Dual Rewind, Composer Dictation)", () =>
 
     render(<ChatView feed={feed} language="en" />);
 
-    const editButtons = screen.getAllByRole("button", { name: "Edit from here" });
+    const editButtons = screen.getAllByRole("button", { name: "Undo to here" });
     fireEvent.click(editButtons[1]!);
 
     // Dual rewind dialog opens with conversation rewind checked by default

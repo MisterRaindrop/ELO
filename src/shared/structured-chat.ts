@@ -6,14 +6,51 @@
 // src/renderer/src/chat/structured-chat-feed.ts fails to compile if the two ever differ.
 import type { NewSessionEffort, NewSessionPermission, NewWorktreeOutcome } from "./contracts";
 import type { StructuredChatAgentId } from "./agent-catalog";
+import type {
+  ChatArtifact,
+  ChatDecisionEffect,
+  ChatDecisionScope,
+  ChatInteraction,
+  ChatInteractionAnswer,
+  ChatTurnDiff,
+} from "./chat-interaction";
 
 import type { ChatTurnActivity } from "./chat-turn-activity";
+
+export type {
+  ChatArtifact,
+  ChatDecisionEffect,
+  ChatDecisionScope,
+  ChatInteraction,
+  ChatInteractionAnswer,
+  ChatTurnDiff,
+};
+
+export type ChatToolStatus = "running" | "completed" | "failed";
+
+export interface ChatActiveTurn {
+  /** Stable identifier for the currently executing turn. */
+  id: string;
+  /** User event ID anchoring this turn, when known. */
+  userEventId?: string;
+  /** Epoch milliseconds when execution of this turn began. */
+  startedAt: number;
+  /** Epoch milliseconds when the turn entered a waiting (approval/question) pause, if currently paused. */
+  waitingSince?: number;
+  /** Total accumulated milliseconds spent waiting on user input in this turn (excluding ongoing waitingSince). */
+  waitedMs?: number;
+}
 
 export interface ChatApprovalReceipt {
   toolCallId?: string;
   title: string;
   answer: string;
   denied?: boolean;
+  /** Explicit decision semantics returned by the adapter (replaces regex guessing on optionId). */
+  effect?: ChatDecisionEffect;
+  scope?: ChatDecisionScope;
+  /** True when the answer was secret and its raw value was withheld from receipts. */
+  isSecret?: boolean;
 }
 
 /** One row of a conversation. */
@@ -40,6 +77,20 @@ export interface ChatEvent {
   approvalReceipt?: ChatApprovalReceipt;
   /** Shadow checkpoint captured right before this user turn ran, for rewind / diff preview. */
   checkpointId?: string;
+  /** Turn identifier linking events produced within the same execution turn. */
+  turnId?: string;
+  /** Epoch milliseconds when this event/tool/thought first began. */
+  startedAt?: number;
+  /** Epoch milliseconds when this event/tool/thought completed. */
+  endedAt?: number;
+  /** Normalized tool category kind (e.g. "read", "search", "execute", "edit", "fetch", "other"). */
+  toolKind?: string;
+  /** Explicit lifecycle status for tool events so streaming output never prematurely marks a tool finished. */
+  toolStatus?: ChatToolStatus;
+  /** Native provider message / turn UUID for exact fork or rewind anchors when available. */
+  providerMessageId?: string;
+  /** User-facing or reviewable artifacts produced by this event (e.g. Agy ArtifactMetadata, HTML widgets, plans). */
+  artifacts?: readonly ChatArtifact[];
 }
 
 export interface ChatTargetSelection {
@@ -110,6 +161,8 @@ export interface ChatPrompt {
   multiSelect?: boolean;
   /** A free-text answer is accepted besides the options. */
   allowsText?: boolean;
+  /** Rich V2 interaction model (multi-question wizard, structured permission diff, plan/artifact review). */
+  interaction?: ChatInteraction;
 }
 
 export type ChatStatus =
@@ -178,11 +231,17 @@ export interface ChatSnapshot {
   recovery?: ChatRecovery;
   /** Outcome of the last turn reported by the live structured chat. */
   lastTurn?: StructuredChatTurnResult;
+  /** Live metadata for the currently active turn (working or waiting), omitted when idle/stopped. */
+  activeTurn?: ChatActiveTurn;
   /** Oldest first. */
   events: readonly ChatEvent[];
   /** Earlier rows exist before `events[0]`; `loadEarlier` fetches them. */
   hasEarlier: boolean;
   prompt?: ChatPrompt;
+  /** Total number of pending prompts waiting in the queue (including `prompt`). */
+  pendingPromptCount?: number;
+  /** Live aggregated net diff for the currently running turn (e.g. Codex `turn/diff/updated`). */
+  turnDiff?: ChatTurnDiff;
   /** Queued follow-up messages waiting to run FIFO after the active turn completes. */
   queuedMessages?: readonly QueuedChatMessage[];
   /** True when the queue auto-paused after a failed, interrupted, or usage-limited turn. */

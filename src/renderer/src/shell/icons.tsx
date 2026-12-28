@@ -55,7 +55,11 @@ export const InboxSlidersIcon = (props: IconProps): React.JSX.Element => (
 export const FolderPlusIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /><path d="M12 11v5M9.5 13.5h5" /></Icon>;
 export const FolderOffIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><path d="M9.5 5.5 11.5 7.7h7a2 2 0 0 1 2 2V17a2 2 0 0 1-.4 1.2" /><path d="M16.5 19H5.5a2 2 0 0 1-2-2V7.5a2 2 0 0 1 1.6-1.95" /><path d="M3 3l18 18" /></Icon>;
 export const CloudIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><path d="M6.5 18.5a4.5 4.5 0 0 1-.7-8.95 6.5 6.5 0 0 1 12.7.95 4 4 0 0 1-.5 8z" /></Icon>;
-export const FolderIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /></Icon>;
+/** A plain folder. `open` makes it a disclosure cue: open tips the front forward, closed shows the line under its tab. */
+export const FolderIcon = ({ open, ...props }: IconProps & { open?: boolean }): React.JSX.Element => {
+  if (open !== undefined) return open ? <FolderOpenIcon {...props} /> : <FolderClosedIcon {...props} />;
+  return <Icon {...props}><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /></Icon>;
+};
 /** A folded sidebar folder: the folder with the line under its tab. */
 export const FolderClosedIcon = (props: IconProps): React.JSX.Element => <Icon {...props}><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /><path d="M3.5 10.5h17" /></Icon>;
 /** An open sidebar folder: its front tipped forward. */

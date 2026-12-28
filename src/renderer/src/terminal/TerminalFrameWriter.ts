@@ -2,6 +2,7 @@ import type { TerminalChunk } from "../../../shared/contracts";
 import { frameMs, minSlice, terminalFrameScheduler, type TerminalPanePriority } from "./TerminalFrameScheduler";
 
 const idleEchoChars = 512;
+const replaySlice = 16 * 1024;
 const maxSlice = 128 * 1024;
 // Main treats ten seconds without credit as a stalled renderer. Short replays
 // still return a single ACK, long ones periodically report their parsed prefix.
@@ -138,6 +139,7 @@ export class TerminalFrameWriter {
     }
 
     this.lastWrite = start;
+    let submitting = true;
     const finish = (parsed: boolean): void => {
       if (!this.pending.delete(finish)) return;
       if (!parsed && partial) partial.failed = true;
@@ -160,7 +162,16 @@ export class TerminalFrameWriter {
           partial.onResult = undefined;
         }
       }
-      if (paced && length >= this.limit / 2) {
+      // A reset has no intermediate frame to display. Feed the same snapshot
+      // from xterm's parse callback so its time-sliced WriteBuffer can yield
+      // on its own budget. Keep one slice in flight and never recurse on a
+      // synchronous callback, cross a packet boundary or accelerate live data.
+      if (parsed && paced && !submitting && partial === first && first.replay && !first.failed
+        && !this.disposed && !this.pending.size && this.queue[this.head] === first && this.priority() !== "background") {
+        this.submit(replaySlice);
+        return;
+      }
+      if (paced && !first.replay && length >= this.limit / 2) {
         const elapsed = performance.now() - start;
         // xterm starts asynchronous parses on a timer. Chromium can spend 4 ms just delivering
         // that timer, even for a cheap write. Shrink on a missed frame and grow with headroom.
@@ -176,6 +187,8 @@ export class TerminalFrameWriter {
     } catch {
       // xterm rejects writes at its background safety watermark. Always release delivery credit.
       finish(false);
+    } finally {
+      submitting = false;
     }
     return length;
   }

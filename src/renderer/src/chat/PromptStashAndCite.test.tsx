@@ -443,4 +443,42 @@ describe("ChatView Prompt Stash & Citation integration", () => {
     );
     expect(screen.queryByRole("region", { name: "Attached message citations" })).not.toBeInTheDocument();
   });
+
+  it("offers side-ask beside cite in the selection toolbar and supports Cmd+L / Cmd+E shortcuts", () => {
+    const onSideAsk = vi.fn();
+    const { feed } = fakeFeed(
+      {
+        events: [{ id: "u-side-1", kind: "user", text: "全球平均气温猜一下多少度" }],
+      },
+      "structured:cite-side-ask",
+    );
+
+    const { container } = render(<ChatView feed={feed} language="zh-CN" onSideAsk={onSideAsk} />);
+    const userRow = container.querySelector<HTMLElement>('.chat-row--user[data-row="u-side-1"]')!;
+
+    const restoreSelection = selectTextInElement(userRow, "全球平均气温");
+    try {
+      fireEvent(document, new Event("selectionchange"));
+      expect(screen.getByRole("button", { name: "引用" })).toBeVisible();
+      expect(screen.getByRole("button", { name: "侧边提问" })).toBeVisible();
+      fireEvent.keyDown(document, { key: "e", code: "KeyE", metaKey: true });
+    } finally {
+      restoreSelection();
+    }
+
+    expect(onSideAsk).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: "u-side-1",
+      quotedText: "全球平均气温",
+    }));
+
+    const restoreAgain = selectTextInElement(userRow, "多少度");
+    try {
+      fireEvent(document, new Event("selectionchange"));
+      fireEvent.keyDown(document, { key: "l", code: "KeyL", metaKey: true });
+    } finally {
+      restoreAgain();
+    }
+
+    expect(screen.getByRole("region", { name: "已引用的消息片段" })).toHaveTextContent("多少度");
+  });
 });

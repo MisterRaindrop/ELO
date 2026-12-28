@@ -1,0 +1,78 @@
+.chat-row--process {
+  color: var(--chat-faint);
+  font-size: .93em;
+}
+
+.chat-process__summary {
+  display: inline-flex;
+  align-items: center;
+  gap: .45em;
+  max-width: 100%;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+button.chat-process__summary {
+  cursor: pointer;
+}
+
+button.chat-process__summary:is(:hover, :focus-visible) {
+  color: var(--chat-text);
+}
+
+/* The command or file a step ran on: code, so the code face at its own weight, without ligatures. */
+.chat-process__detail {
+  overflow: hidden;
+  font-family: var(--mac-mono, ui-monospace, Menlo, monospace);
+  font-size: 0.92em;
+  font-weight: 400;
+  font-variant-ligatures: none;
+  text-overflow: ellipsis;
+}
+
+.chat-process__time,
+.chat-process__detail {
+  color: var(--chat-fainter);
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-process__arrow {
+  font-size: 1.25em;
+  line-height: 1;
+}
+
+[aria-expanded="true"] > .chat-process__arrow {
+  transform: rotate(90deg);
+}
+
+.chat-process__items {
+  display: grid;
+  gap: 4px;
+  margin: 5px 0 4px 4px;
+  padding-inline-start: 12px;
+  border-inline-start: 1px solid var(--chat-border);
+  color: var(--chat-text);
+}
+
+.chat-process__items > button:hover {
+  background: var(--chat-hover);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-process__arrow { transition: transform 140ms ease; }
+  .is-running .chat-process__label {
+    background: linear-gradient(105deg, var(--chat-faint) 36%, var(--chat-text) 50%, var(--chat-faint) 64%) 100% 0 / 300% 100%;
+    background-clip: text;
+    color: transparent;
+    animation: chat-process-sweep 2.6s ease-in-out infinite;
+  }
+}
+
+@keyframes chat-process-sweep {
+  to { background-position: 0 0; }
+}
