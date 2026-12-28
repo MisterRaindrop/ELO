@@ -200,7 +200,7 @@ jobs:
             runner: macos-15-intel
           - os: ubuntu-24.04
             runner: ubuntu-24.04
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ needs.changes.outputs.rust == 'true' && matrix.runner || 'ubuntu-24.04' }}
     timeout-minutes: 45
     env:
       GIT_CONFIG_COUNT: "1"
@@ -415,7 +415,7 @@ jobs:
             runner: macos-15-intel
           - os: ubuntu-24.04
             runner: ubuntu-24.04
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ needs.changes.outputs.js == 'true' && matrix.runner || 'ubuntu-24.04' }}
     timeout-minutes: 45
     env:
       GIT_CONFIG_COUNT: "1"
