@@ -18,6 +18,7 @@ import { formatSnapShotForPrompt, type CapturedWindowSnapShot } from "../../../s
 import { RichText } from "../bot/ExecutionViews";
 import { PaperclipIcon, PlusIcon, SendIcon, StopIcon } from "../bot/workspace/workspace-icons";
 import { ImageLightbox } from "../components/ImageLightbox";
+import { ComposerIdleScene } from "../composer-idle-scene";
 import { AgentGlyph } from "../shell/icons";
 import type { ChatArtifact, ChatContextUsage, ChatEvent, ChatFeed, ChatInteractionAnswer, ChatSlashCommand, ChatSnapshot } from "./chat-feed";
 import { ChatArtifactCard } from "./ChatArtifactCard";
@@ -2468,6 +2469,19 @@ function Composer({
           </button>
         ) : null}
       </div>
+      <ComposerIdleScene
+        eligible={
+          visible
+          && !readOnly
+          && status !== "waiting"
+          && !draft.trim()
+          && images.length === 0
+          && capturedSnapshots.length === 0
+          && citations.length === 0
+          && slashCandidates.length === 0
+          && !mentionToken
+        }
+      />
       </div>
     </div>
   );

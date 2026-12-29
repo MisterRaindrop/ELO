@@ -66,6 +66,7 @@ import type { RepoRuleDraft, RepoRuleEvent, RepoRuleRecord } from "../../../shar
 import { isLocalHost } from "../../../shared/session-keeper";
 import type { BotItemsPanelProps } from "./items/BotItemsPanel";
 import { overlayRoot } from "../overlay-root";
+import { ComposerIdleScene } from "../composer-idle-scene";
 import { executionLocation, ExecutionStrip, LeadDialog, leadLevelCopy, liveTmuxNotes, prepareMarkdown, RuntimeCenterDialog, ScheduleDialog, TakeoverPicker, takeoverOptions, type TakeoverOption } from "./ExecutionViews";
 import { resolveTargets, useLiveTmux } from "./live-tmux";
 import { attachmentRoom, clipFileText, readTextFile } from "./attachments";
@@ -2918,6 +2919,17 @@ export function BotWorkspace({
                     <button type="button" className="bot-send" disabled={!canSend} title={readingFiles ? (en ? "Reading files…" : "正在读取文件…") : (en ? "Send message" : "发送消息")} onClick={sendMessage} aria-label={en ? "Send message" : "发送消息"}><SendIcon /></button>
                   )}
                 </div>
+                <ComposerIdleScene
+                  eligible={
+                    !messageDraft.trim()
+                    && attachments.length === 0
+                    && !quote
+                    && !replyTo
+                    && !mention
+                    && !composerMenuOpen
+                    && !composerChoiceMenu
+                  }
+                />
               </div>
               <input
                 ref={fileInputRef}
