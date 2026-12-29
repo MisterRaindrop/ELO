@@ -6,6 +6,7 @@ import { activeLanguage } from "../../locale";
 import { AvatarContent, avatarStyle } from "../avatars";
 import type { BotClient } from "../bot-client";
 import { lazyPage } from "../../app/PageBoundary";
+import "./bot-settings-navigation.css";
 
 const BotSettingsRoot = lazyPage(() => import("./BotSettingsRoot").then((m) => ({ default: m.BotSettingsRoot })));
 
