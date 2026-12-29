@@ -6,6 +6,27 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-29
+
+### Added
+
+- **agents**: unified model-family and thinking-effort architecture across terminal, headless CLI, ACP Structured Chat, Bot Supervisor, Daily Chat, Autopilot, Rust crates, and iOS, grouping Antigravity variants into canonical families with per-model effort tiers, Codex `max` effort, per-agent v2 New Session preferences, and cross-agent handoff/Autopilot isolation
+- **chat-ui**: achieved Antigravity Desktop visual, typography, and motion parity with bundled offline SIL OFL Google Sans Flex (`ELO Sans`) and Google Sans Code variable fonts (reversible to Inter or System), obsidian recessed inset canvas (`#08080a` inside `#111114`), borderless `20px` glass bubbles and composer, out-of-flow hover/focus user actions, single per-turn assistant footer, `75cqh - 50px` latest-turn viewport reservation with 400ms GPU FLIP glide, compact `6px` pearl Time Travel rail, and decoupled Winter Wonderland composer idle animations
+- **sidebar**: added open/closed folder icons on project headers, tighter folder spacing, `34px` alignment spine, compact relative timestamps, worktree visibility toggle, and permanent first-turn session/chat title locking across transcript growth and restarts
+- **workspace-board**: added single-task cards, unified add menu, swipe archive, and board drag-and-drop cleanup
+- **interactions**: shipped unified ACP (Antigravity), Claude, and Codex permission, question wizard, plan, and artifact review docks
+- **ios**: bumped to iOS 0.11.0 (build 27) with semantic session titles, inbox title refreshes, iPad prefetch, placeholder rejection, session chat approval/choice prompts, and per-model variant/effort contract parity
+- **ci**: accelerated GitHub CI, local test suites, and macOS release builds under 5 minutes and aligned Release workflow dependency auditing with production checks
+
+### Fixed
+
+- **agents**: eliminated Antigravity `--model` / `--effort` conflict warnings and headless RC=1 failures, prevented ACP silent effort downgrades and startup races, fixed real `Auto` resets and disconnected Codex resume, raised `agy models` discovery timeout to 25s with loopback `NO_PROXY` fallback, and hid the redundant inline model-ID input for Antigravity
+- **terminal**: eliminated switch replay scroll via extended warm-view parking retention, native scrollbar width sync, and deduplicated resize IPCs
+- **worktree**: deleted worktrees cleanly even when holding the sole remaining session or chat
+- **settings**: eagerly loaded sidebar bot avatar styles and hardened `BotAgentSettings` fallback label construction
+- **relay-discovery**: resolved 8 post-merge failover, routing, and rebind bugs across Mac and iOS
+- **chat**: fixed ACP native `auto` escalation, paired inline option merging, `(Recommended)` badge extraction, Codex `default` sandbox/approval overrides, Electron clipboard IPC fallback, and GFM CJK autolink truncation
+
 ## [0.26.0] - 2026-12-26
 
 ### Added
