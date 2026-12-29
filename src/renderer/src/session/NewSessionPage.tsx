@@ -35,6 +35,7 @@ import { COMMIT_PATTERN, plannedBranch, startLabel, StartFromMenu, WorktreeNameM
 import { AgentMark, MenuItem, PermissionIcon } from "./new-session-menu";
 import { CreateProjectModal } from "./CreateProjectModal";
 import { ImageLightbox } from "../components/ImageLightbox";
+import { ComposerIdleScene } from "../composer-idle-scene";
 import {
   AgentGlyph, ArrowUpIcon, ChevronIcon, CloseIcon, CloudIcon, FolderIcon, FolderOffIcon, FolderPlusIcon, GearIcon, LaptopIcon, PlusIcon,
   ServerIcon, TerminalIcon, TerminalPromptIcon, WorktreeBoardIcon,
@@ -1944,6 +1945,7 @@ export function NewSessionPage({
                   </span>
                 ) : null}
               </div>
+              <ComposerIdleScene eligible={visible && !busy && !hasFirstMessage && panel === null} />
             </div>
           </form>
           {/* Commit and model pickers have their own forms. Keep their submits separate. */}

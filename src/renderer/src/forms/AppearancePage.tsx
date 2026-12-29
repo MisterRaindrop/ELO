@@ -29,6 +29,7 @@ import {
   SettingsSwitchRowControl,
 } from "./orca-settings-controls";
 import { TerminalAppearanceSection } from "./TerminalAppearanceSection";
+import { ComposerIdleSceneSettingsSection } from "../composer-idle-scene";
 import "./appearance-settings.css";
 
 const DEFAULT_UI_FONTS = ["Geist", "SF Pro Text", "Inter", "PingFang SC", "Helvetica Neue", "IBM Plex Sans"];
@@ -331,6 +332,8 @@ export function AppearancePage({
           </div>
         </SettingsDisclosure>
       </SettingsGroupCard>
+
+      <ComposerIdleSceneSettingsSection language={language} />
 
       <TerminalAppearanceSection
         language={language}

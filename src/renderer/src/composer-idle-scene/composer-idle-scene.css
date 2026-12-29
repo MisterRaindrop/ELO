@@ -1,0 +1,188 @@
+/* Self-contained styles for the composer idle scene overlay and its settings preview.
+   Deleting src/renderer/src/composer-idle-scene removes all styling cleanly. */
+
+.composer-idle-scene {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  border-radius: inherit;
+  overflow: visible;
+  opacity: 0;
+  transition: opacity 180ms ease-out;
+  user-select: none;
+}
+
+.composer-idle-scene__surface {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  contain: layout paint;
+}
+
+@supports (corner-shape: superellipse(1.7)) {
+  .composer-idle-scene,
+  .composer-idle-scene__surface {
+    corner-shape: inherit;
+  }
+}
+
+.composer-idle-scene[data-active="true"] {
+  opacity: 1;
+  transition: opacity 720ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Winter Frost Surface — translucent ice pane that softly blurs the composer underneath */
+.composer-idle-scene[data-idle-theme="winter-frost"] > .composer-idle-scene__surface {
+  background:
+    linear-gradient(
+      118deg,
+      transparent 12%,
+      rgb(255 255 255 / 15%) 19%,
+      transparent 25% 67%,
+      rgb(255 255 255 / 12%) 75%,
+      transparent 80%
+    ),
+    radial-gradient(92% 160% at 46% 24%, rgb(204 243 255 / 44%), rgb(121 204 249 / 55%)),
+    linear-gradient(180deg, rgb(145 213 250 / 76%), rgb(174 227 251 / 62%) 24%, rgb(127 208 246 / 66%));
+  box-shadow:
+    inset 0 0 0 1px rgb(86 171 229 / 84%),
+    inset 0 0 0 2px rgb(255 255 255 / 94%),
+    inset 0 2px 10px rgb(84 163 218 / 48%),
+    inset 0 0 24px rgb(157 215 250 / 56%);
+  backdrop-filter: blur(1.7px) saturate(1.12);
+  -webkit-backdrop-filter: blur(1.7px) saturate(1.12);
+}
+
+.composer-idle-scene[data-idle-theme="winter-frost"] > .composer-idle-scene__surface[data-mode="dark"] {
+  background:
+    linear-gradient(
+      118deg,
+      transparent 16%,
+      rgb(168 230 255 / 6%) 23%,
+      transparent 30% 62%,
+      rgb(147 213 255 / 7%) 75%,
+      transparent 82%
+    ),
+    radial-gradient(76% 125% at 52% 30%, rgb(89 170 219 / 34%), rgb(27 60 100 / 64%) 70%, rgb(18 39 72 / 77%)),
+    linear-gradient(180deg, rgb(33 69 107 / 72%), rgb(15 42 75 / 76%));
+  box-shadow:
+    inset 0 0 0 1px rgb(135 203 255 / 64%),
+    inset 0 0 0 2px rgb(186 231 255 / 24%),
+    inset 0 0 16px rgb(96 177 245 / 26%);
+}
+
+.composer-idle-scene__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  image-rendering: auto;
+}
+
+.composer-idle-scene__sky {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  background: transparent;
+}
+
+/* Settings page live preview strip */
+.composer-idle-preview-stage {
+  overflow: clip;
+  pointer-events: none;
+}
+
+.composer-idle-preview {
+  position: relative;
+  height: 92px;
+  border-radius: 18px;
+  border: 1px solid var(--mac-field-border, var(--elo-border, rgb(128 128 128 / 24%)));
+  background: var(--mac-card, var(--elo-card, rgb(255 255 255 / 6%)));
+  overflow: visible;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  pointer-events: none;
+  user-select: none;
+}
+
+.composer-idle-preview__placeholder {
+  font-size: 13px;
+  color: var(--mac-muted, rgb(128 128 128 / 68%));
+  opacity: 0.72;
+}
+
+.composer-idle-preview__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  opacity: 0.55;
+}
+
+.composer-idle-preview__pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.composer-idle-preview__pill {
+  height: 20px;
+  width: 20px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 18%, transparent);
+}
+
+.composer-idle-preview__pill--wide {
+  width: 58px;
+}
+
+.composer-idle-preview__send {
+  height: 24px;
+  width: 56px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 18%, transparent);
+}
+
+/* Keep the full row available for translated labels at narrow window sizes. */
+.composer-idle-themes {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.composer-idle-themes .settings-segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+  padding: 0;
+  background: transparent;
+}
+
+.composer-idle-themes .settings-segmented button {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 26px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--settings-fill, var(--mac-control));
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.composer-idle-themes .settings-segmented button:hover {
+  background: var(--settings-hover, var(--mac-control-hover));
+}
+
+.composer-idle-themes .settings-segmented button.active {
+  background: var(--mac-accent-soft);
+  color: var(--mac-accent-text);
+  box-shadow: inset 0 0 0 1px var(--mac-accent-strong);
+}
+
+.composer-idle-themes .settings-segmented button:focus-visible {
+  box-shadow: var(--mac-focus-ring);
+}

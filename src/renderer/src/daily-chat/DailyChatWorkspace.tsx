@@ -10,6 +10,7 @@ import {
 import { MAX_ATTACHED_IMAGES } from "../../../shared/image-limits";
 import { formatSnapShotForPrompt, type CapturedWindowSnapShot } from "../../../shared/window-snapshots";
 import { ChatView, ComposerTools, type ChatViewProps } from "../chat/ChatView";
+import { ComposerIdleScene } from "../composer-idle-scene";
 import { SnapShotCaptureChip } from "../chat/SnapShotCaptureChip";
 import { chatDraft } from "../chat/chat-draft";
 import type { ChatImage } from "../chat/chat-feed";
@@ -368,6 +369,15 @@ function Draft({
             {draft.error || toolError || imagesUnsupported ? (
               <p className="daily-chat__error" role="alert">{draft.error || toolError || t.imagesUnsupported}</p>
             ) : null}
+            <ComposerIdleScene
+              eligible={
+                visible
+                && !draft.sending
+                && !draft.draftText.trim()
+                && draft.images.length === 0
+                && !(draft.snapshots?.length)
+              }
+            />
           </form>
           <div className="new-session__options daily-chat-draft__options">
             {native ? (
