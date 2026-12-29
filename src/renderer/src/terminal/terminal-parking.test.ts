@@ -5,11 +5,11 @@ const hidden = (sessionId: string, hiddenSince: number, extra: Partial<ParkCandi
   ({ sessionId, connected: true, active: false, parked: false, hiddenSince, ...extra });
 
 describe("terminal parking", () => {
-  it("keeps two recent terminals mounted across a minute in Chat and evicts older tabs first", () => {
-    const views = [hidden("first", 0), hidden("second", 1), hidden("third", 2)];
-    expect(sessionsToPark(views, 60_000)).toEqual(["first"]);
-    expect(sessionsToPark(views.slice(1), 60_000)).toEqual([]);
-    expect(sessionsToPark(views.slice(1), 60_000, { delayMs: 5_000, limit: 1 })).toEqual(["second", "third"]);
+  it("keeps multi-session working sets warm through Chat/tab visits and still honors tighter overrides", () => {
+    const views = Array.from({ length: 4 }, (_, index) => hidden(`s${index}`, index));
+    expect(sessionsToPark(views, 5 * 60_000)).toEqual([]);
+    expect(sessionsToPark(views, 60_000, { delayMs: 30_000, limit: 2 })).toEqual(["s0", "s1", "s2", "s3"]);
+    expect(sessionsToPark(views, 10_000, { delayMs: 30_000, limit: 2 })).toEqual(["s0", "s1"]);
   });
 
   it("takes down a view hidden longer than the delay, and not one hidden less", () => {

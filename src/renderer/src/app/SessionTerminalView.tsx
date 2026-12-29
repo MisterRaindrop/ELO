@@ -33,6 +33,9 @@ export const SessionTerminalView = memo(function SessionTerminalView({
 }: SessionTerminalViewProps) {
   // Retain just the reading anchor when the parking policy evicts the grid.
   const parkedScroll = useRef<{ connectionId: string; intent: ScrollIntent } | undefined>(undefined);
+  // Remember the last grid sent for this connection across park/unpark so remounting
+  // at the same pane geometry does not send a redundant PTY resize (SIGWINCH).
+  const lastReportedGrid = useRef<{ connectionId: string; columns: number; rows: number } | undefined>(undefined);
   // TerminalView still measures the grid and initiates reconnect after an exit.
   // While an open is backing off, its periodic ready calls only refresh the grid.
   const retry = useRef<{
@@ -90,6 +93,7 @@ export const SessionTerminalView = memo(function SessionTerminalView({
           return;
         }
         if (result.generation !== undefined) terminalSubscriptionGenerations.current.set(result.connectionId, result.generation);
+        lastReportedGrid.current = { connectionId: result.connectionId, columns, rows };
         setConnectionIds((current) => ({
           ...current,
           [sessionId]: result.connectionId,
@@ -127,6 +131,11 @@ export const SessionTerminalView = memo(function SessionTerminalView({
   useLayoutEffect(() => {
     retry.open = reconnectPaused || connectionId ? undefined : openTerminal;
   });
+  useLayoutEffect(() => {
+    if (!connectionId || (lastReportedGrid.current && lastReportedGrid.current.connectionId !== connectionId)) {
+      lastReportedGrid.current = undefined;
+    }
+  }, [connectionId]);
   useLayoutEffect(() => () => {
     retry.open = undefined;
     cancelRetry();
@@ -216,13 +225,19 @@ export const SessionTerminalView = memo(function SessionTerminalView({
       onResize={(activeConnectionId, columns, rows) => {
         retry.grid = [columns, rows];
         if (actions.current.connectionIdsRef.current[sessionId] !== activeConnectionId) return;
+        const last = lastReportedGrid.current;
+        if (last?.connectionId === activeConnectionId && last.columns === columns && last.rows === rows) return;
+        lastReportedGrid.current = { connectionId: activeConnectionId, columns, rows };
         window.moshi.send(ipcChannels.terminalResize, {
           connectionId: activeConnectionId,
           columns,
           rows,
         });
       }}
-      onExit={(exitedConnectionId) => actions.current.retireTerminalConnection(sessionId, exitedConnectionId)}
+      onExit={(exitedConnectionId) => {
+        if (lastReportedGrid.current?.connectionId === exitedConnectionId) lastReportedGrid.current = undefined;
+        actions.current.retireTerminalConnection(sessionId, exitedConnectionId);
+      }}
     />
   );
 });

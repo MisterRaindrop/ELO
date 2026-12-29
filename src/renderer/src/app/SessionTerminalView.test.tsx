@@ -11,11 +11,13 @@ import { isTransientTerminalError, terminalRetryDelay } from "./terminal-reconne
 const view = vi.hoisted(() => ({
   onReady: (_cols: number, _rows: number) => {}, reconnectPaused: false,
   onInput: (_id: string, _data: string) => {},
+  onResize: (_id: string, _cols: number, _rows: number) => {},
   restoreFromMirror: undefined as boolean | string | undefined,
 }));
 vi.mock("../terminal", () => ({ TerminalView: (props: typeof view) => {
   view.onReady = props.onReady;
   view.onInput = props.onInput;
+  view.onResize = props.onResize;
   view.restoreFromMirror = props.restoreFromMirror;
   view.reconnectPaused = props.reconnectPaused;
   return null;
@@ -138,4 +140,33 @@ it.each(["Uplink timeout", "SSH authentication failed"])("retries %s from the pa
   expect(screen.queryByRole("button", { name: "Retry connection" })).toBeNull();
   await vi.advanceTimersByTimeAsync(30_000);
   expect(current.invoke).toHaveBeenCalledTimes(2);
+});
+
+it("suppresses redundant PTY resize IPC across park/unpark at the same grid and forwards real size changes", async () => {
+  const { current, props } = fixture();
+  const send = vi.fn();
+  vi.stubGlobal("moshi", { send });
+  current.invoke.mockResolvedValueOnce({ status: "opened", connectionId: "live" });
+  const mounted = render(<SessionTerminalView {...props} />);
+  await act(async () => { view.onReady(115, 48); });
+  current.connectionIdsRef.current = { session: "live" };
+  mounted.rerender(<SessionTerminalView {...props} connectionId="live" />);
+
+  // Initial sync at the open grid does not re-send resize.
+  view.onResize("live", 115, 48);
+  expect(send).not.toHaveBeenCalledWith(ipcChannels.terminalResize, expect.anything());
+
+  // Park and unpark at the same geometry must not send a spurious SIGWINCH.
+  mounted.rerender(<SessionTerminalView {...props} connectionId="live" parked />);
+  mounted.rerender(<SessionTerminalView {...props} connectionId="live" parked={false} />);
+  view.onResize("live", 115, 48);
+  expect(send).not.toHaveBeenCalledWith(ipcChannels.terminalResize, expect.anything());
+
+  // A genuine pane resize while parked is still reported immediately on remount.
+  mounted.rerender(<SessionTerminalView {...props} connectionId="live" parked />);
+  mounted.rerender(<SessionTerminalView {...props} connectionId="live" parked={false} />);
+  view.onResize("live", 100, 40);
+  expect(send).toHaveBeenCalledExactlyOnceWith(ipcChannels.terminalResize, {
+    connectionId: "live", columns: 100, rows: 40,
+  });
 });
