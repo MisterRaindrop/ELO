@@ -1,0 +1,38 @@
+/* Loaded with SettingsWindow's sidebar entries so Bot avatars are sized before any lazy Bot settings page mounts. */
+.bot-settings-entry-avatar {
+  display: flex;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  overflow: hidden;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  background: linear-gradient(var(--bot-avatar-from, #8e8e93), var(--bot-avatar-to, #636366));
+  color: var(--bot-avatar-ink, #ffffff);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.bot-settings-entry-avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.bot-settings-entry-avatar .bot-avatar__monogram {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.bot-settings-entry-avatar .bot-symbol {
+  width: 60%;
+  height: 60%;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}

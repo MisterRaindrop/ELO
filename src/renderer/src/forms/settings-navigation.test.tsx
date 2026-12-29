@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { defaultDisplaySettings } from "../display-settings";
@@ -190,4 +192,22 @@ it("loads remembered Bot ids, searches across languages, refreshes names and fal
   await waitFor(() => expect(screen.getByRole("heading", { level: 1, name: "外观" })).toBeInTheDocument());
   expect(onPageChange).toHaveBeenLastCalledWith("appearance");
   expect(within(nav()).queryByRole("group", { name: "Bots" })).toBeNull();
+});
+
+it("eagerly loads sidebar Bot avatar styles even when Settings opens on a non-Bot page", async () => {
+  const client = localBotClient();
+  client.repository.createBot({ name: "兔助手", avatar: "rabbit", avatarKind: "animal", responsibility: "", environment: "本机" });
+  client.repository.createBot({ name: "猫助手", avatar: "cat", avatarKind: "animal", responsibility: "", environment: "本机" });
+  render(<SettingsWindow {...props({ botClient: client, initialPage: "appearance" })} />);
+  const group = await within(nav()).findByRole("group", { name: "Bots" });
+  const avatars = group.querySelectorAll(".bot-settings-entry-avatar");
+  expect(avatars).toHaveLength(2);
+  expect(group.querySelectorAll(".bot-settings-entry-avatar img.bot-avatar__image")).toHaveLength(2);
+
+  // Guard against moving .bot-settings-entry-avatar back into lazy-only bot-settings.css.
+  const navModuleSource = readFileSync(resolve(__dirname, "../bot/settings/bot-settings-navigation.tsx"), "utf8");
+  expect(navModuleSource).toContain('import "./bot-settings-navigation.css";');
+  const navCssSource = readFileSync(resolve(__dirname, "../bot/settings/bot-settings-navigation.css"), "utf8");
+  expect(navCssSource).toMatch(/\.bot-settings-entry-avatar\s*\{[^}]*width:\s*20px;[^}]*height:\s*20px;[^}]*overflow:\s*hidden;/s);
+  expect(navCssSource).toMatch(/\.bot-settings-entry-avatar img\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;[^}]*object-fit:\s*cover;/s);
 });
