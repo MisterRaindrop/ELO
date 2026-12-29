@@ -267,6 +267,13 @@ describe("native Agent transcript view", () => {
     await writeFile(f.path, oversizedFirst + realFirst + tailFiller);
     const skippedHead = await f.read(JSON.stringify({ tail: chunk, head: 512 }));
     expect(skippedHead.headRecords[0].value.message.content).toBe("真正初始请求");
+
+    // When a small leading metadata record is followed by an oversized injected record, skip the oversized record and still capture the real initial ask.
+    const leadingMeta = JSON.stringify({ type: "session_meta", payload: { id: "sid-1" } }) + "\n";
+    await writeFile(f.path, leadingMeta + oversizedFirst + realFirst + tailFiller);
+    const skippedAfterMeta = await f.read(JSON.stringify({ tail: chunk, head: 512 }));
+    expect(skippedAfterMeta.headRecords.slice(0, 2).map((r: { value: { type?: string; message?: { content?: string } } }) =>
+      r.value.message?.content ?? r.value.type)).toEqual(["session_meta", "真正初始请求"]);
   });
   it("caps pages and makes progress past an oversized single record", async () => {
     const f = await fixture();

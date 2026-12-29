@@ -581,5 +581,34 @@ describe("card context extraction (title, summary, model, progress)", () => {
     expect(fallback).toMatchObject({ available: true, title: "Agy 桌面端语音调整" });
     expect(fallback).not.toHaveProperty("summarySource", "llm");
   });
+
+  it("uses stable agentSessionID instead of rolling identity when scoping AI title locks", async () => {
+    let identity = "1".repeat(64);
+    const summarize = vi.fn<ActivityAiSummaryService["summarize"]>(async () => ({
+      title: "初始任务标题",
+      summary: "已完成。",
+    }));
+    const peekTitle = vi.fn(() => "初始任务标题");
+    const reader = new ActivityPreviewReader(
+      async () => ({
+        available: true,
+        agentSessionID: "7d34091e-663b-4069-b76f-9ab59918cad6",
+        identity,
+        events: [{ id: "a1", kind: "assistant", text: "完成了。" }],
+      }),
+      { aiSummary: { summarize, isEnabled: () => true, peekTitle } },
+    );
+
+    await reader.preview({ hostId: "h", sessionId: "s", eventId: "e1", useAiSummary: true }, "zh-CN");
+    identity = "2".repeat(64);
+    await reader.preview({ hostId: "h", sessionId: "s", useAiSummary: false }, "zh-CN");
+
+    expect(summarize).toHaveBeenCalledWith(expect.objectContaining({
+      conversationId: "7d34091e-663b-4069-b76f-9ab59918cad6",
+    }));
+    expect(peekTitle).toHaveBeenCalledWith(expect.objectContaining({
+      conversationId: "7d34091e-663b-4069-b76f-9ab59918cad6",
+    }));
+  });
 });
 

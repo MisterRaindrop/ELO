@@ -27,6 +27,7 @@ type RecordPage = {
   available?: unknown;
   events?: unknown;
   headEvents?: unknown;
+  agentSessionID?: unknown;
   identity?: unknown;
   nativeTitle?: unknown;
 };
@@ -37,6 +38,8 @@ const CUSTOM_TITLE_MAX_CHARS = 80;
 const CUSTOM_TITLE_CONTROLS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const TOOL_LOOP_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
 const VALID_SOURCES = new Set<SessionTitleSource>(["custom", "native", "llm", "rule"]);
+/** Legacy cache entries stored `page.identity` (a 64-hex SHA-256 content sample hash) instead of `agentSessionID`. */
+const LEGACY_IDENTITY_HASH = /^[0-9a-f]{64}$/u;
 
 export interface SessionTitleServiceOptions {
   readRecord: ReadRecord;
@@ -411,10 +414,26 @@ export class SessionTitleService {
       return;
     }
 
-    const conversationId = typeof page.identity === "string" && page.identity.trim() ? page.identity.trim() : undefined;
+    const agentSessionId = typeof page.agentSessionID === "string" && page.agentSessionID.trim()
+      ? page.agentSessionID.trim()
+      : undefined;
+    const legacyIdentity = typeof page.identity === "string" && page.identity.trim()
+      ? page.identity.trim()
+      : undefined;
+    // Prefer the stable agent conversation ID (Claude/Codex/Antigravity session UUID) over
+    // `page.identity`, which re-hashes 64 KiB sample offsets as the transcript file grows.
+    const conversationId = agentSessionId ?? legacyIdentity;
     const head = Array.isArray(page.headEvents) && page.headEvents.length ? page.headEvents : undefined;
     const events = Array.isArray(page.events) ? page.events : [];
-    await this.resolveInitialTitle(session.id, language, conversationId, events, () => page.nativeTitle, head);
+    await this.resolveInitialTitle(
+      session.id,
+      language,
+      conversationId,
+      events,
+      () => page.nativeTitle,
+      head,
+      { hasStableConversationId: Boolean(agentSessionId), legacyIdentity },
+    );
     const entry = this.entries.get(session.id);
     if (entry) this.lastFailedAt.delete(session.id);
     else this.lastFailedAt.set(session.id, this.now());
@@ -433,26 +452,51 @@ export class SessionTitleService {
     events: readonly unknown[] = [],
     readNative?: () => unknown,
     headEvents?: readonly unknown[],
+    identityOptions?: { hasStableConversationId?: boolean; legacyIdentity?: string },
   ): Promise<void> {
     const current = this.entries.get(key);
     if (current?.source === "custom") return;
     // A chat keeps its identity when the agent attaches or resumes. A terminal
-    // can host a different conversation, but missing IDs never imply a switch.
-    const switched = !key.startsWith("chat:") && conversationId && current?.conversationId
-      && current.conversationId !== conversationId;
+    // can host a different conversation, but missing IDs or migrating a legacy
+    // file-sample identity hash to the stable agentSessionID never imply a switch.
+    const legacyMatch = Boolean(
+      current?.conversationId
+      && conversationId
+      && current.conversationId !== conversationId
+      && (
+        (identityOptions?.legacyIdentity && current.conversationId === identityOptions.legacyIdentity)
+        || (
+          identityOptions?.hasStableConversationId
+          && LEGACY_IDENTITY_HASH.test(current.conversationId)
+          && !LEGACY_IDENTITY_HASH.test(conversationId)
+        )
+      ),
+    );
+    const switched = !key.startsWith("chat:") && Boolean(conversationId) && Boolean(current?.conversationId)
+      && current!.conversationId !== conversationId && !legacyMatch;
     const initial = switched ? undefined : current;
-    if (initial && !initial.pendingReply) return;
+    if (initial && !initial.pendingReply) {
+      if (legacyMatch && conversationId && initial.conversationId !== conversationId) {
+        await this.setEntry(key, { ...initial, conversationId });
+      }
+      return;
+    }
 
     const prompt = extractActivityTitle(headEvents) ?? extractActivityTitle(events);
     const title = initial?.title ?? prompt;
     const reply = latestAssistantText(events, language);
-    // Chat upserts may contain just one new message. A different user prompt
-    // closes the first-turn window even if its reply was never observed.
-    const laterPrompt = title && (prompt !== undefined && prompt !== title
-      || events.some((event) => {
-        const ask = extractActivityTitle([event]);
-        return ask && ask !== title;
-      }));
+    const hasDifferentUserAsk = (list: readonly unknown[] | undefined): boolean => Boolean(list?.some((event) => {
+      const ask = extractActivityTitle([event]);
+      return Boolean(ask && ask !== title);
+    }));
+    // Chat upserts may contain just one new message, and long turns can push
+    // later user prompts out of the tail window. Any different user prompt in
+    // head or tail closes the first-turn window even if its reply was missed.
+    const laterPrompt = Boolean(title && (
+      (prompt !== undefined && prompt !== title)
+      || hasDifferentUserAsk(headEvents)
+      || hasDifferentUserAsk(events)
+    ));
     const scope = { sessionId: key, language, conversationId };
     let expected = current;
     let persisted: Promise<void> | undefined;
@@ -489,10 +533,12 @@ export class SessionTitleService {
       if (!stillCurrent()) return;
       let summary = ai.peekTitle(scope)?.trim();
       if (!summary && reply) {
+        const summaryHeadEvents = headEvents
+          ?? (!extractActivityTitle(events) ? [{ kind: "user", text: title }] : undefined);
         const result = await ai.summarize({
           ...scope,
           events,
-          ...(headEvents ? { headEvents } : {}),
+          ...(summaryHeadEvents ? { headEvents: summaryHeadEvents } : {}),
           fallbackText: reply.text,
         });
         summary = result?.title?.trim();
