@@ -1,10 +1,12 @@
 // Adapted from Orca (https://github.com/stablyai/orca), MIT License, Copyright (c) 2026 Lovecast Inc.
 // Catalog-provider seeds and model-specific effort choices, using only Moshi's serializable options.
+import { findModelOption, fixedEffortForModel } from "../../../shared/agent-launch-selection";
 import type { TerminalAgentSpec } from "../../../shared/agent-catalog";
 import type { BrainModelOption } from "../../../shared/bot-contracts";
-import type { NewSessionEffort } from "../../../shared/contracts";
+import { NEW_SESSION_EFFORTS, type NewSessionEffort } from "../../../shared/contracts";
 
 export interface LaunchModelOption {
+  variants?: BrainModelOption["variants"];
   id: string;
   label: string;
   supportedEfforts?: readonly NewSessionEffort[];
@@ -26,7 +28,13 @@ export function launchModelOptions(agent: TerminalAgentSpec, local: readonly Bra
   return (agent.models ?? []).map((option) => ({ ...option, fallback: true }));
 }
 
+export function findLaunchModel(agent: TerminalAgentSpec, model: string | undefined, options: readonly LaunchModelOption[]) {
+  const scoped = options.map((option) => ({ ...option, provider: agent.id }));
+  return findModelOption(scoped, agent.id, model ?? "");
+}
+
 export function launchModelEfforts(agent: TerminalAgentSpec, model: string | undefined, options: readonly LaunchModelOption[]): readonly NewSessionEffort[] {
-  const selected = options.find((option) => option.id === (model ?? ""));
-  return (selected?.supportedEfforts ?? agent.efforts ?? []).filter((effort) => agent.efforts?.includes(effort));
+  const selected = findLaunchModel(agent, model, options)?.option;
+  if (!selected && fixedEffortForModel(agent.id, model)) return [];
+  return selected?.supportedEfforts?.filter((level) => NEW_SESSION_EFFORTS.includes(level)) ?? agent.efforts ?? [];
 }

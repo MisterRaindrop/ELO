@@ -1117,6 +1117,68 @@ describe("NewSessionPage with other catalog Agents", () => {
     { provider: "opencode", id: "local/model", label: "Local model", supportedEfforts: [] },
   ];
 
+  const families: BrainModelOption[] = [
+    ...models,
+    { provider: "antigravity", id: "", label: "Default", isDefault: true, supportedEfforts: [] },
+    { provider: "antigravity", id: "gemini-4-neon", label: "Gemini Neon", supportedEfforts: ["high", "xhigh"], variants: { xhigh: "gemini-4-neon-xhigh" } },
+    { provider: "antigravity", id: "claude-opus-5-5", label: "Opus 5.5", supportedEfforts: ["high"] },
+    { provider: "antigravity", id: "gemini-pro-orchestrator", label: "Orchestrator", supportedEfforts: [] },
+  ];
+
+  it("migrates v1 by Agent, honors the embedded tier and clears incompatible state", async () => {
+    const old = JSON.stringify({ agent: "claude", models: { antigravity: "gemini-4-neon-xhigh" }, effort: "high" });
+    store.set("moshi-hub.new-session.v1", old);
+    renderPage({ onModelOptions: vi.fn().mockResolvedValue(families) });
+    const menu = openAgentMenu();
+    const pick = async (name: RegExp) => fireEvent.click(await within(menu).findByRole("menuitemradio", { name }));
+    await pick(/^Antigravity/);
+    expect(store.get("moshi-hub.new-session.v1")).toBe(old);
+    const prefs = () => JSON.parse(store.get("moshi-hub.new-session.v2")!);
+    expect(prefs()).toMatchObject({ version: 2, efforts: { claude: "high", antigravity: "xhigh" }, models: { antigravity: "gemini-4-neon" } });
+    expect(menu.querySelector(".new-session__thinking-head")).toHaveTextContent("思考深度极高");
+    expect(menu.querySelector(".new-session__thinking-head")).not.toHaveTextContent("Neon");
+    const jump = within(menu).getByRole("button", { name: "模型 · Gemini Neon" });
+    expect(jump.closest(".new-session__menu-heading")).toHaveTextContent("模型");
+    expect(menu.querySelector(".new-session__thinking-head button")).toBeNull();
+    await pick(/^Opus 5.5/);
+    expect(prefs().efforts.antigravity).toBe("auto");
+    await pick(/^Gemini Neon/);
+    expect(within(menu).getByRole("menuitemradio", { name: "自动", checked: true })).toBeInTheDocument();
+    await pick(/^Orchestrator/);
+    expect(menu.querySelector(".new-session__thinking")).toBeNull();
+    await pick(/^默认模型/);
+    expect(menu.querySelector(".new-session__thinking")).toBeNull();
+  });
+
+  it("keeps Claude high scoped to Claude when Antigravity also supports high", async () => {
+    store.set("moshi-hub.new-session.v1", JSON.stringify({ agent: "claude", models: { antigravity: "gemini-4-neon" }, effort: "high" }));
+    renderPage({ onModelOptions: vi.fn().mockResolvedValue(families) });
+    const menu = within(openAgentMenu());
+    fireEvent.click(await menu.findByRole("menuitemradio", { name: /^Antigravity/ }));
+    expect(menu.getByRole("menuitemradio", { name: "自动", checked: true })).toBeInTheDocument();
+    expect(JSON.parse(store.get("moshi-hub.new-session.v2")!).efforts).toEqual({ claude: "high" });
+  });
+
+  it.each(["gemini-4-neon-xhigh", "gemini-pro-orchestrator-neon"])("keeps a fixed custom model %s free of thinking controls offline", async (model) => {
+    store.set("moshi-hub.new-session.v2", JSON.stringify({
+      version: 2, agent: "antigravity", models: { antigravity: model }, efforts: { antigravity: "high" },
+    }));
+    renderPage({ onModelOptions: vi.fn().mockResolvedValue([]) });
+    const menu = openAgentMenu();
+    expect(await within(menu).findByRole("menuitemradio", { name: new RegExp(model), checked: true })).toBeInTheDocument();
+    expect(within(menu).queryByRole("textbox", { name: "其他模型" })).toBeNull();
+    expect(menu.querySelector(".new-session__thinking")).toBeNull();
+  });
+
+  it("resolves a stale v2 variant once discovery completes", async () => {
+    store.set("moshi-hub.new-session.v2", JSON.stringify({ version: 2, agent: "antigravity", models: { antigravity: "gemini-4-neon-xhigh" }, efforts: {} }));
+    renderPage({ onModelOptions: vi.fn().mockResolvedValue(families) });
+    const menu = within(openAgentMenu());
+    expect(await menu.findByRole("menuitemradio", { name: "Gemini Neon", checked: true })).toBeInTheDocument();
+    expect(menu.getByRole("menuitemradio", { name: "极高", checked: true })).toBeInTheDocument();
+    await waitFor(() => expect(JSON.parse(store.get("moshi-hub.new-session.v2")!).models.antigravity).toBe("gemini-4-neon"));
+  });
+
   it("offers live Antigravity models and their own efforts before local host registration", async () => {
     const { props } = renderPage({
       hosts: [], context: undefined, onEnsureLocalHost: vi.fn().mockResolvedValue(mac),
@@ -1125,6 +1187,7 @@ describe("NewSessionPage with other catalog Agents", () => {
     const menu = within(openAgentMenu());
     fireEvent.click(await menu.findByRole("menuitemradio", { name: /^Antigravity/ }));
     expect(menu.getByText("模型").querySelector(".agent-glyph--antigravity")).toBeInTheDocument();
+    expect(menu.queryByRole("textbox", { name: "其他模型" })).toBeNull();
     const effortLabels = () => within(menu.getByRole("group", { name: "思考深度" }))
       .getAllByRole("menuitemradio").map((item) => item.textContent);
     expect(effortLabels()).toEqual(["自动", "低", "高"]);

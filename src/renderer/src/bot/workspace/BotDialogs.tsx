@@ -1,3 +1,4 @@
+import { findModelOption } from "../../../../shared/agent-launch-selection";
 import type { Dispatch, SetStateAction } from "react";
 import type { HostSnapshot, Language } from "../../../../shared/contracts";
 import type {
@@ -241,7 +242,10 @@ export function BotEditorDialog({
   const fallbackBackends = botRunsOnBackends(nativeBackends, botDraft.defaultAgent)
     .filter((backend) => !modelGroups.some(({ provider }) => provider === backend.id));
   const selectedBackend = fallbackBackends.find((backend) => backend.id === botDraft.defaultAgent);
-  const selectedModel = brainModel(modelOptions, botDraft.defaultAgent, botDraft.model);
+  const match = findModelOption(modelOptions, botDraft.defaultAgent, botDraft.model);
+  const savedEffort = match?.embeddedEffort ?? botDraft.reasoningEffort;
+  const selectedModel = match?.option ?? (!botDraft.model ? brainModel(modelOptions, botDraft.defaultAgent) : undefined);
+  const supported = botEfforts(modelOptions, botDraft.defaultAgent, botDraft.model);
   const unavailable = Boolean(selectedModel?.unavailableReason || (selectedBackend && !selectedBackend.availability.ok));
   return (
     <div className="bot-modal-backdrop" role="presentation" onMouseDown={(event) => {
@@ -407,18 +411,24 @@ export function BotEditorDialog({
             <div className="bot-form-row">
               <label>
                 <span>{en ? "Model" : "模型"}</span>
-                <select aria-label={en ? "Model" : "模型"} aria-invalid={unavailable} value={`${botDraft.defaultAgent}|${botDraft.model}`} onChange={(event) => {
+                <select aria-label={en ? "Model" : "模型"} aria-invalid={unavailable} value={`${botDraft.defaultAgent}|${match?.option.id ?? botDraft.model}`} onChange={(event) => {
                   if (event.target.selectedOptions[0]?.disabled) return;
                   const [defaultAgent, selectedModel = ""] = event.target.value.split("|");
                   setBotDraft((current) => {
                     const agentModels = { ...current.agentModels, ...(current.defaultAgent ? { [current.defaultAgent]: current.model } : {}) };
                     // A provider's default entry switches Agent and recalls its model;
                     // choosing a specific model is an explicit replacement for that Agent.
-                    const model = defaultAgent && defaultAgent !== current.defaultAgent
+                    const remembered = defaultAgent && defaultAgent !== current.defaultAgent
                       ? selectedModel || agentModels[defaultAgent] || "" : selectedModel;
+                    const resolved = findModelOption(modelOptions, defaultAgent, remembered);
+                    const model = resolved?.option.id ?? remembered;
                     if (defaultAgent) agentModels[defaultAgent] = model;
                     const efforts = botEfforts(modelOptions, defaultAgent, model);
-                    return { ...current, defaultAgent, model, agentModels, reasoningEffort: efforts.includes(current.reasoningEffort as ReasoningEffort) ? current.reasoningEffort : "" };
+                    const compatible = defaultAgent === current.defaultAgent && efforts.includes(savedEffort as ReasoningEffort);
+                    return {
+                      ...current, defaultAgent, model, agentModels,
+                      reasoningEffort: resolved?.embeddedEffort ?? (compatible ? savedEffort : ""),
+                    };
                   });
                 }}>
                   <option value="|">{en ? "Follow chat" : "跟随对话"}</option>
@@ -445,9 +455,15 @@ export function BotEditorDialog({
               </label>
               <label>
                 <span>{en ? "Reasoning effort" : "思考深度"}</span>
-                <select aria-label={en ? "Reasoning effort" : "思考深度"} value={botDraft.reasoningEffort} onChange={(event) => setBotDraft((current) => ({ ...current, reasoningEffort: event.target.value }))}>
+                <select aria-label={en ? "Reasoning effort" : "思考深度"} value={savedEffort} onChange={(event) => {
+                  const reasoningEffort = event.target.value;
+                  setBotDraft((current) => ({ ...current, model: match?.option.id ?? current.model, reasoningEffort }));
+                }}>
                   <option value="">{en ? "Follow chat" : "跟随对话"}</option>
-                  {botEfforts(modelOptions, botDraft.defaultAgent, botDraft.model).map((effort) => <option key={effort} value={effort}>{effortLabels[lang][effort]}</option>)}
+                  {savedEffort && !supported.includes(savedEffort as ReasoningEffort) ? (
+                    <option value={savedEffort} disabled>{savedEffort} ({en ? "unsupported" : "不支持"})</option>
+                  ) : null}
+                  {supported.map((effort) => <option key={effort} value={effort}>{effortLabels[lang][effort]}</option>)}
                 </select>
               </label>
             </div>

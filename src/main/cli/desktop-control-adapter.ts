@@ -1,3 +1,4 @@
+import { resolveDailyChatModel } from "../../shared/daily-chat";
 import { randomUUID } from "node:crypto";
 import type { AppSnapshot, HostRecord, SessionRecord, StartSessionResult } from "../../shared/contracts";
 import { isLocalHost } from "../../shared/session-keeper";
@@ -365,7 +366,9 @@ export function createDesktopControlHandlers(deps: DesktopControlAdapterDeps): D
             return { daily: true, ...response };
           }
           const { models } = await deps.dailyChats.models();
-          const chosen = model ? models.find((option) => option.id === model || option.label === model) : models[0];
+          const selection = resolveDailyChatModel(models, model);
+          const chosen = !model ? models[0] : selection.matched ? selection.model
+            : models.find((option) => option.label === model);
           if (!chosen) {
             throw new DesktopControlHttpError(
               400,
@@ -375,7 +378,8 @@ export function createDesktopControlHandlers(deps: DesktopControlAdapterDeps): D
           const response = await deps.dailyChats.createAndSend({
             draftId: randomUUID(),
             clientMessageId,
-            binding: chosen.binding,
+            binding: chosen.binding.kind === "cli" && selection.embeddedEffort
+              ? { ...chosen.binding, effort: selection.embeddedEffort } : chosen.binding,
             text: message,
           });
           return { daily: true, ...response };

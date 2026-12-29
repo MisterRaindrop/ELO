@@ -21,7 +21,13 @@ enum MinimalComposerModelCatalog {
                 shortLabel: shortLabel(provider: brand, modelLabel: model),
                 isClaude: brand == "claude",
                 agentCLI: preset?.agentCLI ?? brand,
-                dailyChatModelID: option.id
+                dailyChatModelID: option.id,
+                launchModelID: option.launchModelID,
+                supportedEfforts: option.capabilities.supportsEffort
+                    ? MinimalEffortLevel.allCases.filter { level in
+                        level != .auto && option.capabilities.supportedEfforts.contains { MinimalEffortLevel(apiValue: $0) == level }
+                    } : [],
+                variants: option.variants ?? [:]
             )
         }
     }
@@ -81,6 +87,7 @@ enum MinimalComposerModelCatalog {
     private enum Key {
         static let selectedAgentID = "moshi.minimalComposer.selectedAgentID"
         static let effort = "moshi.minimalComposer.effort"
+        static let effortsByAgent = "moshi.minimalComposer.effortsByAgent"
         static let permission = "moshi.minimalComposer.permission"
     }
 
@@ -90,8 +97,31 @@ enum MinimalComposerModelCatalog {
         didSet { defaults.set(selectedAgentID, forKey: Key.selectedAgentID) }
     }
 
+    private(set) var effortsByAgent: [String: MinimalEffortLevel] {
+        didSet { defaults.set(effortsByAgent.mapValues(\.rawValue), forKey: Key.effortsByAgent) }
+    }
+
+    func effort(for option: MinimalAgentOption) -> MinimalEffortLevel {
+        if let stored = effortsByAgent[option.id] { return option.validEffort(stored) }
+        if let preset = MinimalAgentOption.defaults.first(where: { $0.id == selectedAgentID }),
+           preset.brand == option.brand, preset.shortLabel == option.shortLabel {
+            return option.validEffort(effort)
+        }
+        guard let parts = try? JSONDecoder().decode([String].self, from: Data(selectedAgentID.utf8)),
+              let model = parts.last, let provider = parts.first,
+              MinimalComposerModelCatalog.brandKey(for: provider) == option.brand,
+              let level = option.variants.first(where: { $0.value == model })?.key else { return .auto }
+        return option.validEffort(MinimalEffortLevel(apiValue: level))
+    }
+
+    func setEffort(_ level: MinimalEffortLevel, for option: MinimalAgentOption) {
+        selectedAgentID = option.id
+        effort = option.validEffort(level)
+    }
+
     var effort: MinimalEffortLevel {
-        didSet { defaults.set(effort.rawValue, forKey: Key.effort) }
+        get { effortsByAgent[selectedAgentID] ?? .auto }
+        set { effortsByAgent[selectedAgentID] = newValue }
     }
 
     var permission: String {
@@ -101,18 +131,38 @@ enum MinimalComposerModelCatalog {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         selectedAgentID = defaults.string(forKey: Key.selectedAgentID) ?? "claude-opus"
-        effort = MinimalEffortLevel(apiValue: defaults.string(forKey: Key.effort) ?? "auto")
+        let saved = defaults.dictionary(forKey: Key.effortsByAgent) as? [String: String] ?? [:]
+        effortsByAgent = saved.mapValues { MinimalEffortLevel(apiValue: $0) }
         permission = defaults.string(forKey: Key.permission) ?? "自动"
+        if let legacy = defaults.string(forKey: Key.effort) {
+            if effortsByAgent[selectedAgentID] == nil { effort = MinimalEffortLevel(apiValue: legacy) }
+            defaults.removeObject(forKey: Key.effort)
+        }
     }
 
     func resolvedOption(in catalog: [MinimalAgentOption]) -> MinimalAgentOption {
         let options = catalog.isEmpty ? MinimalAgentOption.defaults : catalog
         if let exact = options.first(where: { $0.id == selectedAgentID }) { return exact }
 
-        // Offline presets have no account-specific Mac ID. Match their family once models load.
-        if let preset = MinimalAgentOption.defaults.first(where: { $0.id == selectedAgentID }),
-           let match = options.first(where: { $0.brand == preset.brand && $0.shortLabel == preset.shortLabel }) {
-            return match
+        if let parts = try? JSONDecoder().decode([String].self, from: Data(selectedAgentID.utf8)),
+           let model = parts.last, parts.count >= 3 {
+            let provider = parts.count == 4 && parts[0] == "api" ? parts[1] : parts[0]
+            let candidates = options.filter { $0.brand == MinimalComposerModelCatalog.brandKey(for: provider) }
+            let account = candidates.filter { option in
+                guard let live = try? JSONDecoder().decode([String].self, from: Data(option.id.utf8)) else { return false }
+                return live.dropLast() == parts.dropLast()
+            }
+            for scope in [account, candidates] {
+                if let exact = scope.first(where: { $0.cliModel == model }) { return exact }
+                if let family = scope.first(where: { $0.variants.values.contains(model) }) { return family }
+            }
+            if let fallback = account.first ?? candidates.first { return fallback }
+        }
+        if let preset = MinimalAgentOption.defaults.first(where: { $0.id == selectedAgentID }) {
+            let candidates = options.filter { $0.brand == preset.brand }
+            if let match = candidates.first(where: { $0.shortLabel == preset.shortLabel }) ?? candidates.first {
+                return match
+            }
         }
         return options[0]
     }

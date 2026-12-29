@@ -1,3 +1,4 @@
+import { findModelOption, fixedEffortForModel } from "../../../../shared/agent-launch-selection";
 import type { Language } from "../../../../shared/contracts";
 import {
   type BotRecord,
@@ -155,8 +156,9 @@ export function readBytes(file: Blob, language?: Language): Promise<Uint8Array> 
 }
 
 export function brainModel(options: readonly BrainModelOption[], provider: string, model?: string): BrainModelOption | undefined {
+  if (model) return findModelOption(options, provider, model)?.option;
   const models = options.filter((option) => option.provider === provider);
-  return model ? models.find((option) => option.id === model) : models.find((option) => option.isDefault) ?? models[0];
+  return models.find((option) => option.isDefault) ?? models[0];
 }
 
 export function brainProviderLabel(provider: string, options: readonly BrainModelOption[] = [], en = false): string {
@@ -167,6 +169,7 @@ export function brainProviderLabel(provider: string, options: readonly BrainMode
 /** Thinking depths a Bot can be set to for its chosen model; every depth when the model is not listed. */
 export function botEfforts(options: readonly BrainModelOption[], agent: string, model: string): ReasoningEffort[] {
   const found = brainModel(options, agent, model);
+  if (!found && agent === "antigravity" && fixedEffortForModel(agent, model)) return ["auto"];
   return ["auto", ...(found?.supportedEfforts ?? reasoningEfforts.filter((effort) => effort !== "auto"))].filter((effort, index, all) => all.indexOf(effort) === index) as ReasoningEffort[];
 }
 

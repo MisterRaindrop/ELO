@@ -1025,6 +1025,26 @@ describe("persistent follow-ups and pre-busy routing", () => {
     await t.supervisor.stop();
   });
 
+  it("records the session selection reported by a catalog ACP backend", async () => {
+    const run = vi.fn(async (input: AgentRunInput) => {
+      input.onSelection?.("gemini-4-neon", "xhigh");
+      return { sessionId: "acp-session", text: "done" };
+    });
+    const t = setup({ runtime: true, nativeAgents: { antigravity: { run } },
+      hostDefaults: async () => ({ antigravity: { model: "gemini-4-neon-xhigh", effort: "high" } }) });
+    try {
+      const [execution] = t.supervisor.createExecutions({ mode: "chat", conversationId: t.conversationId,
+        clientMessageId: "catalog-acp", goal: "inspect", targets: [{ ...nativeTarget(), provider: "antigravity" }] });
+      await t.cycle();
+      await t.cycle();
+      expect(t.runtime!.turnRuns.listByExecution(execution.id)[0]).toMatchObject({
+        effectiveProvider: "antigravity", effectiveModel: "gemini-4-neon", effectiveEffort: "xhigh",
+      });
+    } finally {
+      await t.supervisor.stop();
+    }
+  });
+
   it("uses each native Agent's saved model, then its host default, without leaking the Bot's model", async () => {
     const calls: Array<{ provider: string; model?: string; effort?: string }> = [];
     const agents = Object.fromEntries(["codex", "claude", "antigravity"].map((provider) => [provider, { run: async (input: AgentRunInput) => {

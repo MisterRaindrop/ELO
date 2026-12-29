@@ -3,9 +3,10 @@
 // other catalog Agents (shared/agent-catalog) are launched by `terminalAgentLaunch` below.
 import { withPrivateLaunchEnvironment } from "../../shared/agent-launch-environment";
 import { terminalAgent, type TerminalAgentId } from "../../shared/agent-catalog";
+import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { isAgentModelId, parseCommandOverride, parseExtraArgs } from "../../shared/agent-launch-defaults";
 import { startupUpdateSuppressionArgs, startupUpdateSuppressionEnv } from "../../shared/agent-startup-update-prompt";
-import type { NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
+import { NEW_SESSION_EFFORTS, type NewSessionEffort, type NewSessionPermission } from "../../shared/contracts";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -192,8 +193,6 @@ export function isSandboxedLaunchRecipe(launch: NotedLaunch | null): boolean {
     SANDBOX_RECOVERY_COMMAND.every((word, index) => launch.command?.[index] === word);
 }
 
-const MODEL = /^[A-Za-z0-9._:/-]{1,160}$/u;
-const EFFORTS: readonly NewSessionEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const PERMISSIONS: readonly NewSessionPermission[] = ["default", "read-only", "auto", "full"];
 /** Long enough for a pasted spec; the line is pasted into the shell, never sent as one ssh argument. */
 export const MAX_LAUNCH_PROMPT = 32_000;
@@ -229,22 +228,30 @@ export function agentLaunchCommand(agent: LaunchAgent, options: AgentLaunchOptio
   return words.map(shellWord).join(" ");
 }
 
+function launchSelection(agent: TerminalAgentId, options: AgentLaunchOptions, configuredArgs?: readonly string[]) {
+  if (options.model && !isAgentModelId(options.model)) throw new Error("无效的模型名称");
+  if (options.effort && !NEW_SESSION_EFFORTS.includes(options.effort)) throw new Error("无效的思考深度");
+  const result = resolveLaunchSelection(agent, {
+    model: options.model, effort: options.effort, configuredArgs,
+    mode: agent === "antigravity" ? "normalize" : "strict",
+  });
+  if (!result.ok) throw new Error(result.error);
+  return result;
+}
+
 /**
  * The flags of `agentLaunchCommand` (model, effort, permission) as separate words, without the
  * Agent's name or the prompt. A structured chat starts the same CLI with them, so they are
  * decided in this one place. Throws on a value the CLI would not take.
  */
-export function agentLaunchFlags(agent: LaunchAgent, options: Omit<AgentLaunchOptions, "prompt"> = {}): string[] {
+export function agentLaunchFlags(agent: LaunchAgent, options: Omit<AgentLaunchOptions, "prompt"> = {}, configuredArgs?: readonly string[]): string[] {
   if (agent !== "claude" && agent !== "codex") throw new Error("只能启动 Claude Code 或 Codex");
   const words: string[] = [];
-  if (options.model) {
-    if (!MODEL.test(options.model)) throw new Error("无效的模型名称");
-    words.push("--model", options.model);
-  }
-  if (options.effort) {
-    if (!EFFORTS.includes(options.effort)) throw new Error("无效的思考深度");
-    if (agent === "claude") words.push("--effort", options.effort);
-    else words.push("-c", `model_reasoning_effort=${options.effort}`);
+  const { model, effort } = launchSelection(agent, options, configuredArgs);
+  if (model) words.push("--model", model);
+  if (effort) {
+    if (agent === "claude") words.push("--effort", effort);
+    else words.push("-c", `model_reasoning_effort=${effort}`);
   }
   if (options.permission !== undefined && !PERMISSIONS.includes(options.permission)) throw new Error("无效的权限模式");
   if (options.permission && options.permission !== "default") words.push(...PERMISSION_FLAGS[agent][options.permission]);
@@ -373,7 +380,7 @@ export function terminalAgentLaunch(agent: TerminalAgentId, options: TerminalAge
   if (agent === "claude" || agent === "codex") {
     const launchId = options.launchId !== undefined && /^[0-9a-f]{16}$/u.test(options.launchId) ? options.launchId : undefined;
     if (options.launchId !== undefined && !launchId) throw new Error("无效的启动标识");
-    const args = [...agentLaunchFlags(agent, options), ...suppressionArgs, ...extra];
+    const args = [...agentLaunchFlags(agent, options, configuredArgs), ...suppressionArgs, ...extra];
     const recipe: AgentLaunchRecipe = {
       agent,
       args,
@@ -390,15 +397,14 @@ export function terminalAgentLaunch(agent: TerminalAgentId, options: TerminalAge
   }
 
   const flags: string[] = [];
-  if (options.model) {
+  const { model, effort } = launchSelection(agent, options, configuredArgs);
+  if (model) {
     if (!spec.modelFlag) throw new Error(`${spec.label} 不能在启动时选模型`);
-    if (!isAgentModelId(options.model)) throw new Error("无效的模型名称");
-    flags.push(spec.modelFlag, options.model);
+    flags.push(spec.modelFlag, model);
   }
-  if (options.effort) {
-    if (!EFFORTS.includes(options.effort)) throw new Error("无效的思考深度");
-    if (!spec.effortFlag || !spec.efforts?.includes(options.effort)) throw new Error(`${spec.label} 不能在启动时设这个思考深度`);
-    flags.push(spec.effortFlag, options.effort);
+  if (effort) {
+    if (!spec.effortFlag || !spec.efforts?.includes(effort)) throw new Error(`${spec.label} 不能在启动时设这个思考深度`);
+    flags.push(spec.effortFlag, effort);
   }
   if (options.permission !== undefined && !PERMISSIONS.includes(options.permission)) throw new Error("无效的权限模式");
   let levelEnv: Array<[string, string]> = [];

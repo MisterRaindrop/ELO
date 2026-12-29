@@ -1,3 +1,4 @@
+import { resolveDailyChatModel } from "../../../shared/daily-chat";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { terminalAgentLabel } from "../../../shared/agent-catalog";
@@ -112,12 +113,6 @@ function Header({ sidebarToggle, children, action }: { sidebarToggle?: ReactNode
   );
 }
 
-function selectableDefault(models: readonly DailyChatModelOption[]): DailyChatModelOption | undefined {
-  return models.find((model) => model.status === "ready" && model.isDefault)
-    ?? models.find((model) => model.status === "ready")
-    ?? models.find(isSelectableDailyChatModel);
-}
-
 function effortFor(model: DailyChatModelOption | undefined, preferred: ReasoningEffort): ReasoningEffort {
   return model?.capabilities.supportsEffort && model.capabilities.supportedEfforts.includes(preferred) ? preferred : "auto";
 }
@@ -128,25 +123,7 @@ function bindingWithEffort(model: DailyChatModelOption, effort: ReasoningEffort)
     : model.binding;
 }
 
-function conversationModel(
-  binding: DailyChatTargetBinding, effort: ReasoningEffort, models: readonly DailyChatModelOption[] = [],
-): DailyChatModelOption {
-  const match = models.find(({ binding: candidate }) => {
-    if (candidate.provider !== binding.provider || (candidate.model ?? "") !== (binding.model ?? "")) return false;
-    return binding.kind === "cli"
-      ? candidate.kind === "cli" && candidate.accountId === binding.accountId
-      : candidate.kind === "api" && candidate.endpointFingerprint === binding.endpointFingerprint && candidate.endpointHost === binding.endpointHost;
-  });
-  if (match) {
-    if (effort === "auto" || match.capabilities.supportedEfforts.includes(effort)) return match;
-    return {
-      ...match,
-      capabilities: {
-        ...match.capabilities, supportsEffort: true, supportedEfforts: [...match.capabilities.supportedEfforts, effort],
-      },
-    };
-  }
-
+function unavailableModel(binding: DailyChatTargetBinding, effort: ReasoningEffort): DailyChatModelOption {
   const driver = binding.kind === "cli" ? binding.provider : "api";
   const native = isNativeDailyChatDriver(driver);
   const provider = terminalAgentLabel(binding.provider) ?? binding.provider;
@@ -246,8 +223,8 @@ function Draft({
     if (visible && takeFocus && !draft.sending) textarea.current?.focus();
   }, [visible, takeFocus, draft.sending]);
 
-  const model = models?.find((option) => option.id === draft.modelId) ?? selectableDefault(models ?? []);
-  const effort = effortFor(model, draft.modelId === model?.id ? draft.effort : "auto");
+  const { model, matched, embeddedEffort } = resolveDailyChatModel(models ?? [], draft.modelId);
+  const effort = effortFor(model, embeddedEffort ?? (matched ? draft.effort : "auto"));
   const native = model && isNativeDailyChatDriver(model.driver);
   const accountLabels = useMemo(() => dailyChatAccountLabels(models, language), [models, language]);
   const account = model && accountLabels.get(model.id);
@@ -446,8 +423,11 @@ function Conversation({
   }, [feed, visible]);
 
   const binding = selectedBinding ?? summary.binding;
-  const effort = binding.kind === "cli" ? binding.effort ?? "auto" : "auto";
-  const model = conversationModel(binding, effort, models);
+  const savedEffort = binding.kind === "cli" ? binding.effort ?? "auto" : "auto";
+  const selection = resolveDailyChatModel(models ?? [], binding);
+  const model = selection.model ?? unavailableModel(binding, savedEffort);
+  const preferred = selection.model && !selection.matched ? "auto" : savedEffort;
+  const effort = effortFor(model, selection.embeddedEffort ?? preferred);
   const native = isNativeDailyChatDriver(model.driver);
   const controlsDisabled = sending || working || summary.status === "working" || !visible;
   useLayoutEffect(() => {

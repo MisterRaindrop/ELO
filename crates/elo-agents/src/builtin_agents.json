@@ -488,6 +488,15 @@
       "max"
     ],
     "permissions": {
+      "read-only": [
+        "--mode",
+        "plan",
+        "--sandbox"
+      ],
+      "auto": [
+        "--mode",
+        "auto"
+      ],
       "full": [
         "--dangerously-skip-permissions"
       ]

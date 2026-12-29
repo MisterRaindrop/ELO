@@ -1,7 +1,8 @@
+import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { isStructuredChatAgentId, isTerminalAgentId, structuredChatPermissions, terminalAgent, type StructuredChatAgentId, type TerminalAgentId } from "../../shared/agent-catalog";
 import { resolveAgentPermission } from "../../shared/agent-launch-defaults";
 import { sessionAgent } from "../../shared/activity-session";
-import type { AppSnapshot, HostRecord, RemoteGitStatus, StartSessionResult } from "../../shared/contracts";
+import { NEW_SESSION_EFFORTS, type AppSnapshot, type HostRecord, type RemoteGitStatus, type StartSessionResult } from "../../shared/contracts";
 import {
   handoffChannels,
   type ForkSideChatInput,
@@ -206,9 +207,8 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
     const entries = sliceUpToEvent(rawEntries, upToEventId);
     const launchedOrigin = deps.getTerminalLaunchContext?.(session.id);
     const storedOrigin = terminalOrigins.get(session.id);
-    const origin: TerminalHandoffOrigin | undefined = storedOrigin || launchedOrigin
-      ? { ...launchedOrigin, ...storedOrigin }
-      : undefined;
+    // The session launcher also sees configured CLI arguments that can suppress a handoff choice.
+    const origin = launchedOrigin ?? storedOrigin;
     const hasTranscriptEntries = Boolean(transcript?.available && entries.length > 0);
     const directPrompt = !hasTranscriptEntries && origin?.initialPrompt?.trim()
       ? origin.initialPrompt.trim()
@@ -270,9 +270,9 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
     }
     const requestedModel = cleanOptionalText(input.model, "model", 160);
     const rawEffort = typeof input.effort === "string" ? input.effort.trim() : undefined;
-    const requestedEffort = rawEffort && rawEffort !== "auto" && ["low", "medium", "high", "xhigh", "max"].includes(rawEffort)
-      ? (rawEffort as "low" | "medium" | "high" | "xhigh" | "max")
-      : undefined;
+    const explicitEffort = rawEffort === "auto" || rawEffort === ""
+      ? "auto"
+      : NEW_SESSION_EFFORTS.find((level) => level === rawEffort);
     const rawPermission = typeof input.permission === "string" ? input.permission.trim() : undefined;
     const requestedPermission = rawPermission && ["default", "read-only", "auto", "full"].includes(rawPermission)
       ? (rawPermission as "default" | "read-only" | "auto" | "full")
@@ -298,8 +298,11 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
         : isStructuredChatAgentId(summary.agentType)
           ? summary.agentType
           : "codex";
-      const targetModel = requestedModel ?? (requestedAgent && requestedAgent !== summary.agentType ? undefined : context.model);
-      const targetEffort = rawEffort === "auto" ? undefined : (requestedEffort ?? context.effort);
+      const sameAgent = agent === summary.agentType;
+      const targetModel = requestedModel ?? (sameAgent ? context.model : undefined);
+      const targetEffort = explicitEffort ?? (sameAgent ? context.effort : undefined);
+      const selection = resolveLaunchSelection(agent, { model: targetModel, effort: targetEffort, mode: "normalize" });
+      if (!selection.ok) throw new Error(selection.error);
       const targetPermission = requestedPermission
         ?? context.permission
         ?? (source.kind === "terminal" && structuredChatPermissions(agent).includes("auto") ? "auto" : undefined);
@@ -322,10 +325,10 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
         ...(shouldSendPrompt ? { prompt: chatPrompt } : {}),
         deferDelivery: true,
         title: chatTitle,
-        ...(targetModel ? { model: targetModel } : {}),
-        ...(targetEffort ? { effort: targetEffort } : {}),
+        ...(targetModel !== undefined ? { model: selection.model ?? "" } : {}),
+        ...(targetEffort ? { effort: selection.effort ?? "auto" } : {}),
         ...(targetPermission ? { permission: targetPermission } : {}),
-        ...(context.accountId && (!requestedAgent || requestedAgent === summary.agentType) ? { accountId: context.accountId } : {}),
+        ...(context.accountId && sameAgent ? { accountId: context.accountId } : {}),
       });
       return {
         sourceKind: source.kind,
@@ -344,8 +347,14 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
       ?? (isTerminalAgentId(summary.agentType) ? summary.agentType : "codex");
     const spec = terminalAgent(agent);
     const sameAgent = agent === summary.agentType;
-    const model = requestedModel ?? (sameAgent ? context.model : undefined);
-    const effort = rawEffort === "auto" ? undefined : requestedEffort ?? (sameAgent ? context.effort : undefined);
+    const selection = resolveLaunchSelection(agent, {
+      model: requestedModel ?? (sameAgent ? context.model : undefined),
+      effort: explicitEffort ?? (sameAgent ? context.effort : undefined),
+      mode: "normalize",
+    });
+    if (!selection.ok) throw new Error(selection.error);
+    const model = spec.modelFlag ? selection.model : undefined;
+    const effort = selection.effort && spec.efforts?.includes(selection.effort) ? selection.effort : undefined;
     // ACP can enforce permissions in callbacks that the standalone CLI doesn't have.
     // Never pick up a more permissive saved default, or silently drop read-only mode.
     const permission = resolveAgentPermission(agent, undefined, requestedPermission ?? context.permission ?? "default");
@@ -359,11 +368,11 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
       agent,
       prompt,
       ...(source.kind === "chat" && sameAgent ? { continueChatId: source.id } : {}),
-      ...(model && spec.modelFlag ? { model } : {}),
-      ...(effort && spec.efforts?.includes(effort) ? { effort } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
       permission,
     });
-    if (started.startedSessionId) {
+    if (started.startedSessionId && started.launch === "sent") {
       rememberTerminalOrigin(started.startedSessionId, {
         agent,
         initialPrompt: prompt,
@@ -444,16 +453,23 @@ export function registerHandoffIpc(handle: Handle, deps: HandoffIpcDependencies)
         };
       }
     }
+    const sameAgent = agent === summary.agentType;
+    const selection = resolveLaunchSelection(agent, {
+      model: sameAgent ? context.model : undefined,
+      effort: sameAgent ? context.effort : undefined,
+      mode: "normalize",
+    });
+    if (!selection.ok) throw new Error(selection.error);
     const created = await deps.structuredChats.create({
       hostId: summary.hostId,
       directory: summary.directory,
       agent,
       prompt,
       title,
-      ...(context.model ? { model: context.model } : {}),
-      ...(context.effort ? { effort: context.effort } : {}),
+      ...(selection.model ? { model: selection.model } : {}),
+      ...(sameAgent && context.effort ? { effort: selection.effort ?? "auto" } : {}),
       ...(context.permission ? { permission: context.permission } : {}),
-      ...(context.accountId ? { accountId: context.accountId } : {}),
+      ...(sameAgent && context.accountId ? { accountId: context.accountId } : {}),
     });
     return {
       sourceKind: source.kind,

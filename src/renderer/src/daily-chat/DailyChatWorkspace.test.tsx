@@ -112,6 +112,23 @@ const systemBinding = { kind: "cli", provider: "codex", model: "gpt", accountId:
 const styles = readFileSync(new FileURL("./daily-chat.css", import.meta.url), "utf8");
 
 describe("DailyChatWorkspace", () => {
+  it.each(["gemini-4-neon-xhigh", "removed"])("keeps a saved AGY choice %s with the same provider", async (id) => {
+    const family: DailyChatModelOption = {
+      ...native, id: JSON.stringify(["antigravity", "system", "gemini-4-neon"]), label: "Neon",
+      driver: "antigravity", provider: "antigravity", model: "gemini-4-neon", variants: { xhigh: "gemini-4-neon-xhigh" },
+      binding: { kind: "cli", provider: "antigravity", accountId: "system", model: "gemini-4-neon" },
+      capabilities: { ...native.capabilities, supportedEfforts: ["high", "xhigh"] },
+    };
+    localStorage.setItem("moshi-hub.daily-chat.defaults.v1", JSON.stringify({ modelId: JSON.stringify(["antigravity", "system", id]), effort: "high" }));
+    const client = renderDraftPicker([native, family]);
+    await screen.findByRole("button", { name: /选择模型 · Neon/ });
+    fireEvent.change(screen.getByRole("textbox", { name: "输入消息" }), { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(client.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+      binding: { ...family.binding, effort: id === "removed" ? "auto" : "xhigh" },
+    })));
+  });
+
   it("creates lazily, keeps the initial message and attachment after failure or navigation, then retries the same delivery", async () => {
     mockPreviewUrls();
     const client = mockClient();
@@ -695,7 +712,7 @@ describe("DailyChatWorkspace", () => {
     expect(picker.closest(".chat-composer__bar")).toBeInTheDocument();
     expect(await screen.findByText("这是已有回复")).toBeInTheDocument();
     await act(async () => finishCatalog({ models: [native, system] }));
-    expect(picker).toHaveAccessibleName("选择模型 · GPT System · 系统默认 · 思考深度 高");
+    expect(picker).toHaveAccessibleName("选择模型 · GPT System · 系统默认 · 思考深度 自动");
     expect(screen.getByRole("region", { name: "聊天" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "查看" }));
     expect(onOpenTarget).toHaveBeenCalledWith(target);
@@ -888,6 +905,28 @@ describe("DailyChatWorkspace", () => {
     await waitFor(() => expect(client.send).toHaveBeenCalledWith({
       chatId: summary.id, clientMessageId: expect.any(String), text: "Continue", binding: api.binding,
     }));
+  });
+
+  it("opens a legacy conversation on the family and allows replacing its embedded tier", async () => {
+    const family: DailyChatModelOption = {
+      ...native, id: "neon", label: "Neon", model: "neon", provider: "antigravity", driver: "antigravity",
+      variants: { xhigh: "neon-xhigh" }, binding: { kind: "cli", provider: "antigravity", accountId: "system", model: "neon" },
+      capabilities: { ...native.capabilities, supportedEfforts: ["high", "xhigh"] },
+    };
+    const client = mockClient([native, family]);
+    function View() {
+      const dailyChats = useDailyChats(client);
+      return <DailyChatWorkspace dailyChats={dailyChats} language="zh-CN" onOpenSettings={() => {}}
+        summary={{ ...summary, driver: "antigravity", binding: { kind: "cli", provider: "antigravity", model: "neon-xhigh", accountId: "system" } }} />;
+    }
+    render(<View />);
+    await screen.findByText("这是已有回复");
+    const picker = await screen.findByRole("button", { name: /选择模型 · Neon.*极高/ });
+    fireEvent.click(picker);
+    const slider = screen.getByRole("slider", { name: "思考深度" });
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    expect(picker).toHaveAccessibleName(/Neon.*思考深度 高/);
+    expect(JSON.parse(localStorage.getItem("moshi-hub.daily-chat.defaults.v1")!)).toEqual({ modelId: "neon", effort: "high" });
   });
 
   it("sends the conversation's selected model and thinking effort and disables the picker while a turn runs", async () => {

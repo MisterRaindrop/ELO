@@ -1,3 +1,4 @@
+import { findModelOption, fixedEffortForModel } from "../../../shared/agent-launch-selection";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   isStructuredChatAgentId,
@@ -145,14 +146,21 @@ function modelsForAgent(
       add(opt.id, opt.label, opt.group);
     }
   }
-  for (const opt of discoveredModels) {
-    if (opt.provider === agent && opt.id) {
-      add(opt.id, opt.label);
+  const catalog = discoveredModels.filter((option) => option.provider === agent);
+  const familyId = (id: string) => findModelOption(catalog, agent, id)?.option.id ?? id;
+  const liveFamilies = new Set([...seen].map(familyId));
+  for (const opt of catalog) {
+    if (liveFamilies.has(opt.id)) {
+      for (const variant of Object.values(opt.variants ?? {})) seen.add(variant);
     }
+  }
+  for (const opt of catalog) {
+    if (!opt.id || liveFamilies.has(opt.id)) continue;
+    add(opt.id, opt.label);
   }
   const spec = terminalAgent(agent);
   for (const model of spec?.models ?? []) {
-    add(model.id, model.label);
+    if (!liveFamilies.has(familyId(model.id))) add(model.id, model.label);
   }
   return list;
 }
@@ -174,7 +182,14 @@ export function effortsForAgent(
   discoveredModels: readonly BrainModelOption[],
   activeModel?: string,
 ): EffortOption[] {
-  // 1. Live session options from the active agent are authoritative (never unioned with fallbacks).
+  const id = activeModel ?? (liveSnapshot?.agent === agent ? liveSnapshot.model : undefined);
+  const catalog = discoveredModels.filter((model) => model.provider === agent);
+  const matchedCatalog = findModelOption(catalog, agent, id ?? "")?.option
+    ?? (!id ? catalog.find((option) => option.isDefault) : undefined);
+  if (matchedCatalog?.supportedEfforts?.length === 0) return ["auto"];
+  if (!matchedCatalog && fixedEffortForModel(agent, id)) return ["auto"];
+
+  // Prefer live session options when the selected model allows a choice.
   if (liveSnapshot && liveSnapshot.agent === agent && liveSnapshot.liveOptions) {
     const { models: liveModels, efforts: liveEfforts } = liveSnapshot.liveOptions;
     if (liveModels?.length) {
@@ -190,11 +205,7 @@ export function effortsForAgent(
     }
   }
 
-  // 2. Discovered CLI/provider model catalog (exact activeModel match first; default only when unset).
-  const agentCatalog = discoveredModels.filter((m) => m.provider === agent);
-  const matchedCatalog = activeModel
-    ? agentCatalog.find((m) => m.id === activeModel)
-    : (agentCatalog.find((m) => m.isDefault) ?? agentCatalog.find((m) => !m.id));
+  // 2. Use only the selected family when the session has no matching tier metadata.
   if (matchedCatalog?.supportedEfforts !== undefined) {
     return normalizeEfforts(matchedCatalog.supportedEfforts);
   }
@@ -369,13 +380,11 @@ export function StructuredChatComposerControls({
     ? snapshot.agent
     : chat.agent;
   const effectiveAgent: StructuredChatAgentId = pendingTarget?.agent ?? activeAgent;
-  const currentModel = pendingTarget
-    ? pendingTarget.model
-    : (snapshot?.model ?? chat.model);
-  const currentEffort: EffortOption = pendingTarget?.effort
-    ?? snapshot?.effort
-    ?? chat.effort
-    ?? "auto";
+  const savedModel = pendingTarget ? pendingTarget.model : snapshot?.model ?? chat.model;
+  const match = findModelOption(discoveredModels, effectiveAgent, savedModel);
+  const currentModel = match?.option.id ?? savedModel;
+  const currentEffort: EffortOption = match?.embeddedEffort
+    ?? (pendingTarget ? pendingTarget.effort : snapshot?.effort ?? chat.effort) ?? "auto";
   const currentPermission = snapshot?.permission ?? chat.permission ?? "default";
   const unavailable = snapshot?.status === "unavailable";
 
@@ -397,7 +406,7 @@ export function StructuredChatComposerControls({
     [effectiveAgent, snapshot, discoveredModels, currentModel],
   );
 
-  const showEffortPicker = availableEfforts.length > 1 || currentEffort !== "auto";
+  const showEffortPicker = availableEfforts.length > 1;
   const activeAgentLabel = terminalAgent(effectiveAgent)?.label ?? effectiveAgent;
   const activeModelOption = modelsForAgent(effectiveAgent, snapshot, discoveredModels).find((m) => m.id === currentModel);
   const modelButtonText = activeModelOption?.label ?? currentModel ?? `${activeAgentLabel} · ${t.defaultModel}`;
@@ -412,7 +421,7 @@ export function StructuredChatComposerControls({
     store.setPendingTarget(undefined);
     if (!feed.setOptions) return;
     const nextEfforts = effortsForAgent(activeAgent, snapshot, discoveredModels, modelId);
-    const shouldResetEffort = currentEffort !== "auto" && !nextEfforts.includes(currentEffort);
+    const shouldResetEffort = effectiveAgent !== activeAgent || (currentEffort !== "auto" && !nextEfforts.includes(currentEffort));
     setBusy(true);
     try {
       await feed.setOptions({ model: modelId, ...(shouldResetEffort ? { effort: "auto" } : {}) });
@@ -435,12 +444,10 @@ export function StructuredChatComposerControls({
       setFeedback(verdict.reason);
       return;
     }
-    const nextEfforts = effortsForAgent(targetAgent, undefined, discoveredModels, modelId);
-    const carryEffort = currentEffort !== "auto" && nextEfforts.includes(currentEffort) ? currentEffort : undefined;
     const nextTarget: ChatTargetSelection = {
       agent: targetAgent,
       ...(modelId ? { model: modelId } : {}),
-      ...(carryEffort ? { effort: carryEffort } : {}),
+      effort: "auto",
     };
     if (verdict.requiresConfirmation) {
       setPendingConfirm({ target: { ...nextTarget, confirmedRelaxation: true }, warning: verdict.warning ?? "" });
@@ -460,7 +467,7 @@ export function StructuredChatComposerControls({
     if (!feed.setOptions) return;
     setBusy(true);
     try {
-      await feed.setOptions({ effort });
+      await feed.setOptions({ ...(match?.embeddedEffort ? { model: match.option.id } : {}), effort });
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : String(error));
     } finally {
@@ -760,8 +767,9 @@ export function TerminalChatComposerControls({
   const activeAgent: StructuredChatAgentId = isStructuredChatAgentId(snapshot?.agent)
     ? snapshot.agent
     : "codex";
-  const currentModel = snapshot?.model;
-  const currentEffort: EffortOption = snapshot?.effort ?? "auto";
+  const match = findModelOption(discoveredModels, activeAgent, snapshot?.model);
+  const currentModel = match?.option.id ?? snapshot?.model;
+  const currentEffort: EffortOption = match?.embeddedEffort ?? snapshot?.effort ?? "auto";
   const activeAgentModels = modelsForAgent(activeAgent, snapshot, discoveredModels);
   const installedSet = new Set(installedAgents);
   const switchableAgents = structuredChatAgentIds.filter((id) => {
@@ -770,7 +778,7 @@ export function TerminalChatComposerControls({
     return installedSet.size > 0 ? installedSet.has(id) : (id === "claude" || id === "codex" || id === "antigravity" || id === "gemini");
   });
   const availableEfforts = effortsForAgent(activeAgent, snapshot, discoveredModels, currentModel);
-  const showEffortPicker = availableEfforts.length > 1 || currentEffort !== "auto";
+  const showEffortPicker = availableEfforts.length > 1;
   const activeModelOption = activeAgentModels.find((m) => m.id === currentModel);
   const activeAgentLabel = terminalAgent(activeAgent)?.label ?? activeAgent;
   const modelButtonText = activeModelOption?.label ?? currentModel ?? `${activeAgentLabel} · ${t.defaultModel}`;
@@ -787,7 +795,10 @@ export function TerminalChatComposerControls({
     setFeedback("");
     setBusy(true);
     try {
-      await onSwitchOptions(options);
+      const target = options.targetAgentType ?? activeAgent;
+      const reset = target !== activeAgent || (currentEffort !== "auto"
+        && !effortsForAgent(target, snapshot, discoveredModels, options.model).includes(currentEffort));
+      await onSwitchOptions(reset && !options.effort ? { ...options, effort: "auto" } : options);
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : String(error));
     } finally {

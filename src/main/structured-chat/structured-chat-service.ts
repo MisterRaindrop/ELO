@@ -12,6 +12,7 @@ import { access, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path, { dirname } from "node:path";
 import { resolveStructuredChatPermission, type AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
+import { fixedEffortForModel } from "../../shared/agent-launch-selection";
 import type { ChatTurnActivity } from "../../shared/chat-turn-activity";
 import type { HostRecord, NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
 import { buildConfiguredProxyEnv } from "../../shared/network/network-proxy";
@@ -812,8 +813,9 @@ export class StructuredChatService {
       this.options.store.list().catch(() => [] as StructuredChatRecord[]),
     ]);
     const saved = defaults?.agents[rest.agent];
-    const model = input.model ?? saved?.model;
-    const effort = input.effort ?? saved?.effort;
+    const model = rest.model === undefined ? saved?.model : input.model;
+    const effort = fixedEffortForModel(rest.agent, model) ? undefined
+      : rest.effort === undefined ? saved?.effort : input.effort;
     const effectivePermission = resolveStructuredChatPermission(rest.agent, defaults, input.permission);
     const takenTitles = new Set(existingChats.filter((entry) => entry.hostId === host.id).map((entry) => entry.title));
     const explicitTitle = typeof title === "string" && title.trim() ? title.trim().split("\n")[0].slice(0, 200) : undefined;
@@ -1310,58 +1312,55 @@ export class StructuredChatService {
     chat: Chat,
     options: { model?: string; effort?: NewSessionEffort | "auto" },
   ): Promise<SetStructuredChatOptionsResult> {
-    if (options.model !== undefined) {
-      if (options.model === "") {
-        const { model: _old, ...rest } = chat.record;
-        chat.record = rest;
-        chat.model = undefined;
-      } else {
-        chat.record = { ...chat.record, model: options.model };
-        chat.model = options.model;
-      }
-      chat.recordChanged = true;
-    }
-    if (options.effort !== undefined) {
-      if (options.effort === "auto") {
-        const { effort: _old, ...rest } = chat.record;
-        chat.record = rest;
-        chat.effort = "auto";
-        chat.clearEffortOnPatch = true;
-      } else {
-        chat.record = { ...chat.record, effort: options.effort };
-        chat.effort = options.effort;
-        chat.clearEffortOnPatch = false;
-      }
-      chat.recordChanged = true;
-    }
-    await this.options.store.update(chat.record.id, ({ model: _m, effort: _e, ...record }) => ({
+    const connection = chat.connection;
+    const generation = chat.generation;
+    const applied = connection && !connection.ended && connection.setOptions
+      ? await connection.setOptions(options)
+      : undefined;
+    if (chat.removed || generation !== chat.generation) throw new Error("对话状态已变更，已取消旧连接设置");
+    const resultState = applied?.optionState ?? {
+      ...(options.model !== undefined ? { model: "next_turn" as const } : {}),
+      ...(options.effort !== undefined ? { effort: "next_turn" as const } : {}),
+    };
+
+    const model = options.model ?? chat.record.model;
+    const switched = options.model !== undefined && model !== chat.record.model;
+    const supported = chat.liveOptions?.models?.find((entry) => entry.id === model)?.supportedEfforts
+      ?? (applied?.optionState?.model === "applied" ? chat.liveOptions?.efforts : undefined);
+    // A queued change is valid intent. A failed second RPC leaves only the model confirmed.
+    const requested = applied?.effortError ? undefined : options.effort;
+    let effort = requested ?? chat.record.effort;
+    const unsupported = switched && effort && effort !== "auto" && (
+      fixedEffortForModel(chat.record.agent, model) ||
+      (supported !== undefined && !supported.includes(effort)) ||
+      (applied?.effort === "auto" && !resultState.effort)
+    );
+    if (unsupported || (requested && applied?.optionState && !resultState.effort)) effort = "auto";
+    const nextEffort = effort === "auto" ? undefined : effort;
+    const withSelection = ({ model: _m, effort: _e, ...record }: StructuredChatRecord): StructuredChatRecord => ({
       ...record,
-      ...(chat.record.model ? { model: chat.record.model } : {}),
-      ...(chat.record.effort ? { effort: chat.record.effort } : {}),
-    })).catch(() => undefined);
+      ...(model ? { model } : {}),
+      ...(nextEffort ? { effort: nextEffort } : {}),
+    });
+    // A deferred connect can finish during the store write. Publish confirmed intent synchronously.
+    chat.record = withSelection(chat.record);
+    chat.recordChanged = true;
+    if (options.model !== undefined) chat.model = options.model ? applied?.model ?? options.model : undefined;
+    if (requested !== undefined || effort === "auto" || (switched && applied?.effort)) {
+      chat.effort = applied?.effort ?? effort;
+      chat.clearEffortOnPatch = chat.effort === "auto";
+    }
+    await this.options.store.update(chat.record.id, withSelection);
     if (this.ledgerOpen()) {
       this.ledger.upsertState(chat.record.id, {
-        ...(options.model !== undefined ? { model: options.model || undefined } : {}),
-        ...(options.effort !== undefined ? { effort: options.effort } : {}),
+        ...(options.model !== undefined ? { model: model || undefined } : {}),
+        ...(options.effort !== undefined || effort === "auto" ? { effort: nextEffort } : {}),
       });
-    }
-    let resultState: ChatOptionState | undefined;
-    if (chat.connection && !chat.connection.ended && chat.connection.setOptions) {
-      const applied = await chat.connection.setOptions({
-        ...(options.model !== undefined && options.model !== "" ? { model: options.model } : {}),
-        ...(options.effort !== undefined ? { effort: options.effort } : {}),
-      });
-      if (applied.model) chat.model = applied.model;
-      if (applied.effort) chat.effort = applied.effort;
-      resultState = applied.optionState;
-    } else {
-      resultState = {
-        ...(options.model !== undefined ? { model: "next_turn" } : {}),
-        ...(options.effort !== undefined ? { effort: "next_turn" } : {}),
-      };
     }
     chat.optionState = { ...chat.optionState, ...resultState };
+    if ((switched || requested) && !resultState.effort) delete chat.optionState.effort;
     this.schedule(chat, true);
+    if (applied?.effortError) throw applied.effortError;
     return {
       ...(chat.model ? { model: chat.model } : {}),
       ...(chat.effort ? { effort: chat.effort } : {}),
@@ -1859,19 +1858,14 @@ export class StructuredChatService {
         queue.pause(QUEUE_CLOSED);
       }
     }
-    const restoredModel = isValidChatModel(record.model)
-      ? record.model
-      : isValidChatModel(ledgerState?.model)
-        ? ledgerState.model
-        : undefined;
     const chat: Chat = {
       record,
       timeline: new ChatTimeline(),
       prompts: new PromptQueue(),
       generation: 0,
       activity: "idle",
-      ...(restoredModel ? { model: restoredModel } : {}),
-      ...(record.effort ?? ledgerState?.effort ? { effort: record.effort ?? ledgerState?.effort } : {}),
+      ...(isValidChatModel(record.model) ? { model: record.model } : {}),
+      ...(record.effort ? { effort: record.effort } : {}),
       ...(ledgerState?.lastContextUsage ? { contextUsage: ledgerState.lastContextUsage } : {}),
       ...(ledgerState?.stopReason ? { stopReason: ledgerState.stopReason } : {}),
       ...(unfinished && (unfinished.status === "sent_unknown" || unfinished.status === "not_sent") ? {
@@ -2399,13 +2393,10 @@ export class StructuredChatService {
       const explicitEnv = local ? savedEnv : { ...startupUpdateSuppressionEnv(chat.record.agent, savedEnv), ...savedEnv };
       // Reconnecting an existing chat never escalates its stored permission when global defaults change.
       const effectivePermission = chat.record.permission ?? "default";
-      const effectiveEffort = chat.effort && chat.effort !== "auto" ? chat.effort : chat.record.effort;
       const launch: ConnectionLaunch = {
         host,
         local,
         cwd: chat.record.cwd,
-        ...(chat.record.model ? { model: chat.record.model } : {}),
-        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
         ...(effectivePermission !== "default"
           ? { permission: effectivePermission }
           : chat.record.permission ? { permission: chat.record.permission } : {}),
@@ -2442,8 +2433,9 @@ export class StructuredChatService {
       if (chat.removed || chat.ending || chat.generation !== startGeneration) {
         throw new Error("对话状态已变更，已取消旧连接启动");
       }
-      // Re-sync permission & resume right before spawning so concurrent setPermission/clearContext/rewind
-      // calls during async executable/env resolution can never launch with stale flags.
+      // Read intent after executable/env resolution. Backend observations are display-only.
+      if (chat.record.model) launch.model = chat.record.model;
+      if (chat.record.effort) launch.effort = chat.record.effort;
       const latestPermission = chat.record.permission ?? "default";
       if (latestPermission === "default") delete launch.permission;
       else launch.permission = latestPermission;

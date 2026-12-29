@@ -6,10 +6,11 @@ import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { isTerminalAgentId, terminalAgent, type TerminalAgentId } from "../../shared/agent-catalog";
 import { withPrivateLaunchEnvironment } from "../../shared/agent-launch-environment";
+import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { resolveAgentPermission, type AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
 import type { ProviderAccountLaunchEnv } from "../../shared/provider-accounts";
 import { hostConnectionKey, isLocalHost, listedSessionTarget } from "../../shared/session-keeper";
-import { isCustomSessionAgent } from "../../shared/contracts";
+import { NEW_SESSION_EFFORTS, isCustomSessionAgent } from "../../shared/contracts";
 import type {
   CustomSessionAgent,
   HostRecord,
@@ -82,7 +83,6 @@ export interface NewSessionOutcome {
   worktree?: PreparedWorktree;
 }
 
-const EFFORTS: readonly NewSessionEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const PERMISSIONS: readonly NewSessionPermission[] = ["default", "read-only", "auto", "full"];
 /** tmux's and the daemon's rule for a session name. */
 const SESSION_NAME = /^[\p{L}\p{N}\p{M}_-]{1,64}$/u;
@@ -140,8 +140,9 @@ export function parseStartSessionInput(value: unknown): StartSessionInput {
   } : {};
   const name = text("name")?.trim();
   if (name !== undefined && !SESSION_NAME.test(name)) throw new Error("会话名只能包含文字、数字、_ 和 -，最多 64 个字");
-  const effort = text("effort") as NewSessionEffort | undefined;
-  if (effort !== undefined && !EFFORTS.includes(effort)) throw new Error("无效的思考深度");
+  const requestedEffort = text("effort");
+  const effort = requestedEffort === "auto" ? undefined : requestedEffort as NewSessionEffort | undefined;
+  if (effort !== undefined && !NEW_SESSION_EFFORTS.includes(effort)) throw new Error("无效的思考深度");
   const permission = text("permission") as NewSessionPermission | undefined;
   if (permission !== undefined && !PERMISSIONS.includes(permission)) throw new Error("无效的权限模式");
   const prompt = text("prompt");
@@ -311,13 +312,15 @@ export async function startNewSession(
   };
   if (input.agent !== "shell" && !builtin && !custom) throw new Error("无效的 Agent / Invalid agent");
   const shellCommand = input.agent === "shell" && input.prompt ? wrapShellLaunch(shellFirstCommand(input.prompt)) : "";
+  const selection = builtin ? resolveLaunchSelection(builtin, { model: input.model, effort: input.effort }) : undefined;
+  if (selection && !selection.ok) throw new Error(selection.error);
   const launch: TerminalAgentLaunch = input.agent === "shell"
     ? continuationRecipe
       ? { command: `env MOSHI_LAUNCH_ID=${continuationRecipe.launchId} ${shellCommand}`, recipe: continuationRecipe }
       : { command: shellCommand }
     : custom ?? terminalAgentLaunch(builtin!, {
-      ...(input.model ? { model: input.model } : {}),
-      ...(input.effort ? { effort: input.effort } : {}),
+      model: selection?.model,
+      effort: selection?.effort,
       ...(effectivePermission !== undefined ? { permission: effectivePermission } : {}),
       ...(input.prompt ? { prompt: input.prompt } : {}),
       ...(saved?.commandOverride ? { commandOverride: saved.commandOverride } : {}),

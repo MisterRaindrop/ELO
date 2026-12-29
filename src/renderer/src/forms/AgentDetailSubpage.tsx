@@ -10,7 +10,7 @@ import type { BrainModelOption } from "../../../shared/bot-contracts";
 import type { Language, NewSessionEffort, NewSessionPermission } from "../../../shared/contracts";
 import { setAgentSurface, useChatSettings, type ChatAgent, type ChatSurface } from "../chat/chat-settings";
 import { AgentGlyph } from "../shell/icons";
-import { launchModelEfforts, launchModelOptions } from "./agent-launch-models";
+import { findLaunchModel, launchModelEfforts, launchModelOptions } from "./agent-launch-models";
 
 export type AgentTextField = "model" | "commandOverride" | "extraArgs" | "env";
 
@@ -182,6 +182,8 @@ export function AgentDetailSubpage({
   const hasGlobalPermission = Boolean(effectiveGlobalPermission && effectiveGlobalPermission !== "default");
   const isDefault = defaults.defaultAgent === agent.id;
   const modelOptions = launchModelOptions(agent, models);
+  const match = findLaunchModel(agent, entry?.model, modelOptions);
+  const savedEffort = match?.embeddedEffort ?? entry?.effort;
   const efforts = launchModelEfforts(agent, entry?.model, modelOptions);
   const levels = agentPermissions(agent.id);
   const chatAgentId: ChatAgent | undefined = isChatAgentId(agent.id) ? agent.id : undefined;
@@ -194,7 +196,7 @@ export function AgentDetailSubpage({
 
   const selectModel = (model: string | undefined): void => {
     const allowed = launchModelEfforts(agent, model, modelOptions);
-    onUpdateAgent({ model, ...(entry?.effort && !allowed.includes(entry.effort) ? { effort: undefined } : {}) });
+    onUpdateAgent({ model, ...(savedEffort ? { effort: allowed.includes(savedEffort) ? savedEffort : undefined } : {}) });
   };
 
   const setOpenMode = (choice: "follow" | ChatSurface): void => {
@@ -322,7 +324,7 @@ export function AgentDetailSubpage({
                 <span>{t.model}</span>
                 <select
                   aria-label={`${agent.label} · ${t.model}`}
-                  value={customModelOpen ? "custom:entry" : entry?.model ?? ""}
+                  value={customModelOpen ? "custom:entry" : match?.option.id ?? entry?.model ?? ""}
                   onChange={(event) => {
                     const next = event.target.value;
                     onToggleCustomModel(next === "custom:entry");
@@ -330,7 +332,7 @@ export function AgentDetailSubpage({
                   }}
                 >
                   <option value="">{t.modelPlaceholder}</option>
-                  {entry?.model && !modelOptions.some((option) => option.id === entry.model) ? (
+                  {entry?.model && !match ? (
                     <option value={entry.model}>{entry.model} ({t.savedModel})</option>
                   ) : null}
                   {modelOptions.filter((option) => option.id).map((option) => (
@@ -348,17 +350,23 @@ export function AgentDetailSubpage({
             <p className="agent-launch-settings__note">{t.model}：{t.noModel}</p>
           )}
 
-          {efforts.length || levels.length > 1 ? (
+          {efforts.length || savedEffort || levels.length > 1 ? (
             <div className="agent-launch-settings__choices">
-              {efforts.length ? (
+              {efforts.length || savedEffort ? (
                 <label className="agent-launch-settings__field">
                   <span>{t.effort}</span>
                   <select
                     aria-label={`${agent.label} · ${t.effort}`}
-                    value={entry?.effort && efforts.includes(entry.effort) ? entry.effort : ""}
-                    onChange={(event) => onUpdateAgent({ effort: (event.target.value || undefined) as NewSessionEffort | undefined })}
+                    value={savedEffort ?? ""}
+                    onChange={(event) => onUpdateAgent({
+                      ...(match?.embeddedEffort ? { model: match.option.id } : {}),
+                      effort: (event.target.value || undefined) as NewSessionEffort | undefined,
+                    })}
                   >
                     <option value="">{t.effortDefault}</option>
+                    {savedEffort && !efforts.includes(savedEffort) ? (
+                      <option disabled value={savedEffort}>{savedEffort} ({t.savedModel} · {language === "en" ? "unsupported" : "不支持"})</option>
+                    ) : null}
                     {efforts.map((effort) => (
                       <option key={effort} value={effort}>{t.efforts[effort]}</option>
                     ))}

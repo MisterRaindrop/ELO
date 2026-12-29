@@ -415,7 +415,9 @@ struct DailyChatConversationView: View {
     private var running: Bool { status == "working" }
     private var modelFallback: String? { page?.snapshot.model ?? summary?.binding["model"].string }
     private var selectedModel: DailyChatModelOption? {
-        if let selectedModelID, let model = models.first(where: { $0.id == selectedModelID }) { return model }
+        if let selectedModelID {
+            return DailyChatModelOption.resolve(savedID: selectedModelID, in: models)
+        }
         if let binding = summary?.binding { return models.first { $0.matches(binding) } }
         return models.first { $0.isDefault == true && $0.isSelectable } ?? models.first(where: \.isSelectable)
     }
@@ -548,7 +550,9 @@ struct DailyChatConversationView: View {
                 consumedReplySeq = -1
             }
             .onChange(of: summary?.binding, initial: true) { _, binding in
-                if selectedModelID == nil { effort = binding?["effort"].string ?? "auto" }
+                if selectedModelID == nil {
+                    effort = selectedModel?.variantEffort(for: binding?["model"].string) ?? binding?["effort"].string ?? "auto"
+                }
             }
             .onChange(of: picked) { _, items in
                 guard !items.isEmpty else { return }
@@ -712,7 +716,10 @@ struct DailyChatConversationView: View {
             }
         )
         let effortSelectionBinding = Binding<MinimalEffortLevel>(
-            get: { MinimalEffortLevel(apiValue: effort) },
+            get: {
+                guard let active = catalog.first(where: { $0.id == activeOptionID }) else { return .auto }
+                return active.validEffort(MinimalEffortLevel(apiValue: effort))
+            },
             set: { effort = $0.rawValue }
         )
 
@@ -906,7 +913,7 @@ struct DailyChatConversationView: View {
             List {
                 if let error { ErrorText(text: error) }
                 if loadingModels { ProgressView() }
-                if let model = selectedModel, model.capabilities.supportsEffort {
+                if let model = selectedModel, model.capabilities.supportsEffort, !model.capabilities.supportedEfforts.isEmpty {
                     Picker("推理强度", selection: $effort) {
                         ForEach(["auto"] + model.capabilities.supportedEfforts.filter { $0 != "auto" }, id: \.self) {
                             Text(Self.effortName($0)).tag($0)
@@ -1148,7 +1155,8 @@ struct DailyChatConversationView: View {
             }
             scrollHUD.following = true
             selectedModelID = nil; permissionOverride = nil
-            effort = returnedChat.binding["effort"].string ?? "auto"
+            effort = models.first { $0.matches(returnedChat.binding) }?.variantEffort(for: returnedChat.binding["model"].string)
+                ?? returnedChat.binding["effort"].string ?? "auto"
             await refresh()
         } catch {
             guard retryMessage == submission,

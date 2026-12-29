@@ -647,7 +647,8 @@ struct SessionChatView: View {
                     id: match.id, brand: match.brand, provider: match.provider,
                     model: modelName.isEmpty ? match.model : modelName,
                     shortLabel: label, isClaude: match.isClaude,
-                    agentCLI: match.agentCLI, dailyChatModelID: nil
+                    agentCLI: match.agentCLI, dailyChatModelID: nil,
+                    launchModelID: match.launchModelID, supportedEfforts: match.supportedEfforts
                 )
                 reordered.insert(custom, at: 0)
                 return reordered
@@ -670,8 +671,15 @@ struct SessionChatView: View {
             }
         )
         let effortSelection = Binding<MinimalEffortLevel>(
-            get: { prefs.effort },
-            set: { prefs.effort = $0 }
+            get: {
+                guard let model = resolvedModels.first(where: { $0.id == modelSelection.wrappedValue }) else { return .auto }
+                return prefs.effort(for: model)
+            },
+            set: { level in
+                if let model = resolvedModels.first(where: { $0.id == modelSelection.wrappedValue }) {
+                    prefs.setEffort(level, for: model)
+                }
+            }
         )
 
         return VStack(alignment: .trailing, spacing: 4) {

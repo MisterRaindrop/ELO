@@ -170,9 +170,9 @@ struct MinimalChatHomeView: View {
 
     private var effortBinding: Binding<MinimalEffortLevel> {
         Binding(
-            get: { preferences.effort },
+            get: { preferences.effort(for: activeAgent) },
             set: { nextEffort in
-                preferences.effort = nextEffort
+                preferences.setEffort(nextEffort, for: activeAgent)
             }
         )
     }
@@ -549,7 +549,7 @@ struct MinimalChatHomeView: View {
         var input: [String: JSONValue] = ["text": .string(draft.text)]
         if !draft.images.isEmpty { input["images"] = .array(draft.images.map(\.payload)) }
         if let model = selectedRawModel {
-            input["binding"] = model.binding(effort: preferences.effort.rawValue)
+            input["binding"] = model.binding(effort: preferences.effort(for: activeAgent).rawValue)
             if ["codex", "claude"].contains(model.driver) { input["permission"] = .string("read-only") }
         }
         return input

@@ -42,6 +42,13 @@ function setup() {
     time: (next: number) => { at = next; }, replying: (value: Array<{ botId: string }>) => { replying = value; } };
 }
 
+it.each(["gemini-4-neon-xhigh", "gemini-pro-orchestrator-neon", "gemini-4-neon"])("respects AGY upkeep model %s", (model) => {
+  const { botCore, repository } = setup();
+  const { bot, conversation } = repository.createBot({ name: "测试", avatar: "owl", avatarKind: "animal", responsibility: "检查", environment: "本机" });
+  repository.setConversationOptions(conversation.id, { brainProvider: "antigravity", brainModel: model });
+  expect(botCore.thinking(bot.id)).toEqual({ provider: "antigravity", model, ...(model === "gemini-4-neon" ? { effort: "low" } : {}) });
+});
+
 it("dispatches schedules and retries during long upkeep before their misfire grace expires", async () => {
   const t = setup();
   const due = t.botCore.upkeep.save(t.bot.id, true).nextAt!;

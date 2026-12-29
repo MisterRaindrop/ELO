@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { botChannels, type BotRecord } from "../../../../shared/bot-contracts";
 import type { BotClient } from "../bot-client";
@@ -34,4 +34,29 @@ for (const page of ["computer", "agent"] as const) {
 it("keeps user-named computers intact in English", async () => {
   render(<BotComputerPicker botId="b" language="en" client={{ invoke: async () => ({ ...choices, rows: [{ hostId: "h", label: "用户主机", group: "ready" }] }) } as unknown as BotClient} />);
   expect(await screen.findByText("用户主机")).toBeInTheDocument();
+});
+
+it("selects a saved variant as its family and clears its effort on an incompatible model", async () => {
+  const catalogue = [
+    { provider: "antigravity", id: "neon", label: "Neon", variants: { xhigh: "neon-xhigh" }, supportedEfforts: ["high", "xhigh"] },
+    { provider: "antigravity", id: "carbon", label: "Carbon", supportedEfforts: ["high"] },
+  ];
+  const api = { invoke: async (channel: string) => channel === botChannels.modelOptions ? catalogue : [] } as unknown as BotClient;
+  render(<BotAgentSettings bot={{ ...bot, defaultAgent: "antigravity", model: "neon-xhigh", reasoningEffort: "high" }}
+    client={api} language="en" update={vi.fn(async () => true)} />);
+  const [model, effort] = screen.getAllByRole("combobox");
+  await waitFor(() => expect(model).toHaveValue("antigravity|neon"));
+  expect(effort).toHaveValue("xhigh");
+  fireEvent.change(model, { target: { value: "antigravity|carbon" } });
+  expect(effort).toHaveValue("");
+  expect(screen.queryByRole("option", { name: "xhigh" })).toBeNull();
+});
+
+it("keeps an unsupported Bot setting visible as a disabled legacy choice", async () => {
+  const api = { invoke: async (channel: string) => channel === botChannels.modelOptions
+    ? [{ provider: "antigravity", id: "carbon", label: "Carbon", supportedEfforts: ["high"] }] : [] } as unknown as BotClient;
+  render(<BotAgentSettings bot={{ ...bot, defaultAgent: "antigravity", model: "carbon", reasoningEffort: "xhigh" }}
+    client={api} language="en" update={vi.fn(async () => true)} />);
+  expect(await screen.findByRole("option", { name: "xhigh (unsupported)" })).toBeDisabled();
+  expect(screen.queryByRole("option", { name: "xhigh" })).toBeNull();
 });

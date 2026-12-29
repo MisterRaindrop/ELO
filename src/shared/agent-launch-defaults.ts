@@ -6,7 +6,7 @@
 // and environment) and src/renderer/src/components/agent/launch-settings/agent-default-env-draft.ts
 // (the environment written as NAME=value words).
 import { agentPermissions, isTerminalAgentId, structuredChatPermissions, type StructuredChatAgentId, type TerminalAgentId } from "./agent-catalog";
-import type { NewSessionEffort, NewSessionPermission } from "./contracts";
+import { NEW_SESSION_EFFORTS, type NewSessionEffort, type NewSessionPermission } from "./contracts";
 
 export const agentCatalogChannels = {
   /** `{ hostId, refresh? }` → `AgentDetection`: the host's installed Agent CLIs, cached until refreshed. */
@@ -51,7 +51,6 @@ export interface AgentLaunchDefaults {
   agents: Partial<Record<TerminalAgentId, AgentLaunchDefault>>;
 }
 
-const EFFORTS: readonly NewSessionEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const PERMISSIONS: readonly NewSessionPermission[] = ["default", "read-only", "auto", "full"];
 const MODEL = /^[A-Za-z0-9._:/@-]{1,160}$/u;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/u;
@@ -139,7 +138,7 @@ function normalizeAgentLaunchDefault(entry: Record<string, unknown>, hasGlobalPe
     try { parseCommandOverride(entry.commandOverride); result.commandOverride = entry.commandOverride.trim(); } catch { /* Invalid command is never launched. */ }
   }
   if (isAgentModelId(entry.model)) result.model = entry.model;
-  if (EFFORTS.includes(entry.effort as NewSessionEffort)) result.effort = entry.effort as NewSessionEffort;
+  if (NEW_SESSION_EFFORTS.includes(entry.effort as NewSessionEffort)) result.effort = entry.effort as NewSessionEffort;
   if (
     PERMISSIONS.includes(entry.permission as NewSessionPermission)
     && (hasGlobalPermission || entry.permission !== "default")

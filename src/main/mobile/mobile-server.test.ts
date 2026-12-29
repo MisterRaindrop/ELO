@@ -2342,6 +2342,15 @@ describe("mobile device permissions over the in-memory relay", () => {
     expect(typeCommand).not.toHaveBeenCalled();
   });
 
+  it.each([["agy", "gemini-4-neon-xhigh"], ["gemini", "gemini-pro"]])("normalizes legacy mobile effort for %s", async (agent, model) => {
+    const { start, typeCommand } = await sessionStartFixture();
+    const response = await start({ hostId: "h", directory: "/project", checkout: "current", agent, model, effort: "high" });
+    expect(response.status).toBe(200);
+    expect(response.body.result).not.toHaveProperty("launchError");
+    expect(typeCommand).toHaveBeenCalledWith(expect.anything(), "d123", expect.stringContaining(model));
+    expect(typeCommand).not.toHaveBeenCalledWith(expect.anything(), "d123", expect.stringContaining("--effort"));
+  });
+
   it("starts an agent in a real worktree and records its origin and daemon target", async () => {
     const { home, start, createTerminal, typeCommand, store } = await sessionStartFixture();
     const repo = join(home, "project");

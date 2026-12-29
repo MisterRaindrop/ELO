@@ -418,6 +418,7 @@ export class ClaudeChat implements ChatConnection {
   async setOptions(options: { model?: string; effort?: NewSessionEffort | "auto" }): Promise<{
     model?: string;
     effort?: NewSessionEffort | "auto";
+    effortError?: Error;
     optionState?: ChatOptionState;
   }> {
     if (this.finished || this.closing) throw new Error("Claude Code 已停止");
@@ -437,11 +438,16 @@ export class ClaudeChat implements ChatConnection {
     }
 
     if (options.effort !== undefined) {
-      if (typeof this.query.applyFlagSettings !== "function") {
-        throw new Error("当前 Claude Code 版本不支持实时切换思考深度");
+      try {
+        if (typeof this.query.applyFlagSettings !== "function") {
+          throw new Error("当前 Claude Code 版本不支持实时切换思考深度");
+        }
+        const effortLevel: EffortLevel | null = options.effort === "auto" ? null : (options.effort as EffortLevel);
+        await withTimeout(this.query.applyFlagSettings({ effortLevel }), 15_000, "Claude Code 没有回应思考深度切换");
+      } catch (error) {
+        if (!optionState.model) throw error;
+        return { model: appliedModel, optionState, effortError: error instanceof Error ? error : new Error(String(error)) };
       }
-      const effortLevel: EffortLevel | null = options.effort === "auto" ? null : (options.effort as EffortLevel);
-      await withTimeout(this.query.applyFlagSettings({ effortLevel }), 15_000, "Claude Code 没有回应思考深度切换");
       appliedEffort = options.effort;
       optionState.effort = "applied";
       this.sink.effort?.(options.effort);

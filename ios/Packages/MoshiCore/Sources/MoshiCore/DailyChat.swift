@@ -74,6 +74,32 @@ public struct DailyChatModelOption: Codable, Identifiable, Equatable, Sendable {
     public let binding: JSONValue
     public let isDefault: Bool?
     public let capabilities: Capabilities
+    public var model: String? = nil
+    public var variants: [String: String]? = nil
+    public var launchModelID: String { model ?? binding["model"].string ?? "" }
+
+    public static func resolve(savedID: String, in options: [Self]) -> Self? {
+        if let exact = options.first(where: { $0.id == savedID }) { return exact }
+        guard let parts = try? JSONDecoder().decode([String].self, from: Data(savedID.utf8)),
+              parts.count >= 3, let model = parts.last else { return nil }
+        let provider = parts[0] == "api" && parts.count == 4 ? parts[1] : parts[0]
+        let scoped = options.filter { ($0.binding["provider"].string ?? $0.driver) == provider }
+        let account = scoped.filter { option in
+            guard let live = try? JSONDecoder().decode([String].self, from: Data(option.id.utf8)) else { return false }
+            return live.dropLast() == parts.dropLast()
+        }
+        for candidates in [account, scoped] {
+            if let exact = candidates.first(where: { $0.launchModelID == model }) { return exact }
+            if let family = candidates.first(where: { $0.variantEffort(for: model) != nil }) { return family }
+        }
+        return account.first ?? scoped.first
+    }
+
+    public func variantEffort(for model: String?) -> String? {
+        guard let model, model != launchModelID else { return nil }
+        return variants?.first { $0.value == model }?.key
+    }
+
     public var isSelectable: Bool { status == "ready" || status == "candidate" }
     public var statusLabel: String {
         switch status {
@@ -85,7 +111,8 @@ public struct DailyChatModelOption: Codable, Identifiable, Equatable, Sendable {
     }
 
     public func matches(_ target: JSONValue) -> Bool {
-        ["kind", "provider", "model", "accountId", "endpointFingerprint"].allSatisfy { binding[$0] == target[$0] }
+        ["kind", "provider", "accountId", "endpointFingerprint"].allSatisfy { binding[$0] == target[$0] }
+            && (binding["model"] == target["model"] || variantEffort(for: target["model"].string) != nil)
     }
 
     public func binding(effort: String) -> JSONValue {

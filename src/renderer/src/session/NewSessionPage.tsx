@@ -1,3 +1,4 @@
+import { findModelOption, fixedEffortForModel } from "../../../shared/agent-launch-selection";
 import { allowsAppShortcut } from "../focus-scope";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { listedInHub } from "./folders";
@@ -10,6 +11,7 @@ import {
   type HostRecord,
   type HostSnapshot,
   type Language,
+  NEW_SESSION_EFFORTS,
   type NewSessionEffort,
   type NewSessionPermission,
   type RemoteDirectoryListing,
@@ -162,8 +164,9 @@ type CloudTarget = typeof cloudTargets[number];
 type Effort = "auto" | NewSessionEffort;
 
 const SESSION_NAME = /^[\p{L}\p{N}\p{M}_-]{1,64}$/u;
-const PREFERENCES_KEY = "moshi-hub.new-session.v1";
-const EFFORTS: readonly Effort[] = ["auto", "low", "medium", "high", "xhigh", "max"];
+const LEGACY_KEY = "moshi-hub.new-session.v1";
+const PREFERENCES_KEY = "moshi-hub.new-session.v2";
+const EFFORTS: readonly Effort[] = ["auto", ...NEW_SESSION_EFFORTS];
 const PERMISSIONS: readonly NewSessionPermission[] = ["default", "read-only", "auto", "full"];
 const IMAGE_TYPES = /^image\/(?:png|jpeg|gif|webp)$/u;
 const MAX_IMAGES = MAX_ATTACHED_IMAGES;
@@ -263,6 +266,7 @@ const copy = {
     back: "返回",
     otherModel: "其他模型",
     otherModelPlaceholder: "输入模型 ID，回车使用",
+    loadingModels: "正在获取模型列表…",
     removeImage: "移去图片",
     previewImage: "放大查看图片",
     image: "图片",
@@ -370,6 +374,7 @@ const copy = {
     back: "Back",
     otherModel: "Other model",
     otherModelPlaceholder: "Type a model id, then Return",
+    loadingModels: "Loading models…",
     removeImage: "Remove image",
     previewImage: "Preview image",
     image: "Image",
@@ -389,24 +394,38 @@ const copy = {
 export type NewSessionCopy = typeof copy["zh-CN"];
 
 interface Preferences {
+  version: 2;
   agent: SelectableSessionAgent;
   /** The last model picked per Agent; "" the CLI's own default. */
   models: Partial<Record<TerminalAgentId, string>>;
-  effort: Effort;
+  efforts: Partial<Record<TerminalAgentId, Effort>>;
   permission: NewSessionPermission;
 }
 
 function readPreferences(): Preferences {
-  const fallback: Preferences = { agent: "claude", models: {}, effort: "auto", permission: "default" };
+  const fallback: Preferences = { version: 2, agent: "claude", models: {}, efforts: {}, permission: "default" };
   try {
-    const stored = JSON.parse(window.localStorage.getItem(PREFERENCES_KEY) ?? "null") as Partial<Preferences> | null;
+    const current = window.localStorage.getItem(PREFERENCES_KEY);
+    const stored = JSON.parse(current ?? window.localStorage.getItem(LEGACY_KEY) ?? "null") as
+      (Partial<Preferences> & { effort?: Effort }) | null;
     if (!stored || typeof stored !== "object") return fallback;
+    const models: Preferences["models"] = Object.fromEntries(Object.entries(stored.models ?? {})
+      .filter(([id, value]) => isTerminalAgentId(id) && typeof value === "string"));
+    const efforts: Preferences["efforts"] = Object.fromEntries(Object.entries(stored.efforts ?? {})
+      .filter(([id, value]) => isTerminalAgentId(id) && EFFORTS.includes(value)));
+    if (current === null) {
+      if (isTerminalAgentId(stored.agent) && stored.effort && EFFORTS.includes(stored.effort)) {
+        efforts[stored.agent] = stored.effort;
+      }
+      const fixed = fixedEffortForModel("antigravity", models.antigravity);
+      if (fixed && fixed !== "none") {
+        models.antigravity = models.antigravity?.slice(0, -fixed.length - 1);
+        efforts.antigravity = fixed;
+      }
+    }
     return {
+      version: 2, models, efforts,
       agent: stored.agent === "shell" || isTerminalAgentId(stored.agent) || isCustomSessionAgent(stored.agent) ? stored.agent : "claude",
-      models: stored.models && typeof stored.models === "object"
-        ? Object.fromEntries(Object.entries(stored.models).filter(([id, value]) => isTerminalAgentId(id) && typeof value === "string"))
-        : {},
-      effort: EFFORTS.includes(stored.effort as Effort) ? stored.effort as Effort : "auto",
       permission: PERMISSIONS.includes(stored.permission as NewSessionPermission) ? stored.permission as NewSessionPermission : "default",
     };
   } catch {
@@ -560,7 +579,7 @@ export function NewSessionPage({
   const preferences = useMemo(readPreferences, []);
   const [agent, setAgent] = useState<SelectableSessionAgent>(preferences.agent);
   const [models, setModels] = useState(preferences.models);
-  const [effort, setEffort] = useState<Effort>(preferences.effort);
+  const [agentEfforts, setAgentEfforts] = useState(preferences.efforts);
   const [permission, setPermission] = useState<NewSessionPermission>(preferences.permission);
   const [checkout, setCheckout] = useNewSessionDraftField(draftStore, "checkout");
   // A new worktree: where its branch starts, its task and branch names, and whether setup runs.
@@ -647,6 +666,8 @@ export function NewSessionPage({
   const [pending, setPending] = useState<"start" | "shell" | "attach" | "detect">();
   const [error, setError] = useState("");
   const [modelOptions, setModelOptions] = useState<BrainModelOption[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const modelsRequestRef = useRef(0);
   const [git, setGit] = useState<{ key: string; status?: RemoteGitStatus; loading: boolean; failed?: boolean }>();
   const [gitInspectNonce, setGitInspectNonce] = useState(0);
   const [listed, setListed] = useState<{ hostId: string; sessions?: TmuxSessionInfo[]; error?: string }>();
@@ -676,15 +697,27 @@ export function NewSessionPage({
   const localHost = !host || host === registeredLocal || isLocalHost(host, localUser);
   const targetLabel = cloudTarget ? `${cloudTarget} ${t.cloud}` : localHost ? t.computer : host.displayName;
 
-  useEffect(() => {
-    let active = true;
-    void onModelOptions().then((options) => {
-      if (active && Array.isArray(options)) setModelOptions(options);
-    }).catch(() => undefined);
-    return () => {
-      active = false;
-    };
+  const refreshModels = useCallback((): void => {
+    const requestId = ++modelsRequestRef.current;
+    setModelsLoading(true);
+    void Promise.resolve()
+      .then(() => onModelOptions())
+      .then((options) => {
+        if (!mountedRef.current || requestId !== modelsRequestRef.current) return;
+        if (Array.isArray(options)) setModelOptions(options);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (mountedRef.current && requestId === modelsRequestRef.current) setModelsLoading(false);
+      });
   }, [onModelOptions]);
+
+  useEffect(() => {
+    refreshModels();
+    return () => {
+      modelsRequestRef.current += 1;
+    };
+  }, [refreshModels]);
 
   useEffect(() => {
     let active = true;
@@ -708,15 +741,27 @@ export function NewSessionPage({
   }, [onCustomAgents]);
 
   useEffect(() => {
-    writePreferences({ agent, models, effort, permission });
-  }, [agent, effort, models, permission]);
+    writePreferences({ version: 2, agent, models, efforts: agentEfforts, permission });
+  }, [agent, agentEfforts, models, permission]);
+
+  useEffect(() => {
+    for (const [provider, id] of Object.entries(models)) {
+      if (!isTerminalAgentId(provider)) continue;
+      const match = findModelOption(modelOptions, provider, id);
+      const level = match?.embeddedEffort;
+      if (match && level) {
+        setModels((current) => ({ ...current, [provider]: match.option.id }));
+        setAgentEfforts((current) => ({ ...current, [provider]: level }));
+      }
+    }
+  }, [modelOptions, models]);
 
   // An Agent's choices start from 设置 › 代理 where it sets them (or global defaultPermission), else from the last pick here.
   const applyDefaults = useCallback((next: SelectableSessionAgent, defaults: AgentLaunchDefaults | undefined): void => {
     if (!isTerminalAgentId(next)) return;
     const saved = defaults?.agents[next];
     if (saved?.model !== undefined) setModels((current) => ({ ...current, [next]: saved.model }));
-    if (saved?.effort) setEffort(saved.effort);
+    if (saved?.effort) setAgentEfforts((current) => ({ ...current, [next]: saved.effort }));
     const hasPermissionDefault = Boolean(
       saved?.permission !== undefined
       || (defaults?.defaultPermission && defaults.defaultPermission !== "default"),
@@ -953,11 +998,20 @@ export function NewSessionPage({
   const namedModels = agentModels.filter((option) => option.id)
     .map((option) => !zh && option.labelEn ? { ...option, label: option.labelEn } : option);
   const storedModel = spec ? models[spec.id] ?? "" : "";
-  const selectedModel = namedModels.find((option) => option.id === storedModel);
+  const match = spec ? findModelOption(namedModels, spec.id, storedModel) : undefined;
+  const selectedModel = match?.option;
+  const effort = match?.embeddedEffort ?? (spec ? agentEfforts[spec.id] : undefined) ?? "auto";
   const allowUnlistedModel = builtin ? launchDefaults?.agents[agent]?.model === storedModel : Boolean(spec?.modelFlag);
-  const model = selectedModel?.id ?? (allowUnlistedModel && isAgentModelId(storedModel) ? storedModel : "");
-  const effortSource = selectedModel ?? (!model ? agentModels.find((option) => option.isDefault || !option.id) : undefined);
-  const efforts = effortSource?.supportedEfforts ?? spec?.efforts ?? [];
+  const fixedModel = spec?.id === "antigravity" && fixedEffortForModel(spec.id, storedModel);
+  const customModel = (allowUnlistedModel || fixedModel) && isAgentModelId(storedModel) ? storedModel : "";
+  const model = selectedModel?.id ?? customModel;
+  const effortsFor = (id: string): readonly Effort[] => {
+    if (!spec) return [];
+    const source = findModelOption(agentModels, spec.id, id)?.option
+      ?? (!id ? agentModels.find((option) => option.isDefault) : undefined);
+    return source?.supportedEfforts ?? (fixedEffortForModel(spec.id, id) ? [] : spec.efforts ?? []);
+  };
+  const efforts = effortsFor(model);
   const supportedEfforts = [...new Set<Effort>(["auto", ...efforts])].filter((value) => EFFORTS.includes(value));
   const shownEffort: Effort = supportedEfforts.includes(effort) ? effort : "auto";
   const permissions = spec ? agentPermissions(spec.id) : PERMISSIONS;
@@ -1702,6 +1756,7 @@ export function NewSessionPage({
         detection={hostDetection}
         catalogProviders={catalogProviders}
         builtinModels={namedModels}
+        modelsLoading={modelsLoading}
         launchDefaults={launchDefaults}
         customAgents={customAgents}
         model={model}
@@ -1710,13 +1765,18 @@ export function NewSessionPage({
         onAgent={chooseAgent}
         onModel={(next) => {
           touched.current = true;
-          if (isTerminalAgentId(agent)) setModels((current) => ({ ...current, [agent]: next }));
+          if (!isTerminalAgentId(agent)) return;
+          setModels((current) => ({ ...current, [agent]: next }));
+          if (effort !== "auto" && !effortsFor(next).includes(effort)) {
+            setAgentEfforts((current) => ({ ...current, [agent]: "auto" }));
+          }
         }}
         onEffort={(next) => {
           touched.current = true;
-          setEffort(next);
+          if (isTerminalAgentId(agent)) setAgentEfforts((current) => ({ ...current, [agent]: next }));
         }}
         onRefresh={() => {
+          refreshModels();
           if (hostId) detect(hostId, true);
           else void run("detect", async () => {
             if (await ensureLocalHost()) setMenu("agent");

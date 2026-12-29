@@ -19,6 +19,27 @@ use tokio::sync::watch;
 
 use crate::BoxFuture;
 
+fn codex_effort_args(effort: Option<&str>) -> Vec<String> {
+    match effort {
+        None | Some("auto") => vec![],
+        Some(value) => vec!["-c".into(), format!("model_reasoning_effort={value}")],
+    }
+}
+
+#[test]
+fn shared_codex_effort_encoding() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/agent-selection-parity.json"
+    ))
+    .unwrap();
+    for case in cases {
+        assert_eq!(
+            json!(codex_effort_args(case["expected"].as_str())),
+            case["args"]
+        );
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CoreAgentRunner {
     agents: Arc<AgentsModule>,
@@ -78,12 +99,7 @@ impl CoreAgentRunner {
         if let Some(model) = turn.model.filter(|model| !model.trim().is_empty()) {
             args.push(format!("--model={model}"));
         }
-        if let Some(effort) = turn.effort.filter(|effort| *effort != "auto") {
-            args.extend([
-                "-c".into(),
-                format!("model_reasoning_effort={}", json!(effort)),
-            ]);
-        }
+        args.extend(codex_effort_args(turn.effort));
         if let Some(session) = previous {
             args.extend(["resume".into(), session.to_owned()]);
         }

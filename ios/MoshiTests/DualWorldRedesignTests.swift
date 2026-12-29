@@ -1172,6 +1172,54 @@ import XCTest
         }
     }
 
+    func testEffortMigrationStaysOnLastAgentAndSurvivesRestart() throws {
+        let defaults = try isolatedDefaults()
+        defaults.set("codex", forKey: "moshi.minimalComposer.selectedAgentID")
+        defaults.set("max", forKey: "moshi.minimalComposer.effort")
+        let preferences = MinimalComposerPreferences(defaults: defaults)
+        XCTAssertEqual(preferences.effort, .max)
+        XCTAssertNil(defaults.string(forKey: "moshi.minimalComposer.effort"))
+        preferences.selectedAgentID = "gemini"
+        XCTAssertEqual(preferences.effort, .auto)
+        preferences.selectedAgentID = "claude-sonnet"
+        preferences.effort = .medium
+        let restored = MinimalComposerPreferences(defaults: defaults)
+        XCTAssertEqual(restored.effort, .medium)
+        restored.selectedAgentID = "codex"
+        XCTAssertEqual(restored.effort, .max)
+        restored.selectedAgentID = "gemini"
+        XCTAssertEqual(restored.effort, .auto)
+    }
+
+    func testCLIPresetsAndEffortCompatibility() {
+        XCTAssertEqual(MinimalAgentOption.defaults.map(\.cliModel), ["opus", "sonnet", "", "", "gemini-4-neon"])
+        XCTAssertEqual(MinimalAgentOption.defaults.map { $0.cliEffort(.max) }, ["max", "", "max", "", ""])
+        XCTAssertEqual(MinimalAgentOption.defaults[3].compactPillLabel(effort: .high), "Gemini")
+        XCTAssertEqual(MinimalAgentOption.defaults[2].cliEffort(.auto), "")
+        XCTAssertEqual(MinimalEffortLevel(apiValue: "minimal"), .low)
+        XCTAssertEqual(MinimalEffortLevel(apiValue: "max").label, "最高")
+        for value in ["none", "auto", "default"] { XCTAssertEqual(MinimalEffortLevel(apiValue: value), .auto) }
+    }
+
+    func testLegacyVariantResolvesWithinProvider() throws {
+        let preferences = MinimalComposerPreferences(defaults: try isolatedDefaults())
+        var options = liveOptions()
+        options[0].launchModelID = "neon"
+        options[3].launchModelID = "neon"
+        options[3].variants = ["xhigh": "neon-xhigh"]
+        preferences.selectedAgentID = #"["antigravity","acct","neon-xhigh"]"#
+        let restored = preferences.resolvedOption(in: options)
+        XCTAssertEqual(restored.id, "neon")
+        XCTAssertEqual(preferences.effort(for: restored), .xhigh)
+        preferences.selectedAgentID = #"["antigravity","acct","removed"]"#
+        XCTAssertEqual(preferences.resolvedOption(in: options).id, "neon")
+        XCTAssertEqual(options[1].cliModel, "claude-sonnet-4-6")
+        XCTAssertEqual(options[1].supportedEfforts, [.high, .xhigh])
+        preferences.setEffort(.max, for: options[1])
+        XCTAssertEqual(preferences.effort(for: options[1]), .auto)
+        XCTAssertEqual(options[1].cliEffort(.max), "")
+    }
+
     func testLiveModelsKeepProviderIdentityAndCompactEffortLabels() {
         let options = liveOptions()
         XCTAssertEqual(options.map(\.brand), ["codex", "claude", "gemini", "antigravity"])

@@ -28,7 +28,7 @@ export function isDailyChatApiProvider(value: unknown): value is DailyChatApiPro
 }
 
 export interface DailyChatModelCatalogOptions {
-  brainModelCatalog: Pick<BrainModelCatalogService, "get">;
+  brainModelCatalog: Pick<BrainModelCatalogService, "get"> & Partial<Pick<BrainModelCatalogService, "invalidate">>;
   providerAccounts: Pick<ProviderAccountService, "getSnapshot">;
   settings: () => PluginModelSettings;
   hasSecret: (secretId: string) => Promise<boolean>;
@@ -101,6 +101,7 @@ function cliModels(
         id: JSON.stringify([provider, account.id, model.id]),
         driver: provider, provider, providerLabel: labels.zh, providerLabelEn: labels.en,
         model: model.id, label: model.label, labelEn: model.labelEn, isDefault: model.isDefault,
+        ...(model.variants ? { variants: model.variants } : {}),
         status: !installed ? "unavailable" : account.authenticated ? "ready" : "candidate",
         ...(!installed ? { unavailableReason: `未找到 ${labels.en} CLI，请先安装。` } : {}),
         binding: {
@@ -126,7 +127,14 @@ export class DailyChatModelCatalogService {
       const entry = { promise: this.load(refresh), refreshing: refresh };
       this.cache = entry;
       void entry.promise.then(
-        () => { entry.refreshing = false; },
+        (models) => {
+          entry.refreshing = false;
+          // A default alone after a failed AGY discovery must not pin an empty catalog.
+          const agy = models.filter((option) => option.driver === "antigravity");
+          if (this.cache === entry && agy.some((option) => option.status === "ready") && !agy.some((option) => option.model)) {
+            this.cache = undefined;
+          }
+        },
         () => { if (this.cache === entry) this.invalidate(); },
       );
     }
@@ -135,9 +143,11 @@ export class DailyChatModelCatalogService {
 
   invalidate(): void {
     this.cache = undefined;
+    this.options.brainModelCatalog.invalidate?.();
   }
 
   private async load(refresh: boolean): Promise<DailyChatModelOption[]> {
+    if (refresh) this.options.brainModelCatalog.invalidate?.();
     const current = this.options.settings();
     const settings = { ...current, models: { ...current.models } };
     const [models, snapshot, installations] = await Promise.all([

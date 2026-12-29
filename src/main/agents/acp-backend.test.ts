@@ -21,6 +21,7 @@ interface Script {
   resume?: boolean;
   rejectRestore?: boolean;
   models?: string[];
+  afterModel?: unknown[];
   /** Tool permission asked during the prompt; the answer is recorded. */
   permission?: boolean;
   stopReason?: string;
@@ -80,7 +81,7 @@ function fakeAgent(script: Script = {}) {
           send({ method: "session/update", params: { sessionId: message.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "旧的回复" } } } });
           return send({ id: message.id, result: {} });
         case "session/set_config_option":
-          return send({ id: message.id, result: {} });
+          return send({ id: message.id, result: { configOptions: message.params.configId === "model" ? script.afterModel : undefined } });
         case "session/cancel":
           return undefined;
         case "session/prompt": {
@@ -224,6 +225,35 @@ describe("ACP backend", () => {
     expect(agent.spawned[0].env).toMatchObject({ XDG_DATA_HOME: "/managed-data", ACCOUNT_ONLY: "explicit", DEEPSEEK_API_KEY: "sk-test", NO_PROXY: "127.0.0.1,localhost,::1" });
     expect(agent.spawned[0].env).not.toHaveProperty("HOME");
     expect(process.env).toEqual(before);
+  });
+
+  it.each([
+    ["gemini-4-neon-xhigh", "high", "gemini-4-neon", "xhigh"],
+    ["gemini-4-neon", "low", "gemini-4-neon", "low"],
+    ["gemini-4-neon", "max", "gemini-4-neon", undefined],
+    ["orchestrator", "high", "orchestrator", undefined],
+  ] as const)("selects %s and %s using refreshed ACP controls", async (model, effort, selected, expected) => {
+    const agent = fakeAgent({ models: [selected], afterModel: selected === "orchestrator" ? [] : [
+      { id: "thought_level", currentValue: "high", options: ["minimal", "low", "high", "xhigh"].map((value) => ({ value })) },
+    ] });
+    const onSelection = vi.fn();
+    const onEvent = vi.fn();
+    await new AcpBackend(spec({ id: "antigravity" }), agent.factory).run({ location: local, cwd: "/tmp/project", prompt: "go", model, effort, onEvent, onSelection });
+    expect(onSelection).toHaveBeenCalledWith(selected, expected ?? (selected === "orchestrator" ? "auto" : "high"));
+    expect(agent.calls.filter((entry) => entry.method === "session/set_config_option").map((entry) => entry.params.value))
+      .toEqual(expected ? [selected, expected] : [selected]);
+    expect(agent.calls.at(-1)?.method).toBe("session/prompt");
+    if (!expected) expect(onEvent).toHaveBeenCalledWith("acp-effort", expect.anything());
+  });
+
+  it("uses an advertised raw variant when the base model is absent", async () => {
+    const model = "gemini-4-neon-xhigh";
+    const agent = fakeAgent({ models: [model] });
+    const onEvent = vi.fn();
+    await new AcpBackend(spec({ id: "antigravity" }), agent.factory)
+      .run({ location: local, cwd: "/tmp/project", prompt: "go", model, effort: "high", onEvent });
+    expect(agent.calls.filter((entry) => entry.method === "session/set_config_option").map((entry) => entry.params.value)).toEqual([model]);
+    expect(agent.calls.at(-1)?.method).toBe("session/prompt");
   });
 
   it("opens a session, selects the model, returns this turn's text, and passes the key only through the environment", async () => {

@@ -7,6 +7,10 @@ import { createHash, randomUUID } from "node:crypto";
 import type {
   ChatArtifact, ChatDecision, ChatPermissionInteraction, ChatQuestion, ChatQuestionAnswer,
 } from "../../shared/chat-interaction";
+import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
+import {
+  type AcpConfigOption, isEffortConfigOption, isModelConfigOption, matchAcpEffort, normalizeEffortToken, parseAcpOptions,
+} from "../agents/acp-options";
 import { terminalAgent } from "../../shared/agent-catalog";
 import type { NewSessionEffort, NewSessionPermission } from "../../shared/contracts";
 import { needsRestartToApplyPermission } from "../../shared/structured-chat-capabilities";
@@ -285,68 +289,12 @@ type RpcWaiter = {
 
 type AcpPermissionOption = { optionId: string; name?: string; kind?: string };
 type AcpModeEntry = { id: string; name?: string };
-type AcpConfigOptionValue = { value: string; name?: string; group?: string };
-type AcpConfigOption = { id: string; category?: string; currentValue?: string; options?: AcpConfigOptionValue[] };
 type AcpModelEntry = { modelId: string; name?: string };
 type PendingAcpPermission = {
   call: Record<string, unknown>;
   options: AcpPermissionOption[];
   resolve: (result: unknown) => void;
 };
-
-const KNOWN_EFFORTS = new Set<string>(["auto", "low", "medium", "high", "xhigh", "max"]);
-
-function normalizeEffortToken(value: string | undefined): (NewSessionEffort | "auto") | undefined {
-  if (!value) return undefined;
-  const lower = value.trim().toLowerCase().replace(/[\s_-]+/gu, "");
-  if (lower === "auto" || lower === "default" || lower === "none") return "auto";
-  if (lower === "minimal" || lower === "low") return "low";
-  if (lower === "medium" || lower === "med" || lower === "normal") return "medium";
-  if (lower === "high") return "high";
-  if (lower === "xhigh" || lower === "extrahigh" || lower === "veryhigh") return "xhigh";
-  if (lower === "max" || lower === "maximum") return "max";
-  return KNOWN_EFFORTS.has(lower) ? (lower as NewSessionEffort | "auto") : undefined;
-}
-
-function flattenConfigOptionValues(rawOptions: unknown): AcpConfigOptionValue[] {
-  if (!Array.isArray(rawOptions)) return [];
-  const result: AcpConfigOptionValue[] = [];
-  for (const item of rawOptions) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.value === "string") {
-      result.push({
-        value: rec.value,
-        ...(typeof rec.name === "string" ? { name: rec.name } : {}),
-      });
-    } else if (Array.isArray(rec.options)) {
-      const group = typeof rec.name === "string" ? rec.name : typeof rec.group === "string" ? rec.group : undefined;
-      for (const nested of rec.options) {
-        if (!nested || typeof nested !== "object") continue;
-        const nrec = nested as Record<string, unknown>;
-        if (typeof nrec.value === "string") {
-          result.push({
-            value: nrec.value,
-            ...(typeof nrec.name === "string" ? { name: nrec.name } : {}),
-            ...(group ? { group } : {}),
-          });
-        }
-      }
-    }
-  }
-  return result;
-}
-
-function isModelConfigOption(opt: AcpConfigOption): boolean {
-  return opt.category === "model" || opt.id === "model";
-}
-
-function isEffortConfigOption(opt: AcpConfigOption): boolean {
-  return opt.category === "thought_level"
-    || opt.category === "effort"
-    || opt.category === "thinking"
-    || /^(?:thinking[-_]?level|thought[-_]?level|reasoning[-_]?effort|effort)$/iu.test(opt.id);
-}
 
 function parsePlanSteps(update: Record<string, unknown>): ChatPlanStep[] | undefined {
   const rawList = Array.isArray(update.entries)
@@ -828,6 +776,7 @@ export class AcpChat implements ChatConnection {
   private availableModes: AcpModeEntry[] = [];
   private availableModels: AcpModelEntry[] = [];
   private currentModeId?: string;
+  private readonly initialDefaultEffortByModel = new Map<string, string>();
   private currentModel?: string;
   private currentEffort?: NewSessionEffort | "auto";
   private lastContextMaxTokens?: number;
@@ -1074,11 +1023,21 @@ export class AcpChat implements ChatConnection {
     this.sink.session(this.sessionId);
     this.sink.started?.();
 
-    if (this.launch.model || this.launch.effort) {
-      await this.applyOptionsInternal({
-        ...(this.launch.model ? { model: this.launch.model } : {}),
-        ...(this.launch.effort ? { effort: this.launch.effort } : {}),
-      }).catch(() => undefined);
+    // A loaded session may already contain an override. Only fresh defaults are trustworthy.
+    if (!loaded) this.rememberDefaultEffort();
+    const selection = resolveLaunchSelection(this.agent, {
+      model: this.launch.model, effort: this.launch.effort, mode: "normalize",
+    });
+    if (selection.ok && (this.launch.model || this.launch.effort)) {
+      for (const notice of selection.notices) this.sink.notice(notice.message);
+      try {
+        const result = await this.applyOptionsInternal({ model: selection.canonicalModel, effort: selection.canonicalEffort });
+        if (result.effortError) throw result.effortError;
+      } catch (error) {
+        this.sink.notice(`ACP 启动选项未完全生效：${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else if (!selection.ok) {
+      this.sink.notice(selection.error);
     }
 
     if (this.permission !== "default") {
@@ -1103,14 +1062,7 @@ export class AcpChat implements ChatConnection {
     const rawConfigOptions = Array.isArray(meta.configOptions) ? meta.configOptions : undefined;
     if (rawConfigOptions) {
       this.hasConfigOptions = true;
-      this.configOptions = rawConfigOptions
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string"))
-        .map((item) => ({
-          id: item.id as string,
-          ...(typeof item.category === "string" ? { category: item.category } : {}),
-          ...(typeof item.currentValue === "string" ? { currentValue: item.currentValue } : {}),
-          ...(Array.isArray(item.options) ? { options: flattenConfigOptionValues(item.options) } : {}),
-        }));
+      this.configOptions = parseAcpOptions(rawConfigOptions);
     }
     const models = meta.models;
     let modelFromModels: string | undefined;
@@ -1179,70 +1131,97 @@ export class AcpChat implements ChatConnection {
     this.sink.liveOptions?.(live);
   }
 
+  private rememberDefaultEffort(): void {
+    const raw = this.configOptions.find(isEffortConfigOption)?.currentValue;
+    const model = this.currentModel ?? "";
+    if (raw && !this.initialDefaultEffortByModel.has(model)) this.initialDefaultEffortByModel.set(model, raw);
+  }
+
+  private async applyEffort(effort: NewSessionEffort | "auto", switched: boolean): Promise<ChatOptionState["effort"]> {
+    const config = this.configOptions.find(isEffortConfigOption);
+    if (!config) return undefined;
+    let value: string | undefined;
+    if (effort === "auto") {
+      if (switched) return "applied";
+      value = this.initialDefaultEffortByModel.get(this.currentModel ?? "");
+      if (!value) {
+        this.sink.notice("无法确认当前模型的默认思考深度，请新建会话恢复默认值");
+        return "next_turn";
+      }
+      if (config.currentValue === value) return "applied";
+    } else {
+      value = matchAcpEffort(config, effort);
+      if (!value) throw new Error(`当前模型不支持思考深度 ${effort}`);
+    }
+    const reply = await this.rpcCall<Record<string, unknown>>("session/set_config_option", {
+      sessionId: this.sessionId, configId: config.id, value,
+    }, 15_000);
+    if (Array.isArray(reply?.configOptions)) {
+      this.captureSessionMeta(reply);
+      const confirmed = this.configOptions.find(isEffortConfigOption);
+      if (!confirmed || (confirmed.currentValue && confirmed.currentValue !== value)) {
+        throw new Error(`ACP 未确认思考深度 ${value}`);
+      }
+    } else {
+      config.currentValue = value;
+      this.currentEffort = normalizeEffortToken(value) ?? effort;
+      this.sink.effort?.(this.currentEffort);
+    }
+    return "applied";
+  }
+
   private async applyOptionsInternal(options: { model?: string; effort?: NewSessionEffort | "auto" }): Promise<{
     model?: string;
     effort?: NewSessionEffort | "auto";
+    effortError?: Error;
     optionState?: ChatOptionState;
   }> {
     if (this.finished || this.closing || !this.sessionId) {
       throw new Error("ACP 连接已关闭");
     }
     const state: ChatOptionState = {};
-    if (options.model !== undefined) {
+    const switched = Boolean(options.model && options.model !== this.currentModel);
+    if (options.model === "") {
+      state.model = "next_turn";
+    } else if (switched && options.model) {
       const modelConfig = this.configOptions.find(isModelConfigOption);
-      if (modelConfig) {
-        const reply = await this.rpcCall<Record<string, unknown>>("session/set_config_option", {
-          sessionId: this.sessionId,
-          configId: modelConfig.id,
-          value: options.model,
-        }, 15_000);
-        if (reply && typeof reply === "object" && Array.isArray(reply.configOptions)) {
-          this.captureSessionMeta({ configOptions: reply.configOptions });
-        } else {
-          this.currentModel = options.model;
-          this.sink.model(options.model);
-        }
-        state.model = "applied";
-      } else {
-        await this.rpcCall("session/set_model", {
-          sessionId: this.sessionId,
-          modelId: options.model,
-        }, 15_000);
-        this.currentModel = options.model;
-        this.sink.model(options.model);
-        state.model = "applied";
-      }
-    }
-    if (options.effort !== undefined) {
-      const effortConfig = this.configOptions.find(isEffortConfigOption);
-      if (effortConfig) {
-        const matched = effortConfig.options?.find((opt) =>
-          opt.value === options.effort || normalizeEffortToken(opt.value) === options.effort,
-        );
-        const valueToWrite = matched?.value ?? (options.effort === "auto" ? effortConfig.options?.[0]?.value : options.effort);
-        if (valueToWrite) {
-          const reply = await this.rpcCall<Record<string, unknown>>("session/set_config_option", {
-            sessionId: this.sessionId,
-            configId: effortConfig.id,
-            value: valueToWrite,
+      const reply = modelConfig
+        ? await this.rpcCall<Record<string, unknown>>("session/set_config_option", {
+            sessionId: this.sessionId, configId: modelConfig.id, value: options.model,
+          }, 15_000)
+        : await this.rpcCall<Record<string, unknown>>("session/set_model", {
+            sessionId: this.sessionId, modelId: options.model,
           }, 15_000);
-          if (reply && typeof reply === "object" && Array.isArray(reply.configOptions)) {
-            this.captureSessionMeta({ configOptions: reply.configOptions });
-          } else {
-            this.currentEffort = options.effort;
-            this.sink.effort?.(options.effort);
-          }
-          state.effort = "applied";
-        } else {
-          state.effort = "next_turn";
-        }
+      // Controls from the previous model cannot describe the new model's defaults.
+      if (Array.isArray(reply?.configOptions)) {
+        this.captureSessionMeta({ ...reply, models: { currentModelId: options.model } });
+        const confirmed = this.configOptions.find(isModelConfigOption)?.currentValue;
+        if (confirmed && confirmed !== options.model) throw new Error(`ACP 未确认模型 ${options.model}`);
+        this.rememberDefaultEffort();
       } else {
-        state.effort = "next_turn";
+        this.configOptions = this.configOptions.filter((option) => !isEffortConfigOption(option));
+        if (modelConfig) modelConfig.currentValue = options.model;
+        this.captureSessionMeta({ configOptions: this.configOptions, models: { currentModelId: options.model } });
+      }
+      state.model = "applied";
+    } else if (options.model) {
+      state.model = "applied";
+    }
+    let effortError: Error | undefined;
+    if (options.effort !== undefined) {
+      try {
+        const status = await this.applyEffort(options.effort, switched);
+        if (status) state.effort = status;
+        else if (options.effort !== "auto") this.sink.notice("当前模型不支持设置思考深度，使用默认值");
+      } catch (error) {
+        if (!switched) throw error;
+        effortError = error instanceof Error ? error : new Error(String(error));
       }
     }
     this.sink.optionState?.(state);
     this.sink.changed();
     return {
+      ...(effortError ? { effortError } : {}),
       ...(this.currentModel ? { model: this.currentModel } : {}),
       ...(this.currentEffort ? { effort: this.currentEffort } : {}),
       optionState: state,
@@ -1252,6 +1231,7 @@ export class AcpChat implements ChatConnection {
   async setOptions(options: { model?: string; effort?: NewSessionEffort | "auto" }): Promise<{
     model?: string;
     effort?: NewSessionEffort | "auto";
+    effortError?: Error;
     optionState?: ChatOptionState;
   }> {
     await this.readyPromise;

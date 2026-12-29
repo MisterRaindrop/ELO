@@ -19,7 +19,11 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     var branch: String = "main"
     var availableBranches: [String] = ["main", NewWorkFlowModel.newWorktree]
     var selectedAgentID: String = MinimalAgentOption.defaults[0].id
-    var effort: MinimalEffortLevel = .auto
+    private var effortsByAgent: [String: MinimalEffortLevel] = [:]
+    var effort: MinimalEffortLevel {
+        get { selectedAgent.validEffort(effortsByAgent[selectedAgentID] ?? .auto) }
+        set { effortsByAgent[selectedAgentID] = selectedAgent.validEffort(newValue) }
+    }
     var permission: NewWorkPermissionMode = .auto
     var draftText: String = ""
     var isSubmitting = false
@@ -180,14 +184,8 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         errorMessage = nil
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let createWorktree = dir.isGit && branch == Self.newWorktree
-        let resolvedModel = selectedAgent.dailyChatModelID ?? ""
-        let resolvedEffort: String = switch effort {
-        case .auto: ""
-        case .low: "low"
-        case .medium: "medium"
-        case .high: "high"
-        case .xhigh: "xhigh"
-        }
+        let resolvedModel = selectedAgent.cliModel
+        let resolvedEffort = selectedAgent.cliEffort(effort)
         let resolvedPermission: String = switch permission {
         case .auto: "auto"
         case .ask: "default"
@@ -207,8 +205,8 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
                 permission: resolvedPermission,
                 prompt: trimmed
             )
-            // The bridge can keep the terminal even if the agent or first message failed or stayed pending.
-            let message = result.launchError ?? ""
+            // A launchError can flag an undelivered prompt even with "sent". Notices are informational.
+            let message = result.launchError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !message.isEmpty || result.launch == "failed" || result.launch == "unavailable" ||
                 result.launch == "busy" || result.launch == "copy_mode" {
                 let fallback: String = switch result.launch {

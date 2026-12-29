@@ -377,6 +377,22 @@ describe("Codex structured chat", () => {
     });
   });
 
+  it("queues disconnected project selections on resume and honors a pending reset", async () => {
+    const resume = "00000000-0000-7000-8000-000000000050";
+    const { chat, fake } = startCodex({ resume, model: "gpt-new", effort: "high" });
+    await chat.send("go", []);
+    expect((await fake().next((frame) => frame.method === "thread/resume")).params).not.toHaveProperty("model");
+    expect((await fake().next((frame) => frame.method === "turn/start")).params).toMatchObject({ model: "gpt-new", effort: "high" });
+
+    const cleared = startCodex({ resume, model: "gpt-old" });
+    await cleared.chat.setOptions({ model: "other" });
+    expect((await cleared.chat.setOptions({ model: "", effort: "auto" })).optionState).toEqual({ model: "next_turn", effort: "next_turn" });
+    await cleared.chat.send("go", []);
+    const turn = await cleared.fake().next((frame) => frame.method === "turn/start");
+    expect(turn.params).not.toHaveProperty("model");
+    expect(turn.params.effort).toBeNull();
+  });
+
   it("uses read-only and never on a resumed daily thread and declines unexpected approvals", async () => {
     const resume = "00000000-0000-7000-8000-000000000050";
     const { sink, fake } = startCodex({ dailyPolicy: "read-only", permission: "full", resume });

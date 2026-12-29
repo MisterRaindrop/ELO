@@ -31,7 +31,7 @@ describe("session transition policy", () => {
       });
     }
     expect(acp).toMatchObject({
-      modelChange: "session_control", effortChange: "unsupported", resume: "negotiated",
+      modelChange: "session_control", effortChange: "session_control", resume: "negotiated",
       enforcesReadOnly: false, images: false, warmPool: false, reportsContextUsage: false,
     });
   });
@@ -72,7 +72,7 @@ describe("session transition policy", () => {
   it("rejects unavailable targets, unenforceable read-only, unseen images and unsupported effort", () => {
     for (const result of [
       decide({ available: false }), decide({ readOnly: true }, acp), decide({ hasImages: true }, acp),
-      decide({ hasImages: true, location: "ssh" }), decide({ effort: "high" }, acp),
+      decide({ hasImages: true, location: "ssh" }), decide({ effort: "high" }, { ...acp, effortChange: "unsupported" }),
       decide({ model: "second", effort: "high", supportedEfforts: ["low"] }),
       decideSessionTransition(null, { ...session, hasImages: true }, acp),
       decideSessionTransition(null, session, { ...codex, modelChange: "unsupported" }),
@@ -93,7 +93,8 @@ describe("session transition policy", () => {
     const both = { model: "second", effort: "high" } as const;
     expect(decide(both, { ...codex, modelChange: "session_control", effortChange: "per_turn" }).action).toBe("switch_model_in_session");
     expect(decide(both, { ...codex, modelChange: "per_turn" }).action).toBe("evict_and_resume");
-    expect(decide({ ...both, fullAccess: true }, acp).action).toBe("reject");
+    expect(decide({ ...both, fullAccess: true }, acp).action).toBe("evict_and_resume");
+    expect(decide({ effort: "high" }, acp).action).toBe("switch_model_in_session");
     expect(decide({ model: "second" }, acp).action).toBe("switch_model_in_session");
     expect(decide(both, { ...codex, resume: "unsupported" }))
       .toEqual({ action: "evict_and_fresh_with_handoff", reasonCode: "RESUME_UNSUPPORTED" });
@@ -149,7 +150,7 @@ describe("queued delivery", () => {
     for (const decision of [
       evaluateQueuedFollow(image, session, acp),
       evaluateQueuedFollow({ ...queued, explicitPin: { readOnly: true } }, session, acp),
-      evaluateQueuedFollow(queued, { ...session, effort: "high" }, acp),
+      evaluateQueuedFollow(queued, { ...session, effort: "high" }, { ...acp, effortChange: "unsupported" }),
       evaluateQueuedFollow(queued, next, { ...codex, modelChange: "unsupported" }),
       evaluateQueuedFollow({ ...image, enqueuedConfig: { ...session, location: "ssh" } }, { ...session, location: "ssh" }, codex),
     ]) expect(decision).toEqual({ action: "pause", reason: "BACKEND_CAPABILITY_UNSUPPORTED" });

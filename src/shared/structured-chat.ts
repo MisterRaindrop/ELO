@@ -345,7 +345,7 @@ export interface CreateStructuredChatInput {
   runSetup?: boolean;
   agent: StructuredChatAgent;
   model?: string;
-  effort?: NewSessionEffort;
+  effort?: NewSessionEffort | "auto";
   permission?: NewSessionPermission;
   /** The first message; absent: the chat starts and waits. */
   prompt?: string;

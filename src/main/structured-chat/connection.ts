@@ -113,6 +113,8 @@ export interface ChatConnection {
   setOptions?(options: { model?: string; effort?: NewSessionEffort | "auto" }): Promise<{
     model?: string;
     effort?: NewSessionEffort | "auto";
+    /** Model committed before the effort RPC failed. */
+    effortError?: Error;
     optionState?: ChatOptionState;
   }>;
   /** Resolves once the underlying connection process has fully exited (used before cross-agent switch). */

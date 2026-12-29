@@ -37,6 +37,7 @@ function setup() {
     { provider: "antigravity", id: "agy-model", label: "AGY model", supportedEfforts: ["auto", "high"] },
     { provider: "openai", id: "gpt-discovered", label: "Discovered model", supportedEfforts: [] },
   ];
+  const invalidate = vi.fn();
   const get = vi.fn(async () => models);
   const getSnapshot = vi.fn(async () => snapshot());
   const settings: PluginModelSettings = {
@@ -47,9 +48,9 @@ function setup() {
   const env: NodeJS.ProcessEnv = {};
   const findCli = vi.fn(async (_provider: string): Promise<string | undefined> => "/test/cli");
   const service = new DailyChatModelCatalogService({
-    brainModelCatalog: { get }, providerAccounts: { getSnapshot }, settings: () => settings, hasSecret, env, findCli,
+    brainModelCatalog: { get, invalidate }, providerAccounts: { getSnapshot }, settings: () => settings, hasSecret, env, findCli,
   });
-  return { service, settings, get, getSnapshot, hasSecret, env, findCli };
+  return { service, settings, invalidate, get, getSnapshot, hasSecret, env, findCli };
 }
 
 describe("DailyChatModelCatalogService", () => {
@@ -142,6 +143,22 @@ describe("DailyChatModelCatalogService", () => {
     }
     findCli.mockResolvedValue(undefined);
     expect((await service.list(true)).some((option) => option.driver === provider)).toBe(false);
+  });
+
+  it("does not retain a default-only AGY catalog after a transient discovery failure", async () => {
+    const { service, get } = setup();
+    get.mockResolvedValueOnce([{ provider: "antigravity", id: "", label: "Default", isDefault: true, supportedEfforts: [] }]);
+    expect((await service.list()).find((option) => option.driver === "antigravity")?.model).toBe("");
+    expect((await service.list()).find((option) => option.driver === "antigravity")?.model).toBe("agy-model");
+  });
+
+  it("preserves variants and refreshes discovery along with the daily cache", async () => {
+    const { service, get, invalidate } = setup();
+    const agy = (await get()).find((model) => model.provider === "antigravity")!;
+    agy.variants = { high: "agy-model-high" };
+    expect((await service.list()).find((option) => option.provider === "antigravity")?.variants).toEqual(agy.variants);
+    await service.list(true);
+    expect(invalidate).toHaveBeenCalledOnce();
   });
 
   it("offers installed Antigravity models under the system account and falls back when discovery is empty", async () => {

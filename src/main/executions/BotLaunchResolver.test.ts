@@ -1,3 +1,6 @@
+import cases from "../../../tests/fixtures/agent-selection-parity.json";
+import type { ReasoningEffort } from "../../shared/bot-contracts";
+import { agentLaunchCommand } from "../sessions/agent-launch";
 import { describe, expect, it } from "vitest";
 import { mergeBotAgentModels, resolveBotLaunch, type BotLaunchInput } from "./BotLaunchResolver";
 
@@ -7,6 +10,17 @@ const bot = { defaultAgent: "claude", model: "legacy-claude", agentModels: { cla
 function launch(input: Partial<BotLaunchInput> = {}) { return resolveBotLaunch({ availableBackends: backends, ...input }); }
 
 describe("resolveBotLaunch", () => {
+  it.each(cases)("shares Codex effort precedence and flags with Rust: %j", (entry) => {
+    const result = launch({
+      conversation: { brainProvider: "codex", reasoningEffort: entry.conversation as ReasoningEffort },
+      bot: { defaultAgent: "codex", reasoningEffort: entry.bot as ReasoningEffort },
+      hostDefaults: { codex: { effort: entry.host } },
+    });
+    expect(result.effort).toBe(entry.expected);
+    expect(agentLaunchCommand("codex", { effort: result.effort === "auto" ? undefined : result.effort }))
+      .toBe(["codex", ...entry.args].join(" "));
+  });
+
   it("resolves message, Bot, conversation, then the default Agent", () => {
     expect(launch({ bot, conversation, messageOverride: { agentId: "antigravity" } })).toEqual({ requestedAgentId: "antigravity", effectiveAgentId: "antigravity", resolvedFrom: { agent: "messageOverride" } });
     expect(launch({ bot, conversation })).toMatchObject({ requestedAgentId: "claude", effectiveAgentId: "claude", model: "saved-claude", resolvedFrom: { agent: "bot" } });

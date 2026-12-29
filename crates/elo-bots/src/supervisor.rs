@@ -222,6 +222,32 @@ pub fn resolve_launch(
     })
 }
 
+#[test]
+fn shared_codex_effort_precedence() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/agent-selection-parity.json"
+    ))
+    .unwrap();
+    for case in cases {
+        let bot = serde_json::from_value(json!({
+            "name":"bot", "defaultAgent":"codex", "reasoningEffort":case["bot"]
+        }))
+        .unwrap();
+        let room = serde_json::from_value(json!({
+            "kind":"direct", "name":"room", "brainProvider":"codex", "reasoningEffort":case["conversation"]
+        })).unwrap();
+        let agent = AgentCapability {
+            id: "codex".into(),
+            available: true,
+            enforces_read_only: true,
+            model: None,
+            effort: Some(case["host"].as_str().unwrap().into()),
+        };
+        let launch = resolve_launch(None, &bot, &room, &[agent], false).unwrap();
+        assert_eq!(json!(launch.effort), case["expected"]);
+    }
+}
+
 pub struct BotSupervisor {
     store: Arc<dyn BotStoreApi>,
     runtime: Arc<dyn BotAgentRuntime>,

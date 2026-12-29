@@ -28,3 +28,14 @@ describe("Agent launch model choices", () => {
     expect(launchModelEfforts(terminalAgent("gemini"), "gemini-2.5-pro", options)).toEqual([]);
   });
 });
+
+it("resolves embedded effort IDs and honors explicit empty family metadata", () => {
+  const agent = terminalAgent("antigravity");
+  const options = launchModelOptions(agent, [
+    { provider: "antigravity", id: "neon", label: "Neon", supportedEfforts: ["high", "xhigh"], variants: { xhigh: "neon-xhigh" } },
+    { provider: "antigravity", id: "", label: "Default", supportedEfforts: [] },
+  ]);
+  expect(launchModelEfforts(agent, "neon-xhigh", options)).toEqual(["high", "xhigh"]);
+  expect(launchModelEfforts(agent, "", options)).toEqual([]);
+  expect(launchModelEfforts(agent, "orchestrator", options)).toEqual([]);
+});

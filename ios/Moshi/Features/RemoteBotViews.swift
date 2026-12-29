@@ -429,9 +429,20 @@ private struct RemoteBotChat: View {
         return snapshot["bots"].array.first { $0["id"].string == id } ?? [:]
     }
     private var botName: String { bot["name"].string ?? conversation["name"].string ?? "Bot" }
+    private var matchingModel: JSONValue? {
+        let selected = conversation["brainModel"].string ?? ""
+        let candidates = modelOptions.filter { $0["provider"] == conversation["brainProvider"] }
+        if selected.isEmpty { return candidates.first { $0["isDefault"].bool } }
+        if let exact = candidates.first(where: { $0["id"].string == selected }) { return exact }
+        return candidates.first { option in
+            guard case .object(let variants) = option["variants"] else { return false }
+            return variants.values.contains(.string(selected))
+        }
+    }
+
     private var modelName: String {
         let selected = conversation["brainModel"].string ?? ""
-        if !selected.isEmpty { return modelOptions.first { $0["id"].string == selected }?["label"].string ?? selected }
+        if !selected.isEmpty { return matchingModel?["label"].string ?? selected }
         if conversation["brainProvider"].string == "claude" { return "Claude 默认模型" }
         return snapshot["defaultModelLabel"].string ?? "Codex"
     }
@@ -444,10 +455,7 @@ private struct RemoteBotChat: View {
     private var canAttachImages: Bool { store.capabilities.contains("mobile:bot-image-save") }
     /// The selected model's own effort list; an explicit empty array means no effort picker.
     private var supportedEfforts: [String] {
-        let selected = conversation["brainModel"].string ?? ""
-        let model = modelOptions.first { $0["id"].string == selected && !selected.isEmpty }
-            ?? modelOptions.first { $0["isDefault"].bool && $0["provider"] == conversation["brainProvider"] }
-        if let model, case .array(let raw) = model["supportedEfforts"] {
+        if let model = matchingModel, case .array(let raw) = model["supportedEfforts"] {
             return ["auto"] + raw.compactMap(\.string).filter { $0 != "auto" }
         }
         return ["auto", "low", "medium", "high"]

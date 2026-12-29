@@ -1,5 +1,6 @@
 import { MAX_ATTACHED_IMAGES } from "./image-limits";
 import { pluginModelChannels } from "./settings/plugin-model-channels";
+import type { NewSessionEffort } from "./contracts";
 import type { AgentBackendId, AgentChoiceOption, ApprovalRecord, ExecutionRecord, TakeoverTarget } from "./execution-contracts";
 
 /** "animal": one of the app's animal pictures, `avatar` being its id (shared/bot-animals). */
@@ -31,7 +32,7 @@ export const brainProviderLabels: Record<BrainProvider, { zh: string; en: string
   custom: { zh: "其他（OpenAI 兼容）", en: "Custom (OpenAI-compatible)" },
 };
 /** How hard the Bot's brain thinks; "auto" keeps Moshi's per-step defaults. */
-export type ReasoningEffort = "auto" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningEffort = "auto" | NewSessionEffort;
 export const reasoningEfforts: readonly ReasoningEffort[] = ["auto", "low", "medium", "high", "xhigh", "max"];
 
 /** Something attached to a message: a board task, a whole column, a host, a local text file, or a pasted image. */
@@ -544,6 +545,7 @@ export interface BrainModelOption {
   labelEn?: string;
   isDefault?: boolean;
   supportedEfforts: ReasoningEffort[];
+  variants?: Partial<Record<NewSessionEffort, string>>;
   /** Optional reason shown when a configured provider is not currently runnable. */
   unavailableReason?: string;
 }

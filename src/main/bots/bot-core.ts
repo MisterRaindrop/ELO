@@ -1,6 +1,8 @@
 // A Bot's identity and what it keeps, wired together for Core: soul, memory by topic, journal, skills,
 // tidy-ups and the new-Bot flow, with what each brain call reads about the Bot.
+import { isTerminalAgentId } from "../../shared/agent-catalog";
 import { randomUUID } from "node:crypto";
+import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import type { BotRecord, BrainProvider, ReasoningEffort } from "../../shared/bot-contracts";
 import type { BotSoulView } from "../../shared/bot-core-contracts";
 import type { Language } from "../../shared/contracts";
@@ -54,7 +56,12 @@ export function createBotCore(deps: {
     const bot = repository.getBot(botId);
     const direct = repository.snapshot().conversations.find((conversation) => conversation.kind === "direct" && conversation.memberIds.includes(botId));
     const model = direct?.brainModel ?? (bot?.defaultAgent === direct?.brainProvider ? bot?.model : undefined);
-    return { ...(direct ? { provider: direct.brainProvider } : {}), ...(model ? { model } : {}), effort: "low" };
+    const provider = direct?.brainProvider;
+    const selection = provider && isTerminalAgentId(provider)
+      ? resolveLaunchSelection(provider, { model, effort: "low" })
+      : undefined;
+    const effort = selection?.ok ? selection.effort : "low";
+    return { ...(provider ? { provider } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   };
   const tidyUp = new BotTidyUpService({
     core, memory, ...(deps.brain ? { brain: deps.brain } : {}), ...(deps.now ? { now: deps.now } : {}),

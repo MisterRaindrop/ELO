@@ -98,8 +98,9 @@ import { gitActionInvokeChannels } from "../../shared/git-actions";
 import { prReviewInvokeChannels } from "../../shared/pr-review";
 import { mcpAppInvokeChannels } from "../../shared/mcp-apps";
 import { registerMcpAppsIpc, type McpAppServerProvider } from "../mcp/mcp-apps-ipc";
+import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { agentPermissions, isStructuredChatAgentId, isTerminalAgentId, terminalAgentIds, terminalAgentLabel, type TerminalAgentId } from "../../shared/agent-catalog";
-import type { AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
+import { parseCommandOverride, parseExtraArgs, type AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
 import { isSafeAccountId, SYSTEM_ACCOUNT_ID, type ProviderAccountLaunchEnv } from "../../shared/provider-accounts";
 import type { GitActionsService } from "../workbench/git-actions";
 import { registerGitActionsIpc } from "./register-git-actions-ipc";
@@ -961,6 +962,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
           return { env, unset: accountUnset };
         }
       : undefined;
+    const builtin = isTerminalAgentId(input.agent) ? input.agent : undefined;
+    const defaults = builtin ? await dependencies.agentLaunchDefaults?.().catch(() => undefined) : undefined;
+    const preset = builtin ? defaults?.agents[builtin] : undefined;
     const pending = trackKeeperCreation(host);
     const outcome = await startNewSession({
       backends: {
@@ -979,7 +983,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
         await linkCreatedSession(input.taskId, session.id);
       },
       commands: dependencies.hostCommands ?? { run: () => Promise.reject(new Error("这个版本不能在主机上运行命令")) },
-      ...(dependencies.agentLaunchDefaults ? { launchDefaults: dependencies.agentLaunchDefaults } : {}),
+      ...(defaults ? { launchDefaults: async () => defaults } : {}),
       ...(dependencies.accountEnv ? { accountEnv: (agent, target) => chatRecord?.agent === agent
         ? dependencies.accountEnv!(agent, target, chatRecord.accountId ?? SYSTEM_ACCOUNT_ID)
         : dependencies.accountEnv!(agent, target) } : {}),
@@ -989,13 +993,24 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     // 「已启动 Agent」: a session that starts Claude Code or Codex, not a plain shell.
     if (input.agent !== "shell" && outcome.launch === "sent") dependencies.usageStats?.sessionStarted();
     if (input.agent !== "shell") {
+      const selection = builtin && outcome.launch === "sent"
+        ? resolveLaunchSelection(builtin, {
+          model: input.model,
+          effort: input.effort,
+          configuredArgs: [
+            ...(preset?.commandOverride?.trim() ? parseCommandOverride(preset.commandOverride).slice(1) : []),
+            ...(preset?.extraArgs?.trim() ? parseExtraArgs(preset.extraArgs) : []),
+          ],
+          mode: "normalize",
+        })
+        : undefined;
       rememberTerminalLaunch(outcome.session.id, {
         agent: input.agent,
         ...(input.prompt?.trim() ? { initialPrompt: input.prompt.trim() } : {}),
-        ...(input.model ? { model: input.model } : {}),
-        ...(input.effort ? { effort: input.effort } : {}),
+        ...(selection?.ok && selection.model ? { model: selection.model } : {}),
+        ...(selection?.ok && selection.effort ? { effort: selection.effort } : {}),
         ...(input.permission && input.permission !== "default" ? { permission: input.permission } : {}),
-        ...(chatRecord?.accountId ? { accountId: chatRecord.accountId } : {}),
+        ...(chatRecord?.accountId && chatRecord.agent === input.agent ? { accountId: chatRecord.accountId } : {}),
       });
     }
     dependencies.onSessionStarted?.({
