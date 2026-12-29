@@ -1,14 +1,27 @@
 /*
  * ELO v6 Flat (repo, host) Project List
  * A project and its sessions share one 34px spine: 10px inset + 16px folder + 8px gap.
- * 32px rows sit 1px apart inside a project and 14px of air separates projects.
+ * 32px rows sit 1px apart inside a project, collapsed folders keep the same 33px pitch
+ * (30px header + 3px gap), and an expanded project leaves 8px of breathing room below it.
  */
 
 .flat-projects {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 4px 0 14px;
+  gap: 3px;
+  padding: 4px 0 12px;
+}
+
+/* Give an expanded project or folder with visible children subtle breathing room before
+   the next sibling, while consecutive collapsed folders stay on the tight 33px pitch. */
+.flat-projects > .flat-project-group:has(.flat-project-group__items:not(:empty)) + *,
+.flat-projects > .flat-folder:has(.flat-project-row, .flat-project-group) + * {
+  margin-top: 5px;
+}
+
+/* Keep separate host sections visually distinct without widening collapsed headers. */
+.flat-projects > :not(.flat-folder__header) + .flat-folder__header {
+  margin-top: 7px;
 }
 
 /* One type size for the whole tree; the folder, indentation and ink carry the hierarchy.
@@ -331,13 +344,21 @@
   border-radius: 7px;
 }
 
-.flat-projects > .flat-folder__header:has(+ .flat-project-group, + .flat-projects__idle-toggle) {
-  margin-bottom: calc(3px - 14px);
+.flat-folder > .flat-folder__header + :is(.flat-project-row, .flat-project-group) {
+  margin-top: 2px;
 }
 
-/* Projects filed in a folder breathe like the ones in the list. */
-.flat-folder > :is(.flat-project-row, .flat-project-group) + .flat-project-group {
-  margin-top: 14px;
+.flat-folder > .flat-project-row + .flat-project-row {
+  margin-top: 1px;
+}
+
+/* Projects filed in a folder match the compact rhythm of the main list. */
+.flat-folder > .flat-project-group + .flat-project-group {
+  margin-top: 3px;
+}
+
+.flat-folder > :is(.flat-project-row, .flat-project-group:has(.flat-project-group__items:not(:empty))) + .flat-project-group {
+  margin-top: 8px;
 }
 
 .flat-folder__header[data-drop="before"] { box-shadow: 0 -2px var(--elo-blue); }

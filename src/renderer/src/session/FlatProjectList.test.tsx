@@ -317,7 +317,10 @@ describe("FlatProjectList", () => {
     expect(getComputedStyle(add).opacity).toBe("1");
     expect(getComputedStyle(row("Build")).minHeight).toBe("32px");
     expect(getComputedStyle(row("Build").parentElement!).gap).toBe("1px");
-    expect(getComputedStyle(document.querySelector(".flat-projects")!).gap).toBe("14px");
+    expect(getComputedStyle(document.querySelector(".flat-projects")!).gap).toBe("3px");
+    expect(stylesheet("./flat-project-list.css")).toContain(
+      ".flat-projects > .flat-project-group:has(.flat-project-group__items:not(:empty)) + *",
+    );
     const dot = (title: string) => getComputedStyle(within(row(title)).getByRole("img"));
     expect(dot("Build").background).toBe("var(--elo-blue)");
     expect(dot("Build").animation).toContain("elo-dot-pulse");
