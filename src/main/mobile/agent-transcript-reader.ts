@@ -655,7 +655,7 @@ try:
             head=old.get("head")
             if start>0 and isinstance(head,int) and not isinstance(head,bool) and 0<head<=131072:
                 f.seek(0); head_rows=[]; hat=0; kept=0; scan_limit=min(start,max(head,524288))
-                while hat<start and kept<head:
+                while hat<start and kept<head and hat<scan_limit:
                     remaining=start-hat
                     chunk_cap=min(remaining,head-kept)
                     line=f.readline(min(remaining,scan_limit-hat))
@@ -666,10 +666,9 @@ try:
                         except ValueError: value={"type":"moshi_invalid_record"}
                         if isinstance(value,dict): head_rows.append({"offset":hat,"value":value})
                         kept+=line_len
-                    elif kept>0:
+                    elif line_len<=head and kept>0:
                         break
                     hat+=line_len
-                    if hat>=scan_limit: break
             result=dict(extra,available=True,agent=agent,agentSessionID=sid,identity=identity,sampleOffsets=sample_offsets,restarted=restarted,
               start=start,end=at,size=info.st_size,records=rows)
             if mobile:

@@ -501,4 +501,179 @@ describe("SessionTitleService", () => {
     expect((await service.getSnapshot())["s-new"]?.title).toBe("CI 为什么不稳定");
     service.dispose();
   });
+
+  it("keeps the initial title locked when file-sample identity mutates across turns for the same agentSessionID", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "elo-stable-sid-"));
+    tempDirs.push(dir);
+    const cacheFile = join(dir, "session-titles.json");
+    const session = makeSession("s-grow", { agentType: "antigravity" });
+    let snapshot = makeSnapshot([session]);
+    let agentSessionID = "7d34091e-663b-4069-b76f-9ab59918cad6";
+    let identity = "1".repeat(64);
+    let nativeTitle: string | undefined = "今天天气如何";
+    let headEvents: Array<{ kind: string; text: string }> | undefined;
+    let events: Array<{ kind: string; text: string }> = [
+      { kind: "user", text: "今天天气如何" },
+      { kind: "assistant", text: "今天天气晴朗。" },
+    ];
+    const summarize = vi.fn(async () => ({ title: "最新算术题总结" }));
+
+    const service = new SessionTitleService({
+      cacheFile,
+      getSnapshot: () => snapshot,
+      readRecord: vi.fn(async () => ({
+        available: true,
+        agentSessionID,
+        identity,
+        nativeTitle,
+        ...(headEvents ? { headEvents } : {}),
+        events,
+      })),
+      aiSummary: {
+        isEnabled: () => true,
+        summarize,
+        peekTitle: () => undefined,
+        loadCachedSummaries: async () => undefined,
+      },
+      probeDebounceMs: 0,
+      antigravityFollowUpMs: 0,
+    });
+
+    service.observe(snapshot);
+    await vi.waitFor(async () => {
+      expect((await service.getSnapshot())["s-grow"]).toMatchObject({
+        title: "今天天气如何",
+        source: "native",
+        conversationId: agentSessionID,
+      });
+    });
+
+    // As the transcript crosses 64 KiB boundaries, `identity` mutates on every turn while
+    // `agentSessionID` stays stable. The sidebar title must remain locked to turn 1 even when
+    // the agent updates its native summary and the tail window only contains later tool/reply rows.
+    for (const [step, nextIdentity] of ["2".repeat(64), "3".repeat(64)].entries()) {
+      identity = nextIdentity;
+      nativeTitle = `这个算术题怎么解 ${step + 2}`;
+      headEvents = [{ kind: "user", text: "今天天气如何" }];
+      events = [{ kind: "assistant", text: `算术题解法 ${step + 2}` }];
+      snapshot = makeSnapshot([makeSession("s-grow", {
+        agentType: "antigravity",
+        runtimeState: step === 0 ? "working" : "idle",
+      })]);
+      service.observe(snapshot);
+      await vi.waitFor(async () => {
+        expect((await service.getSnapshot())["s-grow"]).toMatchObject({
+          title: "今天天气如何",
+          source: "native",
+          conversationId: agentSessionID,
+        });
+      });
+    }
+    expect(summarize).not.toHaveBeenCalled();
+
+    // A genuine conversation switch (new agentSessionID, e.g. /clear) unlocks and retitles once.
+    agentSessionID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    identity = "4".repeat(64);
+    nativeTitle = undefined;
+    headEvents = undefined;
+    events = [{ kind: "user", text: "全新的独立话题" }];
+    snapshot = makeSnapshot([makeSession("s-grow", { agentType: "antigravity", runtimeState: "completed" })]);
+    service.observe(snapshot);
+    await vi.waitFor(async () => {
+      expect((await service.getSnapshot())["s-grow"]).toMatchObject({
+        title: "全新的独立话题",
+        source: "rule",
+        conversationId: agentSessionID,
+      });
+    });
+    service.dispose();
+  });
+
+  it("migrates legacy 64-hex identity cache entries to agentSessionID without overwriting the locked title", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "elo-legacy-id-"));
+    tempDirs.push(dir);
+    const cacheFile = join(dir, "session-titles.json");
+    await writeFile(cacheFile, JSON.stringify({
+      version: 1,
+      entries: [[
+        "s-legacy",
+        {
+          title: "今天天气如何",
+          source: "rule",
+          conversationId: "a".repeat(64),
+          pendingReply: false,
+          updatedAt: 1000,
+        },
+      ]],
+    }));
+
+    const session = makeSession("s-legacy", { agentType: "codex" });
+    const snapshot = makeSnapshot([session]);
+    const stableId = "11111111-2222-4333-8444-555555555555";
+    const service = new SessionTitleService({
+      cacheFile,
+      getSnapshot: () => snapshot,
+      readRecord: vi.fn(async () => ({
+        available: true,
+        agentSessionID: stableId,
+        identity: "b".repeat(64),
+        nativeTitle: "算术题怎么解",
+        events: [
+          { kind: "user", text: "算术题怎么解" },
+          { kind: "assistant", text: "解法如下" },
+        ],
+      })),
+      probeDebounceMs: 0,
+      antigravityFollowUpMs: 0,
+    });
+
+    service.observe(snapshot);
+    await vi.waitFor(async () => {
+      expect((await service.getSnapshot())["s-legacy"]).toMatchObject({
+        title: "今天天气如何",
+        source: "rule",
+        conversationId: stableId,
+      });
+    });
+    service.dispose();
+  });
+
+  it("treats a later user prompt in headEvents as closing the first-turn window even when tail events have no user row", async () => {
+    const session = makeSession("s-head-later", { agentType: "antigravity" });
+    const summarize = vi.fn(async () => ({ title: "第二轮算术题" }));
+    const service = new SessionTitleService({
+      getSnapshot: () => makeSnapshot([session]),
+      readRecord: vi.fn(async () => ({
+        available: true,
+        agentSessionID: "22222222-3333-4444-8555-666666666666",
+        nativeTitle: "第二轮原生标题",
+        headEvents: [
+          { kind: "user", text: "今天天气如何" },
+          { kind: "assistant", text: "晴天" },
+          { kind: "user", text: "这个算术题怎么解" },
+        ],
+        events: [
+          { kind: "assistant", text: "这道算术题的答案是 42。" },
+        ],
+      })),
+      aiSummary: {
+        isEnabled: () => true,
+        summarize,
+        peekTitle: () => undefined,
+        loadCachedSummaries: async () => undefined,
+      },
+      probeDebounceMs: 0,
+      antigravityFollowUpMs: 0,
+    });
+
+    service.observe();
+    await vi.waitFor(async () => {
+      expect((await service.getSnapshot())["s-head-later"]).toMatchObject({
+        title: "今天天气如何",
+        source: "rule",
+      });
+    });
+    expect(summarize).not.toHaveBeenCalled();
+    service.dispose();
+  });
 });

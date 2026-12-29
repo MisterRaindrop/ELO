@@ -17,7 +17,7 @@ import type { ActivityAiSummaryService } from "./activity-ai-summary";
 import type { Language } from "../../shared/contracts";
 
 /** What `MobileSessionChat.read` answers: a page of the record's rows, or why there is none. */
-type RecordPage = { available?: unknown; reason?: unknown; events?: unknown; headEvents?: unknown; identity?: unknown; nativeTitle?: unknown };
+type RecordPage = { available?: unknown; reason?: unknown; events?: unknown; headEvents?: unknown; agentSessionID?: unknown; identity?: unknown; nativeTitle?: unknown };
 type ReadRecord = (input: { hostId: string; sessionId: string; cursor: string }) => Promise<unknown>;
 
 const previewCopy = {
@@ -231,7 +231,11 @@ export class ActivityPreviewReader {
       }
       const latest = latestAssistantText(page.events, language, redact);
       if (!latest) return { available: false, reason: previewCopy[language].noReply };
-      conversationId = typeof page.identity === "string" && page.identity.trim() ? page.identity.trim() : undefined;
+      conversationId = typeof page.agentSessionID === "string" && page.agentSessionID.trim()
+        ? page.agentSessionID.trim()
+        : typeof page.identity === "string" && page.identity.trim()
+          ? page.identity.trim()
+          : undefined;
       const nativeTitle = sanitizeNativeAgentTitle(page.nativeTitle, redact);
       const ruleTitle = extractActivityTitle(page.headEvents, redact) ?? extractActivityTitle(page.events, redact);
       const resolvedTitle = nativeTitle ?? ruleTitle;
