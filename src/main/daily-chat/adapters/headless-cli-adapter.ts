@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { resolveLaunchSelection } from "../../../shared/agent-launch-selection";
 import { brainProviderLabels } from "../../../shared/bot-contracts";
 import type { Language } from "../../../shared/contracts";
 import type {
@@ -157,13 +158,17 @@ function invocation(binding: Binding, prompt: string, language?: Language): { ar
       };
     case "opencode":
       return { args: ["run", "--pure", "--format", "json", ...modelArgs], input: prompt };
-    case "antigravity":
+    case "antigravity": {
+      const selection = resolveLaunchSelection("antigravity", { model, effort });
+      if (!selection.ok) throw new Error(selection.error);
       return {
         args: ["--input-format", "stream-json", "--output-format", "stream-json",
-          "--disable-slash-commands", "--mode", "plan", "--sandbox", ...modelArgs,
-          ...(effort && effort !== "auto" ? ["--effort", effort] : [])],
+          "--disable-slash-commands", "--mode", "plan", "--sandbox",
+          ...(selection.model ? ["--model", selection.model] : []),
+          ...(selection.effort ? ["--effort", selection.effort] : [])],
         input: `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`,
       };
+    }
   }
 }
 

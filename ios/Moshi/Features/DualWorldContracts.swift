@@ -136,6 +136,7 @@ enum MinimalEffortLevel: String, CaseIterable, Identifiable, Hashable, Sendable 
     case medium
     case high
     case xhigh
+    case max
 
     var id: String { rawValue }
 
@@ -146,15 +147,18 @@ enum MinimalEffortLevel: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .medium: "中"
         case .high: "高"
         case .xhigh: "极高"
+        case .max: "最高"
         }
     }
 
     init(apiValue: String) {
         switch apiValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "low", "minimal", "none": self = .low
+        case "low", "minimal": self = .low
+        case "none", "auto", "default": self = .auto
         case "medium": self = .medium
         case "high": self = .high
-        case "xhigh", "max": self = .xhigh
+        case "xhigh": self = .xhigh
+        case "max": self = .max
         default: self = .auto
         }
     }
@@ -172,21 +176,48 @@ struct MinimalAgentOption: Identifiable, Equatable, Hashable, Sendable {
     let agentCLI: String
     /// Optional DailyChatModelOption.id when mapped from live Mac models.
     let dailyChatModelID: String?
+    var launchModelID: String? = nil
+    var supportedEfforts: [MinimalEffortLevel] = []
+    var variants: [String: String] = [:]
+
+    var effortOptions: [MinimalEffortLevel] { [.auto] + supportedEfforts }
+
+    func validEffort(_ level: MinimalEffortLevel) -> MinimalEffortLevel {
+        supportedEfforts.contains(level) ? level : .auto
+    }
+
+    var cliModel: String {
+        if let launchModelID { return launchModelID }
+        guard let dailyChatModelID else { return "" }
+        if dailyChatModelID.hasPrefix("[") {
+            return (try? JSONDecoder().decode([String].self, from: Data(dailyChatModelID.utf8)))?.last ?? ""
+        }
+        return dailyChatModelID
+    }
+
+    func cliEffort(_ level: MinimalEffortLevel) -> String {
+        validEffort(level) == .auto ? "" : level.rawValue
+    }
 
     var displayName: String {
         model.isEmpty ? provider : "\(provider) \(model)"
     }
 
     func compactPillLabel(effort: MinimalEffortLevel) -> String {
-        effort == .auto ? shortLabel : "\(shortLabel) · \(effort.label)"
+        validEffort(effort) == .auto ? shortLabel : "\(shortLabel) · \(effort.label)"
     }
 
     static let defaults: [MinimalAgentOption] = [
-        .init(id: "claude-opus", brand: "claude", provider: "Claude", model: "Opus 4.7", shortLabel: "Opus", isClaude: true, agentCLI: "claude", dailyChatModelID: nil),
-        .init(id: "claude-sonnet", brand: "claude", provider: "Claude", model: "Sonnet 4.6", shortLabel: "Sonnet", isClaude: true, agentCLI: "claude", dailyChatModelID: nil),
-        .init(id: "codex", brand: "codex", provider: "Codex", model: "GPT-5.4", shortLabel: "GPT-5.4", isClaude: false, agentCLI: "codex", dailyChatModelID: nil),
-        .init(id: "gemini", brand: "gemini", provider: "Gemini", model: "3 Pro", shortLabel: "Gemini", isClaude: false, agentCLI: "gemini", dailyChatModelID: nil),
-        .init(id: "agy", brand: "antigravity", provider: "Antigravity", model: "Neon", shortLabel: "Neon", isClaude: false, agentCLI: "antigravity", dailyChatModelID: nil),
+        .init(id: "claude-opus", brand: "claude", provider: "Claude", model: "Opus 4.7", shortLabel: "Opus", isClaude: true, agentCLI: "claude", dailyChatModelID: nil,
+              launchModelID: "opus", supportedEfforts: [.low, .medium, .high, .max]),
+        .init(id: "claude-sonnet", brand: "claude", provider: "Claude", model: "Sonnet 4.6", shortLabel: "Sonnet", isClaude: true, agentCLI: "claude", dailyChatModelID: nil,
+              launchModelID: "sonnet", supportedEfforts: [.low, .medium, .high]),
+        .init(id: "codex", brand: "codex", provider: "Codex", model: "GPT-5.4", shortLabel: "GPT-5.4", isClaude: false, agentCLI: "codex", dailyChatModelID: nil,
+              launchModelID: "", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
+        .init(id: "gemini", brand: "gemini", provider: "Gemini", model: "3 Pro", shortLabel: "Gemini", isClaude: false, agentCLI: "gemini", dailyChatModelID: nil,
+              launchModelID: "", supportedEfforts: []),
+        .init(id: "agy", brand: "antigravity", provider: "Antigravity", model: "Neon", shortLabel: "Neon", isClaude: false, agentCLI: "antigravity", dailyChatModelID: nil,
+              launchModelID: "gemini-4-neon", supportedEfforts: [.low, .medium, .high, .xhigh]),
     ]
 }
 

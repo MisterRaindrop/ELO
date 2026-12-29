@@ -511,9 +511,9 @@ export class CodexChat implements ChatConnection {
     const state: ChatOptionState = {};
     if (options.model !== undefined) {
       this.modelOverride = options.model;
-      this.modelOverridePending = true;
+      this.modelOverridePending = Boolean(this.modelOverride);
       state.model = "next_turn";
-      this.sink.model(options.model);
+      if (options.model) this.sink.model(options.model);
     }
     if (options.effort !== undefined) {
       this.effortOverride = options.effort;
@@ -598,6 +598,17 @@ export class CodexChat implements ChatConnection {
       if (opened.sandbox?.type !== sandboxType || opened.approvalPolicy !== permissions.approvalPolicy ||
           (opened.approvalsReviewer != null && opened.approvalsReviewer !== "user")) {
         throw new Error("Codex 没有应用日常 Chat 的权限策略");
+      }
+    }
+    // Project resumes omit model. Carry explicit intent into the first turn, preserving live edits during open.
+    if (resume && !dailyPolicy) {
+      if (this.modelOverride === undefined && this.launch.model && this.launch.model !== opened.model) {
+        this.modelOverride = this.launch.model;
+        this.modelOverridePending = true;
+      }
+      if (this.effortOverride === undefined && this.launch.effort && this.launch.effort !== opened.reasoningEffort) {
+        this.effortOverride = this.launch.effort;
+        this.effortOverridePending = true;
       }
     }
     this.threadId = threadId;

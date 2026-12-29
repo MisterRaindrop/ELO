@@ -233,6 +233,20 @@ describe("DailyChatService", () => {
     await f.service.closeAll();
   });
 
+  it("accepts a legacy Antigravity tier and lets the family switch effort", async () => {
+    const f = fixture();
+    const choice = f.choices.find((item) => item.provider === "antigravity")!;
+    choice.variants = { xhigh: "agy-model-xhigh", high: "agy-model-high" };
+    choice.capabilities.supportedEfforts = ["high", "xhigh"];
+    const binding = { kind: "cli", provider: "antigravity", accountId: "system", model: "agy-model" } as const;
+    const { chat } = await f.service.createAndSend(f.request({ ...binding, model: "agy-model-xhigh", effort: "high" }));
+    expect(chat.binding).toMatchObject({ ...binding, effort: "xhigh" });
+    (await f.adapterFor(chat.id)).resolve();
+    await status(f.service, chat.id, "idle");
+    const next = await f.service.send({ chatId: chat.id, clientMessageId: "switch", text: "Continue", binding: { ...binding, effort: "high" } });
+    expect(next.chat.binding).toMatchObject({ ...binding, effort: "high" });
+  });
+
   it("returns models, persists acceptance before sending, and deduplicates concurrent and restarted drafts", async () => {
     const f = fixture();
     expect(await f.service.models({ refresh: true })).toEqual({ models: f.choices });

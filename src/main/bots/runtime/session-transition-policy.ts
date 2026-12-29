@@ -24,7 +24,7 @@ export const DEFAULT_BACKEND_CAPABILITIES = {
   codex: { ...nativeDefaults },
   claude: { ...nativeDefaults },
   acp: {
-    modelChange: "session_control", effortChange: "unsupported", resume: "negotiated",
+    modelChange: "session_control", effortChange: "session_control", resume: "negotiated",
     enforcesReadOnly: false, warmPool: false, images: false, reportsContextUsage: false,
   },
 } as const satisfies Record<string, SessionSelectionCapabilities>;

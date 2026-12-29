@@ -149,6 +149,29 @@ describe("terminalAgentLaunch", () => {
     expect(words(line)).toEqual(["env", "CLAUDE_CODE_USE_BEDROCK=1", "DISABLE_AUTOUPDATER=1", "claude", "--model", "sonnet", "--add-dir", "../my lib", "hi there"]);
   });
 
+  it("keeps AGY variants and fixed-budget models free of effort flags", () => {
+    for (const model of ["gemini-4-neon-xhigh", "gemini-pro-orchestrator-neon"]) {
+      expect(terminalAgentLaunch("antigravity", { model, effort: "high", suppressUpdatePrompt: false }).command).toBe(`agy --model ${model}`);
+    }
+    expect(terminalAgentLaunch("antigravity", { model: "gemini-4-neon", effort: "high", suppressUpdatePrompt: false }).command)
+      .toBe("agy --model gemini-4-neon --effort high");
+    expect(terminalAgentLaunch("antigravity", { effort: "low", suppressUpdatePrompt: false }).command).toBe("agy --effort low");
+  });
+
+  it("honors configured flags across overrides and extra arguments", () => {
+    expect(agentLaunchCommand("claude", { model: "opus@latest" })).toBe("claude --model opus@latest");
+    expect(terminalAgentLaunch("codex", {
+      commandOverride: "codex -m existing", extraArgs: "-c model_reasoning_effort=low", model: "other", effort: "high",
+    }).recipe?.args).toEqual(["-c", "model_reasoning_effort=low"]);
+    expect(terminalAgentLaunch("antigravity", {
+      suppressUpdatePrompt: false, extraArgs: "--model=gemini-4-neon-xhigh", model: "other", effort: "high",
+    }).command).toBe("agy --model=gemini-4-neon-xhigh");
+    expect(terminalAgentLaunch("antigravity", {
+      model: "gemini-4-neon", suppressUpdatePrompt: false, extraArgs: "--effort=low", effort: "high",
+    }).command)
+      .toBe("agy --model gemini-4-neon --effort=low");
+  });
+
   it("starts a catalog Agent with its model, effort and permission flags and its own prompt form", () => {
     expect(words(terminalAgentLaunch("gemini", { model: "gemini-2.5-pro", permission: "full", prompt: "review the diff" }).command))
       .toEqual(["gemini", "-m", "gemini-2.5-pro", "--yolo", "--prompt-interactive", "review the diff"]);

@@ -1,3 +1,4 @@
+import builtinAgents from "../../crates/elo-agents/src/builtin_agents.json";
 import { describe, expect, it } from "vitest";
 import {
   acpAgents,
@@ -114,4 +115,9 @@ it("infers only complete known agent suffixes in generated session names", () =>
   for (const name of ["codex", "project-codex-helper", "project-not-an-agent", "project-my-claude-copy", "-codex"]) expect(inferAgentFromSessionName(name)).toBeUndefined();
   for (const command of ["zsh", "bash", "vim", "/bin/sleep"]) expect(inferAgentFromSessionName("custom-codex", command)).toBeUndefined();
   expect(inferAgentFromSessionName("project-codex", "node")).toBe("codex");
+});
+
+it("matches all 44 Rust built-in agents across every catalog field", () => {
+  expect(terminalAgents).toHaveLength(44);
+  expect(terminalAgents).toEqual(builtinAgents);
 });

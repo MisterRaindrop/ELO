@@ -234,6 +234,22 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
 }
 
 describe("AutopilotEngine", () => {
+  it("scopes project model and effort to the default backend", () => {
+    const store = new InMemoryAutopilotStore();
+    store.projects.set("proj-1", makeProject({ defaultModel: "gpt", defaultEffort: "high" }));
+    const engine = new AutopilotEngine({
+      store, backends: new AgentBackendRegistry([]), worktrees: makeWorktreeStub(), control: makeControlStub(),
+      verifier: { runSuite: vi.fn(), runCrossReview: vi.fn() },
+    });
+    const input = { projectId: "proj-1", goal: "check" };
+    expect(engine.enqueue(input)).toMatchObject({ model: "gpt", effort: "high" });
+    const override = { ...input, backend: "claude" as const };
+    const run = engine.enqueue(override);
+    expect(run.model).toBeUndefined();
+    expect(run.effort).toBeUndefined();
+    expect(engine.enqueue({ ...override, model: "opus" }).model).toBe("opus");
+  });
+
   it.each(["unavailable", "probe failed"] as const)("reports a %s backend before preparing the workspace", async (problem) => {
     const store = new InMemoryAutopilotStore();
     store.projects.set("proj-1", makeProject());

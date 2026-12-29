@@ -671,10 +671,15 @@ export class BotRepository {
       this.setConversationOptions(conversation.parentId, options);
       return this.getConversation(id)!;
     }
-    const effort = options.reasoningEffort === undefined ? conversation.reasoningEffort : parseReasoningEffort(options.reasoningEffort);
     const approval = options.approvalLevel === undefined ? conversation.approvalLevel : parseLeadLevel(options.approvalLevel);
     const provider = options.brainProvider === undefined ? conversation.brainProvider : parseBrainProvider(options.brainProvider);
-    const model = options.brainModel === undefined ? conversation.brainModel : optionalText(options.brainModel, 160) || undefined;
+    const changedProvider = provider !== conversation.brainProvider;
+    const effort = options.reasoningEffort === undefined
+      ? changedProvider ? "auto" : conversation.reasoningEffort
+      : parseReasoningEffort(options.reasoningEffort);
+    const model = options.brainModel === undefined
+      ? changedProvider ? undefined : conversation.brainModel
+      : optionalText(options.brainModel, 160) || undefined;
     const linkedTargets = options.linkedTargets === undefined ? conversation.linkedTargets : parseLinkedTargets(options.linkedTargets);
     if (options.approvalLevel !== undefined && conversation.kind !== "direct") throw new Error("群聊的权限由主管设置决定");
     const parsedWorkspace = options.workspace === undefined ? conversation.workspace : options.workspace === null ? undefined : parseWorkspace(options.workspace);

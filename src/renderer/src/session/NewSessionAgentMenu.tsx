@@ -50,6 +50,7 @@ export interface NewSessionAgentMenuProps {
   catalogProviders?: ReadonlySet<string>;
   /** Named models from the live catalog for the chosen Agent. */
   builtinModels: readonly BrainModelOption[];
+  modelsLoading?: boolean;
   launchDefaults?: AgentLaunchDefaults;
   /** Runtime-registered custom agents from CustomAgentRegistry. */
   customAgents?: readonly CustomAgentDto[];
@@ -65,7 +66,7 @@ export interface NewSessionAgentMenuProps {
 }
 
 export function NewSessionAgentMenu({
-  t, agent, hostName, detection, catalogProviders, builtinModels, launchDefaults, customAgents, model, efforts, shownEffort,
+  t, agent, hostName, detection, catalogProviders, builtinModels, modelsLoading, launchDefaults, customAgents, model, efforts, shownEffort,
   onAgent, onModel, onEffort, onRefresh, onOpenGuide,
 }: NewSessionAgentMenuProps): React.JSX.Element {
   const [moreOpen, setMoreOpen] = useState(false);
@@ -125,6 +126,7 @@ export function NewSessionAgentMenu({
     setTyped("");
   };
 
+  const currentModel = model ? modelChoices.get(model)?.label ?? model : t.defaultModel;
   const catalog = (
     <>
       <div className="new-session__menu-heading new-session__menu-heading--row">
@@ -199,13 +201,24 @@ export function NewSessionAgentMenu({
       {hasModels ? (
         <div ref={modelGroup} role="group" aria-label={t.model}>
           <hr />
-          <div className="new-session__menu-heading"><AgentMark agent={spec.id} /> {t.model}</div>
+          <div className="new-session__menu-heading new-session__menu-heading--row">
+            <span className="new-session__model-heading"><AgentMark agent={spec.id} /> {t.model}</span>
+            <button type="button" className="new-session__link-button new-session__model-jump" title={currentModel}
+              aria-label={`${t.model} · ${currentModel}`} onClick={() => {
+                const selected = modelGroup.current?.querySelector<HTMLElement>('[aria-checked="true"]');
+                selected?.focus({ preventScroll: true });
+                selected?.scrollIntoView?.({ block: "center" });
+              }}>
+              <span>{currentModel}</span><ChevronIcon size={12} />
+            </button>
+          </div>
           <MenuItem checked={!model} sub={t.defaultModelSub} onSelect={() => onModel("")}>{t.defaultModel}</MenuItem>
           {Array.from(modelChoices, ([id, { label, sub }]) => (
             <MenuItem key={id} checked={model === id} sub={sub} onSelect={() => onModel(id)}>{label}</MenuItem>
           ))}
+          {modelsLoading && modelChoices.size === 0 ? <div className="new-session__menu-note">{t.loadingModels}</div> : null}
           {model && !modelChoices.has(model) ? <MenuItem checked sub={t.otherModel}>{model}</MenuItem> : null}
-          {!builtin && spec.modelFlag ? (
+          {!builtin && agent !== "antigravity" && spec.modelFlag ? (
             <form className="new-session__model-input" onSubmit={(event) => { event.preventDefault(); useTyped(); }}>
               <input
                 aria-label={t.otherModel}
@@ -221,7 +234,6 @@ export function NewSessionAgentMenu({
     </>
   );
 
-  const currentModel = model ? modelChoices.get(model)?.label ?? model : t.defaultModel;
   return (
     <>
       <div className="new-session__agent-list">{catalog}</div>
@@ -229,16 +241,7 @@ export function NewSessionAgentMenu({
         <div className="new-session__thinking">
           <div className="new-session__thinking-head">
             <strong>{t.effort}</strong>
-            {hasModels ? (
-              <button type="button" className="new-session__link-button" title={currentModel}
-                aria-label={`${t.model} · ${currentModel}`} onClick={() => {
-                  const selected = modelGroup.current?.querySelector<HTMLElement>('[aria-checked="true"]');
-                  selected?.focus({ preventScroll: true });
-                  selected?.scrollIntoView?.({ block: "center" });
-                }}>
-                <span>{currentModel}</span><ChevronIcon size={12} />
-              </button>
-            ) : null}
+            <span>{t.efforts[shownEffort]}</span>
           </div>
           <div className="new-session__efforts" role="group" aria-label={t.effort}>
             {efforts.map((value) => (

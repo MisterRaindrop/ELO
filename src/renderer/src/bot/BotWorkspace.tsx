@@ -1,3 +1,4 @@
+import { findModelOption } from "../../../shared/agent-launch-selection";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { botRunsOnBackends } from "./bot-runs-on";
 import { createPortal } from "react-dom";
@@ -976,7 +977,8 @@ export function BotWorkspace({
       ?? (activeBot.model || (en ? `${brainProviderLabel(activeBot.defaultAgent, [], true)} (default)` : `${brainProviderLabel(activeBot.defaultAgent)}（默认）`)) }
     : undefined;
   const modelProvider = botModel?.provider ?? selectedProvider;
-  const botEffort = activeBot?.reasoningEffort;
+  const embedded = findModelOption(modelOptions, modelProvider, botModel ? activeBot?.model : activeConversation?.brainModel)?.embeddedEffort;
+  const botEffort = embedded ?? activeBot?.reasoningEffort;
   const filteredBots = state.bots.filter((bot) => {
     const query = contactSearch.trim().toLocaleLowerCase();
     return !query || `${bot.name} ${bot.responsibility}`.toLocaleLowerCase().includes(query);
@@ -1522,6 +1524,7 @@ export function BotWorkspace({
     setBotProfileTab(profileTab);
     setAvatarImages(bot.avatarKind === "image" ? avatarImageChoices(bot.avatar) : []);
     setAvatarImageError(undefined);
+    const saved = findModelOption(modelOptions, bot.defaultAgent ?? "", bot.model);
     setBotDraft({
       name: bot.name,
       avatar: bot.avatar,
@@ -1531,9 +1534,9 @@ export function BotWorkspace({
       environment: bot.environment,
       hostIds: bot.hostIds ?? [],
       defaultAgent: bot.defaultAgent ?? "",
-      model: bot.model ?? "",
+      model: saved?.option.id ?? bot.model ?? "",
       agentModels: { ...(bot.agentModels ?? {}) },
-      reasoningEffort: bot.reasoningEffort ?? "",
+      reasoningEffort: saved?.embeddedEffort ?? bot.reasoningEffort ?? "",
     });
     setConversationMenuOpen(false);
     setNewChatOpen(false);
@@ -2859,10 +2862,11 @@ export function BotWorkspace({
                               {options[0].accountLabel ? <span className="bot-composer__model-account">{options[0].accountLabel}</span> : null}
                             </div>
                             {options.map((option) => {
-                              const activeModelId = botModel ? activeBot?.model : activeConversation.brainModel;
+                              const activeModelId = botModel ? botSelectedModel?.id : selectedModel?.id;
                               const picked = modelProvider === provider && (activeModelId ? activeModelId === option.id : Boolean(option.isDefault));
                               const currentEffort = botEffort ?? activeConversation.reasoningEffort;
-                              const effortReset = currentEffort !== "auto" && !option.supportedEfforts.includes(currentEffort) ? { reasoningEffort: "auto" as const } : {};
+                              const reset = modelProvider !== provider || (currentEffort !== "auto" && !option.supportedEfforts.includes(currentEffort));
+                              const effortReset = reset ? { reasoningEffort: "auto" as const } : embedded ? { reasoningEffort: embedded } : {};
                               return (
                                 <button type="button" role="menuitemradio" aria-checked={picked} disabled={Boolean(option.unavailableReason)} className={picked ? "selected" : ""} key={`${provider}/${option.id || "default"}`} onClick={() => {
                                   if (activeBot && activeConversation.kind === "direct" && activeBot.defaultAgent) {
@@ -2897,10 +2901,10 @@ export function BotWorkspace({
                           const activeEffort = botEffort ?? activeConversation.reasoningEffort;
                           return (
                             <button type="button" role="menuitemradio" aria-checked={activeEffort === effort} className={activeEffort === effort ? "selected" : ""} key={effort} onClick={() => {
-                              if (activeBot && activeConversation.kind === "direct" && activeBot.reasoningEffort) {
-                                void run(() => client.updateBot(activeBot.id, { ...activeBot, reasoningEffort: effort }));
+                              if (activeBot && activeConversation.kind === "direct" && (activeBot.reasoningEffort || (botModel && embedded))) {
+                                void run(() => client.updateBot(activeBot.id, { ...activeBot, model: botSelectedModel?.id ?? activeBot.model, reasoningEffort: effort }));
                               }
-                              setConversationOption({ reasoningEffort: effort });
+                              setConversationOption({ ...(embedded && !botModel ? { brainModel: selectedModel?.id } : {}), reasoningEffort: effort });
                               setComposerChoiceMenu(undefined);
                             }}>
                               <span>{effortLabels[lang][effort]}</span><span aria-hidden="true">{activeEffort === effort ? "✓" : ""}</span>

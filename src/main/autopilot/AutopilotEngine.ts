@@ -599,6 +599,10 @@ export class AutopilotEngine {
     const readOnly = input.readOnly ?? kind === "audit";
     const createdAt = this.isoNow();
 
+    const defaultBackend = project.defaultBackend ?? settings.defaultBackend;
+    const backend = input.backend ?? defaultBackend;
+    const model = input.model ?? (backend === defaultBackend ? project.defaultModel : undefined);
+    const effort = input.effort ?? (backend === defaultBackend ? project.defaultEffort : undefined);
     const run: AutopilotRun = {
       id: randomUUID(),
       projectId: project.id,
@@ -609,9 +613,9 @@ export class AutopilotEngine {
       kind,
       trigger: input.trigger ?? "manual",
       readOnly,
-      backend: input.backend ?? project.defaultBackend ?? settings.defaultBackend,
-      ...(input.model ?? project.defaultModel ? { model: input.model ?? project.defaultModel } : {}),
-      ...(input.effort ?? project.defaultEffort ? { effort: input.effort ?? project.defaultEffort } : {}),
+      backend,
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
       state: "queued",
       rounds: 0,
       maxRounds: settings.defaultMaxRounds,

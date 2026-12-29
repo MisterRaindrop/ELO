@@ -124,6 +124,31 @@ function makeDeps(): HandoffIpcDependencies & {
 }
 
 describe("registerHandoffIpc", () => {
+  it("isolates cross-agent chat and side chat and preserves explicit auto", async () => {
+    const deps = makeDeps();
+    const record = await deps.structuredChats!.getRecord!("chat-1");
+    deps.structuredChats!.getRecord = async () => ({ ...record!, effort: "high" });
+    const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, value: unknown) => unknown>();
+    registerHandoffIpc((ch, fn) => handlers.set(ch, fn), deps);
+    const ev = {} as Electron.IpcMainInvokeEvent;
+    const input = { chatId: "chat-1", targetAgentType: "claude" };
+    await handlers.get(handoffChannels.handoff)!(ev, { ...input, targetMode: "chat" });
+    await handlers.get(handoffChannels.forkSideChat)!(ev, input);
+    expect(deps.createChat).toHaveBeenCalledTimes(2);
+    for (const [chat] of deps.createChat.mock.calls) {
+      expect(chat).toMatchObject({ agent: "claude" });
+      for (const key of ["model", "effort", "accountId"]) expect(chat).not.toHaveProperty(key);
+    }
+    await handlers.get(handoffChannels.handoff)!(ev, { ...input, targetMode: "chat", model: "opus", effort: "max" });
+    expect(deps.createChat).toHaveBeenLastCalledWith(expect.objectContaining({ model: "opus", effort: "max" }));
+    await handlers.get(handoffChannels.handoff)!(ev, { chatId: "chat-1", targetMode: "chat", effort: "auto" });
+    expect(deps.createChat).toHaveBeenLastCalledWith(expect.objectContaining({ effort: "auto", accountId: "work-acct" }));
+    await handlers.get(handoffChannels.handoff)!(ev, { ...input, targetMode: "terminal" });
+    const terminal = deps.startSessionMock.mock.calls[0]?.[0];
+    expect(terminal).toMatchObject({ agent: "claude" });
+    for (const key of ["model", "effort", "accountId", "continueChatId"]) expect(terminal).not.toHaveProperty(key);
+  });
+
   it("summarizes both terminal sessions and structured chats, respecting upToEventId", async () => {
     const deps = makeDeps();
     const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, value: unknown) => unknown>();
@@ -237,6 +262,27 @@ describe("registerHandoffIpc", () => {
     expect(result).toMatchObject({ targetMode: "chat", transcriptAvailable: false, prompt: "" });
     expect(deps.createChat).toHaveBeenCalledWith(expect.objectContaining({ agent: "antigravity", permission: "auto" }));
     expect(deps.createChat.mock.calls[0]![0]).not.toHaveProperty("prompt");
+  });
+
+  it("drops conflicting effort both at terminal launch and on return to chat", async () => {
+    const deps = makeDeps();
+    const record = await deps.structuredChats!.getRecord!("chat-1");
+    const model = "gemini-4-neon-xhigh";
+    deps.structuredChats!.getRecord = async () => ({ ...record!, agent: "antigravity", model, effort: "high" });
+    const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, value: unknown) => unknown>();
+    registerHandoffIpc((ch, fn) => handlers.set(ch, fn), deps);
+    const ev = {} as Electron.IpcMainInvokeEvent;
+    const invoke = handlers.get(handoffChannels.handoff)!;
+    await invoke(ev, { chatId: "chat-1", targetMode: "terminal" });
+    expect(deps.startSessionMock.mock.calls[0]?.[0]).toMatchObject({ model });
+    expect(deps.startSessionMock.mock.calls[0]?.[0]).not.toHaveProperty("effort");
+    const session = deps.getSnapshot().hosts[0]!.sessions[0]!;
+    session.id = "term-new";
+    session.agentType = "antigravity";
+    deps.readTerminalTranscript = async () => undefined;
+    await invoke(ev, { sessionId: session.id, targetMode: "chat" });
+    expect(deps.createChat.mock.calls[0]?.[0]).toMatchObject({ model });
+    expect(deps.createChat.mock.calls[0]?.[0]).not.toHaveProperty("effort");
   });
 
   it("preserves pinned account and read-only permission across Chat -> Terminal -> Chat round trip", async () => {

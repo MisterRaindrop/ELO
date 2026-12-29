@@ -39,6 +39,27 @@ struct W03DailyChatCoreTests {
         }
     }
 
+    @Test func legacyVariantsMatchOnlyTheirProviderAndAccount() throws {
+        let raw = #"""
+        {
+          "id":"[\"antigravity\",\"a\",\"neon\"]", "driver":"antigravity",
+          "providerLabel":"Antigravity", "label":"Neon", "status":"ready",
+          "binding":{"kind":"cli","provider":"antigravity","accountId":"a","model":"neon"},
+          "variants":{"xhigh":"neon-xhigh"},
+          "capabilities":{"supportsImages":true,"supportsEffort":true,"supportedEfforts":["xhigh"]}
+        }
+        """#
+        let family = try JSONDecoder().decode(DailyChatModelOption.self, from: Data(raw.utf8))
+        let saved: JSONValue = ["kind":"cli", "provider":"antigravity", "accountId":"a", "model":"neon-xhigh"]
+        #expect(family.matches(saved))
+        #expect(family.variantEffort(for: "neon-xhigh") == "xhigh")
+        #expect(!family.matches(["kind":"cli", "provider":"codex", "accountId":"a", "model":"neon-xhigh"]))
+        #expect(!family.matches(["kind":"cli", "provider":"antigravity", "accountId":"b", "model":"neon-xhigh"]))
+        let options = [model("ready", binding: ["provider": "codex", "model": "neon-xhigh"]), family]
+        #expect(DailyChatModelOption.resolve(savedID: #"["antigravity","a","neon-xhigh"]"#, in: options) == family)
+        #expect(DailyChatModelOption.resolve(savedID: #"["antigravity","a","removed"]"#, in: options) == family)
+    }
+
     @Test func bindingIdentityIgnoresEffortButIncludesAccountAndEndpoint() {
         let fields: [String: JSONValue] = [
             "kind": "cli", "provider": "codex", "model": "mini", "accountId": "a", "endpointFingerprint": "host"

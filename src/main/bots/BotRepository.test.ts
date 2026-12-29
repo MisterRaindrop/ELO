@@ -319,6 +319,9 @@ describe("BotRepository", () => {
         .toMatchObject({ brainProvider, brainModel: "provider-model" });
       // Updating another option must keep the provider loaded from storage.
       expect(repository.setConversationOptions(conversationId!, { reasoningEffort: "high" }).brainProvider).toBe(brainProvider);
+      const changed = repository.setConversationOptions(conversationId!, { brainProvider: brainProvider === "codex" ? "antigravity" : "codex" });
+      expect(changed.brainModel).toBeUndefined();
+      expect(changed.reasoningEffort).toBe("auto");
     } finally {
       reopened.close();
     }

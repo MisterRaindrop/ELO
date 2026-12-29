@@ -230,6 +230,7 @@ interface NativeTurn {
   assertOwner(): void;
   sent(): void;
   accepted(): void;
+  selected: NonNullable<AgentRunInput["onSelection"]>;
   finish(status: TurnEndStatus): void;
   release(): void;
 }
@@ -2795,6 +2796,7 @@ export class BotSupervisor {
     const checkoutRoot = execution.worktree?.path ?? key.cwd;
     const inputMessageSeq = this.nativeInputSeq(execution);
     let fence: number | undefined;
+    const previousTurn = turnRuns?.latestVisibleTurn(sessionId);
     let modelSwitch: TurnModelSwitch | undefined;
     let access: ReturnType<BotSupervisor["executionMcp"]> = {};
     try {
@@ -2812,7 +2814,7 @@ export class BotSupervisor {
           allowedTools: [...(access.mcp?.tools ?? [])],
           readableScopes: access.mcp ? [`conversation:${conversationId}`, `bot:${botId}`] : [],
         });
-        modelSwitch = computeModelSwitch(turnRuns?.latestVisibleTurn(sessionId), selection);
+        modelSwitch = computeModelSwitch(previousTurn, selection);
         turnRuns?.createTurn({
           turnId, executionId: execution.id, sessionId, ownerEpoch, sessionEpoch: generation, inputMessageSeq, readOnly,
           effectiveProvider: selection.provider, effectiveModel: selection.model, effectiveEffort: selection.effort,
@@ -2833,6 +2835,14 @@ export class BotSupervisor {
     };
     return {
       turnId, modelSwitch, mcp: access.mcp, sent: markSent, assertOwner,
+      selected(model, effort) {
+        if (released || accepted) return;
+        assertOwner();
+        runtime.db?.prepare(`UPDATE turn_runs SET effective_model = ?, effective_effort = ?
+          WHERE turn_id = ? AND owner_epoch = ? AND finished_at IS NULL`).run(model ?? null, effort, turnId, ownerEpoch);
+        modelSwitch = computeModelSwitch(previousTurn, { provider: selection.provider, model, effort });
+        this.modelSwitch = modelSwitch;
+      },
       spawned: (proc) => {
         if (released) return;
         assertOwner();
@@ -2967,7 +2977,7 @@ export class BotSupervisor {
         hostDefaults: await this.options.hostDefaults?.(), readOnly,
         availableBackends: [{ id: backend.id, available: true, enforcesReadOnly: backend.capabilities.enforcesReadOnly }] });
       const model = launch.model;
-      let effectiveEffort = launch.effort ?? thinking.effort;
+      const effectiveEffort = launch.effort ?? thinking.effort;
       const autoMode = this.autoApproves(execution);
       const fullAccess = !readOnly && this.isFullAccess(execution);
       const readOnlySource = readOnly ? (conversationIsReadOnly(conversation) ? "conversation" : "task") : undefined;
@@ -2979,9 +2989,9 @@ export class BotSupervisor {
       if (sessionKey && (runtime?.switches?.isEnabled(BotRuntimeSwitchKey.CapabilitySwitching) ?? true)) {
         const logicalSessionId = JSON.stringify([sessionKey.conversationId, sessionKey.botId, sessionKey.targetSessionId]);
         const priorTurn = runtime?.turnRuns?.latestVisibleTurn(logicalSessionId);
-        const capabilities = backend.id.startsWith("acp:")
-          ? DEFAULT_BACKEND_CAPABILITIES.acp
-          : (DEFAULT_BACKEND_CAPABILITIES[backend.id as keyof typeof DEFAULT_BACKEND_CAPABILITIES] ?? DEFAULT_BACKEND_CAPABILITIES.codex);
+        const capabilities = backend.id === "codex" || backend.id === "claude"
+          ? DEFAULT_BACKEND_CAPABILITIES[backend.id]
+          : DEFAULT_BACKEND_CAPABILITIES.acp;
         const currentSnapshot = priorTurn ? {
           principalId: "owner", sessionSlot: sessionKey.targetSessionId, hostId: execution.hostId,
           location: location.kind, cwd: execution.cwd, accountId: accountFingerprint,
@@ -2994,13 +3004,7 @@ export class BotSupervisor {
           location: location.kind, cwd: execution.cwd, accountId: accountFingerprint,
           provider: backend.id, model, effort: effectiveEffort, readOnly, autoMode, fullAccess,
         }, capabilities);
-        if (decision.action === "reject" && decision.reasonCode === "BACKEND_CAPABILITY_UNSUPPORTED"
-          && capabilities.effortChange === "unsupported" && effectiveEffort && effectiveEffort !== "auto") {
-          this.once(execution, `effort_unsupported:${backend.id}:${effectiveEffort}`, this.language === "en"
-            ? `${backend.label} does not support reasoning effort "${effectiveEffort}". Continuing with default effort.`
-            : `${backend.label} 不支持设置思考深度「${effectiveEffort}」，本次将按默认深度运行。`);
-          effectiveEffort = "auto";
-        } else if (decision.action === "evict_and_resume" && resumeSessionId && backend.evictSession) {
+        if (decision.action === "evict_and_resume" && resumeSessionId && backend.evictSession) {
           await backend.evictSession({ sessionId: resumeSessionId, cwd: execution.cwd }).catch(() => undefined);
         }
       }
@@ -3098,10 +3102,13 @@ export class BotSupervisor {
         fullAccess,
         onAutoDenied: (reason) => this.say(execution, (this.language === "en" ? `Claude auto mode rejected an action: ${clip(reason, 200)}. The agent will try a different approach.` : `Claude 的 auto 模式拒绝了一步操作：${clip(reason, 200)}。已退回给 Agent 换个做法。`), undefined, "system"),
         onBlocked: (action) => this.recordBlocked(execution, action),
+        onSelection: (chosenModel, chosenEffort) => {
+          if (!controller.signal.aborted) turn?.selected(chosenModel, chosenEffort);
+        },
         onEvent: (key, event) => {
           if (controller.signal.aborted) return;
           hear();
-          if (event.type !== "error") turn?.accepted();
+          if (event.type !== "error" && key !== "acp-effort") turn?.accepted();
           this.options.store.queueRuntimeEvent({ id: `${execution.id}:${backend.id}:${key}`, executionId: execution.id, ...event });
         },
         onSession: (sessionId) => {

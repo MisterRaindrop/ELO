@@ -3,6 +3,8 @@ import { constants } from "node:fs";
 import { access, readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { NEW_SESSION_EFFORTS } from "../../shared/contracts";
+import { fixedEffortForModel } from "../../shared/agent-launch-selection";
 import { brainProviderLabels, brainProviders, type BrainModelOption, type BrainProvider, type ReasoningEffort } from "../../shared/bot-contracts";
 import type { AccountProviderId, ProviderAccountLaunchEnv, ProviderAccountsSnapshot } from "../../shared/provider-accounts";
 import type { PluginModelCatalog, PluginModelCatalogRequest } from "../../shared/plugins/plugin-model-catalog";
@@ -11,7 +13,7 @@ import {
   pluginModelBaseUrlProblem, pluginModelProviderInfo, readPluginModelSettings,
   type PluginModelProvider, type PluginModelSettings,
 } from "../../shared/plugins/plugin-model-settings";
-import { loginEnvironment } from "../login-environment";
+import { loginEnvironment, withLoopbackNoProxy } from "../login-environment";
 import { claudeModelOptionsFromCatalog, topLevelModel } from "./BotBrain";
 
 export interface BrainModelCatalogDeps {
@@ -28,36 +30,81 @@ export interface BrainModelCatalogDeps {
   readCodexModels?: (env: NodeJS.ProcessEnv) => Promise<BrainModelOption[]>;
   readClaudeModels?: (env: NodeJS.ProcessEnv) => Promise<BrainModelOption[]>;
   readAntigravityModels?: (env: NodeJS.ProcessEnv) => Promise<BrainModelOption[]>;
+  antigravityTimeoutMs?: number;
 }
 
-const allEfforts: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
+const allEfforts: readonly ReasoningEffort[] = NEW_SESSION_EFFORTS;
 const standardEfforts: ReasoningEffort[] = ["low", "medium", "high"];
+const ANTIGRAVITY_MODELS_TIMEOUT_MS = 25_000;
 const antigravityCache = new Map<string, { expiresAt: number; models: Promise<BrainModelOption[]> }>();
+const antigravityLastGood = new Map<string, BrainModelOption[]>();
 
-function antigravityEfforts(id: string): ReasoningEffort[] {
-  return /orchestrator/iu.test(id) ? [] : [...standardEfforts];
+function antigravityFamilies(rows: BrainModelOption[]): BrainModelOption[] {
+  const ids = new Set<string>();
+  const repeated = new Set<string>();
+  const groups = new Map<string, { row: BrainModelOption; label: string; tier: string }[]>();
+  for (const row of rows) {
+    if (ids.has(row.id)) repeated.add(row.id);
+    ids.add(row.id);
+    const suffix = /^(.+)-(low|medium|high|xhigh|max)$/u.exec(row.id);
+    const label = /^(.+?)\s*\((Low|Medium|High|XHigh|Extra|Max)\)$/u.exec(row.label);
+    if (!suffix || !label) continue;
+    const [, stem, tier] = suffix;
+    const level = label[2] === "Extra" ? "xhigh" : label[2].toLowerCase();
+    if (tier !== level) continue;
+    const siblings = groups.get(stem) ?? [];
+    siblings.push({ row, label: label[1].trim(), tier });
+    groups.set(stem, siblings);
+  }
+  const merged = new Map<BrainModelOption, BrainModelOption>();
+  for (const [id, siblings] of groups) {
+    if (ids.has(id) || siblings.length < 2) continue;
+    const label = siblings[0].label;
+    if (siblings.some((item) => repeated.has(item.row.id) || item.label !== label)) continue;
+    const tiers = new Map(siblings.map((item) => [item.tier, item.row.id]));
+    const supportedEfforts = NEW_SESSION_EFFORTS.filter((tier) => tiers.has(tier));
+    if (supportedEfforts.length !== siblings.length) continue;
+    const variants = Object.fromEntries(supportedEfforts.map((tier) => [tier, tiers.get(tier)]));
+    const family = { ...siblings[0].row, id, label, supportedEfforts, variants };
+    for (const { row } of siblings) merged.set(row, family);
+  }
+  return [...new Set(rows.map((row) => merged.get(row) ?? row))];
 }
 
-async function readAntigravityModels(env: NodeJS.ProcessEnv, executable: string): Promise<BrainModelOption[]> {
+async function readAntigravityModels(
+  env: NodeJS.ProcessEnv,
+  executable: string,
+  timeoutMs = ANTIGRAVITY_MODELS_TIMEOUT_MS,
+): Promise<BrainModelOption[]> {
   const cached = antigravityCache.get(executable);
   if (cached && cached.expiresAt > Date.now()) return cached.models;
   const models = new Promise<BrainModelOption[]>((resolve, reject) => {
-    execFile(executable, ["models"], { env: { ...env }, encoding: "utf8", timeout: 8_000, killSignal: "SIGKILL", maxBuffer: 2_000_000 }, (error, stdout) => {
+    execFile(executable, ["models"], { env: withLoopbackNoProxy(env), encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 2_000_000 }, (error, stdout) => {
       if (error) { reject(error); return; }
-      resolve(stdout.split(/\r?\n/u).flatMap((line): BrainModelOption[] => {
+      resolve(antigravityFamilies(stdout.split(/\r?\n/u).flatMap((line): BrainModelOption[] => {
         const fields = line.split("\t");
         const id = fields[0]?.trim();
         const label = fields[1]?.trim();
         // Progress messages (including "Fetching available models...") are not TSV rows.
         if (fields.length !== 2 || !id || /\s/u.test(id) || !label) return [];
-        return [{ provider: "antigravity", id, label, catalogSource: "cli", supportedEfforts: antigravityEfforts(id) }];
-      }));
+        return [{ provider: "antigravity", id, label, catalogSource: "cli", supportedEfforts: [] }];
+      })));
     }).stdin?.end();
   });
   const entry = { expiresAt: Date.now() + 5 * 60_000, models };
   antigravityCache.set(executable, entry);
-  try { return await models; } catch (error) {
+  try {
+    const rows = await models;
+    if (rows.length) {
+      antigravityLastGood.set(executable, rows);
+      return rows;
+    }
     if (antigravityCache.get(executable) === entry) antigravityCache.delete(executable);
+    return antigravityLastGood.get(executable) ?? rows;
+  } catch (error) {
+    if (antigravityCache.get(executable) === entry) antigravityCache.delete(executable);
+    const fallback = antigravityLastGood.get(executable);
+    if (fallback?.length) return fallback;
     throw error;
   }
 }
@@ -228,13 +275,15 @@ export async function buildBrainModelCatalog(deps: BrainModelCatalogDeps): Promi
         const env = { ...baseEnv };
         const executable = await (deps.findCli ?? findCli)("agy", env);
         if (!executable) return [];
-        const discovered = await (deps.readAntigravityModels ? deps.readAntigravityModels(env) : readAntigravityModels(env, executable)).catch(() => []);
+        const discovered = await (deps.readAntigravityModels
+          ? deps.readAntigravityModels(env)
+          : readAntigravityModels(env, executable, deps.antigravityTimeoutMs)).catch(() => []);
         options = [
-          defaultOption(provider, "Antigravity（默认）", "Antigravity (default)", [...standardEfforts]),
+          defaultOption(provider, "Antigravity（默认）", "Antigravity (default)"),
           ...discovered.filter((option) => option.id.trim()).map((option) => ({
             ...option,
             isDefault: false,
-            supportedEfforts: option.supportedEfforts.length ? option.supportedEfforts : antigravityEfforts(option.id),
+            supportedEfforts: fixedEffortForModel(provider, option.id) ? [] : option.supportedEfforts,
           })),
         ].map((option) => ({ ...option, catalogSource: "cli" }));
       } else {
@@ -287,5 +336,9 @@ export async function buildBrainModelCatalog(deps: BrainModelCatalogDeps): Promi
 /** Rebuild on every request so account switches, settings and cached discoveries are reflected. */
 export class BrainModelCatalogService {
   constructor(private readonly deps: BrainModelCatalogDeps) {}
+  invalidate(): void {
+    antigravityCache.clear();
+    antigravityLastGood.clear();
+  }
   get(): Promise<BrainModelOption[]> { return buildBrainModelCatalog(this.deps); }
 }

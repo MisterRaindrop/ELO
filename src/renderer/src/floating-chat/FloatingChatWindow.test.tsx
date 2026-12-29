@@ -439,6 +439,19 @@ describe("FloatingChatWindow", () => {
     expect(client.send.mock.calls[0][0].binding).toEqual(api.binding);
   });
 
+  it.each(["neon-xhigh", "missing"])("restores %s within Antigravity", async (id) => {
+    const family: DailyChatModelOption = {
+      ...native, id: JSON.stringify(["antigravity", "system", "neon"]), model: "neon", label: "Neon",
+      provider: "antigravity", driver: "antigravity", variants: { xhigh: "neon-xhigh" },
+      binding: { kind: "cli", provider: "antigravity", accountId: "system", model: "neon" },
+    };
+    vi.mocked(localStorage.getItem).mockReturnValue(JSON.stringify({ modelId: JSON.stringify(["antigravity", "system", id]), effort: "high" }));
+    const { client } = await mount({}, mockClient([native, family]));
+    type("Question");
+    await enter();
+    expect(client.createAndSend.mock.calls[0][0].binding).toEqual({ ...family.binding, effort: id === "missing" ? "auto" : "xhigh" });
+  });
+
   it("uses a saved model, drops unsupported effort and omits native permissions for API chats", async () => {
     vi.mocked(localStorage.getItem).mockReturnValue(JSON.stringify({ modelId: api.id, effort: "high" }));
     const { client } = await mount();

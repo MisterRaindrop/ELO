@@ -282,7 +282,7 @@ describe("BotSupervisor completion paths", () => {
         await supervisor.tick();
         await supervisor.idle();
         expect(store.get(execution.id)?.state).toBe(state);
-      });
+      }, { timeout: 5_000 });
 
       if (mode === "supervised") {
         await waitForState("waiting_user");

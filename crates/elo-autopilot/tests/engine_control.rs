@@ -224,12 +224,15 @@ async fn engine_persists_failed_and_successful_iterations_and_approval() {
     );
     project(&engine, dir.path());
     engine.store().update(Entity::Project,"p",json!({
+        "defaultBackend":"codex", "defaultModel":"gpt", "defaultEffort":"high",
         "previewUrl":"http://localhost:4310/",
         "verifyCommands":[if cfg!(windows) { "if (-not (Test-Path verified)) { exit 3 }" } else { "test -f verified" }]
     })).unwrap();
     let id = new_run(&engine, "Fix design");
     let awaiting = engine.run_once(&id).await.unwrap();
     assert_eq!(awaiting["state"], "waiting_approval", "{awaiting}");
+    assert_eq!(awaiting["model"], "gpt");
+    assert_eq!(awaiting["effort"], "high");
     assert_eq!(awaiting["rounds"], 2);
     assert_eq!(awaiting["verifyRetries"], 1);
     let details = engine.store().run_detail(&id).unwrap();
@@ -622,9 +625,39 @@ async fn execution_resolves_contract_backend_and_read_only_before_driver_runs() 
         Language::En,
     );
     project(&engine, dir.path());
+    engine
+        .store()
+        .update(
+            Entity::Project,
+            "p",
+            json!({"defaultBackend":"codex", "defaultModel":"gpt", "defaultEffort":"high"}),
+        )
+        .unwrap();
+    let mut input = run_input("p", "Switch backend");
+    input.backend = Some("claude".into());
+    let switched = engine.create_run(input.clone()).unwrap();
+    assert!(switched["model"].is_null() && switched["effort"].is_null());
+    input.model = Some("opus".into());
+    assert_eq!(engine.create_run(input).unwrap()["model"], "opus");
+    let mut same = run_input("p", "Same backend");
+    same.backend = Some("codex".into());
+    let inherited = engine.create_run(same).unwrap();
+    assert_eq!(inherited["model"], "gpt");
+    assert_eq!(inherited["effort"], "high");
+    // An explicit choice may even equal the old backend's project default.
+    let mut custom = run_input("p", "Preserve explicit selection");
+    custom.effort = Some("high".into());
+    let queued = engine.create_run(custom).unwrap();
+    let explicit = engine
+        .run_once(queued["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(explicit["effort"], "high");
+    assert!(explicit["model"].is_null());
     let id = new_run(&engine, "Respect the project contract");
     let run = engine.run_once(&id).await.unwrap();
     assert_eq!(run["backend"], "claude");
+    assert!(run["model"].is_null() && run["effort"].is_null());
     assert_eq!(run["readOnly"], true);
     assert_eq!(run["state"], "inbox_ready");
     let mut input = run_input("p", "Override with disallowed backend");

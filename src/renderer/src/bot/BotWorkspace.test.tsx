@@ -1105,7 +1105,7 @@ describe("BotWorkspace", () => {
     fireEvent.click(within(group).getByRole("menuitemradio", { name: model.label }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(botChannels.setConversationOptions, {
       id: conversation.id, brainProvider: provider, brainModel: model.id,
-      ...(provider === "deepseek" ? {} : { reasoningEffort: "auto" }),
+      reasoningEffort: "auto",
     }));
     await waitFor(() => expect(screen.getByRole("button", { name: "模型" }).textContent).toContain(model.label));
     expect(document.querySelector(`.bot-composer__model-mark--${provider}`)).not.toBeNull();
@@ -1117,6 +1117,24 @@ describe("BotWorkspace", () => {
     fireEvent.click(screen.getByRole("button", { name: "思考深度" }));
     const effortMenu = document.querySelector<HTMLElement>(".bot-composer__choice-menu--effort")!;
     expect(within(effortMenu).getAllByRole("menuitemradio").map((option) => option.textContent?.replace("✓", ""))).toEqual(provider === "deepseek" ? ["自动", "高"] : ["自动"]);
+  });
+
+  it("marks the saved AGY tier as its family and sends a canonical model when changing the tier", async () => {
+    const models: BrainModelOption[] = [...providerModels(), {
+      provider: "antigravity", id: "neon", label: "Neon", supportedEfforts: ["high", "xhigh"],
+      variants: { xhigh: "neon-xhigh", high: "neon-high" },
+    }];
+    const client = multiProviderClient(models, { brainProvider: "antigravity", brainModel: "neon-xhigh", reasoningEffort: "high" });
+    const invoke = vi.spyOn(client, "invoke");
+    await renderWorkspace(client);
+    await waitFor(() => expect(screen.getByRole("button", { name: "模型" }).textContent).toContain("Neon"));
+    expect(within(openModelMenu()).getByRole("menuitemradio", { name: "Neon" }).getAttribute("aria-checked")).toBe("true");
+    const effort = screen.getByRole("button", { name: "思考深度" });
+    expect(effort.textContent).toContain("极高");
+    fireEvent.click(effort);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "高" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(botChannels.setConversationOptions,
+      expect.objectContaining({ brainModel: "neon", reasoningEffort: "high" })));
   });
 
   it("distinguishes same-named models from OpenAI and Custom without duplicate React keys", async () => {

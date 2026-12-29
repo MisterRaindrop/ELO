@@ -1,0 +1,6 @@
+[
+  { "conversation": "auto", "bot": "high", "host": "low", "expected": "high", "args": ["-c", "model_reasoning_effort=high"] },
+  { "conversation": "auto", "bot": "auto", "host": "max", "expected": "max", "args": ["-c", "model_reasoning_effort=max"] },
+  { "conversation": "xhigh", "bot": "max", "host": "medium", "expected": "xhigh", "args": ["-c", "model_reasoning_effort=xhigh"] },
+  { "conversation": "auto", "bot": "auto", "host": "auto", "expected": "auto", "args": [] }
+]

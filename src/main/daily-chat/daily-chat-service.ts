@@ -1,3 +1,4 @@
+import { findDailyChatBinding } from "../../shared/daily-chat";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { reasoningEfforts } from "../../shared/bot-contracts";
@@ -456,7 +457,7 @@ export class DailyChatService implements DailyChatOperations {
         : undefined;
       if (!nextBinding && message.images.length) {
         const { models } = await this.models();
-        const option = models.find(({ binding }) => matchesBinding(chat.record.binding, binding));
+        const option = findDailyChatBinding(models, chat.record.binding)?.model;
         if (option && !option.capabilities.supportsImages) throw new Error("这个模型不支持图片。");
       }
       this.requireOpen();
@@ -725,12 +726,13 @@ export class DailyChatService implements DailyChatOperations {
   private async selectBinding(binding: DailyChatTargetBinding, withImages: boolean): Promise<DailyChatTargetBinding> {
     checkBinding(binding);
     const { models } = await this.models();
-    const option = models.find((model) => matchesBinding(binding, model.binding));
+    const match = findDailyChatBinding(models, binding);
+    const option = match?.model;
     if (!option || (option.status !== "ready" && option.status !== "candidate")) throw new Error("这个模型或账号当前不可用。");
     if (withImages && !option.capabilities.supportsImages) throw new Error("这个模型不支持图片。");
     if (option.binding.kind !== "cli") return { ...option.binding };
     if (binding.kind !== "cli") throw new Error("模型绑定无效。");
-    const effort = binding.effort ?? "auto";
+    const effort = match?.embeddedEffort ?? binding.effort ?? "auto";
     if (effort !== "auto" && (!option.capabilities.supportsEffort || !option.capabilities.supportedEfforts.includes(effort))) {
       throw new Error("这个模型不支持所选的推理强度。");
     }

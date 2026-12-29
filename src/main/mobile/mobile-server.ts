@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { deflateRaw, gzip } from "node:zlib";
 import { promisify } from "node:util";
 import { ipcChannels, type CreateSessionResult, type HostRecord, type RemoteGitStatus, type StartSessionInput, type TerminalChunk, type TerminalShellEvent, type TmuxSessionInfo } from "../../shared/contracts";
+import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { isTerminalAgentId } from "../../shared/agent-catalog";
 import { dailyChatChannels } from "../../shared/daily-chat";
 import { coreHostId } from "../../shared/execution-contracts";
@@ -382,6 +383,12 @@ async function registerMobileHostCommands(
         baseRef: typeof worktreeBase === "string" && worktreeBase && !worktreeBase.startsWith("refs/")
           ? `refs/heads/${worktreeBase}` : worktreeBase ?? input.baseRef,
       });
+      if (isTerminalAgentId(start.agent)) {
+        const selection = resolveLaunchSelection(start.agent, { model: start.model, effort: start.effort });
+        if (!selection.ok) throw new Error(selection.error);
+        start.model = selection.model;
+        start.effort = selection.effort;
+      }
       const outcome = await startMobileSession(start);
       return {
         sessionId: outcome.session.id,

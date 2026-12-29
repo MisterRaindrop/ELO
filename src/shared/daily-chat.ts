@@ -1,3 +1,4 @@
+import { findModelOption } from "./agent-launch-selection";
 import type { StructuredChatAgentId, TerminalAgentId } from "./agent-catalog";
 import type { ReasoningEffort } from "./bot-contracts";
 import type { NewSessionPermission } from "./contracts";
@@ -69,6 +70,7 @@ export type DailyChatModelStatus = "ready" | "candidate" | "unconfigured" | "una
 
 export interface DailyChatModelOption {
   id: string;
+  variants?: Partial<Record<Exclude<ReasoningEffort, "auto">, string>>;
   driver: DailyChatDriver;
   provider: DailyChatTargetBinding["provider"];
   providerLabel: string;
@@ -382,4 +384,65 @@ export interface DailyChatAdapterContract {
   close(): Promise<void>;
   /** Whether the adapter has a running native process or an active API request. */
   isRunning(): boolean;
+}
+
+function matchDailyModel(models: readonly DailyChatModelOption[], provider: string, model: string) {
+  const match = findModelOption(models.map((option) => ({
+    provider: option.provider, id: option.model, variants: option.variants, original: option,
+  })), provider, model);
+  if (match) return { model: match.option.original, embeddedEffort: match.embeddedEffort };
+}
+
+/** Resolve raw CLI IDs within the bound account. API bindings also pin their endpoint. */
+export function findDailyChatBinding(models: readonly DailyChatModelOption[], binding: DailyChatTargetBinding) {
+  const scoped = models.filter(({ binding: candidate }) => binding.kind === "cli"
+    ? candidate.kind === "cli" && candidate.accountId === binding.accountId
+    : candidate.kind === "api" && candidate.endpointFingerprint === binding.endpointFingerprint && candidate.endpointHost === binding.endpointHost);
+  return matchDailyModel(scoped, binding.provider, binding.model ?? "");
+}
+
+function preferredDailyChatModel(models: readonly DailyChatModelOption[]) {
+  return models.find((option) => option.status === "ready" && option.isDefault)
+    ?? models.find((option) => option.status === "ready")
+    ?? models.find((option) => option.status === "candidate");
+}
+
+interface DailyChatSelection {
+  model?: DailyChatModelOption;
+  matched: boolean;
+  embeddedEffort?: Exclude<ReasoningEffort, "auto">;
+}
+
+/** Persisted CLI keys have the form [provider, account, rawModel]. Keep recovery within that provider. */
+export function resolveDailyChatModel(
+  models: readonly DailyChatModelOption[], saved?: string | DailyChatTargetBinding,
+): DailyChatSelection {
+  if (typeof saved === "object") {
+    const match = findDailyChatBinding(models, saved);
+    if (match) return { ...match, matched: true };
+    // A conversation is bound to a particular endpoint or account, unlike a draft.
+    const account = models.filter(({ binding }) => binding.kind === "cli" && saved.kind === "cli"
+      && binding.provider === saved.provider && binding.accountId === saved.accountId);
+    return { model: preferredDailyChatModel(account), matched: false };
+  }
+  const exact = models.find((option) => option.id === saved);
+  if (exact) return { model: exact, matched: true };
+  let scoped = models;
+  if (saved) {
+    try {
+      const parts: unknown = JSON.parse(saved);
+      if (Array.isArray(parts) && parts.length === 3 && parts.every((part) => typeof part === "string")) {
+        const [provider, account, model] = parts;
+        scoped = models.filter((option) => option.provider === provider);
+        const sameAccount = scoped.filter(({ binding }) => binding.kind === "cli" && binding.accountId === account);
+        const match = matchDailyModel(sameAccount, provider, model);
+        if (match) return { ...match, matched: true };
+        const fallback = preferredDailyChatModel(sameAccount);
+        if (fallback) return { model: fallback, matched: false };
+      } else if (Array.isArray(parts) && parts.length === 4 && parts[0] === "api") {
+        scoped = models.filter((option) => option.provider === parts[1]);
+      }
+    } catch { /* Older opaque choice keys have no provider information. */ }
+  }
+  return { model: preferredDailyChatModel(scoped), matched: false };
 }

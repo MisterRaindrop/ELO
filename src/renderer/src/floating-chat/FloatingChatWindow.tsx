@@ -1,3 +1,4 @@
+import { resolveDailyChatModel } from "../../../shared/daily-chat";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import type { ReasoningEffort } from "../../../shared/bot-contracts";
@@ -257,11 +258,8 @@ export function FloatingChatWindow({
   const feed = useMemo(() => chatId ? createDailyChatFeed(chatId, client, () => bindingOverride.current) : undefined,
     [chatId, client]);
   const accountLabels = useMemo(() => dailyChatAccountLabels(models, language), [models, language]);
-  const model = models?.find((option) => option.id === selection.modelId)
-    ?? models?.find((option) => option.status === "ready" && option.isDefault)
-    ?? models?.find((option) => option.status === "ready")
-    ?? models?.find(isSelectableDailyChatModel);
-  const effort = model && model.id === selection.modelId ? supportedEffort(model, selection.effort) : "auto";
+  const { model, matched, embeddedEffort } = resolveDailyChatModel(models ?? [], selection.modelId);
+  const effort = model && matched ? supportedEffort(model, embeddedEffort ?? selection.effort) : "auto";
   const busy = thread.sending || thread.stopping || (feed && !snapshot) || snapshot?.status === "starting"
     || snapshot?.status === "working" || snapshot?.status === "waiting";
   const error = thread.error || snapshot?.cannotSend || snapshot?.reason;

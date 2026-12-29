@@ -95,6 +95,8 @@ export interface AgentRunInput {
   /** Record the new writer's identity before sending the user's instruction. */
   onProcessSpawn?(proc: { pid: number; pgid?: number | null; startedAt: number }): void;
   onSession?(sessionId: string): void;
+  /** Session controls negotiated before the prompt, including fallback to provider defaults. */
+  onSelection?(model: string | undefined, effort: ReasoningEffort): void;
   onBlocked?(action: AgentBlockedAction): void;
   /** The Agent's own auto mode refused a call; `reason` is its explanation. */
   onAutoDenied?(reason: string): void;

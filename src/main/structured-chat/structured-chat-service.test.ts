@@ -51,6 +51,7 @@ class FakeConnection implements ChatConnection {
 }
 
 async function service(options: {
+  findExecutable?: StructuredChatServiceOptions["findExecutable"];
   now?: () => Date;
   history?: (argv: readonly string[]) => unknown;
   runtimeSettings?: StructuredChatServiceOptions["runtimeSettings"];
@@ -81,7 +82,7 @@ async function service(options: {
     records,
     publish: (patch) => patches.push(patch),
     localEnvironment: async () => ({ PATH: "/usr/bin", MOSHI_PANE: "pane-1", MOSHI_DAEMON: "/tmp/sock" }),
-    findExecutable: async (agent) => `/opt/bin/${agent}`,
+    findExecutable: options.findExecutable ?? (async (agent) => `/opt/bin/${agent}`),
     connect: (agent, launch, sink) => {
       const connection = new FakeConnection(agent, launch, sink);
       connections.push(connection);
@@ -108,6 +109,85 @@ function applied(patches: StructuredChatPatch[], chatId: string): ChatEvent[] {
 }
 
 describe("structured chats", () => {
+  it("keeps observed defaults out of reconnect and restart after explicit clears", async () => {
+    const { chats, connections, store, make } = await service();
+    const { chat } = await chats.create({ hostId: "box", directory: "/srv/app", agent: "codex", model: "custom", effort: "high" });
+    const live = connections[0];
+    const setOptions = vi.fn(async () => ({ optionState: { model: "next_turn", effort: "next_turn" } }));
+    Object.assign(live, { setOptions });
+    await chats.setOptions({ chatId: chat.id, model: "", effort: "auto" });
+    expect(setOptions).toHaveBeenCalledWith({ model: "", effort: "auto" });
+    live.sink.effort?.("high");
+    live.sink.model("reported");
+    live.die(undefined);
+    await chats.reconnect({ chatId: chat.id });
+    expect(connections[1].launch.model).toBeUndefined();
+    expect(connections[1].launch.effort).toBeUndefined();
+    connections[1].sink.effort?.("high");
+    connections[1].sink.model("reported");
+    await chats.closeAll(50);
+    const restarted = make();
+    await restarted.reconnect({ chatId: chat.id });
+    expect(connections[2].launch.model).toBeUndefined();
+    expect(connections[2].launch.effort).toBeUndefined();
+    expect((await store.get(chat.id))?.effort).toBeUndefined();
+    await restarted.closeAll(50);
+  });
+
+  it("commits only confirmed options, clearing incompatible effort on a model switch", async () => {
+    const { chats, connections, store } = await service();
+    const { chat } = await chats.create({ hostId: "box", directory: "/srv/app", agent: "antigravity", model: "neon", effort: "xhigh" });
+    const live = connections[0];
+    Object.assign(live, { setOptions: async () => { throw new Error("rejected"); } });
+    await expect(chats.setOptions({ chatId: chat.id, model: "bad", effort: "low" })).rejects.toThrow("rejected");
+    expect(await store.get(chat.id)).toMatchObject({ model: "neon", effort: "xhigh" });
+    Object.assign(live, { setOptions: async () => ({ optionState: { model: "applied" }, effortError: new Error("unsupported") }) });
+    live.sink.liveOptions?.({ models: [{ id: "opus", label: "Opus", supportedEfforts: ["low"] }] });
+    await expect(chats.setOptions({ chatId: chat.id, model: "opus", effort: "high" })).rejects.toThrow("unsupported");
+    expect((await store.get(chat.id))?.model).toBe("opus");
+    expect((await store.get(chat.id))?.effort).toBeUndefined();
+    await chats.closeAll(50);
+  });
+
+  it("keeps an unknown Auto reset queued without capturing the backend effort", async () => {
+    const { chats, connections, store } = await service();
+    const { chat } = await chats.create({ hostId: "box", directory: "/srv/app", agent: "antigravity", model: "opus", effort: "high" });
+    Object.assign(connections[0], { setOptions: async () => ({
+      model: "opus", effort: "high", optionState: { model: "applied", effort: "next_turn" },
+    }) });
+    const result = await chats.setOptions({ chatId: chat.id, model: "opus", effort: "auto" });
+    expect(result.optionState?.effort).toBe("next_turn");
+    expect((await store.get(chat.id))?.effort).toBeUndefined();
+    await chats.closeAll(50);
+  });
+
+  it("clears inherited effort when switching to a model with no effort control", async () => {
+    const { chats, connections, store } = await service();
+    const { chat } = await chats.create({ hostId: "box", directory: "/srv/app", agent: "antigravity", effort: "high" });
+    Object.assign(connections[0], { setOptions: async () => ({ optionState: { model: "applied" } }) });
+    connections[0].sink.liveOptions?.({ efforts: [] });
+    await chats.setOptions({ chatId: chat.id, model: "fixed-budget" });
+    expect((await store.get(chat.id))?.effort).toBeUndefined();
+    connections[0].die(undefined);
+    await chats.setOptions({ chatId: chat.id, model: "other", effort: "high" });
+    await chats.setOptions({ chatId: chat.id, model: "gemini-pro-orchestrator-neon" });
+    expect((await store.get(chat.id))?.effort).toBeUndefined();
+    await chats.closeAll(50);
+  });
+
+  it("reads the latest intent after executable lookup", async () => {
+    let release!: (path: string) => void;
+    const lookup = vi.fn(() => new Promise<string>((resolve) => { release = resolve; }));
+    const { chats, connections } = await service({ findExecutable: lookup });
+    const { chat } = await chats.create({ hostId: "mac", directory: tmpdir(), agent: "codex", deferDelivery: true });
+    await until(() => lookup.mock.calls.length === 1);
+    await chats.setOptions({ chatId: chat.id, model: "new-model", effort: "high" });
+    release("/opt/bin/codex");
+    await until(() => connections.length === 1);
+    expect(connections[0].launch).toMatchObject({ model: "new-model", effort: "high" });
+    await chats.closeAll(50);
+  });
+
   it("tracks execution and permission pauses on the same user turn", async () => {
     let clock = Date.now();
     const { chats, connections, patches } = await service({ now: () => new Date(clock) });
@@ -710,6 +790,13 @@ describe("structured chats", () => {
     expect(connections[2].launch).toMatchObject({ local: false, model: "sonnet", effort: "low", permission: "full" });
     expect(connections[2].launch.env).toEqual({ EXTRA_FLAG: "1", OVERRIDE_ME: "user-wins", DISABLE_AUTOUPDATER: "0" });
     expect(connections[2].launch.explicitEnv).toEqual(connections[2].launch.env);
+    for (const effort of ["auto", ""]) {
+      const reset = await chats.create({ hostId: "mac", directory: tmpdir(), agent: "claude", model: "", effort });
+      expect(reset.chat.model).toBeUndefined();
+      expect(reset.chat.effort).toBeUndefined();
+      expect(connections.at(-1)?.launch.model).toBeUndefined();
+      expect(connections.at(-1)?.launch.effort).toBeUndefined();
+    }
   });
 
   it("never escalates permission on reconnect when global defaultPermission changes to full", async () => {

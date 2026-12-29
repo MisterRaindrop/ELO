@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { findExecutable } from "../agents/agent-backend";
 import { loginEnvironment, withLoopbackNoProxy } from "../login-environment";
 import { BrainError, killTree, parseBrainJson, PromptBrain, reviewRulesWithFallback, type AutoModeRules, type BotBrain, type BrainCliOptions, type BrainCompletion, type DraftingBrain } from "./BotBrain";
@@ -75,11 +76,13 @@ export class AntigravityBrain extends PromptBrain implements BotBrain, DraftingB
       await mkdir(cwd, { mode: 0o700 });
       const schemaPath = join(directory, "schema.json");
       await writeFile(schemaPath, JSON.stringify(call.schema), { mode: 0o600 });
-      const model = call.model ?? this.options.model;
+      const selection = resolveLaunchSelection("antigravity", { model: call.model ?? this.options.model, effort: call.effort });
+      if (!selection.ok) throw new BrainError(selection.error);
+      const { model, effort } = selection;
       const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--json-schema", schemaPath,
         "--disable-slash-commands", "--mode", "plan", "--sandbox",
         ...(model ? ["--model", model] : []),
-        ...(call.effort && call.effort !== "auto" ? ["--effort", call.effort] : [])];
+        ...(effort ? ["--effort", effort] : [])];
       // --print consumes a prompt argument. Stream mode keeps prompts on stdin.
       const input = `${JSON.stringify({ event: "user", message: { content: call.prompt } })}\n`;
       const output = await this.run(resolve(executable), args, input, cwd, env);

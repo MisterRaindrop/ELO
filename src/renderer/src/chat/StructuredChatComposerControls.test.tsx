@@ -47,6 +47,40 @@ const DISCOVERED_MODELS: BrainModelOption[] = [
 ];
 
 describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
+  it("deduplicates live ACP families and hides empty catalog efforts", () => {
+    const family: BrainModelOption = { provider: "antigravity", id: "neon", label: "Neon", supportedEfforts: ["high", "xhigh"], variants: { high: "neon-high", xhigh: "neon-xhigh" } };
+    const catalog: BrainModelOption[] = [
+      family,
+      { provider: "antigravity", id: "neon-high", label: "Neon (High)", supportedEfforts: [] },
+      { provider: "antigravity", id: "orchestrator", label: "Orchestrator", supportedEfforts: [] },
+    ];
+    const { feed } = makeFeed({
+      agent: "antigravity", model: "orchestrator", status: "idle", events: [], hasEarlier: false,
+      liveOptions: { models: [{ id: "neon", label: "Neon" }, { id: "orchestrator", label: "Orchestrator" }], efforts: ["high"] },
+    });
+    render(<TerminalChatComposerControls feed={feed} language="zh-CN" onOpenTerminal={vi.fn()}
+      onSwitchOptions={vi.fn()} discoveredModels={catalog} />);
+    expect(screen.queryByRole("button", { name: "选择思考深度" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "选择模型或切换 Agent" }));
+    expect(screen.getAllByRole("menuitemradio", { name: /Neon/ })).toHaveLength(1);
+    expect(effortsForAgent("antigravity", undefined, catalog, "neon-xhigh")).toEqual(["auto", "high", "xhigh"]);
+  });
+
+  it("replaces a saved variant with the canonical family when editing effort", async () => {
+    const { feed, setOptions } = makeFeed({
+      agent: "antigravity", model: "neon-xhigh", status: "idle", events: [], hasEarlier: false,
+    });
+    render(<StructuredChatComposerControls
+      chat={{ id: "legacy", hostId: "local", cwd: "/repo", agent: "antigravity", model: "neon-xhigh" }}
+      feed={feed} language="zh-CN" discoveredModels={[{
+        provider: "antigravity", id: "neon", label: "Neon", supportedEfforts: ["high", "xhigh"],
+        variants: { high: "neon-high", xhigh: "neon-xhigh" },
+      }]} />);
+    fireEvent.click(screen.getByRole("button", { name: "选择思考深度" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "高" }));
+    await waitFor(() => expect(setOptions).toHaveBeenCalledWith({ model: "neon", effort: "high" }));
+  });
+
   it("keeps the live model name in the button and puts the pending notice in the tooltip", () => {
     const label = "Orchestrator (Claude Sonnet 4.6)";
     const { feed } = makeFeed({
@@ -64,7 +98,7 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
     const model = screen.getByRole("button", { name: "选择模型或切换 Agent" });
     expect(model.textContent).toBe(label);
     expect(model.title).toBe(`${label} · 下轮生效`);
-    expect(screen.getByRole("button", { name: "选择思考深度" }).title).not.toContain("下轮生效");
+    expect(screen.queryByRole("button", { name: "选择思考深度" })).toBeNull();
   });
 
   it("keeps terminal model information read-only and gives terminal chat the same attachment menu", () => {
@@ -157,6 +191,7 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
     expect(screen.getByRole("button", { name: "选择模型或切换 Agent" }).textContent).toContain("Gemini 3 Pro Preview");
     expect(screen.getByPlaceholderText("给 Gemini 发消息")).toBeTruthy();
 
+    expect(send).not.toHaveBeenCalled();
     // Slash menu shows dynamic ACP/provider commands.
     const box = screen.getByRole("textbox");
     fireEvent.change(box, { target: { value: "/comp" } });
@@ -174,7 +209,7 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     expect(send.mock.calls[0]?.[0]).toBe("Review @src/index.ts ");
     expect(send.mock.calls[0]?.[2]).toMatchObject({
-      target: { agent: "gemini", model: "gemini-3-pro-preview" },
+      target: { agent: "gemini", model: "gemini-3-pro-preview", effort: "auto" },
     });
 
     // Cmd+F opens in-chat Find bar and finds matching event.
@@ -237,7 +272,10 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
             language="zh-CN"
             onOpenTerminal={vi.fn()}
             onSwitchOptions={onSwitchOptions}
-            discoveredModels={DISCOVERED_MODELS}
+            discoveredModels={[...DISCOVERED_MODELS, {
+              provider: "antigravity", id: "gemini-4-neon", label: "Gemini Neon",
+              variants: { high: "gemini-4-neon-high" }, supportedEfforts: ["medium", "high"],
+            }]}
             installedAgents={["antigravity", "codex"]}
           />
         }
@@ -257,16 +295,16 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
     fireEvent.click(screen.getByRole("menuitemradio", { name: /GPT-5\.4 Mini/ }));
     await waitFor(() => expect(onSwitchOptions).toHaveBeenCalledWith({
       targetAgentType: "codex",
-      model: "gpt-5.4-mini",
+      model: "gpt-5.4-mini", effort: "auto",
     }));
 
     // Selecting thinking depth promotes with the chosen effort.
     fireEvent.click(screen.getByRole("button", { name: "选择思考深度" }));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: "高" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "中" }));
     await waitFor(() => expect(onSwitchOptions).toHaveBeenCalledWith({
       targetAgentType: "antigravity",
-      model: "gemini-4-neon-high",
-      effort: "high",
+      model: "gemini-4-neon",
+      effort: "medium",
     }));
   });
 

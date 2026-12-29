@@ -264,6 +264,16 @@ describe("设置 › Agent Client (Orca-style overview & detail subpage)", () =>
     await waitFor(() => expect(saved.at(-1)?.agents.gemini?.env).toEqual({ SECRET_KEY: STORED_ENV_VALUE, NOTE: "two words" }));
   });
 
+  it("shows an unsupported saved effort until the user explicitly resets it", async () => {
+    const { saved } = setup({ agents: { claude: { model: "opus", effort: "high" } } });
+    const detail = await openAgentDetail(/^Claude Code$/);
+    const effort = within(detail).getByRole("combobox", { name: "Claude Code · 思考深度" });
+    expect(effort).toHaveValue("high");
+    expect(within(effort).getByRole("option", { name: /high.*不支持/ })).toBeDisabled();
+    fireEvent.change(effort, { target: { value: "" } });
+    await waitFor(() => expect(saved.at(-1)?.agents.claude).toEqual({ model: "opus" }));
+  });
+
   it("suggests local Claude models, keeps unlisted models, filters efforts, resets, and searches by name", async () => {
     const { saved } = setup({ agents: { claude: { model: "custom/retained", effort: "max", extraArgs: "--verbose" } } });
     const claude = await openAgentDetail(/^Claude Code$/);

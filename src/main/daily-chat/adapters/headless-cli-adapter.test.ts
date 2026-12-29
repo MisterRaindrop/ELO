@@ -26,7 +26,7 @@ function exchange(n: number, text = `Question ${n}.`): DailyChatTranscriptEntry[
 
 async function fixture(
   provider: DailyChatHeadlessCliDriver, response: string,
-  options: { env?: NodeJS.ProcessEnv; effort?: "auto" | "high" } = {},
+  options: { env?: NodeJS.ProcessEnv; model?: string; effort?: "auto" | "high" } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "daily-chat-headless-test-"));
   const cleanup: (typeof fixtures)[number] = { root };
@@ -58,7 +58,7 @@ process.stdin.on("end", () => {
   const adapter = new HeadlessCliDailyChatAdapter({
     binding: {
       kind: "cli", provider, accountId: provider === "antigravity" ? "system" : "bound-account",
-      model: "bound-model", effort: options.effort,
+      model: options.model ?? "bound-model", effort: options.effort,
     },
     resolveCliLaunch,
   });
@@ -218,6 +218,16 @@ const wait = setInterval(() => {
     ]));
     await expect(lstat(dirname(call.cwd))).rejects.toMatchObject({ code: "ENOENT" });
   }, 15_000);
+
+  it.each(["gemini-4-neon-xhigh", "gemini-pro-orchestrator-neon"])("keeps saved AGY binding %s without a second effort", async (model) => {
+    const f = await fixture("antigravity", `
+record({});
+console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "Final" } }));
+`, { model, effort: "high" });
+    await f.adapter.sendTurn(turn({ history: exchange(1) }), vi.fn());
+    const { args } = await f.call();
+    expect(args.slice(args.indexOf("--sandbox") + 1)).toEqual(["--model", model]);
+  });
 
   it.each(["high", "auto"] as const)("streams Antigravity assistant text and finalizes its result with %s effort", async (effort) => {
     const f = await fixture("antigravity", `

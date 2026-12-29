@@ -480,6 +480,63 @@ rl.on("line", (line) => {
     }
   });
 
+  it("normalizes legacy overrides, restores raw defaults and refreshes model-specific controls", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "acp-defaults-"));
+    const executable = join(dir, "agent.cjs");
+    const log = join(dir, "writes");
+    await writeFile(executable, `#!/usr/bin/env node
+const rl = require("node:readline").createInterface({ input: process.stdin });
+let model = "initial", depth = "high";
+function configOptions() {
+  const models = [{ id: "model", currentValue: model, options: ["initial", "gemini-4-neon", "opus-5.5", "orchestrator"].map(value => ({value})) }];
+  if (model === "orchestrator") return models;
+  const levels = model === "opus-5.5" ? ["minimal", "low", "medium", "high"] : ["low", "medium", "high", "xhigh"];
+  return [...models, { id: "thought_level", currentValue: depth, options: levels.map(value => ({value})) }];
+}
+rl.on("line", line => {
+  const {id, method, params} = JSON.parse(line);
+  let result = {protocolVersion: 1, agentCapabilities: {loadSession: true}};
+  if (method === "session/new" || method === "session/load") result = {sessionId: "session", configOptions: configOptions()};
+  if (method === "session/set_config_option") {
+    require("node:fs").appendFileSync(${JSON.stringify(log)}, params.value + "\\n");
+    if (params.configId === "model") { model = params.value; depth = model === "opus-5.5" ? "medium" : "high"; }
+    else depth = params.value;
+    result = {configOptions: configOptions()};
+  }
+  console.log(JSON.stringify({jsonrpc: "2.0", id, result}));
+});
+`, { mode: 0o755 });
+    const launch = { host: localHost, local: true, cwd: dir, executable, env: process.env, process: {} };
+    const { sink } = makeSink();
+    const chat = new AcpChat("antigravity", { ...launch, model: "gemini-4-neon-xhigh", effort: "high" }, sink);
+    try {
+      const writes = async () => (await readFile(log, "utf8")).trim().split("\n");
+      await chat.setOptions({});
+      expect(await writes()).toEqual(["gemini-4-neon", "xhigh"]);
+      expect((await chat.setOptions({ effort: "auto" })).effort).toBe("high");
+      await chat.setOptions({ effort: "auto" });
+      await chat.setOptions({ model: "opus-5.5", effort: "auto" });
+      await chat.setOptions({ effort: "low" });
+      await expect(chat.setOptions({ effort: "max" })).rejects.toThrow("max");
+      expect((await chat.setOptions({ model: "orchestrator", effort: "high" })).optionState).toEqual({ model: "applied" });
+      await chat.setOptions({ model: "gemini-4-neon", effort: "xhigh" });
+      expect((await chat.setOptions({ model: "" })).optionState).toEqual({ model: "next_turn" });
+      expect(await writes()).toEqual(["gemini-4-neon", "xhigh", "high", "opus-5.5", "low", "orchestrator", "gemini-4-neon", "xhigh"]);
+
+      const resumed = new AcpChat("antigravity", { ...launch, resume: "session", effort: "max" }, sink);
+      try {
+        expect((await resumed.setOptions({ effort: "auto" })).optionState).toEqual({ effort: "next_turn" });
+        expect(sink.notice).toHaveBeenCalledWith(expect.stringContaining("max"));
+        expect((await writes()).at(-1)).toBe("xhigh");
+      } finally {
+        resumed.close(0);
+      }
+    } finally {
+      chat.close(0);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("emits empty efforts and resets currentEffort when ACP configOptions switches to a model without effort", async () => {
     const dir = await mkdtemp(join(tmpdir(), "acp-chat-efforts-"));
     const scriptPath = join(dir, "fake-acp-efforts.cjs");

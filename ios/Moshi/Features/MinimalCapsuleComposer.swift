@@ -581,7 +581,8 @@ struct MinimalCapsuleComposer: View {
         .buttonStyle(CapsulePressButtonStyle(pressedScale: 0.96))
         .layoutPriority(1)
         .accessibilityLabel("模型与思考深度")
-        .accessibilityValue("\(activeModel.displayName)，思考深度\(effort.label)")
+        .accessibilityValue(activeModel.supportedEfforts.isEmpty ? activeModel.displayName
+            : "\(activeModel.displayName)，思考深度\(activeModel.validEffort(effort).label)")
         .accessibilityIdentifier("composer.modelPill")
         .popover(
             isPresented: $showModelPopover,
@@ -605,66 +606,69 @@ struct MinimalCapsuleComposer: View {
         let activeSegmentColor = palette.dark ? palette.fill2 : palette.card
 
         return VStack(spacing: 0) {
-            // Section 1: 思考深度 (5-segment picker, updates live without dismissing)
-            HStack {
-                Text("思考深度")
-                    .font(.system(.caption2, weight: .semibold))
-                    .foregroundStyle(palette.secondary)
-                Spacer(minLength: 8)
-                Text(effort.label)
-                    .font(.system(.caption2, weight: .semibold))
-                    .foregroundStyle(palette.ink)
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 11)
-            .padding(.bottom, 7)
-
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2),
-                                       count: stacked ? 2 : MinimalEffortLevel.allCases.count), spacing: 2) {
-                ForEach(MinimalEffortLevel.allCases) { level in
-                    let isSelected = effort == level
-                    Button {
-                        guard effort != level else { return }
-                        Haptics.select()
-                        withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                            effort = level
-                        }
-                    } label: {
-                        Text(level.label)
-                            .font(.caption.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? palette.ink : palette.secondary)
-                            .lineLimit(stacked ? 2 : 1)
-                            .minimumScaleFactor(0.85)
-                            .frame(maxWidth: .infinity)
-                            .frame(minHeight: 26)
-                            .background {
-                                if isSelected {
-                                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                                        .fill(activeSegmentColor)
-                                        .shadow(
-                                            color: Color.black.opacity(palette.dark ? 0.28 : 0.09),
-                                            radius: 3,
-                                            x: 0,
-                                            y: 1
-                                        )
-                                }
-                            }
-                            .controlHitTarget()
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("composer.effort.\(level.rawValue)")
-                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            if !activeModel.supportedEfforts.isEmpty {
+                let levels = activeModel.effortOptions
+                let current = activeModel.validEffort(effort)
+                HStack {
+                    Text("思考深度")
+                        .font(.system(.caption2, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                    Spacer(minLength: 8)
+                    Text(current.label)
+                        .font(.system(.caption2, weight: .semibold))
+                        .foregroundStyle(palette.ink)
                 }
-            }
-            .padding(2.5)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(trackColor)
-            )
-            .padding(.horizontal, 12)
-            .padding(.bottom, 11)
+                .padding(.horizontal, 14)
+                .padding(.top, 11)
+                .padding(.bottom, 7)
 
-            popoverHairline
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2),
+                                           count: stacked ? 2 : levels.count), spacing: 2) {
+                    ForEach(levels) { level in
+                        let isSelected = current == level
+                        Button {
+                            guard current != level else { return }
+                            Haptics.select()
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                                effort = level
+                            }
+                        } label: {
+                            Text(level.label)
+                                .font(.caption.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? palette.ink : palette.secondary)
+                                .lineLimit(stacked ? 2 : 1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                                .frame(minHeight: 26)
+                                .background {
+                                    if isSelected {
+                                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                            .fill(activeSegmentColor)
+                                            .shadow(
+                                                color: Color.black.opacity(palette.dark ? 0.28 : 0.09),
+                                                radius: 3,
+                                                x: 0,
+                                                y: 1
+                                            )
+                                    }
+                                }
+                                .controlHitTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("composer.effort.\(level.rawValue)")
+                        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                    }
+                }
+                .padding(2.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(trackColor)
+                )
+                .padding(.horizontal, 12)
+                .padding(.bottom, 11)
+
+                popoverHairline
+            }
 
             // Section 2: 模型 list (selecting dismisses popover)
             HStack {

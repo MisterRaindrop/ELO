@@ -21,3 +21,17 @@ it.each(["%4", "dev:0.1", "dev"])("queries only the selected tmux pane/session f
   expect(run.mock.calls[0][1].at(-1)).toBe(target === "%4" ? "%4" : "=dev");
   expect(send).toHaveBeenCalledWith(host, "%4", "hello", 27);
 });
+
+it("resolves a legacy Daily Chat selection within its account before creating the chat", async () => {
+  const binding = { kind: "cli", provider: "antigravity", model: "neon", accountId: "system" };
+  const models = [
+    { id: "codex", provider: "codex" },
+    { id: JSON.stringify(["antigravity", "system", "neon"]), provider: "antigravity", model: "neon", binding, variants: { xhigh: "neon-xhigh" } },
+  ];
+  const createAndSend = vi.fn().mockResolvedValue({});
+  const handlers = createDesktopControlHandlers({
+    dailyChats: { models: async () => ({ models }), createAndSend },
+  } as unknown as DesktopControlAdapterDeps);
+  await handlers.chat.send({ daily: true, model: JSON.stringify(["antigravity", "system", "neon-xhigh"]), message: "hello" });
+  expect(createAndSend).toHaveBeenCalledWith(expect.objectContaining({ binding: { ...binding, effort: "xhigh" } }));
+});

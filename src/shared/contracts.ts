@@ -277,7 +277,8 @@ export function isCustomSessionAgent(value: unknown): value is CustomSessionAgen
   return typeof value === "string" && value.startsWith("custom:") && CUSTOM_AGENT_ID_PATTERN.test(value.slice(7));
 }
 /** Thinking depth passed to Claude Code (`--effort`), Codex (`model_reasoning_effort`) or a catalog Agent's effort flag. */
-export type NewSessionEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export const NEW_SESSION_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type NewSessionEffort = typeof NEW_SESSION_EFFORTS[number];
 /**
  * How the Agent may act, as its own launch flags set it. "default" passes none (the Agent's own
  * settings decide); "read-only" is Claude's plan mode or Codex's read-only sandbox; "auto" is

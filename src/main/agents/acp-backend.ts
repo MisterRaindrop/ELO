@@ -1,3 +1,6 @@
+import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
+import type { NewSessionEffort } from "../../shared/contracts";
+import { type AcpConfigOption, isEffortConfigOption, isModelConfigOption, matchAcpEffort, normalizeEffortToken, parseAcpOptions } from "./acp-options";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { isTerminalAgentId } from "../../shared/agent-catalog";
@@ -201,7 +204,34 @@ export class AcpBackend implements AgentBackend {
       input.onSession?.(sessionId);
       const rawModel = input.model?.trim() || this.spec.model;
       const selectedModel = rawModel && this.id === "deepseek" && !rawModel.includes("/") ? `deepseek/${rawModel}` : rawModel;
-      await this.selectModel(client, sessionId, opened?.configOptions, selectedModel);
+      const selection = isTerminalAgentId(this.id)
+        ? resolveLaunchSelection(this.id, { model: selectedModel, effort: input.effort, mode: "normalize" })
+        : undefined;
+      if (selection && !selection.ok) throw new Error(selection.error);
+      const config = parseAcpOptions(opened?.configOptions);
+      const models = config.find(isModelConfigOption);
+      const canonical = selection?.canonicalModel ?? selectedModel;
+      const model = models && !models.options?.some((entry) => entry.value === canonical)
+        && models.options?.some((entry) => entry.value === selectedModel) ? selectedModel : canonical;
+      const updated = await this.selectModel(client, sessionId, config, model);
+      const effort = selection ? selection.canonicalEffort : input.effort;
+      const control = updated.find(isEffortConfigOption);
+      let effective = normalizeEffortToken(control?.currentValue) ?? "auto";
+      let notice: string | undefined;
+      if (effort && effort !== "auto") {
+        try {
+          await this.selectEffort(client, sessionId, control, effort);
+          effective = effort;
+        } catch (error) {
+          notice = String(error);
+        }
+      } else if (input.effort && input.effort !== "auto") {
+        notice = selection?.notices[0]?.message ?? "当前模型使用默认思考深度";
+      }
+      input.onSelection?.(model ?? updated.find(isModelConfigOption)?.currentValue, effective);
+      if (notice) {
+        input.onEvent?.("acp-effort", { source: this.id, type: "message", title: "当前模型使用默认思考深度", detail: notice });
+      }
       input.signal?.throwIfAborted();
       const prompt = newSession ? input.freshPrompt ?? input.prompt : input.prompt;
       const result = await client.call("session/prompt", { sessionId, prompt: [{ type: "text", text: `${prompt}${unseenImagesNote(input.images)}` }] }, 0);
@@ -218,15 +248,32 @@ export class AcpBackend implements AgentBackend {
   }
 
   /** Picks the configured model through the session's `model` option; a missing model is an error, not a silent default. */
-  private async selectModel(client: AcpClient, sessionId: string, configOptions: unknown, model?: string): Promise<void> {
-    if (!model) return;
-    const option = (Array.isArray(configOptions) ? configOptions : []).find((candidate: any) => candidate?.id === "model" || candidate?.category === "model");
-    if (option?.currentValue === model) return;
+  private async selectModel(client: AcpClient, sessionId: string, config: AcpConfigOption[], model?: string): Promise<AcpConfigOption[]> {
+    const option = config.find(isModelConfigOption);
+    if (!model || option?.currentValue === model) return config;
     const unavailable = new Error(`${this.label} 没有可用的模型 ${model}，请检查密钥和 ${this.spec.command} 的配置`);
-    const values = Array.isArray(option?.options) ? option.options.map((candidate: any) => candidate?.value) : [];
-    if (option && !values.includes(model)) throw unavailable;
-    // A resumed session may not list its options; the Agent then decides whether the model exists.
-    await client.call("session/set_config_option", { sessionId, configId: option?.id ?? "model", value: model }).catch(() => { throw unavailable; });
+    if (option && !option.options?.some((entry) => entry.value === model)) throw unavailable;
+    const reply = await client.call("session/set_config_option", { sessionId, configId: option?.id ?? "model", value: model })
+      .catch(() => { throw unavailable; });
+    // A previous model's controls are unsafe to use after a switch with no metadata.
+    const updated = parseAcpOptions(reply?.configOptions);
+    const confirmed = updated.find(isModelConfigOption)?.currentValue;
+    if (confirmed && confirmed !== model) throw unavailable;
+    return updated;
+  }
+
+  private async selectEffort(client: AcpClient, sessionId: string, option: AcpConfigOption | undefined, effort: NewSessionEffort): Promise<void> {
+    const value = option && matchAcpEffort(option, effort);
+    if (!option || !value) throw new Error(`${this.label} 不支持思考深度 ${effort}`);
+    if (option.currentValue !== value) {
+      const reply = await client.call("session/set_config_option", { sessionId, configId: option.id, value });
+      if (Array.isArray(reply?.configOptions)) {
+        const confirmed = parseAcpOptions(reply.configOptions).find(isEffortConfigOption);
+        if (!confirmed || (confirmed.currentValue && confirmed.currentValue !== value)) {
+          throw new Error(`ACP 未确认思考深度 ${value}`);
+        }
+      }
+    }
   }
 }
 

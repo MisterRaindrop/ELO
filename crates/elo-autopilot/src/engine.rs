@@ -376,12 +376,23 @@ impl AutopilotEngine {
             .unwrap_or_else(|| goal.chars().take(80).collect());
         let kind = input.kind.as_deref().unwrap_or("general");
         let resolve_backend = input.backend.is_none();
+        let default_backend = project["defaultBackend"]
+            .as_str()
+            .or(settings["defaultBackend"].as_str());
+        let backend = input.backend.as_deref().or(default_backend);
+        // For an implicit backend, elo.yaml can still change the choice at execution.
+        // Keep only explicit overrides until then so their provenance is unambiguous.
+        let defaults = if !resolve_backend && backend == default_backend {
+            &project
+        } else {
+            &Value::Null
+        };
         let run = records.create(Entity::Run, json!({
             "projectId":input.project_id,"loopId":input.loop_id,"taskId":input.task_id,"title":title,"goal":goal,
             "kind":kind,"trigger":input.trigger.as_deref().unwrap_or("manual"),"readOnly":input.read_only.unwrap_or(kind == "audit"),
-            "backend":input.backend.as_deref().or(project["defaultBackend"].as_str()).or(settings["defaultBackend"].as_str()),
-            "model":input.model.as_deref().or(project["defaultModel"].as_str()),
-            "effort":input.effort.as_deref().or(project["defaultEffort"].as_str()),
+            "backend":backend,
+            "model":input.model.as_deref().or(defaults["defaultModel"].as_str()),
+            "effort":input.effort.as_deref().or(defaults["defaultEffort"].as_str()),
             "state":RunState::Queued,"verifyCommands":input.verify_commands,"crossReviewEnabled":input.cross_review_enabled,
             "fingerprint":input.fingerprint,"maxRounds":settings["defaultMaxRounds"],
             "maxVerifyRetries":settings["defaultMaxVerifyRetries"],"maxReviewRetries":settings["defaultMaxReviewRetries"]
@@ -575,12 +586,26 @@ impl AutopilotEngine {
             worktree
         };
         cancellation.check()?;
+        let mut launch = json!({"readOnly":read_only,"backend":backend});
+        if checkpoint["resolveBackend"] == true {
+            let project = self.store().require(Entity::Project, project_id)?;
+            let default_backend = project["defaultBackend"]
+                .as_str()
+                .or(run["backend"].as_str());
+            if Some(backend.as_str()) == default_backend {
+                for (field, default) in [("model", "defaultModel"), ("effort", "defaultEffort")] {
+                    if run[field].is_null() {
+                        launch[field] = project[default].clone();
+                    }
+                }
+            }
+        }
         run = self.change(
             id,
             RunState::Preparing,
             RunState::Running,
             None,
-            json!({"readOnly":read_only,"backend":backend}),
+            launch,
             self.copy("Workspace ready", "工作区已就绪"),
         )?;
         let goal = nonempty(&run["goal"], "goal")?;

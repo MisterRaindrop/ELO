@@ -350,16 +350,16 @@ describe("unified brain model catalog", () => {
     const readAntigravityModels = vi.fn(async (_env: NodeJS.ProcessEnv) => [
       option("antigravity", "neon"),
       option("antigravity", "neon"),
-      option("antigravity", "opus"),
-      option("antigravity", "orchestrator-neon"),
+      { ...option("antigravity", "opus"), supportedEfforts: ["high" as const] },
+      { ...option("antigravity", "gemini-4-neon-xhigh"), supportedEfforts: ["low" as const] },
+      { ...option("antigravity", "orchestrator-neon"), supportedEfforts: ["low" as const] },
     ]);
     const result = agyOptions(await buildBrainModelCatalog({ ...deps, loginEnv: async () => base, findCli, readAntigravityModels }));
-    expect(result.map((model) => model.id)).toEqual(["", "neon", "opus", "orchestrator-neon"]);
-    expect(result[0]).toMatchObject({ label: "Antigravity（默认）", labelEn: "Antigravity (default)", isDefault: true, supportedEfforts: ["low", "medium", "high"] });
-    for (const model of result.filter((m) => m.id !== "orchestrator-neon")) {
-      expect(model).toMatchObject({ providerLabel: "Antigravity (AGY)", providerLabelEn: "Antigravity (AGY)", catalogSource: "cli", supportedEfforts: ["low", "medium", "high"] });
+    expect(result.map((model) => model.id)).toEqual(["", "neon", "opus", "gemini-4-neon-xhigh", "orchestrator-neon"]);
+    expect(result[0]).toMatchObject({ label: "Antigravity（默认）", labelEn: "Antigravity (default)", isDefault: true, supportedEfforts: [] });
+    for (const model of result) {
+      expect(model).toMatchObject({ providerLabel: "Antigravity (AGY)", providerLabelEn: "Antigravity (AGY)", catalogSource: "cli", supportedEfforts: model.id === "opus" ? ["high"] : [] });
     }
-    expect(result.find((m) => m.id === "orchestrator-neon")).toMatchObject({ supportedEfforts: [], catalogSource: "cli" });
     expect(findCli.mock.calls.some(([name]) => name === "antigravity")).toBe(false);
     expect(readAntigravityModels).toHaveBeenCalledWith(base);
     expect(base).toEqual({ HOME: directory, PATH: "fixture-path" });
@@ -376,10 +376,70 @@ describe("unified brain model catalog", () => {
       const output = "Fetching available models...\r\ngemini-4-neon-high\tGemini 4 Neon (High)\r\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n\ninvalid status\n\tMissing ID\nmissing-label\t\ninvalid id\tBad\nextra\tExtra\tColumn\n";
       const { catalog } = await agyFixture(`if (process.argv.slice(2).join(' ') !== 'models') process.exit(1); console.log(${JSON.stringify(output)});`, location);
       const result = agyOptions(await catalog());
+      expect(result.every((row) => row.supportedEfforts.length === 0)).toBe(true);
       expect(result.map(({ id, label }) => ({ id, label }))).toEqual([
         { id: "", label: "Antigravity（默认）" }, { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" }, { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
       ]);
     });
+  });
+
+  it("groups the 23 AGY 1.6.4 rows in CLI order with canonical tier order", async () => {
+    const output = `gemini-4-neon-high	Gemini Neon (High)
+gemini-4-neon-xhigh	Gemini Neon (Extra)
+gemini-4-neon-medium	Gemini Neon (Medium)
+gemini-4-neon-low	Gemini Neon (Low)
+gemini-4-carbon-medium	Gemini Carbon (Medium)
+gemini-4-carbon-high	Gemini Carbon (High)
+gemini-4-carbon-low	Gemini Carbon (Low)
+gemini-helium-high	Gemini Helium (High)
+gemini-helium-low	Gemini Helium (Low)
+gemini-helium-medium	Gemini Helium (Medium)
+gemini-helium-xhigh	Gemini Helium (XHigh)
+gemini-4-hydrogen-low	Gemini Hydrogen (Low)
+gemini-4-hydrogen-medium	Gemini Hydrogen (Medium)
+gemini-4-hydrogen-high	Gemini Hydrogen (High)
+gemini-4-hydrogen-xhigh	Gemini Hydrogen (Extra)
+gemini-pro-orchestrator-neon	Gemini Pro Orchestrator Neon
+gemini-pro-orchestrator	Gemini Pro Orchestrator
+claude-opus-5-5-low	Claude Opus 5.5 (Low)
+claude-opus-5-5-medium	Claude Opus 5.5 (Medium)
+claude-opus-5-5-high	Claude Opus 5.5 (High)
+claude-sonnet-5-5-low	Claude Sonnet 5.5 (Low)
+claude-sonnet-5-5-medium	Claude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-high	Claude Sonnet 5.5 (High)`;
+    const { catalog } = await agyFixture(`console.log(${JSON.stringify(output)})`);
+    const rows = agyOptions(await catalog());
+    const three = ["low", "medium", "high"];
+    const four = [...three, "xhigh"];
+    expect(rows.map(({ id, supportedEfforts }) => [id, supportedEfforts])).toEqual([
+      ["", []], ["gemini-4-neon", four], ["gemini-4-carbon", three], ["gemini-helium", four],
+      ["gemini-4-hydrogen", four], ["gemini-pro-orchestrator-neon", []], ["gemini-pro-orchestrator", []],
+      ["claude-opus-5-5", three], ["claude-sonnet-5-5", three],
+    ]);
+    expect(rows[1]).toMatchObject({ label: "Gemini Neon", catalogSource: "cli", variants: {
+      low: "gemini-4-neon-low", medium: "gemini-4-neon-medium", high: "gemini-4-neon-high", xhigh: "gemini-4-neon-xhigh",
+    } });
+    expect(rows[7].label).toBe("Claude Opus 5.5");
+  });
+
+  it("rejects singleton, mismatched, inconsistent, colliding and duplicate tiers", async () => {
+    const lines = [
+      "solo-high\tSolo (High)", "dated-20260101\tDated", "fast-high-speed\tFast (High)",
+      "bad-high\tBad (Low)", "bad-medium\tBad (Medium)", "base\tBase", "base-low\tBase (Low)", "base-high\tBase (High)",
+      "dup-low\tDup (Low)", "dup-high\tDup (High)", "dup-high\tOther (High)",
+      "different-low\tOne (Low)", "different-high\tTwo (High)",
+    ];
+    const { catalog } = await agyFixture(`console.log(${JSON.stringify(lines.join("\n"))})`);
+    const rows = agyOptions(await catalog()).slice(1);
+    expect(rows.map((row) => row.id)).toEqual([...new Set(lines.map((line) => line.split("\t")[0]))]);
+    expect(rows.every((row) => !row.variants && !row.supportedEfforts.length)).toBe(true);
+  });
+
+  it.each(["", "Fetching...\nbad id\tBad"])("retries invalid discovery %j", async (output) => {
+    const { executable, catalog } = await agyFixture(`console.log(${JSON.stringify(output)})`);
+    expect(agyOptions(await catalog())).toHaveLength(1);
+    await write(executable, `#!${process.execPath}\nconsole.log('ok\\tOK');`);
+    expect(agyOptions(await catalog()).map((row) => row.id)).toEqual(["", "ok"]);
   });
 
   it.skipIf(process.platform === "win32")("caches AGY discovery for five minutes per executable, including concurrent reads", async () => {
@@ -418,8 +478,16 @@ describe("unified brain model catalog", () => {
   });
 
   it.skipIf(process.platform === "win32")("times out AGY model discovery and keeps its default selectable", async () => {
-    const { catalog } = await agyFixture("setInterval(() => {}, 1000);");
-    const result = agyOptions(await catalog());
-    expect(result).toEqual([expect.objectContaining({ id: "", isDefault: true, catalogSource: "cli" })]);
-  }, 12_000);
+    const executable = join(directory, ".local/bin", "agy");
+    await write(executable, `#!${process.execPath}\nsetInterval(() => {}, 1000);`);
+    await chmod(executable, 0o700);
+    const result = await buildBrainModelCatalog({
+      ...deps,
+      findCli: undefined,
+      readAntigravityModels: undefined,
+      antigravityTimeoutMs: 200,
+      loginEnv: async () => ({ HOME: directory, PATH: "", NO_PROXY: "internal" }),
+    });
+    expect(agyOptions(result)).toEqual([expect.objectContaining({ id: "", isDefault: true, catalogSource: "cli" })]);
+  }, 5_000);
 });

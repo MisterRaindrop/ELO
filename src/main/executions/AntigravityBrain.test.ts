@@ -93,7 +93,7 @@ describe("AntigravityBrain", process.platform === "darwin" ? { timeout: 15_000 }
     expect(await brain.chat({ ...chat, model: "gemini-4-neon-high", effort: "xhigh" })).toBe("ok");
     const [call] = await records();
     expect(call!.args).toEqual(["--input-format", "stream-json", "--output-format", "stream-json", "--json-schema", call!.schemaPath,
-      "--disable-slash-commands", "--mode", "plan", "--sandbox", "--model", "gemini-4-neon-high", "--effort", "xhigh"]);
+      "--disable-slash-commands", "--mode", "plan", "--sandbox", "--model", "gemini-4-neon-high"]);
     expect(call!.files).toEqual([]);
     expect(dirname(call!.cwd)).toBe(call!.directory);
     expect(call!.schema).toMatchObject({ required: ["reply"], properties: { reply: { type: "string" } } });
@@ -126,6 +126,17 @@ describe("AntigravityBrain", process.platform === "darwin" ? { timeout: 15_000 }
     const { brain, records } = await fixture();
     await brain.chat({ ...chat, effort });
     expect((await records())[0]!.args.slice(-2)).toEqual(["--effort", effort]);
+  });
+
+  it.each([
+    ["gemini-4-neon-xhigh", ["--model", "gemini-4-neon-xhigh"]],
+    ["gemini-pro-orchestrator-neon", ["--model", "gemini-pro-orchestrator-neon"]],
+    ["gemini-4-neon", ["--model", "gemini-4-neon", "--effort", "high"]],
+  ] as const)("launches %s with compatible flags", async (model, flags) => {
+    const { brain, records } = await fixture(undefined, { model });
+    await brain.chat({ ...chat, effort: "high" });
+    const { args } = (await records())[0]!;
+    expect(args.slice(args.indexOf("--sandbox") + 1)).toEqual(flags);
   });
 
   it("omits auto/unspecified effort and supports constructor and per-call models", async () => {

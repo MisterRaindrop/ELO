@@ -720,6 +720,9 @@ describe("Claude Code structured chat", () => {
     });
     expect(liveModels).toContain("claude-opus-4-6");
     expect(liveEfforts).toContain("high");
+    await expect(chat.setOptions({ model: "", effort: "auto" })).resolves.toMatchObject({
+      model: "", effort: "auto", optionState: { model: "applied", effort: "applied" },
+    });
 
     // Live permission change from default -> auto applies immediately via setPermissionMode.
     const permResult = await chat.setPermission("auto");

@@ -212,6 +212,15 @@ function expectClaudeLaunch(backend: ReturnType<typeof fakes>["backend"], before
 }
 
 describe("startNewSession", () => {
+  it("accepts explicit auto and starts saved variants without an effort argument", async () => {
+    const model = "gemini-4-neon-xhigh";
+    expect(parseStartSessionInput({ hostId: host.id, agent: "antigravity", model, effort: "auto" }).effort).toBeUndefined();
+    expect(() => parseStartSessionInput({ hostId: host.id, agent: "antigravity", effort: "bad" })).toThrow("无效的思考深度");
+    const { dependencies, backend } = fakes({ afterCommand: "agy" });
+    await startNewSession(dependencies, host, start({ agent: "antigravity", model, effort: "high" }));
+    expect(backend.typeCommand).toHaveBeenCalledWith(host, "%7", `env AGY_CLI_DISABLE_AUTO_UPDATE=true agy --model ${model}`);
+  });
+
   it("makes a tmux session in the directory, adds it to the Hub and starts Claude with the first message", async () => {
     const { dependencies, backend, created } = fakes({ screens: ["", "dev@host-a ~/work/example-repo $", "dev@host-a ~/work/example-repo $"] });
     const outcome = await startNewSession(dependencies, host, start({
