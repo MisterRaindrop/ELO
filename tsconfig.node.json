@@ -9,6 +9,8 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": false,
     "noEmit": true,
+    "incremental": true,
+    "tsBuildInfoFile": "./.vite-cache/tsbuildinfo/node.tsbuildinfo",
     "paths": {
       "@xterm/headless-daemon": ["./src/daemon/emulation/types/headless-daemon.d.ts"],
       "@xterm/addon-serialize-daemon": ["./src/daemon/emulation/types/addon-serialize-daemon.d.ts"]

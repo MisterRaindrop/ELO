@@ -9,6 +9,19 @@ import * as builder from "./build-remote-daemon.mjs";
 import { computeInstallId, daemonBuildInputs, normalizeRemoteDaemonManifest } from "./daemon-build-inputs.mjs";
 
 describe("release packaging", () => {
+  it("persists distinct Cargo targets and remaps them after the parent Cargo home", () => {
+    const home = temporaryDirectory();
+    for (const arch of ["x64", "arm64"]) {
+      const targetDir = builder.rustTargetDir(arch, { HOME: home });
+      assert.equal(targetDir, join(home, ".cargo", "elo-remote-daemon-target", arch));
+      mkdirSync(targetDir, { recursive: true });
+      const flags = builder.rustPathFlags({ env: {}, home, checkout: join(home, "repo"), targetDir }).split("\x1f");
+      assert.ok(flags.includes(`--remap-path-prefix=${targetDir}=/target`));
+      assert.ok(flags.indexOf(`--remap-path-prefix=${targetDir}=/target`) > flags.indexOf(`--remap-path-prefix=${home}/.cargo=/cargo`));
+    }
+    assert.equal(builder.rustTargetDir("x64", { CARGO_TARGET_DIR: home }), home);
+  });
+
   it("preserves Rust flags and remaps nested and space-containing paths", () => {
     const args = builder.rustPathFlags({
       env: { RUSTFLAGS: "-C debuginfo=1" }, home: "/home/dev",
@@ -179,6 +192,37 @@ const node = {
 const rust = { sourceHash: node.sourceHash, daemon: archive("rust.tar.gz", "b"), executableSha256: node.executableSha256 };
 
 describe("remote manifest identities", () => {
+  it("reuses only complete verified releases and honors --force", () => {
+    const { root, put } = sourceFixture();
+    const out = join(root, "out", "remote-daemon");
+    const options = builder.parseArgs(["--release", "--out", out]);
+    assert.equal(options.force, false);
+    assert.equal(builder.canReuseReleaseBundles(root, options), false);
+    const bundle = (file) => {
+      put(`out/remote-daemon/${file}`, "payload");
+      return { file, size: 7, sha256: createHash("sha256").update("payload").digest("hex") };
+    };
+    const engines = (arch) => ({
+      node: { ...node, sourceHash: builder.computeDaemonSourceHash(root, "node"), daemon: bundle(`node-${arch}.tar.gz`),
+        runtime: { ...node.runtime, ...bundle(`runtime-${arch}.tar.gz`) } },
+      rust: { ...rust, sourceHash: builder.computeDaemonSourceHash(root, "rust"), daemon: bundle(`rust-${arch}.tar.gz`) },
+    });
+    const manifest = builder.createBuildManifest({ version: "0.9.0", release: true, protocolVersion: 1, epoch: "1",
+      pin: { version: "24.22.3", glibcFloor: "2.28" },
+      targets: { "linux-x64": engines("x64"), "linux-arm64": engines("arm64") } });
+    put("out/remote-daemon/manifest.json", JSON.stringify(manifest));
+    assert.equal(builder.canReuseReleaseBundles(root, options), true);
+    for (const args of [["--force"], ["--engine", "node"], ["--arch", "arm64"], ["--version", "0.8.0"]]) {
+      assert.equal(builder.canReuseReleaseBundles(root, builder.parseArgs(["--release", "--out", out, ...args])), false);
+    }
+    assert.equal(builder.canReuseReleaseBundles(root, { ...options, release: false }), false);
+    put("out/remote-daemon/runtime-arm64.tar.gz", "changed");
+    assert.equal(builder.canReuseReleaseBundles(root, options), false);
+    bundle("runtime-arm64.tar.gz");
+    put("crates/moshi-daemon/src/main.rs", "// stale");
+    assert.equal(builder.canReuseReleaseBundles(root, options), false);
+  });
+
   it("uses both engines for a default release and allows individual development or release builds", () => {
     assert.partialDeepStrictEqual(builder.parseArgs(["--release"]), { arches: ["x64", "arm64"], engine: "all" });
     assert.equal(builder.parseArgs([]).engine, "node");

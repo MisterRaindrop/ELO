@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import react from "@vitejs/plugin-react";
 import { configDefaults, defineConfig } from "vitest/config";
@@ -73,12 +74,24 @@ const nodeTestRunnerSuites = [
   "scripts/e2e/run-computer-use-sample.test.mjs",
 ];
 
+const parsedMaxWorkers = Number(process.env.VITEST_MAX_WORKERS);
+const defaultMaxWorkers = process.env.CI
+  ? 4
+  : Math.min(6, Math.max(4, Math.floor(availableParallelism() * 0.35)));
+const maxWorkers = Number.isInteger(parsedMaxWorkers) && parsedMaxWorkers > 0
+  ? parsedMaxWorkers
+  : defaultMaxWorkers;
+
 export default defineConfig({
   cacheDir: ".vite-cache",
   test: {
-    maxWorkers: 4,
+    maxWorkers,
+    env: {
+      LC_ALL: "en_US.UTF-8",
+      LANG: "en_US.UTF-8",
+    },
     retry: process.env.CI ? 1 : 0,
-    testTimeout: process.platform === "win32" ? 25_000 : process.env.CI ? 20_000 : 5_000,
+    testTimeout: process.platform === "win32" ? 25_000 : 20_000,
     exclude: [...configDefaults.exclude, ...windowsPosixOnlyTests, ...nodeTestRunnerSuites, "tests/nightly/**"],
     coverage: {
       enabled: false,

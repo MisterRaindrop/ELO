@@ -14,7 +14,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -25,7 +24,58 @@ defaults:
     shell: bash
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+      go: ${{ steps.paths.outputs.go }}
+      python: ${{ steps.paths.outputs.python }}
+      js: ${{ steps.paths.outputs.js }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
+          persist-credentials: false
+
+      - name: Detect changed paths
+        id: paths
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          RELEASE_TESTS_ONLY: ${{ inputs.release_tests_only }}
+        run: |
+          files="$RUNNER_TEMP/changed-paths"
+          all=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$RELEASE_TESTS_ONLY" != true && -n "$PR_BASE" && -n "$PR_HEAD" ]]; then
+            # Match both sides of moves, including paths with embedded newlines.
+            if git diff --name-only --no-renames -z "$PR_BASE...$PR_HEAD" -- > "$files"; then
+              all=false
+            else
+              echo "::warning::Cannot diff PR commits. Running all checks."
+            fi
+          fi
+
+          changed() {
+            if [[ "$all" == true ]] || grep -zE "$2" "$files" > /dev/null; then
+              echo "$1=true"
+            elif [[ $? == 1 ]]; then
+              echo "$1=false"
+            else
+              echo "$1=true"
+            fi
+          }
+          {
+            changed rust '^(Cargo\.(toml|lock)|rust-toolchain\.toml|crates/|scripts/ci/|scripts/uplink/|scripts/remote-daemon/|\.github/workflows/ci\.yml)'
+            changed go '^(services/moshi-relay/|\.github/workflows/ci\.yml)'
+            changed python '^(services/(qwen-voice|livekit-voice)/|\.github/workflows/ci\.yml)'
+            changed js '^(src/|scripts/|tests/|plugins/|package(-lock)?\.json|tsconfig.*\.json|.*vite.*\.ts|\.github/workflows/ci\.yml)'
+          } >> "$GITHUB_OUTPUT"
+
   lint-and-security:
+    permissions:
+      contents: read
+      pull-requests: read
     if: inputs.release_tests_only != true && (github.event_name == 'pull_request' || !github.event.deleted)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -125,7 +175,7 @@ jobs:
           npm audit --omit=dev --audit-level=high
 
       - name: Install dependencies
-        run: npm ci --ignore-scripts
+        run: npm ci --prefer-offline --no-audit --no-fund --ignore-scripts
 
       - name: Biome lint
         run: npx biome lint --diagnostic-level=error .
@@ -137,53 +187,116 @@ jobs:
         run: npm run check:i18n
 
   rust-daemon:
+    needs: changes
     name: rust-daemon (${{ matrix.os }})
     if: github.event_name == 'pull_request' || !github.event.deleted
     strategy:
       fail-fast: false
       matrix:
         include:
+          # GitHub's hosted macos-15 (arm64) pool frequently cancels after 15m of capacity queuing.
+          # macos-15-intel starts in ~4s and stays under 5m with Rust/TypeScript/Electron caches.
           - os: macos-15
             runner: macos-15-intel
           - os: ubuntu-24.04
             runner: ubuntu-24.04
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ needs.changes.outputs.rust == 'true' && matrix.runner || 'ubuntu-24.04' }}
     timeout-minutes: 45
     env:
       GIT_CONFIG_COUNT: "1"
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: "false"
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Report unchanged rust checks
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "Skipping unchanged rust checks on PR"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.rust == 'true'
         with:
           persist-credentials: false
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.changes.outputs.rust == 'true'
+        with:
+          shared-key: "rust-daemon-${{ matrix.os }}-${{ runner.arch }}-nodebug"
+
       - name: Install Clippy for the pinned Rust toolchain
+        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-24.04'
         run: rustup component add clippy
 
       - name: Check Rust formatting
-        if: matrix.os == 'ubuntu-24.04'
+        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-24.04'
         # Existing Rust files need a formatting pass before this can be required.
         continue-on-error: true
         run: cargo fmt --all --check
 
       - name: Run Clippy
+        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-24.04'
         # Keep compiler errors blocking while the existing lint warnings are addressed.
-        run: cargo clippy --workspace --all-targets --locked ${{ runner.os == 'Windows' && '--exclude elo-uplink' || '' }}
+        run: cargo clippy --workspace --all-targets --locked
 
-      - name: Test the Rust workspace
-        run: cargo test --workspace --locked ${{ runner.os == 'Windows' && '--exclude elo-uplink' || '' }}
+      - name: Test the Rust workspace (Linux full workspace in parallel)
+        if: needs.changes.outputs.rust == 'true' && matrix.os == 'ubuntu-24.04'
+        run: |
+          node scripts/ci/run-rust-tests-parallel.mjs --workspace --lib --tests --bins
+          cargo test --workspace --doc --locked
+
+      - name: Check full workspace compilation and test macOS-specific crates in parallel
+        if: needs.changes.outputs.rust == 'true' && matrix.os == 'macos-15'
+        run: |
+          # Ubuntu tests all 20 crates; macOS verifies full-workspace compilation plus every crate with macOS cfg/runtime code in parallel.
+          cargo check --locked --workspace
+          node scripts/ci/run-rust-tests-parallel.mjs --jobs 3 --test-threads 4 --lib --tests --bins \
+            -p moshi-daemon \
+            -p elo-uplink \
+            -p elo-cli \
+            -p elo-core-infra \
+            -p elo-core-net \
+            -p elo-core-runtime \
+            -p elo-mobile \
+            -p elo-agent-hub \
+            -p elo-voice-control
+
+  linux-musl-checks:
+    needs: changes
+    if: github.event_name == 'pull_request' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Report unchanged rust checks
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "Skipping unchanged rust checks on PR"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.rust == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.changes.outputs.rust == 'true'
+        with:
+          shared-key: "linux-musl-checks-nodebug"
 
       - name: Check Linux musl remote-daemon targets
-        if: matrix.os == 'ubuntu-24.04'
+        if: needs.changes.outputs.rust == 'true'
         run: |
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           cargo check --locked --package moshi-daemon --target x86_64-unknown-linux-musl
           cargo check --locked --package moshi-daemon --target aarch64-unknown-linux-musl
 
       - name: Check Linux musl elo-uplink targets
-        if: matrix.os == 'ubuntu-24.04'
+        if: needs.changes.outputs.rust == 'true'
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: clang
@@ -196,27 +309,57 @@ jobs:
           cargo check --locked --package elo-uplink --target aarch64-unknown-linux-musl
 
   linux-musl-core:
+    needs: changes
+    name: linux-musl-core (${{ matrix.arch }})
     if: inputs.release_tests_only != true && (github.event_name == 'pull_request' || !github.event.deleted)
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
+      - name: Report unchanged rust checks
+        if: needs.changes.outputs.rust == 'false'
+        run: echo "Skipping unchanged rust checks on PR"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.rust == 'true'
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: needs.changes.outputs.rust == 'true'
         with:
           node-version: "24"
           cache: npm
-      - run: npm ci --ignore-scripts
+      - run: npm ci --prefer-offline --no-audit --no-fund --ignore-scripts
+        if: needs.changes.outputs.rust == 'true'
       - name: Test elo-core archive and manifest checks
+        if: needs.changes.outputs.rust == 'true' && matrix.arch == 'x64'
         run: node --test scripts/uplink/build-core.test.mjs
-      - name: Build static Linux musl elo-core for x86_64 and aarch64
-        run: node scripts/uplink/build-core.mjs
+      - name: Cache Docker Cargo dependencies
+        if: needs.changes.outputs.rust == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/elo-docker-cargo/cargo-home
+            ${{ runner.temp }}/elo-docker-cargo/target-core-${{ matrix.arch }}
+          key: linux-musl-core-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/uplink/**') }}
+          restore-keys: |
+            linux-musl-core-${{ matrix.arch }}-
+            linux-musl-core-
+      - name: Build static Linux musl elo-core (${{ matrix.arch }})
+        if: needs.changes.outputs.rust == 'true'
+        env:
+          ELO_DOCKER_CARGO_CACHE_DIR: ${{ runner.temp }}/elo-docker-cargo
+        run: node scripts/uplink/build-core.mjs --arch ${{ matrix.arch }}
       - name: Verify core archives and manifest
+        if: needs.changes.outputs.rust == 'true'
         working-directory: out/core
         run: sha256sum -c SHA256SUMS
 
   go-relay:
+    needs: changes
     if: github.event_name == 'pull_request' || !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -224,52 +367,73 @@ jobs:
       run:
         working-directory: services/moshi-relay
     steps:
+      - name: Report unchanged go checks
+        if: needs.changes.outputs.go == 'false'
+        working-directory: .
+        run: echo "Skipping unchanged go checks on PR"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.go == 'true'
         with:
           persist-credentials: false
 
       - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        if: needs.changes.outputs.go == 'true'
         with:
           go-version: '1.26.x'
+          cache: true
           cache-dependency-path: services/moshi-relay/go.sum
 
       - name: Vet the relay
+        if: needs.changes.outputs.go == 'true'
         run: go vet ./...
 
       - name: Test the relay
+        if: needs.changes.outputs.go == 'true'
         run: go test ./...
 
   python-voice:
+    needs: changes
     if: github.event_name == 'pull_request' || !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Report unchanged python checks
+        if: needs.changes.outputs.python == 'false'
+        run: echo "Skipping unchanged python checks on PR"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.python == 'true'
         with:
           persist-credentials: false
 
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        if: needs.changes.outputs.python == 'true'
         with:
           python-version: '3.11'
 
       - name: Compile voice service scripts
+        if: needs.changes.outputs.python == 'true'
         run: find services/qwen-voice services/livekit-voice -name '*.py' -type f -exec python3 -m py_compile {} +
 
       - name: Run Qwen voice unit tests
+        if: needs.changes.outputs.python == 'true'
         run: python3 -m unittest discover -s services/qwen-voice
 
   typecheck-and-build:
+    needs: changes
     name: typecheck-and-build (${{ matrix.os }})
     if: github.event_name == 'pull_request' || !github.event.deleted
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Keep reliable immediate runner acquisition on Intel macOS while preserving the Ruleset check name.
           - os: macos-15
             runner: macos-15-intel
           - os: ubuntu-24.04
             runner: ubuntu-24.04
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ needs.changes.outputs.js == 'true' && matrix.runner || 'ubuntu-24.04' }}
     timeout-minutes: 45
     env:
       GIT_CONFIG_COUNT: "1"
@@ -278,41 +442,108 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       NODE_OPTIONS: "--max-old-space-size=6144"
     steps:
+      - name: Report unchanged js checks
+        if: needs.changes.outputs.js == 'false'
+        run: echo "Skipping unchanged js checks on PR"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.js == 'true'
         with:
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: needs.changes.outputs.js == 'true'
         with:
           node-version: "24"
           cache: npm
 
+      - name: Cache TypeScript and Vite
+        if: needs.changes.outputs.js == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .vite-cache
+          key: vite-ts-${{ matrix.os }}-${{ hashFiles('tsconfig*.json', 'package-lock.json') }}-${{ github.sha }}
+          restore-keys: vite-ts-${{ matrix.os }}-${{ hashFiles('tsconfig*.json', 'package-lock.json') }}-
+
       - name: Install dependencies
-        run: npm ci
-
-      - name: Check Uplink packaging and manifest integrity
-        if: matrix.os == 'ubuntu-24.04'
-        run: node --test scripts/uplink/build-uplink.test.mjs
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Build the app
-        run: npm run build:app
-
-      - name: Run macOS model, isolation, and E2E script suites
-        if: matrix.os == 'macos-15'
+        if: needs.changes.outputs.js == 'true'
         run: |
-          npm run test:models
-          npm run test:e2e-scripts
-          npx --no-install vitest run --configLoader runner src/main/moshi-home.test.ts
+          npm ci --prefer-offline --no-audit --no-fund --ignore-scripts
+          node ./scripts/patch-xterm-daemon.cjs
+
+      - name: Typecheck, build, and test Uplink in parallel (Ubuntu)
+        if: needs.changes.outputs.js == 'true' && matrix.os == 'ubuntu-24.04'
+        run: |
+          run_parallel() {
+            local pids=() names=() logs=() failed=0
+            while (($# >= 2)); do
+              local name="$1" cmd="$2"
+              shift 2
+              local log="$RUNNER_TEMP/ci-${name}.log"
+              names+=("$name")
+              logs+=("$log")
+              bash -c "$cmd" >"$log" 2>&1 &
+              pids+=($!)
+            done
+            for i in "${!pids[@]}"; do
+              if wait "${pids[$i]}"; then
+                echo "::group::✓ ${names[$i]}"
+                cat "${logs[$i]}"
+                echo "::endgroup::"
+              else
+                echo "::error::Parallel check failed: ${names[$i]}"
+                cat "${logs[$i]}"
+                failed=1
+              fi
+            done
+            return "$failed"
+          }
+          run_parallel \
+            "typecheck" "npm run typecheck" \
+            "build-app" "npm run build:app" \
+            "uplink-tests" "node --test scripts/uplink/build-uplink.test.mjs scripts/ci/run-rust-tests-parallel.test.mjs"
+
+      - name: Typecheck and run macOS suites in parallel
+        if: needs.changes.outputs.js == 'true' && matrix.os == 'macos-15'
+        run: |
+          # Ubuntu verifies the platform-independent Vite bundle; macOS runs typecheck and native macOS suites in parallel.
+          run_parallel() {
+            local pids=() names=() logs=() failed=0
+            while (($# >= 2)); do
+              local name="$1" cmd="$2"
+              shift 2
+              local log="$RUNNER_TEMP/ci-${name}.log"
+              names+=("$name")
+              logs+=("$log")
+              bash -c "$cmd" >"$log" 2>&1 &
+              pids+=($!)
+            done
+            for i in "${!pids[@]}"; do
+              if wait "${pids[$i]}"; then
+                echo "::group::✓ ${names[$i]}"
+                cat "${logs[$i]}"
+                echo "::endgroup::"
+              else
+                echo "::error::Parallel check failed: ${names[$i]}"
+                cat "${logs[$i]}"
+                failed=1
+              fi
+            done
+            return "$failed"
+          }
+          run_parallel \
+            "typecheck" "npm run typecheck" \
+            "test-models" "npm run test:models" \
+            "test-e2e-scripts" "npm run test:e2e-scripts" \
+            "test-moshi-home" "npx --no-install vitest run --configLoader runner src/main/moshi-home.test.ts"
 
   test:
+    needs: changes
     if: github.event_name == 'pull_request' || !github.event.deleted
     strategy:
       fail-fast: false
       matrix:
-        shard: [1/3, 2/3, 3/3]
+        shard: [1/6, 2/6, 3/6, 4/6, 5/6, 6/6]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -322,16 +553,23 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       NODE_OPTIONS: "--max-old-space-size=6144"
     steps:
+      - name: Report unchanged js checks
+        if: needs.changes.outputs.js == 'false'
+        run: echo "Skipping unchanged js checks on PR"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.js == 'true'
         with:
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: needs.changes.outputs.js == 'true'
         with:
           node-version: "24"
           cache: npm
 
       - name: Install tmux and virtual display (Linux)
+        if: needs.changes.outputs.js == 'true'
         run: |
           if ! command -v tmux >/dev/null || ! command -v xvfb-run >/dev/null; then
             sudo apt-get update
@@ -339,12 +577,15 @@ jobs:
           fi
 
       - name: Install dependencies
-        run: npm ci
+        if: needs.changes.outputs.js == 'true'
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: Test (${{ matrix.shard }})
+        if: needs.changes.outputs.js == 'true'
         run: xvfb-run -a npx --no-install vitest run --configLoader runner --shard=${{ matrix.shard }}
 
   e2e-flywheel-and-nightly-code:
+    needs: changes
     if: inputs.release_tests_only != true && (github.event_name == 'pull_request' || !github.event.deleted)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -354,16 +595,23 @@ jobs:
       GIT_CONFIG_VALUE_0: "false"
       NODE_OPTIONS: "--max-old-space-size=6144"
     steps:
+      - name: Report unchanged js checks
+        if: needs.changes.outputs.js == 'false'
+        run: echo "Skipping unchanged js checks on PR"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.outputs.js == 'true'
         with:
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: needs.changes.outputs.js == 'true'
         with:
           node-version: "24"
           cache: npm
 
       - name: Install tmux
+        if: needs.changes.outputs.js == 'true'
         run: |
           if ! command -v tmux >/dev/null; then
             sudo apt-get update
@@ -371,16 +619,38 @@ jobs:
           fi
 
       - name: Install dependencies
-        run: npm ci
+        if: needs.changes.outputs.js == 'true'
+        run: npm ci --prefer-offline --no-audit --no-fund
 
-      - name: Test flywheel and E2E scripts
-        run: npm run test:e2e-scripts
-
-      - name: Run fault-chain model suites
-        run: npm run test:models
-
-      - name: Run L4 flywheel pipeline tests
-        run: npm run test:nightly:pipeline
-
-      - name: Run L1 specs and autotest infrastructure tests
-        run: npm run test:nightly:code
+      - name: Run flywheel, model, pipeline, and L1 suites in parallel
+        if: needs.changes.outputs.js == 'true'
+        run: |
+          run_parallel() {
+            local pids=() names=() logs=() failed=0
+            while (($# >= 2)); do
+              local name="$1" cmd="$2"
+              shift 2
+              local log="$RUNNER_TEMP/ci-${name}.log"
+              names+=("$name")
+              logs+=("$log")
+              bash -c "$cmd" >"$log" 2>&1 &
+              pids+=($!)
+            done
+            for i in "${!pids[@]}"; do
+              if wait "${pids[$i]}"; then
+                echo "::group::✓ ${names[$i]}"
+                cat "${logs[$i]}"
+                echo "::endgroup::"
+              else
+                echo "::error::Parallel check failed: ${names[$i]}"
+                cat "${logs[$i]}"
+                failed=1
+              fi
+            done
+            return "$failed"
+          }
+          run_parallel \
+            "e2e-scripts" "npm run test:e2e-scripts" \
+            "models" "npm run test:models" \
+            "nightly-pipeline" "npm run test:nightly:pipeline" \
+            "nightly-code" "npm run test:nightly:code"

@@ -21,7 +21,7 @@
 // build-in-container.sh), so the same source gives the same daemon tarball.
 //
 // Usage: node scripts/remote-daemon/build-remote-daemon.mjs [--arch x64,arm64] [--release]
-//          [--engine node|rust|all] [--version <v>] [--out <dir>]
+//          [--engine node|rust|all] [--version <v>] [--out <dir>] [--force]
 //   --release   version = package.json version (what a packaged Moshi runs locally)
 //   default     version = <package.json version>-dev.<build time in ms>, as a development build's
 //               local daemon is versioned (electron-daemon.ts daemonVersionFor)
@@ -35,7 +35,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { computeDaemonSourceHash, createBuildManifest, daemonBuildInputs } from "./daemon-build-inputs.mjs";
+import { checkRemoteDaemonRelease, computeDaemonSourceHash, createBuildManifest, daemonBuildInputs } from "./daemon-build-inputs.mjs";
 export { computeDaemonSourceHash, createBuildManifest, checkRemoteDaemonRelease } from "./daemon-build-inputs.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -51,7 +51,7 @@ export const TOOLCHAIN_BASES = {
 const VERSION_TEXT = /^[0-9A-Za-z.+_-]+$/u;
 
 export function parseArgs(argv) {
-  const options = { arches: ["x64", "arm64"], release: false, engine: undefined, version: undefined, out: join(root, "out", "remote-daemon") };
+  const options = { arches: ["x64", "arm64"], release: false, force: false, engine: undefined, version: undefined, out: join(root, "out", "remote-daemon") };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -63,6 +63,7 @@ export function parseArgs(argv) {
     if (arg === "--arch") options.arches = value().split(",").filter(Boolean);
     else if (arg === "--engine") options.engine = value();
     else if (arg === "--release") options.release = true;
+    else if (arg === "--force") options.force = true;
     else if (arg === "--version") options.version = value();
     else if (arg === "--out") options.out = resolve(value());
     else throw new Error(`Unknown argument ${arg}`);
@@ -246,8 +247,23 @@ async function toolchainImage(arch) {
   return tag;
 }
 
+export function canReuseReleaseBundles(checkout, options) {
+  if (options.force || !options.release || options.engine !== "all" || options.arches.length !== 2) return false;
+  try {
+    const manifest = checkRemoteDaemonRelease(checkout, options.out);
+    // Legacy releases only contain Node. An explicit version must still pass buildVersion.
+    return manifest.schema === 2 && buildVersion(options, manifest.version) === manifest.version;
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2));
+  if (canReuseReleaseBundles(root, options)) {
+    log(`up-to-date, reusing verified release bundles in ${options.out}`);
+    return;
+  }
   assertDockerAvailable();
   const sums = await buildAndPublish(options, join(root, "out", "remote-daemon-cache"));
   log(`done: ${options.out}`);
@@ -449,9 +465,14 @@ export function assertRustElfPaths(binary, home) {
   }
 }
 
+export function rustTargetDir(arch, env = process.env) {
+  return env.CARGO_TARGET_DIR ? resolve(root, env.CARGO_TARGET_DIR)
+    : join(env.HOME || homedir(), ".cargo", "elo-remote-daemon-target", arch);
+}
+
 async function buildRust({ options, arch, workDir, version, epoch, image, sourceHash }) {
   const triple = arch === "x64" ? "x86_64-unknown-linux-musl" : "aarch64-unknown-linux-musl";
-  const targetDir = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(workDir, `cargo-${arch}`);
+  const targetDir = rustTargetDir(arch);
   mkdirSync(targetDir, { recursive: true });
   const home = process.env.HOME || homedir();
   const targetEnv = triple.toUpperCase().replaceAll("-", "_");

@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync,
+  lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { gunzipSync } from "node:zlib";
 
 const require = createRequire(import.meta.url);
@@ -100,7 +102,7 @@ export function createManifest(dir) {
       archiveSha256: sha256(bytes),
     };
   });
-  return { version: uplinkVersion(), appVersion: require("../../package.json").version, protocolVersion: 2, artifacts };
+  return { version: uplinkVersion(), appVersion: JSON.parse(readFileSync(join(project, "package.json"), "utf8")).version, protocolVersion: 2, artifacts };
 }
 
 export function checksums(manifest, manifestBytes) {
@@ -118,6 +120,92 @@ export function writeManifest(dir) {
   return manifest;
 }
 
+export function computeMuslSourceHash(projectDir, name) {
+  const paths = [
+    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/uplink/Dockerfile",
+    "scripts/uplink/build-in-container.sh", "scripts/uplink/build-uplink.mjs",
+  ];
+  if (name === "core") paths.push("scripts/uplink/build-core.mjs");
+  // Include embedded SQL, scripts and other include_bytes! inputs as well as Rust sources.
+  for (const entry of readdirSync(join(projectDir, "crates"), { recursive: true, withFileTypes: true })) {
+    if (!entry.isDirectory()) paths.push(relative(projectDir, join(entry.parentPath, entry.name)));
+  }
+  const { version } = JSON.parse(readFileSync(join(projectDir, "package.json"), "utf8"));
+  const inputs = paths.sort().map((path) => [path, sha256(readFileSync(join(projectDir, path)))]);
+  return sha256(JSON.stringify([name, version, inputs]));
+}
+
+export function computeUplinkSourceHash(projectDir) {
+  return computeMuslSourceHash(projectDir, "uplink");
+}
+
+export function cargoMounts(name, env = process.env, arches = ["x64", "arm64"]) {
+  const root = resolve(env.ELO_DOCKER_CARGO_CACHE_DIR || join(homedir(), ".cache", "elo-docker-cargo"));
+  return [
+    ["cargo-home", "cargo"],
+    ...arches.map((arch) => [`target-${name}-${arch}`, `target-${arch}`]),
+  ].flatMap(([host, container]) => {
+    const path = join(root, host);
+    mkdirSync(path, { recursive: true });
+    return ["-v", `${path}:/tmp/${container}`];
+  });
+}
+
+function verifiedArchives(dir, stamp, hash, { manifestName, readOutput, createManifest, checksums }) {
+  try {
+    if (readFileSync(stamp, "utf8").trim() !== hash) return;
+    const json = readOutput(dir, manifestName);
+    // A shared cache can describe another worktree's release of the same version.
+    if (readFileSync(stamp + ".manifest", "utf8") !== sha256(hash + sha256(json))) return;
+    const manifest = createManifest(dir);
+    const names = [manifestName, "SHA256SUMS", ...manifest.artifacts.map(({ file }) => file)];
+    if (!isDeepStrictEqual(JSON.parse(json), manifest)
+      || !readOutput(dir, "SHA256SUMS").equals(Buffer.from(checksums(manifest, json)))
+      || !isDeepStrictEqual(readdirSync(dir).sort(), names.sort())) return;
+    return manifest;
+  } catch {
+    // Missing, malformed or corrupt outputs must go through the normal staged build.
+    return;
+  }
+}
+
+export function publishArchives(config) {
+  const { name, dir, build, force, cacheable, sourceHash, manifestName, writeManifest } = config;
+  const cache = process.env.ELO_BUILD_CACHE_DIR || join(homedir(), ".cache", "elo-build-cache");
+  const stamp = join(cache, `${name}-input-hash.txt`);
+  const hash = cacheable && sourceHash();
+  if (hash && !force) {
+    const verified = verifiedArchives(dir, stamp, hash, config);
+    if (verified) {
+      console.log(`[elo-${name}] up-to-date, reusing verified archives in ${dir}`);
+      return verified;
+    }
+  }
+
+  mkdirSync(dirname(dir), { recursive: true });
+  const stage = mkdtempSync(join(dirname(dir), `.${name}-`));
+  try {
+    build(stage);
+    const manifest = writeManifest(stage);
+    if (hash && hash !== sourceHash()) throw new Error(`elo-${name} inputs changed during the build`);
+    const digest = hash && sha256(readFileSync(join(stage, manifestName)));
+    mkdirSync(dir, { recursive: true });
+    // Only publish complete builds. Commit the manifest last.
+    for (const file of [...manifest.artifacts.map(({ file }) => file), "SHA256SUMS", manifestName]) {
+      renameSync(join(stage, file), join(dir, file));
+    }
+    if (hash) {
+      mkdirSync(cache, { recursive: true });
+      // Bind the pair even if simultaneous publishers interleave their stamp writes.
+      writeFileSync(stamp + ".manifest", sha256(hash + digest));
+      writeFileSync(stamp, hash + "\n");
+    }
+    return manifest;
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+}
+
 function buildArchives(stage) {
   const toolchain = readFileSync(join(project, "rust-toolchain.toml"), "utf8");
   const version = /^channel = "(\d+\.\d+\.\d+)"$/mu.exec(toolchain)?.[1];
@@ -127,29 +215,20 @@ function buildArchives(stage) {
   ], { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
   execFileSync("docker", [
     "run", "--rm", "--user", `${process.getuid()}:${process.getgid()}`,
+    ...cargoMounts("uplink"),
     ...["Cargo.toml", "Cargo.lock", "crates"].flatMap((path) => ["-v", `${join(project, path)}:/src/${path}:ro`]),
     "-v", `${stage}:/out`, image,
   ], { stdio: "inherit" });
 }
 
-export function buildUplink(dir = outputDir, build = buildArchives) {
-  mkdirSync(dirname(dir), { recursive: true });
-  const stage = mkdtempSync(join(dirname(dir), ".uplink-"));
-  try {
-    build(stage);
-    const manifest = writeManifest(stage);
-    mkdirSync(dir, { recursive: true });
-    // Only publish complete builds. Commit the manifest last.
-    for (const name of [...manifest.artifacts.map(({ file }) => file), "SHA256SUMS", manifestName]) {
-      renameSync(join(stage, name), join(dir, name));
-    }
-    return manifest;
-  } finally {
-    rmSync(stage, { recursive: true, force: true });
-  }
+export function buildUplink(dir = outputDir, build = buildArchives, { force = false } = {}) {
+  return publishArchives({
+    name: "uplink", dir, build, force, cacheable: build === buildArchives,
+    sourceHash: () => computeUplinkSourceHash(project), manifestName, createManifest, checksums, writeManifest, readOutput,
+  });
 }
 
 if (import.meta.main) {
-  const manifest = buildUplink();
+  const manifest = buildUplink(outputDir, buildArchives, { force: process.argv.includes("--force") });
   console.log(`Built elo-uplink ${manifest.version} in ${outputDir}`);
 }

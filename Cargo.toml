@@ -97,5 +97,5 @@ elo-voice-control = { path = "crates/elo-voice-control" }
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = true

@@ -12,9 +12,19 @@ timestamp="$(date +%Y%m%d-%H%M%S)"
 backup_app="$install_dir/.ELO.backup.$timestamp.$$"
 legacy_backup_app="$install_dir/.Moshi Hub.backup.$timestamp.$$"
 
-if [[ ! -d "$source_app" ]]; then
-  echo "ELO.app has not been built yet; building it now..."
-  npm --prefix "$project_dir" run package:mac
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--rebuild" ) ]]; then
+  echo "Usage: $0 [--rebuild]" >&2
+  exit 1
+fi
+
+if [[ "${1:-}" == "--rebuild" ]]; then
+  npm --prefix "$project_dir" run package:mac:local
+elif [[ ! -d "$source_app" ]]; then
+  if security find-identity -v -p codesigning | grep -F 'Developer ID Application:' >/dev/null; then
+    npm --prefix "$project_dir" run package:mac:local
+  else
+    npm --prefix "$project_dir" run package:mac
+  fi
 fi
 
 if [[ ! -d "$install_dir" ]]; then
