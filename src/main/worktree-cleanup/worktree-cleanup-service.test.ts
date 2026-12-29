@@ -72,7 +72,11 @@ const row = (scan: WorktreeCleanupHostScan, name: string): WorktreeCleanupCandid
   return found;
 };
 
-const actions = () => ({ endSession: vi.fn(async () => undefined), closeChat: vi.fn(async () => undefined) });
+const actions = () => ({
+  endSession: vi.fn(async () => undefined),
+  closeChat: vi.fn(async () => undefined),
+  forgetChat: vi.fn(async () => undefined),
+});
 
 describe.concurrent("WorktreeCleanupService scan", () => {
   it("turns each piece of evidence into the flag Orca would show, and offers only verified rows to 全选", async ({ fixture, repository: { repo } }) => {
@@ -362,18 +366,63 @@ describe.concurrent("WorktreeCleanupService remove", () => {
       session("outside", { cwd: `${wt("wt-merged")}2/pkg` }),
     ], sessionDirectories: () => ({ found: join(wt("wt-merged"), "docs") }) });
     h.snapshot.hosts.push({ host: host({ id: "h2", address: "other.example.test" }), runtimeState: "online", sessions: [session("remote", { hostId: "h2", cwd: join(wt("wt-merged"), "src") })] });
-    h.chats.push({ id: "c-run", hostId: "h1", cwd: join(wt("wt-merged"), "src"), agent: "codex", title: "Fix", createdAt: "2026-11-01T00:00:00Z", status: "idle" });
+    h.chats.push(
+      { id: "c-run", hostId: "h1", cwd: join(wt("wt-merged"), "src"), agent: "codex", title: "Fix", createdAt: "2026-11-01T00:00:00Z", status: "idle" },
+      { id: "c-stopped", hostId: "h1", cwd: wt("wt-merged"), agent: "claude", title: "Old", createdAt: "2026-11-01T00:00:00Z", status: "stopped" },
+    );
     const sessionCwds = { shell: join(wt("wt-merged"), "lib") };
     const merged = row(await h.service.scan({ hostId: "h1", directories: [repo], sessionCwds }), "wt-merged");
     expect(merged.running.sessions.map((item) => item.id)).toEqual(["work", "pkg", "shell", "found", "c-run"]);
+    expect(merged.running.stoppedChats).toBe(1);
     const act = actions();
     expect(await h.service.remove({ id: merged.id, token: merged.token, acknowledged: false, endSessions: false, deleteBranch: false }, act)).toMatchObject({ ok: false, error: "需要先同意结束在这个 worktree 里的会话" });
     expect(act.endSession).not.toHaveBeenCalled();
+    expect(act.forgetChat).not.toHaveBeenCalled();
     act.endSession.mockImplementation(async () => { h.snapshot.hosts[0]!.sessions = []; });
     const result = await h.service.remove({ id: merged.id, token: merged.token, acknowledged: false, endSessions: true, deleteBranch: false, sessionCwds }, act);
-    expect(result).toMatchObject({ ok: true, endedSessions: ["work", "pkg", "shell", "found", "c-run"], branch: { outcome: "kept", reason: "option" } });
+    expect(result).toMatchObject({ ok: true, endedSessions: ["work", "pkg", "shell", "found", "c-run"], removedChats: ["c-run", "c-stopped"], branch: { outcome: "kept", reason: "option" } });
     expect(act.endSession.mock.calls).toEqual([["work"], ["pkg"], ["shell"], ["found"]]);
     expect(act.closeChat).toHaveBeenCalledWith("c-run");
+    expect(act.forgetChat.mock.calls).toEqual([["c-run"], ["c-stopped"]]);
+    expect(existsSync(wt("wt-merged"))).toBe(false);
+  });
+
+  it("refuses nested repositories in preflight BEFORE ending sessions or forgetting chats", async ({ fixture, repository: { repo, wt } }) => {
+    const h = harness(fixture, { sessions: [session("work", { cwd: wt("wt-merged") })] });
+    h.chats.push({ id: "c-run", hostId: "h1", cwd: wt("wt-merged"), agent: "codex", title: "Fix", createdAt: "2026-11-01T00:00:00Z", status: "idle" });
+    await fixture.git(fixture.root, "init", "-q", "-b", "main", join(wt("wt-merged"), "node_modules", "cloned"));
+    const merged = row(await h.service.scan({ hostId: "h1", directories: [repo] }), "wt-merged");
+    const act = actions();
+    const refused = await h.service.remove({ id: merged.id, token: merged.token, acknowledged: true, endSessions: true, deleteBranch: true }, act);
+    expect(refused).toMatchObject({ ok: false, endedSessions: [], error: expect.stringContaining("里面还有别的仓库或 worktree") });
+    expect(act.endSession).not.toHaveBeenCalled();
+    expect(act.closeChat).not.toHaveBeenCalled();
+    expect(act.forgetChat).not.toHaveBeenCalled();
+    expect(existsSync(wt("wt-merged"))).toBe(true);
+  });
+
+  it("retries removal once when a just-ended tmux pane lingers briefly", async ({ fixture, repository: { repo, wt } }) => {
+    const base = pythonRunner(fixture);
+    let removeCalls = 0;
+    const runner = Object.assign({
+      run: vi.fn(async (target: HostRecord, argv: readonly string[], options?: RemoteCommandOptions) => {
+        const payload = JSON.parse(options?.stdin ?? "{}") as { op?: string };
+        if (payload.op === "remove") {
+          removeCalls += 1;
+          if (removeCalls === 1) {
+            return { stdout: `${JSON.stringify({ v: 1, ok: false, code: "running", error: "" })}\n`, stderr: "", exitCode: 0 };
+          }
+        }
+        return base.run(target, argv, options);
+      }),
+    }, { requests: base.requests });
+    const h = harness(fixture, { runner, sessions: [session("work", { cwd: wt("wt-merged") })] });
+    const merged = row(await h.service.scan({ hostId: "h1", directories: [repo] }), "wt-merged");
+    const act = actions();
+    act.endSession.mockImplementation(async () => { h.snapshot.hosts[0]!.sessions = []; });
+    const result = await h.service.remove({ id: merged.id, token: merged.token, acknowledged: true, endSessions: true, deleteBranch: true }, act);
+    expect(result).toMatchObject({ ok: true, endedSessions: ["work"] });
+    expect(removeCalls).toBe(2);
     expect(existsSync(wt("wt-merged"))).toBe(false);
   });
 

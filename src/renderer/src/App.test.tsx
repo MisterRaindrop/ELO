@@ -6078,10 +6078,10 @@ describe("Batch B scoped surfaces and new-session drafts", () => {
     fireEvent.click(await findSidebarSession("ELO task"));
     await screen.findByText("connection-session-wt");
 
-    // Delete the active worktree from its session's sidebar context menu.
+    // Delete the active worktree from its sole session's sidebar context menu.
     fireEvent.contextMenu(sidebarSession("ELO task"));
     const sessionMenu = await screen.findByRole("menu", { name: "会话操作" });
-    fireEvent.click(within(sessionMenu).getByRole("menuitem", { name: "删除所属工作树…" }));
+    fireEvent.click(within(sessionMenu).getByRole("menuitem", { name: "删除会话和工作树" }));
     const dialog = await screen.findByRole("dialog", { name: `删除 worktree「${BRANCH}」？` });
     const removeButton = await within(dialog).findByRole("button", { name: "删除 worktree" });
     await act(async () => { fireEvent.click(removeButton); });

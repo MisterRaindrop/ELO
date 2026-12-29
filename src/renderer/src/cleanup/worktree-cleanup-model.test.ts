@@ -124,7 +124,7 @@ describe("worktree cleanup browse model", () => {
       "3 个提交不在任何远程上（分支会保留，提交不会丢）",
       "含子模块：子模块里没推送的内容会一起删除",
       "tmux 会话 theirs 有窗格在这里，ELO 不会结束它；目录删除后，里面的程序会失去工作目录",
-      "1 个已停止的聊天以后不能在这里继续",
+      "1 个已停止的聊天会从 ELO 一并移除",
     ]);
     expect(lossLines(candidate("deps", { git: { regenerable: { count: 3, samples: ["node_modules/", ".venv/"] } } }), "zh-CN"))
       .toEqual(["可重新生成的依赖和缓存目录不做比较，会一起删除：node_modules/, .venv/ …"]);

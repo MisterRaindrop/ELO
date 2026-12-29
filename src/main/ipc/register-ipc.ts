@@ -2000,7 +2000,11 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
         endSession: async (sessionId) => { await endSession(sessionId); },
         closeChat: async (chatId) => {
           if (!chats) throw new Error("这个版本不能结束聊天");
-          await chats.close({ chatId });
+          await chats.close({ chatId, waitExit: true });
+        },
+        forgetChat: async (chatId) => {
+          if (!chats) return;
+          await chats.close({ chatId, forget: true });
         },
       });
       // The sidebar's next look at that host reads its worktrees again.

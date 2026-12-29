@@ -14,6 +14,7 @@ export interface ScriptWorktree {
   locked?: string;
   missing: boolean;
   nested: string[];
+  nestedBlocker?: { code: "nested" | "mount" | "nested-unknown"; path?: string };
   /** `/`, the home directory or above it, or a symlink. */
   protected: boolean;
   activity?: number;
@@ -96,6 +97,9 @@ function parseWorktree(value: unknown): ScriptWorktree | undefined {
   const head = oid(value.head);
   const branch = text(value.branch);
   const locked = typeof value.locked === "string" ? value.locked.slice(0, 500) : undefined;
+  const rawBlocker = isRecord(value.nestedBlocker) ? value.nestedBlocker : undefined;
+  const blockerCode = rawBlocker?.code === "nested" || rawBlocker?.code === "mount" || rawBlocker?.code === "nested-unknown" ? rawBlocker.code : undefined;
+  const blockerPath = blockerCode ? text(rawBlocker?.path) : undefined;
   return {
     common,
     path,
@@ -107,6 +111,7 @@ function parseWorktree(value: unknown): ScriptWorktree | undefined {
     ...(locked !== undefined ? { locked } : {}),
     missing: value.missing === true,
     nested: Array.isArray(value.nested) ? value.nested.flatMap((entry) => absolute(entry) ?? []) : [],
+    ...(blockerCode ? { nestedBlocker: { code: blockerCode, ...(blockerPath ? { path: blockerPath } : {}) } } : {}),
     protected: value.protected === true,
     ...(time(value.activity) ? { activity: time(value.activity) } : {}),
     ...(time(value.created) ? { created: time(value.created) } : {}),

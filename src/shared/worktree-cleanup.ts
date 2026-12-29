@@ -264,6 +264,8 @@ export interface WorktreeCleanupRemoveResult {
   stale?: boolean;
   /** Sessions ended before the removal. */
   endedSessions: string[];
+  /** Structured chats forgotten from ELO once the worktree was removed. */
+  removedChats?: string[];
   branch?: { name: string; outcome: "deleted" | "kept"; reason?: string };
 }
 

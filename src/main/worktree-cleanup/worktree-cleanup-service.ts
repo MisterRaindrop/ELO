@@ -89,10 +89,12 @@ export interface WorktreeCleanupServiceOptions {
   now?: () => number;
 }
 
-/** What only the IPC layer can do: end a session the way 关闭并结束会话 does, close a chat. */
+/** What only the IPC layer can do: end a session the way 关闭并结束会话 does, close or forget a chat. */
 export interface WorktreeCleanupActions {
   endSession(sessionId: string): Promise<void>;
   closeChat(chatId: string): Promise<void>;
+  /** Permanently removes a chat record from ELO once its worktree has been deleted. */
+  forgetChat?(chatId: string): Promise<void>;
 }
 
 interface StoredCandidate {
@@ -105,6 +107,10 @@ interface StoredCandidate {
   others: string[];
   /** The tmux panes in it the user is shown ("session\tpane"); the removal accepts these and no other. */
   panes: string[];
+  /** Stopped structured chats whose directory lies inside this worktree, forgotten once removed. */
+  stoppedChatIds: string[];
+  /** Nested repository or mount point found during a targeted preflight before ending sessions. */
+  nestedBlocker?: { code: "nested" | "mount" | "nested-unknown"; path?: string };
 }
 
 interface HostState {
@@ -447,7 +453,7 @@ export class WorktreeCleanupService {
       // Orca's preflight: the newest look at the row decides, never the scan the user started from.
       let look: StoredCandidate | undefined;
       try {
-        const scanned = await this.scanHost(host, entry, { directories: [confirmed.repo], sessionCwds: cleanCwds(input.sessionCwds), only: confirmed.path });
+        const scanned = await this.scanHost(host, entry, { directories: [confirmed.repo], sessionCwds: cleanCwds(input.sessionCwds), only: confirmed.path, checkNested: true });
         look = [...scanned.stored.values()].find((record) => record.candidate.path === confirmed.path);
       } catch (error) {
         return fail(hostFailure(error));
@@ -461,6 +467,7 @@ export class WorktreeCleanupService {
         const ignore = new Set<WorktreeCleanupFlag>(["dismissed"]);
         if (fresh.flags.some((flag) => !ignore.has(flag) && !confirmed.flags.includes(flag))) return fail(changed, true);
         if (fresh.flags.some((flag) => WORKTREE_CLEANUP_LOCKS.has(flag))) return fail("这个 worktree 不能从这里删除");
+        if (look.nestedBlocker) return fail(removeRefusal(look.nestedBlocker.code, look.nestedBlocker.path));
         const known = new Set(confirmed.running.sessions.map((session) => session.id));
         if (fresh.running.sessions.some((session) => !known.has(session.id))) return fail("确认之后有新的会话在这个 worktree 里，请刷新后重新确认", true);
         if (fresh.running.tmux.some((name) => !confirmed.running.tmux.includes(name)) || look.panes.some((pane) => !stored.panes.includes(pane))) {
@@ -469,10 +476,15 @@ export class WorktreeCleanupService {
       }
 
       const ended: string[] = [];
+      const closedChatIds: string[] = [];
       for (const session of fresh?.running.sessions ?? []) {
         try {
-          if (session.kind === "chat") await actions.closeChat(session.id);
-          else await actions.endSession(session.id);
+          if (session.kind === "chat") {
+            await actions.closeChat(session.id);
+            closedChatIds.push(session.id);
+          } else {
+            await actions.endSession(session.id);
+          }
           ended.push(session.id);
         } catch (error) {
           return fail(`没能结束会话「${session.name}」：${errorText(error)}`, false, ended);
@@ -485,29 +497,38 @@ export class WorktreeCleanupService {
         return fail(changed, true, ended);
       }
 
-      let answer;
-      try {
+      const removePayload = JSON.stringify({
+        v: 1,
+        op: "remove",
+        seconds: REMOVE_SECONDS,
+        tmux: true,
+        common: stored.common,
+        path: confirmed.path,
+        expect: {
+          head: confirmed.head ?? null, branch: confirmed.branch ?? null,
+          status: stored.statusDigest ?? null, ignored: stored.ignoredDigest ?? null, missing: confirmed.missing,
+          unpushed: confirmed.git.unpushed, landed: confirmed.git.landedIn ?? null,
+        },
+        force: needsWorktreeCleanupForce(confirmed),
+        deleteBranch: input.deleteBranch === true,
+        allowPanes: stored.panes,
+        others: stored.others,
+      });
+      const runRemove = async () => {
         const run = await this.options.runner.run(host, ["python3", "-I", "-B", "-c", worktreeCleanupScript], {
-          stdin: JSON.stringify({
-            v: 1,
-            op: "remove",
-            seconds: REMOVE_SECONDS,
-            tmux: true,
-            common: stored.common,
-            path: confirmed.path,
-            expect: {
-              head: confirmed.head ?? null, branch: confirmed.branch ?? null,
-              status: stored.statusDigest ?? null, ignored: stored.ignoredDigest ?? null, missing: confirmed.missing,
-              unpushed: confirmed.git.unpushed, landed: confirmed.git.landedIn ?? null,
-            },
-            force: needsWorktreeCleanupForce(confirmed),
-            deleteBranch: input.deleteBranch === true,
-            allowPanes: stored.panes,
-            others: stored.others,
-          }),
+          stdin: removePayload,
           timeoutMs: REMOVE_SECONDS * 1000 + GRACE_MS,
         });
-        answer = parseRemoveAnswer(run.stdout);
+        return parseRemoveAnswer(run.stdout);
+      };
+      let answer;
+      try {
+        answer = await runRemove();
+        // A tmux pane we just ended can linger briefly while its server tears down.
+        if (!answer.ok && answer.code === "running" && ended.length > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          answer = await runRemove();
+        }
       } catch (error) {
         return fail(hostFailure(error), false, ended);
       }
@@ -515,12 +536,30 @@ export class WorktreeCleanupService {
         const stale = answer.code === "missing" || answer.code === "changed" || answer.code === "running";
         return fail(removeRefusal(answer.code, answer.error), stale, ended);
       }
+      const chatsToForget = [...new Set([...closedChatIds, ...(look?.stoppedChatIds ?? stored.stoppedChatIds)])];
+      const removedChats: string[] = [];
+      if (actions.forgetChat) {
+        for (const chatId of chatsToForget) {
+          try {
+            await actions.forgetChat(chatId);
+            removedChats.push(chatId);
+          } catch {
+            // The worktree is already deleted; chat removal is best-effort.
+          }
+        }
+      }
       for (const state of this.hostsState.values()) {
         if (state.stored.delete(id)) state.result = { ...state.result, candidates: state.result.candidates.filter((candidate) => candidate.id !== id) };
       }
       this.inspected.delete(id);
       await this.options.store.forget([{ hostId: confirmed.hostId, path: confirmed.path }]).catch(() => undefined);
-      return { id, ok: true, endedSessions: ended, ...(answer.branch ? { branch: answer.branch } : {}) };
+      return {
+        id,
+        ok: true,
+        endedSessions: ended,
+        ...(removedChats.length ? { removedChats } : {}),
+        ...(answer.branch ? { branch: answer.branch } : {}),
+      };
     } finally {
       this.removing.delete(id);
     }
@@ -570,7 +609,7 @@ export class WorktreeCleanupService {
   private async scanHost(
     host: HostRecord,
     entry: HostSnapshot,
-    input: { directories: readonly string[]; sessionCwds: Record<string, string>; only?: string },
+    input: { directories: readonly string[]; sessionCwds: Record<string, string>; only?: string; checkNested?: boolean },
   ): Promise<{ result: WorktreeCleanupHostScan; stored: Map<string, StoredCandidate> }> {
     const scannedAt = this.now();
     const running = await this.runningItems(host, entry, input.sessionCwds, input.only !== undefined);
@@ -594,6 +633,7 @@ export class WorktreeCleanupService {
         dirs: [...directories].slice(0, 2_000),
         seedRoots: input.only ? [] : this.options.seedRoots ?? DEFAULT_SEED_ROOTS,
         ...(input.only ? { only: input.only } : {}),
+        ...(input.checkNested ? { checkNested: true } : {}),
         probes: running.flatMap((item) => item.probes.map((probe) => ({ k: probe.key, p: probe.path }))),
       }),
       timeoutMs: seconds * 1000 + GRACE_MS,
@@ -606,7 +646,7 @@ export class WorktreeCleanupService {
     const stored = new Map<string, StoredCandidate>();
     const candidates: WorktreeCleanupCandidate[] = [];
     for (const worktree of scan.worktrees) {
-      const candidate = this.candidate(host, worktree, mains.get(worktree.common), scan, running, ignored, bot);
+      const { candidate, stoppedChatIds } = this.candidate(host, worktree, mains.get(worktree.common), scan, running, ignored, bot);
       const record: StoredCandidate = {
         candidate,
         common: worktree.common,
@@ -615,6 +655,8 @@ export class WorktreeCleanupService {
         machine: machineKey(host),
         others: others.filter((path) => path !== worktree.real),
         panes: candidate.running.tmux.length ? (scan.tmux ?? []).filter((pane) => inside(pane.path, worktree.real) && candidate.running.tmux.includes(pane.session)).map((pane) => `${pane.session}\t${pane.pane}`) : [],
+        stoppedChatIds,
+        ...(worktree.nestedBlocker ? { nestedBlocker: worktree.nestedBlocker } : {}),
       };
       stored.set(candidate.id, record);
       candidates.push(candidate);
@@ -692,7 +734,7 @@ export class WorktreeCleanupService {
     running: readonly RunningItem[],
     ignored: readonly WorktreeCleanupIgnoreEntry[],
     bot: BotWorktreeGuard | undefined,
-  ): WorktreeCleanupCandidate {
+  ): { candidate: WorktreeCleanupCandidate; stoppedChatIds: string[] } {
     const flags: WorktreeCleanupFlag[] = [];
     const status = worktree.status;
     if (!worktree.utf8) flags.push("path-unreadable");
@@ -720,12 +762,14 @@ export class WorktreeCleanupService {
     };
     const sessions: WorktreeCleanupSession[] = [];
     const unmanaged: string[] = [];
+    const stoppedChatIds: string[] = [];
     let stoppedChats = 0;
     const tmuxNames = new Set<string>();
     for (const item of running) {
       if (!item.probes.some(within)) continue;
       if (item.session.kind === "chat" && !item.endable) {
         stoppedChats += 1;
+        stoppedChatIds.push(item.session.id);
         continue;
       }
       if (!item.endable) {
@@ -756,41 +800,44 @@ export class WorktreeCleanupService {
     const repo = main ?? worktree.common;
     const repoName = posix.basename(repo === worktree.common && repo.endsWith("/.git") ? posix.dirname(repo) : repo).replace(/\.git$/u, "") || repo;
     return {
-      id: candidateId(host.id, worktree.path),
-      token: randomUUID(),
-      hostId: host.id,
-      hostName: host.displayName,
-      repo,
-      repoName,
-      path: worktree.path,
-      realPath: worktree.real,
-      name: posix.basename(worktree.path) || worktree.path,
-      ...(worktree.branch ? { branch: worktree.branch } : {}),
-      ...(worktree.head ? { head: worktree.head } : {}),
-      missing: worktree.missing,
-      ...(worktree.locked !== undefined ? { lockedReason: worktree.locked } : {}),
-      ...(lastActivityAt ? { lastActivityAt } : {}),
-      ...(worktree.created ? { createdAt: worktree.created } : {}),
-      git: {
-        checked: Boolean(status?.ok),
-        clean,
-        changes: status?.ok ? status.changes : 0,
-        changeSamples: status?.ok ? status.samples : [],
-        ...(worktree.upstream ? { upstream: worktree.upstream } : {}),
-        ahead: worktree.ahead,
-        behind: worktree.behind,
-        unpushed: worktree.unpushed,
-        ...(worktree.landed ? { landedIn: worktree.landed } : {}),
-        ...(worktree.detachedCommits !== undefined ? { detachedCommits: worktree.detachedCommits } : {}),
-        ignoredFiles: worktree.ignored ? { count: worktree.ignored.count, samples: worktree.ignored.samples, complete: worktree.ignored.complete } : null,
-        ...(worktree.ignored?.regenerableCount ? { regenerable: { count: worktree.ignored.regenerableCount, samples: worktree.ignored.regenerable } } : {}),
-        submodules: worktree.submodules,
-        nested: worktree.nested,
+      stoppedChatIds,
+      candidate: {
+        id: candidateId(host.id, worktree.path),
+        token: randomUUID(),
+        hostId: host.id,
+        hostName: host.displayName,
+        repo,
+        repoName,
+        path: worktree.path,
+        realPath: worktree.real,
+        name: posix.basename(worktree.path) || worktree.path,
+        ...(worktree.branch ? { branch: worktree.branch } : {}),
+        ...(worktree.head ? { head: worktree.head } : {}),
+        missing: worktree.missing,
+        ...(worktree.locked !== undefined ? { lockedReason: worktree.locked } : {}),
+        ...(lastActivityAt ? { lastActivityAt } : {}),
+        ...(worktree.created ? { createdAt: worktree.created } : {}),
+        git: {
+          checked: Boolean(status?.ok),
+          clean,
+          changes: status?.ok ? status.changes : 0,
+          changeSamples: status?.ok ? status.samples : [],
+          ...(worktree.upstream ? { upstream: worktree.upstream } : {}),
+          ahead: worktree.ahead,
+          behind: worktree.behind,
+          unpushed: worktree.unpushed,
+          ...(worktree.landed ? { landedIn: worktree.landed } : {}),
+          ...(worktree.detachedCommits !== undefined ? { detachedCommits: worktree.detachedCommits } : {}),
+          ignoredFiles: worktree.ignored ? { count: worktree.ignored.count, samples: worktree.ignored.samples, complete: worktree.ignored.complete } : null,
+          ...(worktree.ignored?.regenerableCount ? { regenerable: { count: worktree.ignored.regenerableCount, samples: worktree.ignored.regenerable } } : {}),
+          submodules: worktree.submodules,
+          nested: worktree.nested,
+        },
+        branchFate: !worktree.branch ? "none" : worktree.branchSafe ? "delete" : "keep",
+        running: { sessions, tmux: unmanaged, stoppedChats },
+        flags: [...new Set(flags)],
+        fingerprint,
       },
-      branchFate: !worktree.branch ? "none" : worktree.branchSafe ? "delete" : "keep",
-      running: { sessions, tmux: unmanaged, stoppedChats },
-      flags: [...new Set(flags)],
-      fingerprint,
     };
   }
 }

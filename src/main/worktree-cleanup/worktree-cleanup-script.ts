@@ -267,7 +267,7 @@ def status_digest(path,st):
 # Narrower than Orca's list: only what a package manager or tool cache rebuilds by itself. Names
 # such as build, dist, out, target, vendor, .cache or coverage can hold the only copy of something,
 # so they are compared with the main checkout like any other ignored directory.
-REGENERABLE=set(x.encode() for x in ["node_modules","bower_components",".pnpm-store",".next",".nuxt",".svelte-kit",".angular",".expo",".vite",".turbo",".parcel-cache",".gradle",".dart_tool","Pods",".terraform","DerivedData",".venv","venv","__pycache__",".pytest_cache",".mypy_cache",".ruff_cache",".tox",".nyc_output"])
+REGENERABLE=set(x.encode() for x in ["node_modules","bower_components",".pnpm-store",".next",".nuxt",".svelte-kit",".angular",".expo",".vite",".vite-cache",".turbo",".parcel-cache",".gradle",".dart_tool","Pods",".terraform","DerivedData",".venv","venv","__pycache__",".pytest_cache",".mypy_cache",".ruff_cache",".tox",".nyc_output"])
 DISPOSABLE=set(x.encode() for x in [".DS_Store","Thumbs.db","desktop.ini",".eslintcache"])
 # Not *.log: a run's log can be the only copy of what happened, so it is compared like other files.
 DISPOSABLE_SUFFIX=(b".pyc",b".pyo",b".tsbuildinfo")
@@ -305,7 +305,7 @@ def entry_verdict(wt_entry,main_entry,budget):
     # Removal unlinks a symlink without touching its target.
     if stat.S_ISLNK(info.st_mode): return "saved"
     if stat.S_ISDIR(info.st_mode):
-        try: names=os.listdir(wt_entry)
+        try: names=sorted(os.listdir(wt_entry))
         except OSError: return "unknown"
         for name in names:
             child=os.path.join(wt_entry,name)
@@ -505,15 +505,35 @@ def declared_submodules(path):
         if sub: paths.add(os.path.normpath(os.path.join(path,sub)))
     return paths
 
+def is_spm_cache_repo(root,target,ignored_cache):
+    """SwiftPM (.build/{checkouts,repositories}) and Xcode (DerivedData/SourcePackages/{checkouts,repositories})
+    keep git dependency mirrors and checkouts inside gitignored build caches."""
+    try: rel=os.path.relpath(target,root)
+    except ValueError: return False
+    parts=[p for p in rel.split(b"/") if p and p!=b"."]
+    cache_root=None
+    for i in range(len(parts)-1):
+        if parts[i]==b".build" and parts[i+1] in (b"checkouts",b"repositories"):
+            cache_root=b"/".join(parts[:i+1]); break
+        if parts[i]==b"DerivedData" and i+2<len(parts) and parts[i+1]==b"SourcePackages" and parts[i+2] in (b"checkouts",b"repositories"):
+            cache_root=b"/".join(parts[:i+1]); break
+    if cache_root is None: return False
+    if cache_root not in ignored_cache:
+        rc,_,_=git(b"-C",root,b"check-ignore",b"-q",b"--",cache_root,timeout=10)
+        ignored_cache[cache_root]=(rc==0)
+    return ignored_cache[cache_root]
+
 def nested_repository(path,common):
     """What a removal of the worktree would take along besides its own files: ("nested", path) for
     another repository below it (a .git file, directory or link, or a bare repository's HEAD, objects
     and refs), ("mount", path) for a directory on another filesystem (git deletes recursively without
     stopping at mount points), ("unknown", None) when the walk could not finish, None otherwise. Only
-    a declared submodule whose git file points into this repository is the worktree's own."""
+    a declared submodule whose git file points into this repository, or a gitignored SwiftPM/Xcode
+    dependency cache, is the worktree's own."""
     try: root_dev=os.lstat(path).st_dev
     except OSError: return ("unknown",None)
     submodules=declared_submodules(path)
+    ignored_cache={}
     left=3000000; until=min(DEADLINE-30,time.time()+120)
     stack=[path]
     while stack:
@@ -522,7 +542,8 @@ def nested_repository(path,common):
         except OSError: return ("unknown",None)
         if d!=path:
             names=set(entry.name for entry in entries)
-            if b"HEAD" in names and b"objects" in names and b"refs" in names: return ("nested",d)
+            if b"HEAD" in names and b"objects" in names and b"refs" in names:
+                if not is_spm_cache_repo(path,d,ignored_cache): return ("nested",d)
         for entry in entries:
             left-=1
             if left<0 or time.time()>until: return ("unknown",None)
@@ -532,10 +553,13 @@ def nested_repository(path,common):
             except OSError: return ("unknown",None)
             if entry.name==b".git":
                 if d==path: continue
-                if is_link or is_dir: return ("nested",entry.path)
+                if is_link or is_dir:
+                    if not is_spm_cache_repo(path,d,ignored_cache): return ("nested",entry.path)
+                    continue
                 target=admin_dir(d)
                 if target is None: continue
                 if os.path.normpath(d) in submodules and inside(real(target),common): continue
+                if is_spm_cache_repo(path,d,ignored_cache): continue
                 return ("nested",entry.path)
             if is_dir:
                 try: dev=entry.stat(follow_symlinks=False).st_dev
@@ -604,6 +628,11 @@ def op_scan():
             if ev.get("branch") is not None and ev.get("head"):
                 safe=ev.get("landed") is not None or ev.get("unpushed")==0
                 ev["branchSafe"]=bool(safe)
+            if req.get("checkNested") is True and not ev.get("missing") and not ev.get("protected") and not ev.get("nested"):
+                found=nested_repository(entry["path"],c)
+                if found is not None:
+                    kind,where=found
+                    ev["nestedBlocker"]={"code":"nested-unknown" if kind=="unknown" else kind,**({"path":u(where)} if where is not None else {})}
             worktrees.append(ev)
     roots=[fsb(w["real"]) for w in worktrees if not w.get("missing")]
     panes=tmux_panes(roots) if roots else []

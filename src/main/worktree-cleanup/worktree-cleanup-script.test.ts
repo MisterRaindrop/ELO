@@ -225,10 +225,37 @@ describe.concurrent("worktree cleanup host script: remove", { timeout: 30_000 },
   it("counts ignored build output the main checkout lacks as at risk; only package-manager directories are regenerable", async ({ fixture, repository: { repo, wt } }) => {
     fixture.write(join(wt("wt-merged"), "build", "only-here.bin"), "x\n");
     fixture.write(join(wt("wt-merged"), "node_modules", "pkg", "index.js"), "x\n");
-    fixture.write(join(repo, ".gitignore"), ".env\nnode_modules/\nconfig.local\n*.log\nbuild/\n");
-    fixture.write(join(wt("wt-merged"), ".gitignore"), ".env\nnode_modules/\nconfig.local\n*.log\nbuild/\n");
+    fixture.write(join(wt("wt-merged"), ".vite-cache", "dep.js"), "x\n");
+    fixture.write(join(repo, ".gitignore"), ".env\nnode_modules/\n.vite-cache/\nconfig.local\n*.log\nbuild/\n");
+    fixture.write(join(wt("wt-merged"), ".gitignore"), ".env\nnode_modules/\n.vite-cache/\nconfig.local\n*.log\nbuild/\n");
     await fixture.git(wt("wt-merged"), "update-index", "--assume-unchanged", ".gitignore");
-    expect(byName((await scan(fixture, [repo])).worktrees, "wt-merged").ignored).toMatchObject({ count: 1, samples: ["build/"], complete: true });
+    const ignored = byName((await scan(fixture, [repo])).worktrees, "wt-merged").ignored;
+    expect(ignored).toMatchObject({ count: 1, samples: ["build/"], complete: true });
+    expect(ignored.regenerable).toContain(".vite-cache/");
+  });
+
+  it("allows gitignored SwiftPM and Xcode dependency cache repositories, while still refusing non-ignored or user nested repos", async ({ fixture, repository: { repo, wt } }) => {
+    fixture.write(join(wt("wt-merged"), ".gitignore"), ".env\nnode_modules/\nconfig.local\n*.log\n.build/\nDerivedData/\n");
+    await fixture.git(wt("wt-merged"), "update-index", "--assume-unchanged", ".gitignore");
+    await fixture.git(fixture.root, "init", "-q", "-b", "main", join(wt("wt-merged"), "ios", "Pkg", ".build", "checkouts", "Dep"));
+    await fixture.git(fixture.root, "init", "-q", "--bare", join(wt("wt-merged"), "ios", "Pkg", ".build", "repositories", "Dep-1234"));
+    await fixture.git(fixture.root, "init", "-q", "-b", "main", join(wt("wt-merged"), "ios", "DerivedData", "SourcePackages", "checkouts", "WebRTC"));
+    await fixture.git(fixture.root, "init", "-q", "--bare", join(wt("wt-merged"), "ios", "DerivedData", "SourcePackages", "repositories", "WebRTC-abcd"));
+    const scanned = await scan(fixture, [repo], { only: wt("wt-merged"), checkNested: true });
+    const merged = byName(scanned.worktrees, "wt-merged");
+    expect(merged.nestedBlocker).toBeUndefined();
+    expect(await fixture.run(removeRequest(merged))).toMatchObject({ ok: true });
+    expect(existsSync(wt("wt-merged"))).toBe(false);
+
+    // Non-ignored .build/checkouts nested repo is still refused, and scan with checkNested reports it upfront.
+    await fixture.git(fixture.root, "init", "-q", "-b", "main", join(wt("wt-unpushed"), ".build", "checkouts", "UserRepo"));
+    const preflight = await scan(fixture, [repo], { only: wt("wt-unpushed"), checkNested: true });
+    expect(byName(preflight.worktrees, "wt-unpushed").nestedBlocker).toMatchObject({
+      code: "nested",
+      path: expect.stringContaining(join(".build", "checkouts", "UserRepo", ".git")),
+    });
+    expect(await fixture.run(removeRequest(byName(preflight.worktrees, "wt-unpushed"), { force: true }))).toMatchObject({ ok: false, code: "nested" });
+    expect(existsSync(wt("wt-unpushed"))).toBe(true);
   });
 
   it("refuses when another repository sits inside the worktree, even in an ignored directory, but not for its own submodule", async ({ fixture, repository: { repo, wt } }) => {
