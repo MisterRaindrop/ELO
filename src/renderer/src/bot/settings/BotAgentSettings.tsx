@@ -34,7 +34,7 @@ export function BotAgentSettings({ bot, client, language, update }: { bot: BotRe
   const match = findModelOption(models, agent, model);
   const selected = match ? `${agent}|${match.option.id}` : choice;
   const level = match?.embeddedEffort ?? effort;
-  if (!options.has(selected)) options.set(selected, selected.replace("|", " · "));
+  if (!options.has(selected)) options.set(selected, [agent, match?.option.id ?? model].filter(Boolean).join(" · ") || t.followChat);
   const efforts = botEfforts(models, agent, model);
   return <form className="bot-settings__form" onSubmit={(event) => {
     event.preventDefault();

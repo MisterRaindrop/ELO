@@ -677,10 +677,14 @@ describe("Bot execution UI", () => {
     await screen.findByRole("button", { name: "思考深度" });
     fireEvent.click(screen.getByRole("button", { name: "思考深度" }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: "高" }));
+    await waitFor(() => expect(client.repository.getConversation(conversationId)).toMatchObject({ reasoningEffort: "high" }));
     fireEvent.click(screen.getByRole("button", { name: "权限模式" }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: /^自动/ }));
     fireEvent.click(screen.getByRole("button", { name: "模型" }));
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Claude Sonnet" }));
+    await waitFor(() => expect(client.repository.getConversation(conversationId)).toMatchObject({ reasoningEffort: "auto", approvalLevel: "auto", brainProvider: "claude", brainModel: "sonnet" }));
+    fireEvent.click(screen.getByRole("button", { name: "思考深度" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "高" }));
     await waitFor(() => expect(client.repository.getConversation(conversationId)).toMatchObject({ reasoningEffort: "high", approvalLevel: "auto", brainProvider: "claude", brainModel: "sonnet" }));
   });
 
