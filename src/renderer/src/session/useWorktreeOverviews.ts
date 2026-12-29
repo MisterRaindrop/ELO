@@ -3,6 +3,7 @@ import type { HostSnapshot, SidebarProjectsState } from "../../../shared/contrac
 import { hostConnectionKey } from "../../../shared/session-keeper";
 import { worktreeChannels, type WorktreeOverview, type WorktreeOverviewInput } from "../../../shared/worktrees";
 import type { SessionWhereabouts, SidebarFolderView } from "./folders";
+import { normalizeDirectory } from "./projects";
 import { isWorktreeHintResolved, overviewDirectories, shownOn, withWorktreeHint, type WorktreeHintInput } from "./worktree-groups";
 
 export type WorktreeInvoke = <T>(channel: string, payload?: unknown) => Promise<T>;
@@ -22,6 +23,8 @@ export interface WorktreeOverviews {
   refresh(hostId: string): void;
   /** Optimistically records a freshly created worktree before git scanning finishes. */
   registerWorktree?(hostId: string, created: WorktreeHintInput): void;
+  /** Optimistically drops a deleted worktree so it does not linger while git scanning finishes. */
+  forgetWorktree?(hostId: string, path: string): void;
   /** For useWorktreeOverviewPolling. */
   receive(connectionKey: string, overview: WorktreeOverview): void;
   forced?: { hostId: string; at: number };
@@ -115,7 +118,44 @@ export function useWorktreeOverviews(hosts?: readonly HostSnapshot[]): WorktreeO
       return { ...current, [hostId]: { connectionKey, hints: nextHints } };
     });
   }, []);
-  return { overviews, refresh, registerWorktree, receive, ...(forced ? { forced } : {}) };
+  const forgetWorktree = useCallback((hostId: string, path: string): void => {
+    const normalized = normalizeDirectory(path);
+    if (!normalized) return;
+    setAnswers((current) => {
+      const answer = current[hostId];
+      if (!answer) return current;
+      const { overview } = answer;
+      let changed = false;
+      const repos = overview.repos.map((repo) => {
+        const remaining = repo.worktrees.filter((entry) => normalizeDirectory(entry.path) !== normalized);
+        if (remaining.length === repo.worktrees.length) return repo;
+        changed = true;
+        return { ...repo, worktrees: remaining };
+      });
+      const directories: WorktreeOverview["directories"] = {};
+      for (const [dir, mapping] of Object.entries(overview.directories)) {
+        if (normalizeDirectory(dir) === normalized || normalizeDirectory(mapping.worktree) === normalized) {
+          changed = true;
+          continue;
+        }
+        directories[dir] = mapping;
+      }
+      if (!changed) return current;
+      return { ...current, [hostId]: { ...answer, overview: { ...overview, directories, repos } } };
+    });
+    setPendingHints((current) => {
+      const entry = current[hostId];
+      if (!entry) return current;
+      const remaining = entry.hints.filter((hint) => normalizeDirectory(hint.path) !== normalized);
+      if (remaining.length === entry.hints.length) return current;
+      if (!remaining.length) {
+        const { [hostId]: _removed, ...rest } = current;
+        return rest;
+      }
+      return { ...current, [hostId]: { ...entry, hints: remaining } };
+    });
+  }, []);
+  return { overviews, refresh, registerWorktree, forgetWorktree, receive, ...(forced ? { forced } : {}) };
 }
 
 interface HostPoll {

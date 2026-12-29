@@ -28,6 +28,7 @@ class FakeConnection implements ChatConnection {
   readonly sent: Array<{ text: string; images: readonly ChatImage[] }> = [];
   readonly closes: number[] = [];
   interrupts = 0;
+  waitExit?: (timeoutMs?: number) => Promise<void>;
   constructor(readonly agent: string, readonly launch: ConnectionLaunch, readonly sink: ChatSink) {
     sink.activity("idle");
   }
@@ -592,6 +593,22 @@ describe("structured chats", () => {
     expect(connections[1].kills).toBe(1);
     // Nothing is started while Moshi quits.
     await expect(chats.send({ chatId: two.id, text: "again" })).rejects.toThrow("Moshi 正在退出");
+  });
+
+  it("waits for connection exit when close is called with waitExit", async () => {
+    const { chats, connections } = await service();
+    const one = (await chats.create({ hostId: "box", directory: "/srv", agent: "codex" })).chat;
+    let releaseExit: () => void = () => undefined;
+    const waitExit = vi.fn(() => new Promise<void>((resolve) => { releaseExit = resolve; }));
+    connections[0].waitExit = waitExit;
+    let settled = false;
+    const closing = chats.close({ chatId: one.id, waitExit: true }).then(() => { settled = true; });
+    await vi.waitFor(() => expect(waitExit).toHaveBeenCalledWith(2_500));
+    expect(connections[0].closes).toEqual([1_000]);
+    expect(settled).toBe(false);
+    releaseExit();
+    await closing;
+    expect(settled).toBe(true);
   });
 
   it("closes an Agent that was still starting when the chat was closed", async () => {

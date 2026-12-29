@@ -102,4 +102,37 @@ describe("useWorktreeOverviews", () => {
     });
     expect(result.current.overviews.dev?.repos[0]?.worktrees.map((entry) => entry.path)).toEqual(["/repos/moshihub"]);
   });
+
+  it("optimistically forgets a deleted worktree from both cached overviews and pending hints immediately", () => {
+    const machine = host("dev");
+    const key = hostConnectionKey(machine.host);
+    const repo = "/repos/moshihub";
+    const wtPath = "/home/dev/.moshi/worktrees/moshihub-deadbeef";
+    const { result } = renderHook(useWorktreeOverviews, { initialProps: [machine] });
+    act(() => {
+      result.current.receive(key, {
+        hostId: "dev",
+        directories: {
+          [repo]: { repo, worktree: repo, top: true },
+          [wtPath]: { repo, worktree: wtPath, top: true },
+        },
+        repos: [{
+          path: repo,
+          worktrees: [
+            { path: repo, main: true, branch: "main", bare: false, locked: false, prunable: false, moshi: false },
+            { path: wtPath, main: false, branch: "fix/deleted", bare: false, locked: false, prunable: false, moshi: true },
+          ],
+        }],
+        checkedAt: 100,
+      });
+      result.current.registerWorktree?.("dev", { repo, path: wtPath, branch: "fix/deleted" });
+    });
+    expect(result.current.overviews.dev?.repos[0]?.worktrees.map((entry) => entry.path)).toEqual([repo, wtPath]);
+
+    act(() => {
+      result.current.forgetWorktree?.("dev", `${wtPath}/`);
+    });
+    expect(result.current.overviews.dev?.repos[0]?.worktrees.map((entry) => entry.path)).toEqual([repo]);
+    expect(result.current.overviews.dev?.directories[wtPath]).toBeUndefined();
+  });
 });

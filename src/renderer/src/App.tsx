@@ -2574,9 +2574,13 @@ const AppWorkspace = memo(function AppWorkspace({
       return repo ? { ...entry, repo } : entry;
     });
 
+    for (const entry of removed) {
+      sharedWorktreeState.forgetWorktree?.(entry.hostId, entry.path);
+    }
     forgetRecentDirectories(removed);
 
     const endedSessionIds = new Set(removed.flatMap((entry) => entry.endedSessions ?? []));
+    const removedChatIds = new Set(removed.flatMap((entry) => entry.removedChats ?? []));
     const currentSelectedId = selectedSessionIdRef.current;
     let activeViewRemovedEntry: DeletedWorktreeEntry | undefined;
     const matchedSessions: SessionRecord[] = [];
@@ -2597,13 +2601,15 @@ const AppWorkspace = memo(function AppWorkspace({
     const currentActiveChatId = activeChatIdRef.current;
     const openChatIds = new Set(chatTabsRef.current);
     if (currentActiveChatId) openChatIds.add(currentActiveChatId);
+    for (const chatId of removedChatIds) openChatIds.add(chatId);
     const closedChatIds = new Set<string>();
     for (const chatId of openChatIds) {
       const chat = structuredChatsRef.current.find((candidate) => candidate.id === chatId);
-      if (!chat) continue;
-      const matchedEntry = findRemovedWorktreeMatch(removed, chat.hostId, chat.cwd);
+      const matchedEntry = (chat ? findRemovedWorktreeMatch(removed, chat.hostId, chat.cwd) : undefined)
+        ?? (removedChatIds.has(chatId) ? removed.find((entry) => entry.removedChats?.includes(chatId)) : undefined);
       if (!matchedEntry) continue;
       closedChatIds.add(chatId);
+      forgetChatDraft(structuredDraftKey(chatId));
       if (chatId === currentActiveChatId) activeViewRemovedEntry = matchedEntry;
       if (chatTabsRef.current.includes(chatId)) closeChatTab(chatId);
       else if (activeChatIdRef.current === chatId) {
@@ -2646,7 +2652,7 @@ const AppWorkspace = memo(function AppWorkspace({
         window.history.replaceState(workspaceHistoryState(nextRoute), "");
       }
     }
-  }, [closeChatTab, discardGoneSession, newSessionDraft, sharedWorktreeState.overviews]);
+  }, [closeChatTab, discardGoneSession, newSessionDraft, sharedWorktreeState.forgetWorktree, sharedWorktreeState.overviews]);
 
   const deleteHost = useCallback(
     async (host: HostRecord): Promise<void> => {
@@ -4329,6 +4335,7 @@ const AppWorkspace = memo(function AppWorkspace({
             path: target.path,
             repo: target.repo,
             ...(result?.endedSessions ? { endedSessions: result.endedSessions } : {}),
+            ...(result?.removedChats ? { removedChats: result.removedChats } : {}),
           }])}
           worktrees={sidebarWorktrees}
           worktreeDrivenMode={displaySettings.worktreeDrivenMode}
@@ -4948,6 +4955,7 @@ const AppWorkspace = memo(function AppWorkspace({
                   path: target.path,
                   repo: target.repo,
                   ...(result?.endedSessions ? { endedSessions: result.endedSessions } : {}),
+                  ...(result?.removedChats ? { removedChats: result.removedChats } : {}),
                 }])}
                 onProjectsChange={changeSidebarProjects}
                 onUpdateProjects={changeSidebarProjects}

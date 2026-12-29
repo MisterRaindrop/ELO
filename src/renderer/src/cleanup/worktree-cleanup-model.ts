@@ -309,7 +309,7 @@ export function lossLines(candidate: WorktreeCleanupCandidate, language: Languag
       : `tmux session ${candidate.running.tmux.join(", ")} has a pane here and is left running; its programs lose their working directory`);
   }
   if (candidate.flags.includes("tmux-unknown")) lines.push(zh ? "无法读取主机上的 tmux 会话，不知道是否还有程序在这里运行" : "tmux on the host could not be read; programs may still run here");
-  if (candidate.running.stoppedChats > 0) lines.push(zh ? `${candidate.running.stoppedChats} 个已停止的聊天以后不能在这里继续` : `${candidate.running.stoppedChats} stopped chats cannot go on here afterwards`);
+  if (candidate.running.stoppedChats > 0) lines.push(zh ? `${candidate.running.stoppedChats} 个已停止的聊天会从 ELO 一并移除` : `${candidate.running.stoppedChats} stopped ${candidate.running.stoppedChats === 1 ? "chat" : "chats"} will also be removed from ELO`);
   return lines;
 }
 

@@ -1006,7 +1006,7 @@ describe("SessionHub worktrees", () => {
     expect(within(row("s-wt")).getByText(`⎇ ${BRANCH}`)).toBeInTheDocument();
     fireEvent.click(menuItem(openSessionWorktree("s-wt", "支付重构"), "交给 Bot…"));
     expect(onHandToBot).toHaveBeenCalledWith({ label: "支付重构", sessions: [expect.objectContaining({ id: "s-wt" })] });
-    fireEvent.click(menuItem(openSessionMenu("s-wt"), "删除所属工作树…"));
+    fireEvent.click(menuItem(openSessionMenu("s-wt"), "删除会话和工作树"));
     const deletion = screen.getByRole("dialog", { name: "删除 worktree「支付重构」？" });
     expect(await within(deletion).findByText("删除后会丢失：")).toBeInTheDocument();
   });
@@ -1185,11 +1185,12 @@ it("reorders mixed rows only in their checkout, highlights a split tab for its f
 });
 
 describe("flat row deletion", () => {
-  it("deletes just the session through its context menu and dismisses unused menus", () => {
+  it("offers combined session+worktree delete for a sole linked-worktree session, keeps session-only delete, and dismisses unused menus", () => {
     const onDeleteSession = vi.fn();
     render(hub({ onDeleteSession }));
     const main = openSessionMenu("s-main");
     expect(within(main).queryByRole("menuitem", { name: "删除所属工作树…" })).toBeNull();
+    expect(within(main).queryByRole("menuitem", { name: "删除会话和工作树" })).toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("menu")).toBeNull();
     openSessionMenu("s-wt");
@@ -1197,7 +1198,9 @@ describe("flat row deletion", () => {
     expect(screen.queryByRole("menu")).toBeNull();
     expect(onDeleteSession).not.toHaveBeenCalled();
 
-    fireEvent.click(menuItem(openSessionMenu("s-wt"), "删除会话"));
+    const wtMenu = openSessionMenu("s-wt");
+    expect(within(wtMenu).getByRole("menuitem", { name: "删除会话和工作树" })).toBeInTheDocument();
+    fireEvent.click(menuItem(wtMenu, "仅删除会话"));
     expect(onDeleteSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "s-wt" }));
     expect(invoke).not.toHaveBeenCalledWith(worktreeCleanupChannels.inspect, expect.anything());
   });
@@ -1213,16 +1216,62 @@ describe("flat row deletion", () => {
     expect(invoke).not.toHaveBeenCalledWith(worktreeCleanupChannels.remove, expect.anything());
   });
 
-  it("deletes a stopped chat from its own menu without deleting the checkout", () => {
+  it("deletes a stopped chat in the main checkout without deleting the checkout", () => {
     const onDelete = vi.fn();
     const chat = { id: "main-chat", hostId: "host-1", cwd: REPO, agent: "codex" as const, title: "Main chat", createdAt: "2026-11-30T00:00:00Z", status: "stopped" as const };
     render(hub({ chats: { list: [chat], onSelect: vi.fn(), onEnd: vi.fn(), onDelete } }));
     fireEvent.contextMenu(row("Main chat"));
     const menu = screen.getByRole("menu", { name: "聊天操作" });
     expect(within(menu).queryByRole("menuitem", { name: "结束" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "删除聊天和工作树" })).toBeNull();
     fireEvent.click(menuItem(menu, "删除"));
     expect(onDelete).toHaveBeenCalledExactlyOnceWith(chat);
     expect(invoke).not.toHaveBeenCalledWith(worktreeCleanupChannels.inspect, expect.anything());
+  });
+
+  it("deletes both a sole stopped chat and its linked worktree by default, while keeping chat-only delete", async () => {
+    const onDelete = vi.fn();
+    const chat = { id: "wt-chat", hostId: "host-1", cwd: WT, agent: "codex" as const, title: "WT chat", createdAt: "2026-11-30T00:00:00Z", status: "stopped" as const };
+    const worktreeState = { ...overviewState(overview), forgetWorktree: vi.fn() };
+    invoke.mockImplementation(async (channel: string) => {
+      if (channel === worktreeChannels.overview) return overview;
+      if (channel === worktreeCleanupChannels.inspect) return { ...cleanCandidate(), running: { sessions: [], tmux: [], stoppedChats: 1 } };
+      if (channel === worktreeCleanupChannels.remove) return { id: "c1", ok: true, endedSessions: [], removedChats: ["wt-chat"], branch: { name: BRANCH, outcome: "deleted" } };
+      return undefined;
+    });
+    render(hub({ confirmDeleteWorktree: false, worktreeState, chats: { list: [chat], onSelect: vi.fn(), onEnd: vi.fn(), onDelete } }, [session("s-main", REPO)]));
+
+    fireEvent.contextMenu(row("WT chat"));
+    const menu = screen.getByRole("menu", { name: "聊天操作" });
+    expect(within(menu).getByRole("menuitem", { name: "仅删除聊天" })).toBeInTheDocument();
+    fireEvent.click(menuItem(menu, "删除聊天和工作树"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith(worktreeCleanupChannels.remove, expect.objectContaining({ token: "t1", acknowledged: true })));
+    expect(worktreeState.forgetWorktree).toHaveBeenCalledExactlyOnceWith("host-1", WT);
+    expect(worktreeState.refresh).toHaveBeenCalledExactlyOnceWith("host-1");
+    expect(onDelete).not.toHaveBeenCalled();
+
+    fireEvent.contextMenu(row("WT chat"));
+    fireEvent.click(menuItem(screen.getByRole("menu", { name: "聊天操作" }), "仅删除聊天"));
+    expect(onDelete).toHaveBeenCalledExactlyOnceWith(chat);
+  });
+
+  it("keeps individual delete separate from worktree delete when multiple conversations share a linked worktree", () => {
+    const onDeleteSession = vi.fn();
+    const onDelete = vi.fn();
+    const chat = { id: "wt-chat", hostId: "host-1", cwd: WT, agent: "codex" as const, title: "WT chat", createdAt: "2026-11-30T00:00:00Z", status: "idle" as const };
+    render(hub({ onDeleteSession, chats: { list: [chat], onSelect: vi.fn(), onEnd: vi.fn(), onDelete } }));
+
+    const sessionMenu = openSessionMenu("s-wt");
+    expect(within(sessionMenu).queryByRole("menuitem", { name: "删除会话和工作树" })).toBeNull();
+    expect(within(sessionMenu).getByRole("menuitem", { name: "删除会话" })).toBeInTheDocument();
+    expect(within(sessionMenu).getByRole("menuitem", { name: "删除所属工作树…" })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.contextMenu(row("WT chat"));
+    const chatMenu = screen.getByRole("menu", { name: "聊天操作" });
+    expect(within(chatMenu).queryByRole("menuitem", { name: "删除聊天和工作树" })).toBeNull();
+    expect(within(chatMenu).getByRole("menuitem", { name: "删除" })).toBeInTheDocument();
+    expect(within(chatMenu).getByRole("menuitem", { name: "删除所属工作树…" })).toBeInTheDocument();
   });
 
   it("silently removes clean worktrees with confirmations off and still reports kept branches", async () => {
@@ -1251,11 +1300,12 @@ describe("flat row deletion", () => {
       if (channel === worktreeCleanupChannels.remove) return { id: "c1", ok: true, endedSessions: ["s-wt"], branch: { name: "topic", outcome: "deleted" } };
       return undefined;
     });
-    const worktreeState = overviewState(overview);
+    const worktreeState = { ...overviewState(overview), forgetWorktree: vi.fn() };
     render(hub({ confirmDeleteWorktree: false, worktreeState }));
-    fireEvent.click(menuItem(openSessionMenu("s-wt"), "删除所属工作树…"));
+    fireEvent.click(menuItem(openSessionMenu("s-wt"), "删除会话和工作树"));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith(worktreeCleanupChannels.remove, expect.objectContaining({ token: "t1", acknowledged: true })));
     await waitFor(() => expect(stored.pinnedWorktrees).toBeUndefined());
+    expect(worktreeState.forgetWorktree).toHaveBeenCalledExactlyOnceWith("host-1", WT);
     expect(worktreeState.refresh).toHaveBeenCalledExactlyOnceWith("host-1");
     expect(screen.queryByRole("dialog")).toBeNull();
   });

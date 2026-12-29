@@ -391,9 +391,17 @@ const copy = {
     endChatHint: "结束 Agent；聊天留在这里，发消息会接着这段对话继续",
     deleteChat: "删除",
     deleteChatHint: "结束 Agent 并从 ELO 移除这段聊天；对话记录仍在 Agent 那里",
+    deleteChatAndWorktree: "删除聊天和工作树",
+    deleteChatAndWorktreeHint: "移除这段聊天并删除所属的 Git worktree 和分支，有未提交改动或未推送提交会先确认",
+    deleteChatOnly: "仅删除聊天",
+    deleteChatOnlyHint: "仅结束 Agent 并从 ELO 移除这段聊天，保留工作树目录",
     openTask: "在任务看板中打开",
     deleteConnection: "删除会话",
     deleteConnectionHint: "结束底层会话并从 Hub 删除，里面运行的程序会一起结束",
+    deleteSessionAndWorktree: "删除会话和工作树",
+    deleteSessionAndWorktreeHint: "结束这个会话并删除所属的 Git worktree 和分支，有未提交改动或未推送提交会先确认",
+    deleteSessionOnly: "仅删除会话",
+    deleteSessionOnlyHint: "仅结束底层会话并从 Hub 删除，保留工作树目录",
     deleteOwningWorktree: "删除所属工作树…",
     deleteOwningWorktreeHint: "删除这个会话所在的 Git worktree 和分支，删除前会列出会丢失的内容",
     markRead: "标记完成通知为已读",
@@ -474,9 +482,17 @@ const copy = {
     endChatHint: "End the Agent; the chat stays, and a message continues the conversation",
     deleteChat: "Delete",
     deleteChatHint: "End the Agent and remove the chat from ELO; the Agent keeps its own record",
+    deleteChatAndWorktree: "Delete chat and worktree",
+    deleteChatAndWorktreeHint: "Remove this chat and delete its Git worktree and branch; uncommitted changes or unpushed commits are checked first",
+    deleteChatOnly: "Delete chat only",
+    deleteChatOnlyHint: "Stop the Agent and remove only this chat from ELO, keeping the worktree directory",
     openTask: "Open in task board",
     deleteConnection: "Delete session",
     deleteConnectionHint: "End the underlying session and remove it from the Hub; everything running in it will stop",
+    deleteSessionAndWorktree: "Delete session and worktree",
+    deleteSessionAndWorktreeHint: "End this session and delete its Git worktree and branch; uncommitted changes or unpushed commits are checked first",
+    deleteSessionOnly: "Delete session only",
+    deleteSessionOnlyHint: "End and remove only this session, keeping the worktree directory",
     deleteOwningWorktree: "Delete Worktree…",
     deleteOwningWorktreeHint: "Delete the Git worktree and branch this session belongs to; what would be lost is listed first",
     markRead: "Mark completion notification as read",
@@ -1372,6 +1388,7 @@ export function SessionHub({
 
   /** A deleted worktree: read its host again, and forget it where the sidebar kept it. */
   const worktreeDeleted = (target: WorktreeDeleteTarget, result?: WorktreeCleanupRemoveResult): void => {
+    worktreeState.forgetWorktree?.(target.hostId, target.path);
     worktreeState.refresh(target.hostId);
     commitProjects((current) => cleanDeletedWorktreeState(current, target.hostId, target.path));
     onWorktreeDeleted?.(target, result);
@@ -1688,6 +1705,22 @@ export function SessionHub({
       const running = chat.status !== "stopped" && chat.status !== "unavailable";
       const chatKey = chatBoardKey(chat.hostId, chat.id);
       const chatInBoard = Boolean(projects.workspaceBoardKeys?.includes(chatKey));
+      const owningWorktree = chatWorktreeById.get(chat.id);
+      const canDeleteOwningWorktree = Boolean(worktreeTools && owningWorktree && !owningWorktree.entry.main);
+      const isSoleInWorktree = Boolean(
+        canDeleteOwningWorktree
+        && owningWorktree!.sessions.length === 0
+        && owningWorktree!.chats.every((candidate) => candidate.id === chat.id),
+      );
+      const deleteOwningWorktreeTarget = (): void => {
+        if (!owningWorktree) return;
+        requestWorktreeDelete({
+          hostId: owningWorktree.hostId,
+          repo: owningWorktree.repo,
+          path: owningWorktree.entry.path,
+          label: worktreeLabel(owningWorktree.entry, owningWorktree.details),
+        });
+      };
       return (
         <>
           {canRenameSession ? <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameSession}</button> : null}
@@ -1712,8 +1745,22 @@ export function SessionHub({
           {chats.onShare
             ? <button type="button" role="menuitem" onClick={run(() => chats.onShare?.(chat))}>{t.shareChat}</button> : null}
           {running ? <button type="button" role="menuitem" title={t.endChatHint} onClick={run(() => chats.onEnd(chat))}>{t.endChat}</button> : null}
-          <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteChatHint} onClick={run(() => chats.onDelete(chat))}>{t.deleteChat}</button>
-          {checkoutActions(chatWorktreeById.get(chat.id))}
+          {isSoleInWorktree ? (
+            <>
+              <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteChatAndWorktreeHint} onClick={run(deleteOwningWorktreeTarget)}>{t.deleteChatAndWorktree}</button>
+              <button type="button" role="menuitem" title={t.deleteChatOnlyHint} onClick={run(() => chats.onDelete(chat))}>{t.deleteChatOnly}</button>
+            </>
+          ) : (
+            <>
+              <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteChatHint} onClick={run(() => chats.onDelete(chat))}>{t.deleteChat}</button>
+              {canDeleteOwningWorktree ? (
+                <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteOwningWorktreeHint} onClick={run(deleteOwningWorktreeTarget)}>
+                  {t.deleteOwningWorktree}
+                </button>
+              ) : null}
+            </>
+          )}
+          {checkoutActions(owningWorktree)}
           {itemReorderMenu(chatItem(chat.id), chat.hostId)}
           {moveItems(chatItem(chat.id), chat.hostId)}
         </>
@@ -1738,6 +1785,22 @@ export function SessionHub({
       const linkedTask = tasks.find((task) => task.sessionId === session.id)
         ?? (session.taskId ? tasks.find((task) => task.id === session.taskId) : undefined);
       const owningWorktree = sessionWorktreeById.get(session.id);
+      const canDeleteOwningWorktree = Boolean(worktreeTools && owningWorktree && !owningWorktree.entry.main);
+      const isSoleInWorktree = Boolean(
+        canDeleteOwningWorktree
+        && !paneParents[session.id]
+        && owningWorktree!.sessions.every((candidate) => candidate.id === session.id || paneParents[candidate.id] === session.id)
+        && owningWorktree!.chats.length === 0,
+      );
+      const deleteOwningWorktreeTarget = (): void => {
+        if (!owningWorktree) return;
+        requestWorktreeDelete({
+          hostId: owningWorktree.hostId,
+          repo: owningWorktree.repo,
+          path: owningWorktree.entry.path,
+          label: worktreeLabel(owningWorktree.entry, owningWorktree.details),
+        });
+      };
       const canContinueInChat = Boolean(
         onContinueSessionInChat
         && isKeptSession(session)
@@ -1762,23 +1825,42 @@ export function SessionHub({
           {canContinueInChat ? <button type="button" role="menuitem" title={t.continueInChatHint} onClick={run(() => onContinueSessionInChat?.(session))}>{t.continueInChat}</button> : null}
           {unread ? <button type="button" role="menuitem" onClick={run(() => onAcknowledgeSession(session.id))}>{t.markRead}</button> : null}
           {onHandToBot ? <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: currentTitle, sessions: [session] }))}>{t.handToBot}</button> : null}
-          <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteConnectionHint} onClick={run(() => onDeleteSession(session))}>{t.deleteConnection}</button>
-          {worktreeTools && owningWorktree && !owningWorktree.entry.main ? (
-            <button
-              type="button"
-              role="menuitem"
-              className="sidebar-menu__danger"
-              title={t.deleteOwningWorktreeHint}
-              onClick={run(() => requestWorktreeDelete({
-                hostId: owningWorktree.hostId,
-                repo: owningWorktree.repo,
-                path: owningWorktree.entry.path,
-                label: worktreeLabel(owningWorktree.entry, owningWorktree.details),
-              }))}
-            >
-              {t.deleteOwningWorktree}
-            </button>
-          ) : null}
+          {isSoleInWorktree ? (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="sidebar-menu__danger"
+                title={t.deleteSessionAndWorktreeHint}
+                onClick={run(deleteOwningWorktreeTarget)}
+              >
+                {t.deleteSessionAndWorktree}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                title={t.deleteSessionOnlyHint}
+                onClick={run(() => onDeleteSession(session))}
+              >
+                {t.deleteSessionOnly}
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteConnectionHint} onClick={run(() => onDeleteSession(session))}>{t.deleteConnection}</button>
+              {canDeleteOwningWorktree ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="sidebar-menu__danger"
+                  title={t.deleteOwningWorktreeHint}
+                  onClick={run(deleteOwningWorktreeTarget)}
+                >
+                  {t.deleteOwningWorktree}
+                </button>
+              ) : null}
+            </>
+          )}
           {checkoutActions(owningWorktree)}
           {paneParents[session.id] ? null : <>{itemReorderMenu(session.id, session.hostId, session)}{moveItems(session.id, session.hostId)}</>}
         </>

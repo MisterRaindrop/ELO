@@ -91,6 +91,7 @@ export interface DeletedWorktreeEntry {
   path: string;
   repo?: string;
   endedSessions?: readonly string[];
+  removedChats?: readonly string[];
 }
 
 /** Finds the deepest removed worktree entry matching a directory on a host. */

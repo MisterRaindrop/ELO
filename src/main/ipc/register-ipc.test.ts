@@ -1260,9 +1260,10 @@ describe("IPC handlers", () => {
     const cleanup = {
       hosts: vi.fn(() => []), scan: vi.fn(async () => ({})), sizes: vi.fn(async () => ({})), ignore: vi.fn(async () => ({})),
       restore: vi.fn(async () => []), ignored: vi.fn(async () => []),
-      remove: vi.fn(async (_value: unknown, actions: { endSession(id: string): Promise<void>; closeChat(id: string): Promise<void> }) => {
+      remove: vi.fn(async (_value: unknown, actions: { endSession(id: string): Promise<void>; closeChat(id: string): Promise<void>; forgetChat?(id: string): Promise<void> }) => {
         await actions.endSession("kept");
         await actions.closeChat("chat-1");
+        await actions.forgetChat?.("chat-1");
         return { ok: true };
       }),
     };
@@ -1277,7 +1278,8 @@ describe("IPC handlers", () => {
     expect(cleanup.scan).toHaveBeenCalledWith({ hostId: "host-1" });
     await expect(electron.handlers.get(worktreeCleanupChannels.remove)?.({}, { id: "x" })).resolves.toEqual({ ok: true });
     expect(killSession).toHaveBeenCalledWith(host, "work");
-    expect(close).toHaveBeenCalledWith({ chatId: "chat-1" });
+    expect(close).toHaveBeenNthCalledWith(1, { chatId: "chat-1", waitExit: true });
+    expect(close).toHaveBeenNthCalledWith(2, { chatId: "chat-1", forget: true });
     // Without the service its channels are not handled at all.
     electron.handlers.clear();
     registerIpcHandlers(dependencies());

@@ -1702,6 +1702,7 @@ export class StructuredChatService {
   async close(value: unknown): Promise<void> {
     const id = requireChatId(value);
     const forget = isRecord(value) && value.forget === true;
+    const waitExit = isRecord(value) && value.waitExit === true;
     return this.withChatLock(id, async () => {
       const chat = this.chats.get(id) ?? (forget ? undefined : await this.chat(id));
       // One still starting is closed once it has started.
@@ -1722,7 +1723,8 @@ export class StructuredChatService {
         chat.ending = true;
         this.schedule(chat, true);
       }
-      connection?.close();
+      connection?.close(waitExit ? 1_000 : undefined);
+      if (waitExit && connection) await connection.waitExit?.(2_500).catch(() => undefined);
       if (!forget) return;
       if (this.ledgerOpen()) this.ledger.markDeleted(id, this.now().toISOString());
       if (chat?.queueRetryTimer) clearTimeout(chat.queueRetryTimer);
