@@ -112,8 +112,10 @@ describe("StructuredChatComposerControls & P1-5 ChatView interactions", () => {
     expect(screen.getByText("Codex · gpt-5.4").closest("button")).toBeNull();
     const add = screen.getByRole("button", { name: "Attachments and tools" });
     fireEvent.click(add);
-    expect(screen.getByRole("button", { name: "Capture Frontmost Window" })).toBeTruthy();
-    fireEvent.keyDown(screen.getByRole("button", { name: "Attach image" }), { key: "Escape" });
+    expect(screen.getByRole("menuitem", { name: "Files" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Folders" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Capture Frontmost Window|Window screenshot/ })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menuitem", { name: "Files" }), { key: "Escape" });
     expect(add.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(screen.getByRole("button", { name: "Show terminal" }));
     expect(onOpenTerminal).toHaveBeenCalledOnce();
