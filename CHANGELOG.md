@@ -6,6 +6,17 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.28.2] - 2026-12-30
+
+### Added
+
+- Added cold recovery for Antigravity CLI (`agy`) terminal sessions across both Rust and Node daemons, parsing camelCase Antigravity hook fields, isolating subagent conversations (`conversationId != rootConversationId`), recording launch recipes with `MOSHI_LAUNCH_ID`, and registering `/usr/bin/false` do-not-resume placeholders for AGY Cloud and OS-sandboxed launches. (#56)
+- Added unified file and folder attachments across New Session, Chat, and Terminal with compact thumbnails, drag-and-drop overlays, native pickers, clipboard paste, zero-copy local staging, and streaming remote uploads. (#55)
+
+### Changed
+
+- Redesigned the composer `+` menu around Files and Folders with a nested Attach existing session submenu and propagated structured attachment metadata through chat ledgers, queues, transcripts, and activity previews. (#55)
+
 ## [0.28.1] - 2026-12-30
 
 ### Added
