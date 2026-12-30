@@ -176,12 +176,12 @@ struct DailyChatComposerSurface: View {
                                 font: .subheadline,
                                 foreground: palette.ink,
                                 secondary: palette.secondary,
-                                background: palette.dark ? palette.fill : palette.card,
+                                background: palette.fill,
                                 edit: onFocusDraft
                             )
                         }
                         HoldToTalkButton(
-                            background: palette.dark ? palette.fill : palette.card,
+                            background: palette.fill,
                             foreground: palette.ink,
                             height: 38,
                             title: draft.isEmpty ? "按住 说话" : "按住 接着说",

@@ -127,7 +127,25 @@ import Testing
         }
     }
 
-    @Test func startSessionSendsWorktreeOptionsAndDecodesLaunchDetails() async throws {
+    @Test func startSessionOmitsEmptyNameAndWorktreeOptionsForCurrentCheckout() async throws {
+        let bridge = try MobileBridgeFixture(
+            capabilities: ["mobile:session-start"], replies: [["sessionId": "saved"]], sessions: [daemon]
+        )
+        let store = WorkspaceStore()
+        try await bridge.connect(store)
+        try await store.startSession(
+            hostID: "mac", directory: "/project", name: "", agent: "codex", createWorktree: false,
+            worktreeTask: "fix tests", worktreeBranch: "main", worktreeBase: "stable", permission: "auto"
+        )
+        let requests = try bridge.commandRequests()
+        try #require(requests.map { $0["command"].string } == ["mobile:session-start"])
+        #expect(requests[0]["input"] == [
+            "hostId": "mac", "directory": "/project", "agent": "codex", "checkout": "current", "permission": "auto",
+        ])
+    }
+
+    @Test(arguments: ["", "keeper"])
+    func startSessionSendsWorktreeOptionsAndDecodesLaunchDetails(name: String) async throws {
         let reply: JSONValue = [
             "sessionId": "saved", "hostId": "mac", "directory": "/project",
             "worktree": ["path": "/project", "branch": "feature/tests", "repo": "/repo", "base": "abc1234"],
@@ -137,7 +155,7 @@ import Testing
         let store = WorkspaceStore()
         try await bridge.connect(store)
         let (session, result) = try await store.startSession(
-            hostID: "mac", directory: "/repo", name: "keeper", agent: "codex", createWorktree: true,
+            hostID: "mac", directory: "/repo", name: name, agent: "codex", createWorktree: true,
             worktreeTask: "fix tests", worktreeBranch: "feature/tests", worktreeBase: "stable", prompt: "Run the tests"
         )
         #expect(session.id == "saved")
@@ -148,10 +166,12 @@ import Testing
         ))
         let requests = try bridge.commandRequests()
         try #require(requests.map { $0["command"].string } == ["mobile:session-start"])
-        #expect(requests[0]["input"] == [
-            "hostId": "mac", "directory": "/repo", "name": "keeper", "agent": "codex", "checkout": "worktree",
+        var expected: [String: JSONValue] = [
+            "hostId": "mac", "directory": "/repo", "agent": "codex", "checkout": "worktree",
             "worktreeTask": "fix tests", "worktreeBranch": "feature/tests", "worktreeBase": "stable", "prompt": "Run the tests",
-        ])
+        ]
+        if !name.isEmpty { expected["name"] = .string(name) }
+        #expect(requests[0]["input"] == .object(expected))
         #expect(bridge.snapshotRequestCount == 1)
     }
 

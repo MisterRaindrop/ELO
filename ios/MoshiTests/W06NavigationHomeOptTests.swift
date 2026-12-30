@@ -63,6 +63,58 @@ import XCTest
         XCTAssertEqual(HomeBadgeCounts.waiting(in: topology, hostIDs: nil), 1)
     }
 
+    func testWorkInboxTimestampOnlyPollDoesNotInvalidateState() async throws {
+        let stamps = ["2026-12-30T10:00:00Z", "2026-12-30T10:00:06Z"]
+        let bridge = WorkCommandFixture()
+        let store = try await bridge.connect(capabilities: ["mobile:inbox", "mobile:bot-snapshot"], replies: [
+            .init(result: ["items": [], "badgeCount": 0, "updatedAt": .string(stamps[0])]),
+            .init(result: ["snapshotVersion": "v1", "conversations": []]),
+            .init(result: ["items": [], "badgeCount": 0, "updatedAt": .string(stamps[1])]),
+            .init(result: ["snapshotVersion": "v1", "unchanged": true])
+        ])
+        let inbox = WorkInboxStore.shared
+        let monitor = BotMonitor.shared
+        let cache = WorkProjectionCache()
+        inbox.syncClientIfNeeded(store)
+        XCTAssertFalse(inbox.isLiveSnapshotReady(for: store))
+        await inbox.refresh(store: store, silent: true)
+        await monitor.poll(store)
+        let initial = WorkInboxState(cache: cache, store: store)
+        await cache.inbox.prepare(initial.key, cache: cache, store: store)
+        XCTAssertEqual(WorkInboxState(cache: cache, store: store).phase, .empty)
+        XCTAssertEqual(inbox.activeSnapshot(for: store)?.updatedAt, stamps[0])
+        XCTAssertTrue(inbox.isLiveSnapshotReady(for: store))
+        XCTAssertTrue(monitor.hasSynced)
+        let firstSync = monitor.lastSyncedAt
+        XCTAssertNotNil(firstSync)
+
+        let invalidated = Mutex(false)
+        withObservationTracking {
+            _ = WorkInboxState(cache: cache, store: store)
+            _ = inbox.isLiveSnapshotReady(for: store)
+            _ = monitor.hasSynced
+        } onChange: {
+            invalidated.withLock { $0 = true }
+        }
+        await inbox.refresh(store: store, silent: true)
+        await monitor.poll(store)
+        XCTAssertEqual(bridge.commands.map { $0["command"].string },
+                       ["mobile:inbox", "mobile:bot-snapshot", "mobile:inbox", "mobile:bot-snapshot"])
+        XCTAssertEqual(inbox.activeSnapshot(for: store)?.updatedAt, stamps[1])
+        XCTAssertNotEqual(monitor.lastSyncedAt, firstSync)
+        XCTAssertEqual(WorkInboxState(cache: cache, store: store).key, initial.key)
+        XCTAssertEqual(WorkInboxState(cache: cache, store: store).phase, .empty)
+        XCTAssertFalse(invalidated.withLock { $0 })
+
+        store.detach()
+        inbox.syncClientIfNeeded(store)
+        SessionTitleStore.shared.syncConnectionIfNeeded(store)
+        await monitor.poll(store)
+        XCTAssertTrue(invalidated.withLock { $0 })
+        XCTAssertFalse(inbox.hasLiveSnapshot)
+        XCTAssertFalse(monitor.hasSynced)
+    }
+
     func testBotBadgeRespectsWaitingRunningReplyAndUnreadPriority() {
         let fixture: JSONValue = [
             "conversations": [["id": "a"], ["id": "b"], ["id": "c"], ["id": "d"], ["id": "e"],
@@ -452,5 +504,54 @@ extension W06NavigationHomeOptTests {
     func release() {
         paused?.resume()
         paused = nil
+    }
+}
+
+/// Script Mac replies while exercising the real inbox, bot and session command paths.
+final class WorkCommandFixture: Sendable {
+    struct Reply: Encodable {
+        var workspace: WorkspaceSnapshot = .empty
+        let result: JSONValue
+    }
+
+    private final class EmptyDisk: WorkspacePersistence {
+        func load(defaultSnapshot: WorkspaceSnapshot) throws -> WorkspaceDocument? { nil }
+        func save(_ document: WorkspaceDocument, changes: WorkspaceChanges) throws {}
+    }
+
+    private let received = Mutex<[JSONValue]>([])
+    var commands: [JSONValue] { received.withLock { $0 } }
+
+    @MainActor func connect(workspace: WorkspaceSnapshot = .empty, capabilities: [String],
+                            replies: [Reply]) async throws -> WorkspaceStore {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        let responses = try replies.map { reply in
+            let body = try encoder.encode(reply)
+            return Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\n\r\n".utf8) + body
+        }
+        let url = try XCTUnwrap(URL(string: "https://127.0.0.1:1"))
+        let pin = String(repeating: "a", count: 64)
+        let credentials = PairedMac(baseURL: url, fingerprint: pin, token: "fixture", name: "Fixture", deviceID: "phone")
+        let transport = PinnedHTTPTransport(origin: url, fingerprint: pin, pool: PinnedConnectionPool()) { _, _, _ in
+            FixtureConnection { request in
+                guard let end = request.range(of: Data("\r\n\r\n".utf8)),
+                      let body = try? JSONDecoder().decode(JSONValue.self, from: request[end.upperBound...])
+                else { return Data() }
+                return self.received.withLock { commands in
+                    let index = commands.count
+                    commands.append(body)
+                    return responses.indices.contains(index) ? responses[index] : Data()
+                }
+            }
+        }
+        let store = WorkspaceStore()
+        try await store.connect(to: MacClient(credentials: credentials, requestTimeout: 1, transport: transport),
+                                persistence: EmptyDisk())
+        await store.refreshRemote(using: {
+            MacSnapshotResponse(workspace: workspace, name: "Fixture", version: "test", protocol: 1,
+                                capabilities: capabilities)
+        })
+        return store
     }
 }

@@ -258,12 +258,12 @@ private struct TerminalDraftRow: View {
             imageStrip
             if talk && !model.draft.isEmpty {
                 VoiceDraftPreview(text: model.draft, font: TUIColors.font, foreground: palette.terminalText, secondary: c.secondary,
-                                  background: palette.toolbarBackground) { editDraft() }.padding(.horizontal, 12)
+                                  background: c.user, terminal: true) { editDraft() }.padding(.horizontal, 12)
             }
             HStack(alignment: .bottom, spacing: 6) {
                 VoiceBarToggle(talk: $talk, tint: c.secondary)
                 if talk {
-                    holdButton(background: palette.toolbarBackground, foreground: palette.terminalText).padding(.vertical, 4)
+                    holdButton(background: c.user, foreground: palette.terminalText).padding(.vertical, 4)
                 } else {
                     Text(">").font(TUIColors.font).foregroundStyle(c.secondary).padding(.bottom, 10)
                     ZStack(alignment: .topLeading) {
@@ -298,7 +298,7 @@ private struct TerminalDraftRow: View {
         VStack(spacing: 6) {
             if talk && !model.draft.isEmpty {
                 VoiceDraftPreview(text: model.draft, foreground: palette.terminalText, secondary: palette.terminalSecondary,
-                                  background: palette.floatingButton) { editDraft() }
+                                  background: palette.floatingButton, terminal: true) { editDraft() }
             }
             HStack(alignment: .bottom, spacing: 2) {
                 VoiceBarToggle(talk: $talk, tint: palette.terminalSecondary, size: 30)
@@ -347,7 +347,7 @@ private struct TerminalDraftRow: View {
     /// and let go on the arc; sliding right to 转文字 never presses it.
     private func holdButton(background: Color, foreground: Color) -> some View {
         let release = VoiceSettings.shared.preferences.afterRelease
-        return HoldToTalkButton(background: background, foreground: foreground, title: model.draft.isEmpty ? "按住 说话" : "按住 接着说",
+        return HoldToTalkButton(background: background, foreground: foreground, terminal: true, title: model.draft.isEmpty ? "按住 说话" : "按住 接着说",
                          canEdit: true, releaseTitle: release.title(terminal: true),
                          context: {
                              let screen = model.view?.assistantScreen().text ?? ""

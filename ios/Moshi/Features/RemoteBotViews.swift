@@ -271,19 +271,32 @@ private struct RemoteBotChat: View {
         .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .principal) {
+                let maxWidth = SessionTitleView.maxTitleWidth(containerWidth: HoldToTalkButton.screenSize.width, trailingButtonCount: 1)
                 HStack(spacing: 8) {
                     if isGroup {
                         Image(systemName: "person.2.fill").font(.system(size: 13)).foregroundStyle(.white)
                             .frame(width: 30, height: 30).background(Color(hex: 0x4b49d6), in: Circle())
-                    } else { BotAvatar(bot: bot, size: 30) }
+                            .fixedSize()
+                            .layoutPriority(1)
+                    } else {
+                        BotAvatar(bot: bot, size: 30)
+                            .fixedSize()
+                            .layoutPriority(1)
+                    }
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(thread?["title"].string ?? botName).font(.headline).lineLimit(1)
+                        Text(thread?["title"].string ?? botName)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         switch BotMonitor.shared.status(of: conversationID) {
                         case .idle: EmptyView()
                         case let status: BotStatusLabel(status: status)
                         }
                     }
-                }.accessibilityElement(children: .combine).accessibilityIdentifier("remoteBot.title")
+                }
+                .frame(minWidth: 0, maxWidth: maxWidth)
+                .clipped()
+                .accessibilityElement(children: .combine).accessibilityIdentifier("remoteBot.title")
             }
             ToolbarItem(placement: .topBarTrailing) { optionsMenu }
         }

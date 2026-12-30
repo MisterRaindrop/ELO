@@ -263,18 +263,22 @@ final class SessionTitleStore {
     func ingestInbox(_ snapshot: MobileInboxSnapshot?, store: WorkspaceStore? = nil) {
         if let store { syncConnectionIfNeeded(store) }
         guard let snapshot, !snapshot.isFallback else { return }
+        var nextTitles = titlesBySessionID
         var changed = false
         for item in snapshot.items {
             guard let sessionID = item.sessionId, !sessionID.isEmpty,
                   let title = Self.cleanTitle(item.summaryTitle) else { continue }
             inboxSessionIDs.insert(sessionID)
             failedAt.removeValue(forKey: sessionID)
-            if titlesBySessionID[sessionID] != title {
-                titlesBySessionID[sessionID] = title
+            if nextTitles[sessionID] != title {
+                nextTitles[sessionID] = title
                 changed = true
             }
         }
-        if changed { persistCache() }
+        if changed {
+            titlesBySessionID = nextTitles
+            persistCache()
+        }
     }
 
     func syncConnectionIfNeeded(_ store: WorkspaceStore) {

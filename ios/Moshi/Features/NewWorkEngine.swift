@@ -13,16 +13,52 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
 
 @Observable @MainActor final class NewWorkFlowModel {
     private static let newWorktree = "新建 Worktree"
+    private let modelCache: ModelCatalogCache
+
+    init(modelCache: ModelCatalogCache = .shared) {
+        self.modelCache = modelCache
+    }
 
     var env: WorkEnvSelection = .localDefault
     var dir: WorkDirSelection = WorkDirSelection(name: "主目录", path: "~", isGit: false, branch: nil)
     var branch: String = "main"
     var availableBranches: [String] = ["main", NewWorkFlowModel.newWorktree]
+    private(set) var availableModels: [MinimalAgentOption] = MinimalAgentOption.defaults
+    private(set) var isLoadingModels = false
     private var localAgentID = MinimalAgentOption.defaults[0].id
-    var selectedAgentID: String {
-        get { env.cloudProvider?.agent.id ?? localAgentID }
-        set { if env.cloudProvider == nil { localAgentID = newValue } }
+    private var cloudAgentIDByProvider: [WorkCloudProvider: String] = [:]
+
+    var selectableModels: [MinimalAgentOption] {
+        guard let provider = env.cloudProvider else {
+            return availableModels.isEmpty ? MinimalAgentOption.defaults : availableModels
+        }
+        let agent = provider.agent
+        let matches = availableModels.filter { $0.brand == agent.brand }
+        return matches.isEmpty ? [agent] : matches
     }
+
+    var selectedAgentID: String {
+        get {
+            guard let provider = env.cloudProvider else { return localAgentID }
+            return cloudAgentIDByProvider[provider] ?? selectableModels.first?.id ?? provider.agent.id
+        }
+        set {
+            guard selectableModels.contains(where: { $0.id == newValue }) else { return }
+            userPickedModel = true
+            if let provider = env.cloudProvider {
+                cloudAgentIDByProvider[provider] = newValue
+            } else {
+                localAgentID = newValue
+            }
+        }
+    }
+
+    var selectedAgent: MinimalAgentOption {
+        let models = selectableModels
+        let id = selectedAgentID
+        return models.first { $0.id == id } ?? models.first ?? MinimalAgentOption.defaults[0]
+    }
+
     private var effortsByAgent: [String: MinimalEffortLevel] = [:]
     var effort: MinimalEffortLevel {
         get { selectedAgent.validEffort(effortsByAgent[selectedAgentID] ?? .auto) }
@@ -32,6 +68,7 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     var draftText: String = ""
     var isSubmitting = false
     var errorMessage: String?
+    var createdSession: TerminalSession?
     var cloudEnvs: [WorkEnvSelection] = []
     var cloudProjectID: String?
     var isLoadingCloudProjects = false
@@ -40,14 +77,12 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     @ObservationIgnored private var directoryTask: Task<Void, Never>?
     @ObservationIgnored private var cloudTask: Task<Void, Never>?
     @ObservationIgnored private var projectsTask: Task<Void, Never>?
+    @ObservationIgnored private var modelsTask: Task<Void, Never>?
+    @ObservationIgnored private var modelMacKey: String?
+    @ObservationIgnored private var userPickedModel = false
     @ObservationIgnored private var cloudVMs: [MobileCloudVmSummary] = []
 
     var showsBranchChip: Bool { env.cloudProvider == nil && dir.isGit }
-
-    var selectedAgent: MinimalAgentOption {
-        if let provider = env.cloudProvider { return provider.agent }
-        return MinimalAgentOption.defaults.first { $0.id == selectedAgentID } ?? MinimalAgentOption.defaults[0]
-    }
 
     var canSubmit: Bool {
         !isSubmitting && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -95,8 +130,91 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         }
         if let prompt = prefill?.prompt, !prompt.isEmpty { draftText = prompt }
         let path = prefill?.directory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        loadModels(store: store)
         loadCloudEnvironments(store: store)
         selectEnvironment(next, store: store, directory: path.isEmpty ? nil : path)
+    }
+
+    func loadModels(store: WorkspaceStore, refresh: Bool = false) {
+        modelsTask?.cancel()
+        modelsTask = nil
+        let macKey = store.macClient?.credentials.pairingCacheKey ?? ""
+        if let modelMacKey, modelMacKey != macKey {
+            userPickedModel = false
+            localAgentID = MinimalAgentOption.defaults[0].id
+            cloudAgentIDByProvider.removeAll()
+            effortsByAgent.removeAll()
+        }
+        modelMacKey = macKey
+        guard store.isRemote, !macKey.isEmpty else {
+            isLoadingModels = false
+            applyModels(MinimalAgentOption.defaults, defaults: nil)
+            return
+        }
+
+        if let cached = modelCache.cached(for: macKey) {
+            applyCatalog(cached)
+            if !refresh && modelCache.isFresh(for: macKey) {
+                isLoadingModels = false
+                return
+            }
+        } else {
+            applyModels(MinimalAgentOption.defaults, defaults: nil)
+        }
+
+        let connection = store.connectionGeneration
+        isLoadingModels = true
+        modelsTask = Task { [weak self, modelCache] in
+            defer {
+                if !Task.isCancelled { self?.isLoadingModels = false }
+            }
+            guard !Task.isCancelled, store.connectionGeneration == connection,
+                  let entry = await modelCache.revalidate(for: macKey, store: store, refresh: refresh, includeAgentDefaults: true),
+                  !Task.isCancelled, store.connectionGeneration == connection,
+                  store.macClient?.pairingCacheKey == macKey else { return }
+            self?.applyCatalog(entry)
+        }
+    }
+
+    private func applyCatalog(_ entry: ModelCatalogCache.Entry) {
+        let next = MinimalComposerModelCatalog.workCLIOptions(from: entry.dailyModels, defaults: entry.agentDefaults)
+        applyModels(next, defaults: entry.agentDefaults)
+    }
+
+    private func applyModels(_ next: [MinimalAgentOption], defaults: MobileAgentDefaultsSnapshot?) {
+        // A different account can win the same model on a later refresh.
+        func matchingID(_ id: String) -> String? {
+            if next.contains(where: { $0.id == id }) { return id }
+            guard let previous = availableModels.first(where: { $0.id == id }),
+                  let match = next.first(where: {
+                      $0.brand == previous.brand && $0.cliModel.caseInsensitiveCompare(previous.cliModel) == .orderedSame
+                  }) else { return nil }
+            if let saved = effortsByAgent[id] { effortsByAgent[match.id] = match.validEffort(saved) }
+            return match.id
+        }
+
+        if !next.contains(where: { $0.id == localAgentID }) {
+            var preferred: MinimalAgentOption?
+            if !userPickedModel, let defaults, !defaults.defaultAgent.isEmpty {
+                let brand = MinimalComposerModelCatalog.brandKey(for: defaults.defaultAgent)
+                let candidates = next.filter { $0.brand == brand }
+                let model = defaults.agents.first { MinimalComposerModelCatalog.brandKey(for: $0.id) == brand }?.model ?? ""
+                preferred = MinimalComposerModelCatalog.configuredOption(for: model, in: candidates) ?? candidates.first
+            }
+            localAgentID = preferred?.id ?? matchingID(localAgentID) ?? next[0].id
+        }
+        cloudAgentIDByProvider = cloudAgentIDByProvider.compactMapValues(matchingID)
+        availableModels = next
+
+        guard !userPickedModel, let defaults else { return }
+        let selected = selectedAgent
+        guard effortsByAgent[selected.id] == nil,
+              let agent = defaults.agents.first(where: {
+                  MinimalComposerModelCatalog.brandKey(for: $0.id) == selected.brand
+              }) else { return }
+        let variant = selected.variants.first { $0.value == agent.model }?.key
+        let level = MinimalEffortLevel(apiValue: variant ?? agent.reasoningEffort)
+        if selected.supportedEfforts.contains(level) { effortsByAgent[selected.id] = level }
     }
 
     func localHost(in store: WorkspaceStore) -> Host? {
@@ -128,6 +246,8 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     }
 
     private func selectEnvironment(_ next: WorkEnvSelection, store: WorkspaceStore, directory: String?) {
+        createdSession = nil
+        if env != next { branch = "main" }
         env = next
         if next.cloudProvider != nil {
             directoryTask?.cancel()
@@ -142,7 +262,7 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         if let directory {
             worktree = projects.lazy.flatMap(\.worktrees).first { $0.path == directory }
         } else {
-            worktree = projects.first?.worktrees.first
+            worktree = projects.first?.worktrees.first { $0.name == "主工作区" } ?? projects.first?.worktrees.first
         }
         let fallback: String = switch next.kind {
         case .local: "~"
@@ -188,7 +308,8 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     func applySelectedDirectory(_ selected: WorkDirSelection, store: WorkspaceStore) {
         directoryTask?.cancel()
         errorMessage = nil
-        setDirectory(selected)
+        createdSession = nil
+        setDirectory(selected, preserveNewWorktree: branch == Self.newWorktree && selected.isGit)
         if selected.isGit {
             directoryTask = Task { [weak self] in
                 await self?.refreshBranches(store: store)
@@ -196,10 +317,11 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         }
     }
 
-    private func setDirectory(_ selected: WorkDirSelection) {
+    private func setDirectory(_ selected: WorkDirSelection, preserveNewWorktree: Bool = false) {
         dir = selected
-        branch = selected.branch ?? "main"
-        availableBranches = [branch, Self.newWorktree]
+        let current = selected.branch ?? "main"
+        branch = preserveNewWorktree ? Self.newWorktree : current
+        availableBranches = [current, Self.newWorktree]
     }
 
     func refreshBranches(store: WorkspaceStore) async {
@@ -224,7 +346,44 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         availableBranches = choices
     }
 
+    static func sanitizedWorktreeTask(from prompt: String) -> String {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(trimmed.prefix(14))
+            .replacingOccurrences(of: #"[^\p{L}\p{N}_-]+"#, with: "-", options: .regularExpression)
+            .replacingOccurrences(of: #"[-_]{2,}"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
+    }
+
+    private static func recordWorktree(
+        for session: TerminalSession, result: MobileSessionStartResult, hostID: String,
+        directory: WorkDirSelection, currentBranch: String, store: WorkspaceStore
+    ) {
+        var finalPath = result.worktree?.path ?? result.directory ?? session.directory
+        if finalPath.isEmpty || finalPath == "~" { finalPath = directory.path }
+        guard !finalPath.isEmpty, finalPath != "~", finalPath != "/" else { return }
+
+        let project = store.topology.projects(for: hostID).first { project in
+            project.worktrees.contains { $0.path == directory.path || $0.path == result.worktree?.repo }
+        }
+        let projectName: String
+        if let project {
+            projectName = project.name
+        } else if !["", "主目录", "根目录"].contains(directory.name) {
+            projectName = directory.name
+        } else {
+            projectName = (result.worktree?.repo as NSString?)?.lastPathComponent ?? (finalPath as NSString).lastPathComponent
+        }
+        let finalBranch = result.worktree?.branch ?? currentBranch
+        let worktreeName = finalBranch.isEmpty ? (finalPath as NSString).lastPathComponent : finalBranch
+        var links = store.preferences.manualSessionWorktrees ?? [:]
+        links[session.id] = SessionWorktreeLink(
+            hostID: hostID, projectName: projectName, worktreeName: worktreeName, branch: finalBranch, path: finalPath
+        )
+        store.preferences.manualSessionWorktrees = links
+    }
+
     func submit(store: WorkspaceStore) async -> TerminalSession? {
+        createdSession = nil
         guard canSubmit else { return nil }
         isSubmitting = true
         defer { isSubmitting = false }
@@ -236,9 +395,14 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
             return nil
         }
         let cloud = env.cloudProvider?.target(for: project)
+        let hostID = env.hostID
+        let directory = dir
         let createWorktree = showsBranchChip && branch == Self.newWorktree
-        let resolvedModel = selectedAgent.cliModel
-        let resolvedEffort = selectedAgent.cliEffort(effort)
+        let currentBranch = showsBranchChip && !createWorktree ? branch : ""
+        let agent = selectedAgent
+        let resolvedEffort = agent.cliEffort(effort)
+        // The mobile launch resolver has no catalog. An AGY variant already encodes its effort.
+        let variant = agent.brand == "antigravity" && !resolvedEffort.isEmpty ? agent.variants[resolvedEffort] : nil
         let resolvedPermission: String = switch permission {
         case .auto: "auto"
         case .ask: "default"
@@ -247,19 +411,23 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         do {
             if cloud != nil { try store.requireCloudSessionStart() }
             let (session, result) = try await store.startSession(
-                hostID: env.hostID,
-                directory: cloud == nil && dir.path != "~" ? dir.path : "",
-                name: cloud == nil ? dir.name : "",
-                agent: selectedAgent.agentCLI,
+                hostID: hostID,
+                directory: cloud == nil && directory.path != "~" ? directory.path : "",
+                name: "",
+                agent: agent.agentCLI,
                 createWorktree: createWorktree,
-                worktreeTask: createWorktree ? String(trimmed.prefix(14)) : "",
-                worktreeBranch: showsBranchChip && !createWorktree ? branch : "",
-                model: resolvedModel,
-                effort: resolvedEffort,
+                worktreeTask: createWorktree ? Self.sanitizedWorktreeTask(from: trimmed) : "",
+                worktreeBranch: "",
+                model: variant ?? agent.cliModel,
+                effort: variant == nil ? resolvedEffort : "",
                 permission: cloud == nil ? resolvedPermission : "",
                 prompt: trimmed,
                 cloud: cloud
             )
+            if cloud == nil, !session.id.isEmpty {
+                Self.recordWorktree(for: session, result: result, hostID: hostID, directory: directory,
+                                    currentBranch: currentBranch, store: store)
+            }
             // A launchError can flag an undelivered prompt even with "sent". Notices are informational.
             let message = result.launchError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !message.isEmpty || result.launch == "failed" || result.launch == "unavailable" ||
@@ -271,6 +439,7 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
                 }
                 let reason = message.isEmpty ? fallback : message
                 errorMessage = "会话「\(session.name)」已创建。\(reason)"
+                createdSession = session
                 return nil
             }
             draftText = ""

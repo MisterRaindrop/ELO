@@ -601,9 +601,19 @@ struct LiveTerminalScreen: View {
         case .exited: palette.secondary
         }
         let isLive: Bool = if case .connected = model.connectionState { true } else { false }
-        return SessionTitleView(name: session.map { SessionTitleStore.shared.resolvedTitle(for: $0) } ?? "终端", subtitle: switcher?.subtitle ?? host,
-                                dot: isLive && activity != .unknown ? activity.color(palette) : connectionColor,
-                                currentID: sessionID, switcher: switcher)
+        let trailingButtons = 1
+            + (simulator.isActive ? 1 : 0)
+            + (isSplitCockpitActive ? 1 : 0)
+            + (chatAvailable && !isSplitCockpitActive && !simulatorExpanded ? 1 : 0)
+        let containerWidth = viewportWidth > 0 ? viewportWidth : HoldToTalkButton.screenSize.width
+        return SessionTitleView(
+            name: session.map { SessionTitleStore.shared.resolvedTitle(for: $0) } ?? "终端",
+            subtitle: switcher?.subtitle ?? host,
+            dot: isLive && activity != .unknown ? activity.color(palette) : connectionColor,
+            currentID: sessionID,
+            switcher: switcher,
+            maxWidth: SessionTitleView.maxTitleWidth(containerWidth: containerWidth, trailingButtonCount: trailingButtons)
+        )
     }
 
     /// Everything that used to be a sheet of tools, one tap away.
@@ -1130,32 +1140,77 @@ struct SessionTitleView: View {
     let dot: Color
     let currentID: String
     let switcher: SessionSwitcher?
+    var maxWidth: CGFloat? = nil
     @Environment(\.moshiPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    /// Computes a symmetric width budget for centered `.principal` navigation bar titles
+    /// so long labels truncate with `…` instead of overlapping leading/trailing buttons.
+    static func maxTitleWidth(
+        containerWidth: CGFloat,
+        trailingButtonCount: Int,
+        leadingButtonCount: Int = 1
+    ) -> CGFloat {
+        let safeWidth = containerWidth > 0 ? containerWidth : 390
+        let leadingReserve = CGFloat(max(1, leadingButtonCount)) * 44 + 16
+        let trailingReserve = CGFloat(max(1, trailingButtonCount)) * 40 + 20
+        let sideReserve = max(leadingReserve, trailingReserve)
+        return min(440, max(0, safeWidth - sideReserve * 2))
+    }
+
+    private var resolvedMaxWidth: CGFloat {
+        maxWidth ?? Self.maxTitleWidth(containerWidth: HoldToTalkButton.screenSize.width, trailingButtonCount: 2)
+    }
 
     var body: some View {
-        if let switcher, !switcher.groups.isEmpty || switcher.showAll != nil {
-            Menu { items(switcher) } label: { label(showsChevron: true) }
-                .accessibilityLabel("切换会话，当前 \(name)")
-                .accessibilityIdentifier("terminal.switcher")
-        } else {
-            label(showsChevron: false).accessibilityElement(children: .combine)
+        Group {
+            if let switcher, !switcher.groups.isEmpty || switcher.showAll != nil {
+                Menu { items(switcher) } label: { label(showsChevron: true) }
+                    .accessibilityLabel("切换会话，当前 \(name)，\(subtitle)")
+                    .accessibilityIdentifier("terminal.switcher")
+            } else {
+                label(showsChevron: false)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(name)，\(subtitle)")
+            }
         }
+        .frame(minWidth: 0, maxWidth: resolvedMaxWidth)
+        .clipped()
     }
 
     private func label(showsChevron: Bool) -> some View {
         VStack(spacing: 1) {
             HStack(spacing: 4) {
-                Text(name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 if showsChevron {
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).foregroundStyle(palette.secondary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.secondary)
+                        .fixedSize()
+                        .layoutPriority(1)
                         .accessibilityHidden(true)
                 }
             }
-            HStack(spacing: 5) {
-                Circle().fill(dot).frame(width: 6, height: 6).accessibilityHidden(true)
-                Text(subtitle).font(.caption2).foregroundStyle(palette.secondary).lineLimit(1)
+            if typeSize < .accessibility2 {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(dot)
+                        .frame(width: 6, height: 6)
+                        .fixedSize()
+                        .layoutPriority(1)
+                        .accessibilityHidden(true)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
         }
+        .frame(minWidth: 0, maxWidth: resolvedMaxWidth)
         .foregroundStyle(palette.ink)
         .contentShape(Rectangle())
     }

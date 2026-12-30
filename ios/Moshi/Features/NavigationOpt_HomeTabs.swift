@@ -25,9 +25,6 @@ struct HomeNavigationShell: View {
                       let topology = await store.topology(for: store.topologyRevision) else { return }
                 await SessionTitleStore.shared.prefetch(sessions: topology.sessions, store: store)
             }
-            .onChange(of: WorkInboxStore.shared.revision) { _, _ in
-                SessionTitleStore.shared.ingestInbox(WorkInboxStore.shared.activeSnapshot(for: store), store: store)
-            }
             .background {
             if UIDevice.current.userInterfaceIdiom == .pad {
                 WaitingBadge(coordinator: coordinator, count: $waitingCount)
@@ -72,7 +69,8 @@ struct HomeNavigationShell: View {
 
         return MinimalSidebarDrawerView(
             coordinator: coordinator, dailyChats: dailyChats, quotaModel: quotaModel,
-            cache: workCache, canOpenFromEdge: isCompactRootScreen
+            cache: workCache, canOpenFromEdge: isCompactRootScreen,
+            protectsListRowSwipes: isWorkHomeRootScreen
         ) {
             Group {
                 switch coordinator.world {
@@ -152,6 +150,10 @@ struct HomeNavigationShell: View {
         case .chat:
             coordinator.chatPath.isEmpty
         }
+    }
+
+    private var isWorkHomeRootScreen: Bool {
+        coordinator.world == .work && coordinator.workRootPage == .home && coordinator.feedPath.isEmpty
     }
 
     @ViewBuilder

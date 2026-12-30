@@ -105,6 +105,7 @@ struct MinimalNewWorkView: View {
         }
         .onChange(of: store.connectionGeneration) { _, _ in
             flow.cloudProjectID = nil
+            flow.loadModels(store: store)
             guard let provider = flow.env.cloudProvider else { return }
             activeSheet = nil
             flow.selectCloudProvider(provider, store: store)
@@ -165,14 +166,33 @@ struct MinimalNewWorkView: View {
                 .padding(.horizontal, 12)
 
             if let errorMessage = flow.errorMessage, !errorMessage.isEmpty {
-                Text(errorMessage)
-                    .font(.system(.caption, weight: .regular))
-                    .foregroundStyle(palette.bad)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-                    .accessibilityLabel("错误：\(errorMessage)")
-                    .accessibilityIdentifier("newWork.error")
+                VStack(spacing: 8) {
+                    Text(errorMessage)
+                        .font(.system(.caption, weight: .regular))
+                        .foregroundStyle(palette.bad)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .accessibilityLabel("错误：\(errorMessage)")
+                        .accessibilityIdentifier("newWork.error")
+
+                    if let createdSession = flow.createdSession {
+                        Button {
+                            Haptics.select()
+                            onCreated(createdSession)
+                        } label: {
+                            Text("打开已创建的会话")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.ink)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 34)
+                                .background(palette.fill, in: Capsule())
+                                .overlay(Capsule().strokeBorder(HoldToTalkButton.borderColor(for: palette), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("newWork.openCreatedSession")
+                    }
+                }
+                .padding(.top, 6)
             }
         }
         .padding(.horizontal, 16)
@@ -302,7 +322,7 @@ struct MinimalNewWorkView: View {
                         font: .subheadline,
                         foreground: palette.ink,
                         secondary: palette.secondary,
-                        background: palette.dark ? palette.fill : palette.card,
+                        background: palette.fill,
                         edit: {
                             talkBar = false
                             VoiceSettings.shared.preferences.talkBar = false
@@ -325,7 +345,7 @@ struct MinimalNewWorkView: View {
                     .accessibilityLabel("切换到键盘")
 
                     HoldToTalkButton(
-                        background: palette.dark ? palette.fill : palette.card,
+                        background: palette.fill,
                         foreground: palette.ink,
                         height: 40,
                         title: flow.draftText.isEmpty ? "按住 说话" : "按住 接着说",
@@ -354,13 +374,15 @@ struct MinimalNewWorkView: View {
                 text: $flow.draftText,
                 placeholder: "描述任务，直接开始…",
                 context: .work,
-                models: isCloudAgent ? [flow.selectedAgent] : MinimalAgentOption.defaults,
+                models: flow.selectableModels,
                 selectedModelID: $flow.selectedAgentID,
                 effort: $flow.effort,
                 permissionLabel: isCloudAgent ? nil : flow.permission.rawValue,
                 playsSendHaptic: false,
                 canSend: flow.canSubmit,
                 isSendingOrRunning: flow.isSubmitting,
+                isLoadingModels: flow.isLoadingModels,
+                onRefreshModels: store.isRemote ? { flow.loadModels(store: store, refresh: true) } : nil,
                 voice: MinimalCapsuleVoiceConfig(
                     canEdit: true,
                     releaseTitle: { VoiceSettings.shared.preferences.afterRelease.title(terminal: false) },

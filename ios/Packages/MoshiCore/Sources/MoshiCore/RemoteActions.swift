@@ -233,9 +233,11 @@ extension WorkspaceStore {
         } else {
             input["agent"] = .string(agent)
             input["checkout"] = .string(createWorktree ? "worktree" : "current")
-            fields["worktreeTask"] = worktreeTask
-            fields["worktreeBranch"] = worktreeBranch
-            fields["worktreeBase"] = worktreeBase
+            if createWorktree {
+                fields["worktreeTask"] = worktreeTask
+                fields["worktreeBranch"] = worktreeBranch
+                fields["worktreeBase"] = worktreeBase
+            }
             fields["permission"] = permission
         }
         for (key, value) in fields where !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

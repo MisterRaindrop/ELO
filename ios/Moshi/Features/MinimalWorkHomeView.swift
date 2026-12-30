@@ -2,7 +2,7 @@ import SwiftUI
 import MoshiCore
 
 /// Minimalist Work Home screen structured as a compact 3-bucket Inbox:
-/// 1. 收件箱 (Inbox): waiting approvals / failed / interrupted / newly completed items (swipe left -> red 归档)
+/// 1. 收件箱 (Inbox): waiting approvals / failed / interrupted / newly completed items (swipe left or right -> red 归档)
 /// 2. 工作中 (Working): currently running Agent & Bot workers
 /// 3. 已归档 (Archived): navigation entry pushing to the searchable `WorkArchivedListView` subpage
 struct MinimalWorkHomeView: View {
@@ -146,20 +146,28 @@ struct MinimalWorkHomeView: View {
                     item.open(coordinator: coordinator, connection: connection, store: store)
                 }
             }
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                if item.canArchive {
-                    Button {
-                        Task {
-                            guard item.matches(connection: connection, store: store) else { return }
-                            Haptics.select()
-                            await inboxStore.archive(item, store: store)
-                        }
-                    } label: {
-                        Label("归档", systemImage: "archivebox")
-                    }
-                    .tint(palette.bad)
-                }
+            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                archiveSwipeButton(for: item, connection: connection)
             }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                archiveSwipeButton(for: item, connection: connection)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func archiveSwipeButton(for item: WorkInboxRowItem, connection: UUID) -> some View {
+        if item.canArchive {
+            Button {
+                Task {
+                    guard item.matches(connection: connection, store: store) else { return }
+                    Haptics.select()
+                    await inboxStore.archive(item, store: store)
+                }
+            } label: {
+                Label("归档", systemImage: "archivebox")
+            }
+            .tint(palette.bad)
         }
     }
 
@@ -415,7 +423,7 @@ struct WorkArchivedListView: View {
                 ContentUnavailableView(
                     needle.isEmpty ? "暂无已归档任务" : "没有匹配的归档任务",
                     systemImage: "archivebox",
-                    description: Text(needle.isEmpty ? "在收件箱左滑任意条目并点「归档」，会收进这里。" : "换个名称、项目或主机名试试。")
+                    description: Text(needle.isEmpty ? "在收件箱左右滑动任意条目并点「归档」，会收进这里。" : "换个名称、项目或主机名试试。")
                 )
                 .listRowSeparator(.hidden)
                 .listRowBackground(palette.background)
@@ -426,19 +434,11 @@ struct WorkArchivedListView: View {
                         Haptics.select()
                         item.open(coordinator: coordinator, connection: state.connection, store: store)
                     }
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        unarchiveSwipeButton(for: item, connection: state.connection)
+                    }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if item.canUnarchive {
-                            Button {
-                                Task {
-                                    guard item.matches(connection: state.connection, store: store) else { return }
-                                    Haptics.select()
-                                    await inboxStore.unarchive(item, store: store)
-                                }
-                            } label: {
-                                Label("移回收件箱", systemImage: "tray.and.arrow.up")
-                            }
-                            .tint(palette.dotRun)
-                        }
+                        unarchiveSwipeButton(for: item, connection: state.connection)
                     }
                 }
             }
@@ -452,6 +452,22 @@ struct WorkArchivedListView: View {
         .navigationTitle("已归档")
         .navigationBarTitleDisplayMode(.inline)
         .modifier(WorkInboxLoader(cache: cache, key: state.key))
+    }
+
+    @ViewBuilder
+    private func unarchiveSwipeButton(for item: WorkInboxRowItem, connection: UUID) -> some View {
+        if item.canUnarchive {
+            Button {
+                Task {
+                    guard item.matches(connection: connection, store: store) else { return }
+                    Haptics.select()
+                    await inboxStore.unarchive(item, store: store)
+                }
+            } label: {
+                Label("移回收件箱", systemImage: "tray.and.arrow.up")
+            }
+            .tint(palette.dotRun)
+        }
     }
 }
 
@@ -516,7 +532,15 @@ struct WorkHomeRowLabel: View, Equatable {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.item == rhs.item && lhs.dimmed == rhs.dimmed
+        lhs.dimmed == rhs.dimmed
+            && lhs.item.id == rhs.item.id
+            && lhs.item.title == rhs.item.title
+            && lhs.item.projectLabel == rhs.item.projectLabel
+            && lhs.item.hostLabel == rhs.item.hostLabel
+            && lhs.item.tone == rhs.item.tone
+            && lhs.item.statusLabel == rhs.item.statusLabel
+            && lhs.item.sortDate == rhs.item.sortDate
+            && lhs.item.timeText.isEmpty == rhs.item.timeText.isEmpty
     }
 
     private var dotTone: EloStatusDot.Tone {
@@ -546,7 +570,7 @@ struct WorkHomeRowLabel: View, Equatable {
         let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
         HStack(alignment: .top, spacing: 12) {
-            EloStatusDot(tone: dotTone).padding(.top, 6)
+            EloStatusDot(tone: dotTone, canPulse: false).padding(.top, 6)
             VStack(alignment: .leading, spacing: 4) {
                 layout {
                     Text(item.title)
@@ -566,10 +590,7 @@ struct WorkHomeRowLabel: View, Equatable {
                         .lineLimit(stacked ? nil : 1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if !item.timeText.isEmpty {
-                        TimelineView(.periodic(from: .now, by: 60)) { context in
-                            Text(WorkHomeEngine.relativeTimeLabel(from: item.sortDate, now: context.date))
-                                .font(.caption).foregroundStyle(palette.muted)
-                        }
+                        WorkHomeRelativeTimeLabel(sortDate: item.sortDate)
                     }
                 }
             }
@@ -578,6 +599,23 @@ struct WorkHomeRowLabel: View, Equatable {
         .padding(.vertical, 13)
         .opacity(dimmed ? 0.72 : 1.0)
         .contentShape(Rectangle())
+    }
+}
+
+private struct WorkHomeRelativeTimeLabel: View, Equatable {
+    let sortDate: Date
+    @Environment(\.moshiPalette) private var palette
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sortDate == rhs.sortDate
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            Text(WorkHomeEngine.relativeTimeLabel(from: sortDate, now: context.date))
+                .font(.caption)
+                .foregroundStyle(palette.muted)
+        }
     }
 }
 
@@ -603,16 +641,18 @@ private struct WorkHomePressOpacityStyle: ButtonStyle {
         }
     }
 
-    struct Entry: Sendable {
+    struct Entry: Equatable, Sendable {
         let key: Key
         let value: WorkInboxProjection
         let offlineHosts: [String]
     }
 
     private(set) var entry: Entry?
+    /// Tracks the last prepared key without invalidating SwiftUI when rebuilt content is equivalent.
+    @ObservationIgnored private(set) var preparedKey: Key?
 
     func prepare(_ key: Key, cache: WorkProjectionCache, store: WorkspaceStore) async {
-        guard entry?.key != key, key == Key(cache: cache, store: store),
+        guard preparedKey != key, key == Key(cache: cache, store: store),
               let topology = await store.topology(for: key.home.workspace.topologyRevision),
               key == Key(cache: cache, store: store) else { return }
         let inbox = WorkInboxStore.shared
@@ -639,6 +679,13 @@ private struct WorkHomePressOpacityStyle: ButtonStyle {
             return Entry(key: key, value: value, offlineHosts: topology.hosts.filter { !$0.online }.map(\.name))
         }
         guard !Task.isCancelled, key == Key(cache: cache, store: store) else { return }
+        preparedKey = key
+        if let existing = entry,
+           existing.key.home.workspace.connection == key.home.workspace.connection,
+           existing.value == result.value,
+           existing.offlineHosts == result.offlineHosts {
+            return
+        }
         entry = result
     }
 
@@ -664,13 +711,15 @@ private struct WorkHomePressOpacityStyle: ButtonStyle {
         let inbox = WorkInboxStore.shared
         let monitor = BotMonitor.shared
         let needsBots = store.isRemote && store.capabilities.contains("mobile:bot-snapshot")
-        let botsReady = !needsBots || (monitor.matches(store) && monitor.lastSyncedAt != nil)
+        let botsReady = !needsBots || (monitor.matches(store) && monitor.hasSynced)
         let botError = needsBots && monitor.matches(store) ? monitor.error : nil
         let needsInbox = store.isRemote && store.capabilities.contains("mobile:inbox")
-        let inboxReady = !needsInbox || inbox.activeSnapshot(for: store)?.isFallback == false
-        let inboxError = needsInbox && inbox.inboxClient === store.macClient ? inbox.errorMessage : nil
+        let inboxReady = !needsInbox || inbox.isLiveSnapshotReady(for: store)
+        let inboxError = needsInbox ? inbox.activeErrorMessage(for: store) : nil
         issue = store.connectionError ?? inboxError.map { "收件箱同步失败 · " + $0 } ?? botError.map { "Bot 同步失败 · " + $0 }
-        let synced = visible?.key == key && !store.isRestoringCache &&
+        // Keep an already-loaded Work Inbox stable during same-connection background rebuilds
+        // instead of transiently dropping back to `.syncingCache` (which inserts/removes a top notice row and flashes the List).
+        let synced = visible != nil && !store.isRestoringCache &&
             (!store.isRemote || store.hasCompletedInitialSync) && botsReady && inboxReady
         let empty = projection?.inbox.isEmpty != false && projection?.working.isEmpty != false
         phase = WorkHomePhase.resolve(

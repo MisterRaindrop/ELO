@@ -1,5 +1,7 @@
 import Foundation
+import Observation
 import SwiftUI
+import Synchronization
 import XCTest
 @testable import Moshi
 @testable import MoshiCore
@@ -275,7 +277,11 @@ import XCTest
         let sortedByName = SidebarGroupingEngine.buildGroups(
             topology: topology, macName: "Studio", groupBy: .project, sortBy: .name, hideIdle: false
         ).flatMap(\.items)
-        XCTAssertEqual(sortedByName.map(\.title), ["claude-review", "修复 iOS 侧边栏会话标题"])
+        // The order of Han and Latin scripts depends on the simulator's locale.
+        let expected = ["claude-review", "修复 iOS 侧边栏会话标题"].sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+        XCTAssertEqual(sortedByName.map(\.title), expected)
 
         // Prefetched titleOverrides fill in semantic titles for older Mac hosts without snapshot `title`,
         // while direct `session.title` still wins when present.
@@ -321,6 +327,21 @@ import XCTest
         titleStore.ingestInbox(inbox)
         XCTAssertEqual(titleStore.titlesBySessionID["s-fallback"], "收件箱更新后的标题")
         XCTAssertGreaterThan(titleStore.revision, revBefore)
+    }
+
+    func testSessionTitleIngestionBatchesRevision() throws {
+        let titles = SessionTitleStore(defaults: try isolatedDefaults())
+        let snapshot = try inboxSnapshot([
+            inboxEvent("a", title: "Review the plan"),
+            inboxEvent("b", title: "Run the tests"),
+            inboxEvent("c", title: "Update the docs")
+        ])
+        let before = titles.revision
+        titles.ingestInbox(snapshot)
+        XCTAssertEqual(titles.titlesBySessionID, ["a": "Review the plan", "b": "Run the tests", "c": "Update the docs"])
+        XCTAssertEqual(titles.revision, before + 1)
+        titles.ingestInbox(snapshot)
+        XCTAssertEqual(titles.revision, before + 1)
     }
 
     func testWorktreeDetectionRejectsSyntheticMainAndUnlinkedDirectories() throws {
@@ -507,6 +528,144 @@ import XCTest
             localArchivedEvents: ["session:done-1": "ev-older"], now: now
         )
         XCTAssertTrue(resurfaced.inbox.contains { $0.id == "session:done-1" })
+    }
+
+    func testWorkInboxBackgroundRebuildKeepsReadyPhase() async throws {
+        let store = makeStore()
+        let cache = WorkProjectionCache(defaults: try isolatedDefaults())
+        let initial = WorkInboxState(cache: cache, store: store)
+        XCTAssertEqual(initial.phase, .connecting)
+        await cache.inbox.prepare(initial.key, cache: cache, store: store)
+        let loaded = WorkInboxState(cache: cache, store: store)
+        XCTAssertEqual(loaded.phase, .active)
+        XCTAssertFalse(try XCTUnwrap(loaded.projection).working.isEmpty)
+
+        store.preferences.lastTerminalSessionID = "check"
+        let pending = WorkInboxState(cache: cache, store: store)
+        XCTAssertNotEqual(pending.key.home.workspace.topologyRevision, loaded.key.home.workspace.topologyRevision)
+        XCTAssertEqual(cache.inbox.preparedKey, loaded.key)
+        XCTAssertEqual(pending.projection, loaded.projection)
+        XCTAssertEqual(pending.phase, .active)
+        await cache.inbox.prepare(pending.key, cache: cache, store: store)
+        XCTAssertEqual(WorkInboxState(cache: cache, store: store).phase, .active)
+    }
+
+    func testWorkInboxEquivalentProjectionReusesEntry() async throws {
+        let store = makeStore()
+        let cache = WorkProjectionCache(defaults: try isolatedDefaults())
+        let first = WorkInboxProjectionCache.Key(cache: cache, store: store)
+        await cache.inbox.prepare(first, cache: cache, store: store)
+        let entry = try XCTUnwrap(cache.inbox.entry)
+        let published = Mutex(false)
+        withObservationTracking {
+            _ = cache.inbox.entry
+        } onChange: {
+            published.withLock { $0 = true }
+        }
+        cache.updateArchive(["not-in-this-workspace"])
+        let next = WorkInboxProjectionCache.Key(cache: cache, store: store)
+        XCTAssertNotEqual(first, next)
+        await cache.inbox.prepare(next, cache: cache, store: store)
+        XCTAssertEqual(cache.inbox.preparedKey, next)
+        XCTAssertEqual(cache.inbox.entry, entry)
+        XCTAssertFalse(published.withLock { $0 })
+
+        store.removeHost("cloud")
+        let changed = WorkInboxProjectionCache.Key(cache: cache, store: store)
+        await cache.inbox.prepare(changed, cache: cache, store: store)
+        XCTAssertTrue(published.withLock { $0 })
+        XCTAssertEqual(cache.inbox.entry?.key, changed)
+        XCTAssertNotEqual(cache.inbox.entry?.value, entry.value)
+    }
+
+    func testWorkInboxRowPresentationEquality() throws {
+        let original = try XCTUnwrap(inboxSnapshot([inboxEvent("s")]).items.first)
+        let updated = try XCTUnwrap(inboxSnapshot([
+            inboxEvent("s", summaryText: "New detail", searchText: "New keywords")
+        ]).items.first)
+        func label(_ event: MobileInboxItem, title: String = "Review", status: String = "已完成",
+                   tone: WorkInboxItemTone = .completed, project: String = "ELO", host: String = "Studio",
+                   time: String = "1m", offset: TimeInterval = 0, dimmed: Bool = false) -> WorkHomeRowLabel {
+            let item = WorkInboxRowItem(
+                id: event.threadKey, target: .session(id: "s"), title: title, projectLabel: project,
+                hostLabel: host, tone: tone, statusLabel: status, timeText: time, sortDate: now.addingTimeInterval(offset),
+                unread: false, priorityRank: 5, canArchive: true, canUnarchive: false, sessionID: "s", inboxItem: event
+            )
+            return WorkHomeRowLabel(item: item, dimmed: dimmed)
+        }
+        let row = label(original)
+        XCTAssertNotEqual(original, updated)
+        XCTAssertEqual(row, label(updated))
+        XCTAssertEqual(row, label(original, time: "2m"))
+        XCTAssertNotEqual(row, label(original, time: ""))
+        XCTAssertNotEqual(row, label(original, title: "Revised"))
+        XCTAssertNotEqual(row, label(original, status: "已归档"))
+        XCTAssertNotEqual(row, label(original, tone: .failed))
+        XCTAssertNotEqual(row, label(original, project: "Docs"))
+        XCTAssertNotEqual(row, label(original, host: "Atlas"))
+        XCTAssertNotEqual(row, label(original, offset: 1))
+        XCTAssertNotEqual(row, label(original, dimmed: true))
+    }
+
+    func testWorkInboxStableOrderingForEqualDatesAndTitles() throws {
+        let events = InboxBucket.allCases.flatMap { bucket in
+            ["z", "a"].map { inboxEvent("\(bucket.rawValue)-\($0)", bucket: bucket) }
+        }
+        for order in [events, Array(events.reversed())] {
+            let result = WorkHomeEngine.buildInbox(
+                inboxSnapshot: try inboxSnapshot(order), topology: WorkspaceTopology(snapshot: .empty, preferences: Preferences()),
+                isRemote: true, macName: "Studio", botSnapshot: [:], botStatuses: [:], localBots: [], localMessages: [], now: now
+            )
+            XCTAssertEqual(result.inbox.map(\.id), ["session:inbox-a", "session:inbox-z"])
+            XCTAssertEqual(result.working.map(\.id), ["session:working-a", "session:working-z"])
+            XCTAssertEqual(result.archived.map(\.id), ["session:settled-a", "session:settled-z"])
+        }
+    }
+
+    func testWorkInboxFallbackCompletedArchiveRoundTrip() async throws {
+        let doneID = UUID().uuidString
+        let runningID = UUID().uuidString
+        var snapshot = makeStore().snapshot
+        snapshot.sessions = [
+            .init(id: doneID, hostID: "local", name: "Review", kind: .tmux, directory: "/ELO", state: "completed", agentType: "codex"),
+            .init(id: runningID, hostID: "local", name: "Build", kind: .tmux, directory: "/ELO", state: "working", agentType: "codex")
+        ]
+        let store = WorkspaceStore(initialSnapshot: snapshot)
+        let inbox = WorkInboxStore()
+        inbox.syncClientIfNeeded(store)
+        defer {
+            SessionArchiveStore.setArchived(false, sessionID: doneID)
+            SessionArchiveStore.setArchived(false, sessionID: runningID)
+        }
+        let fallback = MobileInboxSnapshot.fallback(workspace: snapshot, now: now)
+        func project() -> WorkInboxProjection {
+            WorkHomeEngine.buildInbox(
+                inboxSnapshot: fallback, topology: store.topology, isRemote: false, macName: store.macName,
+                botSnapshot: [:], botStatuses: [:], localBots: [], localMessages: [],
+                archivedSessionIDs: inbox.archivedSessionIDs, localArchivedEvents: inbox.localArchivedEvents, now: now
+            )
+        }
+        let initial = project()
+        let completed = try XCTUnwrap(initial.inbox.first { $0.sessionID == doneID })
+        let worker = try XCTUnwrap(initial.working.first { $0.sessionID == runningID })
+        XCTAssertEqual(completed.tone, .completed)
+        XCTAssertTrue(completed.canArchive)
+        XCTAssertFalse(worker.canArchive)
+        XCTAssertFalse(worker.canUnarchive)
+        let revision = inbox.revision
+        await inbox.archive(worker, store: store)
+        await inbox.unarchive(worker, store: store)
+        XCTAssertEqual(inbox.revision, revision)
+        await inbox.archive(completed, store: store)
+        XCTAssertTrue(SessionArchiveStore.isArchived(doneID))
+        let archived = project()
+        XCTAssertFalse(archived.inbox.contains { $0.id == completed.id })
+        let settled = try XCTUnwrap(archived.archived.first { $0.id == completed.id })
+        XCTAssertTrue(settled.canUnarchive)
+        XCTAssertFalse(settled.canArchive)
+        await inbox.unarchive(settled, store: store)
+        XCTAssertFalse(SessionArchiveStore.isArchived(doneID))
+        XCTAssertEqual(project(), initial)
     }
 
     func testWorkInboxKeepsOfflineSessionsVisibleAndRejectsPreviousConnection() async throws {
@@ -699,6 +858,22 @@ import XCTest
         XCTAssertTrue(DrawerInteraction.target(open: true, translation: -70, velocity: 0, width: 300))
         XCTAssertTrue(DrawerInteraction.target(open: false, translation: 70, velocity: 900, width: 300))
         XCTAssertFalse(DrawerInteraction.target(open: true, translation: -70, velocity: -900, width: 300))
+    }
+
+    func testDrawerOpeningRespectsWorkRowOwnership() {
+        let right = CGPoint(x: 250, y: 10)
+        for tenth in 0..<320 {
+            let x = CGFloat(tenth) / 10
+            XCTAssertFalse(DrawerInteraction.accepts(open: false, root: true, startX: x, velocity: right,
+                                                      startsInProtectedRow: true), "Protected row at \(x)")
+            XCTAssertTrue(DrawerInteraction.accepts(open: false, root: true, startX: x, velocity: right),
+                          "Unobstructed edge at \(x)")
+        }
+        for x: CGFloat in [-0.1, 32, 32.1, 390] {
+            XCTAssertFalse(DrawerInteraction.accepts(open: false, root: true, startX: x, velocity: right))
+        }
+        XCTAssertTrue(DrawerInteraction.accepts(open: true, root: false, startX: 120,
+                                                velocity: CGPoint(x: -250, y: 10), startsInProtectedRow: true))
     }
 
     func testWorkRowWrapsBilingualSessionAndHostNamesAtAccessibilitySizes() {
@@ -932,6 +1107,79 @@ import XCTest
         XCTAssertTrue(flow.canSubmit)
     }
 
+    func testNewWorkSubmitOmitsSessionNameAndRecordsWorktreeAssociation() async throws {
+        let store = makeStore()
+        let flow = NewWorkFlowModel()
+        flow.bootstrap(store: store, prefill: .init(hostID: "local", directory: "~/worktrees/ELO/zulu", prompt: "Review"))
+        flow.branch = "新建 Worktree"
+        let directory = WorkDirSelection(name: "ELO", path: "/src/ELO", isGit: true, branch: "main")
+        flow.applySelectedDirectory(directory, store: store)
+        XCTAssertEqual(flow.branch, "新建 Worktree")
+        XCTAssertEqual(flow.availableBranches, ["main", "新建 Worktree"])
+        XCTAssertEqual(NewWorkFlowModel.sanitizedWorktreeTask(from: "  修复 / 登录_2！ "), "修复-登录_2")
+        XCTAssertEqual(NewWorkFlowModel.sanitizedWorktreeTask(from: "?! 🚀 ___---。"), "")
+        XCTAssertEqual(NewWorkFlowModel.sanitizedWorktreeTask(from: "   abcdefghijklmnop"), "abcdefghijklmn")
+
+        // The preview backend allocates a unique name only when the caller leaves it empty.
+        flow.branch = "main"
+        let firstResult = await flow.submit(store: store)
+        let first = try XCTUnwrap(firstResult, flow.errorMessage ?? "")
+        flow.draftText = "Review again"
+        let secondResult = await flow.submit(store: store)
+        let second = try XCTUnwrap(secondResult, flow.errorMessage ?? "")
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertNotEqual(first.name, second.name)
+        let expected = SessionWorktreeLink(hostID: "local", projectName: "ELO", worktreeName: "main",
+                                           branch: "main", path: directory.path)
+        for session in [first, second] {
+            XCTAssertNotEqual(session.name, directory.name)
+            XCTAssertEqual(store.preferences.manualSessionWorktrees?[session.id], expected)
+            XCTAssertEqual(store.topology.sessionsByID[session.id]?.project?.name, "ELO")
+        }
+        XCTAssertNil(flow.createdSession)
+        XCTAssertTrue(flow.draftText.isEmpty)
+    }
+
+    func testNewWorkKeepsCreatedSessionAndWorktreeWhenLaunchFails() async throws {
+        let initial = makeStore().snapshot
+        var updated = initial
+        updated.sessions.append(.init(id: "created", hostID: "ssh", name: "moshi-42", kind: .tmux,
+                                      directory: "/worktrees/42", state: "idle"))
+        let bridge = WorkCommandFixture()
+        let store = try await bridge.connect(workspace: initial, capabilities: ["mobile:session-start"], replies: [
+            .init(workspace: updated, result: [
+                "sessionId": "created", "hostId": "ssh", "directory": "/src/ELO",
+                "worktree": ["path": "/worktrees/42", "branch": "moshi/review", "repo": "/src/ELO"],
+                "launch": "failed", "launchError": "Agent unavailable"
+            ])
+        ])
+        defer { store.detach() }
+        let flow = NewWorkFlowModel()
+        flow.selectEnvironment(ssh, store: store)
+        let directory = WorkDirSelection(name: "ELO", path: "/src/ELO", isGit: true, branch: "main")
+        flow.applySelectedDirectory(directory, store: store)
+        flow.branch = "新建 Worktree"
+        flow.draftText = "修复 / 登录！"
+
+        let opened = await flow.submit(store: store)
+        XCTAssertNil(opened)
+        XCTAssertEqual(bridge.commands.map { $0["command"].string }, ["mobile:session-start"])
+        guard case let .object(input) = bridge.commands.first?["input"] else { return XCTFail("Missing session input") }
+        XCTAssertEqual(input["hostId"], "ssh")
+        XCTAssertEqual(input["checkout"], "worktree")
+        XCTAssertEqual(input["worktreeTask"], "修复-登录")
+        XCTAssertNil(input["name"])
+        XCTAssertNil(input["worktreeBranch"])
+        XCTAssertEqual(flow.createdSession?.id, "created")
+        XCTAssertEqual(flow.draftText, "修复 / 登录！")
+        XCTAssertTrue(flow.errorMessage?.contains("Agent unavailable") == true)
+        XCTAssertEqual(store.preferences.manualSessionWorktrees?["created"], SessionWorktreeLink(
+            hostID: "ssh", projectName: "ELO", worktreeName: "moshi/review", branch: "moshi/review", path: "/worktrees/42"
+        ))
+        flow.applySelectedDirectory(directory, store: store)
+        XCTAssertNil(flow.createdSession)
+    }
+
     // MARK: - Host directory browser
 
     func testBreadcrumbsAndParentPathsRespectBothRemoteRoots() {
@@ -1157,6 +1405,203 @@ import XCTest
 
     // MARK: - Composer
 
+    func testWorkCLIOptionsFiltersDeduplicatesAndRecognizesNewModelFamilies() {
+        let system = catalogModel("codex", "gpt-6.3-astra")
+        let ready = catalogModel("claude", "claude-opus-5-6", account: "work")
+        let options = MinimalComposerModelCatalog.workCLIOptions(from: [
+            catalogModel("openai", "api-only", kind: "api"),
+            catalogModel("claude", "unavailable", status: "unavailable"),
+            catalogModel("codex", ""),
+            catalogModel("codex", "GPT-6.3-ASTRA", account: "work"),
+            catalogModel("claude", "claude-opus-5-6", status: "candidate"),
+            catalogModel("codex", "gpt-6.2-astra"),
+            catalogModel("gemini", ""),
+            catalogModel("gemini", "gemini-4-neon", status: "candidate"),
+            catalogModel("gemini", "gemini-4-helium"),
+            ready, system,
+            catalogModel("claude", "claude-fable-5-2"),
+            catalogModel("agy", "gemini-4-neon")
+        ], defaults: .init(defaultAgent: "codex", defaultWorktreeMode: false, agents: [
+            .init(id: "codex", label: "Codex", installed: true, model: "gpt-6.3-astra", reasoningEffort: "high", permissionMode: ""),
+            .init(id: "opencode", label: "OpenCode", installed: true, model: "provider/edge", reasoningEffort: "", permissionMode: ""),
+            .init(id: "cursor", label: "Cursor", installed: true, model: "", reasoningEffort: "", permissionMode: ""),
+            .init(id: "aider", label: "Aider", installed: false, model: "", reasoningEffort: "", permissionMode: "")
+        ]))
+
+        XCTAssertEqual(options.map(\.cliModel), [
+            "", "gpt-6.3-astra", "claude-opus-5-6", "gpt-6.2-astra", "", "gemini-4-neon",
+            "gemini-4-helium", "claude-fable-5-2", "gemini-4-neon", "provider/edge", ""
+        ])
+        XCTAssertEqual(options.map(\.agentCLI), [
+            "codex", "codex", "claude", "codex", "gemini", "gemini", "gemini", "claude", "antigravity", "opencode", "cursor"
+        ])
+        XCTAssertEqual(options.dropFirst().prefix(2).map(\.id), [system.id, ready.id])
+        XCTAssertEqual(options.filter { $0.cliModel.isEmpty }.map(\.model), ["默认", "默认", "默认"])
+        XCTAssertEqual(options.prefix(9).map(\.shortLabel), [
+            "Codex", "GPT-6.3 Astra", "Opus", "GPT-6.2 Astra", "Gemini", "Neon", "Helium", "Fable", "Neon"
+        ])
+        XCTAssertEqual(MinimalComposerModelCatalog.workCLIOptions(from: []), MinimalAgentOption.defaults)
+    }
+
+    func testModelCatalogCachePersistsPerMacRespectsTTLAndSkipsFreshRefetch() async throws {
+        let disk = try isolatedDefaults()
+        var instant = now
+        let cache = ModelCatalogCache(defaults: disk, now: { instant })
+        let original = [catalogModel("codex", ""), catalogModel("codex", "gpt-6.3-astra")]
+        let updated = original + [catalogModel("claude", "claude-fable-5-2")]
+        let settings = MobileAgentDefaultsSnapshot(defaultAgent: "codex", defaultWorktreeMode: false, agents: [
+            .init(id: "codex", label: "Codex", installed: true, model: "gpt-6.3-astra", reasoningEffort: "high", permissionMode: "")
+        ])
+        var refreshedSettings = settings
+        refreshedSettings.agents[0].reasoningEffort = "xhigh"
+        // Both RPCs run concurrently. Either response can arrive first.
+        let reply = try catalogReply(updated, defaults: refreshedSettings)
+        let bridge = WorkCommandFixture()
+        let store = try await bridge.connect(capabilities: ["daily-chat:models", "mobile:agent-defaults-get"],
+                                             replies: [reply, reply])
+        defer { store.detach() }
+        let key = try XCTUnwrap(store.macClient?.credentials.pairingCacheKey)
+        cache.save(dailyModels: original, agentDefaults: settings, for: key)
+        cache.save(dailyModels: [catalogModel("gemini", "gemini-4-neon")], agentDefaults: nil, for: "other-mac")
+        let restored = ModelCatalogCache(defaults: disk, now: { instant })
+        XCTAssertEqual(restored.cached(for: key)?.dailyModels, original)
+        XCTAssertEqual(restored.cached(for: key)?.agentDefaults, settings)
+        XCTAssertNil(restored.cached(for: "other-mac")?.agentDefaults)
+        XCTAssertEqual(restored.cached(for: "other-mac")?.dailyModels.first?.launchModelID, "gemini-4-neon")
+        XCTAssertFalse(restored.isFresh(for: "unknown"))
+        XCTAssertEqual(ModelCatalogCache.defaultTTL, 600)
+        instant.addTimeInterval(599)
+        XCTAssertTrue(restored.isFresh(for: key))
+
+        // No suspension between opening Work and reading the selected model and effort.
+        let flow = NewWorkFlowModel(modelCache: ModelCatalogCache(defaults: disk, now: { instant }))
+        flow.loadModels(store: store)
+        XCTAssertFalse(flow.isLoadingModels)
+        XCTAssertEqual(flow.availableModels.map(\.id), original.map(\.id))
+        XCTAssertEqual(flow.selectedAgentID, original[1].id)
+        XCTAssertEqual(flow.effort, .high)
+        await Task.yield()
+        XCTAssertTrue(bridge.commands.isEmpty)
+
+        flow.selectedAgentID = original[0].id
+        flow.loadModels(store: store, refresh: true)
+        XCTAssertTrue(flow.isLoadingModels)
+        XCTAssertEqual(flow.availableModels.map(\.id), original.map(\.id))
+        try await waitForCatalog(flow)
+        XCTAssertEqual(bridge.commands.compactMap { $0["command"].string }.sorted(),
+                       ["daily-chat:models", "mobile:agent-defaults-get"])
+        XCTAssertEqual(bridge.commands.first { $0["command"] == "daily-chat:models" }?["input"]["refresh"], true)
+        XCTAssertEqual(flow.availableModels.map(\.id), updated.map(\.id))
+        XCTAssertEqual(flow.selectedAgentID, original[0].id)
+        let reopened = ModelCatalogCache(defaults: disk, now: { instant })
+        XCTAssertEqual(reopened.cached(for: key)?.dailyModels, updated)
+        XCTAssertEqual(reopened.cached(for: key)?.agentDefaults, refreshedSettings)
+        XCTAssertEqual(reopened.cached(for: key)?.fetchedAt, instant)
+        instant.addTimeInterval(1)
+        XCTAssertFalse(reopened.isFresh(for: "other-mac"))
+        XCTAssertTrue(reopened.isFresh(for: key))
+        instant.addTimeInterval(599)
+        XCTAssertFalse(reopened.isFresh(for: key))
+        XCTAssertEqual(reopened.cached(for: key)?.dailyModels, updated)
+    }
+
+    func testModelCatalogCacheSharesStaleRefreshAndPreservesModelsOnFailure() async throws {
+        var instant = now
+        let cache = ModelCatalogCache(defaults: try isolatedDefaults(), ttl: 5, now: { instant })
+        let old = catalogModel("codex", "gpt-6.2-astra", account: "work")
+        let replacement = catalogModel("codex", "gpt-6.2-astra")
+        let updated = [catalogModel("claude", "claude-opus-5-6"), replacement]
+        let settings = MobileAgentDefaultsSnapshot(defaultAgent: "codex", defaultWorktreeMode: false, agents: [])
+        let bridge = WorkCommandFixture()
+        let store = try await bridge.connect(capabilities: ["daily-chat:models"], replies: [
+            try catalogReply(updated),
+            .init(result: [:]) // Missing the required models field.
+        ])
+        defer { store.detach() }
+        let key = try XCTUnwrap(store.macClient?.credentials.pairingCacheKey)
+        cache.save(dailyModels: [old], agentDefaults: settings, for: key)
+        instant.addTimeInterval(6)
+        let flow = NewWorkFlowModel(modelCache: cache)
+        flow.bootstrap(store: store)
+        XCTAssertTrue(flow.isLoadingModels)
+        XCTAssertEqual(flow.availableModels.map(\.id), [old.id])
+        flow.selectedAgentID = old.id
+        flow.effort = .xhigh
+        let chat = await cache.revalidate(for: key, store: store, refresh: false, includeAgentDefaults: false)
+        try await waitForCatalog(flow)
+        XCTAssertEqual(bridge.commands.count, 1)
+        XCTAssertEqual(bridge.commands.first?["input"]["refresh"], false)
+        XCTAssertEqual(chat?.dailyModels, updated)
+        XCTAssertEqual(chat?.agentDefaults, settings)
+        XCTAssertEqual(flow.selectedAgentID, replacement.id)
+        XCTAssertEqual(flow.effort, .xhigh)
+
+        instant.addTimeInterval(6)
+        flow.loadModels(store: store)
+        try await waitForCatalog(flow)
+        XCTAssertEqual(bridge.commands.count, 2)
+        XCTAssertFalse(cache.isFresh(for: key))
+        XCTAssertEqual(cache.cached(for: key)?.dailyModels, updated)
+        XCTAssertEqual(flow.availableModels.map(\.id), updated.map(\.id))
+    }
+
+    func testModelCatalogCacheMergesPartialSavesAndBoundsPersistedMacs() throws {
+        let disk = try isolatedDefaults()
+        var instant = now
+        let cache = ModelCatalogCache(defaults: disk, now: { instant })
+        let models = [catalogModel("codex", "gpt-6.3-astra")]
+        let settings = MobileAgentDefaultsSnapshot(defaultAgent: "codex", defaultWorktreeMode: false, agents: [])
+        cache.save(dailyModels: models, agentDefaults: settings, for: "")
+        XCTAssertNil(cache.cached(for: ""))
+        XCTAssertFalse(cache.isFresh(for: ""))
+        for index in 0...8 {
+            cache.save(dailyModels: models, agentDefaults: nil, for: "mac-\(index)")
+            instant.addTimeInterval(1)
+        }
+        cache.save(dailyModels: [], agentDefaults: settings, for: "mac-1")
+        let restored = ModelCatalogCache(defaults: disk)
+        XCTAssertNil(restored.cached(for: "mac-0"))
+        XCTAssertEqual(restored.cached(for: "mac-1")?.dailyModels, models)
+        XCTAssertEqual(restored.cached(for: "mac-1")?.agentDefaults, settings)
+        restored.clear(for: "mac-1")
+        XCTAssertNil(restored.cached(for: "mac-1"))
+        let cleared = ModelCatalogCache(defaults: disk)
+        XCTAssertNil(cleared.cached(for: "mac-1"))
+        XCTAssertEqual(cleared.cached(for: "mac-8")?.dailyModels, models)
+    }
+
+    private func catalogModel(_ provider: String, _ model: String, account: String = "system",
+                              status: String = "ready", kind: String = "cli") -> DailyChatModelOption {
+        DailyChatModelOption(
+            id: "\(provider):\(account):\(model)", driver: kind == "cli" ? provider : "api",
+            providerLabel: provider.capitalized, label: model.isEmpty ? "\(provider)（默认）" : model,
+            status: status, unavailableReason: nil,
+            binding: ["kind": .string(kind), "provider": .string(provider), "accountId": .string(account), "model": .string(model)],
+            isDefault: model.isEmpty,
+            capabilities: .init(supportsImages: false, supportsEffort: true, supportedEfforts: ["high", "xhigh"]),
+            model: model
+        )
+    }
+
+    private func catalogReply(_ models: [DailyChatModelOption],
+                              defaults: MobileAgentDefaultsSnapshot? = nil) throws -> WorkCommandFixture.Reply {
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        var result: [String: JSONValue] = [:]
+        if let defaults {
+            result = try decoder.decode([String: JSONValue].self, from: encoder.encode(defaults))
+        }
+        result["models"] = try decoder.decode(JSONValue.self, from: encoder.encode(models))
+        return .init(result: .object(result))
+    }
+
+    private func waitForCatalog(_ flow: NewWorkFlowModel) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while flow.isLoadingModels, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertFalse(flow.isLoadingModels)
+    }
+
     func testOnlyClaudeBrandsQualifyForTheTerracottaSendButton() {
         for provider in ["Claude", " claude-code\n", "ANTHROPIC"] {
             XCTAssertTrue(MinimalComposerModelCatalog.isClaudeBrand(provider), provider)
@@ -1272,6 +1717,23 @@ import XCTest
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let cloud = WorkEnvSelection(kind: .cloud, label: "Build Cloud", hostID: "cloud")
     private let ssh = WorkEnvSelection(kind: .ssh, label: "Atlas", hostID: "ssh")
+
+    private func inboxEvent(_ id: String, bucket: InboxBucket = .inbox, title: String = "Review",
+                            summaryText: String = "", searchText: String = "") -> JSONValue {
+        [
+            "threadKey": .string("session:\(id)"), "eventId": .string("event-\(id)"),
+            "bucket": .string(bucket.rawValue), "source": "session", "sessionId": .string(id),
+            "title": "Terminal", "summaryTitle": .string(title),
+            "summaryText": .string(summaryText), "searchText": .string(searchText),
+            "state": bucket == .working ? "running" : "completed", "priority": 3,
+            "timestamp": .number(now.timeIntervalSince1970 * 1_000), "unread": false, "bell": false,
+            "archived": .bool(bucket == .settled), "actions": ["open"]
+        ]
+    }
+
+    private func inboxSnapshot(_ events: [JSONValue]) throws -> MobileInboxSnapshot {
+        try MobileInboxSnapshot.parse(["items": .array(events), "badgeCount": 0, "updatedAt": .string(now.ISO8601Format())])
+    }
 
     private func makeStore() -> WorkspaceStore {
         let hosts = [

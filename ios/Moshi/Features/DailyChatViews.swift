@@ -484,7 +484,15 @@ struct DailyChatConversationView: View {
                 }
                 ToolbarItem(placement: .principal) {
                     // HANDOVER-SPEC §2.8 & §5: Strictly passive Chat header (no dropdown, not tappable).
-                    MinimalPassiveChatNavHeader(title: title, modelSubtitle: modelSubtitle, compactTitle: true)
+                    MinimalPassiveChatNavHeader(
+                        title: title,
+                        modelSubtitle: modelSubtitle,
+                        compactTitle: true,
+                        maxWidth: SessionTitleView.maxTitleWidth(
+                            containerWidth: HoldToTalkButton.screenSize.width,
+                            trailingButtonCount: id != nil ? 2 : 1
+                        )
+                    )
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if id != nil {
@@ -792,7 +800,7 @@ struct DailyChatConversationView: View {
                     font: .subheadline,
                     foreground: palette.ink,
                     secondary: palette.secondary,
-                    background: palette.dark ? palette.fill : palette.card,
+                    background: palette.fill,
                     edit: {
                         talkBar = false
                         VoiceSettings.shared.preferences.talkBar = false
@@ -814,7 +822,7 @@ struct DailyChatConversationView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("切换到键盘")
                 HoldToTalkButton(
-                    background: palette.dark ? palette.fill : palette.card,
+                    background: palette.fill,
                     foreground: palette.ink,
                     height: 40,
                     title: text.wrappedValue.isEmpty ? "按住 说话" : "按住 接着说",

@@ -77,10 +77,20 @@ private struct PreviewBotChat: View {
         .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .principal) {
+                let maxWidth = SessionTitleView.maxTitleWidth(containerWidth: HoldToTalkButton.screenSize.width, trailingButtonCount: 2)
                 VStack(spacing: 1) {
-                    Text(bot?.name ?? "助手").font(.headline).lineLimit(1)
-                    Text(conversationSubtitle).font(.caption2).foregroundStyle(palette.secondary).lineLimit(1)
+                    Text(bot?.name ?? "助手")
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(conversationSubtitle)
+                        .font(.caption2)
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
+                .frame(minWidth: 0, maxWidth: maxWidth)
+                .clipped()
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button { composerFocused = true } label: { Image(systemName: "square.and.pencil") }
