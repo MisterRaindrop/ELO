@@ -1136,4 +1136,82 @@ describe("ChatView", () => {
       feed.dispose();
     }
   });
+
+  it("keeps earlier failed steps visible on expand and aligns collapsed counts with step/thought totals", () => {
+    const events: ChatSnapshot["events"] = [
+      { id: "u1", kind: "user", text: "Audit terminal" },
+      // 0..4: 3 tools + 2 thoughts (leading collapsed span)
+      { id: "t0", kind: "tool", name: "read_file", text: '{"Path":"/repo/a.ts"}', callID: "t0", toolStatus: "completed" },
+      { id: "k1", kind: "thinking", text: "thinking 1" },
+      { id: "t2", kind: "tool", name: "read_file", text: '{"Path":"/repo/b.ts"}', callID: "t2", toolStatus: "completed" },
+      { id: "k3", kind: "thinking", text: "thinking 2" },
+      { id: "t4", kind: "tool", name: "read_file", text: '{"Path":"/repo/c.ts"}', callID: "t4", toolStatus: "completed" },
+      // 5: failed earlier tool — must surface immediately on expand
+      { id: "t5", kind: "tool", name: "read_file", text: '{"Path":"/repo/src/main/terminal/shell-integration.ts"}', callID: "t5", toolStatus: "failed" },
+      { id: "r5", kind: "result", text: "file does not exist", callID: "t5", failed: true },
+      // 6..7: 1 tool + 1 thought (middle collapsed span before tail 12)
+      { id: "t6", kind: "tool", name: "read_file", text: '{"Path":"/repo/d.ts"}', callID: "t6", toolStatus: "completed" },
+      { id: "k7", kind: "thinking", text: "thinking 3" },
+      // 8..19: 12 tail items (10 tools + 2 thoughts)
+      ...Array.from({ length: 12 }, (_, idx) => (
+        idx === 3 || idx === 11
+          ? { id: `kt${idx}`, kind: "thinking" as const, text: `tail thought ${idx}` }
+          : { id: `tt${idx}`, kind: "tool" as const, name: "read_file", text: JSON.stringify({ Path: `/repo/tail-${idx}.ts` }), callID: `tt${idx}`, toolStatus: "completed" as const }
+      )),
+      { id: "a1", kind: "assistant", text: "Audit done" },
+    ];
+    const { feed } = fakeFeed({ events });
+    render(<ChatView feed={feed} language="zh-CN" cwd="/repo" />);
+
+    // Collapsed summary counts only tool calls (3 + 1 + 1 + 10 = 15 steps) + 1 failed.
+    const summary = screen.getByRole("button", { name: /15 步.*1 步失败/u });
+    fireEvent.click(summary);
+
+    // Failed earlier step is immediately visible and inspectable without clicking any fold button.
+    const failedLine = screen.getByRole("button", { name: /读取\s*src\/main\/terminal\/shell-integration\.ts.*失败/u });
+    fireEvent.click(failedLine);
+    expect(screen.getByText("file does not exist", { selector: "pre" })).toBeTruthy();
+
+    // Collapsed buttons report accurate step + thought counts (3 + 1 + 1 + 10 = 15 steps, 2 + 1 + 2 = 5 thoughts).
+    const leadingFold = screen.getByRole("button", { name: "前 3 步、2 条思考已折叠" });
+    const middleFold = screen.getByRole("button", { name: "中间 1 步、1 条思考已折叠" });
+    expect(screen.queryByRole("button", { name: /读取\s*d\.ts/u })).toBeNull();
+
+    // Expanding the middle fold reveals d.ts while leaving the leading fold collapsed.
+    fireEvent.click(middleFold);
+    expect(screen.getByRole("button", { name: /读取\s*d\.ts/u })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "前 3 步、2 条思考已折叠" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /读取\s*a\.ts/u })).toBeNull();
+
+    // Expanding the leading fold reveals the remaining earlier steps.
+    fireEvent.click(leadingFold);
+    expect(screen.getByRole("button", { name: /读取\s*a\.ts/u })).toBeTruthy();
+  });
+
+  it("shows overflow failure badges on leading fold and thought-only fold labels accurately", () => {
+    const overflowEvents: ChatSnapshot["events"] = [
+      { id: "u1", kind: "user", text: "Batch" },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        id: `f${idx}`, kind: "tool" as const, name: "read_file", text: JSON.stringify({ Path: `/repo/f${idx}.ts` }), callID: `f${idx}`, toolStatus: "failed" as const,
+      })),
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        id: `ok${idx}`, kind: "tool" as const, name: "read_file", text: JSON.stringify({ Path: `/repo/ok${idx}.ts` }), callID: `ok${idx}`, toolStatus: "completed" as const,
+      })),
+      { id: "a1", kind: "assistant", text: "Done" },
+    ];
+    const first = render(<ChatView feed={fakeFeed({ events: overflowEvents }).feed} language="zh-CN" cwd="/repo" />);
+    fireEvent.click(screen.getByRole("button", { name: /22 步.*10 步失败/u }));
+    expect(screen.getByRole("button", { name: /前 2 步已折叠.*含 2 步失败/u })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /读取\s*f9\.ts.*失败/u })).toBeTruthy();
+    first.unmount();
+
+    const thoughtEvents: ChatSnapshot["events"] = [
+      { id: "u2", kind: "user", text: "Think" },
+      ...Array.from({ length: 15 }, (_, idx) => ({ id: `th${idx}`, kind: "thinking" as const, text: `step ${idx}` })),
+      { id: "a2", kind: "assistant", text: "Thought done" },
+    ];
+    render(<ChatView feed={fakeFeed({ events: thoughtEvents }).feed} language="en" />);
+    fireEvent.click(screen.getByRole("button", { name: /Thought/u }));
+    expect(screen.getByRole("button", { name: "3 earlier thoughts collapsed" })).toBeTruthy();
+  });
 });

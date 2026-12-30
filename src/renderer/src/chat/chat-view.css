@@ -2977,6 +2977,10 @@
 }
 
 .chat-tool-run__earlier {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   align-self: flex-start;
   padding: 2px 6px;
   border: 0;
