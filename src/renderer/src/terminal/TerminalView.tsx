@@ -28,7 +28,14 @@ import { ReleasedTerminalSelection } from "./released-terminal-selection";
 import { TerminalFrameWriter } from "./TerminalFrameWriter";
 import { hasTerminalGap, TerminalRecovery, type TerminalDeliveryStatus } from "./terminal-recovery";
 import { TerminalResizeController } from "./TerminalResizeController";
-import { attachSynchronizedOutput, terminalViewport, type SynchronizedOutputGate } from "./synchronized-output";
+import {
+  attachSynchronizedOutput,
+  paintTerminalNow,
+  resumeTerminalRenderer,
+  syncTerminalViewport,
+  terminalViewport,
+  type SynchronizedOutputGate,
+} from "./synchronized-output";
 import { attachXtermFontMetrics, notifyXtermFontMetricsChanged } from "./xterm-font-metrics";
 import {
   resolveTerminalFontFamily,
@@ -2292,7 +2299,10 @@ export function TerminalView({
     const handleVisibilityChange = (): void => {
       if (document.visibilityState === "visible") {
         scheduleViewportRefit();
-        if (activeRef.current) repaint(terminal);
+        if (activeRef.current) {
+          syncTerminalViewport(terminal);
+          if (!paintTerminalNow(terminal)) repaint(terminal);
+        }
       } else {
         writer.flush();
       }
@@ -2502,14 +2512,19 @@ export function TerminalView({
   // terminal-gpu). A skin needs the DOM renderer: it clears dark cell backgrounds span by span so
   // the art shows through, which a canvas cannot do; GPU off in settings drops it too.
   const gpuMode = skinAppearance || terminalGpu === "off" ? "drop" : active ? "show" : "keep";
+  const gpuShownInLayoutRef = useRef(false);
+  const gpuHiddenByCleanupRef = useRef(false);
   useLayoutEffect(() => {
-    if (gpuMode === "show" && terminalRef.current) markGpuRendererShown(terminalRef.current);
-  }, [gpuMode, closeOnUnmount]);
-  useEffect(() => {
     const terminal = terminalRef.current;
-    if (!terminal) return;
-    if (gpuMode === "drop") { dropGpuRenderer(terminal); return; }
-    if (gpuMode === "keep") return;
+    if (gpuMode !== "show" || !terminal) {
+      gpuShownInLayoutRef.current = false;
+      return;
+    }
+    // Unpause xterm's RenderService and claim/attach WebGL before activation fit and
+    // before Frame 0 composites, so evicted WebGL tabs never flash a blank canvas.
+    resumeTerminalRenderer(terminal);
+    markGpuRendererShown(terminal);
+    gpuHiddenByCleanupRef.current = false;
     let stopWatching: (() => void) | undefined;
     showGpuRenderer(terminal, () => {
       stopWatching?.();
@@ -2519,8 +2534,36 @@ export function TerminalView({
     }, terminalGpu === "on");
     // A retained renderer can resume without an attach callback.
     stopWatching ??= watchCanvasScale(terminal);
+    gpuShownInLayoutRef.current = true;
     return () => {
       stopWatching?.();
+    };
+  }, [gpuMode, terminalGpu, closeOnUnmount]);
+  useEffect(() => {
+    const terminal = terminalRef.current;
+    if (!terminal) return;
+    if (gpuMode === "drop") { dropGpuRenderer(terminal); return; }
+    if (gpuMode === "keep") return;
+    let stopWatching: (() => void) | undefined;
+    if (gpuShownInLayoutRef.current) {
+      gpuShownInLayoutRef.current = false;
+      if (gpuHiddenByCleanupRef.current) {
+        gpuHiddenByCleanupRef.current = false;
+        markGpuRendererShown(terminal);
+      }
+    } else {
+      showGpuRenderer(terminal, () => {
+        stopWatching?.();
+        if (!activeRef.current) return;
+        resizeRef.current?.rendererChanged();
+        stopWatching = watchCanvasScale(terminal);
+      }, terminalGpu === "on");
+      // A retained renderer can resume without an attach callback.
+      stopWatching ??= watchCanvasScale(terminal);
+    }
+    return () => {
+      stopWatching?.();
+      gpuHiddenByCleanupRef.current = true;
       hideGpuRenderer(terminal, gpuCanvasDevicePixels(terminal));
     };
   }, [gpuMode, terminalGpu, closeOnUnmount]);
@@ -2586,7 +2629,6 @@ export function TerminalView({
     liveRedrawGuardRef.current?.onReset();
     if (activeRef.current) liveRedrawGuardRef.current?.arm();
     const generation = ++resetGenerationRef.current;
-    setLayeredSnapshot(null);
     let finishSnapshot: (() => void) | undefined;
     let releaseReplay: (() => void) | undefined;
     let intent: ScrollIntent | undefined;
@@ -2622,19 +2664,25 @@ export function TerminalView({
         try {
           if (parsed && !hasTerminalGap(chunk) && terminalRef.current === terminal && connectionIdRef.current === chunk.connectionId) {
             if (chunk.snapshotCommandMarks) restoreMarksRef.current?.(chunk.snapshotCommandMarks);
-            if (resetGenerationRef.current === generation && chunk.restoreLayer === "viewport" && chunk.snapshotId && chunk.hasOlderHistory !== false) {
-              const normal = terminal.buffer.normal;
-              // The marker follows reflow and is disposed when the first replayed row is trimmed.
-              const cut = terminal.buffer.active.type === "normal" && normal.length >= (chunk.snapshotTailLines ?? 1)
-                ? terminal.registerMarker(-normal.baseY - normal.cursorY) : undefined;
-              historyCutRef.current = cut;
-              setLayeredSnapshot({ connectionId: chunk.connectionId, snapshotId: chunk.snapshotId, cut });
+            if (resetGenerationRef.current === generation) {
+              if (chunk.restoreLayer === "viewport" && chunk.snapshotId && chunk.hasOlderHistory !== false) {
+                const normal = terminal.buffer.normal;
+                // The marker follows reflow and is disposed when the first replayed row is trimmed.
+                const cut = terminal.buffer.active.type === "normal" && normal.length >= (chunk.snapshotTailLines ?? 1)
+                  ? terminal.registerMarker(-normal.baseY - normal.cursorY) : undefined;
+                historyCutRef.current = cut;
+                setLayeredSnapshot({ connectionId: chunk.connectionId, snapshotId: chunk.snapshotId, cut });
+              } else {
+                setLayeredSnapshot(null);
+              }
             }
             if (import.meta.env.DEV) {
               console.debug("[terminal] redrawn from the main process's mirror", {
                 connectionId: chunk.connectionId, mouseTracking: terminal.modes.mouseTrackingMode, mouseEncoding: mouseEncodingOf(terminal),
               });
             }
+          } else if (resetGenerationRef.current === generation && connectionIdRef.current === chunk.connectionId) {
+            setLayeredSnapshot(null);
           }
           finishSnapshot?.();
           if (snapshotTerminalRef.current === terminal) snapshotTerminalRef.current = null;
@@ -2794,6 +2842,9 @@ export function TerminalView({
       // Replay can span xterm write slices. Its source grid is needed until the snapshot finishes.
       if (snapshotTerminalRef.current === terminal) return;
       restoreActivationRef.current = null;
+      // Unpause xterm's RenderService before fit so resizes and paints are not deferred
+      // until IntersectionObserver fires asynchronously after the first frame.
+      resumeTerminalRenderer(terminal);
       // xterm measures missing cell metrics on a same-size resize if it was opened while hidden.
       terminal.resize(terminal.cols, terminal.rows);
       // Fit the local grid now, and let the resize controller report the settled grid to the PTY.
@@ -2810,9 +2861,9 @@ export function TerminalView({
         else if (!marker && intent?.mode === "reading") restoreScrollIntent(terminal, intent);
         else terminal.scrollToBottom();
       });
-      // A hidden viewport can lose its DOM scrollTop even if the buffer never moved.
-      terminalViewport(terminal)?.syncScrollArea(true);
-      repaint(terminal);
+      // Repair any DOM scrollTop dropped while hidden and paint synchronously before Frame 0.
+      syncTerminalViewport(terminal);
+      if (!paintTerminalNow(terminal)) repaint(terminal);
       setShowLatest(terminal.buffer.active.viewportY < terminal.buffer.active.baseY);
       focusShownView();
     };

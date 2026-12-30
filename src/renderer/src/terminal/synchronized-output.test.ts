@@ -1,6 +1,12 @@
 import type { Terminal } from "@xterm/xterm";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { attachSynchronizedOutput, synchronizedOutputTimeoutMs } from "./synchronized-output";
+import {
+  attachSynchronizedOutput,
+  paintTerminalNow,
+  resumeTerminalRenderer,
+  synchronizedOutputTimeoutMs,
+  syncTerminalViewport,
+} from "./synchronized-output";
 
 function fixture() {
   vi.useFakeTimers();
@@ -140,5 +146,45 @@ describe("synchronized output viewport", () => {
     expect(t.syncScrollArea).not.toHaveBeenCalled();
     expect(t.innerRefresh).not.toHaveBeenCalled();
     expect(t.terminal.refresh).not.toHaveBeenCalled();
+  });
+
+  it("unpauses a hidden RenderService, flushes deferred resize, and paints synchronously unless held", () => {
+    const t = fixture();
+    const flush = vi.fn();
+    const service = t.terminal._core._renderService as unknown as {
+      _isPaused?: boolean;
+      _needsFullRefresh?: boolean;
+      _pausedResizeTask?: { flush(): void };
+      _renderRows: (start: number, end: number) => void;
+    };
+    const rawRenderRows = service._renderRows;
+    service._isPaused = true;
+    service._needsFullRefresh = true;
+    service._pausedResizeTask = { flush };
+
+    // While held, synchronous paint unpauses cleanly without bypassing the hold.
+    const release = t.gate.holdReplay();
+    expect(paintTerminalNow(t.terminal as unknown as Terminal)).toBe(true);
+    expect(service._isPaused).toBe(false);
+    expect(service._needsFullRefresh).toBe(false);
+    expect(flush).toHaveBeenCalledOnce();
+    expect(t.terminal.refresh).not.toHaveBeenCalled();
+
+    // Once released, flushIfReleased syncs viewport and paints synchronously.
+    t.element.scrollTop = 0;
+    release();
+    expect(t.element.scrollTop).toBe(160);
+    expect(t.terminal.refresh).toHaveBeenCalledWith(0, 23);
+    expect(rawRenderRows).toBeDefined();
+
+    // Explicit syncTerminalViewport repairs lost DOM scrollTop outside a hold too.
+    t.element.scrollTop = 0;
+    syncTerminalViewport(t.terminal as unknown as Terminal);
+    expect(t.element.scrollTop).toBe(160);
+
+    // Calling resumeTerminalRenderer when already unpaused is a no-op.
+    resumeTerminalRenderer(t.terminal as unknown as Terminal);
+    expect(flush).toHaveBeenCalledOnce();
+    t.gate.dispose();
   });
 });

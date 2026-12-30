@@ -12,6 +12,9 @@ interface RenderService {
   _renderRows(start: number, end: number): void;
   _renderer: { value?: ScreenRenderer };
   setRenderer(renderer: ScreenRenderer): void;
+  _isPaused?: boolean;
+  _needsFullRefresh?: boolean;
+  _pausedResizeTask?: { flush(): void };
 }
 
 // xterm 5.5 scrolls a native DOM viewport independently of renderRows.
@@ -27,6 +30,62 @@ interface ScrollViewport {
 export function terminalViewport(terminal: Terminal): ScrollViewport | undefined {
   const viewport = (terminal as Terminal & { _core?: { viewport?: ScrollViewport } })._core?.viewport;
   return typeof viewport?.syncScrollArea === "function" ? viewport : undefined;
+}
+
+function terminalRenderService(terminal: Terminal): RenderService | undefined {
+  return (terminal as Terminal & { _core?: { _renderService?: RenderService } })._core?._renderService;
+}
+
+/**
+ * Synchronize xterm's DOM viewport scroll area and repair a DOM `scrollTop` lost
+ * while hidden (`display: none`) even when xterm's cached `_lastScrollTop` matches.
+ */
+export function syncTerminalViewport(terminal: Terminal): void {
+  const viewport = terminalViewport(terminal);
+  if (!viewport) return;
+  viewport.syncScrollArea(true);
+  // A hidden viewport can lose its DOM scrollTop while xterm's cached
+  // _lastScrollTop still matches. Let xterm suppress its own scroll event.
+  const { _viewportElement: element, _currentRowHeight: rowHeight } = viewport;
+  if (element && rowHeight && Math.abs(element.scrollTop - terminal.buffer.active.viewportY * rowHeight) >= 1) {
+    viewport._innerRefresh?.();
+  }
+}
+
+/**
+ * xterm 5.5 pauses `RenderService` via an asynchronous `IntersectionObserver`
+ * while a cached pane is `display: none`. When the tab activates, `_isPaused` is
+ * still true during `useLayoutEffect`, deferring `handleResize` and `refreshRows`
+ * until after the first paint. Resume it synchronously before fit and paint.
+ */
+export function resumeTerminalRenderer(terminal: Terminal): void {
+  const service = terminalRenderService(terminal);
+  if (!service?._isPaused) return;
+  service._isPaused = false;
+  try {
+    service._pausedResizeTask?.flush();
+  } catch {
+    // Ignore if the renderer is already being torn down.
+  }
+  service._needsFullRefresh = false;
+}
+
+/**
+ * Synchronously render all visible rows before the browser composites the next
+ * frame, preventing 1-2 frame blank flashes on cached DOM or WebGL tab switches
+ * and when unmasking a mirror replay. Respects any active hold installed by
+ * `attachSynchronizedOutput` because `_renderRows` is wrapped there.
+ */
+export function paintTerminalNow(terminal: Terminal): boolean {
+  const service = terminalRenderService(terminal);
+  if (typeof service?._renderRows !== "function" || !service._renderer?.value) return false;
+  resumeTerminalRenderer(terminal);
+  try {
+    service._renderRows(0, Math.max(0, terminal.rows - 1));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function holdViewport(viewport: ScrollViewport): () => void {
@@ -89,16 +148,9 @@ export function attachSynchronizedOutput(
     restoreRenderer = undefined;
     restoreViewport?.();
     restoreViewport = undefined;
-    if (viewport) {
-      viewport.syncScrollArea(true);
-      // A hidden viewport can lose its DOM scrollTop while xterm's cached
-      // _lastScrollTop still matches. Let xterm suppress its own scroll event.
-      const { _viewportElement: element, _currentRowHeight: rowHeight } = viewport;
-      if (element && rowHeight && Math.abs(element.scrollTop - terminal.buffer.active.viewportY * rowHeight) >= 1) {
-        viewport._innerRefresh?.();
-      }
-    }
+    syncTerminalViewport(terminal);
     terminal.refresh(0, terminal.rows - 1);
+    paintTerminalNow(terminal);
     if (notify) onRelease?.();
   }
 

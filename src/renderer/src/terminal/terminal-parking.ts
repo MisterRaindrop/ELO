@@ -4,12 +4,12 @@
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  */
 
-/** Keep recent terminal grids warm across multi-session switching and Chat/editor
- * visits. Hidden views drop WebGL past the GPU cap and pause output immediately,
- * so retaining them spends no parser, IPC, or extra WebGL budget. */
-export const parkDelayMs = 10 * 60_000;
-/** At most this many hidden views stay up; past it, the one hidden longest ago goes at once. */
-export const hiddenViewLimit = 8;
+/** Keep terminal grids warm for 24 hours with no hidden-view count cap in
+ * standard mode. Hidden views drop WebGL past the GPU cap and pause output
+ * immediately, so retaining them spends no parser, IPC, or extra WebGL budget. */
+export const parkDelayMs = 24 * 60 * 60_000;
+/** Retain all hidden views within the retention window; tighter modes pass an explicit limit. */
+export const hiddenViewLimit = Number.POSITIVE_INFINITY;
 
 export interface ParkCandidate {
   sessionId: string;
@@ -33,7 +33,7 @@ export function sessionsToPark(
   if (hidden.length <= limit && hidden.every((candidate) => now - candidate.hiddenSince! < delayMs)) return [];
   hidden.sort((left, right) => left.hiddenSince! - right.hiddenSince!);
   // Both expiry and overflow select a prefix of the same oldest-first order.
-  let count = Math.max(0, Math.trunc(hidden.length - limit));
+  let count = Number.isFinite(limit) ? Math.max(0, Math.trunc(hidden.length - limit)) : 0;
   while (count < hidden.length && now - hidden[count].hiddenSince! >= delayMs) count++;
   return hidden.slice(0, count).map((candidate) => candidate.sessionId);
 }
