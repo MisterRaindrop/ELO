@@ -34,6 +34,27 @@ struct PinnedHTTPTransport: Sendable {
         }
     }
 
+    /// Relay control requests use the WebSocket trust policy and a single, short-lived
+    /// connection. Do not pool, replay enrollment, or follow redirects with credentials.
+    func uplinkData(for request: URLRequest) async throws -> (Data, Int) {
+        try Task.checkCancellation()
+        let pin = try RelayWebSocketClient.parseFingerprint(fingerprint)
+        let prepared = try prepare(request, replaySafe: false)
+        let operation = PinnedHTTPRequest(
+            host: prepared.host, port: prepared.port, fingerprint: fingerprint, url: prepared.url,
+            makeRelayConnection: { [makeConnection] in
+                let tls = RelayWebSocketClient.tlsOptions(fingerprint: pin, queue: .global())
+                return makeConnection(prepared.host, prepared.port, NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
+            }
+        )
+        let (bytes, response) = try await withTaskCancellationHandler {
+            try await operation.run(prepared.message, timeout: request.timeoutInterval,
+                                    decoder: HTTPResponseDecoder(maximumBody: 4 * 1024 * 1024, allowGzip: false))
+        } onCancel: { operation.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw MacError.invalidResponse }
+        return (bytes, http.statusCode)
+    }
+
     private func retryingReset<T>(
         _ request: URLRequest, replaySafe: Bool = false, isIdempotentRead: Bool = false,
         retryOnConnectionReset: Bool = false, acceptGzip: Bool = false,
@@ -156,20 +177,24 @@ struct PinnedHTTPTransport: Sendable {
 
     private func prepare(_ request: URLRequest, replaySafe: Bool, fileSize: Int? = nil, acceptGzip: Bool = false) throws -> PreparedRequest {
         guard let url = request.url, url.scheme == "https", origin.scheme == "https",
-              let host = url.host, host == origin.host, (url.port ?? 443) == (origin.port ?? 443),
+              let host = url.host, !host.isEmpty, host == origin.host, (url.port ?? 443) == (origin.port ?? 443),
               url.user == nil, url.password == nil, url.fragment == nil,
               Self.validFingerprint(fingerprint),
               let port = NWEndpoint.Port(rawValue: UInt16(exactly: url.port ?? 443) ?? 0), port.rawValue != 0,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw MacError.invalidInvitation }
         let method = request.httpMethod ?? "GET"
-        guard ["GET", "POST", "DELETE"].contains(method), request.httpBodyStream == nil else { throw MacError.invalidResponse }
+        guard ["GET", "POST", "PUT", "DELETE"].contains(method), request.httpBodyStream == nil else { throw MacError.invalidResponse }
         let body = request.httpBody ?? Data()
         guard body.count <= Self.maximumBody else { throw URLError(.dataLengthExceedsMaximum) }
         let target = (components.percentEncodedPath.isEmpty ? "/" : components.percentEncodedPath) + (components.percentEncodedQuery.map { "?" + $0 } ?? "")
-        guard !target.contains("\r"), !target.contains("\n"), !host.contains("\r"), !host.contains("\n") else { throw MacError.invalidResponse }
-        var head = "\(method) \(target) HTTP/1.1\r\nHost: \(host):\(port.rawValue)\r\nConnection: \(replaySafe ? "keep-alive" : "close")\r\nAccept-Encoding: \(acceptGzip ? "gzip" : "identity")\r\nContent-Length: \(fileSize ?? body.count)\r\n"
+        guard target.utf8.allSatisfy({ (33...126).contains($0) }),
+              host.utf8.allSatisfy({ $0 > 32 && $0 != 127 }) else { throw MacError.invalidResponse }
+        let authority = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        var head = "\(method) \(target) HTTP/1.1\r\nHost: \(authority):\(port.rawValue)\r\nConnection: \(replaySafe ? "keep-alive" : "close")\r\nAccept-Encoding: \(acceptGzip ? "gzip" : "identity")\r\nContent-Length: \(fileSize ?? body.count)\r\n"
         for (name, value) in (request.allHTTPHeaderFields ?? [:]).sorted(by: { $0.key < $1.key }) {
-            guard HTTPResponseDecoder.validHeaderName(name), !value.contains("\r"), !value.contains("\n"), !value.contains("\0") else { throw MacError.invalidResponse }
+            guard HTTPResponseDecoder.validHeaderName(name), HTTPResponseDecoder.validHeaderValue(value) else {
+                throw MacError.invalidResponse
+            }
             guard !["host", "connection", "content-length", "transfer-encoding", "accept-encoding"].contains(name.lowercased()) else { continue }
             head += "\(name): \(value)\r\n"
         }
@@ -500,12 +525,13 @@ final class PinnedHTTPRequest: @unchecked Sendable {
     func routeRetired() {
         queue.async { self.fail(NWError.posix(.ECONNRESET)) }
     }
-    func run(_ message: Data, timeout: TimeInterval, upload: URL? = nil, size: Int = 0, download: URL? = nil) async throws -> (Data, URLResponse) {
+    func run(_ message: Data, timeout: TimeInterval, upload: URL? = nil, size: Int = 0, download: URL? = nil,
+             decoder: HTTPResponseDecoder? = nil) async throws -> (Data, URLResponse) {
         try await withRelayRecovery {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async {
                     self.continuation = continuation
-                    self.decoder = HTTPResponseDecoder(allowGzip: upload == nil && download == nil)
+                    self.decoder = decoder ?? HTTPResponseDecoder(allowGzip: upload == nil && download == nil)
                     do {
                         if let upload {
                             self.uploadFile = try FileHandle(forReadingFrom: upload)
@@ -641,8 +667,8 @@ final class PinnedHTTPRequest: @unchecked Sendable {
         return makeConnection(host, port, NWParameters(tls: tls, tcp: tcp))
     }
     private func startFresh() {
-        // A mux stream already runs over an authenticated Relay session. Only
-        // a direct socket needs its own TCP/TLS stack and verification callback.
+        // Relay factories supply a secured mux stream or a relay-pinned TLS socket.
+        // Direct Mac sockets use the stricter host and leaf validation above.
         let connection = makeRelayConnection?() ?? makeDirectConnection()
         self.connection = connection
         connection.stateUpdateHandler = { [weak self, weak connection] state in
@@ -752,7 +778,8 @@ final class PinnedHTTPRequest: @unchecked Sendable {
                 self.reusedFailed(current.terminalError ?? error ?? NWError.posix(.ECONNRESET)); return
             }
             do {
-                do { try self.decoder.append(data ?? Data(), eof: eof) }
+                // A reset must never delimit a close-framed body successfully.
+                do { try self.decoder.append(data ?? Data(), eof: eof && error == nil) }
                 catch let parseError {
                     if eof || error != nil { throw current.terminalError ?? error ?? NWError.posix(.ECONNRESET) }
                     throw parseError
@@ -904,6 +931,9 @@ struct HTTPResponseDecoder {
     static func validHeaderName(_ name: String) -> Bool {
         !name.isEmpty && name.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || headerPunctuation.contains($0) }
     }
+    static func validHeaderValue(_ value: String) -> Bool {
+        value.utf8.allSatisfy { $0 == 9 || ($0 >= 32 && $0 != 127) }
+    }
     mutating func append(_ data: Data, eof: Bool = false) throws {
         // Adopt complete network blocks. Only a split header, chunk length
         // or trailer needs its previous tail copied together with new bytes.
@@ -962,20 +992,24 @@ struct HTTPResponseDecoder {
         guard let end = buffer.range(of: Self.crlf) else {
             guard buffer.count <= maximum, !eof else { throw MacError.invalidResponse }; return nil
         }
-        guard end.lowerBound - buffer.startIndex <= maximum, let value = String(data: buffer[..<end.lowerBound], encoding: .utf8) else { throw MacError.invalidResponse }
+        guard end.lowerBound - buffer.startIndex <= maximum,
+              let value = String(data: buffer[..<end.lowerBound], encoding: .utf8),
+              Self.validHeaderValue(value) else { throw MacError.invalidResponse }
         buffer = buffer[end.upperBound...]; return value
     }
     private mutating func parseHeaders(_ text: String) throws {
         let lines = text.components(separatedBy: "\r\n")
         let status = (lines.first ?? "").split(separator: " ", maxSplits: 2)
-        guard status.count >= 2, ["HTTP/1.0", "HTTP/1.1"].contains(status[0]), let code = Int(status[1]), (200...599).contains(code) else { throw MacError.invalidResponse }
+        guard lines.allSatisfy(Self.validHeaderValue),
+              status.count >= 2, ["HTTP/1.0", "HTTP/1.1"].contains(status[0]),
+              status[1].utf8.count == 3, let code = Int(status[1]), (200...599).contains(code) else { throw MacError.invalidResponse }
         statusCode = code
         http11 = status[0] == "HTTP/1.1"
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { throw MacError.invalidResponse }
             let name = String(line[..<colon]).lowercased()
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            guard Self.validHeaderName(name), headers[name] == nil, !value.contains("\0") else { throw MacError.invalidResponse }
+            guard Self.validHeaderName(name), headers[name] == nil else { throw MacError.invalidResponse }
             headers[name] = value
         }
         if let encoding = headers["content-encoding"]?.lowercased(),

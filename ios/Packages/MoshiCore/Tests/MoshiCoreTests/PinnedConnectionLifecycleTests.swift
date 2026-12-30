@@ -325,7 +325,7 @@ final class TestPinnedConnection: PinnedConnection, @unchecked Sendable {
     enum Scenario {
         case waitThenReady, networkThenReady, blocked(NWPath.UnsatisfiedReason)
         case doubleReady, disconnectAfterSend, stallAfterReady, failed, keepAlive, resetAfterRequest
-        case scripted([Data]), streamResetAfterHeaders(Data)
+        case scripted([Data]), closeDelimited(Data), streamResetAfterHeaders(Data)
     }
     var closeWhenIdle = false
     var truncateNext = false
@@ -353,7 +353,7 @@ final class TestPinnedConnection: PinnedConnection, @unchecked Sendable {
             stateUpdateHandler?(.waiting(.posix(.ENETDOWN)))
         case .failed:
             stateUpdateHandler?(.failed(.posix(.ECONNREFUSED)))
-        case .keepAlive, .scripted, .streamResetAfterHeaders, .resetAfterRequest:
+        case .keepAlive, .scripted, .closeDelimited, .streamResetAfterHeaders, .resetAfterRequest:
             stateUpdateHandler?(.ready)
         default:
             reason = if case .networkThenReady = scenario { .notAvailable } else { .localNetworkDenied }
@@ -375,6 +375,10 @@ final class TestPinnedConnection: PinnedConnection, @unchecked Sendable {
         let index = lock.withLock { let index = reads; reads += 1; return index }
         if case .scripted(let fragments) = scenario {
             if index < fragments.count { queue?.async { completion(fragments[index], false, nil) } }
+            return
+        }
+        if case .closeDelimited(let bytes) = scenario {
+            queue?.async { completion(bytes, true, nil) }
             return
         }
         if case .streamResetAfterHeaders(let headers) = scenario {
