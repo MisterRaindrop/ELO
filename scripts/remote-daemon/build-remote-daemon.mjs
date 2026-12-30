@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Builds what Moshi uploads to a remote Linux host to run its daemon there:
+// Builds what Moshi uploads to a remote host to run its daemon there:
 //
 //   out/remote-daemon/
 //     moshi-daemon-<version>-linux-<arch>.tar.gz  daemon-entry.js, moshi-pane.js and node-pty with
 //                                                 a pty.node built for that architecture
 //     node-v<node>-linux-<arch>.tar.gz            the pinned official Node (bin/node and LICENSE)
 //     moshi-daemon-rust-<version>-linux-<arch>.tar.gz  static musl moshi-daemon
+//     moshi-daemon-rust-<version>-darwin-<arch>.tar.gz  ad-hoc signed macOS moshi-daemon
 //     manifest.json                               per-engine install identities and checksums
 //     SHA256SUMS
 //
@@ -22,6 +23,7 @@
 //
 // Usage: node scripts/remote-daemon/build-remote-daemon.mjs [--arch x64,arm64] [--release]
 //          [--engine node|rust|all] [--version <v>] [--out <dir>] [--force]
+//          [--darwin [arm64,x64]] [--darwin-only [--merge]]
 //   --release   version = package.json version (what a packaged Moshi runs locally)
 //   default     version = <package.json version>-dev.<build time in ms>, as a development build's
 //               local daemon is versioned (electron-daemon.ts daemonVersionFor)
@@ -31,11 +33,16 @@ import {
   closeSync, copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync,
   openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { checkRemoteDaemonRelease, computeDaemonSourceHash, createBuildManifest, daemonBuildInputs } from "./daemon-build-inputs.mjs";
+import { gzipSync } from "node:zlib";
+import {
+  checkDaemonBundles, computeDaemonSourceHash, createBuildManifest, daemonBuildInputs,
+  normalizeRemoteDaemonManifest, REMOTE_TARGETS,
+} from "./daemon-build-inputs.mjs";
 export { computeDaemonSourceHash, createBuildManifest, checkRemoteDaemonRelease } from "./daemon-build-inputs.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -49,9 +56,13 @@ export const TOOLCHAIN_BASES = {
 };
 
 const VERSION_TEXT = /^[0-9A-Za-z.+_-]+$/u;
+const hostArch = process.arch === "x64" ? "x64" : "arm64";
 
 export function parseArgs(argv) {
-  const options = { arches: ["x64", "arm64"], release: false, force: false, engine: undefined, version: undefined, out: join(root, "out", "remote-daemon") };
+  const options = {
+    arches: ["x64", "arm64"], darwinArches: [], darwinOnly: false, merge: false,
+    release: false, force: false, engine: undefined, version: undefined, out: join(root, "out", "remote-daemon"),
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -61,6 +72,11 @@ export function parseArgs(argv) {
       return next;
     };
     if (arg === "--arch") options.arches = value().split(",").filter(Boolean);
+    else if (arg === "--darwin") {
+      const next = argv[i + 1];
+      options.darwinArches = next === undefined || next.startsWith("-") ? [hostArch] : value().split(",");
+    } else if (arg === "--darwin-only") options.darwinOnly = true;
+    else if (arg === "--merge") options.merge = true;
     else if (arg === "--engine") options.engine = value();
     else if (arg === "--release") options.release = true;
     else if (arg === "--force") options.force = true;
@@ -68,13 +84,21 @@ export function parseArgs(argv) {
     else if (arg === "--out") options.out = resolve(value());
     else throw new Error(`Unknown argument ${arg}`);
   }
+  if (options.engine !== undefined && !["node", "rust", "all"].includes(options.engine)) {
+    throw new Error("--engine expects node, rust, or all");
+  }
+  if (options.darwinOnly) {
+    if (options.engine === "node") throw new Error("--darwin-only cannot be used with --engine node");
+    options.engine = "rust";
+    if (!options.darwinArches.length) options.darwinArches = [hostArch];
+  }
   options.engine ??= options.release ? "all" : "node";
-  if (!["node", "rust", "all"].includes(options.engine)) throw new Error("--engine expects node, rust, or all");
-  for (const arch of options.arches) {
+  for (const arch of [...options.arches, ...options.darwinArches]) {
     if (!Object.hasOwn(TOOLCHAIN_BASES, arch)) throw new Error(`Unsupported arch ${arch} (x64, arm64)`);
   }
   if (options.arches.length === 0) throw new Error("--arch needs at least one architecture");
   options.arches = [...new Set(options.arches)];
+  options.darwinArches = [...new Set(options.darwinArches)];
   return options;
 }
 
@@ -248,9 +272,13 @@ async function toolchainImage(arch) {
 }
 
 export function canReuseReleaseBundles(checkout, options) {
-  if (options.force || !options.release || options.engine !== "all" || options.arches.length !== 2) return false;
+  if (options.force || !options.release) return false;
+  if (!options.darwinOnly && (options.engine !== "all" || options.arches.length !== 2)) return false;
+  const arches = options.darwinArches?.length ? options.darwinArches : options.darwinOnly ? [hostArch] : [];
   try {
-    const manifest = checkRemoteDaemonRelease(checkout, options.out);
+    const required = options.darwinOnly ? [] : [...REMOTE_TARGETS];
+    for (const arch of arches) required.push(`darwin-${arch}`);
+    const manifest = checkDaemonBundles(checkout, options.out, required);
     // Legacy releases only contain Node. An explicit version must still pass buildVersion.
     return manifest.schema === 2 && buildVersion(options, manifest.version) === manifest.version;
   } catch {
@@ -264,7 +292,8 @@ async function main() {
     log(`up-to-date, reusing verified release bundles in ${options.out}`);
     return;
   }
-  assertDockerAvailable();
+  if (options.darwinArches.length && process.platform !== "darwin") throw new Error("Darwin builds require macOS");
+  if (!options.darwinOnly) assertDockerAvailable();
   const sums = await buildAndPublish(options, join(root, "out", "remote-daemon-cache"));
   log(`done: ${options.out}`);
   for (const line of sums) log(line);
@@ -329,10 +358,14 @@ export async function buildAndPublish(options, cacheDir, build = buildBundles, r
   try {
     const artifacts = join(workDir, "artifacts");
     mkdirSync(artifacts);
-    const sums = await build({ ...options, out: artifacts }, cacheDir, workDir);
+    const previous = options.darwinOnly && options.merge
+      ? await stageLinuxBundles(resolvedOut, artifacts, options.release) : undefined;
+    const sums = await build({ ...options, out: artifacts, previous }, cacheDir, workDir);
     const publishDir = mkdtempSync(join(parent, ".remote-daemon-publish-"));
     try {
       for (const file of readdirSync(artifacts)) copyFileSync(join(artifacts, file), join(publishDir, file));
+      // The native build can outlive a source edit, including a Node-only change.
+      if (previous && options.release) assertCurrentLinuxSources(previous.targets);
       publishBundles(publishDir, resolvedOut, cacheDir, rename);
     } finally {
       rmSync(publishDir, { recursive: true, force: true });
@@ -366,6 +399,43 @@ async function prepareNode(cacheDir, workDir, pin) {
 async function describeArchive(directory, file) {
   const path = join(directory, file);
   return { file, sha256: await sha256File(path), size: statSync(path).size };
+}
+
+function assertCurrentLinuxSources(targets) {
+  const hashes = new Map();
+  for (const [target, engines] of Object.entries(targets)) {
+    for (const [engine, files] of Object.entries(engines)) {
+      if (!hashes.has(engine)) hashes.set(engine, computeDaemonSourceHash(root, engine));
+      if (files.sourceHash !== hashes.get(engine)) {
+        throw new Error(`Cannot merge stale ${target} ${engine} sourceHash. ` +
+          "Run npm run build:remote-daemon -- --release --darwin to rebuild Linux and Darwin.");
+      }
+    }
+  }
+}
+
+async function stageLinuxBundles(out, stage, release) {
+  const path = join(out, "manifest.json");
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isFile()) throw new Error("Cannot merge a non-regular manifest.json");
+  const previous = normalizeRemoteDaemonManifest(JSON.parse(readFileSync(path, "utf8")));
+  const targets = Object.fromEntries(Object.entries(previous.targets).filter(([name]) => REMOTE_TARGETS.includes(name)));
+  if (!Object.keys(targets).length) return;
+  if (release) assertCurrentLinuxSources(targets);
+  for (const engines of Object.values(targets)) {
+    for (const files of Object.values(engines)) {
+      for (const archive of [files.daemon, files.runtime].filter(Boolean)) {
+        const source = join(out, archive.file);
+        const stat = lstatSync(source, { throwIfNoEntry: false });
+        if (!stat?.isFile() || stat.size !== archive.size) throw new Error(`Cannot merge missing or invalid ${archive.file}`);
+        const copy = join(stage, archive.file);
+        copyFileSync(source, copy);
+        if (await sha256File(copy) !== archive.sha256) throw new Error(`Cannot merge ${archive.file}: sha256 mismatch`);
+      }
+    }
+  }
+  return { ...previous, targets };
 }
 
 async function buildNode({ options, arch, cacheDir, workDir, version, epoch, image, pin, node, sourceHash }) {
@@ -458,16 +528,92 @@ export function rustPathFlags({ env, home, checkout, targetDir }) {
 }
 
 export function assertRustElfPaths(binary, home) {
-  const elf = binary.toString("latin1");
-  if (/\/Users\/|\/home\/[a-z0-9_.-]+(?=\/|[^!-~]|$)/iu.test(elf)
+  if (/\/Users\/|\/home\/[a-z0-9_.-]+(?=\/|[^!-~]|$)/iu.test(binary.toString("latin1"))
     || absolutePaths(home).some((path) => path !== "/" && binary.includes(path))) {
-    throw new Error("Rust ELF failed developer home path audit. Check the Cargo path remapping before packaging.");
+    throw new Error("Rust binary failed developer home path audit. Check the Cargo path remapping before packaging.");
   }
 }
 
 export function rustTargetDir(arch, env = process.env) {
   return env.CARGO_TARGET_DIR ? resolve(root, env.CARGO_TARGET_DIR)
     : join(env.HOME || homedir(), ".cargo", "elo-remote-daemon-target", arch);
+}
+
+export const DARWIN_RUST_TARGETS = [
+  { platform: "darwin", arch: "arm64", target: "aarch64-apple-darwin", cputype: 0x0100000c },
+  { platform: "darwin", arch: "x64", target: "x86_64-apple-darwin", cputype: 0x01000007 },
+];
+
+export function assertMachO64(binary, arch, file) {
+  const spec = DARWIN_RUST_TARGETS.find((target) => target.arch === arch);
+  if (!spec || binary.length < 32 || binary.readUInt32LE(0) !== 0xfeedfacf ||
+      binary.readUInt32LE(4) !== spec.cputype || binary.readUInt32LE(12) !== 2) {
+    throw new Error(`Expected a Mach-O 64-bit ${arch} executable in ${file}`);
+  }
+}
+
+export function packDeterministicTarGz(entryName, binaryBytes, epochSeconds) {
+  const require = createRequire(import.meta.url);
+  const { Header } = createRequire(require.resolve("app-builder-lib"))("tar");
+  const header = new Header({
+    path: entryName, size: binaryBytes.length, type: "File", mode: 0o755,
+    uid: 0, gid: 0, uname: "", gname: "", mtime: new Date(Number(epochSeconds) * 1000),
+  });
+  // Buffer.alloc supplies both the member padding and the two ustar end blocks.
+  const tarBuf = Buffer.alloc(512 + Math.ceil(binaryBytes.length / 512) * 512 + 1024);
+  if (header.encode(tarBuf)) throw new Error(`Cannot represent ${entryName} in a ustar header`);
+  binaryBytes.copy(tarBuf, 512);
+  const gz = gzipSync(tarBuf, { level: 9 });
+  gz.fill(0, 4, 8);
+  gz[9] = 3; // Unix, independent of the host zlib.
+  return gz;
+}
+
+// All native packages sign a private copy. Signing modifies the executable, so
+// validation, hashing and packaging must use the bytes after codesign.
+export function buildSignedDarwinBinary({ name, arch, targetDir, stage, epoch }) {
+  if (process.platform !== "darwin") throw new Error(`Building ${name} for Darwin requires macOS`);
+  const spec = DARWIN_RUST_TARGETS.find((target) => target.arch === arch);
+  if (!spec) throw new Error(`Unsupported Darwin architecture: ${arch}`);
+  const home = process.env.HOME || homedir();
+  const cargo = process.env.CARGO ?? (existsSync(join(home, ".cargo/bin/cargo")) ? join(home, ".cargo/bin/cargo") : "cargo");
+  mkdirSync(targetDir, { recursive: true });
+  execFileSync(cargo, ["build", "--locked", "--release", "--package", name,
+    ...(name === "moshi-daemon" ? [] : ["--bin", name]), "--target", spec.target], {
+    cwd: root, stdio: "inherit",
+    env: {
+      ...process.env, CARGO_TARGET_DIR: targetDir, CARGO_PROFILE_RELEASE_STRIP: "symbols",
+      CARGO_ENCODED_RUSTFLAGS: rustPathFlags({ env: process.env, home, checkout: root, targetDir }),
+      SOURCE_DATE_EPOCH: String(epoch),
+    },
+  });
+  const temporary = mkdtempSync(join(stage, ".sign-"));
+  try {
+    const staged = join(temporary, name);
+    copyFileSync(join(targetDir, spec.target, "release", name), staged);
+    execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", staged], { stdio: "pipe" });
+    const bytes = readFileSync(staged);
+    assertMachO64(bytes, arch, name);
+    assertRustElfPaths(bytes, home);
+    if (name === "moshi-daemon" && arch === process.arch) execFileSync(staged, ["version"], { stdio: "inherit" });
+    return bytes;
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+async function buildDarwinRust({ options, arch, version, epoch, sourceHash }) {
+  const file = `moshi-daemon-rust-${version}-darwin-${arch}.tar.gz`;
+  const bytes = buildSignedDarwinBinary({
+    name: "moshi-daemon", arch, stage: options.out, targetDir: rustTargetDir(`darwin-${arch}`), epoch,
+  });
+  writeFileSync(join(options.out, file), packDeterministicTarGz("moshi-daemon", bytes, epoch));
+  const daemon = await describeArchive(options.out, file);
+  log(`darwin-${arch} Rust signed Mach-O ${bytes.length} bytes, ${file} ${daemon.size} bytes`);
+  return {
+    daemon, sourceHash, executableSize: bytes.length, executableSha256: createHash("sha256").update(bytes).digest("hex"),
+    sourceDateEpoch: Number(epoch),
+  };
 }
 
 async function buildRust({ options, arch, workDir, version, epoch, image, sourceHash }) {
@@ -513,19 +659,31 @@ async function buildRust({ options, arch, workDir, version, epoch, image, source
   return { daemon, sourceHash, executableSize, executableSha256: createHash("sha256").update(packagedElf).digest("hex") };
 }
 
-async function buildBundles(options, cacheDir, workDir) {
+export async function buildBundles(options, cacheDir, workDir, buildDarwin = buildDarwinRust) {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  const { previous, darwinArches = [] } = options;
+  const protocol = protocolVersion();
+  if (previous && (previous.protocolVersion !== protocol || (options.version && previous.version !== options.version)
+    || (options.release && previous.buildMode !== "release"))) {
+    throw new Error("Cannot merge Linux bundles with a different protocol, version or release mode");
+  }
   const engines = options.engine === "all" ? ["node", "rust"] : [options.engine];
-  const inputs = Object.fromEntries(engines.map((engine) => {
+  const inputEngines = new Set(engines);
+  if (darwinArches.length) inputEngines.add("rust");
+  const inputs = Object.fromEntries([...inputEngines].map((engine) => {
     const files = daemonBuildInputs(root, engine);
     return [engine, { sourceHash: files.sourceHash, epoch: sourceDateEpoch(root, files) }];
   }));
   const pin = engines.includes("node") ? JSON.parse(readFileSync(join(here, "node-runtime-pin.json"), "utf8")) : undefined;
   const node = pin && await prepareNode(cacheDir, workDir, pin);
-  const version = buildVersion(options, pkg.version, node ? statSync(join(node.daemonDir, "daemon-entry.js")).mtimeMs : Date.now());
+  // A merge extends the earlier build, including its development version and Node pin.
+  const release = options.release || previous?.buildMode === "release";
+  const version = buildVersion({ ...options, release, version: previous?.version ?? options.version }, pkg.version,
+    node ? statSync(join(node.daemonDir, "daemon-entry.js")).mtimeMs : Date.now());
   log(`version ${version}`);
   // Let every container finish before shared staging is removed on failure.
-  const results = await Promise.allSettled(options.arches.map(async (arch) => {
+  const linuxArches = options.darwinOnly ? [] : options.arches;
+  const results = await Promise.allSettled(linuxArches.map(async (arch) => {
     const image = await toolchainImage(arch);
     const files = {};
     for (const engine of engines) {
@@ -539,16 +697,20 @@ async function buildBundles(options, cacheDir, workDir) {
   if (failures.length > 0) {
     throw new Error(failures.map((result) => result.reason.message).join("\n"));
   }
-  for (const engine of engines) {
+  const targets = { ...previous?.targets, ...Object.fromEntries(results.map((result) => result.value)) };
+  for (const arch of darwinArches) {
+    targets[`darwin-${arch}`] = { rust: await buildDarwin({ options, arch, version, ...inputs.rust }) };
+  }
+  for (const engine of inputEngines) {
     if (inputs[engine].sourceHash !== computeDaemonSourceHash(root, engine)) {
       throw new Error(`${engine} daemon build inputs changed during the build. Run npm run build:remote-daemon -- --release again.`);
     }
   }
   // Preserve the schema-2 summary field. The exact packing time lives on each engine.
-  const epoch = Math.max(...engines.map((engine) => Number(inputs[engine].epoch)));
-  const manifest = createBuildManifest({ version, release: options.release, pin, epoch,
-    protocolVersion: protocolVersion(), nodePtyVersion: pin && lockEntry("node-pty").version,
-    targets: Object.fromEntries(results.map((result) => result.value)),
+  const epoch = Math.max(previous?.sourceDateEpoch ?? 0, ...Object.values(inputs).map((input) => Number(input.epoch)));
+  const previousPin = previous?.nodeVersion && { version: previous.nodeVersion, glibcFloor: previous.glibcFloor };
+  const manifest = createBuildManifest({ version, release, pin: pin ?? previousPin, epoch, targets,
+    protocolVersion: protocol, nodePtyVersion: pin ? lockEntry("node-pty").version : previous?.nodePtyVersion,
   });
   writeFileSync(join(options.out, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   const sums = [];

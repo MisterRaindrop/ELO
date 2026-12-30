@@ -1,26 +1,21 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gunzipSync } from "node:zlib";
 
-import { cargoMounts, computeMuslSourceHash, publishArchives } from "./build-uplink.mjs";
+import {
+  buildDarwinArchives, cargoMounts, computeMuslSourceHash, darwinTargets, describeArtifact, linuxTargets, publishArchives,
+  stageOptionalDarwin,
+} from "./build-uplink.mjs";
 
 export function computeCoreSourceHash(projectDir) {
   return computeMuslSourceHash(projectDir, "core");
 }
 
-const require = createRequire(import.meta.url);
-const tar = createRequire(require.resolve("app-builder-lib"))("tar");
 const project = fileURLToPath(new URL("../../", import.meta.url));
 export const outputDir = join(project, "out", "core");
 export const manifestName = "core-manifest.json";
-const targets = [
-  { arch: "x64", target: "x86_64-unknown-linux-musl", machine: 62 },
-  { arch: "arm64", target: "aarch64-unknown-linux-musl", machine: 183 },
-];
 
 function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
@@ -43,69 +38,20 @@ function coreVersion() {
   return version;
 }
 
-function tarEntriesSync(bytes) {
-  if (typeof tar.entriesSync === "function") {
-    const entries = [];
-    for (const entry of tar.entriesSync(bytes, { strict: true })) {
-      entries.push({
-        path: entry.path, type: entry.type, mode: entry.mode, mtime: entry.mtime,
-        bytes: Buffer.from(entry.bytes()),
-      });
-    }
-    return entries;
-  }
-  const entries = [];
-  let failure;
-  const parser = new tar.Parser({
-    strict: true,
-    onReadEntry(entry) {
-      const chunks = [];
-      entry.on("data", (chunk) => chunks.push(chunk));
-      entry.on("end", () => entries.push({
-        path: entry.path, type: entry.type, mode: entry.mode, mtime: entry.mtime,
-        bytes: Buffer.concat(chunks),
-      }));
-    },
-  });
-  parser.on("error", (err) => { failure ??= err; });
-  parser.end(bytes);
-  if (failure) throw failure;
-  return entries;
-}
-
-function binaryHash(archive, file, machine) {
-  // Never extract an archive into the workspace. Hash the exact executable that will be installed.
-  const bytes = gunzipSync(archive, { maxOutputLength: 128 * 1024 * 1024 });
-  let digest;
-  for (const entry of tarEntriesSync(bytes)) {
-    if (digest || entry.path !== "elo-core" || entry.type !== "File" || entry.mode !== 0o755 ||
-        entry.mtime?.getTime() !== 0) {
-      throw new Error(`Expected only executable elo-core with fixed mtime in ${file}`);
-    }
-    const binary = entry.bytes;
-    // ELF64, little endian, e_machine. Detect two valid archives accidentally swapped.
-    if (binary.length < 64 || binary.readUInt32BE(0) !== 0x7f454c46 ||
-        binary[4] !== 2 || binary[5] !== 1 || binary.readUInt16LE(18) !== machine) {
-      throw new Error(`Wrong ELF architecture in ${file}`);
-    }
-    digest = sha256(binary);
-  }
-  if (!digest) throw new Error(`Missing elo-core in ${file}`);
-  return digest;
-}
-
-function selectTargets(arch) {
-  if (!arch) return targets;
-  const selected = targets.filter((entry) => entry.arch === arch);
-  if (selected.length !== 1) {
-    throw new Error(`Unsupported Core architecture: ${arch}`);
-  }
+function selectTargets(arch, platform = "linux") {
+  if (!["linux", "darwin", "all"].includes(platform)) throw new Error(`Unsupported Core platform: ${platform}`);
+  const targets = platform === "darwin" ? [] : [...linuxTargets];
+  if (platform !== "linux") targets.push(...darwinTargets());
+  const selected = arch ? targets.filter((entry) => entry.arch === arch) : targets;
+  if (!selected.length) throw new Error(`Unsupported Core architecture: ${arch}`);
   return selected;
 }
 
 export function parseCoreArgs(argv) {
   let force = false;
   let arch;
+  let platform;
+  let darwin = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--force") {
@@ -115,24 +61,27 @@ export function parseCoreArgs(argv) {
       if (!arch) throw new Error("Expected architecture after --arch (x64 or arm64)");
     } else if (arg.startsWith("--arch=")) {
       arch = arg.slice("--arch=".length);
+    } else if (arg === "--darwin") {
+      darwin = true;
+    } else if (arg === "--platform" || arg.startsWith("--platform=")) {
+      platform = arg === "--platform" ? argv[++i] : arg.slice("--platform=".length);
+      if (!["linux", "darwin", "all"].includes(platform)) throw new Error("--platform expects linux, darwin or all");
     } else {
       throw new Error(`Unknown build-core argument: ${arg}`);
     }
   }
-  return { force, arch };
+  if (darwin) platform = platform === "linux" || platform === "all" ? "all" : "darwin";
+  if (platform) return { force, arch, platform };
+  // Keep the original enumerable { force, arch } options for existing Linux callers.
+  return Object.defineProperty({ force, arch }, "platform", { value: "linux", writable: true });
 }
 
-export function createManifest(dir, arch) {
-  const artifacts = selectTargets(arch).map(({ arch: targetArch, target, machine }) => {
-    const file = `elo-core-linux-${targetArch}.tar.gz`;
-    const bytes = readOutput(dir, file);
-    return {
-      platform: "linux", arch: targetArch, target, file,
-      binarySha256: binaryHash(bytes, file, machine),
-      archiveSha256: sha256(bytes),
-    };
-  });
-  return { version: coreVersion(), appVersion: JSON.parse(readFileSync(join(project, "package.json"), "utf8")).version, protocolVersion: 1, artifacts };
+export function createManifest(dir, arch, platform) {
+  const targets = selectTargets(arch, platform);
+  if (platform === undefined) targets.push(...darwinTargets(dir, "elo-core"));
+  const artifacts = targets.map((spec) => describeArtifact(dir, "elo-core", spec, readOutput));
+  const { version: appVersion } = JSON.parse(readFileSync(join(project, "package.json"), "utf8"));
+  return { version: coreVersion(), appVersion, protocolVersion: 1, sourceHash: computeCoreSourceHash(project), artifacts };
 }
 
 export function checksums(manifest, manifestBytes) {
@@ -142,8 +91,8 @@ export function checksums(manifest, manifestBytes) {
   ].join("");
 }
 
-export function writeManifest(dir, arch) {
-  const manifest = createManifest(dir, arch);
+export function writeManifest(dir, arch, platform) {
+  const manifest = createManifest(dir, arch, platform);
   const json = JSON.stringify(manifest, null, 2) + "\n";
   writeFileSync(join(dir, manifestName), json);
   writeFileSync(join(dir, "SHA256SUMS"), checksums(manifest, json));
@@ -206,8 +155,7 @@ else
 fi
 `;
 
-function buildArchives(stage, arch) {
-  const selected = selectTargets(arch);
+function buildLinuxArchives(stage, selected) {
   const toolchain = readFileSync(join(project, "rust-toolchain.toml"), "utf8");
   const version = /^channel = "(\d+\.\d+\.\d+)"$/mu.exec(toolchain)?.[1];
   if (!version) throw new Error("Expected a pinned Rust toolchain");
@@ -227,22 +175,36 @@ function buildArchives(stage, arch) {
   ], { stdio: "inherit" });
 }
 
-export function buildCore(dir = outputDir, build = buildArchives, { force = false, arch } = {}) {
-  selectTargets(arch);
+function buildArchives(stage, arch, platform = "linux") {
+  if (platform !== "linux" && process.platform !== "darwin") throw new Error("Darwin builds require macOS");
+  if (platform !== "darwin") buildLinuxArchives(stage, selectTargets(arch));
+  if (platform !== "linux") {
+    buildDarwinArchives(stage, "elo-core", selectTargets(arch, "darwin").map((spec) => spec.arch));
+  }
+}
+
+export function buildCore(dir = outputDir, build = buildArchives, { force = false, arch, platform = "linux" } = {}) {
+  selectTargets(arch, platform);
+  const manifestPlatform = platform === "linux" ? undefined : platform;
   return publishArchives({
-    name: "core", dir, build: (stage) => build(stage, arch), force,
-    cacheable: build === buildArchives && !arch,
+    name: "core", dir, force,
+    build(stage, carry) {
+      build(stage, arch, platform);
+      if (platform === "linux" && !force) stageOptionalDarwin(dir, stage, "elo-core", carry);
+    },
+    cacheable: build === buildArchives && !arch && platform === "linux",
     sourceHash: () => computeCoreSourceHash(project),
     manifestName,
-    createManifest: (targetDir) => createManifest(targetDir, arch),
+    createManifest: (targetDir) => createManifest(targetDir, arch, manifestPlatform),
     checksums,
-    writeManifest: (targetDir) => writeManifest(targetDir, arch),
+    writeManifest: (targetDir) => writeManifest(targetDir, arch, manifestPlatform),
     readOutput,
   });
 }
 
 if (import.meta.main) {
-  const { force, arch } = parseCoreArgs(process.argv.slice(2));
-  const manifest = buildCore(outputDir, buildArchives, { force, arch });
+  const options = parseCoreArgs(process.argv.slice(2));
+  const { arch } = options;
+  const manifest = buildCore(outputDir, buildArchives, options);
   console.log(`Built elo-core ${manifest.version}${arch ? ` (${arch})` : ""} in ${outputDir}`);
 }

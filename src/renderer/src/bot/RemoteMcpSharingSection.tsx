@@ -6,6 +6,7 @@ import type {
   LocalSkillAssetStatus,
   McpConfigInstallState,
   RemoteHostShareStatus,
+  RemoteMcpProbeSummary,
   RemoteRelayState,
   SkillSyncState,
 } from "../../../shared/settings/agent-hub-channels";
@@ -64,6 +65,22 @@ export function readable(text: string | undefined, language: Language): string |
   const value = text?.trim();
   if (!value) return undefined;
   return language === "en" && HAN.test(value) ? undefined : value;
+}
+
+export function remotePlatform(probe: RemoteMcpProbeSummary): string {
+  const os = probe.os === "Darwin" ? "macOS" : probe.os;
+  return [os, probe.arch].filter(Boolean).join(" / ") || "—";
+}
+
+export function remoteUnsupportedReason(probe: RemoteMcpProbeSummary | undefined, language: Language): string | undefined {
+  const reason = probe?.unsupportedReason;
+  const message = readable(reason, language);
+  if (message || !reason) return message;
+
+  // Older probes described missing macOS binaries in Chinese even on an English desktop.
+  const target = reason.match(/\bdarwin-(?:x64|arm64)\b/iu)?.[0];
+  if (target) return `This build is missing the remote daemon for macOS (${target}).`;
+  if (reason.includes("未包含远程 macOS 守护进程")) return "This build is missing the remote daemon for macOS (Darwin).";
 }
 
 /** `~/…`, with the middle of a long path folded; the full path stays in the tooltip. */
@@ -166,7 +183,7 @@ export function SectionHead({ id, title, description, action }: {
 const zh = {
   title: "远程服务器知识库共享",
   desc: "经现有 SSH 后台通道直连本机知识库：零公网端口、零远端明文令牌、Mac 重连自动恢复。远程默认仅暴露知识库工具，绝不开放终端屏幕与全局聊天记录。",
-  empty: "在「远程主机 › SSH 主机」添加 Linux 服务器后，可在此一键开启知识库共享。",
+  empty: "在「远程主机 › SSH 主机」添加远程主机后，可在此一键开启知识库共享。",
   keeperTmux: "tmux 独立中继",
   keeperRust: "Rust 后台",
   keeperNode: "Node 后台",
@@ -195,7 +212,7 @@ const zh = {
   offlineEnabledHint: "这台主机当前未连接 SSH。连上后会自动恢复知识库通道。",
   offlineDisabledHint: "主机当前离线，请先连接 SSH 后再检查环境或开启共享。",
   relayErrorFallback: "远程知识库通道连接失败，请确认主机 SSH 在线后重试。",
-  unsupportedFallback: "这台主机当前不支持远程知识库中继（仅支持 Linux x64 / arm64）。",
+  unsupportedFallback: "这台主机当前不支持远程知识库中继（仅支持 Linux / macOS x64 与 arm64）。",
   probeTitle: "环境预检",
   probeEmpty: "尚未检查，点击「检查环境」只读探测远程架构与已安装的 CLI（不写入任何文件）。",
   probeNoCli: "未检测到 Claude Code、Codex 或 Antigravity",
@@ -271,8 +288,8 @@ type RemoteCopy = typeof zh;
 
 const en: RemoteCopy = {
   title: "Remote server knowledge sharing",
-  desc: "Connects remote Linux Agents to this Mac’s knowledge base over your existing SSH channel—with no public ports, no plaintext tokens on the server, and automatic recovery after this Mac goes offline. Remote hosts only see knowledge-base tools, never terminal screens or session transcripts.",
-  empty: "Add a Linux server in Remote hosts › SSH hosts to enable one-click knowledge-base sharing here.",
+  desc: "Connects remote Agents to this Mac’s knowledge base over your existing SSH channel—with no public ports, no plaintext tokens on the server, and automatic recovery after this Mac goes offline. Remote hosts only see knowledge-base tools, never terminal screens or session transcripts.",
+  empty: "Add a remote host in Remote hosts › SSH hosts to enable one-click knowledge-base sharing here.",
   keeperTmux: "tmux relay",
   keeperRust: "Rust daemon",
   keeperNode: "Node daemon",
@@ -301,7 +318,7 @@ const en: RemoteCopy = {
   offlineEnabledHint: "This host is currently disconnected. The knowledge channel recovers automatically once SSH reconnects.",
   offlineDisabledHint: "Connect this host over SSH before checking the environment or enabling sharing.",
   relayErrorFallback: "Could not connect the remote knowledge channel. Verify SSH connectivity and try again.",
-  unsupportedFallback: "Remote knowledge relay is not supported on this host (requires Linux x64 or arm64).",
+  unsupportedFallback: "Remote knowledge relay is not supported on this host (requires Linux or macOS on x64 or arm64).",
   probeTitle: "Environment",
   probeEmpty: "Not checked yet. Run Check environment for a read-only inspection (writes nothing).",
   probeNoCli: "No Claude Code, Codex, or Antigravity found",
@@ -569,7 +586,7 @@ function RemoteHostRow({
     ? (readable(host.relayError, language) ?? t.relayErrorFallback)
     : readable(host.relayError, language);
   const unsupportedReason = unsupported
-    ? (readable(host.probe?.unsupportedReason, language) ?? t.unsupportedFallback)
+    ? (remoteUnsupportedReason(host.probe, language) ?? t.unsupportedFallback)
     : undefined;
 
   const detectedTargets = host.mcpTargets.filter((target) => target.state !== "cli_missing");
@@ -685,7 +702,7 @@ function RemoteHostRow({
               <strong>{t.probeTitle}</strong>
               {host.probe ? (
                 <span className="agent-access-settings__remote-env-meta">
-                  <code>{[host.probe.os, host.probe.arch].filter(Boolean).join(" / ") || "Linux"}</code>
+                  <code>{remotePlatform(host.probe)}</code>
                   {host.probe.daemonEngine ? (
                     <code>{host.probe.daemonEngine === "rust" ? t.keeperRust : t.keeperNode}</code>
                   ) : null}

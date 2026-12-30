@@ -321,8 +321,10 @@ export class Session {
   info(): TerminalInfo {
     const size = this.emulator.getAppliedSize()
     const subagents = this.getSubagents()
+    const now = Date.now()
     return {
-      observedAtMs: Date.now(),
+      observedAtMs: now,
+      daemonNowMs: now,
       id: this.id,
       name: this.name,
       pid: this.pty.pid,
@@ -336,6 +338,7 @@ export class Session {
       alternateScreen: this.emulator.isAlternateScreen,
       mouseTracking: this.emulator.mouseTracking,
       coldRestored: this.coldRestored,
+      shellPromptReady: this.shellMarks.last === 'A' && this.lastInputSeq < this.shellMarks.lastPromptSeq,
       daemon: { ...this.identity, ...this.agentStatus?.() },
       options: this.getOptions(),
       ...(this.programStatus.snapshot() ? { programStatus: this.programStatus.snapshot() } : {}),

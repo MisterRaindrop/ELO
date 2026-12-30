@@ -1,7 +1,7 @@
 # elo-uplink
 
-One executable implements the Linux remote service and the macOS desktop
-helper. Each tunnel gets a new WebSocket pair and a new Noise IK session.
+One executable implements the Linux and macOS remote service and the macOS
+desktop helper. Each tunnel gets a new WebSocket pair and a new Noise IK session.
 By default the host forwards only to the configured loopback SSH port.
 
 ## Remote account
@@ -33,10 +33,22 @@ for the original machine remains intact.
 `service install` stages this version, starts it and waits up to 15 seconds
 for control readiness before promoting it. `service restart` starts the
 current version. `service status` reports persistence, process state and the
-last control status. Without a user systemd manager, the detached process is
-reported as `ephemeral-nohup`. `serve` runs in the foreground. Permanent
-authentication failures, identity conflicts and an uninitialized identity
-exit with code 78 to suppress automatic restart.
+last control status. `serve` runs in the foreground.
+
+`up` and `service install` prefer a Linux systemd user manager and try to
+enable lingering so the service can run after logout. On macOS with a logged-in
+GUI session, they install a per-user launchd agent without requiring ELO.app.
+The agent starts at login and logs to `~/.config/elo-uplink/launchd.log`.
+`down` unloads the agent and removes its plist. If neither manager is
+available, including on an SSH-only Mac with no GUI login, the process runs
+detached and reports `ephemeral-nohup`. It will not start automatically after
+a reboot.
+
+For permanent authentication failures, identity conflicts or an uninitialized
+host, foreground `serve` exits with code 78. The systemd unit suppresses
+retries for this code. Under launchd, the agent logs the same diagnostic and
+exits with code 0 to stop retries. Other failures still trigger a restart
+with a two-second throttle.
 
 ## Owner-managed hosts
 
@@ -63,12 +75,30 @@ removed managed key. Existing direct LAN SSH sessions remain open.
 
 ## Optional elo-core access
 
-Run `elo-uplink up --with-core` on an initialized host or include `--with-core`
-when joining with `up --stdin`. Use `--with-core --core-uds <path>` to override
-the socket. A plain `up` retains these settings. Without an override, the
-service uses `$XDG_RUNTIME_DIR/elo-core/mobile.sock` when the variable is
-nonempty and `~/.moshi/run/mobile.sock` otherwise. The path must be shorter
-than 108 bytes.
+Register the host with `elo-uplink up --stdin --with-core` before starting
+Core. On an initialized host, run `elo-uplink up --with-core`. Core reads the
+registered `host_id` at startup. If the identity changes, restart Core to
+pick up the new ID. You can also pass `--host-id <registered-id>` to
+`elo serve service install` or `elo-core serve`. Update any explicit ID when
+you re-register the host.
+
+On first use, `--with-core` saves the absolute path to
+`$XDG_RUNTIME_DIR/elo-core/mobile.sock` if the variable is nonempty, or
+`~/.moshi/run/mobile.sock` otherwise. Later starts reuse that path even if
+the service manager has a different environment. Use
+`--with-core --core-uds <path>` to change it. The socket path can be up to
+103 bytes on macOS or 107 bytes on Linux.
+
+To persist the socket-only Core service, use the same socket path for both
+commands. Core service installation requires a user systemd manager or a
+macOS GUI login. Use a private socket directory (mode `0700`). Run these
+commands from an existing workspace after registration and repeat `--root`
+for additional workspaces.
+
+```sh
+elo-uplink up --with-core --core-uds "$HOME/.moshi/run/mobile.sock"
+elo serve service install --uplink-uds "$HOME/.moshi/run/mobile.sock" --root "$PWD"
+```
 
 Registration advertises the enabled targets for discovery. Core requires
 an owner-signed device grant covering this host and the `core` target.

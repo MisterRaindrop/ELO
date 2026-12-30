@@ -25,5 +25,6 @@ export function checkUplink(dir = outputDir, readPackaged) {
 
 if (import.meta.main) {
   const manifest = checkUplink();
-  console.log(`Verified both Linux elo-uplink ${manifest.version} archives (protocol ${manifest.protocolVersion})`);
+  const targets = manifest.artifacts.map(({ platform, arch }) => `${platform}-${arch}`).join(", ");
+  console.log(`Verified elo-uplink ${manifest.version} archives for ${targets} (protocol ${manifest.protocolVersion})`);
 }

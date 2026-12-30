@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
+import { cloudChannels, type CloudExecutionPolicy } from "../../../shared/cloud-sessions";
 import { t } from "../../../shared/i18n";
 import type { EnvironmentRecipe } from "../../../shared/project-contract";
 import { CloudVmEnvironmentsSection } from "./CloudVmEnvironmentsSection";
@@ -123,6 +124,9 @@ const copy = {
     unavailableChip: "不可用",
     autoApplyLabel: "自动应用 elo.yaml 项目契约",
     autoApplyDesc: "打开包含 elo.yaml 的工作区时，自动应用其中声明的沙箱与校验规则。",
+    cloudLabel: "允许在开启本机 OS 沙箱时启动云端会话（Codex 云端 / AGY 云端）",
+    cloudDesc: "云端会话在厂商托管的容器中执行，本机的 Seatbelt 或 bwrap 限制不适用于这些容器。",
+    cloudUnavailable: "暂时无法读取云端执行策略。",
     contractDesc: "检查指定工作区根目录的 elo.yaml 配置，预览沙箱策略与校验命令。",
     workspacePlaceholder: "输入工作区绝对路径，例如 /Users/you/project",
     workspaceLabel: "工作区路径",
@@ -150,6 +154,9 @@ const copy = {
     unavailableChip: "Unavailable",
     autoApplyLabel: "Auto-apply elo.yaml project contract",
     autoApplyDesc: "Automatically apply sandbox and verification settings declared in a workspace's elo.yaml.",
+    cloudLabel: "Allow Cloud Sessions While Local OS Sandbox Is Enabled",
+    cloudDesc: "Codex Cloud and AGY Cloud run in vendor-hosted containers. Local Seatbelt and bwrap restrictions do not apply to those containers.",
+    cloudUnavailable: "Cloud execution policy is unavailable.",
     contractDesc: "Inspect a workspace root for elo.yaml and preview its sandbox policy and verification commands.",
     workspacePlaceholder: "Enter workspace path, e.g. /Users/you/project",
     workspaceLabel: "Workspace path",
@@ -171,6 +178,56 @@ function backendLabel(language: Language, backend: string): string {
   if (backend === "bubblewrap") return t(language, "sandbox.backend.bubblewrap");
   if (backend === "devcontainer") return t(language, "sandbox.backend.devcontainer");
   return backend;
+}
+
+/** This consent has its own store and must never be part of a sandbox:set patch. */
+function CloudExecutionToggle({ language, invoke }: { language: Language; invoke: SandboxInvoke }): React.JSX.Element {
+  const c = copy[language];
+  const [allowed, setAllowed] = useState<boolean>();
+  const [saving, setSaving] = useState(false);
+  const [unavailable, setUnavailable] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    setAllowed(undefined);
+    setUnavailable(false);
+    void invoke<CloudExecutionPolicy>(cloudChannels.policyGet).then((policy) => {
+      if (!active) return;
+      if (typeof policy?.allowCloudExecution === "boolean") setAllowed(policy.allowCloudExecution);
+      else setUnavailable(true);
+    }, () => { if (active) setUnavailable(true); });
+    return () => { active = false; };
+  }, [invoke]);
+
+  const updatePolicy = async (allowCloudExecution: boolean): Promise<void> => {
+    if (saving || allowed === undefined) return;
+    setSaving(true);
+    setError("");
+    try {
+      const updated = await invoke<CloudExecutionPolicy>(cloudChannels.policySet, { allowCloudExecution });
+      setAllowed(updated?.allowCloudExecution ?? allowCloudExecution);
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <>
+      <SettingsSwitchRowControl
+        label={c.cloudLabel}
+        description={unavailable ? c.cloudUnavailable : c.cloudDesc}
+        checked={allowed === true}
+        disabled={saving || allowed === undefined}
+        onChange={(value) => void updatePolicy(value)}
+      />
+      {error ? <div className="orca-settings-block">
+        <p className="orca-settings-error" role="alert">{t(language, "app.error")}: {error}</p>
+      </div> : null}
+    </>
+  );
 }
 
 /** OS Sandbox settings & elo.yaml project contract preview section. */
@@ -412,6 +469,8 @@ export function SandboxSettingsSection({
               disabled={saving}
               onChange={(autoApplyProjectContract) => void updateSettings({ autoApplyProjectContract })}
             />
+
+            {settings.mode !== "off" && caller ? <CloudExecutionToggle language={language} invoke={caller} /> : null}
 
             {errorMessage ? (
               <div className="orca-settings-block">

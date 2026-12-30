@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AppSnapshot } from "../../shared/contracts";
+import { sessionCapabilities } from "../../shared/cloud-sessions";
 import type { NeedsYouRow } from "../../shared/needs-you";
 import type { RepoRuleDraft, RepoRuleRecord } from "../../shared/repo-rules";
 import { botAnimalEmoji } from "../../shared/bot-animals";
@@ -398,6 +399,13 @@ export class MobileBots {
     return this.bots.createBot(draft, input.operationKey);
   }
 
+  private botSession(workspace: AppSnapshot, hostId: string, sessionId: string) {
+    const host = workspace.hosts.find(({ host }) => host.id === hostId);
+    const session = host?.sessions.find((item) => item.id === sessionId);
+    if (!sessionCapabilities(session).canAdoptByBot) throw new Error("云端会话只读，不能交给 Bot 接管");
+    return session;
+  }
+
   linkSession(value: unknown) {
     const input = record(value);
     const conversationId = id(input.conversationId);
@@ -405,8 +413,7 @@ export class MobileBots {
     const sessionId = id(input.sessionId);
     const conversation = this.bots.getConversation(conversationId);
     if (!conversation) throw new Error("Bot 对话不存在");
-    const host = this.workspace().hosts.find(({ host }) => host.id === hostId);
-    const session = host?.sessions.find((item) => item.id === sessionId);
+    const session = this.botSession(this.workspace(), hostId, sessionId);
     if (!session || !sessionBackendId(session)) throw new Error("只能关联 Mac 中已有的 tmux 会话");
     if (conversation.linkedTargets.some((target) => target.hostId === hostId && target.sessionId === sessionId)) return conversation;
     if (conversation.linkedTargets.length >= 4) throw new Error("一个 Bot 对话最多关联 4 个会话");
@@ -449,6 +456,9 @@ export class MobileBots {
       return result.message;
     }
     if (conversation.linkedTargets.length && !replyTo) {
+      // The link may predate the cloud metadata on a restored terminal.
+      const workspace = this.workspace();
+      for (const target of conversation.linkedTargets) this.botSession(workspace, target.hostId, target.sessionId);
       return this.supervisor.createExecutions({
         conversationId,
         clientMessageId,

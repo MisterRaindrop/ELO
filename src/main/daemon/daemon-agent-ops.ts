@@ -97,15 +97,14 @@ export async function guardedChoiceKeys(client: DaemonOpsClient, terminalId: str
 
 /**
  * Tells the daemon which Agent command Moshi is typing in the terminal (null: it was not typed after
- * all), so the Agent's resume after a crash keeps its flags. A daemon that cannot keep it (older, or
- * without resume records) is left alone: nothing else depends on it.
+ * all), so cold recovery keeps the complete recipe. Only a required OS sandbox needs an acknowledgement.
+ * Cloud launches disable hooks independently, so their placeholder is best effort on older daemons.
  */
 export async function noteLaunch(client: DaemonOpsClient, terminalId: string, launch: NotedLaunch | null): Promise<void> {
   const sandboxed = isSandboxedLaunchRecipe(launch);
   try {
     if (launch) {
-      const { agent, args, env, command, launchId } = launch;
-      const recipe = { agent, args, env, ...(sandboxed ? { command } : {}) };
+      const { launchId, ...recipe } = launch;
       const result = await client.request("noteAgentLaunch", { id: terminalId, launch: recipe, launchId });
       if (sandboxed && !result.noted) throw new Error("Cannot prevent unsandboxed recovery on this daemon");
     } else {

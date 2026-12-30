@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { sessionCapabilities } from "../../shared/cloud-sessions";
 import type { HostRecord, Language, SessionRecord } from "../../shared/contracts";
 import { realpathSync } from "node:fs";
 import { basename, parse, posix, resolve } from "node:path";
@@ -8,6 +9,7 @@ import { isAccountProviderId, providerAccountSpec, SYSTEM_ACCOUNT_ID, type Accou
 import type { PaneHookState } from "../../shared/hook-contracts";
 import { agentBackendLabel, coreHostId, isActiveExecution, reviewRoundLimit, verificationKind, workflowForMessage, type ConclusionInspection, type CrossReview, type AgentActivity, type ApprovalRecord, type CreateExecutionsInput, type ExecutionState, type ExecutionWorkItem, type ExecutionWorktree, type TakeoverTarget, type VerificationResult, type WorkItemOutcome } from "../../shared/execution-contracts";
 import { BotRepository } from "../bots/BotRepository";
+import { bindHandToBotSessions, CLOUD_BOT_HANDOFF_ERROR } from "../bots/bot-hand-to-bot";
 import type { CoreDatabase } from "../core/database";
 import { WorkspaceWriterBusyError, type CheckoutWriterStore } from "../bots/runtime/checkout-writer-store";
 import type { BotRuntimeLogger } from "../bots/runtime/runtime-logger";
@@ -447,6 +449,7 @@ export class BotSupervisor {
 
   constructor(private readonly options: SupervisorOptions) {
     this.now = options.now ?? Date.now;
+    bindHandToBotSessions(options.bots, (hostId, sessionId) => options.hosts.session(hostId, sessionId));
     this.workspace = new SupervisorWorkspace(options, {
       now: () => this.now(),
       getLanguage: () => this.language,
@@ -589,6 +592,9 @@ export class BotSupervisor {
     if (input.targets.length === 0) throw new Error((this.language === "en" ? "Select at least one session." : "请至少选择一个会话"));
     const members = conversation.memberIds.map((id) => bots.getBot(id)).filter((bot): bot is BotRecord => Boolean(bot));
     const resolved = input.targets.map((target) => this.workspace.resolveTarget(target));
+    if (resolved.some((target) => target.kind === "tmux" && !sessionCapabilities(target.session).canAdoptByBot)) {
+      throw new Error(CLOUD_BOT_HANDOFF_ERROR);
+    }
 
     // Who works on which session. Only the user and an Auto/Full lead Bot dispatch work.
     let assignments: Array<{ target: (typeof resolved)[number]; botId: string }>;
@@ -3692,6 +3698,12 @@ export class BotSupervisor {
 
   private async takeOver(execution: StoredExecution, host: HostRecord, panes: PaneHookState[], active: StoredExecution[], guard: () => void): Promise<void> {
     const { store, terminal } = this.options;
+    // Queued work can predate the cloud marker. Never start a local agent in its shell.
+    const session = execution.sessionId ? this.options.hosts.session(execution.hostId, execution.sessionId) : undefined;
+    if (!sessionCapabilities(session).canAdoptByBot) {
+      await this.finish(execution, "failed", CLOUD_BOT_HANDOFF_ERROR, { from: "queued" });
+      return;
+    }
     const pane = terminal.resolveTarget(panes, execution.target, this.terminalOwnership.executionBackend(execution));
     const others = active.filter((other) => other.id !== execution.id && other.hostId === execution.hostId);
     const blocksPane = (other: StoredExecution): boolean => other.state !== "queued"
@@ -5163,6 +5175,7 @@ export class BotSupervisor {
     const host = this.options.hosts.host(target.hostId);
     const session = this.options.hosts.session(target.hostId, target.sessionId);
     if (!host || !session) throw new Error((this.language === "en" ? "The selected session could not be found. Refresh the host and try again." : "所选会话不存在，请刷新主机后重试"));
+    if (!sessionCapabilities(session).canAdoptByBot) throw new Error(CLOUD_BOT_HANDOFF_ERROR);
     const pane = this.options.terminal.resolveTarget(await this.options.terminal.panes(host), sessionTarget(session), sessionBackendId(session));
     if (!pane?.agent) throw new Error((this.language === "en" ? "This pane has no recognized agent. Switching to a native session requires the agent session information recorded by Moshi hooks." : "没有识别到这个窗格里的 Agent。改为原生会话需要 Moshi 钩子记录的会话信息。"));
     if (processAgent(pane.currentCommand)) throw new Error((this.language === "en" ? "Exit the agent to the shell in the terminal before switching to a native session." : "请先在终端里退出 Agent（窗格回到普通 shell），再改为原生会话。"));

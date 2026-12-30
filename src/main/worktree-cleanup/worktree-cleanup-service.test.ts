@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, vi } from "vitest";
 import type { AppSnapshot, HostRecord, HostRuntimeState, SessionRecord } from "../../shared/contracts";
 import type { StructuredChatSummary } from "../../shared/structured-chat";
-import { isWorktreeCleanupBulkSelectable, type WorktreeCleanupCandidate, type WorktreeCleanupHostScan } from "../../shared/worktree-cleanup";
+import { isWorktreeCleanupBulkSelectable, worktreeCleanupChannels, type WorktreeCleanupCandidate, type WorktreeCleanupHostScan, type WorktreeCleanupRemoveResult } from "../../shared/worktree-cleanup";
 import { RemoteCommandError, type RemoteCommandOptions, type RemoteCommandRunner } from "../remote";
 import { cleanupTest as it, runPython, type CleanupFixture } from "./worktree-cleanup-fixture";
 import { worktreeCleanupScript } from "./worktree-cleanup-script";
@@ -536,6 +536,53 @@ describe.concurrent("WorktreeCleanupService remove", () => {
 });
 
 describe.concurrent("WorktreeCleanupService inspect (the sidebar's 删除 worktree)", () => {
+  it("counts local cloud PTYs and requires confirmation even when the sidebar skips clean worktree dialogs", async ({ fixture, repository: { repo, wt } }) => {
+    const path = wt("wt-merged");
+    const cloud = { provider: "codex", envId: "env" } as const;
+    const { service, runner } = harness(fixture, { sessions: [
+      session("local", { cwd: path }),
+      session("cloud", { provider: "moshi", cwd: join(path, "src"), agentType: "codex", cloud }),
+      session("other", { cwd: path, cloud: { provider: "unknown" } }),
+    ] });
+    const target = { hostId: "h1", repo, path, label: "merged" };
+    const scan = row(await service.scan({ hostId: "h1", directories: [repo] }), "wt-merged");
+    expect(scan.git.clean).toBe(true);
+    expect(scan.running.sessions).toEqual([
+      { id: "local", kind: "tmux", name: "local" },
+      { id: "cloud", kind: "daemon", name: "cloud", agent: "codex", cloud },
+      { id: "other", kind: "tmux", name: "other", cloud: { provider: "unknown" } },
+    ]);
+    const act = actions();
+    const invoke = vi.fn(async (channel: string, input: unknown) => channel === worktreeCleanupChannels.inspect
+      ? service.inspect(input) : service.remove(input, act));
+    // Exercise the real quick-delete client without pulling its JSX types into the Node project.
+    const { deleteCleanWorktree } = await vi.importActual<{
+      deleteCleanWorktree(call: typeof invoke, row: typeof target, language: "en"): Promise<WorktreeCleanupRemoveResult | undefined>;
+    }>("../../renderer/src/session/worktree-delete");
+    expect(await deleteCleanWorktree(invoke, target, "en")).toBeUndefined();
+    expect(invoke.mock.calls.map(([channel]) => channel)).toEqual([worktreeCleanupChannels.inspect]);
+    const inspected = await service.inspect(target);
+    expect(inspected.running.sessions).toEqual(scan.running.sessions);
+    const removal = { id: inspected.id, token: inspected.token, endSessions: true, deleteBranch: true };
+    expect(await service.remove({ ...removal, acknowledged: false }, act)).toMatchObject({ ok: false, error: expect.stringContaining("云端") });
+    expect(act.endSession).not.toHaveBeenCalled();
+    expect(runner.requests.every(({ op }) => op !== "remove")).toBe(true);
+    expect(existsSync(path)).toBe(true);
+    expect(await service.remove({ ...removal, acknowledged: true }, act)).toMatchObject({ ok: true, endedSessions: ["local", "cloud", "other"] });
+  });
+
+  it("requires fresh confirmation if the same session ID gains cloud metadata after inspection", async ({ fixture, repository: { repo, wt } }) => {
+    const path = wt("wt-merged");
+    const terminal = session("work", { cwd: path });
+    const { service } = harness(fixture, { sessions: [terminal] });
+    const { id, token } = await service.inspect({ hostId: "h1", repo, path });
+    terminal.cloud = { provider: "agy", requestedProject: "test" };
+    const act = actions();
+    expect(await service.remove({ id, token, acknowledged: true, endSessions: true, deleteBranch: true }, act)).toMatchObject({ ok: false, stale: true });
+    expect(act.endSession).not.toHaveBeenCalled();
+    expect(existsSync(path)).toBe(true);
+  });
+
   it("looks at one worktree fresh, with the evidence a scan gathers, and lets 删除 name it without touching the last scan", async ({ fixture, repository: { repo, wt } }) => {
     const { service, runner } = harness(fixture);
     const scan = await service.scan({ hostId: "h1", directories: [repo] });

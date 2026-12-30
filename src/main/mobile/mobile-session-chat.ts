@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import type { AppSnapshot } from "../../shared/contracts";
+import { sessionCapabilities, type SessionCapabilities } from "../../shared/cloud-sessions";
+import type { AppSnapshot, CreateSessionInput, HostRecord, SessionRecord } from "../../shared/contracts";
 import {
   agentLooksIdle, agentLooksWorking, agentQuestions, approvalKeys, approveKeyFor, keysForChoice, parseAntigravityQuestions, parseChoiceMenu, permissionOptions,
   questionKeys, screenApprovalDescription, showsAnyPrompt, showsApprovalPrompt, showsChoiceMenu, submitAnswersKey, terminalAgent,
   type AgentChoiceMenu, type AgentQuestion, type AgentTerminal,
 } from "../executions/AgentTerminal";
 import type { RemoteCommandRunner } from "../remote";
+import type { CloudExecutionPolicyStore } from "../sandbox/CloudExecutionPolicyStore";
+import type { CloudProjectStore } from "../sessions/CloudProjectStore";
 import type { NewSessionDependencies } from "../sessions/new-session";
 import { SessionBackends } from "../sessions/SessionBackends";
 import { sessionBackendId, sessionTarget, type SessionBackendId } from "../sessions/session-backend";
@@ -13,11 +16,19 @@ import { readAgentTranscript } from "./agent-transcript-reader";
 
 /** In-process request from MobileRuntime for the dependencies already wired to this bridge. */
 export const mobileHostServices = Symbol("mobile host services");
-export interface MobileHostServices {
+interface MobileLaunchServices {
+  launchDefaults?: NewSessionDependencies["launchDefaults"];
+  cloudProjects?: Pick<CloudProjectStore, "list" | "get" | "save" | "remove"> & { ensureRepoStub?: CloudProjectStore["ensureRepoStub"] };
+  cloudPolicyStore?: Pick<CloudExecutionPolicyStore, "get">;
+  resolveLaunchAccount?: NewSessionDependencies["resolveLaunchAccount"];
+  aiProxyEnv?: NewSessionDependencies["aiProxyEnv"];
+  localImageDirectory?: string;
+  createInternalSession?: (host: HostRecord, input: CreateSessionInput) => Promise<SessionRecord>;
+}
+export interface MobileHostServices extends MobileLaunchServices {
   snapshot(): AppSnapshot;
   runner: RemoteCommandRunner;
   backends?: SessionBackends;
-  launchDefaults?: NewSessionDependencies["launchDefaults"];
   registerCheckpointCapture?(capture: CheckpointCapture): void;
   readThreadTail?(value: { hostId: string; sessionId: string }): Promise<AgentChatTail>;
 }
@@ -196,6 +207,17 @@ const sendableText = (text: string): boolean => Boolean(text.trim()) && Buffer.b
 const openPermission = (pane: { state?: string; seq: number; permissionSeq?: number }): number | undefined =>
   pane.state === "waiting_permission" ? pane.permissionSeq ?? pane.seq : undefined;
 
+export function mobileCloudReadOnlyMessage({ webClientUrl, canMobileWriteTerminal }: SessionCapabilities): string {
+  if (!canMobileWriteTerminal) return "无法识别云端提供方，此会话在手机上只读，请在桌面端查看。";
+  return `云端会话没有本地聊天记录，也不支持粘贴本地图片路径。请在云端终端或网页中继续操作 ${webClientUrl}`;
+}
+
+// Both checked Agent pastes and bracketed terminal pastes can carry a staged local image path.
+const localImagePath = /(?:^|[\s"'(]|\x1b\[200~)(?:file:\/\/|~?\/|[a-z]:[\\/])[^:\r\n"'\x1b]{1,4096}\.(?:png|jpe?g|gif|webp|heic|tiff?|avif|bmp)(?=$|[\s"')]|\x1b\[201~)/iu;
+export function canWriteMobileTerminal(capabilities: SessionCapabilities, text: string): boolean {
+  return capabilities.canMobileWriteTerminal && (capabilities.canPasteLocalImagePath || !localImagePath.test(text));
+}
+
 export class MobileSessionChat {
   private deciding = new Set<string>();
   private captureCheckpoint?: CheckpointCapture;
@@ -215,7 +237,7 @@ export class MobileSessionChat {
   /** host:pane → the turn the chat view last pressed Esc in, and when: a second Esc in Claude Code opens its rewind menu. */
   private interrupted = new Map<string, { seq: number; at: number }>();
   constructor(private snapshot: () => AppSnapshot, private terminal: AgentTerminal, private runner: RemoteCommandRunner,
-    private options: { promptGoneConfirmMs?: number; keyGapMs?: number; launchDefaults?: NewSessionDependencies["launchDefaults"] } = {}) {}
+    private options: MobileLaunchServices & { promptGoneConfirmMs?: number; keyGapMs?: number } = {}) {}
   /**
    * The session's pane, for a pane whose Agent Moshi Hooks recognized. Reading a record (`read`)
    * also accepts a pane without hook state that is not at a shell: the host then finds the Agent
@@ -225,6 +247,11 @@ export class MobileSessionChat {
     const input = object(value);
     const host = this.snapshot().hosts.find((h) => h.host.id === input.hostId);
     const session = host?.sessions.find((s) => s.id === input.sessionId);
+    const capabilities = sessionCapabilities(session);
+    // Chat sends and approvals also rely on local transcript or hook identity.
+    if (!capabilities.canUseLocalTranscript) {
+      throw new Error(mobileCloudReadOnlyMessage(capabilities));
+    }
     const backend = session && sessionBackendId(session);
     if (!host || !session || !backend) throw new Error("请选择已有的 tmux Agent 会话");
     // Only the session's own backend: a tmux session and a daemon session may share a name.
@@ -288,9 +315,10 @@ export class MobileSessionChat {
   read(value: unknown): ReturnType<MobileSessionChat["readTranscript"]>;
   read(value: unknown): MobileHostServices | ReturnType<MobileSessionChat["readTranscript"]> {
     if (value === mobileHostServices) {
+      const { launchDefaults, cloudProjects, cloudPolicyStore, resolveLaunchAccount, aiProxyEnv, localImageDirectory, createInternalSession } = this.options;
       return { snapshot: this.snapshot, runner: this.runner,
         backends: this.terminal instanceof SessionBackends ? this.terminal : undefined,
-        ...(this.options.launchDefaults ? { launchDefaults: this.options.launchDefaults } : {}),
+        launchDefaults, cloudProjects, cloudPolicyStore, resolveLaunchAccount, aiProxyEnv, localImageDirectory, createInternalSession,
         readThreadTail: (input) => this.tail(input),
         registerCheckpointCapture: (capture) => { this.captureCheckpoint = capture; } };
     }
@@ -406,6 +434,10 @@ export class MobileSessionChat {
     if (input.text.length > 200_000) throw new Error("要填入的内容太长");
     const host = this.snapshot().hosts.find((h) => h.host.id === input.hostId);
     const session = host?.sessions.find((s) => s.id === input.sessionId);
+    const capabilities = sessionCapabilities(session);
+    if (!canWriteMobileTerminal(capabilities, input.text)) {
+      throw new Error(mobileCloudReadOnlyMessage(capabilities));
+    }
     // ccmux sessions run in tmux panes too: their Agent can be filled the same way.
     const backend = session && sessionBackendId(session, { includeCcmux: true });
     if (!host || !session || !backend) return "not_agent";

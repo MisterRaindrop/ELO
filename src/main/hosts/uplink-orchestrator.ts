@@ -74,7 +74,7 @@ export interface UplinkOnboarding {
   register(context: Enrollment, stdin: { joinToken: string; noisePubKey: string; clientPub: string }): Promise<Identity>;
   clientPublicKey(space: UplinkSpaceConfig): Promise<string>;
   authorize(context: Enrollment, identity: Identity, clientPub: string): Promise<void>;
-  /** Install systemd (or nohup fallback) and wait for readiness. */
+  /** Install the service with systemd or launchd (or fall back to nohup) and wait for readiness. */
   startService(context: Enrollment, identity: Identity): Promise<UplinkServicePersistence>;
   waitForActive(context: Verification, identity: Identity, signal: AbortSignal): Promise<void>;
   /** Open a real cold SSH session pinned to this provisional identity, never the direct runner.
@@ -83,6 +83,8 @@ export interface UplinkOnboarding {
     sshLogin: boolean;
     /** A policy restriction returns false. Transport loss throws and resumes at the checkpoint. */
     probe(capability: Capability, signal: AbortSignal): Promise<boolean>;
+    /** Resolve up's service mode over the same verified SSH master. */
+    probePersistence?(signal: AbortSignal): Promise<UplinkServicePersistence>;
     close(): Promise<void>;
   }>;
 }
@@ -344,8 +346,18 @@ function verifiedIdentity(op: UplinkOnboardingOperation, remote: Partial<Identit
   return { uplinkHostId, noisePubKey, sshLoopbackPort };
 }
 
+export function withServicePersistence(
+  report: Omit<UplinkCapabilityReport, "persistence">, persistence: UplinkServicePersistence,
+): UplinkCapabilityReport {
+  const warnings = report.warnings.filter((warning) => !warning.startsWith("Service persistence: "));
+  if (persistence !== "systemd-linger" && persistence !== "launchd") {
+    warnings.push(`Service persistence: ${persistence}`);
+  }
+  return { ...report, persistence, warnings };
+}
+
 async function verifyCapabilities(
-  ssh: UplinkOnboarding, context: Verification, identity: Identity, persistence: UplinkServicePersistence,
+  ssh: UplinkOnboarding, context: Verification, identity: Identity, persistence: UplinkServicePersistence | undefined,
   deadline: number, now: () => number, signal: AbortSignal,
   onLogin?: () => Promise<void>,
 ): Promise<UplinkCapabilityReport> {
@@ -358,10 +370,10 @@ async function verifyCapabilities(
     return session;
   }), signal);
   try {
-    const report: UplinkCapabilityReport = {
+    const report: Omit<UplinkCapabilityReport, "persistence"> = {
       controlOnline: true, sshLogin: connection.sshLogin, remoteExec: false, interactiveTerminal: false,
       daemonSocketForward: false, previewForward: false, autopilotReverseForward: false,
-      persistence, warnings: [], checkedAt: new Date(now()).toISOString(),
+      warnings: [], checkedAt: new Date(now()).toISOString(),
     };
     if (!report.sshLogin) report.warnings.push("SSH login denied");
     else {
@@ -372,8 +384,10 @@ async function verifyCapabilities(
         if (!report[key]) report.warnings.push(capabilityChecks[key]);
       }
     }
-    if (persistence !== "systemd-linger") report.warnings.push(`Service persistence: ${persistence}`);
-    return report;
+    if (persistence === undefined && report.remoteExec && connection.probePersistence) {
+      persistence = await bounded(12_000, connection.probePersistence.bind(connection), signal);
+    }
+    return withServicePersistence(report, persistence ?? "unknown");
   } finally {
     await connection.close();
   }
@@ -510,7 +524,6 @@ export class UplinkOrchestrator {
       operationId: randomUUID(), target, localHostId, relayUrl, spaceId,
       stage: "preflight", startedAt: timestamp(), updatedAt: timestamp(),
     };
-    const { operationId } = op;
     const done = (stage: Stage) => stages.indexOf(op.stage as Stage) >= stages.indexOf(stage);
     const assertCurrent = () => {
       this.lifetime.signal.throwIfAborted();
@@ -534,8 +547,13 @@ export class UplinkOrchestrator {
     }
     checkIdentity(op, inspection);
     if (done("committed") && previous?.capabilities) {
-      return { operationId, binding: previous, capabilities: previous.capabilities };
+      if (inspection.running) return { operationId: op.operationId, binding: previous, capabilities: previous.capabilities };
+      // A committed operation is immutable. Pin the same identity through a new repair,
+      // including retries after an interrupted restart or capability check.
+      op = { ...op, operationId: randomUUID(), startedAt: timestamp() };
+      await checkpoint("preflight");
     }
+    const { operationId } = op;
     if (!inspection.homeExecutable || !inspection.caAvailable) throw new Error("Uplink preflight failed: HOME or CA");
     const context = { host, operationId, space, inspection };
     const clientPub = await ssh.clientPublicKey(space);
@@ -588,9 +606,13 @@ export class UplinkOrchestrator {
       op = { ...op, uplinkHostId: identity.uplinkHostId };
       await checkpoint("registered");
     }
+    const same = previous && sameSpace(previous, space) && previous.uplinkHostId === identity.uplinkHostId &&
+      previous.noisePubKey === identity.noisePubKey && targetSignature(previous.boundTarget) === targetSignature(host);
     if (!done("authorized")) {
       assertCurrent();
-      await ssh.authorize(context, identity, clientPub);
+      // An owner-managed host rejects direct grant changes. Repair keeps its signed
+      // roster intact and verifies the existing client's access after restart.
+      if (!same || inspection.rosterVersion === undefined) await ssh.authorize(context, identity, clientPub);
       await checkpoint("authorized");
     }
     let persistence = inspection.persistence;
@@ -610,9 +632,8 @@ export class UplinkOrchestrator {
     if (!currentSpace?.enabled || !sameSpace(currentSpace, space) || currentSpace.clientId !== space.clientId) {
       throw new Error("Uplink Space changed during onboarding");
     }
-    const same = previous && sameSpace(previous, space) && previous.uplinkHostId === identity.uplinkHostId &&
-      previous.noisePubKey === identity.noisePubKey && targetSignature(previous.boundTarget) === targetSignature(host);
     const binding: HostBinding = {
+      ...(same ? previous : {}),
       ...identity, localHostId, relayUrl, spaceId, boundTarget: target, fingerprint: space.fingerprint,
       bindingId: same ? previous.bindingId : randomUUID(), bindingRevision: same ? previous.bindingRevision : 0,
       routePolicy: previous?.routePolicy ?? "auto", enrolledAt: same ? previous.enrolledAt : timestamp(), capabilities,
@@ -661,7 +682,7 @@ export class UplinkOrchestrator {
       await store.saveOperation(op);
     }
     await progress("relay-online");
-    const report = await verifyCapabilities(ssh, context, binding, "unknown", this.now() + this.budget, this.now, signal,
+    const report = await verifyCapabilities(ssh, context, binding, undefined, this.now() + this.budget, this.now, signal,
       () => progress("ssh-ready"));
     await assertCurrent();
     if (!report.sshLogin) {

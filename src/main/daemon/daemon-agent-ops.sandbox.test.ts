@@ -1,12 +1,36 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { probeSeatbeltAsync } from "../sandbox/SeatbeltSandbox";
-import { startAgent, type DaemonOpsClient } from "./daemon-agent-ops";
+import { noteLaunch, startAgent, type DaemonOpsClient } from "./daemon-agent-ops";
 
 vi.mock("../sandbox/SeatbeltSandbox", async (importOriginal) => ({
   ...await importOriginal<typeof import("../sandbox/SeatbeltSandbox")>(),
   probeSeatbeltAsync: vi.fn(),
 }));
+
+describe("daemon launch registration", () => {
+  const launchId = "0123456789abcdef";
+  const cloud = { agent: "codex" as const, args: [], env: {}, command: ["/usr/bin/false", "elo-cloud-session"] };
+
+  it("forwards a command override and masked environment variables together", async () => {
+    const request = vi.fn().mockResolvedValue({ noted: true });
+    const recipe = {
+      agent: "codex" as const, args: ["--model", "example"], env: { CODEX_HOME: "/tmp/managed" },
+      unset: ["CODEX_ACCESS_TOKEN"], command: ["mise", "exec", "--", "codex"],
+    };
+    await noteLaunch({ request, findByOption: vi.fn() }, "d123", { ...recipe, launchId });
+    expect(request).toHaveBeenCalledWith("noteAgentLaunch", { id: "d123", launchId, launch: recipe });
+  });
+
+  it("forwards the cloud placeholder even when an older daemon rejects registration", async () => {
+    const request = vi.fn().mockRejectedValue(new Error("Unknown request noteAgentLaunch"));
+    const client = { request, findByOption: vi.fn() };
+    await expect(noteLaunch(client, "d123", { ...cloud, launchId })).resolves.toBeUndefined();
+    expect(request).toHaveBeenCalledWith("noteAgentLaunch", { id: "d123", launchId, launch: cloud });
+    await expect(noteLaunch(client, "d123", { ...cloud, launchId, command: ["/usr/bin/false", "elo-required-os-sandbox"] }))
+      .rejects.toThrow("cannot record a safe recovery command");
+  });
+});
 
 describe("daemon OS sandbox start", () => {
   const sandboxSettingsStore = {

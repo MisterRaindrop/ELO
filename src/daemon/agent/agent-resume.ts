@@ -82,6 +82,8 @@ export type AgentResumeRecord = {
   running: boolean
   session?: AgentResumeSession
   launch?: AgentLaunchRecipe
+  /** A tagged process without its recipe must never acquire a resumable session. */
+  unmatchedLaunch?: true
   /** A daemon is resuming this record in a restored terminal and has not typed the resume yet. */
   claim?: DaemonClaimant
   /** A daemon typed the resume; the resumed Agent's first hook clears it. */
@@ -100,8 +102,8 @@ const MAX_ARGS = 64
 const MAX_ARG = 4_096
 // Only known process-exit reasons prove the Agent ended; /clear, /resume and unknown reasons do not.
 const EXIT_SESSION_END_REASONS = new Set(['prompt_input_exit', 'logout', 'other', 'bypass_permissions_disabled'])
-// A pending launch is taken by the first Agent of that launch that reports within this long.
-export const LAUNCH_ADOPTION_MS = 10 * 60 * 1000
+// The store checks this only after matching the launch ID. A pending match never expires.
+export const LAUNCH_ADOPTION_MS = Number.POSITIVE_INFINITY
 /**
  * The environment variable naming one launch Moshi typed (16 hex digits): the launched Agent and
  * its hooks inherit it, and only a hook that carries the id noted with a recipe gets the recipe.
@@ -278,7 +280,9 @@ export type ResumeRecordEvent = {
    */
   pid: number | undefined
   facts: AgentSessionFacts | undefined
-  /** What Moshi typed last in this terminal to start an Agent, if recent. */
+  /** The hook's launch ID, including when no pending recipe matched it. */
+  launchId?: string
+  /** A pending recipe matched by launch ID in the store. */
   pendingLaunch: AgentLaunchRecipe | undefined
   /** Whether the record's own Agent process still runs. */
   ownerAlive: boolean
@@ -300,19 +304,25 @@ export function nextResumeRecord(current: AgentResumeRecord | undefined, event: 
       ? { ...owner, running: false, updatedAt: now }
       : current
   }
+  if (owner && owner.agent !== agent) return current
+  // Another Agent while the terminal's own still runs (one owner per terminal).
+  if (!owner && current?.running && current.pid > 1 && event.ownerAlive) return current
+  const launch = event.pendingLaunch?.agent === agent ? event.pendingLaunch : undefined
+  // Only the first hook consumes the recipe. Later hooks keep that owner's recipe. With
+  // no match, omit the session even on disk so older daemons cannot replay it bare.
+  if (!launch && owner?.unmatchedLaunch) return current
+  const tagged = event.launchId !== undefined || event.pendingLaunch !== undefined
+  if (tagged && !launch && !owner?.launch) {
+    return { version: 2, agent, pid, running: true, unmatchedLaunch: true, updatedAt: now }
+  }
   const session = adoptableSession(agent, facts)
-  if (owner) {
+  if (owner && !launch) {
     // The same process reporting another conversation is a switch (/clear, /resume).
-    if (owner.agent !== agent || !session) return current
+    if (!session) return current
     const merged = owner.session && owner.session.id === session.id ? { ...owner.session, ...session } : session
     if (JSON.stringify(merged) === JSON.stringify(owner.session)) return current
     return { ...owner, session: merged, updatedAt: now }
   }
-  // Another Agent while the terminal's own still runs (one owner per terminal).
-  if (current && current.running && current.pid > 1 && event.ownerAlive) {
-    return current
-  }
-  const launch = event.pendingLaunch?.agent === agent ? event.pendingLaunch : undefined
   return {
     version: 2,
     agent,
@@ -337,6 +347,10 @@ export function checkedResumeRecord(value: unknown): AgentResumeRecord | undefin
     pid: Number.isInteger(raw.pid) && raw.pid > 1 ? raw.pid : 0,
     running: raw.running,
     updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : 0
+  }
+  if (raw.unmatchedLaunch !== undefined) {
+    if (raw.unmatchedLaunch !== true || raw.session !== undefined || raw.launch !== undefined) return undefined
+    record.unmatchedLaunch = true
   }
   if (raw.session !== undefined) {
     const session = raw.session as Record<string, unknown> | null
@@ -413,8 +427,10 @@ function codexRecipeArgs(args: readonly string[]): string[] {
  */
 export function resumeArgv(record: AgentResumeRecord, launchId?: string): string[] | undefined {
   const session = record.session
-  if (!session || !SESSION_ID.test(session.id)) return undefined
-  const launch = record.launch?.agent === record.agent ? record.launch : undefined
+  if (!session || !SESSION_ID.test(session.id) || record.unmatchedLaunch) return undefined
+  const launch = record.launch
+  // Cloud and required OS sandbox launches both use /usr/bin/false as a do-not-resume marker.
+  if (launch && (launch.agent !== record.agent || launch.command?.[0] === '/usr/bin/false')) return undefined
   const unset = (launch?.unset ?? []).filter((name) => ENV_NAME.test(name)).flatMap((name) => ['-u', name])
   const env = [
     ...unset,

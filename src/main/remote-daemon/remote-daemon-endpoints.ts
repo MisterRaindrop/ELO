@@ -61,7 +61,7 @@ export interface RemoteSocketTransport {
 export interface RemoteDaemonEndpointsOptions {
   /** The host's current record. */
   host: () => HostRecord;
-  installer: Pick<RemoteDaemonInstaller, "ensure" | "endpoints" | "readToken" | "cleanup"> & Partial<Pick<RemoteDaemonInstaller, "prepare" | "isDead" | "isCurrentBuild" | "engine">>;
+  installer: Pick<RemoteDaemonInstaller, "ensure" | "endpoints" | "readToken" | "cleanup"> & Partial<Pick<RemoteDaemonInstaller, "prepare" | "probeReadOnly" | "isDead" | "isCurrentBuild" | "engine">>;
   transport: RemoteSocketTransport;
   /** Moshi's profile (its userData directory name): one daemon runtime directory per profile. */
   profile: string;
@@ -131,6 +131,7 @@ export class RemoteEndpointsClosedError extends Error {
 export class RemoteDaemonEndpoints implements DaemonEndpointSource {
   private readonly forwards = new Map<string, Endpoint>();
   private readonly metaByLocalSocket = new Map<string, RemoteDaemonShimMeta>();
+  private hostForcedEngine: BridgeSpec["kind"] | undefined;
   private mode: "master" | "bridge" | null;
   private readonly opening = new Map<string, Promise<Endpoint>>();
   // WP-06 routes creates to the selected engine. Keep a busy opposite endpoint accepting so
@@ -158,11 +159,16 @@ export class RemoteDaemonEndpoints implements DaemonEndpointSource {
     return this.launchEngine(this.options.installer.engine ?? "node");
   }
 
+  forcedEngine(): BridgeSpec["kind"] | undefined {
+    return this.hostForcedEngine;
+  }
+
   async launchEngine(engine: BridgeSpec["kind"]): Promise<DaemonEndpoint & { engine: BridgeSpec["kind"] }> {
     const epoch = this.epoch;
     const host = this.options.host();
-    const ensured = await this.options.installer.ensure(host, this.options.profile, engine);
+    const ensured = await this.options.installer.ensure(host, this.options.profile, this.hostForcedEngine ?? engine);
     this.assertOpen(epoch);
+    if (ensured.probe.os === "Darwin") this.hostForcedEngine = ensured.installation.engine;
     this.options.onEnsured?.(ensured);
     const { installation, start } = ensured;
     return (await this.connectable(epoch, host, installation.endpointName, start.ready, start.runtimeDir,
@@ -175,9 +181,19 @@ export class RemoteDaemonEndpoints implements DaemonEndpointSource {
     if (this.options.prepareBeforeDiscovery && this.options.installer.prepare) {
       const prepared = await this.options.installer.prepare(host, this.options.profile);
       this.assertOpen(epoch);
+      if (prepared.probe.os === "Darwin") this.hostForcedEngine = prepared.installation.engine;
       this.options.onEnsured?.(prepared);
     }
-    return this.discover(epoch, host, new Set());
+    const candidates = await this.discover(epoch, host, new Set());
+    // An existing Rust daemon can be adopted without ever calling ensure(). Linux supports
+    // both engines, so only a host probe can distinguish it from a Rust-only Mac.
+    const { installer } = this.options;
+    if (!this.hostForcedEngine && installer.probeReadOnly && candidates.some(({ engine }) => engine === "rust")) {
+      const probe = await installer.probeReadOnly(host);
+      this.assertOpen(epoch);
+      if (probe.os === "Darwin") this.hostForcedEngine = "rust";
+    }
+    return candidates;
   }
 
   others(connected: ReadonlySet<string>): Promise<DaemonEndpoint[]> {

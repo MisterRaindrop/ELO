@@ -12,7 +12,9 @@ import { gzipSync } from "node:zlib";
 import afterPack from "../after-pack.cjs";
 import afterSign from "../after-sign.cjs";
 import { buildLocalRustBinaries } from "../build-local-rust-binaries.mjs";
-import { buildUplink, checksums, computeUplinkSourceHash, manifestName } from "./build-uplink.mjs";
+import {
+  buildUplink, checksums, computeUplinkSourceHash, createManifest, manifestName, parseUplinkArgs,
+} from "./build-uplink.mjs";
 import { buildCore, computeCoreSourceHash } from "./build-core.mjs";
 import { checkUplink } from "./check-uplink.mjs";
 
@@ -46,6 +48,14 @@ function elf(machine) {
   return binary;
 }
 
+function machO(arch, type = 2) {
+  const binary = Buffer.alloc(32);
+  binary.writeUInt32LE(0xfeedfacf);
+  binary.writeUInt32LE(arch === "arm64" ? 0x0100000c : 0x01000007, 4);
+  binary.writeUInt32LE(type, 12);
+  return binary;
+}
+
 function archive(binary, overrides = {}) {
   const header = new Header({
     path: "elo-uplink", size: binary.length, type: "File", mode: 0o755, mtime: new Date(0), ...overrides,
@@ -59,11 +69,131 @@ function fixture(dir) {
   writeFileSync(join(dir, "elo-uplink-linux-arm64.tar.gz"), archive(elf(183)));
 }
 
+function darwinFixture(stage, { darwinOnly, darwinArches }) {
+  if (!darwinOnly) fixture(stage);
+  for (const arch of darwinArches) {
+    writeFileSync(join(stage, `elo-uplink-darwin-${arch}.tar.gz`), archive(machO(arch)));
+  }
+}
+
 function replaceManifest(dir, manifest) {
   const json = JSON.stringify(manifest, null, 2) + "\n";
   writeFileSync(join(dir, manifestName), json);
   writeFileSync(join(dir, "SHA256SUMS"), checksums(manifest, json));
 }
+
+test("parses optional native Uplink builds and preserves Linux-only defaults", () => {
+  const host = process.arch === "x64" ? "x64" : "arm64";
+  assert.deepEqual(parseUplinkArgs([]), { force: false, darwinOnly: false, darwinArches: [] });
+  assert.deepEqual(parseUplinkArgs(["--darwin", "--force"]), { force: true, darwinOnly: false, darwinArches: [host] });
+  assert.deepEqual(parseUplinkArgs(["--darwin-only"]), { force: false, darwinOnly: true, darwinArches: [host] });
+  assert.deepEqual(parseUplinkArgs(["--darwin", "arm64,x64,arm64", "--darwin-only"]), {
+    force: false, darwinOnly: true, darwinArches: ["arm64", "x64"],
+  });
+  assert.deepEqual(parseUplinkArgs(["--darwin-only", "--darwin=x64"]).darwinArches, ["x64"]);
+  for (const args of [["--darwin", "bad"], ["--darwin="], ["--darwin=arm64,bad"], ["--unknown"]]) {
+    assert.throws(() => parseUplinkArgs(args), /Unsupported Darwin architecture|Unknown build-uplink/u);
+  }
+});
+
+test("includes both native Uplink executables in checksums and packaged file verification", isolated((dir) => {
+  const manifest = buildUplink(dir, darwinFixture, parseUplinkArgs(["--darwin=x64,arm64"]));
+  assert.deepEqual(manifest.artifacts.slice(2), [["arm64", "aarch64-apple-darwin"], ["x64", "x86_64-apple-darwin"]]
+    .map(([arch, target]) => ({
+      platform: "darwin", arch, target, file: `elo-uplink-darwin-${arch}.tar.gz`,
+      binarySha256: sha256(machO(arch)), archiveSha256: sha256(archive(machO(arch))),
+    })));
+  assert.deepEqual(createManifest(dir, { includeOptionalDarwin: false }).artifacts, manifest.artifacts.slice(0, 2));
+  assert.deepEqual(createManifest(dir, { darwinOnly: true }).artifacts, manifest.artifacts.slice(2));
+  assert.deepEqual(checkUplink(dir, (name) => readFileSync(join(dir, name))), manifest);
+  assert.throws(() => checkUplink(dir, (name) => name.includes("darwin-x64") ? Buffer.alloc(0) : readFileSync(join(dir, name))),
+    /Packaged Uplink file differs.*darwin-x64/u);
+  rmSync(join(dir, manifest.artifacts.at(-1).file));
+  assert.throws(() => checkUplink(dir), /manifest metadata or SHA-256 mismatch/u);
+}));
+
+test("validates optional Darwin files even when the manifest lists only Linux", isolated((dir) => {
+  const original = buildUplink(dir, fixture);
+  const file = join(dir, "elo-uplink-darwin-arm64.tar.gz");
+  for (const target of ["elo-uplink-linux-arm64.tar.gz", "missing.tar.gz"]) {
+    symlinkSync(join(dir, target), file);
+    assert.throws(() => checkUplink(dir), /Missing regular Uplink file/u);
+    rmSync(file);
+  }
+  mkdirSync(file);
+  assert.throws(() => checkUplink(dir), /Missing regular Uplink file/u);
+  rmSync(file, { recursive: true });
+  const binary = machO("arm64");
+  for (const bad of [
+    Buffer.from("corrupt"), archive(machO("x64")), archive(elf(183)), archive(binary.subarray(0, 31)),
+    archive(machO("arm64", 6)), archive(binary, { mode: 0o644 }), archive(binary, { mtime: new Date(1000) }),
+    archive(binary, { path: "another" }), archive(Buffer.concat([binary, Buffer.from("/home/fixture/source")])),
+  ]) {
+    writeFileSync(file, bad);
+    assert.throws(() => createManifest(dir), /header|Mach-O|only executable|developer home path/u);
+    assert.throws(() => checkUplink(dir));
+  }
+  rmSync(file);
+  assert.deepEqual(checkUplink(dir), original);
+}));
+
+test("Linux-only rebuilds drop previous Darwin archives even with the same version or --force", isolated((dir) => {
+  for (const [force, changes] of [
+    [false, {}], [false, { appVersion: "old" }], [false, { sourceHash: "0".repeat(64) }], [true, {}],
+  ]) {
+    const mixed = buildUplink(dir, darwinFixture, parseUplinkArgs(["--darwin=arm64,x64"]));
+    replaceManifest(dir, { ...mixed, ...changes });
+    const linux = buildUplink(dir, fixture, { force });
+    assert.deepEqual(linux.artifacts, mixed.artifacts.slice(0, 2));
+    assert.deepEqual(checkUplink(dir), linux);
+  }
+}));
+
+test("native-only staging carries a valid Linux pair and also permits a fresh Darwin output", isolated((root) => {
+  const options = parseUplinkArgs(["--darwin-only", "--darwin=arm64"]);
+  const dir = join(root, "mixed");
+  const linux = buildUplink(dir, fixture);
+  const both = buildUplink(dir, darwinFixture, { ...options, darwinArches: ["arm64", "x64"] });
+  assert.equal(both.artifacts.length, 4);
+  const mixed = buildUplink(dir, darwinFixture, options);
+  assert.equal(mixed.artifacts.length, 3);
+  assert.deepEqual(mixed.artifacts.slice(0, 2), linux.artifacts);
+  assert.deepEqual(checkUplink(dir), mixed);
+  assert.throws(() => buildUplink(dir, () => {}, options), /Missing requested/u);
+  const altered = elf(62);
+  altered[63] = 1;
+  writeFileSync(join(dir, linux.artifacts[0].file), archive(altered));
+  assert.throws(() => buildUplink(dir, darwinFixture, options), /SHA-256 mismatch/u);
+  rmSync(join(dir, linux.artifacts[0].file));
+  assert.throws(() => buildUplink(dir, darwinFixture, options), /Missing regular Uplink file/u);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, manifestName))), mixed);
+  const fresh = join(root, "native");
+  const darwin = buildUplink(fresh, darwinFixture, options);
+  assert.deepEqual(darwin.artifacts, mixed.artifacts.slice(2));
+  assert.deepEqual(createManifest(fresh, { darwinOnly: true }), darwin);
+  assert.throws(() => createManifest(fresh), /Missing regular Uplink file/u);
+  fixture(fresh);
+  assert.throws(() => buildUplink(fresh, darwinFixture, options), /Cannot preserve/u);
+}));
+
+test("native-only builds require current Linux inputs and recorded checksums even with --force", isolated((dir) => {
+  const linux = buildUplink(dir, fixture);
+  const publish = () => buildUplink(dir, darwinFixture, parseUplinkArgs(["--darwin-only", "--force"]));
+  for (const changes of [
+    { version: "old" }, { appVersion: "old" }, { protocolVersion: 1 }, { sourceHash: "0".repeat(64) },
+    { sourceHash: undefined }, { artifacts: linux.artifacts.slice(0, 1) },
+  ]) {
+    replaceManifest(dir, { ...linux, ...changes });
+    const before = readFileSync(join(dir, manifestName));
+    assert.throws(publish, /Cannot preserve/u);
+    assert.deepEqual(readFileSync(join(dir, manifestName)), before);
+  }
+  replaceManifest(dir, linux);
+  writeFileSync(join(dir, "SHA256SUMS"), "corrupt");
+  assert.throws(publish, /SHA-256 mismatch/u);
+  rmSync(join(dir, manifestName));
+  assert.throws(publish, /Missing regular Uplink file.*uplink-manifest/u);
+}));
 
 test("builds a reproducible protocol 2 manifest and checks both SHA-256 layers", isolated((root) => {
   const dir = join(root, "out", "uplink");
@@ -302,5 +432,7 @@ done
     const before = calls();
     run();
     assert.equal(calls(), before + 2);
+    assert.equal(readdirSync(dir).length, 4);
+    assert.match(run(), /verified archives/u);
   }));
 }

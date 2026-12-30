@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { uplinkChannels } from "../../../shared/uplink/channels";
 import type { UplinkCreateUpCommandResult, UplinkUpTicketSummary } from "../../../shared/uplink/contracts";
@@ -7,6 +7,7 @@ import { UplinkAddHostModal } from "./UplinkAddHostModal";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
 });
 
 function makeTicket(overrides: Partial<UplinkUpTicketSummary> = {}): UplinkUpTicketSummary {
@@ -18,8 +19,8 @@ function makeTicket(overrides: Partial<UplinkUpTicketSummary> = {}): UplinkUpTic
     autoSshKey: true,
     command: "curl -fsSL https://relay.example.com/dl/abc | sh",
     stage: "waiting-remote",
-    createdAt: "2026-12-17T06:00:00.000Z",
-    registrationExpiresAt: "2026-12-17T06:10:00.000Z",
+    createdAt: new Date().toISOString(),
+    registrationExpiresAt: new Date(Date.now() + 600_000).toISOString(),
     ...overrides,
   };
 }
@@ -67,9 +68,12 @@ describe("UplinkAddHostModal", () => {
     );
 
     const generateButton = await screen.findByRole("button", { name: "生成一行接入命令" });
+    expect(screen.getByRole("dialog", { name: "通过 up 命令添加 Linux / macOS 主机" })).toBeTruthy();
+    expect(screen.getByText(/Linux \/ macOS 主机的终端.*远程登录/)).toBeTruthy();
     fireEvent.click(generateButton);
 
     const commandEl = await screen.findByTestId("uplink-up-command");
+    expect(screen.getByText("在远端 Linux / macOS 终端执行以下命令：")).toBeTruthy();
     expect(commandEl.textContent).toContain("https://relay.example.com/dl/abc");
 
     fireEvent.click(screen.getByRole("button", { name: "复制命令" }));
@@ -109,6 +113,77 @@ describe("UplinkAddHostModal", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("artifacts_v1");
     expect(alert.textContent).toContain("by_token_v1");
+    expect(alert.textContent).toContain("reattest_v1");
+  });
+
+  it("warns when only reattest_v1 is missing", async () => {
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === uplinkChannels.upListTickets) return [];
+      if (channel === uplinkChannels.upCreateCommand) {
+        return { ticket: makeTicket(), relayCapabilities: ["artifacts_v1", "by_token_v1"] };
+      }
+    });
+    render(<UplinkAddHostModal open language="en" onClose={vi.fn()} invoke={invoke as never} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Generate one-line command" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("(reattest_v1)");
+  });
+
+  it.each([false, true])("only checks SSH ready for verified login on a partial host (sshLogin=%s)", async (sshLogin) => {
+    const pending = makeTicket({ stage: "verified", command: "", registrationExpiresAt: new Date(0).toISOString() });
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === uplinkChannels.upListTickets) return [pending];
+      if (channel === uplinkChannels.upPollTicket) {
+        return makeTicket({
+          ...pending, stage: "partial", localHostId: "host-local-1",
+          capabilities: {
+            checkedAt: pending.createdAt, controlOnline: true, sshLogin, remoteExec: sshLogin,
+            interactiveTerminal: sshLogin, daemonSocketForward: false, previewForward: false,
+            autopilotReverseForward: false, persistence: "launchd", warnings: [],
+          },
+        });
+      }
+    });
+    render(<UplinkAddHostModal open language="en" onClose={vi.fn()} invoke={invoke as never} />);
+    const check = await screen.findByRole("button", { name: "Check status now" });
+    expect(screen.queryByRole("button", { name: "Regenerate" })).toBeNull();
+    expect(screen.queryByTestId("uplink-up-command")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+    fireEvent.click(check);
+    await screen.findByText("Partially ready");
+    const ssh = screen.getByText("SSH ready");
+    expect(ssh.classList.contains("uplink-stage-chip--done")).toBe(sshLogin);
+    expect(Boolean(ssh.querySelector("svg"))).toBe(sshLogin);
+    expect(screen.queryByTestId("uplink-up-command")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+  });
+
+  it("expires a waiting command while open, keeps discovery available and regenerates a new ticket", async () => {
+    vi.useFakeTimers();
+    const ticket = makeTicket({
+      autoSshKey: false, withCore: false, registrationExpiresAt: new Date(Date.now() + 1_000).toISOString(),
+    });
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === uplinkChannels.upListTickets) return [ticket];
+      if (channel === uplinkChannels.upCancelTicket) return { ok: true };
+      if (channel === uplinkChannels.upCreateCommand) return {
+        ticket: makeTicket({ ticketId: "tkt_02", command: "fresh command" }),
+        relayCapabilities: ["artifacts_v1", "by_token_v1", "reattest_v1"],
+      };
+    });
+    await act(async () => {
+      render(<UplinkAddHostModal open language="en" onClose={vi.fn()} invoke={invoke as never} pollIntervalMs={60_000} />);
+    });
+    expect(screen.getByTestId("uplink-up-command").textContent).toBe(ticket.command);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(screen.getByRole("alert").textContent).toContain("expired");
+    expect(screen.queryByTestId("uplink-up-command")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Check status now" })).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Regenerate" })); });
+    expect(invoke).toHaveBeenCalledWith(uplinkChannels.upCancelTicket, { ticketId: ticket.ticketId });
+    expect(invoke).toHaveBeenCalledWith(uplinkChannels.upCreateCommand, { autoSshKey: false, withCore: false });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByTestId("uplink-up-command").textContent).toBe("fresh command");
   });
 
   it("resumes an existing pending ticket and allows cancelling it", async () => {
@@ -131,6 +206,9 @@ describe("UplinkAddHostModal", () => {
     );
 
     await screen.findByTestId("uplink-up-command");
+    expect(screen.getByRole("dialog", { name: "Add Linux / macOS host via up command" })).toBeTruthy();
+    expect(screen.getByText(/terminal on your Linux or macOS host.*Remote Login/)).toBeTruthy();
+    expect(screen.getByText("Run this command on your Linux or macOS host:")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Cancel ticket" }));
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith(uplinkChannels.upCancelTicket, { ticketId: "tkt_01" }),

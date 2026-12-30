@@ -504,18 +504,12 @@ fn previous_revoked(store: &Store, host_id: &str) -> bool {
 }
 
 impl UpArgs {
-    fn configure_core(&self, store: &Store, cfg: &mut HostConfig) -> Result<()> {
+    fn prepare_core(&self, store: &Store, cfg: &mut HostConfig) -> Result<()> {
         // A plain restart or re-attestation keeps the local opt-in and override.
         if self.with_core {
             cfg.core_enabled = true;
             if let Some(path) = &self.core_uds {
-                // The service can have a different working directory.
-                cfg.core_uds_path = Some(
-                    std::path::absolute(path)?
-                        .into_os_string()
-                        .into_string()
-                        .map_err(|_| "core UDS path must be UTF-8")?,
-                );
+                cfg.core_uds_path = Some(absolute_socket(path)?);
             }
         }
         if cfg.core_enabled {
@@ -523,6 +517,21 @@ impl UpArgs {
         }
         Ok(())
     }
+
+    fn configure_core(&self, store: &Store, cfg: &mut HostConfig) -> Result<()> {
+        // The service may have neither the installer's cwd nor XDG_RUNTIME_DIR.
+        if self.with_core && self.core_uds.is_none() && cfg.core_uds_path.is_none() {
+            cfg.core_uds_path = Some(absolute_socket(&cfg.core_socket(store)?)?);
+        }
+        self.prepare_core(store, cfg)
+    }
+}
+
+fn absolute_socket(path: &Path) -> Result<String> {
+    std::path::absolute(path)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "core UDS path must be UTF-8".into())
 }
 
 impl Ticket {
@@ -565,7 +574,8 @@ impl Ticket {
                 owner_pub: None,
                 root_epoch: None,
             });
-        options.configure_core(store, &mut cfg)?;
+        // Validate the requested target before consuming the ticket.
+        options.prepare_core(store, &mut cfg)?;
         if let Some(anchor) =
             Anchor::from_parts(&self.space_id, self.owner_pub.as_deref(), self.root_epoch)?
         {
@@ -695,9 +705,15 @@ pub async fn run(
     let ca = ca.map(std::path::absolute).transpose()?;
     let cfg = if let Some(ticket) = ticket {
         let probe = || Ssh::probe(&manager.user, options.ssh_port, Path::new("/etc/ssh"));
-        ticket
+        let mut cfg = ticket
             .register(&store, &manager, probe, ca, &options, HostConfig::relay)
-            .await?
+            .await?;
+        if options.with_core && cfg.core_uds_path.is_none() {
+            let _lock = store.lock().await?;
+            options.configure_core(&store, &mut cfg)?;
+            atomic(&store.path("config.json"), &serde_json::to_vec(&cfg)?)?;
+        }
+        cfg
     } else {
         let _lock = store.lock().await?;
         let path = store.path("config.json");

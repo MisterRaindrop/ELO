@@ -18,7 +18,11 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     var dir: WorkDirSelection = WorkDirSelection(name: "主目录", path: "~", isGit: false, branch: nil)
     var branch: String = "main"
     var availableBranches: [String] = ["main", NewWorkFlowModel.newWorktree]
-    var selectedAgentID: String = MinimalAgentOption.defaults[0].id
+    private var localAgentID = MinimalAgentOption.defaults[0].id
+    var selectedAgentID: String {
+        get { env.cloudProvider?.agent.id ?? localAgentID }
+        set { if env.cloudProvider == nil { localAgentID = newValue } }
+    }
     private var effortsByAgent: [String: MinimalEffortLevel] = [:]
     var effort: MinimalEffortLevel {
         get { selectedAgent.validEffort(effortsByAgent[selectedAgentID] ?? .auto) }
@@ -29,22 +33,57 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     var isSubmitting = false
     var errorMessage: String?
     var cloudEnvs: [WorkEnvSelection] = []
+    var cloudProjectID: String?
+    var isLoadingCloudProjects = false
+    var cloudProjectsError: String?
 
     @ObservationIgnored private var directoryTask: Task<Void, Never>?
     @ObservationIgnored private var cloudTask: Task<Void, Never>?
+    @ObservationIgnored private var projectsTask: Task<Void, Never>?
     @ObservationIgnored private var cloudVMs: [MobileCloudVmSummary] = []
 
-    var showsBranchChip: Bool { dir.isGit }
+    var showsBranchChip: Bool { env.cloudProvider == nil && dir.isGit }
 
     var selectedAgent: MinimalAgentOption {
-        MinimalAgentOption.defaults.first { $0.id == selectedAgentID } ?? MinimalAgentOption.defaults[0]
+        if let provider = env.cloudProvider { return provider.agent }
+        return MinimalAgentOption.defaults.first { $0.id == selectedAgentID } ?? MinimalAgentOption.defaults[0]
     }
 
     var canSubmit: Bool {
         !isSubmitting && !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    var subtitlePathLine: String { "\(env.label) · \(dir.path)" }
+    func selectedCloudProject(in store: WorkspaceStore) -> CloudProjectRecord? {
+        guard env.cloudProvider != nil, let cloudProjectID else { return nil }
+        return store.cloudProjects.first { $0.id == cloudProjectID }
+    }
+
+    func selectCloudProvider(_ provider: WorkCloudProvider, store: WorkspaceStore) {
+        let hostID = localHost(in: store)?.id ?? "local"
+        selectEnvironment(WorkEnvSelection(kind: .local, label: provider.label, hostID: hostID, cloudProvider: provider),
+                          store: store)
+    }
+
+    func refreshCloudProjects(store: WorkspaceStore) {
+        projectsTask?.cancel()
+        guard store.supportsCloudSessionStart else {
+            isLoadingCloudProjects = false
+            return
+        }
+        let connection = store.connectionGeneration
+        isLoadingCloudProjects = true
+        cloudProjectsError = nil
+        projectsTask = Task { [weak self] in
+            guard !Task.isCancelled, store.connectionGeneration == connection else { return }
+            do {
+                try await store.refreshCloudProjects()
+            } catch {
+                guard !Task.isCancelled, store.connectionGeneration == connection else { return }
+                self?.cloudProjectsError = error.localizedDescription
+            }
+            if !Task.isCancelled { self?.isLoadingCloudProjects = false }
+        }
+    }
 
     func bootstrap(store: WorkspaceStore, prefill: SessionCreationPrefill? = nil) {
         var next = WorkEnvSelection.localDefault
@@ -90,7 +129,15 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
 
     private func selectEnvironment(_ next: WorkEnvSelection, store: WorkspaceStore, directory: String?) {
         env = next
-        let projects = store.topology.projects(for: next.hostID)
+        if next.cloudProvider != nil {
+            directoryTask?.cancel()
+            errorMessage = nil
+            refreshCloudProjects(store: store)
+            return
+        }
+        projectsTask?.cancel()
+        isLoadingCloudProjects = false
+        let projects = store.topology.projects(for: next.hostID).filter { !$0.isCloudProject }
         let worktree: DerivedWorktree?
         if let directory {
             worktree = projects.lazy.flatMap(\.worktrees).first { $0.path == directory }
@@ -156,7 +203,7 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
     }
 
     func refreshBranches(store: WorkspaceStore) async {
-        guard store.isRemote, dir.isGit, env.kind != .cloud,
+        guard store.isRemote, showsBranchChip, env.kind != .cloud,
               store.capabilities.contains("remote-git:branches"), !Task.isCancelled else { return }
         let target = env
         let directory = dir
@@ -183,7 +230,13 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         defer { isSubmitting = false }
         errorMessage = nil
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let createWorktree = dir.isGit && branch == Self.newWorktree
+        let project = selectedCloudProject(in: store)
+        if env.cloudProvider != nil, cloudProjectID != nil, project == nil {
+            errorMessage = "云端项目已移除，请重新选择。"
+            return nil
+        }
+        let cloud = env.cloudProvider?.target(for: project)
+        let createWorktree = showsBranchChip && branch == Self.newWorktree
         let resolvedModel = selectedAgent.cliModel
         let resolvedEffort = selectedAgent.cliEffort(effort)
         let resolvedPermission: String = switch permission {
@@ -192,18 +245,20 @@ enum NewWorkPermissionMode: String, CaseIterable, Identifiable, Hashable, Sendab
         case .full: "full"
         }
         do {
+            if cloud != nil { try store.requireCloudSessionStart() }
             let (session, result) = try await store.startSession(
                 hostID: env.hostID,
-                directory: dir.path == "~" ? "" : dir.path,
-                name: dir.name,
+                directory: cloud == nil && dir.path != "~" ? dir.path : "",
+                name: cloud == nil ? dir.name : "",
                 agent: selectedAgent.agentCLI,
                 createWorktree: createWorktree,
                 worktreeTask: createWorktree ? String(trimmed.prefix(14)) : "",
-                worktreeBranch: dir.isGit && !createWorktree ? branch : "",
+                worktreeBranch: showsBranchChip && !createWorktree ? branch : "",
                 model: resolvedModel,
                 effort: resolvedEffort,
-                permission: resolvedPermission,
-                prompt: trimmed
+                permission: cloud == nil ? resolvedPermission : "",
+                prompt: trimmed,
+                cloud: cloud
             )
             // A launchError can flag an undelivered prompt even with "sent". Notices are informational.
             let message = result.launchError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

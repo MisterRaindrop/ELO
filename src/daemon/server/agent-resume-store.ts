@@ -12,7 +12,6 @@ import type { ShellMarkKind } from '../terminal/shell-marks'
 import type { DaemonLog } from '../shared/daemon-log'
 import { randomBytes, randomUUID } from 'node:crypto'
 import {
-  LAUNCH_ADOPTION_MS,
   checkedResumeRecord,
   isLaunchId,
   nextResumeRecord,
@@ -218,9 +217,9 @@ export class AgentResumeStore {
     const current = this.read(id)
     const noted = this.pending.get(id)
     const pendingLaunch =
-      noted && isLaunchId(launchId) && launchId === noted.launchId && now - noted.at <= LAUNCH_ADOPTION_MS ? noted.recipe : undefined
+      noted && isLaunchId(launchId) && launchId === noted.launchId ? noted.recipe : undefined
     const ownerAlive = Boolean(current?.running && current.pid > 1 && current.pid !== pid && this.processAlive(current.pid))
-    const next = nextResumeRecord(current, { agent, event, pid, facts, pendingLaunch, ownerAlive, now })
+    const next = nextResumeRecord(current, { agent, event, pid, facts, launchId, pendingLaunch, ownerAlive, now })
     if (!next || next === current) return
     if (pendingLaunch && next.launch === pendingLaunch) this.pending.delete(id)
     this.write(id, next)

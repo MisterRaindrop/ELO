@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import type { Language, SessionRecord } from "../../../shared/contracts";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import type { WorkspaceBoardDirectoryDepth } from "../../../shared/worktrees";
+import { CloudSessionBadge } from "../app/WorkspaceTitlebar";
 import { sessionDisplayName } from "../session/labels";
 import { sessionAgent } from "../session/projects";
 import { AgentGlyph, FolderIcon, HomeIcon, PlugIcon } from "../shell/icons";
@@ -218,6 +219,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
   const t = copy[language];
   const age = formatCompactAge(item.lastActivityAt);
   const isSingleTask = item.itemKind === "session" || item.itemKind === "chat";
+  const branch = item.taskSession?.cloud ? undefined : item.branch;
   const subRowsCount = isSingleTask ? 0 : item.sessions.length + item.chats.length;
   const visibleSessions = isSingleTask ? [] : item.sessions.slice(0, 4);
   const visibleChats = isSingleTask ? [] : item.chats.slice(0, 4);
@@ -549,6 +551,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
                 </>
               )}
               <span className="wb-card__title">{item.label}</span>
+              {item.taskSession?.cloud ? <CloudSessionBadge cloud={item.taskSession.cloud} language={language} /> : null}
               {!isSingleTask && item.isWorktree && item.isMain ? (
                 <span className="wb-card__home-icon" title={t.main} aria-label={t.main}>
                   <HomeIcon size={12} />
@@ -591,11 +594,11 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
             </div>
           </div>
 
-          {!folderPath && (showRepoSubtitle || showHostBadge || (isSingleTask && (item.branch || taskStateText))) ? (
+          {!folderPath && (showRepoSubtitle || showHostBadge || (isSingleTask && (branch || taskStateText))) ? (
             <div className="wb-card__meta">
               {isSingleTask && taskStateText ? <span className="wb-card__task-state">{taskStateText}</span> : null}
               {showRepoSubtitle ? <span className="wb-card__repo">{item.repoName}</span> : null}
-              {isSingleTask && item.branch ? <span className="wb-card__branch">⎇ {item.branch}</span> : null}
+              {isSingleTask && branch ? <span className="wb-card__branch">⎇ {branch}</span> : null}
               {showHostBadge ? <span className="wb-card__host">{item.hostName}</span> : null}
             </div>
           ) : null}
@@ -657,6 +660,7 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
                     {stateText ? " - " : ""}
                     {name}
                   </span>
+                  {session.cloud ? <CloudSessionBadge cloud={session.cloud} language={language} /> : null}
                   {rowAge ? <span className="wb-subrow__age">{rowAge}</span> : null}
                 </button>
               );
@@ -704,10 +708,11 @@ export const WorkspaceBoardCard = React.memo(function WorkspaceBoardCard({
       {hoverVisible ? createPortal(
         <div ref={hoverRef} id={hoverId} className="wb-hover-summary" role="tooltip">
           <strong className="wb-hover-summary__title">
-            {item.label}{item.branch && item.branch !== item.label ? ` · ${item.branch}` : ""}
+            {item.label}{branch && branch !== item.label ? ` · ${branch}` : ""}
+            {item.taskSession?.cloud ? <> <CloudSessionBadge cloud={item.taskSession.cloud} language={language} /></> : null}
           </strong>
           <div className="wb-hover-summary__path">{showHostBadge ? `${item.hostName} · ` : ""}{item.repoPath}</div>
-          {item.dirty || item.ahead || item.behind || subRowsCount ? (
+          {!item.taskSession?.cloud && (item.dirty || item.ahead || item.behind || subRowsCount) ? (
             <div className="wb-hover-summary__facts">
               {item.dirty ? <span>{t.dirty}</span> : null}
               {item.ahead ? <span>↑{item.ahead}</span> : null}

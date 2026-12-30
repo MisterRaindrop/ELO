@@ -3,8 +3,12 @@ import { hasReportedTurnState, hasUnknownTurnState, unknownTurnCopy, withoutGues
 import { createContext, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import type { AppMode } from "../app/workspace-helpers";
+import { cloudProjectLabel } from "../app/WorkspaceTitlebar";
 import type { AutopilotSidebarRun } from "../autopilot/AutopilotWorkspace";
 import { FlatProjectList } from "./FlatProjectList";
+import { cloudSessionCloseNote } from "./SessionDeleteDialog";
+import { showToast } from "../Toasts";
+import { ipcChannels, sessionCapabilities } from "../../../shared/contracts";
 import { buildFlatProjectGroups, projectSidebarRows, sortFlatProjectItems, type FlatProjectGroup, type FlatProjectItem } from "./flat-project-groups";
 import { SidebarViewSettingsPopover } from "./SidebarViewSettingsPopover";
 import { applySidebarViewSettings, groupSidebarView } from "./sidebar-view";
@@ -100,6 +104,7 @@ import {
   setWorktreeUnread,
   toggleWorktreeMuted,
   toggleWorktreePinned,
+  worktreeKey,
   worktreeLabel,
   type SidebarWorktreeView,
 } from "./worktree-groups";
@@ -287,6 +292,7 @@ export interface SessionHubProps {
   onHandToBot?(request: { label: string; sessions: readonly SessionRecord[] }): void;
   /** Orca-aligned "Continue in chat" action for terminal sessions running a chat-capable Agent. */
   onContinueSessionInChat?(session: SessionRecord): void;
+  onReconnectCloud?(session: SessionRecord): void;
   /** What Bots wait on the user for (approvals, questions, items): threads of the bell's activity view. */
   botNeeds?: { rows: readonly NeedsYouRow[]; onOpen(row: NeedsYouRow): void };
   /** What the bell counts, whenever it changes (the Dock badge shows it). */
@@ -375,6 +381,9 @@ const copy = {
     removeFromBoard: "移出看板",
     removeFromBoardHint: "仅从看板移出，不影响侧栏与本地文件",
     sessionMenu: "会话操作",
+    reconnectCloud: "重新连接云端",
+    openCloudWeb: "在网页端打开",
+    openCloudWebFailed: "无法打开云端网页",
     sessionTitle: "会话标题",
     renameSession: "重命名",
     restoreAutoTitle: "恢复自动标题",
@@ -466,6 +475,9 @@ const copy = {
     removeFromBoard: "Remove from Board",
     removeFromBoardHint: "Removes it from the board only. The sidebar and local files are unaffected.",
     sessionMenu: "Session actions",
+    reconnectCloud: "Reconnect to cloud",
+    openCloudWeb: "Open on the web",
+    openCloudWebFailed: "Could not open the cloud web app",
     sessionTitle: "Session title",
     renameSession: "Rename",
     restoreAutoTitle: "Restore auto title",
@@ -626,6 +638,50 @@ function SidebarActivity({ sources, runtimes, onAttentionCount, children }: {
   return <Activity.Provider value={activity}>{children}</Activity.Provider>;
 }
 
+// Keep cloud projects out of Git polling and worktree grouping. Their keys are
+// sidebar identities only, never a path to pass to a local directory action.
+function separateCloudProjects(folders: SidebarFolderView[], paneParents: Readonly<Record<string, string>>) {
+  const cloudDirectories = new Map<string, SidebarDirectoryView[]>();
+  const labels = new Map<string, string>();
+  const pollingFolders = folders.map((folder) => {
+    if (!folder.sessions.some((session) => cloudProjectLabel(session.cloud))) return folder;
+    const groups = new Map<string, SidebarDirectoryView>();
+    const bySession = new Map<string, SidebarDirectoryView>();
+    for (const session of folder.sessions) {
+      const { cloud } = session;
+      const label = cloudProjectLabel(cloud);
+      if (!label || !cloud || cloud.provider === "unknown" || paneParents[session.id]) continue;
+      const identity = cloud.projectId ? `id:${cloud.projectId}` : cloud.repo ? `repo:${cloud.repo.toLowerCase()}` : `name:${label}`;
+      const key = projectKey(folder.id, `cloud:${identity}`);
+      let group = groups.get(key);
+      if (!group) {
+        group = { key, hostId: folder.id, path: "", pinned: false, sessions: [], chats: [] };
+        groups.set(key, group);
+        labels.set(key, label);
+      } else if (cloud.projectName) {
+        labels.set(key, cloud.projectName);
+      }
+      bySession.set(session.id, group);
+    }
+    if (!groups.size) return folder;
+    const sessions = folder.sessions.filter((session) => {
+      const group = bySession.get(paneParents[session.id] ?? session.id);
+      if (!group) return true;
+      group.sessions.push(session);
+      return false;
+    });
+    cloudDirectories.set(folder.id, [...groups.values()]);
+    const directories = folder.directories.flatMap((directory) => {
+      const remaining = directory.sessions.filter((session) => !bySession.has(paneParents[session.id] ?? session.id));
+      if (remaining.length === directory.sessions.length) return [directory];
+      if (!remaining.length && !directory.chats.length && !directory.pinned) return [];
+      return [{ ...directory, sessions: remaining }];
+    });
+    return { ...folder, sessions, directories };
+  });
+  return { pollingFolders, cloudDirectories, labels };
+}
+
 export function SessionHub({
   hosts: sourceHosts,
   localUser,
@@ -698,6 +754,7 @@ export function SessionHub({
   botNeeds,
   onHandToBot,
   onContinueSessionInChat,
+  onReconnectCloud,
   onAttentionCount,
   worktrees: worktreeTools,
   worktreeDrivenMode = false,
@@ -751,14 +808,19 @@ export function SessionHub({
   const baseFolders = useMemo(() => deriveFolders(hosts, projects, chatList, paneParents, where), [hosts, projects, chatList, paneParents, where]);
   // Poll and resolve checkout actions for filed sessions too. File the resulting
   // rows only after filtering, so moving a session never loses its git context.
-  const pollingFolders = useMemo(
-    () => (projects.folders?.length ? deriveFolders(hosts, { ...projects, folders: undefined }, chatList, paneParents, where) : baseFolders),
+  const { pollingFolders, cloudDirectories, labels: cloudLabels } = useMemo(
+    () => separateCloudProjects(projects.folders?.length
+      ? deriveFolders(hosts, { ...projects, folders: undefined }, chatList, paneParents, where)
+      : baseFolders, paneParents),
     [baseFolders, hosts, projects, chatList, paneParents, where],
   );
   const localWorktreeState = useWorktreeOverviews(externalWorktreeState ? undefined : hosts);
   const worktreeState = externalWorktreeState ?? localWorktreeState;
   const overviews = worktreeState.overviews;
-  const folders = useMemo(() => groupWorktrees(pollingFolders, overviews, projects, paneParents, where), [pollingFolders, overviews, projects, paneParents, where]);
+  const folders = useMemo(() => groupWorktrees(pollingFolders, overviews, projects, paneParents, where).map((folder) => {
+    const cloud = cloudDirectories.get(folder.id);
+    return cloud ? { ...folder, directories: [...folder.directories, ...cloud] } : folder;
+  }), [pollingFolders, cloudDirectories, overviews, projects, paneParents, where]);
   const viewSettings = projects.sidebarViewSettings ?? {};
   const [viewNow, setViewNow] = useState(Date.now);
   useEffect(() => {
@@ -769,7 +831,8 @@ export function SessionHub({
   }, [viewSettings.hideInactiveDays, viewSettings.hideEmptyWorktreesDays, showProjects, sidebarVisible]);
   const visibleFolders = useMemo(() => applySidebarViewSettings(folders, projects.sidebarViewSettings, unreadCompletedSessionIds, viewNow, where, paneParents), [folders, projects.sidebarViewSettings, unreadCompletedSessionIds, viewNow, where, paneParents]);
   const allDirectoryPaths = useMemo(() => folders.flatMap((folder) => folder.directories.map((dir) => dir.path)), [folders]);
-  const directoryLabel = (directory: SidebarDirectoryView, host: HostRecord): string => formatDirectoryLabel(directory.path, host, viewSettings.directoryPathDepth ?? 1, allDirectoryPaths, t.unknownDirectory);
+  const directoryLabel = (directory: SidebarDirectoryView, host: HostRecord): string => cloudLabels.get(directory.key)
+    ?? formatDirectoryLabel(directory.path, host, viewSettings.directoryPathDepth ?? 1, allDirectoryPaths, t.unknownDirectory);
   /** The folder each session (panes too) and chat (`chat:<id>`) is in, by key. */
   const keyByItem = useMemo(() => {
     const map = new Map<string, string>();
@@ -1279,6 +1342,12 @@ export function SessionHub({
     const itemSortBy = viewSettings.sortBy ?? "recent";
     const depth = viewSettings.directoryPathDepth;
     for (const group of groups) {
+      const cloudLabel = cloudLabels.get(group.directoryKey);
+      if (cloudLabel) {
+        group.key = group.directoryKey;
+        group.repoKey = group.directoryKey;
+        group.repo = cloudLabel;
+      }
       group.items = sortFlatProjectItems(group, itemSortBy, projects.sessionOrders);
       const host = hostById.get(group.hostId)?.host;
       if (host && depth && depth !== 1 && group.directoryPath) {
@@ -1293,7 +1362,7 @@ export function SessionHub({
   }, [
     showProjects, visibleFolders, localUser, sessionNamesById, effectiveSessionTitlesById, unreadCompletedSessionIds,
     selectedProjectSessionId, activeProjectChatId, paneParents, overviews, language, projects, defaultWorkspaceStatuses,
-    viewSettings.sortBy, viewSettings.directoryPathDepth, hostById, allDirectoryPaths,
+    viewSettings.sortBy, viewSettings.directoryPathDepth, hostById, allDirectoryPaths, cloudLabels,
   ]);
   const flatGroups = flatView.groups;
   const containerOrder = (scope: string): string[] => {
@@ -1397,7 +1466,11 @@ export function SessionHub({
   const deletingWorktrees = useRef(new Set<string>());
   const requestWorktreeDelete = (target: WorktreeDeleteTarget): void => {
     const open = (): void => setWorktreeDialog({ kind: "delete", target });
-    if (confirmDeleteWorktree || !worktreeTools) { open(); return; }
+    const tree = worktreeByKey.get(worktreeKey(target.hostId, target.path))?.worktree;
+    if (confirmDeleteWorktree || !worktreeTools || tree?.sessions.some((session) => !sessionCapabilities(session).canQuickDeleteWorktree)) {
+      open();
+      return;
+    }
     const key = projectKey(target.hostId, target.path);
     if (deletingWorktrees.current.has(key)) return;
     deletingWorktrees.current.add(key);
@@ -1413,7 +1486,8 @@ export function SessionHub({
   });
 
   const hasActiveWorkIn = (worktree: SidebarWorktreeView): boolean =>
-    worktree.sessions.length > 0 || worktree.chats.some((chat) => chat.status !== "stopped" && chat.status !== "unavailable");
+    worktree.sessions.some((session) => sessionCapabilities(session).canSleepWorktree)
+    || worktree.chats.some((chat) => chat.status !== "stopped" && chat.status !== "unavailable");
 
   const sleepTargets = (targets: readonly SidebarWorktreeView[]): void => {
     if (!targets.length) return;
@@ -1445,6 +1519,12 @@ export function SessionHub({
       }
     }
     commitSleepingIfCurrent();
+  };
+
+  const botAction = (label: string, candidates: readonly SessionRecord[]) => {
+    if (!onHandToBot) return undefined;
+    const sessions = candidates.filter((session) => sessionCapabilities(session).canAdoptByBot);
+    return sessions.length ? () => onHandToBot({ label, sessions }) : undefined;
   };
 
   const worktreeMenu = (
@@ -1535,9 +1615,7 @@ export function SessionHub({
           onAddToBoard: () => commitProjects((current) => addWorkspaceBoardKeys(current, [worktree.key])),
           onRemoveFromBoard: () => commitProjects((current) => removeWorkspaceBoardKeys(current, worktree.entry.main ? [worktree.key, repoKey] : [worktree.key])),
           onSetStatus: (status) => commitProjects((current) => setWorktreeStatus(current, worktree.key, status)),
-          ...(onHandToBot ? {
-            onHandToBot: () => onHandToBot({ label: wtLabel, sessions: worktree.sessions }),
-          } : {}),
+          onHandToBot: botAction(wtLabel, worktree.sessions),
           onOpenIn: (target: WorktreeOpenInTarget) => {
             if (!worktreeTools) return;
             void Promise.resolve(worktreeTools.invoke(worktreeChannels.openIn, {
@@ -1688,6 +1766,10 @@ export function SessionHub({
       setMenu(undefined);
       action();
     };
+    const handToBotItem = (label: string, sessions: readonly SessionRecord[]) => {
+      const action = botAction(label, sessions);
+      return action ? <button type="button" role="menuitem" onClick={run(action)}>{t.handToBot}</button> : null;
+    };
     if (menu.kind === "chat") {
       const chat = chatList.find((candidate) => candidate.id === menu.id);
       if (!chat || !chats) return null;
@@ -1785,11 +1867,13 @@ export function SessionHub({
       const linkedTask = tasks.find((task) => task.sessionId === session.id)
         ?? (session.taskId ? tasks.find((task) => task.id === session.taskId) : undefined);
       const owningWorktree = sessionWorktreeById.get(session.id);
-      const canDeleteOwningWorktree = Boolean(worktreeTools && owningWorktree && !owningWorktree.entry.main);
+      const capabilities = sessionCapabilities(session);
+      const canDeleteOwningWorktree = Boolean(capabilities.canQuickDeleteWorktree && worktreeTools && owningWorktree && !owningWorktree.entry.main);
       const isSoleInWorktree = Boolean(
         canDeleteOwningWorktree
         && !paneParents[session.id]
-        && owningWorktree!.sessions.every((candidate) => candidate.id === session.id || paneParents[candidate.id] === session.id)
+        && owningWorktree!.sessions.every((candidate) => sessionCapabilities(candidate).canQuickDeleteWorktree
+          && (candidate.id === session.id || paneParents[candidate.id] === session.id))
         && owningWorktree!.chats.length === 0,
       );
       const deleteOwningWorktreeTarget = (): void => {
@@ -1803,6 +1887,7 @@ export function SessionHub({
       };
       const canContinueInChat = Boolean(
         onContinueSessionInChat
+        && capabilities.canHandoffToChat
         && isKeptSession(session)
         && isStructuredChatAgentId(sessionAgent(session)),
       );
@@ -1812,7 +1897,7 @@ export function SessionHub({
         <>
           {linkedTask && onOpenTask ? <button type="button" role="menuitem" onClick={run(() => onOpenTask(linkedTask))}>{t.openTask}: {linkedTask.title}</button> : null}
           {canRenameSession ? <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameSession}</button> : null}
-          {canRenameSession && hasCustomTitle ? <button type="button" role="menuitem" onClick={run(() => { void setSessionCustomTitle(session.id, "").catch(() => undefined); })}>{t.restoreAutoTitle}</button> : null}
+          {canRenameSession && hasCustomTitle && capabilities.canAutoTitle ? <button type="button" role="menuitem" onClick={run(() => { void setSessionCustomTitle(session.id, "").catch(() => undefined); })}>{t.restoreAutoTitle}</button> : null}
           <button
             type="button"
             role="menuitem"
@@ -1823,8 +1908,17 @@ export function SessionHub({
             {sessionInBoard ? t.removeFromBoard : t.addToBoard}
           </button>
           {canContinueInChat ? <button type="button" role="menuitem" title={t.continueInChatHint} onClick={run(() => onContinueSessionInChat?.(session))}>{t.continueInChat}</button> : null}
+          {capabilities.isCloud && onReconnectCloud ? (
+            <button type="button" role="menuitem" disabled={capabilities.cloudProvider === "unknown"}
+              onClick={run(() => onReconnectCloud(session))}>{t.reconnectCloud}</button>
+          ) : null}
+          {capabilities.webClientUrl ? (
+            <button type="button" role="menuitem" onClick={run(() => {
+              void window.moshi.invoke(ipcChannels.externalOpen, { url: capabilities.webClientUrl }).catch(() => showToast(t.openCloudWebFailed));
+            })}>{t.openCloudWeb}</button>
+          ) : null}
           {unread ? <button type="button" role="menuitem" onClick={run(() => onAcknowledgeSession(session.id))}>{t.markRead}</button> : null}
-          {onHandToBot ? <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: currentTitle, sessions: [session] }))}>{t.handToBot}</button> : null}
+          {handToBotItem(currentTitle, [session])}
           {isSoleInWorktree ? (
             <>
               <button
@@ -1847,7 +1941,7 @@ export function SessionHub({
             </>
           ) : (
             <>
-              <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteConnectionHint} onClick={run(() => onDeleteSession(session))}>{t.deleteConnection}</button>
+              <button type="button" role="menuitem" className="sidebar-menu__danger" title={capabilities.isCloud ? cloudSessionCloseNote(language) : t.deleteConnectionHint} onClick={run(() => onDeleteSession(session))}>{t.deleteConnection}</button>
               {canDeleteOwningWorktree ? (
                 <button
                   type="button"
@@ -1930,9 +2024,7 @@ export function SessionHub({
             </>
           ) : null}
           {directory.path && onCleanupWorktrees ? <button type="button" role="menuitem" onClick={run(() => onCleanupWorktrees({ hostId, directory: directory.path }))}>{t.cleanupWorktrees}</button> : null}
-          {onHandToBot && directory.sessions.length ? (
-            <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: projectName({ host: found.folder.host!.host, directory: directory.path }, t.unknownDirectory), sessions: directory.sessions }))}>{t.handToBot}</button>
-          ) : null}
+          {handToBotItem(projectName({ host: found.folder.host!.host, directory: directory.path }, t.unknownDirectory), directory.sessions)}
           {directory.worktrees?.worktrees.filter((tree) => tree.entry.main || tree.sleeping).map(checkoutActions)}
           {!viewSettings.hideHiddenWorktreesSection && directory.worktrees?.hidden.length ? (
             <HiddenWorktrees language={language} hidden={directory.worktrees.hidden}
@@ -1955,7 +2047,7 @@ export function SessionHub({
           {folderReorderMenu(folder)}
           <button type="button" role="menuitem" onClick={run(() => onNewSession({ folderId: folder.id }))}>{t.newSessionHere}</button>
           <button type="button" role="menuitem" onClick={() => setMenu({ ...menu, renaming: true })}>{t.renameFolder}</button>
-          {onHandToBot && folder.sessions.length ? <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: folder.name, sessions: folder.sessions }))}>{t.handToBot}</button> : null}
+          {handToBotItem(folder.name, folder.sessions)}
           <button type="button" role="menuitem" className="sidebar-menu__danger" title={t.deleteFolderHint} onClick={run(() => onProjectsChange(deleteFolder(projects, folder.id)))}>{t.deleteFolder}</button>
         </>
       );
@@ -1974,7 +2066,7 @@ export function SessionHub({
           ? <button type="button" role="menuitem" onClick={run(() => onConnectHost(host))}>{t.connectHost}</button>
           : <button type="button" role="menuitem" onClick={run(() => onSyncHost(host.id))}>{t.sync}</button>}
         {onCleanupWorktrees ? <button type="button" role="menuitem" onClick={run(() => onCleanupWorktrees({ hostId: host.id }))}>{t.cleanupWorktrees}</button> : null}
-        {onHandToBot && folder.sessions.length ? <button type="button" role="menuitem" onClick={run(() => onHandToBot({ label: folder.name, sessions: folder.sessions }))}>{t.handToBot}</button> : null}
+        {handToBotItem(folder.name, folder.sessions)}
         {renderUnattached(snapshot, unattached, folder.key)}
       </>
     );

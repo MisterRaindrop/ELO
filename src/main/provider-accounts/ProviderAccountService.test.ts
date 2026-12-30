@@ -212,6 +212,139 @@ describe("ProviderAccountStore", () => {
   });
 });
 
+describe("ProviderAccountService.resolveLaunchAccount", () => {
+  async function setup(platform?: NodeJS.Platform) {
+    const dataDirectory = await makeTempDir("elo-launch-account-");
+    const store = new ProviderAccountStore({ dataDirectory });
+    const service = new ProviderAccountService({ dataDirectory, store, platform });
+    return { dataDirectory, store, service };
+  }
+
+  it("resolves the system login, an explicit inactive profile and the active profile with their labels", async () => {
+    const { service, dataDirectory } = await setup();
+    const system = { status: "system", accountId: "system", label: expect.any(String), env: {}, unset: [] };
+    await expect(service.resolveLaunchAccount("codex")).resolves.toEqual(system);
+    const { account } = await service.addAccount("codex", "Work");
+    const managed = {
+      status: "managed", accountId: account.id, label: "Work",
+      env: { CODEX_HOME: path.join(dataDirectory, "provider-accounts", "codex", account.profileDirName) },
+      unset: [],
+    };
+    await expect(service.resolveLaunchAccount("codex", { accountId: account.id })).resolves.toEqual(managed);
+    await expect(service.resolveLaunchAccount("codex")).resolves.toEqual(system);
+    await service.activateAccount("codex", account.id);
+    await expect(service.resolveLaunchAccount("codex", { savedEnv: { OTHER: "value" } })).resolves.toEqual(managed);
+    await expect(service.resolveLaunchAccount("codex", { accountId: SYSTEM_ACCOUNT_ID })).resolves.toEqual(system);
+    await service.renameAccount("codex", account.id, "Team");
+    await expect(service.resolveLaunchAccount("codex")).resolves.toEqual({ ...managed, label: "Team" });
+  });
+
+  it("keeps Antigravity independent of Gemini and never claims ownership of unmanaged providers", async () => {
+    const { service, dataDirectory, store } = await setup();
+    const { account } = await service.addAccount("gemini", "Google");
+    await service.activateAccount("gemini", account.id);
+    await expect(service.resolveLaunchAccount("gemini")).resolves.toEqual({
+      status: "managed", accountId: account.id, label: "Google",
+      env: { GEMINI_CLI_HOME: path.join(dataDirectory, "provider-accounts", "gemini", account.profileDirName) },
+      unset: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    });
+    const reads = vi.spyOn(store, "get");
+    for (const agent of ["antigravity", "devin", "kimi"] as const) {
+      await expect(service.resolveLaunchAccount(agent, {
+        accountId: account.id, savedEnv: { GEMINI_CLI_HOME: "/custom" },
+      })).resolves.toEqual({ status: "unmanaged-provider", env: {}, unset: [] });
+    }
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it("reports explicit provider home overrides without attributing an account or echoing the value", async () => {
+    const { service } = await setup();
+    const { account } = await service.addAccount("codex", "Work");
+    await service.activateAccount("codex", account.id);
+    for (const accountId of [undefined, account.id, SYSTEM_ACCOUNT_ID]) {
+      const result = await service.resolveLaunchAccount("codex", {
+        accountId, savedEnv: { CODEX_HOME: "/custom/private" },
+      });
+      expect(result).toEqual({ status: "overridden", env: {}, unset: [], reason: expect.stringContaining("CODEX_HOME") });
+      expect(JSON.stringify(result)).not.toContain("/custom/private");
+    }
+    await expect(service.resolveLaunchAccount("claude", { savedEnv: { CLAUDE_CONFIG_DIR: "" } }))
+      .resolves.toMatchObject({ status: "overridden" });
+    const windows = await setup("win32");
+    await expect(windows.service.resolveLaunchAccount("codex", { savedEnv: { Codex_Home: "D:\\custom" } }))
+      .resolves.toMatchObject({ status: "overridden" });
+  });
+
+  it("reports a missing, deleted or wrong-provider account without substituting the active account", async () => {
+    const { service } = await setup();
+    const { account } = await service.addAccount("codex", "Deleted");
+    const other = await service.addAccount("codex", "Active");
+    await service.activateAccount("codex", other.account.id);
+    const missing = { status: "missing", accountId: account.id, reason: expect.any(String) };
+    await expect(service.resolveLaunchAccount("claude", { accountId: account.id })).resolves.toEqual(missing);
+    await service.removeAccount("codex", account.id);
+    await expect(service.resolveLaunchAccount("codex", { accountId: account.id })).resolves.toEqual(missing);
+    await expect(service.resolveLaunchAccount("codex", { accountId: "not-found" }))
+      .resolves.toEqual({ ...missing, accountId: "not-found" });
+    await expect(service.resolveLaunchEnv("codex", account.id)).resolves.toBeUndefined();
+  });
+
+  it("fails closed for missing or non-directory profiles while retaining legacy launch behavior", async () => {
+    const { service, dataDirectory } = await setup();
+    const { account } = await service.addAccount("codex", "Work");
+    await service.activateAccount("codex", account.id);
+    const profile = path.join(dataDirectory, "provider-accounts", "codex", account.profileDirName);
+    const unavailable = { status: "unavailable", accountId: account.id, reason: expect.any(String) };
+    await fs.rm(profile, { recursive: true });
+    await expect(service.resolveLaunchAccount("codex")).resolves.toEqual(unavailable);
+    await expect(service.resolveLaunchEnv("codex")).resolves.toEqual({ env: { CODEX_HOME: profile }, unset: [] });
+    await fs.writeFile(profile, "invalid");
+    await expect(service.resolveLaunchAccount("codex", { accountId: account.id })).resolves.toEqual(unavailable);
+    if (process.platform !== "win32") {
+      await fs.unlink(profile);
+      await fs.symlink(dataDirectory, profile, "dir");
+      await expect(service.resolveLaunchAccount("codex")).resolves.toEqual(unavailable);
+    }
+  });
+
+  it("reports unavailable on account store errors and retries without leaking error details", async () => {
+    const { service, store } = await setup();
+    vi.spyOn(store, "get").mockRejectedValueOnce(new Error("private details"));
+    const result = await service.resolveLaunchAccount("codex", { accountId: "work" });
+    expect(result).toEqual({ status: "unavailable", accountId: "work", reason: expect.any(String) });
+    expect(JSON.stringify(result)).not.toContain("private details");
+    await expect(service.resolveLaunchAccount("codex")).resolves.toMatchObject({ status: "system" });
+  });
+
+  it.each([
+    "{bad JSON",
+    JSON.stringify({ version: 2, activeAccounts: {}, accounts: [] }),
+    JSON.stringify({ version: 1, activeAccounts: { codex: "gone" }, accounts: [] }),
+    JSON.stringify({
+      version: 1, activeAccounts: { codex: "work" },
+      accounts: [{ provider: "codex", id: "work", label: "Work", profileDirName: "../invalid" }],
+    }),
+  ])("never treats damaged account state as a system login after recovery or restart (%#)", async (contents) => {
+    const { service, store, dataDirectory } = await setup();
+    await fs.writeFile(store.filePath, contents);
+    await expect(service.resolveLaunchAccount("codex")).resolves.toMatchObject({ status: "unavailable" });
+    const restarted = new ProviderAccountService({ dataDirectory, store: new ProviderAccountStore({ dataDirectory }) });
+    await expect(restarted.resolveLaunchAccount("codex")).resolves.toMatchObject({ status: "unavailable" });
+  });
+
+  it("does not trust a cached profile if the on-disk selection becomes inconsistent", async () => {
+    const { service, store } = await setup();
+    const { account } = await service.addAccount("codex", "Work");
+    await service.activateAccount("codex", account.id);
+    const saved = JSON.parse(await fs.readFile(store.filePath, "utf8"));
+    saved.accounts[0].profileDirName = "other";
+    await fs.writeFile(store.filePath, JSON.stringify(saved));
+    await expect(service.resolveLaunchAccount("codex")).resolves.toMatchObject({
+      status: "unavailable", accountId: account.id,
+    });
+  });
+});
+
 describe("ProviderAccountService", () => {
   it("keeps polling disabled after damaged settings recovery and restart until explicitly enabled", async () => {
     const dataDirectory = await makeTempDir("moshi-pa-recovery-");

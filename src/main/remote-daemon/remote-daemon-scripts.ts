@@ -126,12 +126,17 @@ function script(body: string): string {
 }
 
 const READ_HOST_FACTS = String.raw`
-out os "$(uname -s 2>/dev/null)"
+os=$(uname -s 2>/dev/null)
+out os "$os"
 out arch "$(uname -m 2>/dev/null)"
 out home "$HOME"
-libc=$(getconf GNU_LIBC_VERSION 2>/dev/null)
-if [ -z "$libc" ]; then libc=$(ldd --version 2>&1 | head -n 1); fi
-out libc "$libc"
+if [ "$os" = Darwin ]; then
+  out libc darwin
+else
+  libc=$(getconf GNU_LIBC_VERSION 2>/dev/null)
+  if [ -z "$libc" ]; then libc=$(ldd --version 2>&1 | head -n 1); fi
+  out libc "$libc"
+fi
 out root "$root"
 `;
 
@@ -189,16 +194,21 @@ for tool in tar gzip setsid nohup; do
   if command -v "$tool" >/dev/null 2>&1; then out tool "$tool"; fi
 done
 if [ "$(sha256_of /dev/null)" != none ]; then out tool sha256; fi
-kup=$(grep -hs '^[[:space:]]*KillUserProcesses[[:space:]]*=' /etc/systemd/logind.conf /etc/systemd/logind.conf.d/*.conf 2>/dev/null | tail -n 1 | sed 's/.*=[[:space:]]*//')
-# What logind actually runs with, when it can be asked; else the configuration files.
-live=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)
-case $live in
-  "b true") kup=yes ;;
-  "b false") kup=no ;;
-esac
-[ -n "$kup" ] || kup=unset
-out kill-user-processes "$kup"
-if [ -e "/var/lib/systemd/linger/$(id -un 2>/dev/null)" ]; then out linger yes; else out linger no; fi
+if [ "$os" = Darwin ]; then
+  out kill-user-processes unset
+  out linger no
+else
+  kup=$(grep -hs '^[[:space:]]*KillUserProcesses[[:space:]]*=' /etc/systemd/logind.conf /etc/systemd/logind.conf.d/*.conf 2>/dev/null | tail -n 1 | sed 's/.*=[[:space:]]*//')
+  # What logind actually runs with, when it can be asked; else the configuration files.
+  live=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)
+  case $live in
+    "b true") kup=yes ;;
+    "b false") kup=no ;;
+  esac
+  [ -n "$kup" ] || kup=unset
+  out kill-user-processes "$kup"
+  if [ -e "/var/lib/systemd/linger/$(id -un 2>/dev/null)" ]; then out linger yes; else out linger no; fi
+fi
 `}${READ_INSTALLED_VERSIONS}${String.raw`
 for dir in "$root"/runtimes/*/; do
   [ -f "$dir.verified" ] && out runtime "$(basename "$dir")"

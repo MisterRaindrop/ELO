@@ -19,14 +19,18 @@ import { promisify } from "node:util";
 import { ipcChannels, type CreateSessionResult, type HostRecord, type RemoteGitStatus, type StartSessionInput, type TerminalChunk, type TerminalShellEvent, type TmuxSessionInfo } from "../../shared/contracts";
 import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { isTerminalAgentId } from "../../shared/agent-catalog";
+import {
+  cloudAgentForProvider, cloudChannels, isValidCloudProjectId, parseCloudExecutionTarget, sessionCapabilities,
+  type CloudExecutionTarget, type CloudProviderOrUnknown, type SessionCapabilities,
+} from "../../shared/cloud-sessions";
 import { dailyChatChannels } from "../../shared/daily-chat";
 import { coreHostId } from "../../shared/execution-contracts";
 import { isLocalHost, savedSessionNames } from "../../shared/session-keeper";
 import { withMobileDailyChatSnapshotOptions } from "../daily-chat/daily-chat-service";
 import { currentLocalUser } from "../local-user";
 import { hostRoutedRunner, LocalCommandRunner } from "../remote/local-runner";
-import { parseStartSessionInput, startNewSession } from "../sessions/new-session";
-import { MOBILE_PROTOCOL, mobileCommands, mobilePathWithin, mobileProjectScope, mobileReadCommands, publicResult, type ResolveMobileProject } from "./protocol";
+import { parseStartSessionInput, startNewSession, type NewSessionDependencies } from "../sessions/new-session";
+import { MOBILE_PROTOCOL, mobileCommands, mobilePathWithin, mobileProjectScope, mobileReadCommands, publicResult, type mobileSnapshot, type ResolveMobileProject } from "./protocol";
 import { FOLDER_BYTES, FOLDER_CONTENT_TYPE, FOLDER_WIRE_BYTES, packFolder, unpackFolder } from "./folder-bundle";
 import type { PhoneTerminalScreen } from "../../shared/voice";
 import { VOICE_IMPORT_BYTES, type MobileVoiceLibrary } from "./mobile-voice-library";
@@ -44,7 +48,7 @@ import { MobileGlobalSearch } from "./mobile-global-search";
 import { guestRequestKind, handleGuestLinksRequest, MobileGuestLinksManager } from "./mobile-guest-links";
 import { MobileHandoff, MobileThreadRequestError } from "./mobile-handoff";
 import { MobileProjectScripts } from "./mobile-project-scripts";
-import { mobileHostServices, type MobileHostServices, type MobileSessionChat } from "./mobile-session-chat";
+import { canWriteMobileTerminal, mobileCloudReadOnlyMessage, mobileHostServices, type MobileHostServices, type MobileSessionChat } from "./mobile-session-chat";
 import { MobileWorkspaceTools } from "./mobile-workspace-tools";
 import { unchangedBotSnapshot } from "./mobile-bots";
 
@@ -98,6 +102,8 @@ interface PendingTerminal {
 type TerminalSubscriber = { schedule: () => void; end: () => void; destroy: () => void };
 interface TerminalStream {
   authority?: AuthorityScreen;
+  /** Keep cloud restrictions on an attachment even if it disappears from the workspace. */
+  cloudProvider?: CloudProviderOrUnknown;
   /** First replay cursor of the latest incomplete reset, if any. */
   truncatedAt?: number;
   unsubscribeShell?: () => void;
@@ -192,10 +198,21 @@ export interface MobileServerOptions {
 async function registerMobileHostCommands(
   commands: MobileServerOptions["commands"], dataDirectory: string, now: () => number, directEndpoints: () => number,
   sharedCheckpoints?: MobileCheckpoints,
-): Promise<void> {
+): Promise<MobileHostServices | undefined> {
   // Only the in-process chat handler recognizes this symbol. The phone can send JSON only.
   const readChat = commands.get("mobile:session-chat");
   const services = await readChat?.(mobileHostServices) as MobileHostServices | undefined;
+  const cloudProjects = services?.cloudProjects;
+  if (cloudProjects) {
+    // Prefer the desktop handlers when the IPC registry already shares this store.
+    if (!commands.has(cloudChannels.projectsList)) commands.set(cloudChannels.projectsList, () => cloudProjects.list());
+    if (!commands.has(cloudChannels.projectsSave)) commands.set(cloudChannels.projectsSave, (value) => cloudProjects.save(value));
+    if (!commands.has(cloudChannels.projectsDelete)) commands.set(cloudChannels.projectsDelete, async (value) => {
+      const { id } = object(value);
+      if (!isValidCloudProjectId(id)) throw new Error("无效的云端项目 ID / Invalid cloud project ID");
+      return { removed: await cloudProjects.remove(id) };
+    });
+  }
   const threadInput = (sessionId: string) => {
     const host = services?.snapshot?.().hosts.find(({ sessions }) => sessions.some(({ id }) => id === sessionId))?.host;
     return host && { hostId: host.id, sessionId };
@@ -240,7 +257,7 @@ async function registerMobileHostCommands(
   if (doctorBridge?.updateCliTool) commands.set("mobile:cli-update", (value) => doctor.cliUpdate(value));
   commands.set("mobile:env-doctor", () => doctor.doctor());
 
-  if (commands.has("mobile:agent-history") && commands.has("remote-git:worktrees")) return;
+  if (commands.has("mobile:agent-history") && commands.has("remote-git:worktrees")) return services;
   const hosts = () => services?.snapshot?.().hosts.map(({ host }) => host) ?? [];
   const findHost = (id: string) => hosts().find((host) => host.id === id);
   const git = new MobileGitActions(services?.runner, findHost);
@@ -250,7 +267,7 @@ async function registerMobileHostCommands(
   commands.set("remote-git:issues", (value) => git.issues(value));
   commands.set("remote-git:pr-comments", (value) => git.prComments(value));
 
-  if (!services?.snapshot || !services.runner || commands.has("mobile:agent-history")) return;
+  if (!services?.snapshot || !services.runner || commands.has("mobile:agent-history")) return services;
   const { snapshot, runner, backends } = services;
   commands.set("remote-git:commit", (value) => git.commit(value));
   commands.set("remote-git:push", (value) => git.push(value));
@@ -296,8 +313,18 @@ async function registerMobileHostCommands(
   });
 
   const createTerminal = commands.get(ipcChannels.tmuxCreate), saveSession = commands.get(ipcChannels.sessionCreate);
+  const saveLocalSession: NewSessionDependencies["sessions"]["create"] | undefined = saveSession && (async (host, input) => {
+    // The public IPC handler completes the keeper handoff for ordinary local sessions.
+    const result = await saveSession(input) as CreateSessionResult;
+    const session = result.hosts.find((entry) => entry.host.id === host.id)?.sessions.find(({ id }) => id === result.createdSessionId);
+    if (!session) throw new Error("The new agent session was not recorded in the workspace.");
+    return session;
+  });
   const startMobileSession = async (start: StartSessionInput, label?: string) => {
-    if (!backends || !createTerminal || !saveSession) throw new Error("Launching an agent session is unavailable.");
+    // Cloud metadata and account identity must never pass through external session:create.
+    const create = start.cloud ? services.createInternalSession : saveLocalSession ?? services.createInternalSession;
+    if (!backends || !createTerminal || !create) throw new Error("Launching an agent session is unavailable.");
+    if (start.cloud?.projectId && !services.cloudProjects) throw new Error("云端项目存储不可用 / Cloud project store unavailable");
     const hostEntry = snapshot().hosts.find(({ host }) => host.id === start.hostId);
     if (!hostEntry) throw new Error("Session host not found.");
     return startNewSession({
@@ -306,17 +333,14 @@ async function registerMobileHostCommands(
         get: (id) => backends.get(id),
         createSession: async (_host, input) => await createTerminal(input) as TmuxSessionInfo,
       },
-      sessions: {
-        create: async (host, input) => {
-          // The IPC handler saves the keeper and worktree details and reloads manual sessions.
-          const result = await saveSession({ ...input, name: label ?? input.name }) as CreateSessionResult;
-          const session = result.hosts.find((entry) => entry.host.id === host.id)?.sessions.find(({ id }) => id === result.createdSessionId);
-          if (!session) throw new Error("The new agent session was not recorded in the workspace.");
-          return session;
-        },
-      },
+      sessions: { create: (host, input) => create(host, label === undefined ? input : { ...input, name: label }) },
       commands: runner,
-      ...(services.launchDefaults ? { launchDefaults: services.launchDefaults } : {}),
+      launchDefaults: services.launchDefaults,
+      cloudProjects: services.cloudProjects,
+      cloudPolicyStore: services.cloudPolicyStore,
+      resolveLaunchAccount: services.resolveLaunchAccount,
+      aiProxyEnv: services.aiProxyEnv,
+      localImageDirectory: services.localImageDirectory,
     }, hostEntry.host, start, hostEntry.sessions.flatMap(savedSessionNames));
   };
   const inspectGit = commands.get(ipcChannels.remoteGitInspect);
@@ -326,6 +350,7 @@ async function registerMobileHostCommands(
       hosts: hosts.map(({ host }) => ({ id: host.id, name: host.displayName })),
       sessions: hosts.flatMap(({ sessions }) => sessions.map((session) => ({
         id: session.id, hostID: session.hostId, name: session.displayName ?? session.remoteSessionId,
+        cloud: session.cloud,
         directory: session.cwd || session.worktree?.path, agentType: session.agentType, lastActivityAt: session.lastActivityAt,
       }))),
     };
@@ -364,19 +389,38 @@ async function registerMobileHostCommands(
 
   const launch = backends && createTerminal && saveSession ? mobileHistoryLauncher(snapshot, backends, runner, createTerminal, saveSession) : undefined;
   const history = new MobileAgentHistory(hosts, launch);
-  commands.set("mobile:agent-history", (value) => history.list(value));
+  commands.set("mobile:agent-history", async (value) => {
+    // A directory-wide history request has no target. Never substitute it for a cloud session's history.
+    if (value && typeof value === "object" && "sessionId" in value && typeof value.sessionId === "string") {
+      const session = snapshot().hosts.flatMap(({ sessions }) => sessions).find(({ id }) => id === value.sessionId);
+      const capabilities = sessionCapabilities(session);
+      if (!capabilities.canUseLocalTranscript) throw cloudReadOnly(capabilities);
+    }
+    return history.list(value);
+  });
   if (launch) {
+    commands.set("mobile:session-resume", (value) => history.start(value, "resume"));
+    commands.set("mobile:session-fork", (value) => history.start(value, "fork"));
+  }
+  if (backends && createTerminal && (saveSession || services.createInternalSession)) {
     commands.set("mobile:session-start", async (value) => {
-      const input = object(value);
-      const { agent, worktreeBase } = input;
+      const input = mobileCreationInput(value, "mobile:session-start");
+      const { agent, cloud, worktreeBase } = input;
+      let hostId = input.hostId;
+      if (cloud && (hostId === undefined || hostId === "local")) {
+        const local = hosts().find((host) => isLocalHost(host, localUser));
+        if (!local) throw new Error("云端会话需要本机主机 / Local session host not found.");
+        hostId = local.id;
+      }
       const normalizedAgent = agent === undefined || (typeof agent === "string" && !agent.trim())
-        ? "shell"
+        ? (cloud ? cloudAgentForProvider(cloud.provider) : "shell")
         : typeof agent === "string" && agent.trim().toLowerCase() === "agy"
           ? "antigravity"
           : agent;
       // Translate the phone's worktree options before applying desktop validation.
       const start = parseStartSessionInput({
         ...input,
+        hostId,
         agent: normalizedAgent,
         taskName: input.worktreeTask ?? input.taskName,
         branchName: input.worktreeBranch ?? input.branchName,
@@ -399,8 +443,6 @@ async function registerMobileHostCommands(
         ...(outcome.worktree ? { worktree: outcome.worktree.outcome } : {}),
       };
     });
-    commands.set("mobile:session-resume", (value) => history.start(value, "resume"));
-    commands.set("mobile:session-fork", (value) => history.start(value, "fork"));
     commands.set("mobile:session-handoff", (value) => handoff.handoff(value));
     commands.set("mobile:issue-thread-launch", async (value) => {
       // Reject an invalid launch target before the issue handler can create a worktree.
@@ -409,9 +451,23 @@ async function registerMobileHostCommands(
       return handoff.launchIssueThread(value);
     });
   }
+  return services;
 }
 
 class RequestError extends Error { constructor(readonly status: number, message: string, readonly code?: string) { super(message); } }
+function mobileCreationInput(
+  value: unknown, command: typeof ipcChannels.sessionCreate | "mobile:session-start",
+): Record<string, unknown> & { cloud?: CloudExecutionTarget } {
+  const input = object(value);
+  if (Object.hasOwn(input, "accountId") || (command === ipcChannels.sessionCreate && Object.hasOwn(input, "cloud"))) {
+    throw new RequestError(403, "会话账号由主机选择，session:create 不能指定云端目标。", "cloud_session_desktop_only");
+  }
+  // An explicit null must not turn a requested cloud launch into a local shell.
+  if (Object.hasOwn(input, "cloud")) return { ...input, cloud: parseCloudExecutionTarget(input.cloud) };
+  return input;
+}
+const cloudReadOnly = (capabilities: SessionCapabilities) =>
+  new RequestError(403, mobileCloudReadOnlyMessage(capabilities), "cloud_session_read_only");
 const projectForbidden = () => new RequestError(403, "此设备没有该项目的访问权限", "project_forbidden");
 const readOnlyForbidden = () => new RequestError(403, "此设备只有读取权限", "device_read_only");
 function projectRestricted(device: Device): boolean {
@@ -531,6 +587,7 @@ export class MobileServer {
   private globalAttempts?: { count: number; at: number };
   private pairing?: Pairing;
   private readonly replayBudget = new TerminalReplayBudget();
+  private hostServices?: MobileHostServices;
   private streams = new Map<string, TerminalStream>();
   private readonly terminalMirrors = new TerminalMirrors();
   private requests = new Map<string, { fingerprint: string; result: Promise<unknown>; completedAt?: number }>();
@@ -634,6 +691,9 @@ export class MobileServer {
       ...[...mobileCommands].filter((name) => this.options.commands.has(name) &&
         (!readOnly || mobileReadCommands.has(name)) &&
         (!scoped || supportsScopedCommand(name))),
+      // This flag extends session-start's input. It is not a separate callable command.
+      ...(!limited && this.hostServices?.createInternalSession && this.options.commands.has("mobile:session-start")
+        ? ["mobile:cloud-session-start"] : []),
       ...(!limited ? ["mobile:warm-terminal-pool", "mobile:terminal-resume", "mobile:terminal-stream"] : []),
       ...(!scoped ? ["mobile:events"] : []),
       ...(!scoped && this.directEndpoints().length ? ["mobile:direct-upgrade"] : []),
@@ -650,7 +710,7 @@ export class MobileServer {
   async start(): Promise<void> {
     if (this.active) return;
     if (this.failClosed) throw new Error("上次撤销未能保存，请重试撤销");
-    await registerMobileHostCommands(this.options.commands, this.options.dataDirectory, this.now, () => this.directEndpoints().length, this.options.checkpoints);
+    this.hostServices = await registerMobileHostCommands(this.options.commands, this.options.dataDirectory, this.now, () => this.directEndpoints().length, this.options.checkpoints);
     const workspace = new MobileWorkspaceTools({
       hubVersion: this.options.version, now: this.now,
     });
@@ -1027,6 +1087,22 @@ export class MobileServer {
     if (!stream || stream.owner !== device.id) throw terminalAttachmentExpired();
     stream.touchedAt = this.now(); return stream;
   }
+  private workspaceSession(hostId: string, sessionId: string) {
+    const workspace = this.options.snapshot() as Partial<ReturnType<typeof mobileSnapshot>> | undefined;
+    return workspace?.sessions?.find((session) => session.id === sessionId && session.hostID === hostId);
+  }
+  private terminalCapabilities(hostId: string, sessionId: string, attachedProvider?: CloudProviderOrUnknown) {
+    // Use the live main-process record without rebuilding the phone's entire workspace on each key.
+    let provider = attachedProvider;
+    if (provider !== "unknown") {
+      const snapshot = this.hostServices?.snapshot?.();
+      const live = snapshot
+        ? snapshot.hosts.find(({ host }) => host.id === hostId)?.sessions.find(({ id }) => id === sessionId)?.cloud?.provider
+        : this.workspaceSession(hostId, sessionId)?.cloudProvider;
+      provider = live ?? attachedProvider;
+    }
+    return sessionCapabilities(provider ? { cloud: { provider } } : undefined);
+  }
   private async scopedFilePath(scope: ProjectScope, hostId: unknown, path: unknown): Promise<string> {
     // This resolver runs on the Mac. An SSH host requires a scope-aware filesystem adapter.
     if (typeof path !== "string" || path.length > 4096 || path.trim() !== path ||
@@ -1207,14 +1283,13 @@ export class MobileServer {
     const reused = stream !== undefined;
     if (!stream) {
       // The mobile workspace reports both tmux and daemon sessions as tmux.
-      const workspace = this.options.snapshot() as { sessions?: Array<{ id: string; hostID: string; kind: string }> } | undefined;
-      const attachable = workspace?.sessions?.some((session) =>
-        session.id === input.sessionId && session.hostID === input.hostId && session.kind === "tmux") ?? false;
+      const session = this.workspaceSession(input.hostId, input.sessionId);
+      const attachable = session?.kind === "tmux";
       const entry: PendingTerminal = { hostId: input.hostId, sessionId: input.sessionId, cancelled: false };
       pending.add(entry);
       this.opening.set(device.id, pending);
       try {
-        const opening = this.openTerminalStream(device, input, { attachmentId, attachable }, entry);
+        const opening = this.openTerminalStream(device, input, { attachmentId, attachable, cloudProvider: session?.cloudProvider }, entry);
         if (attachable) entry.shared = opening;
         stream = await opening;
       } finally {
@@ -1224,7 +1299,7 @@ export class MobileServer {
     }
     return { connectionId: stream.connectionId, transport: stream.transport, attachmentId: stream.attachmentId, generation: stream.generation, reused };
   }
-  private async openTerminalStream(device: Device, input: Parameters<MobileTerminal["open"]>[0], attachment: { attachmentId?: string; attachable: boolean }, entry: PendingTerminal): Promise<TerminalStream> {
+  private async openTerminalStream(device: Device, input: Parameters<MobileTerminal["open"]>[0], attachment: { attachmentId?: string; attachable: boolean; cloudProvider?: CloudProviderOrUnknown }, entry: PendingTerminal): Promise<TerminalStream> {
     const pending = this.opening.get(device.id)!.size;
     const owned = [...this.streams.values()].filter((stream) => stream.owner === device.id);
     if (pending + owned.length > MAX_TERMINALS_PER_DEVICE) {
@@ -1238,7 +1313,7 @@ export class MobileServer {
       this.options.terminal.close(result.connectionId); throw new RequestError(401, "设备授权已失效，请重新配对");
     }
     const stream: TerminalStream = {
-      ...result, ...input, owner: device.id, attachable: attachment.attachable,
+      ...result, ...input, owner: device.id, attachable: attachment.attachable, cloudProvider: attachment.cloudProvider,
       attachmentId: attachment.attachmentId ?? randomUUID(), generation: randomUUID(),
       replay: new MobileTerminalReplay(this.replayBudget, "identityScope" in device), touchedAt: this.now(),
     };
@@ -1640,9 +1715,19 @@ export class MobileServer {
         if (!mobileCommands.has(command)) throw new RequestError(404, "当前 Mac 版本不支持这项操作");
         if (device.accessMode === "read-only" && !mobileReadCommands.has(command)) throw readOnlyForbidden();
         const scope = this.projectScope(device);
-        const commandInput = scope ? await this.scopedCommandInput(scope, command, body.input) : body.input;
+        const scopedInput = scope ? await this.scopedCommandInput(scope, command, body.input) : body.input;
         const run = this.options.commands.get(command);
         if (!run) throw new RequestError(404, "当前 Mac 版本不支持这项操作");
+        // Also cover pre-registered commands that don't use the built-in mobile launcher.
+        const commandInput = command === ipcChannels.sessionCreate || command === "mobile:session-start"
+          ? mobileCreationInput(scopedInput, command) : scopedInput;
+        if (command === "mobile:session-upload-directory") {
+          const { hostId, sessionId } = object(commandInput);
+          if (typeof hostId === "string" && typeof sessionId === "string") {
+            const capabilities = this.terminalCapabilities(hostId, sessionId);
+            if (!capabilities.canPasteLocalImagePath) throw cloudReadOnly(capabilities);
+          }
+        }
         // Uploading Mac filesystem paths is never a mobile file-transfer API.
         // Durable creation keeps the request quota and concurrent coalescing,
         // but its store receipt makes failures safe to retry immediately.
@@ -1776,12 +1861,18 @@ export class MobileServer {
             }
             return await reply(terminalOutputAfter(stream, Number(cursor), relay ? TERMINAL_RELAY_POLL_BYTES : undefined));
           }
-          case "/v1/terminal/write":
-            if (typeof body.data !== "string" || !body.data.length || body.data.length > 64_000) throw new RequestError(400, "终端输入无效");
+          case "/v1/terminal/write": {
+            const { data } = body;
+            if (typeof data !== "string" || !data.length || data.length > 64_000) throw new RequestError(400, "终端输入无效");
             await this.once(device, body, async () => {
-              this.options.terminal.write(id, body.data as string);
-              if (/[\r\n]/u.test(body.data as string)) this.options.terminalActivity?.(stream.sessionId, "input");
-            }); break;
+              const capabilities = this.terminalCapabilities(stream.hostId, stream.sessionId, stream.cloudProvider);
+              stream.cloudProvider = capabilities.cloudProvider;
+              if (!canWriteMobileTerminal(capabilities, data)) throw cloudReadOnly(capabilities);
+              this.options.terminal.write(id, data);
+              if (/[\r\n]/u.test(data)) this.options.terminalActivity?.(stream.sessionId, "input");
+            });
+            break;
+          }
           case "/v1/terminal/resize": {
             const columns = dimension(body.columns), rows = dimension(body.rows);
             this.resizeStream(stream, columns, rows);

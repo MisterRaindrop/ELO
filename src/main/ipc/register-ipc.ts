@@ -1,7 +1,14 @@
 import { DaemonConnectionError, DaemonRequestError } from "../daemon/daemon-client";
 import { TerminalOpenCancelledError, TerminalSessionEndedError } from "../terminal/TerminalSessionEndedError";
 import { opaqueBackground, saveWindowMaterial } from "../bootstrap/performance-window";
+import { resolveLocalCliHost } from "../bootstrap/connectors-bootstrap";
 import { appearanceChannels } from "../../shared/settings/appearance-channels";
+import {
+  cloudAgentForProvider, cloudChannels, cloudDesktopOnlyChannels, isValidCloudProjectId, isValidCloudRemoteId, parseCloudSessionRef,
+  type AgyCloudStatus, type CloudProjectRecord, type CloudProvider, type CloudReconnectInput, type CloudReconnectResult,
+  type CodexCloudStatus, type DeleteCloudProjectInput, type SaveCloudProjectInput,
+} from "../../shared/cloud-sessions";
+import { buildConfiguredProxyEnv } from "../../shared/network/network-proxy";
 import {
   findDefaultConfigPath,
   listInstalledFontSuggestions,
@@ -12,10 +19,12 @@ import {
 } from "../terminal/config-import";
 import { registerTerminalSettingsIpc, type TerminalSettingsIpcDeps } from "./register-terminal-settings-ipc";
 import { terminalSettingsInvokeChannels } from "../../shared/settings/terminal-channels";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix } from "node:path";
+import { promisify } from "node:util";
 import {
   app,
   BrowserWindow,
@@ -101,6 +110,7 @@ import { registerMcpAppsIpc, type McpAppServerProvider } from "../mcp/mcp-apps-i
 import { resolveLaunchSelection } from "../../shared/agent-launch-selection";
 import { agentPermissions, isStructuredChatAgentId, isTerminalAgentId, terminalAgentIds, terminalAgentLabel, type TerminalAgentId } from "../../shared/agent-catalog";
 import { parseCommandOverride, parseExtraArgs, type AgentLaunchDefaults } from "../../shared/agent-launch-defaults";
+import { privateLaunchEnvironment } from "../../shared/agent-launch-environment";
 import { isSafeAccountId, SYSTEM_ACCOUNT_ID, type ProviderAccountLaunchEnv } from "../../shared/provider-accounts";
 import type { GitActionsService } from "../workbench/git-actions";
 import { registerGitActionsIpc } from "./register-git-actions-ipc";
@@ -110,12 +120,22 @@ import { releaseOnRendererReset } from "../desktop-lifecycle";
 import { isAllowedExternalUrl } from "../external-links";
 import { daemonKeeperAvailable, hostConnectionKey, isLocalHost, listedSessionTarget, savedSessionNames, type LocalHostFields } from "../../shared/session-keeper";
 import { currentLocalUser } from "../local-user";
+import { currentAiProxySettings } from "../login-environment";
 import type { HostStore, KeychainService } from "../hosts";
 import { readSshConfig } from "../hosts/ssh-config";
 import { sshConfigChannels, type SshConfigRead } from "../../shared/ssh-config";
-import { sessionTarget, type ManualSessionStore, type SessionBackend, type SessionBackends, type SidebarProjectStore, type TerminalLayoutStore } from "../sessions";
+import { sessionBackendId, sessionTarget, type ManualSessionStore, type SessionBackend, type SessionBackends, type SidebarProjectStore, type TerminalLayoutStore } from "../sessions";
 import { createSplitSession } from "../sessions/terminal-split";
-import { parseStartSessionInput, startNewSession } from "../sessions/new-session";
+import { parseStartSessionInput, startNewSession, type NewSessionDependencies } from "../sessions/new-session";
+import { isCloudAllowedForProject, type CloudExecutionPolicyStore } from "../sandbox/CloudExecutionPolicyStore";
+import type { CloudProjectStore } from "../sessions/CloudProjectStore";
+import { readAgentSandboxSettings, shellWord } from "../sessions/agent-launch";
+import { getAgyCloudStatus } from "../sessions/agy-cloud-status";
+import { getCodexCloudStatus, type CodexCloudStatusOptions } from "../sessions/codex-cloud-status";
+import {
+  buildAgyCloudReconnectCommand, buildCodexCloudReconnectCommand, resolveAgyCloudLaunchEnv, resolveCodexCloudLaunchEnv,
+} from "../sessions/cloud-launch";
+import { isShellCommand } from "../../daemon/agent/agent-state";
 import type { SessionBackendId } from "../sessions/session-backend";
 import type { RemoteCommandRunner } from "../remote";
 import type { BoardStageStore, TaskStore } from "../tasks";
@@ -219,6 +239,12 @@ export interface IpcDependencies {
   hostCommands?: RemoteCommandRunner;
   /** 设置 › Agent 启动: extra arguments and environment every new session's Agent gets. */
   agentLaunchDefaults?: () => Promise<AgentLaunchDefaults>;
+  cloudPolicyStore?: Pick<CloudExecutionPolicyStore, "get" | "set">;
+  cloudProjects?: Pick<CloudProjectStore, "list" | "get" | "save" | "remove"> & { ensureRepoStub?: CloudProjectStore["ensureRepoStub"] };
+  resolveLaunchAccount?: NewSessionDependencies["resolveLaunchAccount"];
+  aiProxyEnv?: NewSessionDependencies["aiProxyEnv"];
+  getCodexCloudStatus?: () => Promise<CodexCloudStatus>;
+  getAgyCloudStatus?: () => Promise<AgyCloudStatus>;
   /** 设置 › AI 提供商账户: managed profile environment (e.g. CLAUDE_CONFIG_DIR / CODEX_HOME) and masked vars for local sessions. */
   accountEnv?: (agent: TerminalAgentId, host: HostRecord, accountId?: string) => Promise<ProviderAccountLaunchEnv | Record<string, string> | undefined>;
   /**
@@ -314,6 +340,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     gitRead,
     terminal,
     sshRunner,
+    aiProxyEnv = () => buildConfiguredProxyEnv(currentAiProxySettings(), { includeLoopback: true }),
   } = dependencies;
   const terminalHostChanges = new Map<string, number>();
   const pauseTerminalOpens = (hostId: string): (() => void) => {
@@ -373,6 +400,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     ipcChannels.clipboardReadImage,
     ipcChannels.sessionStart,
     ipcChannels.sessionStageImage,
+    ...cloudDesktopOnlyChannels,
     ipcChannels.localDirectoryPick,
     ipcChannels.sidebarProjectsGet,
     ipcChannels.sidebarProjectsSave,
@@ -888,6 +916,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
 
   handle(ipcChannels.sessionCreate, async (_event, value: unknown) => {
     const input = value as CreateSessionInput;
+    if (input?.cloud !== undefined || input?.accountId !== undefined) {
+      throw new Error("External session:create cannot set cloud or accountId / 外部创建会话不能设置云端或账号元数据");
+    }
     const host = await requireHost(hostStore, input.hostId);
     const connectionKey = hostConnectionKey(host);
     const active = [...pendingKeepers].filter((entry) => entry.timer && entry.connectionKey === connectionKey);
@@ -963,7 +994,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
         }
       : undefined;
     const builtin = isTerminalAgentId(input.agent) ? input.agent : undefined;
-    const defaults = builtin ? await dependencies.agentLaunchDefaults?.().catch(() => undefined) : undefined;
+    const defaults = !input.cloud && builtin ? await dependencies.agentLaunchDefaults?.().catch(() => undefined) : undefined;
     const preset = builtin ? defaults?.agents[builtin] : undefined;
     const pending = trackKeeperCreation(host);
     const outcome = await startNewSession({
@@ -983,7 +1014,13 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
         await linkCreatedSession(input.taskId, session.id);
       },
       commands: dependencies.hostCommands ?? { run: () => Promise.reject(new Error("这个版本不能在主机上运行命令")) },
-      ...(defaults ? { launchDefaults: async () => defaults } : {}),
+      cloudPolicyStore: dependencies.cloudPolicyStore,
+      ...(dependencies.cloudProjects ? { cloudProjects: dependencies.cloudProjects } : {}),
+      resolveLaunchAccount: dependencies.resolveLaunchAccount,
+      aiProxyEnv,
+      localImageDirectory: dependencies.localImageDirectory,
+      isLocal: (target) => isLocalHost(target, dependencies.localUser ?? currentLocalUser()),
+      ...(defaults ? { launchDefaults: async () => defaults } : dependencies.agentLaunchDefaults ? { launchDefaults: dependencies.agentLaunchDefaults } : {}),
       ...(dependencies.accountEnv ? { accountEnv: (agent, target) => chatRecord?.agent === agent
         ? dependencies.accountEnv!(agent, target, chatRecord.accountId ?? SYSTEM_ACCOUNT_ID)
         : dependencies.accountEnv!(agent, target) } : {}),
@@ -992,7 +1029,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     }, host, input, taken).finally(pending.release);
     // 「已启动 Agent」: a session that starts Claude Code or Codex, not a plain shell.
     if (input.agent !== "shell" && outcome.launch === "sent") dependencies.usageStats?.sessionStarted();
-    if (input.agent !== "shell") {
+    if (input.agent !== "shell" && !outcome.session.cloud) {
       const selection = builtin && outcome.launch === "sent"
         ? resolveLaunchSelection(builtin, {
           model: input.model,
@@ -1028,6 +1065,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     };
   };
   handle(ipcChannels.sessionStart, (_event, value: unknown) => startSession(value));
+  const disposeCloudSessions = registerCloudSessionIpc(handle, dependencies, aiProxyEnv);
   handle(ipcChannels.sessionStageImage, async (_event, value: unknown) => {
     const input = value as StageSessionImageInput | null;
     const host = await requireHost(hostStore, requireId(input?.hostId, "host"));
@@ -2090,6 +2128,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
   });
 
   const dispose = () => {
+    disposeCloudSessions();
     for (const controller of directoryReads.values()) controller.abort();
     directoryReads.clear();
     pendingKeepers.forEach(releasePending);
@@ -2110,6 +2149,183 @@ export function registerIpcHandlers(dependencies: IpcDependencies): (() => void)
     for (const { channel, listener } of listenedChannels) ipcMain.removeListener(channel, listener);
   };
   return Object.assign(dispose, { startSession, endSession, removeConnection });
+}
+
+function parseCloudReconnectInput(value: unknown): CloudReconnectInput {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).some((key) => key !== "sessionId" && key !== "remoteId")) {
+    throw new Error("Invalid cloud reconnect request");
+  }
+  const { sessionId, remoteId } = value as Record<string, unknown>;
+  if (remoteId !== undefined && !isValidCloudRemoteId(remoteId)) throw new Error("Invalid cloud remote ID");
+  return { sessionId: requireId(sessionId, "session"), remoteId };
+}
+
+// Probe implementations can see credentials and CLI output. Only return the public status fields.
+function publicCloudStatus<T extends CodexCloudStatus | AgyCloudStatus, K extends keyof T>(status: T, keys: K[]): Pick<T, K> {
+  const result = {} as Pick<T, K>;
+  for (const key of keys) if (Object.hasOwn(status, key)) result[key] = status[key];
+  return result;
+}
+
+// A live PTY still has the private variables from its original launch. Feed the fresh values
+// through a one-use local pipe so neither terminal history nor a temporary file contains them.
+async function prepareCloudReconnect(command: string, env: Record<string, string>, signal: AbortSignal) {
+  const variables = privateLaunchEnvironment(env);
+  const names = Object.keys(variables);
+  if (!names.length) return { command };
+  const directory = await mkdtemp(join(tmpdir(), "elo-cloud-"));
+  const pipe = join(directory, "env");
+  const cleanup = () => rm(directory, { recursive: true, force: true }).catch(() => undefined);
+  try {
+    await promisify(execFile)("/usr/bin/mkfifo", ["-m", "600", pipe]);
+    // The writer also expires if the user closes the terminal before it consumes the line.
+    const writer = execFile("/bin/sh", ["-c", 'exec /bin/cat > "$1"', "sh", pipe],
+      { signal, timeout: 15_000 }, () => void cleanup());
+    writer.stdin?.on("error", () => writer.kill());
+    writer.stdin?.end(Object.values(variables).join("\n") + "\n");
+    // Cloud environment validation excludes control characters. Read data literally, never as shell code.
+    const read = names.map((name) => `IFS= read -r ${name}`).join(" && ");
+    const script = `{ ${read}; } < "$1" && exec ${command}`;
+    return { command: `/bin/sh -c ${shellWord(script)} sh ${shellWord(pipe)}`, cancel: () => writer.kill() };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
+function registerCloudSessionIpc(
+  handle: (channel: string, listener: Parameters<typeof ipcMain.handle>[1]) => void,
+  dependencies: IpcDependencies,
+  aiProxyEnv: NonNullable<IpcDependencies["aiProxyEnv"]>,
+): () => void {
+  const { coordinator, hostStore, sessionBackends, resolveLaunchAccount } = dependencies;
+  const localUser = dependencies.localUser ?? currentLocalUser();
+  const reconnects = new AbortController();
+  const optionsFor = async (provider: CloudProvider, host?: HostRecord, accountId?: string): Promise<CodexCloudStatusOptions> => {
+    const saved = (await dependencies.agentLaunchDefaults?.())?.agents[cloudAgentForProvider(provider)];
+    const options = { saved, aiProxyEnv: await aiProxyEnv() };
+    if (provider === "agy") return options;
+    // Status is also used before the user has added a local host to ELO.
+    const localTarget = () => host ?? resolveLocalCliHost(hostStore, localUser);
+    if (!resolveLaunchAccount) {
+      // Older callers only supply accountEnv. It cannot verify ownership of a pinned profile.
+      if (accountId && accountId !== SYSTEM_ACCOUNT_ID) throw new Error("Codex account unavailable");
+      const legacy = await dependencies.accountEnv?.("codex", await localTarget(), accountId);
+      if (!legacy) return options;
+      const spec = typeof legacy.env === "object" ? legacy as ProviderAccountLaunchEnv : undefined;
+      const accountEnv = spec?.env ?? (legacy as Record<string, string>);
+      return { ...options, accountEnv, accountUnset: spec?.unset, isManagedAccount: Boolean(accountEnv.CODEX_HOME) };
+    }
+    const account = await resolveLaunchAccount("codex", await localTarget(), {
+      savedEnv: saved?.env, ...(accountId ? { accountId } : {}),
+    });
+    if (account.status === "missing" || account.status === "unavailable") throw new Error("Codex account unavailable");
+    const owned = account.status === "managed" || account.status === "system";
+    if (accountId && (!owned || account.accountId !== accountId)) throw new Error("Codex account changed");
+    return {
+      ...options, accountEnv: account.env, accountUnset: account.unset, isManagedAccount: account.status === "managed",
+      ...(owned ? { activeAccountId: account.accountId, activeAccountLabel: account.label } : {}),
+    };
+  };
+
+  const requireCloudProjects = () => {
+    if (!dependencies.cloudProjects) throw new Error("云端项目存储不可用 / Cloud project store unavailable");
+    return dependencies.cloudProjects;
+  };
+  handle(cloudChannels.projectsList, async (): Promise<CloudProjectRecord[]> =>
+    dependencies.cloudProjects ? await dependencies.cloudProjects.list() : []);
+  handle(cloudChannels.projectsSave, async (_event, value: SaveCloudProjectInput): Promise<CloudProjectRecord> =>
+    requireCloudProjects().save(value));
+  handle(cloudChannels.projectsDelete, async (_event, value: DeleteCloudProjectInput): Promise<{ removed: boolean }> => {
+    const id = value?.id;
+    if (!isValidCloudProjectId(id)) throw new Error("无效的云端项目 ID / Invalid cloud project ID");
+    return { removed: await requireCloudProjects().remove(id) };
+  });
+
+  handle(cloudChannels.codexStatus, async (): Promise<CodexCloudStatus> => {
+    try {
+      const status = dependencies.getCodexCloudStatus
+        ? await dependencies.getCodexCloudStatus() : await getCodexCloudStatus(await optionsFor("codex"));
+      return publicCloudStatus(status, [
+        "cliInstalled", "cliVersion", "supportsCloudFlag", "authKind", "activeAccountId", "activeAccountLabel",
+        "customBaseUrlWarning", "ignoredExtraArgs", "commandOverrideError", "ready", "reason",
+      ]);
+    } catch {
+      return { cliInstalled: false, supportsCloudFlag: false, authKind: "unknown", ready: false,
+        reason: "无法检查 Codex 账户或启动设置 / Could not check Codex account or launch settings" };
+    }
+  });
+  handle(cloudChannels.agyStatus, async (): Promise<AgyCloudStatus> => {
+    try {
+      const status = dependencies.getAgyCloudStatus
+        ? await dependencies.getAgyCloudStatus() : await getAgyCloudStatus(await optionsFor("agy"));
+      return publicCloudStatus(status, [
+        "cliInstalled", "cliVersion", "supportsRemoteAgentFlag", "authKind", "modelProviderOverrideActive",
+        "remoteEligibility", "ignoredExtraArgs", "commandOverrideError", "ready", "reason",
+      ]);
+    } catch {
+      return { cliInstalled: false, supportsRemoteAgentFlag: false, authKind: "unknown", ready: false,
+        remoteEligibility: "unknown", reason: "无法检查 AGY 登录或启动设置 / Could not check AGY login or launch settings" };
+    }
+  });
+
+  handle(cloudChannels.reconnect, async (_event, value: unknown): Promise<CloudReconnectResult> => {
+    const { sessionId, remoteId } = parseCloudReconnectInput(value);
+    const session = coordinator.getSnapshot().hosts.flatMap((entry) => entry.sessions).find((item) => item.id === sessionId);
+    if (!session) throw new Error("Session not found");
+    const cloud = parseCloudSessionRef(session.cloud, session.agentType);
+    if (!cloud || cloud.provider === "unknown") {
+      throw new Error("只能重新连接已知的云端会话 / Reconnect requires a known cloud session");
+    }
+    const host = await requireHost(hostStore, session.hostId);
+    if (!isLocalHost(host, localUser)) throw new Error("云端会话仅支持本机 / Cloud sessions require a local host");
+    const backendId = sessionBackendId(session);
+    if (!backendId) return { sessionId, launch: "unavailable" };
+    const sandbox = await readAgentSandboxSettings();
+    if (sandbox && sandbox.mode !== "off") {
+      const policy = await dependencies.cloudPolicyStore?.get();
+      if (!policy || !isCloudAllowedForProject(policy, session.cwd)) {
+        throw new Error("请在设置 › 沙箱中为此项目开启云端执行 / Enable allowCloudExecution for this project in Settings › Sandbox");
+      }
+    }
+
+    const options = await optionsFor(cloud.provider, host, session.accountId).catch(() => {
+      throw new Error("请检查云端会话的原账号与启动设置 / Check the original cloud account and launch settings");
+    });
+    const launchEnv = { ...options, savedEnv: options.saved?.env };
+    const { env, unset } = cloud.provider === "codex" ? resolveCodexCloudLaunchEnv(launchEnv) : resolveAgyCloudLaunchEnv(launchEnv);
+    const commandOptions = { commandOverride: options.saved?.commandOverride, env, unsetEnv: unset, envInSession: true };
+    const codexThreadId = cloud.provider === "codex" ? remoteId ?? cloud.threadId : undefined;
+    const workingDirectory = cloud.provider === "codex" && !codexThreadId && !cloud.envId && cloud.repo
+      ? await dependencies.cloudProjects?.ensureRepoStub?.(cloud.repo)
+      : undefined;
+    const command = cloud.provider === "codex"
+      ? buildCodexCloudReconnectCommand({ ...commandOptions, threadId: codexThreadId, envId: cloud.envId, workingDirectory })
+      : buildAgyCloudReconnectCommand({ ...commandOptions, conversationId: remoteId ?? cloud.conversationId,
+        project: cloud.confirmedProject ?? cloud.requestedProject });
+    // The AGY builder already includes this non-sensitive default in the command.
+    if (cloud.provider === "agy" && env.AGY_CLI_DISABLE_AUTO_UPDATE === "true") delete env.AGY_CLI_DISABLE_AUTO_UPDATE;
+    let prepared: Awaited<ReturnType<typeof prepareCloudReconnect>> | undefined;
+    try {
+      const backend = sessionBackends.get(backendId);
+      if (!backend.typeCommand) return { sessionId, launch: "unavailable" };
+      const target = sessionTarget(session);
+      const pane = backend.resolveTarget(await backend.panes(host), target, backendId);
+      if (!pane || (pane.paneId !== target && backend.isTerminalId(target))) return { sessionId, launch: "unavailable" };
+      if (!isShellCommand(basename(pane.currentCommand))) return { sessionId, launch: "busy" };
+      prepared = await prepareCloudReconnect(command, env, reconnects.signal);
+      reconnects.signal.throwIfAborted();
+      // Both backends check the foreground again at the point of input. Never retry an uncertain write.
+      const launch = await backend.typeCommand(host, pane.paneId, prepared.command);
+      if (launch !== "sent") prepared.cancel?.();
+      return { sessionId, launch };
+    } catch {
+      prepared?.cancel?.();
+      return { sessionId, launch: "failed", launchError: "云端重连失败，请检查终端 / Cloud reconnect failed. Check the terminal." };
+    }
+  });
+  return () => reconnects.abort();
 }
 
 function dailyChatInput(value: unknown): Record<string, unknown> {

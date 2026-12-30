@@ -46,18 +46,21 @@ function stageLabel(stage: UplinkOnboardingStage, en: boolean): string {
 }
 
 function persistenceNote(capabilities: UplinkCapabilityReport | undefined, en: boolean): string | undefined {
-  if (!capabilities) return undefined;
-  if (capabilities.persistence === "systemd-no-linger") {
-    return en
-      ? "systemd user linger is disabled on this host. Ask an administrator to run `sudo loginctl enable-linger <user>`, otherwise uplink will stop after your last SSH session exits."
-      : "远端未开启 systemd Linger。请执行 `sudo loginctl enable-linger <用户>`，否则最后一个 SSH 会话断开后中继服务会随之退出。";
+  switch (capabilities?.persistence) {
+    case "systemd-linger":
+    case "launchd":
+    case "unknown":
+    case undefined:
+      return undefined;
+    case "systemd-no-linger":
+      return en
+        ? "systemd user linger is disabled on this host. Ask an administrator to run `sudo loginctl enable-linger <user>`, otherwise uplink will stop after your last SSH session exits."
+        : "远端未开启 systemd Linger。请执行 `sudo loginctl enable-linger <用户>`，否则最后一个 SSH 会话断开后中继服务会随之退出。";
+    case "ephemeral-nohup":
+      return en
+        ? "No user systemd or launchd session detected; running in ephemeral background mode (will need re-enabling after host reboot)."
+        : "未检测到用户态 systemd 或 launchd 会话，当前以非常驻后台模式运行（主机重启后需重新开启）。";
   }
-  if (capabilities.persistence === "ephemeral-nohup") {
-    return en
-      ? "No user systemd detected; running in ephemeral background mode (will need re-enabling after host reboot)."
-      : "未检测到用户态 systemd，当前以非常驻后台模式运行（主机重启后需重新开启）。";
-  }
-  return undefined;
 }
 
 function statusBadge(data: HostUplinkStatusResponse | undefined, loading: boolean, en: boolean): { text: string; on: boolean; warn?: boolean } {
@@ -69,7 +72,11 @@ function statusBadge(data: HostUplinkStatusResponse | undefined, loading: boolea
   if (rt?.identityConflict) return { text: en ? "Identity conflict" : "身份冲突", on: false, warn: true };
   if (rt?.credentialState === "locked") return { text: en ? "Keychain locked" : "钥匙串已锁定", on: false, warn: true };
   if (rt?.activeRoute === "uplink") return { text: en ? "Active · Uplink" : "运行中 · 中继", on: true };
-  if (rt?.relayHostOnline) return { text: en ? "Ready · Direct" : "就绪 · 直连", on: true };
+  if (rt?.relayHostOnline) {
+    return isSyntheticUplinkAddress(data.binding.boundTarget.address)
+      ? { text: en ? "Ready · Relay" : "就绪 · 中继", on: true }
+      : { text: en ? "Ready · Direct" : "就绪 · 直连", on: true };
+  }
   return { text: en ? "Offline" : "离线", on: false, warn: true };
 }
 
@@ -150,6 +157,7 @@ export function HostUplinkPanel({
 
   const badge = statusBadge(data, busy === "loading", en);
   const binding = data?.binding;
+  const synthetic = binding && isSyntheticUplinkAddress(binding.boundTarget.address);
   const runtime = data?.runtime;
   const caps = runtime?.capabilities ?? binding?.capabilities;
   const policy: HostRoutePolicy = runtime?.routePolicy ?? binding?.routePolicy ?? "auto";
@@ -168,9 +176,13 @@ export function HostUplinkPanel({
       </div>
 
       <p className="host-hooks__hint">
-        {en
-          ? "Deploys standalone elo-uplink on this Linux host over SSH so ELO automatically switches to an end-to-end encrypted 443/WSS relay whenever your VPN or proxy drops."
-          : "通过现有 SSH 在远端部署独立静态二进制 elo-uplink；当代理抽风或 VPN 断连时，自动切换至端到端加密的 443/WSS 中继通道，不影响正在运行的终端与 Agent 会话。"}
+        {synthetic
+          ? en
+            ? "This host uses the encrypted relay. Attach a direct address to enable direct SSH and automatic switching."
+            : "这台主机通过加密中继连接。绑定直连地址后即可使用 SSH 直连和智能切换。"
+          : en
+            ? "Deploys standalone elo-uplink on this remote Linux or macOS host over SSH so ELO automatically switches to an end-to-end encrypted 443/WSS relay whenever your VPN or proxy drops."
+            : "通过现有 SSH 在远端 Linux / macOS 主机部署独立二进制 elo-uplink；当代理抽风或 VPN 断连时，自动切换至端到端加密的 443/WSS 中继通道，不影响正在运行的终端与 Agent 会话。"}
       </p>
 
       {!data?.spaceConfigured && data ? (
@@ -211,20 +223,20 @@ export function HostUplinkPanel({
             <span>{en ? "Route policy" : "连接路由策略"}</span>
             <select
               aria-label={en ? "Route policy" : "连接路由策略"}
-              value={policy}
-              disabled={Boolean(busy)}
+              value={synthetic ? "uplink-only" : policy}
+              disabled={synthetic || Boolean(busy)}
               onChange={(event) => {
                 const nextPolicy = event.target.value as HostRoutePolicy;
                 void runAction("policy", uplinkChannels.hostSetPolicy, { hostId, routePolicy: nextPolicy });
               }}
             >
-              <option value="auto">{en ? "Auto (Direct SSH first, fallback to Relay)" : "智能切换（优先直连 SSH，不通自动切中继）"}</option>
+              {!synthetic && <option value="auto">{en ? "Auto (Direct SSH first, fallback to Relay)" : "智能切换（优先直连 SSH，不通自动切中继）"}</option>}
               <option value="uplink-only">{en ? "Relay only (Always via Uplink)" : "仅走中继（始终经 443/WSS 加密隧道）"}</option>
-              <option value="ssh-only">{en ? "Direct SSH only (Pause relay)" : "仅直连 SSH（暂停使用中继）"}</option>
+              {!synthetic && <option value="ssh-only">{en ? "Direct SSH only (Pause relay)" : "仅直连 SSH（暂停使用中继）"}</option>}
             </select>
           </label>
 
-          {isSyntheticUplinkAddress(binding.boundTarget.address) ? (
+          {synthetic ? (
             <div className="uplink-field">
               <span>{en ? "Attach direct LAN address (optional, enables Auto dual-path)" : "绑定局域网直连 IP（可选，开启智能双路径切换）"}</span>
               <div className="host-uplink__attach-row">
@@ -296,7 +308,7 @@ export function HostUplinkPanel({
       {error ? <p className="dialog-error" role="alert">{error}</p> : null}
 
       <div className="host-hooks__actions">
-        {data?.spaceConfigured ? (
+        {data?.spaceConfigured && !synthetic ? (
           <button
             type="button"
             className="button-secondary"

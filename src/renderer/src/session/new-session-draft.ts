@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore, type SetStateAction } from "react";
 import type { WorktreeOverview } from "../../../shared/worktrees";
 import { normalizeDirectory } from "../../../shared/activity-session";
+import { isValidCloudProjectId } from "../../../shared/cloud-sessions";
 import type { NewSessionContext } from "./SessionHub";
 import type { WorktreeStart } from "./NewWorktreeOptions";
 import { isPathMuted, worktreeKey } from "./worktree-groups";
@@ -19,6 +20,10 @@ export interface NewSessionDraft {
   images: PastedImage[];
   hostId?: string;
   directory?: string;
+  cloudTarget?: "Codex" | "AGY";
+  cloudProjectId?: string;
+  cloudEnvId?: string;
+  cloudProject?: string;
   context?: NewSessionContext;
   checkout: "current" | "worktree";
   start: WorktreeStart;
@@ -199,36 +204,24 @@ export function reconcileDeletedWorktreesInComposer({
   const matchedDraftEntry = findRemovedWorktreeMatch(removed, draft.hostId, draft.directory);
   const staleDraftParent = Boolean(draft.context?.parentWorktreeKey && removedKeys.has(draft.context.parentWorktreeKey));
 
-  if (matchedDraftEntry) {
-    const fallbackDirectory = resolveFallbackDirectory(matchedDraftEntry, removed);
-    const nextContext = draft.context
-      ? cleanComposerContext(draft.context, matchedDraftEntry, fallbackDirectory, removedKeys)
-      : undefined;
+  // Repair only checkout state on an existing draft. In particular, deleting its
+  // local directory must never turn a cloud request into a local launch.
+  const retarget = matchedDraftEntry ?? (activeViewRemovedEntry && !hasNewSessionDraft(draft) ? activeViewRemovedEntry : undefined);
+  if (retarget) {
+    const fallbackDirectory = resolveFallbackDirectory(retarget, removed);
     draftPatch = {
-      hostId: matchedDraftEntry.hostId,
+      hostId: retarget.hostId,
       directory: fallbackDirectory,
-      context: nextContext,
+      context: matchedDraftEntry && draft.context
+        ? cleanComposerContext(draft.context, retarget, fallbackDirectory, removedKeys)
+        : undefined,
       checkout: "current",
       start: { kind: "head" },
       taskName: "",
       branchName: "",
       runSetup: true,
       checkoutChosen: false,
-      initialized: Boolean(matchedDraftEntry.hostId),
-    };
-  } else if (activeViewRemovedEntry && !hasNewSessionDraft(draft)) {
-    const fallbackDirectory = resolveFallbackDirectory(activeViewRemovedEntry, removed);
-    draftPatch = {
-      hostId: activeViewRemovedEntry.hostId,
-      directory: fallbackDirectory,
-      context: undefined,
-      checkout: "current",
-      start: { kind: "head" },
-      taskName: "",
-      branchName: "",
-      runSetup: true,
-      checkoutChosen: false,
-      initialized: Boolean(activeViewRemovedEntry.hostId),
+      initialized: Boolean(retarget.hostId),
     };
   } else if (staleDraftParent && draft.context) {
     const { parentWorktreeKey: _stale, ...restContext } = draft.context;
@@ -261,11 +254,16 @@ export function reconcileDeletedWorktreesInComposer({
 }
 
 function blankDraft(): NewSessionDraft {
-  return { prompt: "", images: [], checkout: "current", start: { kind: "head" }, taskName: "", branchName: "", runSetup: true, name: "", checkoutChosen: false, initialized: false };
+  return {
+    prompt: "", images: [], cloudTarget: undefined, cloudProjectId: undefined, cloudEnvId: undefined, cloudProject: undefined,
+    checkout: "current", start: { kind: "head" }, taskName: "", branchName: "", runSetup: true,
+    name: "", checkoutChosen: false, initialized: false,
+  };
 }
 
 export function hasNewSessionDraft(draft: NewSessionDraft): boolean {
   return Boolean(draft.prompt.trim() || draft.images.length || draft.name.trim() || draft.taskName.trim()
+    || draft.cloudTarget || draft.cloudProjectId || draft.cloudEnvId?.trim() || draft.cloudProject?.trim()
     || draft.branchName.trim() || draft.checkoutChosen || draft.start.kind !== "head" || !draft.runSetup);
 }
 
@@ -277,9 +275,11 @@ export function createNewSessionDraftStore(persist = false) {
       const saved: unknown = JSON.parse(sessionStorage.getItem(NEW_SESSION_DRAFT_KEY) ?? "null");
       if (saved && typeof saved === "object" && !Array.isArray(saved)) {
         const value = saved as Record<string, unknown>;
-        for (const key of ["prompt", "hostId", "directory", "taskName", "branchName", "name"] as const) {
+        for (const key of ["prompt", "hostId", "directory", "taskName", "branchName", "name", "cloudEnvId", "cloudProject"] as const) {
           if (typeof value[key] === "string") Object.assign(draft, { [key]: value[key] });
         }
+        if (value.cloudTarget === "Codex" || value.cloudTarget === "AGY") draft.cloudTarget = value.cloudTarget;
+        if (isValidCloudProjectId(value.cloudProjectId)) draft.cloudProjectId = value.cloudProjectId;
         if (value.checkout === "current" || value.checkout === "worktree") draft.checkout = value.checkout;
         if (typeof value.runSetup === "boolean") draft.runSetup = value.runSetup;
         if (typeof value.checkoutChosen === "boolean") draft.checkoutChosen = value.checkoutChosen;

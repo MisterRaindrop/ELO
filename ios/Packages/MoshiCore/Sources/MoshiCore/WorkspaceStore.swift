@@ -78,6 +78,8 @@ public struct SystemPreferences: Equatable, Sendable {
     private var stagesRevision: UInt64 = 0
     private var botsRevision: UInt64 = 0
     private var messagesRevision: UInt64 = 0
+    private(set) var cloudProjectsRevision: UInt64 = 0
+    @ObservationIgnored var cloudProjectsFetchGeneration: UInt64 = 0
     private var queuesRevision: UInt64 = 0
     public var hosts: [Host] { _ = hostsRevision; return storedSnapshot.hosts }
     public var sessions: [TerminalSession] { _ = sessionsRevision; return storedSnapshot.sessions }
@@ -85,6 +87,7 @@ public struct SystemPreferences: Equatable, Sendable {
     public var stages: [BoardStage] { _ = stagesRevision; return storedSnapshot.stages }
     public var bots: [Bot] { _ = botsRevision; return storedSnapshot.bots }
     public var messages: [ChatMessage] { _ = messagesRevision; return storedSnapshot.messages }
+    public var cloudProjects: [CloudProjectRecord] { _ = cloudProjectsRevision; return storedSnapshot.cloudProjects ?? [] }
     public var agentMessageQueues: [String: AgentMessageQueue]? {
         _ = queuesRevision
         return storedPreferences.agentMessageQueues
@@ -106,7 +109,8 @@ public struct SystemPreferences: Equatable, Sendable {
         let hostsChanged = storedSnapshot.hosts != value.hosts
         let sessionsChanged = storedSnapshot.sessions != value.sessions
         let tasksChanged = storedSnapshot.tasks != value.tasks
-        let topologyChanged = hostsChanged || sessionsChanged || tasksChanged
+        let projectsChanged = storedSnapshot.cloudProjects != value.cloudProjects
+        let topologyChanged = hostsChanged || sessionsChanged || tasksChanged || projectsChanged
         let stagesChanged = storedSnapshot.stages != value.stages
         let botsChanged = storedSnapshot.bots != value.bots
         let messagesChanged = storedSnapshot.messages != value.messages
@@ -123,6 +127,7 @@ public struct SystemPreferences: Equatable, Sendable {
             if stagesChanged { stagesRevision &+= 1 }
             if botsChanged { botsRevision &+= 1 }
             if messagesChanged { messagesRevision &+= 1 }
+            if projectsChanged { cloudProjectsRevision &+= 1 }
             if botsChanged || messagesChanged { localBotRevision &+= 1 }
             if topologyChanged { invalidateTopology() }
         }
@@ -713,13 +718,14 @@ public struct SystemPreferences: Equatable, Sendable {
         return try await performRemoteCommand(using: { try await client.command(name, input: input, requestID: requestID, as: type) }).result
     }
     @discardableResult func performRemoteCommand<Response: WorkspaceCommandResponse>(
+        applyingWorkspaceIf shouldApply: () -> Bool = { true },
         using execute: () async throws -> Response
     ) async throws -> Response {
         guard let client = macClient else { throw MacError.disconnected }
         let generation = connectionGeneration; let request = responseOrder.begin()
         let response = try await execute()
         guard macClient === client, generation == connectionGeneration else { throw MacError.disconnected }
-        if responseOrder.accept(response.sync, for: request) {
+        if shouldApply(), responseOrder.accept(response.sync, for: request) {
             if remoteInstanceID != response.sync?.instanceID {
                 snapshotETag = nil
                 remoteInstanceID = response.sync?.instanceID
@@ -773,8 +779,17 @@ public struct SystemPreferences: Equatable, Sendable {
         }
     }
 
+    func cacheCloudProjects(_ projects: [CloudProjectRecord]) {
+        guard storedSnapshot.cloudProjects != projects else { return }
+        snapshot.cloudProjects = projects
+        persist()
+    }
+
     private func applyRemote(_ value: WorkspaceSnapshot, updateSyncTime: Bool = true) {
-        let snapshotChanged = replaceSnapshot(value)
+        // Some bridges provide projects only via RPC. An explicit [] clears the list.
+        var workspace = value
+        if workspace.cloudProjects == nil { workspace.cloudProjects = storedSnapshot.cloudProjects }
+        let snapshotChanged = replaceSnapshot(workspace)
         let firstSync = !hasCompletedInitialSync
         let hadFailure = connectionDiagnosis != nil || connectionError != nil || connectionStatus != "已连接"
         if snapshotChanged { snapshotETag = nil }

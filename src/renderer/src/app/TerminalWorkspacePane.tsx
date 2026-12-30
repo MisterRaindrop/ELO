@@ -1,6 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import {
+  cloudDisplayLabel,
   ipcChannels,
+  sessionCapabilities,
   type HostRecord,
   type Language,
   type NewSessionEffort,
@@ -18,7 +20,9 @@ import type { DisplaySettings } from "../display-settings";
 import type { TerminalActivityTracker } from "../session";
 import { sessionAgent, sessionDirectory, type TerminalNotes } from "../session/projects";
 import { runtimeLabel } from "../session/SessionHub";
-import { AgentGlyph, ChatIcon, CloseIcon, HomeIcon, PlugIcon, SplitDownIcon, SplitIcon } from "../shell/icons";
+import { AgentGlyph, ChatIcon, CloseIcon, CloudIcon, HomeIcon, PlugIcon, SplitDownIcon, SplitIcon } from "../shell/icons";
+import { showToast } from "../Toasts";
+import { CloudSessionBadge } from "./WorkspaceTitlebar";
 import { SessionTerminalView } from "./SessionTerminalView";
 import { PageBoundary } from "./PageBoundary";
 import { useRuntimeSession } from "./session-runtime";
@@ -54,6 +58,9 @@ export interface TerminalWorkspacePaneProps {
   foundDirectories: Record<string, string>;
   switching: ReadonlySet<string>;
   settingsOpen: boolean;
+  onReconnectCloud?(session: SessionRecord): void;
+  launchWarnings?: Readonly<Record<string, { title: string; detail: string; prompt?: string }>>;
+  onDismissLaunchWarning?(sessionId: string): void;
   onContinueInChat?: (
     session: SessionRecord,
     options?: {
@@ -123,6 +130,8 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
   const root = activeLayout && !activeLayout.expandedLeafId ? activeLayout.root : undefined;
   const displayedRoot = preview && preview.base === root ? preview.root : root;
   const rects = useMemo(() => displayedRoot ? paneRects(displayedRoot) : undefined, [displayedRoot]);
+  const zh = language === "zh-CN";
+  const reconnectLabel = zh ? "重新连接云端" : "Reconnect to cloud";
   return (
     <>
       {openedSessions.map((session) => {
@@ -154,8 +163,17 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
         const reconnectPaused = gone || (!!error && !isTransientTerminalError(error));
         const paneName = sessionNames.get(session.id) ?? session.remoteSessionId;
         const paneDirectory = sessionDirectory(session, terminalNotes, foundDirectories);
+        const cloudMeta = session.cloud && session.cloud.provider !== "unknown" ? session.cloud : undefined;
+        const cloudLocation = cloudMeta?.repo
+          ? (cloudMeta.projectName && cloudMeta.projectName !== cloudMeta.repo.split("/")[1]
+            ? `${cloudMeta.projectName} · ${cloudMeta.repo}`
+            : cloudMeta.repo)
+          : cloudMeta?.projectName;
+        const paneLocation = session.cloud ? (cloudLocation ?? cloudDisplayLabel(session.cloud.provider, language)) : paneDirectory;
         const agent = sessionAgent(session);
-        const canContinueInChat = Boolean(onContinueInChat && !gone && isKeptSession(session) && isStructuredChatAgentId(agent));
+        const capabilities = sessionCapabilities(session);
+        const canContinueInChat = Boolean(capabilities.canHandoffToChat && onContinueInChat && !gone && isKeptSession(session) && isStructuredChatAgentId(agent));
+        const warning = props.launchWarnings?.[session.id];
         return (
           <section
             className={`terminal-workspace terminal-workspace--cached${active ? " terminal-workspace--active" : ""}${paneRect ? " terminal-workspace--pane" : ""}${paneRect && paneFocused ? " terminal-workspace--pane-focused" : ""}`}
@@ -170,6 +188,7 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
           >
             <header className={layout ? "pane-head pane-head--split" : "terminal-workspace__tools"} title={paneName}>
               <div className="pane-head__details">
+                {layout && session.cloud ? <CloudSessionBadge cloud={session.cloud} language={language} /> : null}
                 {layout ? (
                   <>
                     <AgentGlyph agent={agent} />
@@ -182,13 +201,20 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
                     </span>
                   </>
                 ) : null}
-                {paneDirectory ? <span className="pane-head__path" title={paneDirectory}>{paneDirectory}</span> : null}
+                {paneLocation ? <span className="pane-head__path" title={paneLocation}>{paneLocation}</span> : null}
               </div>
               {layout && (gone
                 ? <small>{language === "zh-CN" ? "已结束" : "Ended"}</small>
                 : <PaneRuntimeLabel session={session} language={language} connected={Boolean(connectionId)} />)}
               <div className="terminal-workspace__pane-actions">
                 <span data-terminal-history-slot="" />
+                {capabilities.isCloud && props.onReconnectCloud && !gone ? (
+                  <button type="button" title={reconnectLabel} aria-label={reconnectLabel}
+                    disabled={capabilities.cloudProvider === "unknown"}
+                    onClick={() => props.onReconnectCloud?.(session)}>
+                    <CloudIcon size={15} />
+                  </button>
+                ) : null}
                 {layout && canContinueInChat ? (
                   <button
                     type="button"
@@ -233,6 +259,26 @@ export function TerminalWorkspacePane(props: TerminalWorkspacePaneProps): React.
                 ) : null}
               </div>
             </header>
+            {warning ? (
+              <div className="terminal-error" role="alert"
+                style={{ position: "static", margin: "4px 8px", flexWrap: "wrap", gap: 6, maxHeight: "40%", overflow: "auto" }}>
+                <span style={{ flex: "1 1 240px", overflowWrap: "anywhere" }}>
+                  <strong>{warning.title}</strong> {warning.detail}
+                  {session.cloud?.provider === "agy" && warning.prompt ? (
+                    <span>{zh ? " 请先在终端确认云端项目，再粘贴并发送。" : " Verify the cloud project in the terminal before pasting and sending."}</span>
+                  ) : null}
+                </span>
+                {warning.prompt ? (
+                  <button type="button" onClick={() => {
+                    void props.invoke(ipcChannels.clipboardWriteText, { text: warning.prompt }).then(
+                      () => showToast(zh ? "已复制首条消息" : "First message copied"),
+                      () => showToast(zh ? "未能复制首条消息" : "Could not copy the first message"),
+                    );
+                  }}>{zh ? "复制首条消息" : "Copy first message"}</button>
+                ) : null}
+                <button type="button" onClick={() => props.onDismissLaunchWarning?.(session.id)}>{zh ? "关闭提示" : "Dismiss"}</button>
+              </div>
+            ) : null}
             {gone ? (
               <div className="terminal-error terminal-error--gone" role="status">
                 <span>{language === "zh-CN" ? "这个会话已不存在：它在别处被结束或移除了。下面是它最后的画面。" : "This session no longer exists: it was ended or removed elsewhere. Its last screen is below."}</span>

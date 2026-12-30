@@ -5,7 +5,8 @@ import { useReducedMotion } from "./motion";
 import { notifyTerminalRestoreFailure, terminalRedrawPending } from "./terminal/terminal-recovery";
 import { useConversationSwitch } from "./app/use-conversation-switch";
 import type { BrowserAgentPayload } from "../../shared/browser-agent-loop";
-import { sessionDeleteWarning } from "./session/SessionDeleteDialog";
+import { cloudSessionCloseNote, sessionDeleteWarning } from "./session/SessionDeleteDialog";
+import { useFocusScope } from "./focus-scope";
 import { coreHostId } from "../../shared/execution-contracts";
 import { HoverTooltip } from "./components/HoverTooltip";
 import { SecretRequestCard } from "./components/SecretRequestCard";
@@ -15,8 +16,14 @@ import { ActivityReviewDiffContext } from "./activity/ActivityPanel";
 import { canInferTerminalActivity } from "../../shared/session-turn-state";
 import { createContext, memo, useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties } from "react";
 import {
+  cloudChannels,
+  cloudDisplayLabel,
   ipcChannels,
+  isValidCloudRemoteId,
+  sessionCapabilities,
   type AppSnapshot,
+  type CloudReconnectResult,
+  type CloudProvider,
   type CreateTmuxInput,
   type CreateSessionInput,
   type CreateSessionResult,
@@ -256,7 +263,7 @@ import { AppOverlays, OverlayFeedback } from "./app/AppOverlays";
 import { buildPaletteCommands } from "./app/command-palette-builder";
 import { editorOwnsShortcut, useAppShortcuts } from "./app/use-app-shortcuts";
 import { useRemoteWorkbenchOps } from "./app/use-remote-workbench-ops";
-import { WorkspaceTitlebar } from "./app/WorkspaceTitlebar";
+import { cloudProjectLabel, WorkspaceTitlebar } from "./app/WorkspaceTitlebar";
 import {
   activeWorkbenchItem,
   appCopy as copy,
@@ -298,9 +305,47 @@ import {
 
 export { bracketedPaste };
 
+function cloudImagePasteNotice(language: Language): string {
+  return language === "zh-CN"
+    ? "云端沙箱无法读取本机图片路径，图片未粘贴。"
+    : "Cloud sandboxes cannot read local image paths. The image was not pasted.";
+}
+
+function CloudReconnectDialog({ provider, language, onCancel, onReconnect }: {
+  provider: CloudProvider;
+  language: Language;
+  onCancel(): void;
+  onReconnect(remoteId: string): void;
+}) {
+  const dialog = useRef<HTMLFormElement>(null);
+  useFocusScope(dialog, { kind: "modal", initialFocus: "first", onEscape: onCancel });
+  const [id, setId] = useState("");
+  const zh = language === "zh-CN";
+  const label = provider === "codex" ? (zh ? "Codex 线程 ID" : "Codex thread ID") : (zh ? "AGY 对话 ID" : "AGY conversation ID");
+  const valid = isValidCloudRemoteId(id.trim());
+  return (
+    <div className="wtd-backdrop">
+      <form ref={dialog} className="wtd-dialog" role="dialog" aria-modal="true" aria-labelledby="cloud-reconnect-title"
+        onSubmit={(event) => { event.preventDefault(); if (valid) onReconnect(id.trim()); }}>
+        <h2 id="cloud-reconnect-title">{zh ? "重新连接云端" : "Reconnect to cloud"}</h2>
+        <p>{zh ? "此终端未保存云端会话 ID。请从官方客户端复制要继续的会话 ID。" : "No cloud session ID was saved. Copy the ID of the session to resume from the official client."}</p>
+        <label className="wtd-field">
+          <span>{label}</span>
+          <input className="wtd-input" value={id} onChange={(event) => setId(event.target.value)} spellCheck={false} autoComplete="off" />
+        </label>
+        {id && !valid ? <p role="alert">{zh ? "请输入有效的 ID，不要粘贴完整网址。" : "Enter a valid ID without the full URL."}</p> : null}
+        <footer className="wtd-footer">
+          <button type="button" onClick={onCancel}>{zh ? "取消" : "Cancel"}</button>
+          <button type="submit" disabled={!valid}>{zh ? "重新连接" : "Reconnect"}</button>
+        </footer>
+      </form>
+    </div>
+  );
+}
+
 /** Kept terminal sessions running a chat-capable Agent can continue in a structured chat (Orca model). */
 function terminalChatAgent(session: SessionRecord | undefined) {
-  if (!session || !isKeptSession(session)) return undefined;
+  if (!session || !sessionCapabilities(session).canHandoffToChat || !isKeptSession(session)) return undefined;
   const agent = sessionAgent(session);
   return isStructuredChatAgentId(agent) ? agent : undefined;
 }
@@ -573,6 +618,12 @@ const AppWorkspace = memo(function AppWorkspace({
     });
   }, []);
   const [terminalErrors, setTerminalErrors] = useState<Record<string, string>>({});
+  // Keep an unsent first message with its terminal, even if a newer composer is open.
+  // It must never go through the automatic terminal startup queue.
+  const [launchWarnings, setLaunchWarnings] = useState<Record<string, { title: string; detail: string; prompt?: string }>>({});
+  const dismissLaunchWarning = useCallback((id: string) => {
+    setLaunchWarnings(({ [id]: _dismissed, ...rest }) => rest);
+  }, []);
   // Closing an ended pane releases its marker; reopening the saved connection checks the host again.
   useEffect(() => {
     setEndedSessions((current) => {
@@ -667,7 +718,9 @@ const AppWorkspace = memo(function AppWorkspace({
   }, [chatTabs, closeChatTab, structuredChats.chats]);
   // 交给 Bot… from a session's row or a folder: the sessions, as the sidebar named them.
   const [handToBot, setHandToBot] = useState<HandToBotRequest & { key: number }>();
-  const handSessionsToBot = useCallback(({ label, sessions: handed }: { label: string; sessions: readonly SessionRecord[] }) => {
+  const handSessionsToBot = useCallback(({ label, sessions: requested }: { label: string; sessions: readonly SessionRecord[] }) => {
+    const handed = requested.filter((session) => sessionCapabilities(session).canAdoptByBot);
+    if (!handed.length) return;
     const tasks = tasksRef.current;
     const sessionIds = new Set(handed.map((session) => session.id));
     const linkedTasks = new Set(handed.map((session) => session.taskId));
@@ -1105,6 +1158,8 @@ const AppWorkspace = memo(function AppWorkspace({
   // Removed sessions can still have a retained last screen or shell metadata.
   useEffect(() => {
     const live = new Set(storedSessions.map((session) => session.id));
+    setLaunchWarnings((current) => Object.keys(current).some((id) => !live.has(id))
+      ? Object.fromEntries(Object.entries(current).filter(([id]) => live.has(id))) : current);
     for (const id of Object.keys(connectionIdsRef.current)) {
       if (!live.has(id)) closeSessionTerminal(id);
     }
@@ -1925,6 +1980,38 @@ const AppWorkspace = memo(function AppWorkspace({
     setExperienceMode("sessions");
     navigateWorkspace({ mode: "terminal", sessionId: session.id });
   }, [navigateWorkspace, setExperienceMode]);
+  const [reconnectSessionId, setReconnectSessionId] = useState<string>();
+  const reconnectSession = reconnectSessionId ? sessionsById.get(reconnectSessionId) : undefined;
+  const reconnectingCloud = useRef(new Set<string>());
+  const reconnectCloud = useCallback(async (session: SessionRecord, remoteId?: string) => {
+    const cloud = session.cloud;
+    if (!cloud || cloud.provider === "unknown" || reconnectingCloud.current.has(session.id)) return;
+    // A PTY's remoteSessionId is a shell name, never a provider thread/conversation ID.
+    const savedId = cloud.provider === "codex" ? cloud.threadId : cloud.conversationId;
+    if (!savedId && !remoteId) {
+      setReconnectSessionId(session.id);
+      return;
+    }
+    const zh = language === "zh-CN";
+    reconnectingCloud.current.add(session.id);
+    try {
+      selectSession(session);
+      const result = await invoke<CloudReconnectResult>(cloudChannels.reconnect, {
+        sessionId: session.id, ...(remoteId ? { remoteId } : {}),
+      });
+      if (result.launch !== "sent" || result.launchError) {
+        showToast(zh ? "云端重连未完成" : "Cloud reconnect did not complete", result.launchError
+          ?? (zh ? "请检查终端是否正在运行其他程序。" : "Check whether another program is running in the terminal."));
+      } else {
+        dismissLaunchWarning(session.id);
+        showToast(zh ? "已发送云端重连请求，请查看终端" : "Cloud reconnect requested. Check the terminal.");
+      }
+    } catch (error) {
+      showToast(zh ? "无法重新连接云端" : "Could not reconnect to cloud", errorMessage(error));
+    } finally {
+      reconnectingCloud.current.delete(session.id);
+    }
+  }, [dismissLaunchWarning, invoke, language, selectSession]);
   const openBotWorkbenchTarget = useCallback((target: { cwd?: string; filePath?: string; hostId?: string; branch?: string }, diff: boolean): void => {
     const local = !target.hostId || target.hostId === coreHostId || target.hostId === FLOATING_LOCAL_HOST_ID;
     const hostId = snapshot.hosts.find(({ host }) => local ? isLocalHost(host, window.moshi?.localUser) : host.id === target.hostId)?.host.id;
@@ -2176,7 +2263,7 @@ const AppWorkspace = memo(function AppWorkspace({
     navigateWorkspace({ mode: "terminal", chatId: chat.id });
   }, [navigateWorkspace]);
 
-  const startNewSession = useCallback(async (input: StartSessionInput, images: readonly ChatImage[] = []): Promise<void> => {
+  const startNewSession = useCallback(async (input: StartSessionInput, images: readonly ChatImage[] = []): Promise<boolean> => {
     const zh = language === "zh-CN";
     const launchToken = newSessionLaunchTokenRef.current;
     const folderId = newSessionFolderRef.current;
@@ -2189,6 +2276,7 @@ const AppWorkspace = memo(function AppWorkspace({
     newSessionParentWorktreeRef.current = undefined;
     newSessionInitialWorktreeStatusRef.current = undefined;
     const saveWorkspaceMetadata = (worktree?: NewWorktreeOutcome, createdChatTitle?: string): void => {
+      if (input.cloud) return;
       const path = worktree?.path ?? input.directory;
       if (!path) return;
       const targetKey = worktreeKey(input.hostId, path);
@@ -2205,8 +2293,8 @@ const AppWorkspace = memo(function AppWorkspace({
       });
     };
     try {
-      // 设置 › 聊天界面 decides, in one place, whether a new Agent opens as a (structured) chat.
-      if (isStructuredChatAgentId(input.agent) && newSessionView(input.agent) === "chat") {
+      // Both cloud providers run in the local CLI, irrespective of the user's chat preference.
+      if (!input.cloud && isStructuredChatAgentId(input.agent) && newSessionView(input.agent) === "chat") {
         const { name, taskId: _taskId, ...chatInput } = input;
         const created = await createStructuredChat({
           ...chatInput,
@@ -2243,9 +2331,12 @@ const AppWorkspace = memo(function AppWorkspace({
             worktreeToastBody(created.worktree, zh, true, localHomePrefix),
           );
         }
-        return;
+        return true;
       }
       let finalInput = input;
+      if (input.cloud?.provider === "agy" && (images.length || input.imagePaths?.length)) {
+        throw new Error(zh ? "AGY 云端不支持图片附件，请移除图片后再发送。" : "AGY Cloud does not support image attachments. Remove them before sending.");
+      }
       if (input.agent !== "shell" && images.length > 0) {
         const paths: string[] = [];
         for (const image of images) {
@@ -2255,23 +2346,33 @@ const AppWorkspace = memo(function AppWorkspace({
           }
           paths.push(staged);
         }
-        const body = (input.prompt ?? "").replace(/\r\n?/gu, "\n").replace(/\s+$/u, "");
-        const merged = [body, paths.map(shellEscapePath).join(" ")].filter((part) => part.trim()).join("\n\n");
-        finalInput = { ...input, prompt: merged };
+        if (input.cloud) {
+          finalInput = { ...input, imagePaths: [...(input.imagePaths ?? []), ...paths] };
+        } else {
+          const body = (input.prompt ?? "").replace(/\r\n?/gu, "\n").replace(/\s+$/u, "");
+          const merged = [body, paths.map(shellEscapePath).join(" ")].filter((part) => part.trim()).join("\n\n");
+          finalInput = { ...input, prompt: merged };
+        }
       }
       const result = await invoke<StartSessionResult>(ipcChannels.sessionStart, finalInput);
       const created = result.hosts.flatMap((entry) => entry.sessions).find((session) => session.id === result.startedSessionId);
       if (created && folderId) changeSidebarProjects(fileItem(sidebarProjectsRef.current, created.id, folderId));
-      if (newSessionLaunchTokenRef.current === launchToken) {
+      const stillCurrent = newSessionLaunchTokenRef.current === launchToken;
+      if (stillCurrent) {
         setNewSessionContext(undefined);
         // Keep a newer composer/navigation intact when an older launch finishes.
         if (created) selectCreatedSession(created);
       }
-      if (result.launch !== "none" && result.launch !== "sent") {
-        showToast(
-          zh ? "会话已建好，但没能自动启动" : "The session is ready, but nothing was started in it",
-          result.launchError ?? (zh ? "终端里已有程序在运行，请在终端里手动启动。" : "Something else runs in its terminal; start it there by hand."),
-        );
+      if (result.launch === "sent" && result.launchError) {
+        const title = zh ? "终端已启动，但首条消息未发送" : "Terminal started, but the first message was not sent";
+        const warning = { title, detail: result.launchError, prompt: input.prompt };
+        if (created) setLaunchWarnings((current) => ({ ...current, [created.id]: warning }));
+        if (!created || !stillCurrent) showToast(title, warning.detail);
+      } else if (result.launch !== "none" && result.launch !== "sent") {
+        const title = zh ? "会话已建好，但没能自动启动" : "The session is ready, but nothing was started in it";
+        const detail = result.launchError ?? (zh ? "终端里已有程序在运行，请在终端里手动启动。" : "Something else runs in its terminal; start it there by hand.");
+        if (created) setLaunchWarnings((current) => ({ ...current, [created.id]: { title, detail, prompt: input.prompt } }));
+        showToast(title, detail);
       }
       saveWorkspaceMetadata(result.worktree);
       if (result.worktree) {
@@ -2293,6 +2394,7 @@ const AppWorkspace = memo(function AppWorkspace({
           worktreeToastBody(result.worktree, zh, false, localHomePrefix),
         );
       }
+      return result.launch !== "busy" && result.launch !== "failed" && result.launch !== "unavailable";
     } catch (error) {
       // Preserve parent/lane context only if the user is still on the same New Session form instance.
       if (newSessionLaunchTokenRef.current === launchToken) {
@@ -2438,7 +2540,7 @@ const AppWorkspace = memo(function AppWorkspace({
 
   const deleteSession = useCallback(async (session: SessionRecord): Promise<void> => {
     const name = sessionDisplayName(session, sessionCatalogRef.current);
-    requestSessionDelete(name, sessionDeleteWarning(session.provider, name, language), async () => {
+    requestSessionDelete(name, sessionDeleteWarning(session.provider, name, language, session.cloud), async () => {
       try { await endAndCleanupSession(session); } catch { /* applySnapshot reports the failure. */ }
     });
   }, [endAndCleanupSession, language, requestSessionDelete]);
@@ -2499,7 +2601,8 @@ const AppWorkspace = memo(function AppWorkspace({
   const sleepWorktrees = useCallback(
     async (targets: readonly SidebarWorktreeView[]): Promise<void> => {
       const targetPaths = targets.map((item) => ({ hostId: item.hostId, path: item.entry.path }));
-      const targetSessions = filterSessionsInWorktrees(targets.flatMap((item) => item.sessions), targetPaths);
+      const targetSessions = filterSessionsInWorktrees(targets.flatMap((item) => item.sessions), targetPaths)
+        .filter((session) => sessionCapabilities(session).canSleepWorktree);
       const seenChats = new Set<string>();
       const targetChats: StructuredChatSummary[] = [];
       for (const item of targets) {
@@ -2536,7 +2639,8 @@ const AppWorkspace = memo(function AppWorkspace({
         const message = zh
           ? `从 ELO 中移除项目「${project.name}」？这会结束该项目下的活跃会话，但不会删除磁盘上的任何文件。`
           : `Remove project "${project.name}" from ELO? Active sessions in this project will be stopped, but no files on disk will be deleted.`;
-        if (!window.confirm(message)) return;
+        const hasCloudSession = targetSessions.some((session) => sessionCapabilities(session).isCloud);
+        if (!window.confirm(hasCloudSession ? `${message}\n\n${cloudSessionCloseNote(language)}` : message)) return;
         await stopWorktreeResources(targetSessions, runningChats);
       }
       changeSidebarProjects(hideProject(sidebarProjectsRef.current, project.hostId, project.repo, worktreePaths));
@@ -3395,15 +3499,20 @@ const AppWorkspace = memo(function AppWorkspace({
   const contextSession = composerShown || workspaceHidden || contextChat ? undefined
     : focusedTerminalSessionId ? focusedSession : selectedSession;
   const activeContextHostId = contextChat?.hostId ?? contextSession?.hostId;
-  const activeHostName = activeContextHostId ? hostsById.get(activeContextHostId)?.displayName : undefined;
+  const hostName = activeContextHostId ? hostsById.get(activeContextHostId)?.displayName : undefined;
+  const activeCloud = contextSession?.cloud;
+  const activeHostName = activeCloud
+    ? [hostName, cloudDisplayLabel(activeCloud.provider, language)].filter(Boolean).join(" · ")
+    : hostName;
   const activeContextDir = contextChat ? normalizeDirectory(contextChat.cwd)
     : contextSession ? sessionDirectory(contextSession, terminalNotes, foundDirectories) : "";
   const activeOverview = activeContextHostId ? sharedWorktreeState.overviews[activeContextHostId] : undefined;
   const cachedGitStatus = activeContextHostId ? gitStates[activeContextHostId]?.status : undefined;
   const checkout = useMemo(() => workspaceCheckout(activeContextDir, activeOverview, cachedGitStatus),
     [activeContextDir, activeOverview, cachedGitStatus]);
-  const activeRepoName = checkout.repo || (contextChat ? contextChat.title : contextSession && openedSessionNames.get(contextSession.id));
-  const activeBranch = checkout.branch;
+  const activeRepoName = activeCloud ? cloudProjectLabel(activeCloud)
+    : checkout.repo || (contextChat ? contextChat.title : contextSession && openedSessionNames.get(contextSession.id));
+  const activeBranch = activeCloud ? undefined : checkout.branch;
   // The Orca-style Workspace Board slides over the main area from the sidebar's edge; the terminals stay underneath.
   const boardShown = mode === "board" && !botMode && !autopilotMode && !pageShown;
   useEffect(() => {
@@ -3438,6 +3547,10 @@ const AppWorkspace = memo(function AppWorkspace({
     if (!sessionId) {
       throw new Error(zh ? "当前工作区没有关联 Session。" : "No Session is linked to this workbench.");
     }
+    const targetSession = sessionsById.get(sessionId);
+    if (payload.imageDataUrl && !sessionCapabilities(targetSession).canPasteLocalImagePath) {
+      throw new Error(cloudImagePasteNotice(language));
+    }
     const connectionId = connectionIds[sessionId];
     if (!connectionId) {
       throw new Error(zh ? "关联的 Session 尚未连接。" : "The linked Session is not connected.");
@@ -3446,7 +3559,6 @@ const AppWorkspace = memo(function AppWorkspace({
       throw new Error(zh ? "Bot 正在推进这个会话，已取消发送。" : "A Bot is driving this Session; sending was cancelled.");
     }
     let finalPrompt = payload.prompt;
-    const targetSession = sessions.find((candidate) => candidate.id === sessionId);
     if (payload.imageDataUrl && targetSession) {
       const match = /^data:image\/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=]+)$/u.exec(payload.imageDataUrl.trim());
       if (match) {
@@ -3983,9 +4095,12 @@ const AppWorkspace = memo(function AppWorkspace({
     shareOpened: (request) => setChatShareTarget((pending) => pending?.request === request ? undefined : pending),
     openQuota: () => openSettings("stats"),
   });
+  const continueSessionInChat = (session: SessionRecord, options?: Parameters<typeof handoffToChat>[1]) => {
+    if (sessionCapabilities(session).canHandoffToChat) return handoffToChat({ kind: "terminal", id: session.id }, options);
+  };
   const toggleChat = !terminalAreaVisible || displaySettingsOpen ? undefined
     : activeChat ? () => void continueOrHandoffChatInTerminal(activeChat)
-      : focusedSession && focusedAgent ? () => void handoffToChat({ kind: "terminal", id: focusedSession.id })
+      : focusedSession && focusedAgent ? () => void continueSessionInChat(focusedSession)
         : undefined;
 
   useEffect(() => installMenuKeys(), []);
@@ -4203,7 +4318,7 @@ const AppWorkspace = memo(function AppWorkspace({
       botMode={botMode || autopilotMode}
       page={pageShown || dailyChatMode}
       newSession={composerShown}
-      dialogsOpen={Boolean(displaySettingsOpen || skinStudioOpen || hostDialogOpen || handToBot || closePaneRequest || worktreeCleanup || boardShown)}
+      dialogsOpen={Boolean(displaySettingsOpen || skinStudioOpen || hostDialogOpen || handToBot || closePaneRequest || worktreeCleanup || reconnectSession || boardShown)}
       sessions={sessions}
       terminalNotes={terminalNotes}
       foundDirectories={foundDirectories}
@@ -4373,7 +4488,8 @@ const AppWorkspace = memo(function AppWorkspace({
           onOpenDailyChat={openDailyChatPrompt}
           onAttentionCount={updateDockBadge}
           onHandToBot={botsEnabled ? handSessionsToBot : undefined}
-          onContinueSessionInChat={(session) => void handoffToChat({ kind: "terminal", id: session.id })}
+          onContinueSessionInChat={continueSessionInChat}
+          onReconnectCloud={reconnectCloud}
           chats={{
             list: structuredChats.chats.filter((chat) => !supersededChatIds.has(chat.id)),
             ...(activeChatId && mode === "terminal" && !dailyChatMode ? { activeId: activeChatId } : {}),
@@ -4506,6 +4622,7 @@ const AppWorkspace = memo(function AppWorkspace({
           boardShown={boardShown}
           activeTerminalSessionId={composerShown ? undefined : activeTerminalSessionId}
           activeHostName={activeHostName}
+          activeCloud={activeCloud}
           activeRepoName={activeRepoName}
           activeBranch={activeBranch}
           surfaceViewMode={contextChat ? "chat" : "terminal"}
@@ -4675,7 +4792,10 @@ const AppWorkspace = memo(function AppWorkspace({
                     foundDirectories={foundDirectories}
                     switching={switching}
                     settingsOpen={displaySettingsOpen}
-                    onContinueInChat={(session, options) => handoffToChat({ kind: "terminal", id: session.id }, options)}
+                    onContinueInChat={continueSessionInChat}
+                    onReconnectCloud={reconnectCloud}
+                    launchWarnings={launchWarnings}
+                    onDismissLaunchWarning={dismissLaunchWarning}
                     displaySettings={displaySettings}
                     colorScheme={colorScheme}
                     language={language}
@@ -4683,7 +4803,17 @@ const AppWorkspace = memo(function AppWorkspace({
                     splitTerminalPane={splitTerminalPane}
                     requestClosePane={requestClosePane}
                     discardGoneSession={discardGoneSession}
-                    takeoverGuard={takeoverGuard}
+                    takeoverGuard={{
+                      ...takeoverGuard,
+                      // SessionTerminalView checks Ctrl-V here before staging any native clipboard image.
+                      allowInput: (sessionId, data) => {
+                        if (data === "\x16" && !sessionCapabilities(sessionsById.get(sessionId)).canPasteLocalImagePath) {
+                          showToast(cloudImagePasteNotice(language));
+                          return false;
+                        }
+                        return takeoverGuard.allowInput(sessionId, data);
+                      },
+                    }}
                     parkedTerminals={parkedTerminals}
                     onTerminalInput={cancelTerminalHandoff}
                     terminalSubscriptionGenerations={terminalSubscriptionGenerations}
@@ -4744,7 +4874,7 @@ const AppWorkspace = memo(function AppWorkspace({
         <WorkspaceRightSurface
           scopeKey={panelScopeKey}
           retainedScopeKeys={retainedSurfaceScopes}
-          visible={!surfaceCovered && !displaySettingsOpen && !skinStudioOpen && !hostDialogOpen && !handToBot && !closePaneRequest && !worktreeCleanup}
+          visible={!surfaceCovered && !displaySettingsOpen && !skinStudioOpen && !hostDialogOpen && !handToBot && !closePaneRequest && !worktreeCleanup && !reconnectSession}
           open={surfacePanelOpen}
           onOpenChange={setSurfacePanelOpen}
           dockMode={surfaceDockMode}
@@ -5110,6 +5240,17 @@ const AppWorkspace = memo(function AppWorkspace({
         setWorktreeCleanup={setWorktreeCleanup}
         triggerSurfaceIntent={triggerSurfaceIntent}
       />
+      {reconnectSession?.cloud && reconnectSession.cloud.provider !== "unknown" ? (
+        <CloudReconnectDialog
+          provider={reconnectSession.cloud.provider}
+          language={language}
+          onCancel={() => setReconnectSessionId(undefined)}
+          onReconnect={(id) => {
+            setReconnectSessionId(undefined);
+            void reconnectCloud(reconnectSession, id);
+          }}
+        />
+      ) : null}
       <SecretRequestCard language={language} />
       {displaySettings.showClassicStatusBar ? (
         <StatusBar

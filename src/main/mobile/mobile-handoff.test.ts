@@ -93,6 +93,19 @@ describe("mobile thread summaries", () => {
 });
 
 describe("mobile session handoff", () => {
+  it.each(["codex", "agy", "unknown"] as const)("rejects %s cloud before reading any local context or starting a session", async (provider) => {
+    const readGitContext = vi.fn();
+    const { handoff, createSession, readSessionTranscript } = fixture([], {
+      snapshot: () => ({ sessions: [{ ...session, cloud: { provider } }] }), readGitContext,
+    });
+    const request = { sessionId: session.id };
+    await expect(handoff.handoff(request)).rejects.toMatchObject({ status: 403, code: "cloud_session_read_only" });
+    await expect(handoff.summarizeThread(request)).rejects.toThrow(/cloud/i);
+    expect(createSession).not.toHaveBeenCalled();
+    expect(readSessionTranscript).not.toHaveBeenCalled();
+    expect(readGitContext).not.toHaveBeenCalled();
+  });
+
   it("passes the compacted context and instructions to the selected agent on the source host", async () => {
     const { handoff, createSession } = fixture([
       { id: "u", kind: "user", text: "Fix the resolver" },

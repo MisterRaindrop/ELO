@@ -39,6 +39,7 @@ import {
   type WorktreeCleanupHost,
   type WorktreeCleanupHostScan,
   type WorktreeCleanupRemoveResult,
+  type WorktreeCleanupSession,
 } from "../../../shared/worktree-cleanup";
 import {
   branchLine,
@@ -60,6 +61,8 @@ import {
 } from "./worktree-cleanup-model";
 import { localeTag } from "../locale";
 import { useFocusScope } from "../focus-scope";
+import { CloudSessionBadge } from "../app/WorkspaceTitlebar";
+import { cloudSessionCloseNote } from "../session/SessionDeleteDialog";
 import "./worktree-cleanup.css";
 
 type Invoke = <T>(channel: string, payload?: unknown) => Promise<T>;
@@ -861,6 +864,19 @@ function Toolbar({ t, filters, setFilters, sort, setSort, hosts, repoOptions, si
   );
 }
 
+function CleanupSessionLabel({ session, language }: { session: WorktreeCleanupSession; language: Language }) {
+  return <>{session.cloud ? <><CloudSessionBadge cloud={session.cloud} language={language} />{" "}</> : null}{sessionLabel(session, language)}</>;
+}
+
+function CleanupSessions({ sessions, language }: { sessions: readonly WorktreeCleanupSession[]; language: Language }) {
+  return <>
+    {sessions.map((session) => (
+      <p key={session.id} className="wtc-confirm__session"><CleanupSessionLabel session={session} language={language} /></p>
+    ))}
+    {sessions.some((session) => session.cloud) ? <p className="wtc-confirm__loss">{cloudSessionCloseNote(language)}</p> : null}
+  </>;
+}
+
 function Row({ candidate, t, language, now, multipleHosts, selected, expanded, phase, failure, size, removable, onToggle, onExpand, onIgnore, onRestore, onRemove, onOpen }: {
   candidate: WorktreeCleanupCandidate;
   t: Copy;
@@ -902,8 +918,19 @@ function Row({ candidate, t, language, now, multipleHosts, selected, expanded, p
         </div>
         <div className="wtc-row__facts">
           {phase ? <span className="wtc-pill wtc-pill--danger">{phase === "queued" ? t.queuedRow : t.deletingRow}</span>
-            : facts.map((fact) => <span key={fact.label} className={`wtc-pill wtc-pill--${fact.tone}`}>{fact.label}</span>)}
+            : facts.map((fact, index) => {
+              // candidateFacts lists sessions immediately after the flags. Identical session names are allowed.
+              const session = candidate.running.sessions[index - candidate.flags.length];
+              return (
+                <span key={session?.id ?? fact.label} className={`wtc-pill wtc-pill--${fact.tone}`}>
+                  {session?.cloud ? <CleanupSessionLabel session={session} language={language} /> : fact.label}
+                </span>
+              );
+            })}
         </div>
+        {candidate.running.sessions.some((session) => session.cloud) ? (
+          <div className="wtc-confirm__loss" style={{ fontSize: 12, marginTop: 4 }}>{cloudSessionCloseNote(language)}</div>
+        ) : null}
         {failure ? <p className="wtc-row__failure" role="alert">{failure}</p> : null}
         {expanded ? <Details candidate={candidate} t={t} language={language} now={now} /> : null}
       </div>
@@ -949,7 +976,9 @@ function Details({ candidate, t, language, now }: { candidate: WorktreeCleanupCa
       {candidate.running.sessions.length ? (
         <>
           <dt>{t.sessions}</dt>
-          <dd><ul>{candidate.running.sessions.map((session) => <li key={session.id}>{sessionLabel(session, language)}</li>)}</ul></dd>
+          <dd><ul>{candidate.running.sessions.map((session) => (
+            <li key={session.id}><CleanupSessionLabel session={session} language={language} /></li>
+          ))}</ul></dd>
         </>
       ) : null}
       {lossLines(candidate, language).map((line) => <dd key={line} className="wtc-details__loss">{line}</dd>)}
@@ -1005,7 +1034,7 @@ function ConfirmStep({ t, language, rows, deleteBranch, setDeleteBranch, progres
               </div>
               {failures[candidate.id] ? <p className="wtc-row__failure" role="alert">{failures[candidate.id]}</p> : null}
               {lines.map((line) => <p key={line} className="wtc-confirm__loss">{line}</p>)}
-              {candidate.running.sessions.map((session) => <p key={session.id} className="wtc-confirm__session">{sessionLabel(session, language)}</p>)}
+              <CleanupSessions sessions={candidate.running.sessions} language={language} />
               {branch ? <p className="wtc-confirm__branch">{branch}</p> : null}
               <p className="wtc-confirm__path"><code>{candidate.path}</code></p>
             </li>
@@ -1032,21 +1061,24 @@ function StopStep({ t, language, rows, total, onBack, onConfirm }: {
   onBack(): void;
   onConfirm(): void;
 }): React.JSX.Element {
-  const agents = rows.flatMap((candidate) => candidate.running.sessions).filter((session) => session.agent).length;
+  const localSessions = rows.flatMap((candidate) => candidate.running.sessions).filter((session) => !session.cloud);
+  const agents = localSessions.filter((session) => session.agent).length;
   return (
     <>
       <header className="wtc-header">
         <div>
           <h2 id="wtc-title">{t.stopTitle}</h2>
           <p>{t.stopCount(total)}</p>
-          <p className="wtc-header__danger">{agents === 0 ? t.stopSessions : agents === 1 ? t.stopAgentsOne : t.stopAgentsMany}</p>
+          {localSessions.length > 0 ? (
+            <p className="wtc-header__danger">{agents === 0 ? t.stopSessions : agents === 1 ? t.stopAgentsOne : t.stopAgentsMany}</p>
+          ) : null}
         </div>
       </header>
       <ul className="wtc-confirm">
         {rows.map((candidate) => (
           <li key={candidate.id} aria-label={candidate.name}>
             <div className="wtc-row__title"><strong>{candidate.name}</strong><span>{candidate.repoName}</span><span>{candidate.hostName}</span></div>
-            {candidate.running.sessions.map((session) => <p key={session.id} className="wtc-confirm__session">{sessionLabel(session, language)}</p>)}
+            <CleanupSessions sessions={candidate.running.sessions} language={language} />
           </li>
         ))}
       </ul>

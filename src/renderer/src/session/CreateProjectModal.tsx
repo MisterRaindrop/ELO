@@ -2,12 +2,13 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useFocusScope } from "../focus-scope";
 import { createPortal } from "react-dom";
 import type { HostRecord, HostSnapshot, Language, RemoteDirectoryListing } from "../../../shared/contracts";
-import { ArrowUpIcon, CloseIcon, CloudIcon, FolderIcon, LaptopIcon, PlusIcon, ServerIcon } from "../shell/icons";
+import { ArrowUpIcon, CloseIcon, FolderIcon, LaptopIcon, PlusIcon, ServerIcon } from "../shell/icons";
 
 export interface CreateProjectModalProps {
   open: boolean;
   language: Language;
   initialTab?: "local" | "remote";
+  localOnly?: boolean;
   remoteHosts: readonly HostSnapshot[];
   initialHostId?: string;
   /** Opens native local OS folder picker, ensures local host & pins it; resolves true if user picked a folder. */
@@ -31,12 +32,14 @@ export function CreateProjectModal(props: CreateProjectModalProps): React.JSX.El
 }
 
 function ProjectDialog({
-  language, initialTab = "local", remoteHosts, initialHostId,
+  language, initialTab = "local", localOnly, remoteHosts, initialHostId,
   onPickLocalFolder, onListRemoteDirectory, onSelectRemoteFolder, onAddHost, onClose, onSkip,
 }: CreateProjectModalProps): React.JSX.Element {
   const zh = language === "zh-CN";
   const title = zh ? "创建项目" : "Create project";
-  const [tab, setTab] = useState(initialTab);
+  const [selectedTab, setTab] = useState(initialTab);
+  const tab = localOnly ? "local" : selectedTab;
+  const tabs = localOnly ? ["local"] as const : ["local", "remote"] as const;
   const [selectedHostId, setSelectedHostId] = useState(() =>
     remoteHosts.find(({ host }) => host.id === initialHostId)?.host.id ?? remoteHosts[0]?.host.id,
   );
@@ -69,7 +72,7 @@ function ProjectDialog({
           </button>
         </div>
         <div className="create-project-modal__segment" role="tablist">
-          {(["local", "remote"] as const).map((value) => (
+          {tabs.map((value) => (
             <button
               key={value}
               type="button"
@@ -79,7 +82,7 @@ function ProjectDialog({
               className={`create-project-modal__tab${tab === value ? " create-project-modal__tab--active" : ""}`}
               onClick={() => setTab(value)}
             >
-              {value === "local" ? <LaptopIcon size={15} /> : <CloudIcon size={15} />}
+              {value === "local" ? <LaptopIcon size={15} /> : <ServerIcon size={15} />}
               <span>{value === "local" ? (zh ? "此计算机" : "This computer") : (zh ? "远程" : "Remote")}</span>
             </button>
           ))}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Language } from "../../../shared/contracts";
 import { uplinkChannels } from "../../../shared/uplink/channels";
 import type {
@@ -65,6 +65,10 @@ function isTerminalStage(stage: UplinkUpTicketStage): boolean {
   return stage === "ready" || stage === "partial" || stage === "failed" || stage === "cancelled";
 }
 
+export function missingUpCapabilities(capabilities: readonly string[]): string[] {
+  return ["artifacts_v1", "by_token_v1", "reattest_v1"].filter((cap) => !capabilities.includes(cap));
+}
+
 function isTicketSummary(value: unknown): value is UplinkUpTicketSummary {
   return Boolean(
     value &&
@@ -76,7 +80,7 @@ function isTicketSummary(value: unknown): value is UplinkUpTicketSummary {
 }
 
 /**
- * Zero-touch "Add Linux host via `elo-uplink up`" sheet (RFC 0002 v1.4 §3.2 / §3.5).
+ * Zero-touch remote host onboarding via `elo-uplink up` (RFC 0002 v1.4 §3.2 / §3.5).
  */
 export function UplinkAddHostModal({
   open,
@@ -93,7 +97,8 @@ export function UplinkAddHostModal({
   const [sshPort, setSshPort] = useState("");
   const [customCaCertPath, setCustomCaCertPath] = useState("");
   const [ticket, setTicket] = useState<UplinkUpTicketSummary>();
-  const [relayCapabilities, setRelayCapabilities] = useState<string[]>();
+  const [missingRelayCapabilities, setMissingRelayCapabilities] = useState<string[]>([]);
+  const [expiredAt, setExpiredAt] = useState<number>();
   const [busy, setBusy] = useState<"loading" | "creating" | "polling" | "cancelling">();
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string>();
@@ -132,6 +137,7 @@ export function UplinkAddHostModal({
     }
     setCopied(false);
     setError(undefined);
+    setMissingRelayCapabilities([]);
     void loadExisting();
     return () => {
       if (copyTimer.current) clearTimeout(copyTimer.current);
@@ -163,21 +169,29 @@ export function UplinkAddHostModal({
   );
 
   useEffect(() => {
-    if (!open || !ticket || isTerminalStage(ticket.stage)) return;
+    if (!open || busy || !ticket || isTerminalStage(ticket.stage)) return;
     const timer = window.setInterval(() => {
       void pollOnce(ticket.ticketId);
     }, pollIntervalMs);
     return () => window.clearInterval(timer);
-  }, [open, ticket, pollIntervalMs, pollOnce]);
+  }, [open, busy, ticket, pollIntervalMs, pollOnce]);
 
-  const missingRelayCapabilities = useMemo(() => {
-    if (!relayCapabilities) return [];
-    return ["artifacts_v1", "by_token_v1"].filter((cap) => !relayCapabilities.includes(cap));
-  }, [relayCapabilities]);
+  // Expiration prevents a new registration, but a host that already ran the command can still be discovered.
+  const expiresAt = ticket?.stage === "waiting-remote" ? Date.parse(ticket.registrationExpiresAt) : NaN;
+  const expired = expiresAt === expiredAt || expiresAt <= Date.now();
+  useEffect(() => {
+    if (!open || expired || !Number.isFinite(expiresAt)) return;
+    const delay = expiresAt - Date.now();
+    // Very distant deadlines overflow browser timers. Regular polling will recheck the date.
+    if (delay > 2_147_483_647) return;
+    const timer = window.setTimeout(() => setExpiredAt(expiresAt), delay);
+    return () => window.clearTimeout(timer);
+  }, [open, expiresAt, expired]);
 
   if (!open) return null;
 
   const handleCreate = async (): Promise<void> => {
+    const gen = ++requestGen.current;
     setBusy("creating");
     setError(undefined);
     setCopied(false);
@@ -187,25 +201,31 @@ export function UplinkAddHostModal({
         throw new Error(zh ? "SSH 端口必须是 1–65535 之间的整数。" : "SSH port must be an integer between 1 and 65535.");
       }
       const input: UplinkCreateUpCommandInput = {
-        autoSshKey,
-        withCore,
+        autoSshKey: ticket?.autoSshKey ?? autoSshKey,
+        withCore: ticket?.withCore ?? withCore,
         ...(parsedPort !== undefined ? { sshPort: parsedPort } : {}),
         ...(customCaCertPath.trim() ? { customCaCertPath: customCaCertPath.trim() } : {}),
       };
+      if (ticket && expired) {
+        await invoke(uplinkChannels.upCancelTicket, { ticketId: ticket.ticketId });
+        if (gen !== requestGen.current) return;
+        setTicket(undefined);
+      }
       const result = await invoke<UplinkCreateUpCommandResult>(uplinkChannels.upCreateCommand, input);
+      if (gen !== requestGen.current) return;
       if (result && typeof result === "object") {
-        if (Array.isArray(result.relayCapabilities)) setRelayCapabilities(result.relayCapabilities);
+        setMissingRelayCapabilities(missingUpCapabilities(result.relayCapabilities ?? []));
         if (isTicketSummary(result.ticket)) setTicket(result.ticket);
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
+      if (gen === requestGen.current) setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
-      setBusy(undefined);
+      if (gen === requestGen.current) setBusy(undefined);
     }
   };
 
   const handleCopy = async (): Promise<void> => {
-    if (!ticket?.command) return;
+    if (!ticket?.command || expiresAt <= Date.now()) return;
     try {
       await navigator.clipboard.writeText(ticket.command);
       setCopied(true);
@@ -218,20 +238,24 @@ export function UplinkAddHostModal({
 
   const handleCancelTicket = async (): Promise<void> => {
     if (!ticket) return;
+    const gen = ++requestGen.current;
     setBusy("cancelling");
     setError(undefined);
     try {
       await invoke(uplinkChannels.upCancelTicket, { ticketId: ticket.ticketId });
+      if (gen !== requestGen.current) return;
       setTicket(undefined);
       setCopied(false);
+      setMissingRelayCapabilities([]);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
+      if (gen === requestGen.current) setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
-      setBusy(undefined);
+      if (gen === requestGen.current) setBusy(undefined);
     }
   };
 
   const activeIdx = ticket ? stageIndex(ticket.stage) : -1;
+  const showCommand = Boolean(ticket?.command) && !expired;
 
   return (
     <div className="dialog-backdrop" role="presentation">
@@ -250,7 +274,7 @@ export function UplinkAddHostModal({
           <div>
             <span>{zh ? "零配置中继入网" : "Zero-Touch Uplink"}</span>
             <h2 id="uplink-up-dialog-title">
-              {zh ? "通过 up 命令添加 Linux 主机" : "Add Linux host via up command"}
+              {zh ? "通过 up 命令添加 Linux / macOS 主机" : "Add Linux / macOS host via up command"}
             </h2>
           </div>
           <button type="button" onClick={onClose} aria-label={zh ? "关闭" : "Close"}>
@@ -261,8 +285,8 @@ export function UplinkAddHostModal({
         <div className="uplink-modal-body">
           <p className="uplink-subcard__hint">
             {zh
-              ? "在目标内网 Linux 终端粘贴并执行一行命令，即可自动完成安装、身份验签、写入 known_hosts 并接入 ELO（不需要提前通 SSH 或 root）。"
-              : "Paste and run one command on your Linux host to install elo-uplink, verify identity, pin known_hosts, and add it to ELO without prior SSH or root."}
+              ? "在目标 Linux / macOS 主机的终端粘贴并执行一行命令，即可安装 elo-uplink、验证主机身份并接入 ELO。要通过 ELO 使用终端，请先启用 SSH 服务。在 macOS 上，请打开「远程登录」并允许当前用户访问。"
+              : "Paste and run one command in a terminal on your Linux or macOS host to install elo-uplink, verify the host’s identity, and add it to ELO. Terminal access requires SSH. On macOS, enable Remote Login and allow access for your user."}
           </p>
 
           {missingRelayCapabilities.length > 0 ? (
@@ -290,8 +314,8 @@ export function UplinkAddHostModal({
                     </span>
                     <span className="uplink-checkbox__desc">
                       {zh
-                        ? "接入完成后可直接点开终端免密登录，无需手动配置密钥。"
-                        : "Enables one-click passwordless terminal login right after onboarding."}
+                        ? "启用 SSH 服务后，可使用此密钥免密登录终端。"
+                        : "Allows passwordless terminal login when SSH is enabled."}
                     </span>
                   </span>
                 </label>
@@ -361,18 +385,31 @@ export function UplinkAddHostModal({
             </>
           ) : (
             <>
-              <div className="uplink-subcard">
-                <span className="uplink-subcard__title">
-                  {zh ? "在远端 Linux 终端执行以下命令：" : "Run this command on your Linux host:"}
-                </span>
-                <pre className="uplink-code-block" data-testid="uplink-up-command">
-                  {ticket.command}
-                </pre>
+              {expired ? (
+                <p className="uplink-callout--warn" role="alert">
+                  {zh
+                    ? "接入命令已过期。如果已在远端执行，请检查状态。否则请重新生成命令。"
+                    : "This command has expired. If you already ran it on the host, check its status. Otherwise, regenerate the command."}
+                </p>
+              ) : null}
+              {showCommand ? (
+                <div className="uplink-subcard">
+                  <span className="uplink-subcard__title">
+                    {zh ? "在远端 Linux / macOS 终端执行以下命令：" : "Run this command on your Linux or macOS host:"}
+                  </span>
+                  <pre className="uplink-code-block" data-testid="uplink-up-command">
+                    {ticket.command}
+                  </pre>
+                </div>
+              ) : null}
+              {showCommand || !isTerminalStage(ticket.stage) ? (
                 <div className="uplink-actions">
-                  <button type="button" className="button-primary" onClick={() => void handleCopy()}>
-                    {copied ? <CheckSymbol size={12} /> : null}
-                    {copied ? (zh ? "已复制命令" : "Copied") : (zh ? "复制命令" : "Copy command")}
-                  </button>
+                  {showCommand ? (
+                    <button type="button" className="button-primary" onClick={() => void handleCopy()}>
+                      {copied ? <CheckSymbol size={12} /> : null}
+                      {copied ? (zh ? "已复制命令" : "Copied") : (zh ? "复制命令" : "Copy command")}
+                    </button>
+                  ) : null}
                   {!isTerminalStage(ticket.stage) ? (
                     <button
                       type="button"
@@ -394,12 +431,14 @@ export function UplinkAddHostModal({
                     </button>
                   ) : null}
                 </div>
-              </div>
+              ) : null}
 
               <div className="uplink-stage-chips" role="status" aria-label={zh ? "接入进度" : "Onboarding progress"}>
                 {ORDERED_STAGES.map((stage, idx) => {
                   const isFinalPartial = idx === ORDERED_STAGES.length - 1 && ticket.stage === "partial";
-                  const done = activeIdx > idx || (activeIdx === idx && ticket.stage === "ready");
+                  const done = stage === "ssh-ready"
+                    ? ticket.capabilities?.sshLogin === true
+                    : activeIdx > idx || (activeIdx === idx && ticket.stage === "ready");
                   const current = activeIdx === idx && !done && !isFinalPartial;
                   const label = isFinalPartial ? stageLabel("partial", zh) : stageLabel(stage, zh);
                   const chipTone = isFinalPartial
@@ -456,7 +495,7 @@ export function UplinkAddHostModal({
               ? zh ? "完成" : "Done"
               : zh ? "关闭" : "Close"}
           </button>
-          {!ticket ? (
+          {!ticket || expired ? (
             <button
               type="button"
               className="button-primary"
@@ -465,7 +504,8 @@ export function UplinkAddHostModal({
             >
               {busy === "creating"
                 ? zh ? "正在生成命令…" : "Generating…"
-                : zh ? "生成一行接入命令" : "Generate one-line command"}
+                : expired ? (zh ? "重新生成" : "Regenerate")
+                  : zh ? "生成一行接入命令" : "Generate one-line command"}
             </button>
           ) : ticket.stage === "failed" || ticket.stage === "cancelled" ? (
             <button

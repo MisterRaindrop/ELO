@@ -33,7 +33,10 @@ function setup(modelCatalog: () => Promise<BrainModelOption[]> = async () => [],
   } } as unknown as ExecutionStore;
   const schedules = new BotScheduleStore(core);
   const workspace = () => ({
-    hosts: [{ host: { id: "h1", displayName: "本机" }, sessions: [{ id: "s1", provider: "tmux" }, { id: "shell", provider: "shell" }] }],
+    hosts: [{ host: { id: "h1", displayName: "本机" }, sessions: [
+      { id: "s1", provider: "tmux" }, { id: "shell", provider: "shell" },
+      { id: "cloud", provider: "moshi", cloud: { provider: "agy" } },
+    ] }],
     tasks: [{ id: "t1", title: "检查任务", description: "只读验证", stage: "todo" }],
     stages: [{ id: "todo", labelZh: "待办" }],
   }) as unknown as AppSnapshot;
@@ -149,6 +152,22 @@ describe("paired iPhone Bot bridge", () => {
       expect(avatar).toMatchObject({ id: bot.id, avatar: "", avatarKind: "monogram", avatarPicture: true });
       expect(avatar).not.toHaveProperty("avatarDataUrl");
       expect(t.bots.getBot(bot.id)?.avatar).toBe(picture);
+    } finally {
+      t.core.close();
+    }
+  });
+
+  it("refuses cloud links and prevents dispatch through previously stored cloud links", () => {
+    const t = setup();
+    try {
+      const { conversation } = t.bots.createBot({ name: "助手", avatar: "A", avatarKind: "monogram", responsibility: "", environment: "Mac" });
+      const target = { hostId: "h1", sessionId: "cloud" };
+      expect(() => t.bridge.linkSession({ conversationId: conversation.id, ...target })).toThrow(/云端/u);
+      expect(t.bots.getConversation(conversation.id)?.linkedTargets).toEqual([]);
+      t.bots.setConversationOptions(conversation.id, { linkedTargets: [target] });
+      expect(() => t.bridge.send({ conversationId: conversation.id, clientMessageId: "m1", text: "检查项目" })).toThrow(/云端/u);
+      expect(t.createExecutions).not.toHaveBeenCalled();
+      expect(t.bridge.unlinkSession({ conversationId: conversation.id, ...target }).linkedTargets).toEqual([]);
     } finally {
       t.core.close();
     }

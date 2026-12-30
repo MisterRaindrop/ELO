@@ -4,7 +4,7 @@ import { Agent, createServer, request as httpRequest, type IncomingMessage, type
 import type { Socket } from "node:net";
 import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypto";
 import { once } from "node:events";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -19,12 +19,15 @@ import { TerminalSessionEndedError } from "../terminal/TerminalSessionEndedError
 import { MobileSimulator } from "./mobile-simulator";
 import { MobileNotifications, type PushRegistration } from "./mobile-notifications";
 import { mobileSnapshot, publicResult } from "./protocol";
-import { mobileHostServices } from "./mobile-session-chat";
+import { MobileSessionChat } from "./mobile-session-chat";
+import { MobileBots } from "./mobile-bots";
 import { LocalCommandRunner } from "../remote/local-runner";
+import { setAgentSandboxSettingsStore } from "../sessions/agent-launch";
+import { CloudProjectStore } from "../sessions/CloudProjectStore";
 import { ManualSessionStore } from "../sessions/ManualSessionStore";
 import { SessionBackends } from "../sessions/SessionBackends";
 import type { SessionBackend } from "../sessions/session-backend";
-import type { AppSnapshot, CreateSessionInput, CreateTmuxInput } from "../../shared/contracts";
+import type { AppSnapshot, CreateSessionInput, CreateTmuxInput, HostRecord } from "../../shared/contracts";
 import { dailyChatChannels, type DailyChatSnapshotRequest } from "../../shared/daily-chat";
 import { DailyChatService } from "../daily-chat/daily-chat-service";
 import { DailyChatStore } from "../daily-chat/daily-chat-store";
@@ -2222,6 +2225,7 @@ describe("mobile device permissions over the in-memory relay", () => {
   let server: MobileServer;
   let token: string;
   let terminal: MobileTerminal;
+  let output: Parameters<MobileTerminal["onData"]>[0];
   let commands: MobileServerOptions["commands"];
   let serverOptions: MobileServerOptions;
   let files: NonNullable<MobileServerOptions["files"]>;
@@ -2275,7 +2279,7 @@ describe("mobile device permissions over the in-memory relay", () => {
     terminal = {
       open: vi.fn(async () => ({ connectionId: "terminal", transport: "ssh" })),
       ready: vi.fn(), write: vi.fn(), resize: vi.fn(), close: vi.fn(),
-      onData: () => () => undefined, onExit: () => () => undefined,
+      onData: (listener) => { output = listener; return () => undefined; }, onExit: () => () => undefined,
     };
     commands = new Map([["task:create", vi.fn(() => ({ id: "task" }))]]);
     files = {
@@ -2296,15 +2300,16 @@ describe("mobile device permissions over the in-memory relay", () => {
   });
   afterEach(async () => { await server?.stop(); await rm(directory, { recursive: true, force: true }); });
 
-  async function sessionStartFixture() {
+  async function sessionStartFixture({ cloud = false, externalCreate = true } = {}) {
     await server.stop();
     const home = await realpath(directory);
-    const host = { id: "h", displayName: "Test Mac", address: "127.0.0.1", sshPort: 22, username: "test",
+    const host = { id: "h", displayName: "Test Mac", address: "127.0.0.1", sshPort: 22, username: userInfo().username,
       authKind: "ssh-agent", preferredTransport: "ssh", sessionKeeper: "daemon", createdAt: "", updatedAt: "" } as const;
     const snapshot: AppSnapshot = { hosts: [{ host, runtimeState: "online", sessions: [] }], tasks: [], stages: [], language: "zh-CN" };
+    const local = snapshot.hosts[0];
     const store = new ManualSessionStore({ dataDirectory: home, createId: () => "one" });
     const runner = new LocalCommandRunner({ env: { ...process.env, HOME: home } });
-    const typeCommand = vi.fn(async () => "sent");
+    const typeCommand = vi.fn<NonNullable<SessionBackend["typeCommand"]>>(async () => "sent");
     const backend = {
       id: "moshi", listSessions: async () => [], capture: async () => "$ ", typeCommand,
       panes: async () => [{ paneId: "d123", currentCommand: "codex" }], resolveTarget: () => ({ paneId: "d123" }),
@@ -2313,18 +2318,241 @@ describe("mobile device permissions over the in-memory relay", () => {
     const createTerminal = vi.fn((value: unknown) => ({
       name: (value as CreateTmuxInput).name, backend: "moshi", terminalId: "d123", windows: 1, attachedClients: 0,
     }));
-    commands.set("mobile:session-chat", (value) => value === mobileHostServices ? { snapshot: () => snapshot, runner, backends } : undefined);
+    const cloudProjects = new CloudProjectStore({ dataDirectory: home });
+    const cloudPolicyStore = { get: vi.fn(async () => ({ allowCloudExecution: true })) };
+    const resolveLaunchAccount = vi.fn(async () => ({
+      status: "managed" as const, accountId: "profile-host", env: { CODEX_HOME: "/private/profile" }, unset: [],
+    }));
+    const aiProxyEnv = vi.fn(() => ({ HTTPS_PROXY: "http://localhost:1234" }));
+    const createInternalSession = vi.fn(async (target: HostRecord, input: CreateSessionInput) => {
+      const session = await store.create(target, input);
+      local.sessions = await store.list();
+      return session;
+    });
+    const chat = new MobileSessionChat(() => snapshot, backends, runner, cloud ? {
+      cloudProjects, cloudPolicyStore, createInternalSession, resolveLaunchAccount, aiProxyEnv, localImageDirectory: home,
+    } : {});
+    commands.set("mobile:session-chat", (value) => chat.read(value));
     commands.set("tmux:create", createTerminal);
-    commands.set("session:create", async (value) => {
-      const session = await store.create(host, value as CreateSessionInput);
-      snapshot.hosts[0].sessions = await store.list();
+    const saveSession = vi.fn(async (value: unknown) => {
+      const input = value as CreateSessionInput;
+      if (input.cloud !== undefined || input.accountId !== undefined) throw new Error("External session:create cannot set cloud or accountId");
+      const session = await store.create(host, input);
+      local.sessions = await store.list();
       return { ...snapshot, createdSessionId: session.id };
     });
+    if (externalCreate) commands.set("session:create", saveSession);
     serverOptions.snapshot = () => mobileSnapshot(snapshot);
     await server.start();
     const start = (input: object, requestId = randomUUID()) => call("/v1/command", { command: "mobile:session-start", input, requestId });
-    return { home, store, createTerminal, typeCommand, start };
+    return { home, store, createTerminal, typeCommand, start, snapshot, saveSession,
+      cloudProjects, cloudPolicyStore, createInternalSession, resolveLaunchAccount, aiProxyEnv };
   }
+
+  it("launches a shared Codex project on this Mac with the host's policy and account", async ({ onTestFinished }) => {
+    const { home, start, snapshot, cloudProjects, cloudPolicyStore, resolveLaunchAccount, aiProxyEnv,
+      createInternalSession, saveSession, typeCommand, createTerminal } = await sessionStartFixture({ cloud: true });
+    setAgentSandboxSettingsStore({ get: async () => ({ mode: "read-only", networkAccess: "none", autoApplyProjectContract: true }) });
+    onTestFinished(() => setAgentSandboxSettingsStore(undefined));
+    const project = await cloudProjects.save({ name: "ELO", repo: "owner/ELO", codexEnvId: "asenvcfg_elo", localDirectory: home });
+    const input = { cloud: { provider: "codex", projectId: project.id } };
+    const readOnly = await pair({ accessMode: "read-only" });
+    expect(await call("/v1/command", { command: "mobile:session-start", requestId: randomUUID(), input }, readOnly))
+      .toMatchObject({ status: 403, body: { code: "device_read_only" } });
+    expect(cloudPolicyStore.get).not.toHaveBeenCalled();
+    cloudPolicyStore.get.mockResolvedValueOnce({ allowCloudExecution: false });
+    expect(await start(input)).toMatchObject({ status: 400, body: { error: expect.stringContaining("allowCloudExecution") } });
+    expect(resolveLaunchAccount).not.toHaveBeenCalled();
+    expect(createTerminal).not.toHaveBeenCalled();
+
+    const requestId = randomUUID();
+    const response = await start(input, requestId);
+    expect(response).toMatchObject({ status: 200, body: {
+      result: { sessionId: "manual:h:one", hostId: "h", directory: home, launch: "sent" },
+      workspace: { sessions: [{
+        agentType: "codex", cloudProvider: "codex", cloudEnvId: "asenvcfg_elo",
+        cloudProjectId: project.id, cloudProjectName: "ELO", cloudRepo: "owner/ELO",
+      }] },
+    } });
+    expect(JSON.stringify(response.body)).not.toMatch(/profile-host|CODEX_HOME|HTTPS_PROXY|environmentKind/u);
+    expect((await start(input, requestId)).body.result).toEqual(response.body.result);
+    expect(cloudPolicyStore.get).toHaveBeenCalledTimes(2);
+    expect(resolveLaunchAccount).toHaveBeenCalledExactlyOnceWith("codex", snapshot.hosts[0].host, { savedEnv: undefined });
+    expect(aiProxyEnv).toHaveBeenCalledTimes(1);
+    expect(createTerminal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      hostId: "h", cwd: home, launchEnv: { CODEX_HOME: "/private/profile", HTTPS_PROXY: "http://localhost:1234" },
+    }));
+    expect(typeCommand.mock.calls[0][2]).toContain("codex --cloud --env asenvcfg_elo");
+    expect(createInternalSession).toHaveBeenCalledTimes(1);
+    expect(saveSession).not.toHaveBeenCalled();
+    expect(await new ManualSessionStore({ dataDirectory: home }).list()).toMatchObject([{
+      accountId: "profile-host", agentType: "codex",
+      cloud: { provider: "codex", envId: "asenvcfg_elo", projectId: project.id, projectName: "ELO", repo: "owner/ELO" },
+    }]);
+  });
+
+  it("resolves the local alias and AGY agent with only the internal session writer", async () => {
+    const { start, snapshot, store, typeCommand, cloudProjects, resolveLaunchAccount } =
+      await sessionStartFixture({ cloud: true, externalCreate: false });
+    const { id } = await cloudProjects.save({ name: "ELO", repo: "owner/ELO", agyProject: "elo-remote" });
+    snapshot.hosts.unshift({ host: { ...snapshot.hosts[0].host, id: "forwarded", sshPort: 2222 }, runtimeState: "online", sessions: [] });
+    const cloud = { provider: "agy", projectId: id };
+    expect(await start({ hostId: "forwarded", cloud })).toMatchObject({ status: 400, body: { error: expect.stringContaining("local host") } });
+    expect(await start({ hostId: "local", cloud })).toMatchObject({ status: 200, body: { result: { hostId: "h", launch: "sent" } } });
+    expect(typeCommand.mock.calls[0][2]).toContain("--remote-agent");
+    expect(typeCommand.mock.calls[0][2]).toContain("--project elo-remote");
+    expect(resolveLaunchAccount).not.toHaveBeenCalled();
+    expect(await store.list()).toMatchObject([{
+      agentType: "antigravity", cloud: { provider: "agy", projectId: id, requestedProject: "elo-remote", repo: "owner/ELO" },
+    }]);
+  });
+
+  it("shares project records with read-only phones and restricts changes to full access", async () => {
+    const { cloudProjects } = await sessionStartFixture({ cloud: true });
+    expect((await call("/v1/snapshot")).body.capabilities).toEqual(expect.arrayContaining([
+      "mobile:session-start", "mobile:cloud-session-start",
+    ]));
+    const readOnly = await pair({ accessMode: "read-only" });
+    const list = "cloud-projects:list", save = "cloud-projects:save", remove = "cloud-projects:delete";
+    const capabilities = (await call("/v1/snapshot", undefined, readOnly)).body.capabilities;
+    expect(capabilities).toContain(list);
+    for (const command of [save, remove, "mobile:session-start", "mobile:cloud-session-start"]) expect(capabilities).not.toContain(command);
+    const input = { name: "ELO", repo: "https://github.com/owner/ELO.git", codexEnvId: "asenvcfg_elo", agyProject: "elo" };
+    const saved = await call("/v1/command", { command: save, input, requestId: randomUUID() });
+    expect(saved).toMatchObject({ status: 200, body: { result: { ...input, repo: "owner/ELO", id: expect.any(String) } } });
+    const project = saved.body.result;
+    const { id } = project;
+    expect(await cloudProjects.get(id)).toEqual(project);
+    for (const command of [save, remove]) {
+      expect(await call("/v1/command", { command, requestId: randomUUID(), input: { ...input, id, name: "Changed" } }, readOnly))
+        .toMatchObject({ status: 403, body: { code: "device_read_only" } });
+    }
+    expect((await call("/v1/command", { command: list }, readOnly)).body.result).toEqual([project]);
+    const scoped = await pair({ allowedProjectIds: ["/project"] });
+    expect(await call("/v1/command", { command: list }, scoped)).toMatchObject({ status: 403, body: { code: "project_forbidden" } });
+    expect((await call("/v1/command", { command: remove, requestId: randomUUID(), input: { id: "-invalid" } })).status).toBe(400);
+    for (const removed of [true, false]) {
+      expect(await call("/v1/command", { command: remove, requestId: randomUUID(), input: { id } }))
+        .toMatchObject({ status: 200, body: { result: { removed } } });
+    }
+    expect((await call("/v1/command", { command: list }, readOnly)).body.result).toEqual([]);
+  });
+
+  it.each(["codex", "agy", "unknown"])("gates terminal input and local image uploads on the owned %s cloud stream", async (provider) => {
+    const upload = vi.fn();
+    commands.set("mobile:session-upload-directory", upload);
+    serverOptions.snapshot = () => ({ sessions: [
+      { hostID: "other", id: "s", kind: "tmux" },
+      { hostID: "h", id: "s", kind: "tmux", cloudProvider: provider },
+    ] });
+    const opened = await call("/v1/terminal/open", { requestId: "cloud-open", hostID: "h", sessionID: "s", columns: 80, rows: 24 });
+    expect(opened.status).toBe(200);
+    const connectionID = opened.body.connectionId;
+    output({ connectionId: connectionID, data: "cloud output" });
+    expect(await call("/v1/terminal/poll", { connectionID, cursor: 0 })).toMatchObject({ status: 200, body: { data: "cloud output" } });
+    const refusal = { status: 403, body: { code: "cloud_session_read_only" } };
+    expect(await call("/v1/command", { command: "mobile:session-upload-directory", requestId: "upload",
+      input: { hostId: "h", sessionId: "s" } })).toMatchObject(refusal);
+    expect(upload).not.toHaveBeenCalled();
+    const write = { connectionID, data: "hello\r", hostID: "other", sessionID: "s" };
+    expect(await call("/v1/terminal/write", { connectionID, requestId: "image", data: "\x1b[200~/tmp/photo.png\x1b[201~" }))
+      .toMatchObject(refusal);
+    const response = await call("/v1/terminal/write", { ...write, requestId: "cloud-write" });
+    if (provider === "unknown") {
+      expect(response).toMatchObject(refusal);
+      serverOptions.snapshot = () => ({ sessions: [] });
+      expect(await call("/v1/terminal/write", { ...write, requestId: "after-removal" })).toMatchObject(refusal);
+      expect(terminal.write).not.toHaveBeenCalled();
+    } else {
+      expect(response).toMatchObject({ status: 200, body: { ok: true } });
+      expect(terminal.write).toHaveBeenCalledExactlyOnceWith(connectionID, write.data);
+    }
+  });
+
+  it("rejects forged accounts on either entry point and all external session:create cloud fields", async () => {
+    const { start, createTerminal, createInternalSession, saveSession, resolveLaunchAccount, store } = await sessionStartFixture({ cloud: true });
+    const refusal = { status: 403, body: { code: "cloud_session_desktop_only" } };
+    await expect(commands.get("mobile:session-start")!({ hostId: "h", cloud: { provider: "codex" }, accountId: "profile" })).rejects.toMatchObject({
+      code: "cloud_session_desktop_only",
+    });
+    for (const accountId of ["profile", null, ""]) {
+      expect(await start({ hostId: "h", agent: "codex", accountId })).toMatchObject(refusal);
+      expect(await start({ cloud: { provider: "codex" }, accountId })).toMatchObject(refusal);
+    }
+    for (const field of [{ cloud: { provider: "codex" } }, { cloud: { provider: "agy" } }, { cloud: null }, { accountId: "profile" }, { accountId: null }]) {
+      expect(await call("/v1/command", { command: "session:create", requestId: randomUUID(),
+        input: { hostId: "h", kind: "tmux", name: "work", tmuxTarget: "work", ...field } })).toMatchObject(refusal);
+    }
+    expect(resolveLaunchAccount).not.toHaveBeenCalled();
+    expect(createTerminal).not.toHaveBeenCalled();
+    expect(createInternalSession).not.toHaveBeenCalled();
+    expect(saveSession).not.toHaveBeenCalled();
+    expect(await store.list()).toEqual([]);
+  });
+
+  it("refuses invalid cloud launches before creating a terminal or using a local fallback", async () => {
+    const { start, createTerminal, resolveLaunchAccount, snapshot } = await sessionStartFixture({ cloud: true });
+    for (const cloud of [null, false, {}, { provider: "unknown" }, { provider: "codex", projectId: "-bad" },
+      { provider: "codex", projectId: "missing" }, { provider: "agy", envId: "env" }]) {
+      expect((await start({ hostId: "h", cloud })).status).toBe(400);
+    }
+    const cloud = { provider: "codex" };
+    expect((await start({ agent: "agy", cloud })).body.error).toContain("requires agent codex");
+    expect((await start({ cloud, checkout: "worktree", directory: "/repo" })).body.error).toContain("worktree");
+    snapshot.hosts[0].host = { ...snapshot.hosts[0].host, sshPort: 2222 };
+    expect((await start({ cloud })).body.error).toContain("Local session host not found");
+    expect(resolveLaunchAccount).not.toHaveBeenCalled();
+    expect(createTerminal).not.toHaveBeenCalled();
+  });
+
+  it("never falls back to external session:create for cloud metadata", async () => {
+    const { start, createTerminal, saveSession } = await sessionStartFixture();
+    const { capabilities } = (await call("/v1/snapshot")).body;
+    expect(capabilities).toContain("mobile:session-start");
+    expect(capabilities).not.toContain("mobile:cloud-session-start");
+    expect(await start({ cloud: { provider: "codex" } })).toMatchObject({ status: 400, body: { error: expect.stringContaining("unavailable") } });
+    expect(createTerminal).not.toHaveBeenCalled();
+    expect(saveSession).not.toHaveBeenCalled();
+  });
+
+  it("keeps desktop start and terminal IPC inaccessible even when the registry includes them", async () => {
+    const run = vi.fn();
+    for (const command of ["session:start", "terminal:write", "agent:paste"]) {
+      commands.set(command, run);
+      expect((await call("/v1/command", { command, requestId: randomUUID(), input: { hostId: "h", sessionId: "s" } })).status).toBe(404);
+    }
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("checks live cloud metadata for handoff, history, Bot links and terminal writes", async () => {
+    const { snapshot, createTerminal } = await sessionStartFixture();
+    const sessions = snapshot.hosts[0]!.sessions;
+    sessions.push({ id: "s", hostId: "h", provider: "moshi", remoteSessionId: "work", cwd: "/project", runtimeState: "idle" });
+    const { body: { connectionId: connectionID } } = await call("/v1/terminal/open", {
+      requestId: "open", hostID: "h", sessionID: "s", columns: 80, rows: 24,
+    });
+    expect((await call("/v1/terminal/write", { connectionID, requestId: "local", data: "\0" })).status).toBe(200);
+    sessions[0]!.cloud = { provider: "agy", requestedProject: "project" };
+    const refusal = { status: 403, body: { code: "cloud_session_read_only" } };
+    for (const command of ["mobile:session-handoff", "mobile:agent-history"]) {
+      expect(await call("/v1/command", { command, requestId: randomUUID(), input: { hostId: "h", sessionId: "s" } })).toMatchObject(refusal);
+    }
+    const setConversationOptions = vi.fn();
+    const bots = new MobileBots({ getConversation: () => ({ linkedTargets: [] }), setConversationOptions } as never,
+      {} as never, {} as never, {} as never, () => snapshot, vi.fn(), vi.fn());
+    commands.set("mobile:bot-link-session", (value) => bots.linkSession(value));
+    expect(await call("/v1/command", { command: "mobile:bot-link-session", requestId: randomUUID(),
+      input: { conversationId: "chat", hostId: "h", sessionId: "s" } })).toMatchObject({ status: 400, body: { error: expect.stringContaining("Bot 接管") } });
+    expect(setConversationOptions).not.toHaveBeenCalled();
+    expect((await call("/v1/terminal/write", { connectionID, requestId: "cloud", data: "hello" })).status).toBe(200);
+    sessions[0]!.cloud = { provider: "unknown" };
+    expect(await call("/v1/terminal/write", { connectionID, requestId: "unknown", data: "blocked" })).toMatchObject(refusal);
+    sessions.length = 0;
+    expect(await call("/v1/terminal/write", { connectionID, requestId: "unlisted", data: "blocked" })).toMatchObject(refusal);
+    expect(terminal.write).toHaveBeenCalledTimes(2);
+    expect(terminal.write).toHaveBeenLastCalledWith(connectionID, "hello");
+    expect(createTerminal).not.toHaveBeenCalled();
+  });
 
   it.each([undefined, ""])("starts a current-checkout daemon shell with agent %j and replays its receipt", async (agent) => {
     const { start, createTerminal, typeCommand, store } = await sessionStartFixture();

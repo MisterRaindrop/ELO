@@ -30,10 +30,39 @@ afterEach(() => { sessionStorage.clear(); vi.unstubAllGlobals(); vi.restoreAllMo
 it.each([
   { name: "custom session" }, { checkoutChosen: true }, { taskName: "task" },
   { branchName: "feature/topic" }, { runSetup: false }, { start: { kind: "local" as const, ref: "other" } },
+  { cloudTarget: "Codex" as const }, { cloudTarget: "AGY" as const }, { cloudProjectId: "cp_demo" }, { cloudEnvId: "env_1" }, { cloudProject: "Demo" },
 ])("retains form-only drafts through generic + restoration: %j", (fields) => {
   const draft = createNewSessionDraftStore();
   draft.update(fields);
   expect(hasNewSessionDraft(draft.getSnapshot())).toBe(true);
+});
+
+it.each(["Codex", "AGY"] as const)("retains %s and unfinished cloud fields through reload and worktree repair, then clears them", (cloudTarget) => {
+  const cloud = { cloudTarget, cloudProjectId: "cp_demo", cloudEnvId: "env_1", cloudProject: "Demo " };
+  const store = createNewSessionDraftStore(true);
+  store.update({ ...cloud, hostId: "local", directory: "/worktree/sub", checkout: "worktree" });
+  const restored = createNewSessionDraftStore(true);
+  expect(restored.getSnapshot()).toMatchObject(cloud);
+  const { draftPatch } = reconcileDeletedWorktreesInComposer({
+    removed: [{ hostId: "local", path: "/worktree", repo: "/repo" }],
+    draft: restored.getSnapshot(),
+  });
+  restored.update(draftPatch!);
+  expect(restored.getSnapshot()).toMatchObject({ ...cloud, directory: "/repo", checkout: "current" });
+  restored.clear();
+  expect(hasNewSessionDraft(restored.getSnapshot())).toBe(false);
+  expect(sessionStorage.getItem(NEW_SESSION_DRAFT_KEY)).not.toContain("cloud");
+  expect(hasNewSessionDraft(createNewSessionDraftStore(true).getSnapshot())).toBe(false);
+});
+
+it.each(["codex", "agy", "unknown", 1, { provider: "agy" }])("ignores malformed stored cloud fields %j", (cloudTarget) => {
+  sessionStorage.setItem(NEW_SESSION_DRAFT_KEY, JSON.stringify({ cloudTarget, cloudProjectId: "-invalid", cloudEnvId: 1, cloudProject: ["demo"] }));
+  const draft = createNewSessionDraftStore(true).getSnapshot();
+  expect(draft.cloudTarget).toBeUndefined();
+  expect(draft.cloudProjectId).toBeUndefined();
+  expect(draft.cloudEnvId).toBeUndefined();
+  expect(draft.cloudProject).toBeUndefined();
+  expect(hasNewSessionDraft(draft)).toBe(false);
 });
 
 it("drops worktree ancestry and lane metadata when the composer changes project", () => {

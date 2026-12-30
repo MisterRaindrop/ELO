@@ -6,11 +6,14 @@ import { join } from "node:path";
 import { describe, it, lock, sourceFixture, workspace } from "./test-fixtures.mjs";
 import * as builder from "./build-remote-daemon.mjs";
 import { daemonLockClosure } from "./cargo-inputs.mjs";
+import {
+  ALL_REMOTE_TARGETS, computeInstallId, DARWIN_REMOTE_TARGETS, normalizeRemoteDaemonManifest, REMOTE_TARGETS,
+} from "./daemon-build-inputs.mjs";
 
 function fixture() {
   const { root, put, addUplink } = sourceFixture();
   const out = join(root, "out/remote-daemon");
-  const manifest = () => {
+  const manifest = (darwin = []) => {
     const targets = {};
     for (const arch of ["x64", "arm64"]) {
       const files = {};
@@ -25,6 +28,15 @@ function fixture() {
           sourceHash: builder.computeDaemonSourceHash(root), executableSha256: "b".repeat(64) },
         rust: { daemon: files.rust, sourceHash: builder.computeDaemonSourceHash(root, "rust"), executableSha256: "c".repeat(64) },
       };
+    }
+    for (const name of darwin) {
+      const file = `rust-${name}.tar.gz`;
+      const content = Buffer.from(name);
+      put(`out/remote-daemon/${file}`, content);
+      targets[name] = { rust: {
+        daemon: { file, size: content.length, sha256: createHash("sha256").update(content).digest("hex") },
+        sourceHash: builder.computeDaemonSourceHash(root, "rust"), executableSha256: "d".repeat(64),
+      } };
     }
     return builder.createBuildManifest({ version: "0.9.0", release: true, protocolVersion: 1, pin: { version: "24.22.3", glibcFloor: "2.28" }, nodePtyVersion: "1.1.0", epoch: "1", targets });
   };
@@ -41,6 +53,49 @@ describe("remote daemon release provenance", () => {
     assert.doesNotThrow(() => builder.checkRemoteDaemonRelease(f.root, f.out));
     assert.deepEqual(f.manifest(), manifest);
   });
+
+  it("allows Rust-only Darwin targets in schema 2 without relaxing Linux release requirements", () => {
+    const f = fixture();
+    assert.deepEqual(REMOTE_TARGETS, ["linux-x64", "linux-arm64"]);
+    assert.deepEqual(DARWIN_REMOTE_TARGETS, ["darwin-arm64", "darwin-x64"]);
+    const m = f.manifest(DARWIN_REMOTE_TARGETS);
+    assert.deepEqual(Object.keys(m.targets), ALL_REMOTE_TARGETS);
+    f.save(m);
+    assert.deepEqual(builder.checkRemoteDaemonRelease(f.root, f.out), m);
+    const darwin = { ...m, targets: Object.fromEntries(DARWIN_REMOTE_TARGETS.map((key) => [key, m.targets[key]])) };
+    delete darwin.nodeVersion;
+    delete darwin.glibcFloor;
+    assert.deepEqual(normalizeRemoteDaemonManifest(darwin), darwin);
+    f.save(darwin);
+    assert.throws(() => builder.checkRemoteDaemonRelease(f.root, f.out), /missing linux-x64/u);
+    darwin.targets["darwin-arm64"].node = m.targets["linux-arm64"].node;
+    assert.throws(() => normalizeRemoteDaemonManifest(darwin), /invalid darwin-arm64 node/u);
+  });
+
+  for (const name of ["darwin-arm64", "darwin-x64"]) {
+    it(`checks ${name} source provenance, archive name, size and checksum when present`, () => {
+      const f = fixture();
+      const m = f.manifest([name]);
+      const files = m.targets[name].rust;
+      const file = files.daemon.file;
+      const check = () => builder.checkRemoteDaemonRelease(f.root, f.out);
+      f.save(m);
+      assert.deepEqual(check(), m);
+      for (const content of ["too short", "x".repeat(files.daemon.size)]) {
+        f.put(`out/remote-daemon/${file}`, content);
+        assert.throws(check, /size\/sha256/u);
+      }
+      rmSync(join(f.out, file));
+      assert.throws(check, /is missing/u);
+      files.sourceHash = "0".repeat(64);
+      files.installId = computeInstallId(m.version, name, "rust", m.protocolVersion, files);
+      f.save(m);
+      assert.throws(check, /rust sourceHash/u);
+      files.daemon.file = "../invalid.tar.gz";
+      f.save(m);
+      assert.throws(check, /invalid .* daemon archive/u);
+    });
+  }
 
   for (const file of [
     "src/daemon/daemon-entry.ts", "src/daemon/moshi-pane-entry.ts", "src/shared/unicode-widths.ts",

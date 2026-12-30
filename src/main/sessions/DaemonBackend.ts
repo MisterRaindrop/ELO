@@ -401,10 +401,11 @@ export class DaemonBackend implements SessionBackend {
       const revision = active?.client === client ? active.revision : entry.revision ?? 0;
       const read = () => this.readProcess(hostId, client, id);
       entry.pending = read().catch((error: unknown) => {
-        if (entry.info) throw error;
+        if (entry.info || this.processFacts.get(key) !== entry) throw error;
         return read();
       }).then(
         (info) => {
+          if (this.processFacts.get(key) !== entry) return undefined;
           // A push invalidates probes started before it; only the queued fresh read may publish.
           if ((entry.revision ?? 0) !== revision) return entry.info;
           const changed = entry.info ? (entry.info.foreground !== info.foreground || entry.info.cwd !== info.cwd
@@ -557,7 +558,35 @@ export class DaemonBackend implements SessionBackend {
   }
 
   async typeCommand(host: HostRecord, paneId: string, command: string, launch?: NotedLaunch): Promise<TypeCommandResult> {
-    return agentOps.typeCommand(this.clientFor(host), this.requireId(paneId), command, launch);
+    const id = this.requireId(paneId);
+    const result = await agentOps.typeCommand(this.clientFor(host), id, command, launch);
+    if (result === "sent") {
+      // A list or process probe already in flight may still report the pre-launch shell.
+      this.forgetProcess(`${host.id}\0${id}`);
+      this.paneReads.delete(host.id);
+    }
+    return result;
+  }
+
+  async getForegroundCommand(terminalId: string, options?: { fresh?: boolean; host?: HostRecord }): Promise<string | undefined> {
+    const id = this.requireId(terminalId);
+    const client = options?.host ? this.clientFor(options.host) : this.client;
+    if (!options?.fresh) {
+      const hostId = options?.host?.id ?? [...this.subscriptions].find(([, sub]) => sub.client === client)?.[0];
+      if (hostId) return (await this.facts(hostId, client, id))?.foreground;
+    }
+    // readProcess coalesces in-flight probes, including ones that predate the launch.
+    return (await client.request("processInfo", { id })).foreground;
+  }
+
+  async shellPromptReady(host: HostRecord, paneId: string): Promise<"ready" | "waiting" | "unsupported"> {
+    const id = this.requireId(paneId);
+    const terminals = await this.terminals(host);
+    const terminal = terminals.find((candidate) => candidate.id === id);
+    if (!terminal || terminal.shellPromptReady === undefined) return "unsupported";
+    if (!terminal.shellPromptReady) return "waiting";
+    const now = terminal.daemonNowMs ?? terminal.observedAtMs ?? this.now();
+    return now - terminal.lastActivityAtMs >= 150 ? "ready" : "waiting";
   }
 
   async sendApprovalKey(host: HostRecord, paneId: string, key: string, permissionSeq: string, workingSeq?: number, identity?: DaemonTerminalIdentity): Promise<"sent" | "stale" | "copy_mode"> {

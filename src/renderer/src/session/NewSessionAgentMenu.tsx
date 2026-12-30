@@ -43,6 +43,11 @@ export function customAgentProtocolLabel(protocol: CustomAgentDto["protocol"]): 
 export interface NewSessionAgentMenuProps {
   t: NewSessionCopy;
   agent: SelectableSessionAgent;
+  /** A managed target fixes the CLI but still offers its model choices. */
+  lockedAgent?: TerminalAgentId;
+  /** The permission picker is a separate trigger in the composer's toolbar. */
+  hidePermission?: boolean;
+  hideEffort?: boolean;
   hostName: string;
   /** The host's installed Agents; `loading` while the check runs. */
   detection?: { loading: boolean; result?: AgentDetection };
@@ -66,9 +71,10 @@ export interface NewSessionAgentMenuProps {
 }
 
 export function NewSessionAgentMenu({
-  t, agent, hostName, detection, catalogProviders, builtinModels, modelsLoading, launchDefaults, customAgents, model, efforts, shownEffort,
+  t, agent: selectedAgent, lockedAgent, hideEffort, hostName, detection, catalogProviders, builtinModels, modelsLoading, launchDefaults, customAgents, model, efforts, shownEffort,
   onAgent, onModel, onEffort, onRefresh, onOpenGuide,
 }: NewSessionAgentMenuProps): React.JSX.Element {
+  const agent = lockedAgent ?? selectedAgent;
   const [moreOpen, setMoreOpen] = useState(false);
   const [installFor, setInstallFor] = useState<TerminalAgentId>();
   const [typed, setTyped] = useState("");
@@ -81,7 +87,7 @@ export function NewSessionAgentMenu({
   const installed = others.filter((entry) => available?.has(entry.id) || entry.id === agent);
   const rest = others.filter((entry) => !installed.includes(entry));
 
-  if (installFor) {
+  if (installFor && !lockedAgent) {
     const spec = terminalAgent(installFor);
     return (
       <div className="new-session__install" role="group" aria-label={t.installTitle(spec.label)}>
@@ -127,7 +133,11 @@ export function NewSessionAgentMenu({
   };
 
   const currentModel = model ? modelChoices.get(model)?.label ?? model : t.defaultModel;
-  const catalog = (
+  const catalog = lockedAgent ? (
+    <MenuItem checked disabled icon={<AgentMark agent={lockedAgent} />}>
+      <strong>{terminalAgent(lockedAgent).label}</strong>
+    </MenuItem>
+  ) : (
     <>
       <div className="new-session__menu-heading new-session__menu-heading--row">
         <span>{t.launch}</span>
@@ -198,46 +208,48 @@ export function NewSessionAgentMenu({
           })}
         </>
       ) : null}
-      {hasModels ? (
-        <div ref={modelGroup} role="group" aria-label={t.model}>
-          <hr />
-          <div className="new-session__menu-heading new-session__menu-heading--row">
-            <span className="new-session__model-heading"><AgentMark agent={spec.id} /> {t.model}</span>
-            <button type="button" className="new-session__link-button new-session__model-jump" title={currentModel}
-              aria-label={`${t.model} · ${currentModel}`} onClick={() => {
-                const selected = modelGroup.current?.querySelector<HTMLElement>('[aria-checked="true"]');
-                selected?.focus({ preventScroll: true });
-                selected?.scrollIntoView?.({ block: "center" });
-              }}>
-              <span>{currentModel}</span><ChevronIcon size={12} />
-            </button>
-          </div>
-          <MenuItem checked={!model} sub={t.defaultModelSub} onSelect={() => onModel("")}>{t.defaultModel}</MenuItem>
-          {Array.from(modelChoices, ([id, { label, sub }]) => (
-            <MenuItem key={id} checked={model === id} sub={sub} onSelect={() => onModel(id)}>{label}</MenuItem>
-          ))}
-          {modelsLoading && modelChoices.size === 0 ? <div className="new-session__menu-note">{t.loadingModels}</div> : null}
-          {model && !modelChoices.has(model) ? <MenuItem checked sub={t.otherModel}>{model}</MenuItem> : null}
-          {!builtin && agent !== "antigravity" && spec.modelFlag ? (
-            <form className="new-session__model-input" onSubmit={(event) => { event.preventDefault(); useTyped(); }}>
-              <input
-                aria-label={t.otherModel}
-                placeholder={t.otherModelPlaceholder}
-                value={typed}
-                aria-invalid={Boolean(typed.trim()) && !isAgentModelId(typed.trim())}
-                onChange={(event) => setTyped(event.target.value)}
-              />
-            </form>
-          ) : null}
-        </div>
-      ) : null}
     </>
   );
 
   return (
     <>
-      <div className="new-session__agent-list">{catalog}</div>
-      {spec && efforts.length > 1 ? (
+      <div className="new-session__agent-list">
+        {catalog}
+        {hasModels ? (
+          <div ref={modelGroup} role="group" aria-label={t.model}>
+            <hr />
+            <div className="new-session__menu-heading new-session__menu-heading--row">
+              <span className="new-session__model-heading"><AgentMark agent={spec.id} /> {t.model}</span>
+              <button type="button" className="new-session__link-button new-session__model-jump" title={currentModel}
+                aria-label={`${t.model} · ${currentModel}`} onClick={() => {
+                  const selected = modelGroup.current?.querySelector<HTMLElement>('[aria-checked="true"]');
+                  selected?.focus({ preventScroll: true });
+                  selected?.scrollIntoView?.({ block: "center" });
+                }}>
+                <span>{currentModel}</span><ChevronIcon size={12} />
+              </button>
+            </div>
+            <MenuItem checked={!model} sub={t.defaultModelSub} onSelect={() => onModel("")}>{t.defaultModel}</MenuItem>
+            {Array.from(modelChoices, ([id, { label, sub }]) => (
+              <MenuItem key={id} checked={model === id} sub={sub} onSelect={() => onModel(id)}>{label}</MenuItem>
+            ))}
+            {modelsLoading && modelChoices.size === 0 ? <div className="new-session__menu-note">{t.loadingModels}</div> : null}
+            {model && !modelChoices.has(model) ? <MenuItem checked sub={t.otherModel}>{model}</MenuItem> : null}
+            {!builtin && agent !== "antigravity" && spec.modelFlag ? (
+              <form className="new-session__model-input" onSubmit={(event) => { event.preventDefault(); useTyped(); }}>
+                <input
+                  aria-label={t.otherModel}
+                  placeholder={t.otherModelPlaceholder}
+                  value={typed}
+                  aria-invalid={Boolean(typed.trim()) && !isAgentModelId(typed.trim())}
+                  onChange={(event) => setTyped(event.target.value)}
+                />
+              </form>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+      {!hideEffort && spec && efforts.length > 1 ? (
         <div className="new-session__thinking">
           <div className="new-session__thinking-head">
             <strong>{t.effort}</strong>

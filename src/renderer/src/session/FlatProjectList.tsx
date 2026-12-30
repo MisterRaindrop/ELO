@@ -3,7 +3,8 @@ import type { Language, SessionRecord } from "../../../shared/contracts";
 import { withTerminalActivity } from "../../../shared/session-turn-state";
 import type { StructuredChatSummary } from "../../../shared/structured-chat";
 import { SessionRuntimeContext, useSessionActivity } from "../app/session-runtime";
-import { ChevronIcon, FolderIcon, GripDotsIcon, MoreIcon } from "../shell/icons";
+import { cloudProjectLabel, CloudSessionBadge } from "../app/WorkspaceTitlebar";
+import { ChevronIcon, CloudIcon, FolderIcon, GripDotsIcon, MoreIcon } from "../shell/icons";
 import { endSessionDrag, startSessionDrag } from "../terminal/session-drag";
 import { chatBoardKey, sessionBoardKey } from "../workspace-board/board-projection";
 import {
@@ -316,15 +317,16 @@ export function FlatProjectList(props: FlatProjectListProps) {
 
   function renderButton(item: FlatProjectItem, showLocation: boolean, status: FlatItemStatus, session?: SessionRecord) {
     const checkout = item.checkout ?? item.worktree?.entry;
-    const hideWorktreeMeta = Boolean(props.hideWorktrees);
+    const hideWorktreeMeta = Boolean(props.hideWorktrees || session?.cloud);
     const hideBranch = hideWorktreeMeta || (props.hideMainCheckout && checkout?.main);
     const state = session && status === "idle" ? props.sessionState?.(session) : undefined;
     const stateLabel = session && !restingStates.has(session.runtimeState) ? state : undefined;
     const main = checkout?.main && !hideBranch ? (zh ? "主 checkout" : "Main checkout") : undefined;
-    const dirtyTooltip = checkout?.status?.dirty ? (zh ? "有未提交的改动" : "Uncommitted changes") : undefined;
+    const dirtyTooltip = !session?.cloud && checkout?.status?.dirty ? (zh ? "有未提交的改动" : "Uncommitted changes") : undefined;
     const dirty = !hideWorktreeMeta ? dirtyTooltip : undefined;
-    const location = showLocation ? [hostNames.get(item.hostId), item.directoryPath].filter(Boolean).join(" · ") : undefined;
-    const locationLabel = showLocation ? [item.directoryPath.split("/").at(-1), hostNames.get(item.hostId)].filter(Boolean).join(" · ") : undefined;
+    const project = cloudProjectLabel(session?.cloud);
+    const location = showLocation ? [hostNames.get(item.hostId), project ?? item.directoryPath].filter(Boolean).join(" · ") : undefined;
+    const locationLabel = showLocation ? [project ?? item.directoryPath.split("/").at(-1), hostNames.get(item.hostId)].filter(Boolean).join(" · ") : undefined;
     const selected = isFlatItemSelected(item, props);
     const openMenu = menus[item.kind];
     const checkoutKey = item.worktree?.key ?? (item.branch ? item.directoryKey : undefined);
@@ -364,7 +366,8 @@ export function FlatProjectList(props: FlatProjectListProps) {
             <span className="flat-project-row__location" title={location}>{locationLabel}</span>
           </span>
         ) : <span className="flat-project-row__title">{item.title}</span>}
-        <span className="flat-project-row__meta">
+        <span className="flat-project-row__meta" style={session?.cloud ? { maxWidth: "62%" } : undefined}>
+          {session?.cloud ? <CloudSessionBadge cloud={session.cloud} language={language} /> : null}
           {dirty && <span className="flat-project-row__dirty" role="img" aria-label={dirty} title={dirty} />}
           {main && <span className="flat-project-row__main" title={main} aria-label={main}>{zh ? "主" : "Main"}</span>}
           {!hideBranch && branch && checkoutKey && (
@@ -390,7 +393,10 @@ export function FlatProjectList(props: FlatProjectListProps) {
 
   function renderGroup(group: FlatProjectGroup, mixedHosts: boolean) {
     const collapsed = isCollapsed(group.key);
-    const split = Math.max(group.repo.lastIndexOf("/"), group.repo.lastIndexOf("\\"));
+    const cloud = group.items[0]?.session?.cloud;
+    const cloudProject = cloudProjectLabel(cloud);
+    const hint = cloudProject && cloud && cloud.provider !== "unknown" ? cloud.repo ?? group.repo : group.directoryPath;
+    const split = cloudProject ? -1 : Math.max(group.repo.lastIndexOf("/"), group.repo.lastIndexOf("\\"));
     const host = group.isLocal ? "· local" : `☁ ${group.hostName}`;
     const addLabel = zh ? "在这里新建会话" : "New session here";
     const overflow = overflows.get(group);
@@ -398,9 +404,9 @@ export function FlatProjectList(props: FlatProjectListProps) {
       <div key={group.key} className="flat-project-group">
         <div
           className="flat-project-group__header"
-          onMouseDown={props.onDirectoryMenu && preserveContextFocus}
+          onMouseDown={!cloudProject && props.onDirectoryMenu ? preserveContextFocus : undefined}
           onContextMenu={(event) => {
-            if (!props.onDirectoryMenu) return;
+            if (cloudProject || !props.onDirectoryMenu) return;
             event.preventDefault();
             props.onDirectoryMenu(group.directoryKey, event.clientX, event.clientY);
           }}
@@ -409,19 +415,20 @@ export function FlatProjectList(props: FlatProjectListProps) {
             type="button"
             className="flat-project-group__toggle"
             aria-expanded={!collapsed}
-            aria-label={`${group.repo} ${host}`}
-            title={group.directoryPath}
-            {...(group.directoryPath ? workspaceDrag("project", group.directoryKey) : {})}
+            aria-label={cloudProject ? `${group.repo} · ${zh ? "云端项目" : "Cloud project"}` : `${group.repo} ${host}`}
+            title={hint}
+            {...(!cloudProject && group.directoryPath ? workspaceDrag("project", group.directoryKey) : {})}
             onClick={() => toggleGroup(group.key)}
           >
-            <FolderIcon size={16} open={!collapsed} />
-            <span className="flat-project-group__repo" data-tooltip={group.directoryPath}>
+            {cloudProject ? <CloudIcon size={16} /> : <FolderIcon size={16} open={!collapsed} />}
+            <span className="flat-project-group__repo" data-tooltip={hint}>
               {split > 0 && <span className="flat-project-group__prefix">{group.repo.slice(0, split + 1)}</span>}
               <span className="flat-project-group__leaf">{split > 0 ? group.repo.slice(split + 1) : group.repo}</span>
             </span>
-            {(!group.isLocal || mixedHosts) && <span className="flat-project-group__host" title={group.hostName}>{host}</span>}
+            {cloudProject ? <ChevronIcon size={13} open={!collapsed} />
+              : (!group.isLocal || mixedHosts) && <span className="flat-project-group__host" title={group.hostName}>{host}</span>}
           </button>
-          <button
+          {!cloudProject && <button
             type="button"
             className="flat-project-group__add"
             aria-label={`${addLabel} · ${group.repo} ${host}`}
@@ -429,7 +436,7 @@ export function FlatProjectList(props: FlatProjectListProps) {
             onClick={() => onNewSession({ hostId: group.hostId, directory: group.directoryPath })}
           >
             +
-          </button>
+          </button>}
         </div>
         {!collapsed && (
           <div className="flat-project-group__items">

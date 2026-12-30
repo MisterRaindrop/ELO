@@ -51,6 +51,14 @@ export interface AuthProbeResult {
   plan?: string;
 }
 
+export type ResolvedLaunchAccount =
+  | ({ status: "system"; accountId: "system"; label?: string } & ProviderAccountLaunchEnv)
+  | ({ status: "managed"; accountId: string; label?: string } & ProviderAccountLaunchEnv)
+  | ({ status: "unmanaged-provider" } & ProviderAccountLaunchEnv)
+  | ({ status: "overridden"; reason: string } & ProviderAccountLaunchEnv)
+  | { status: "missing"; accountId: string; reason: string }
+  | { status: "unavailable"; accountId?: string; reason: string };
+
 export type AuthProbeFn = (
   provider: AccountProviderId,
   options: { profilePath?: string; probeSystemCredentials?: boolean },
@@ -538,6 +546,88 @@ export class ProviderAccountService {
       return activeId;
     }
     return SYSTEM_ACCOUNT_ID;
+  }
+
+  /** Resolve ownership and environment together, without the legacy system-account fallback. */
+  async resolveLaunchAccount(
+    agent: TerminalAgentId,
+    options: { accountId?: string; savedEnv?: Readonly<Record<string, string>> } = {},
+  ): Promise<ResolvedLaunchAccount> {
+    if (!isAccountProviderId(agent)) return { status: "unmanaged-provider", env: {}, unset: [] };
+    const spec = providerAccountSpec(agent);
+    if (!spec.supportsManagedProfiles || !spec.profileEnvVar) {
+      return { status: "unmanaged-provider", env: {}, unset: [] };
+    }
+    const overridden = Object.keys(options.savedEnv ?? {}).some(
+      (key) => (this.platform === "win32" ? key.toUpperCase() : key) === spec.profileEnvVar,
+    );
+    if (overridden) {
+      return {
+        status: "overridden", env: {}, unset: [],
+        reason: `${spec.profileEnvVar} 已由启动设置覆盖，无法确认账户归属`,
+      };
+    }
+
+    let accountId = options.accountId;
+    try {
+      const data = await this.store.get();
+      accountId ??= data.activeAccounts[agent];
+      const targetId = accountId ?? SYSTEM_ACCOUNT_ID;
+      const profile = data.accounts.find((item) => item.provider === agent && item.id === targetId);
+      await this.verifyLaunchSelection(agent, targetId, profile, options.accountId === undefined);
+      if (targetId === SYSTEM_ACCOUNT_ID) {
+        return { status: "system", accountId: SYSTEM_ACCOUNT_ID, label: "System default", env: {}, unset: [] };
+      }
+      if (!profile) return { status: "missing", accountId: targetId, reason: `找不到指定的 ${spec.label} 账户` };
+
+      const profilePath = this.resolveProfilePath(agent, profile.profileDirName);
+      await this.verifyProfileContainment(agent, profilePath);
+      if (!(await fs.lstat(profilePath)).isDirectory()) throw new Error("无效的账户配置目录");
+      await fs.access(profilePath, fs.constants.R_OK | fs.constants.X_OK);
+      return {
+        status: "managed", accountId: profile.id, label: profile.label,
+        env: { [spec.profileEnvVar]: profilePath },
+        unset: [...(spec.maskedEnvVars ?? [])],
+      };
+    } catch {
+      return {
+        status: "unavailable",
+        ...(accountId !== undefined ? { accountId } : {}),
+        reason: `${spec.label} 账户配置或目录不可用`,
+      };
+    }
+  }
+
+  // ProviderAccountStore repairs damaged files and normalizes invalid active selections away.
+  // A launch must distinguish those states from a fresh install or a deliberate system login.
+  private async verifyLaunchSelection(
+    provider: AccountProviderId,
+    targetId: string,
+    profile: StoredProviderAccount | undefined,
+    useActive: boolean,
+  ): Promise<void> {
+    const { filePath } = this.store;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(await fs.readFile(filePath, "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && !profile &&
+          !await this.statNoFollow(`${filePath}.damaged`, true)) return;
+      throw error;
+    }
+    if (!isPlainObject(raw) || raw.version !== 1 || !isPlainObject(raw.activeAccounts) || !Array.isArray(raw.accounts)) {
+      throw new Error("无效的账户配置");
+    }
+    const active = raw.activeAccounts[provider];
+    if (useActive && (active === undefined ? SYSTEM_ACCOUNT_ID : active) !== targetId) {
+      throw new Error("当前账户配置不一致");
+    }
+    if (targetId === SYSTEM_ACCOUNT_ID) return;
+    const matches = raw.accounts.filter((entry) => isPlainObject(entry) && entry.provider === provider && entry.id === targetId);
+    if (!profile && matches.length === 0) return;
+    if (!profile || matches.length !== 1 || matches[0].profileDirName !== profile.profileDirName) {
+      throw new Error("托管账户配置不一致");
+    }
   }
 
   async resolveLaunchEnv(

@@ -23,9 +23,9 @@ import { HostBindingRegistry, targetSignature } from "../hosts/host-binding";
 import { desktopId, wireId, HostUplinkStore, type HostUplinkStoreFile, type StoredHostBinding } from "../hosts/host-uplink-store";
 import { removeUplinkKnownHosts, syntheticAddress, writeVerifiedKnownHosts } from "../hosts/known-hosts-writer";
 import {
-  buildUpOneLiner, ensureUpSshKey, PendingUpTickets, verifyUpAttestationMac, type PendingUpTicket,
+  buildUpOneLiner, ensureUpSshKey, PendingUpTickets, verifyUpAttestationMac, type PendingUpTicket, type UpOneLinerArchives,
 } from "../hosts/pending-up-tickets";
-import { UplinkOrchestrator, type UplinkHelper, type UplinkInspection, type UplinkOnboarding } from "../hosts/uplink-orchestrator";
+import { UplinkOrchestrator, withServicePersistence, type UplinkHelper, type UplinkInspection, type UplinkOnboarding } from "../hosts/uplink-orchestrator";
 import { UplinkRosterManager } from "../hosts/uplink-roster-manager";
 import { handleHostEditedForUplink, handleHostRemovedLocallyForUplink, registerUplinkIpc } from "../ipc/uplink-ipc";
 import { PinnedTLSAgent } from "../mobile/relay/pinned-tls-agent";
@@ -65,7 +65,7 @@ const identifier = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/u);
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
 const publicKey = z.string().regex(/^[A-Za-z0-9+/]{43}=$/u);
 const port = z.int().min(1).max(65535);
-const persistence = z.enum(["systemd-linger", "systemd-no-linger", "ephemeral-nohup", "unknown"]);
+const persistence = z.enum(["systemd-linger", "systemd-no-linger", "launchd", "ephemeral-nohup", "unknown"]);
 const maxLine = 1_048_576;
 const discoverySchema = z.discriminatedUnion("found", [
   z.object({ found: z.literal(false) }),
@@ -483,17 +483,20 @@ class UplinkSpaceClient {
     return { joinToken, spaceId, expiresAt };
   }
 
-  async ensureArtifacts(space: UplinkSpaceConfig) {
+  async ensureArtifacts(space: UplinkSpaceConfig): Promise<UpOneLinerArchives> {
     const { client_token } = await this.credentials(space);
     const { dir, manifest } = await readManifest();
-    const hashes = { x64: "", arm64: "" };
-    for (const arch of ["x64", "arm64"] as const) {
-      const artifact = await loadArtifact(dir, manifest, arch);
+    const hashes: UpOneLinerArchives = {};
+    if (!manifest.artifacts.length) throw new Error("Missing Uplink archives in uplink-manifest.json");
+    for (const { arch, platform } of manifest.artifacts) {
+      const key = platform === "linux" ? arch : arch === "arm64" ? "darwinArm64" : "darwinX64";
+      if (hashes[key]) throw new Error(`Duplicate Uplink artifact for ${platform}-${arch}`);
+      const artifact = await loadArtifact(dir, manifest, arch, platform);
       const path = "/api/v2/artifacts/" + artifact.sha256;
       if (!await this.api(space, path, "HEAD", client_token)) {
         await this.api(space, path, "PUT", client_token, artifact.archive);
       }
-      hashes[arch] = artifact.sha256;
+      hashes[key] = artifact.sha256;
     }
     return hashes;
   }
@@ -544,14 +547,20 @@ class UplinkSpaceClient {
 const manifestSchema = z.object({
   version: z.string(), protocolVersion: z.literal(2),
   artifacts: z.array(z.object({
-    platform: z.literal("linux"), arch: z.enum(["x64", "arm64"]), file: z.string(),
+    platform: z.enum(["linux", "darwin"]), arch: z.enum(["x64", "arm64"]), file: z.string(),
     binarySha256: digest, archiveSha256: digest,
   })),
 });
 
 const missingArtifacts = "Missing Linux Uplink artifacts. Run node scripts/uplink/build-uplink.mjs to build both archives.";
 
-async function readManifest() {
+function missingArtifactsError(platform: "linux" | "darwin") {
+  return new Error(platform === "darwin"
+    ? "Missing macOS Uplink artifacts. Run node scripts/uplink/build-uplink.mjs --darwin to build darwin archives."
+    : missingArtifacts);
+}
+
+async function readManifest(platform: "linux" | "darwin" = "linux") {
   const root = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), "build", "runtime");
   for (const dir of [root, join(root, "uplink"), join(app.getAppPath(), "out", "uplink")]) {
     try {
@@ -561,17 +570,18 @@ async function readManifest() {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
-  throw new Error(missingArtifacts);
+  throw missingArtifactsError(platform);
 }
 
-async function loadArtifact(dir: string, manifest: z.infer<typeof manifestSchema>, arch: "x64" | "arm64") {
+async function loadArtifact(dir: string, manifest: z.infer<typeof manifestSchema>, arch: "x64" | "arm64",
+  platform: "linux" | "darwin" = "linux") {
   const version = normalizeReleaseVersion(manifest.version);
-  const artifact = manifest.artifacts.find((a) => a.arch === arch);
-  if (!artifact) throw new Error(missingArtifacts);
-  if (!version || artifact.file !== `elo-uplink-linux-${arch}.tar.gz`) throw new Error("Invalid Uplink manifest");
+  const artifact = manifest.artifacts.find((a) => a.platform === platform && a.arch === arch);
+  if (!artifact) throw missingArtifactsError(platform);
+  if (!version || artifact.file !== `elo-uplink-${platform}-${arch}.tar.gz`) throw new Error("Invalid Uplink manifest");
   const path = join(dir, artifact.file);
   const archive = await readFile(path).catch((err: NodeJS.ErrnoException) => {
-    if (err.code === "ENOENT") throw new Error(missingArtifacts);
+    if (err.code === "ENOENT") throw missingArtifactsError(platform);
     throw err;
   });
   if (!archive.length || archive.length > 32 * 1024 * 1024) throw new Error("Invalid Uplink archive size");
@@ -590,9 +600,10 @@ const root = '"$HOME/.moshi/uplink"';
 const selectBinary = `bin=${root}/current/elo-uplink
 if [ ! -x "$bin" ]; then bin=${root}/staged/elo-uplink; fi`;
 const inspectScript = `set -eu
-[ "$(uname -s)" = Linux ]
+os=$(uname -s)
+[ "$os" = Linux ] || [ "$os" = Darwin ]
 ${selectBinary}
-printf '%s %s\\n' "$(uname -m)" "$(printf %s "$SSH_CONNECTION" | awk '{print $4}')"
+printf '%s %s %s\\n' "$os" "$(uname -m)" "$(printf %s "$SSH_CONNECTION" | awk '{print $4}')"
 if [ -x "$bin" ]; then exec "$bin" inspect; fi
 if command -v elo-uplink >/dev/null 2>&1; then exec elo-uplink inspect; fi
 test -x "$HOME" && test -w "$HOME"
@@ -603,31 +614,76 @@ printf '{"home_free_kib":%s,"home_executable":true,"ca_available":true,"proxy_en
 // the named executable, verify both digests, then replace it in one rename.
 const stageScript = `set -eu
 umask 077
+check_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\\n' "$1" "$2" | sha256sum -c - >/dev/null
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s  %s\\n' "$1" "$2" | shasum -a 256 -c - >/dev/null
+  else
+    [ "$(openssl dgst -sha256 -r "$2" | awk '{print $1}')" = "$1" ]
+  fi
+}
 dir=${root}/staged
 mkdir -p "$dir"
 tmp=$(mktemp "$dir/.elo-uplink.XXXXXXXX")
 trap 'rm -f "$1" "$tmp"' EXIT
-printf '%s  %s\\n' "$2" "$1" | sha256sum -c - >/dev/null
+check_sha256 "$2" "$1"
 tar -xOzf "$1" elo-uplink > "$tmp"
-printf '%s  %s\\n' "$3" "$tmp" | sha256sum -c - >/dev/null
+check_sha256 "$3" "$tmp"
 chmod 700 "$tmp"
 [ "$("$tmp" --version)" = "elo-uplink $4" ]
 mv -f "$tmp" "$dir/elo-uplink"
 printf '%s\\n' "$2"`;
 
 const uninstallScript = `set -eu
+${selectBinary}
+if [ ! -x "$bin" ]; then bin=$(command -v elo-uplink || true); fi
 config="$HOME/.config/elo-uplink"
 unit="$HOME/.config/systemd/user/elo-uplink.service"
-if systemctl --user show-environment >/dev/null 2>&1 && [ -f "$unit" ]; then
-  systemctl --user disable --now elo-uplink.service
-  rm -f "$unit"
-  systemctl --user daemon-reload
-elif [ -n "$1" ]; then
-  printf '%s' "$1" > "$config/stop"
-  flock -w 8 "$config/.serve.lock" true
-  rm -f "$unit"
+plist="$HOME/Library/LaunchAgents/com.misterraindrop.elo.uplink.plist"
+stopped=no
+if [ -x "$bin" ]; then
+  if result=$("$bin" down 2>&1); then
+    stopped=yes
+  else
+    # Only an older CLI without down may use the shell fallback.
+    case "$result" in
+      "error: unrecognized subcommand 'down'"*) ;;
+      *) printf '%s\\n' "$result" >&2; exit 1 ;;
+    esac
+  fi
 fi
-${selectBinary}
+if [ "$stopped" = no ]; then
+  if [ "$(uname -s)" = Darwin ] && [ -f "$plist" ]; then
+    job="gui/$(id -u)/com.misterraindrop.elo.uplink"
+    command -v launchctl >/dev/null
+    if ! launchctl bootout "$job" >/dev/null 2>&1 && launchctl print "$job" >/dev/null 2>&1; then
+      echo "Cannot unload Uplink launch agent" >&2
+      exit 1
+    fi
+  elif [ -f "$unit" ] && systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user disable --now elo-uplink.service
+  fi
+  if [ -n "$1" ]; then printf '%s' "$1" > "$config/stop"; fi
+  if [ -d "$config" ] && command -v flock >/dev/null 2>&1; then
+    flock -w 8 "$config/.serve.lock" true
+  else
+    i=0
+    pid=$(cat "$config/serve.pid" 2>/dev/null || true)
+    while [ "$i" -lt 80 ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; do
+      sleep 0.1
+      i=$((i + 1))
+      pid=$(cat "$config/serve.pid" 2>/dev/null || true)
+    done
+    [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || { echo "Uplink service is still running" >&2; exit 1; }
+  fi
+fi
+if [ -f "$unit" ]; then
+  rm -f "$unit"
+  if systemctl --user show-environment >/dev/null 2>&1; then systemctl --user daemon-reload; fi
+fi
+rm -f "$plist"
+[ -x "$bin" ] || { echo "Missing elo-uplink for identity reset" >&2; exit 1; }
 "$bin" reset-identity
 rm -f ${root}/current ${root}/previous ${root}/staged/elo-uplink`;
 
@@ -697,10 +753,21 @@ class SshUplinkOnboarding implements UplinkOnboarding {
   async inspect(host: HostRecord, space: UplinkSpaceConfig) {
     const output = await this.remote(host, ["sh", "-c", inspectScript]);
     const [system, ...lines] = output.split("\n");
-    const [machine, sshPort] = system.split(" ");
+    const parts = system.trim().split(/\s+/u).filter(Boolean);
+    let os: "Linux" | "Darwin" = "Linux";
+    let machine = "";
+    let sshPort: string | undefined;
+    if (parts[0] === "Linux" || parts[0] === "Darwin") {
+      os = parts[0];
+      machine = parts[1] ?? "";
+      sshPort = parts[2];
+    } else {
+      machine = parts[0] ?? "";
+      sshPort = parts[1];
+    }
     const info = inspectionSchema.parse(JSON.parse(lines.join("\n")));
     return {
-      machine,
+      os, machine,
       fingerprintConfirmed: true, // StrictHostKeyChecking=yes on a fresh SSH connection above.
       homeFreeKiB: info.home_free_kib ?? 0, homeExecutable: info.home_executable,
       caAvailable: info.ca_available || !!space.fingerprint, proxyEnv: info.proxy_env,
@@ -714,11 +781,12 @@ class SshUplinkOnboarding implements UplinkOnboarding {
   }
 
   async resolveArtifact({ inspection }: Enrollment) {
+    const platform = "os" in inspection && inspection.os === "Darwin" ? "darwin" : "linux";
     const machine = "machine" in inspection && inspection.machine;
     const arch = machine === "x86_64" ? "x64" : machine === "aarch64" || machine === "arm64" ? "arm64" : undefined;
-    if (!arch) throw new Error("Unsupported Uplink Linux architecture");
-    const { dir, manifest } = await readManifest();
-    const { archive: _archive, ...artifact } = await loadArtifact(dir, manifest, arch);
+    if (!arch) throw new Error(`Unsupported Uplink ${platform === "darwin" ? "macOS" : "Linux"} architecture`);
+    const { dir, manifest } = await readManifest(platform);
+    const { archive: _archive, ...artifact } = await loadArtifact(dir, manifest, arch, platform);
     return artifact;
   }
 
@@ -871,8 +939,30 @@ exec "$bin" "$@"`;
         await credentials.dispose();
       }
       // A lost master must never let a probe fall back to a fresh direct login.
+      const runOnMaster = (args: string[], cancel: AbortSignal) => new Promise<{ ok: boolean; stdout: string }>((resolve, reject) => {
+        if (failure || cancel.aborted) return reject(failure ?? cancel.reason);
+        const child = execFile(this.options.sshPath, [
+          "-S", masterPath, "-o", "ProxyCommand=false", "-o", "BatchMode=yes", ...args,
+        ], { signal: cancel, encoding: "utf8", maxBuffer: maxLine, timeout: 10_000 }, (error, stdout) => {
+          if (failure || cancel.aborted) return reject(failure ?? cancel.reason);
+          resolve({ ok: !error, stdout });
+        });
+        child.stdin?.end();
+      });
+      const probePersistence = async (cancel: AbortSignal) => {
+        const status = `${selectBinary}
+if [ ! -x "$bin" ]; then bin=elo-uplink; fi
+exec "$bin" service status`;
+        const { ok, stdout } = await runOnMaster(["-T", ...dest, serializeRemoteArgv(["sh", "-c", status])], cancel);
+        // Older binaries and restricted accounts may not expose service status.
+        if (!ok) return "unknown" as const;
+        try {
+          return z.object({ persistence }).parse(JSON.parse(stdout)).persistence;
+        } catch {
+          return "unknown" as const;
+        }
+      };
       const probe: Awaited<ReturnType<UplinkOnboarding["openVerification"]>>["probe"] = async (capability, cancel) => {
-        if (failure) throw failure;
         const marker = randomUUID();
         const remoteSocket = `/tmp/elo-uplink-${marker}.sock`;
         const args = {
@@ -882,18 +972,11 @@ exec "$bin" "$@"`;
           previewForward: ["-W", `127.0.0.1:${identity.sshLoopbackPort}`, ...dest],
           autopilotReverseForward: ["-O", "forward", "-R", "127.0.0.1:0:127.0.0.1:1", ...dest],
         }[capability];
-        return new Promise<boolean>((resolve, reject) => {
-          const child = execFile(this.options.sshPath, [
-            "-S", masterPath, "-o", "ProxyCommand=false", "-o", "BatchMode=yes", ...args,
-          ], { signal: cancel, encoding: "utf8", maxBuffer: maxLine, timeout: 10_000 }, (error, stdout) => {
-            if (failure || cancel.aborted) return reject(failure ?? cancel.reason);
-            if (capability === "previewForward") return resolve(/^SSH-2\.0-/mu.test(stdout));
-            resolve(!error && (!["remoteExec", "interactiveTerminal"].includes(capability) || stdout.trim() === marker));
-          });
-          child.stdin?.end();
-        });
+        const { ok, stdout } = await runOnMaster(args, cancel);
+        if (capability === "previewForward") return /^SSH-2\.0-/mu.test(stdout);
+        return ok && (!["remoteExec", "interactiveTerminal"].includes(capability) || stdout.trim() === marker);
       };
-      return { sshLogin: true, probe, close };
+      return { sshLogin: true, probe, probePersistence, close };
     } catch (error) {
       await close();
       throw error;
@@ -947,7 +1030,11 @@ if grep -Fq -- "$blob" "$file"; then echo present; else test "$?" = 1 && echo re
     if (!current) throw new Error("Unknown Uplink version");
     if (compareSemver(current, artifact.version) >= 0) return;
     await this.stageAtomic(context, artifact);
-    await this.startService(context);
+    const nextPersistence = await this.startService(context);
+    if (binding.capabilities && binding.capabilities.persistence !== nextPersistence) {
+      const capabilities = withServicePersistence(binding.capabilities, nextPersistence);
+      await this.store.saveBinding({ ...binding, capabilities }, binding.bindingRevision);
+    }
   }
 
   async revokeThisDevice(host: HostRecord, binding: HostBinding, key: string) {
@@ -997,7 +1084,7 @@ class UpWatcher {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly flights = new Map<string, { controller: AbortController; result: Promise<UplinkUpTicketSummary> }>();
   private readonly settled = new Map<string, UplinkUpTicketSummary>();
-  private uploading?: { space: string; result: Promise<{ x64: string; arm64: string }> };
+  private uploading?: { space: string; result: Promise<UpOneLinerArchives> };
 
   constructor(
     private readonly options: UplinkOptions,

@@ -4,8 +4,8 @@
  * launch sequence).
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License; see THIRD_PARTY_NOTICES.md.
  *
- * Installs and starts immutable Node or Rust daemon builds on Linux over system SSH. Node builds
- * share a pinned runtime and upload it only when needed. Rust builds use a single executable.
+ * Installs and starts immutable daemon builds over system SSH. Linux Node builds share a pinned
+ * runtime and upload it only when needed. Rust builds for Linux and macOS use a single executable.
  * DaemonManager handles adoption and session ownership. The install lock protects publication,
  * launch and pruning while a running daemon keeps its files and its own bridge executable.
  */
@@ -220,6 +220,17 @@ export function archFromMachine(machine: string): "x64" | "arm64" | null {
   return null;
 }
 
+export function targetForProbe(os: string, arch: "x64" | "arm64" | null): RemoteDaemonTarget | null {
+  if (!arch) return null;
+  if (os === "Linux") return `linux-${arch}`;
+  if (os === "Darwin") return `darwin-${arch}`;
+  return null;
+}
+
+function effectiveEngine(os: string, engine: RemoteDaemonEngine): RemoteDaemonEngine {
+  return os === "Darwin" ? "rust" : engine;
+}
+
 function compareDotted(a: string, b: string): number {
   const pa = a.split(".").map(Number);
   const pb = b.split(".").map(Number);
@@ -366,13 +377,14 @@ export class RemoteDaemonInstaller {
       root: value("root"),
       installedVersions: all(lines, "installed"),
     };
-    const engine = facts.arch && this.options.artifacts.manifest.targets[`linux-${facts.arch}`]?.rust ? "rust" : "node";
+    const target = targetForProbe(facts.os, facts.arch);
+    const engine = effectiveEngine(facts.os, target && this.options.artifacts.manifest.targets[target]?.rust ? "rust" : "node");
     const unsupported = this.unsupportedReason(facts, engine);
     return {
       ...facts,
       checkedAt: new Date().toISOString(),
       supported: !unsupported,
-      ...(unsupported ? { unsupportedReason: facts.os === "Darwin" ? "暂不支持远程 macOS 中继" : unsupported.message } : { daemonEngine: engine }),
+      ...(unsupported ? { unsupportedReason: unsupported.message } : { daemonEngine: engine }),
       claudeDetected: agents.includes("claude"),
       codexDetected: agents.includes("codex"),
       agyDetected: agents.includes("agy"),
@@ -385,12 +397,19 @@ export class RemoteDaemonInstaller {
   /** Why this host cannot take this build, or null. */
   unsupportedReason(probe: RemoteHostProbe | RemoteHostFacts, engine = this.engine): RemoteDaemonError | null {
     const manifest = this.options.artifacts.manifest;
-    if (probe.os !== "Linux") return new RemoteDaemonError("unsupported-os", `The Moshi daemon runs on Linux hosts; this one is ${probe.os || "unknown"}`);
-    if (!probe.arch) return new RemoteDaemonError("unsupported-arch", `CPU architecture ${probe.machine || "unknown"} is not supported (x86_64, aarch64)`);
-    if (!manifest.targets[`linux-${probe.arch}`]?.[engine]) {
-      return new RemoteDaemonError("unsupported-arch", `This Moshi build has no linux-${probe.arch} ${engine} daemon`);
+    if (probe.os !== "Linux" && probe.os !== "Darwin") {
+      return new RemoteDaemonError("unsupported-os", `The Moshi daemon runs on Linux and macOS hosts; this one is ${probe.os || "unknown"}`);
     }
-    if (engine === "node") {
+    if (!probe.arch) return new RemoteDaemonError("unsupported-arch", `CPU architecture ${probe.machine || "unknown"} is not supported (x86_64, aarch64, arm64)`);
+    const target = targetForProbe(probe.os, probe.arch)!;
+    const resolvedEngine = effectiveEngine(probe.os, engine);
+    if (probe.os === "Darwin" && !Object.keys(manifest.targets).some((name) => name.startsWith("darwin-"))) {
+      return new RemoteDaemonError("unsupported-os", `This Moshi build has no remote daemon for macOS (${target})`);
+    }
+    if (!manifest.targets[target]?.[resolvedEngine]) {
+      return new RemoteDaemonError("unsupported-arch", `This Moshi build has no ${target} ${resolvedEngine} daemon`);
+    }
+    if (resolvedEngine === "node") {
       if (probe.libc.kind === "musl") return new RemoteDaemonError("unsupported-libc", "The Node daemon requires glibc (use the Rust daemon on musl hosts)");
       if (probe.libc.kind !== "glibc" || !probe.libc.version) return new RemoteDaemonError("unsupported-libc", `Could not tell the host's C library (${probe.libc.raw || "no output"})`);
       const floor = manifest.glibcFloor!;
@@ -419,11 +438,12 @@ export class RemoteDaemonInstaller {
   }
 
   private plan(probe: RemoteHostProbe, engine = this.engine): { installation: RemoteDaemonInstallation; files: RemoteDaemonTargetFiles } {
-    const unsupported = this.unsupportedReason(probe, engine);
+    const resolvedEngine = effectiveEngine(probe.os, engine);
+    const unsupported = this.unsupportedReason(probe, resolvedEngine);
     if (unsupported) throw unsupported;
     const manifest = this.options.artifacts.manifest;
-    const target: RemoteDaemonTarget = `linux-${probe.arch!}`;
-    const files = this.options.artifacts.target(target, engine);
+    const target = targetForProbe(probe.os, probe.arch)!;
+    const files = this.options.artifacts.target(target, resolvedEngine);
     // Paths are passed resolved: the upload writes to its path literally.
     const root = probe.root;
     const installId = files.installId;
@@ -436,7 +456,7 @@ export class RemoteDaemonInstaller {
         version: installId,
         installId,
         appVersion: manifest.version,
-        engine,
+        engine: resolvedEngine,
         protocolVersion: manifest.protocolVersion,
         endpointName: remoteEndpointName({ version: installId, protocolVersion: manifest.protocolVersion }),
         versionDir,
@@ -700,7 +720,8 @@ export class RemoteDaemonInstaller {
   async prune(host: HostRecord, keep?: readonly string[]): Promise<{ removedVersions: string[]; removedRuntimes: string[]; keptRunning: string[] }> {
     const probe = await this.probe(host);
     const targets = this.options.artifacts.manifest.targets;
-    const keepIds = keep ?? Object.values(targets[`linux-${probe.arch}`] ?? {}).map((files) => files.installId);
+    const target = targetForProbe(probe.os, probe.arch);
+    const keepIds = keep ?? (target ? Object.values(targets[target] ?? {}).map((files) => files.installId) : []);
     return this.withLock(host, probe.root, async (token) => {
       const lines = await this.script(host, PRUNE_SCRIPT, [token, ...keepIds], INSTALL_TIMEOUT_MS, probe.root);
       const removed = lines.filter((line) => line.key === "removed");

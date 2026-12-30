@@ -1,5 +1,38 @@
 import Foundation
 
+public struct CloudLaunchTarget: Equatable, Hashable, Sendable {
+    public let provider: String
+    public let projectId: String?
+    public let envId: String?
+    public let project: String?
+
+    public init(provider: String, projectId: String? = nil, envId: String? = nil, project: String? = nil) {
+        self.provider = provider
+        self.projectId = projectId
+        self.envId = envId
+        self.project = project
+    }
+
+    fileprivate func launchFields(savedEnvId: String?) throws -> (agent: String, cloud: JSONValue) {
+        var target: [String: JSONValue] = ["provider": .string(provider)]
+        if let projectId, !projectId.isEmpty { target["projectId"] = .string(projectId) }
+        switch provider {
+        case "codex":
+            if let envId, !envId.isEmpty, envId != savedEnvId { target["envId"] = .string(envId) }
+            return ("codex", .object(target))
+        case "agy":
+            if let project, !project.isEmpty { target["project"] = .string(project) }
+            return ("antigravity", .object(target))
+        default:
+            throw MacError.server("不支持的云端执行目标。")
+        }
+    }
+}
+
+private struct CloudProjectDeletion: Decodable, Sendable {
+    let removed: Bool
+}
+
 public struct MobileSessionStartResult: Decodable, Equatable, Sendable {
     public struct WorktreeInfo: Decodable, Equatable, Sendable {
         public let path: String
@@ -36,6 +69,62 @@ public struct MobileSessionStartResult: Decodable, Equatable, Sendable {
 }
 
 extension WorkspaceStore {
+    public var supportsCloudSessionStart: Bool {
+        capabilities.contains("mobile:session-start") && capabilities.contains("mobile:cloud-session-start")
+    }
+
+    public func requireCloudSessionStart() throws {
+        guard supportsCloudSessionStart else {
+            throw MacError.server("当前 Mac 不支持启动云端会话，请更新 Mac 上的 ELO 后重试。")
+        }
+    }
+
+    @discardableResult public func fetchCloudProjects() async throws -> [CloudProjectRecord] {
+        guard let client = macClient else { throw MacError.disconnected }
+        cloudProjectsFetchGeneration &+= 1
+        let generation = cloudProjectsFetchGeneration
+        let revision = cloudProjectsRevision
+        // Both the embedded workspace and the RPC result can update the project list.
+        // Ignore either source after a newer read, save, delete or snapshot.
+        func isCurrent() -> Bool {
+            generation == cloudProjectsFetchGeneration && revision == cloudProjectsRevision
+        }
+        let response = try await performRemoteCommand(applyingWorkspaceIf: isCurrent) {
+            try await client.command("cloud-projects:list", as: [CloudProjectRecord].self)
+        }
+        if isCurrent() { cacheCloudProjects(response.result) }
+        return cloudProjects
+    }
+
+    public func refreshCloudProjects() async throws {
+        try await fetchCloudProjects()
+    }
+
+    @discardableResult public func saveCloudProject(
+        name: String, repo: String, codexEnvId: String? = nil, agyProject: String? = nil,
+        localDirectory: String? = nil, id: String? = nil
+    ) async throws -> CloudProjectRecord {
+        var input: [String: JSONValue] = ["name": .string(name), "repo": .string(repo)]
+        for (key, value) in ["id": id, "codexEnvId": codexEnvId, "agyProject": agyProject, "localDirectory": localDirectory] {
+            if let value, !value.isEmpty { input[key] = .string(value) }
+        }
+        let record = try await command("cloud-projects:save", input: .object(input), as: CloudProjectRecord.self)
+        var projects = cloudProjects
+        if let index = projects.firstIndex(where: { $0.id == record.id }) {
+            projects[index] = record
+        } else {
+            projects.append(record)
+        }
+        cacheCloudProjects(projects)
+        return record
+    }
+
+    @discardableResult public func deleteCloudProject(id: String) async throws -> Bool {
+        let result = try await command("cloud-projects:delete", input: ["id": .string(id)], as: CloudProjectDeletion.self)
+        if result.removed { cacheCloudProjects(cloudProjects.filter { $0.id != id }) }
+        return result.removed
+    }
+
     @discardableResult public func saveHost(name: String, address: String, username: String, port: String, hostID: String? = nil, authKind: String = "ssh-agent", password: String = "", privateKeyPath: String = "", privateKeyPassphrase: String = "", preferredTransport: String? = nil) async throws -> Host {
         if !isRemote { return try addHost(name: name, address: address, username: username, port: port) }
         guard let port = Int(port), (1...65535).contains(port), !name.trimmingCharacters(in: .whitespaces).isEmpty else { throw WorkspaceError.invalidHost }
@@ -118,25 +207,38 @@ extension WorkspaceStore {
         model: String = "",
         effort: String = "",
         permission: String = "",
-        prompt: String = ""
+        prompt: String = "",
+        cloud: CloudLaunchTarget? = nil
     ) async throws -> (session: TerminalSession, result: MobileSessionStartResult) {
         if !isRemote {
+            guard cloud == nil else { throw MacError.disconnected }
             let previewName = name.isEmpty ? "moshi-\(UUID().uuidString.prefix(8))" : name
             let session = try createSession(hostID: hostID, name: previewName, directory: directory, kind: .tmux)
             return (session, MobileSessionStartResult(sessionId: session.id, hostId: hostID, directory: session.directory, launch: "none"))
         }
-        guard capabilities.contains("mobile:session-start") else {
+        if cloud != nil {
+            try requireCloudSessionStart()
+        } else if !capabilities.contains("mobile:session-start") {
             throw MacError.server("当前 Mac 的手机连接服务不支持此操作，请更新 ELO。")
         }
-        var input: [String: JSONValue] = [
-            "hostId": .string(hostID), "agent": .string(agent),
-            "checkout": .string(createWorktree ? "worktree" : "current"),
-        ]
-        for (key, value) in [
-            "directory": directory, "name": name, "worktreeTask": worktreeTask,
-            "worktreeBranch": worktreeBranch, "worktreeBase": worktreeBase ?? "",
-            "model": model, "effort": effort, "permission": permission, "prompt": prompt,
-        ] where !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        var input: [String: JSONValue] = ["hostId": .string(hostID)]
+        var fields = ["directory": directory, "name": name, "model": model, "effort": effort, "prompt": prompt]
+        if let cloud {
+            // Let the Mac resolve its current project settings unless an override differs.
+            let saved = cloud.projectId.flatMap { id in cloudProjects.first { $0.id == id } }
+            let launch = try cloud.launchFields(savedEnvId: saved?.codexEnvId)
+            input["cloud"] = launch.cloud
+            input["agent"] = .string(launch.agent)
+            input["checkout"] = "current"
+        } else {
+            input["agent"] = .string(agent)
+            input["checkout"] = .string(createWorktree ? "worktree" : "current")
+            fields["worktreeTask"] = worktreeTask
+            fields["worktreeBranch"] = worktreeBranch
+            fields["worktreeBase"] = worktreeBase
+            fields["permission"] = permission
+        }
+        for (key, value) in fields where !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             input[key] = .string(value)
         }
         let result = try await command("mobile:session-start", input: .object(input), as: MobileSessionStartResult.self)

@@ -5,6 +5,7 @@ import type { UplinkSpaceConfig } from "../../../shared/uplink/contracts";
 import { parseUplinkPairingUri } from "../../../shared/uplink/pairing-uri";
 import { ChevronSymbol } from "../workbench/symbols";
 import { SettingsIcon } from "./settings-icons";
+import { missingUpCapabilities } from "./UplinkAddHostModal";
 import { UplinkDevicesModal } from "./UplinkDevicesModal";
 import "./uplink-settings.css";
 
@@ -24,6 +25,7 @@ export interface UplinkSpaceSaveInput {
 export interface UplinkSpaceTestResult {
   ok: boolean;
   latencyMs?: number;
+  uplinkV?: number;
   capabilities?: string[];
   error?: string;
 }
@@ -164,13 +166,13 @@ export function UplinkSpaceSettingsCard({
     try {
       const res = await invoke<UplinkSpaceTestResult>(uplinkChannels.testSpace, payload());
       if (res.ok) {
-        const caps = Array.isArray(res.capabilities) ? res.capabilities : undefined;
-        const supportsUp = !caps || (caps.includes("artifacts_v1") && caps.includes("by_token_v1"));
+        const missing = missingUpCapabilities(res.capabilities ?? []);
+        const supportsUp = res.uplinkV === 2 && missing.length === 0;
         setNotice({
           kind: "ok",
           text: zh
-            ? `中继连通正常（${res.latencyMs ?? 0} ms）${supportsUp ? "" : "；当前中继版本较旧，建议升级以支持一行 up 接入"}`
-            : `Relay reachable (${res.latencyMs ?? 0} ms)${supportsUp ? "" : "; upgrade moshi-relay to enable one-line up onboarding"}`,
+            ? `中继连通正常（${res.latencyMs ?? 0} ms）${supportsUp ? "" : "。请升级 moshi-relay 以支持一行 up 接入。"}`
+            : `Relay reachable (${res.latencyMs ?? 0} ms)${supportsUp ? "" : ". Upgrade moshi-relay to enable one-line up onboarding."}`,
         });
       } else {
         setNotice({ kind: "error", text: res.error || (zh ? "无法连接中继服务" : "Unable to reach relay") });
@@ -212,8 +214,8 @@ export function UplinkSpaceSettingsCard({
           </strong>
           <p className="uplink-space-card__subtitle">
             {zh
-              ? "通过自建加密中继访问内网 Linux 主机，代理或 VPN 不可用时自动切换。"
-              : "Reach intranet Linux hosts through your self-hosted encrypted relay with automatic failover."}
+              ? "通过自建加密中继访问内网 Linux / macOS 主机，代理或 VPN 不可用时自动切换。"
+              : "Reach intranet Linux and macOS hosts through your self-hosted encrypted relay with automatic failover."}
           </p>
         </div>
         {enrolledClientId ? (
@@ -401,7 +403,7 @@ export function UplinkSpaceSettingsCard({
               <small>
                 {zh
                   ? "开启后即可为内网主机一键入网、自动切换中继，以及配对多台设备。"
-                  : "Enables zero-touch Linux onboarding, automatic relay failover, and multi-device access."}
+                  : "Enables zero-touch onboarding for Linux and macOS hosts, automatic relay failover, and multi-device access."}
               </small>
             </span>
             <input

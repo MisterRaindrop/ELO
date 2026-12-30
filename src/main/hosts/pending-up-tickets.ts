@@ -184,7 +184,14 @@ export interface UpTicket {
   root_epoch?: number;
 }
 
-export function buildUpOneLiner(ticket: UpTicket, archives: { x64: string; arm64: string },
+export type UpOneLinerArchives = {
+  x64?: string;
+  arm64?: string;
+  darwinX64?: string;
+  darwinArm64?: string;
+};
+
+export function buildUpOneLiner(ticket: UpTicket, archives: UpOneLinerArchives,
   options: { customCaCertPath?: string; sshPort?: number; withCore?: boolean } = {}) {
   const relay = normalizeRelayBaseUrl(ticket.relay_url);
   if (!relay || relay !== ticket.relay_url) throw new Error("Invalid Uplink relay URL");
@@ -196,9 +203,22 @@ export function buildUpOneLiner(ticket: UpTicket, archives: { x64: string; arm64
   const args = (options.withCore ? " --with-core" : "") +
     (options.sshPort === undefined ? "" : " --ssh-port " + port.parse(options.sshPort)) +
     (ca && !ticket.fingerprint ? " --ca-cert " + quote(ca) : "");
+  const { darwinArm64, darwinX64, x64, arm64 } = archives;
+  if ([darwinArm64, darwinX64, x64, arm64].every((hash) => hash === undefined)) {
+    throw new Error("Missing Uplink archives");
+  }
+  const cases: string[] = [];
+  if (darwinArm64 !== undefined) cases.push(`Darwin:arm64) h=${digest.parse(darwinArm64)};;`);
+  if (darwinX64 !== undefined) cases.push(`Darwin:x86_64) h=${digest.parse(darwinX64)};;`);
+  // Never let an unbundled Mac match a Linux architecture.
+  cases.push('Darwin:*) echo "Unsupported or unbundled macOS target: Darwin/$(uname -m)" >&2; exit 1;;');
+  if (x64 !== undefined) cases.push(`*:x86_64) h=${digest.parse(x64)};;`);
+  if (arm64 !== undefined) cases.push(`*:aarch64|*:arm64) h=${digest.parse(arm64)};;`);
+  cases.push('*) echo "Unsupported target: $(uname -s)/$(uname -m)" >&2; exit 1;;');
+  const dispatch = `case "$(uname -s):$(uname -m)" in ${cases.join(" ")} esac`;
   // A subshell keeps the caller's working directory, traps and shell options intact.
   // Only run the executable from the checked archive in a new private directory.
-  return `(case $(uname -m) in x86_64) h=${digest.parse(archives.x64)};; aarch64|arm64) h=${digest.parse(archives.arm64)};; *) exit 1;; esac; ` +
+  return `(${dispatch}; ` +
     `d=$(mktemp -d "$HOME/.uplink.XXXXXXXX") || exit 1; trap 'rm -rf "$d"' EXIT; ` +
     `${curl} ${quote(relay + "/dl/")}$h -o "$d/a" && ` +
     `(cd "$d" && echo "$h  a" | if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi && tar xzf a elo-uplink) && ` +

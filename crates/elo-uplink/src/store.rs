@@ -162,9 +162,11 @@ impl HostConfig {
             },
         };
         let bytes = path.as_os_str().as_encoded_bytes();
-        if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= 108 {
-            return Err("core UDS path must contain 1 to 107 non-NUL bytes".into());
+        if bytes.is_empty() || bytes.contains(&0) {
+            return Err("core UDS path must be non-empty and contain no NUL bytes".into());
         }
+        std::os::unix::net::SocketAddr::from_pathname(&path)
+            .map_err(|err| format!("invalid core UDS path: {err}"))?;
         Ok(path)
     }
 
@@ -459,13 +461,22 @@ mod tests {
             cfg.resolve_core_socket(home, Some(Path::new(&"x".repeat(100))))
                 .is_err()
         );
-        cfg.core_uds_path = Some(format!("/{}", "é".repeat(53)));
+        for invalid in ["", "/tmp/sock\0et"] {
+            cfg.core_uds_path = Some(invalid.into());
+            assert!(cfg.resolve_core_socket(home, runtime).is_err());
+        }
+        let max = if cfg!(target_vendor = "apple") {
+            103
+        } else {
+            107
+        };
+        cfg.core_uds_path = Some(format!("/{}", "é".repeat(max / 2)));
         assert_eq!(
             cfg.resolve_core_socket(home, runtime)
                 .unwrap()
                 .as_os_str()
                 .len(),
-            107
+            max
         );
         cfg.core_uds_path.as_mut().unwrap().push('x');
         assert!(cfg.resolve_core_socket(home, runtime).is_err());

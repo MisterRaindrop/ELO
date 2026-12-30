@@ -1,6 +1,6 @@
 // Shared manifest contract for the build, release gate and Electron main process.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { daemonCargoInputs } from "./cargo-inputs.mjs";
 
@@ -11,6 +11,8 @@ const ARCHIVE = /^[A-Za-z0-9_+-][A-Za-z0-9._+-]*\.tar\.gz$/u;
 const VERSION = /^(?!\.)[0-9A-Za-z.+_-]+$/u;
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export const REMOTE_TARGETS = ["linux-x64", "linux-arm64"];
+export const DARWIN_REMOTE_TARGETS = ["darwin-arm64", "darwin-x64"];
+export const ALL_REMOTE_TARGETS = [...REMOTE_TARGETS, ...DARWIN_REMOTE_TARGETS];
 export const REMOTE_ENGINES = ["node", "rust"];
 
 function requireField(condition, field) {
@@ -58,6 +60,13 @@ export function normalizeRemoteDaemonManifest(manifest) {
   requireField(record(manifest.targets), "targets");
   const targets = Object.entries(manifest.targets);
   requireField(legacy || targets.length > 0, "targets");
+  // Reject Darwin Node entries before checking the Linux runtime pin, even
+  // in a manifest that otherwise contains only Rust engines.
+  for (const [name, target] of targets) {
+    if (DARWIN_REMOTE_TARGETS.includes(name) && record(target)) {
+      requireField(!Object.hasOwn(target, "node"), `${name} node`);
+    }
+  }
   const hasNode = legacy || targets.some(([, target]) => record(target) && Object.hasOwn(target, "node"));
   if (hasNode) {
     requireField(matches(manifest.nodeVersion, /^\d+\.\d+\.\d+$/u), "nodeVersion");
@@ -78,9 +87,10 @@ export function normalizeRemoteDaemonManifest(manifest) {
   requireField(targets.length > 0, "targets");
   const archives = new Set();
   for (const [name, engines] of targets) {
-    requireField(REMOTE_TARGETS.includes(name) && record(engines) && Object.keys(engines).length > 0, name);
+    requireField(ALL_REMOTE_TARGETS.includes(name) && record(engines) && Object.keys(engines).length > 0, name);
     for (const [engine, files] of Object.entries(engines)) {
       const field = `${name} ${engine}`;
+      if (DARWIN_REMOTE_TARGETS.includes(name)) requireField(engine === "rust", field);
       requireField(REMOTE_ENGINES.includes(engine) && record(files) && files.engine === engine, field);
       archive(files.daemon, `${field} daemon`, false);
       requireField(matches(files.sourceHash, SHA256) && matches(files.executableSha256, SHA256), `${field} hashes`);
@@ -169,7 +179,12 @@ export function createBuildManifest({ version, release, protocolVersion, pin, no
 }
 
 /** No build, network or Docker: verify the provenance and every archive about to be shipped. */
-export function checkRemoteDaemonRelease(root, out = join(root, "out/remote-daemon")) {
+export function checkRemoteDaemonRelease(root, out) {
+  return checkDaemonBundles(root, out, REMOTE_TARGETS);
+}
+
+// Native-only builds may be reused locally without satisfying the Linux release gate.
+export function checkDaemonBundles(root, out = join(root, "out/remote-daemon"), requiredTargets = REMOTE_TARGETS) {
   const stale = (reason) => { throw new Error(`Remote daemon bundle is stale: ${reason}. ${FIX}`); };
   let manifest;
   try { manifest = normalizeRemoteDaemonManifest(JSON.parse(readFileSync(join(out, "manifest.json"), "utf8"))); }
@@ -180,9 +195,15 @@ export function checkRemoteDaemonRelease(root, out = join(root, "out/remote-daem
   }
   if (manifest.version !== version) stale(`manifest version ${manifest.version} does not match package.json ${version}`);
   const hashes = new Map();
-  for (const target of REMOTE_TARGETS) {
+  const targets = new Set(requiredTargets);
+  if (manifest.schema === 2) {
+    for (const target of ALL_REMOTE_TARGETS) if (manifest.targets[target]) targets.add(target);
+  }
+  for (const target of targets) {
     if (!manifest.targets[target]) stale(`manifest.json is missing ${target}`);
-    for (const engine of manifest.schema === 1 ? ["node"] : REMOTE_ENGINES) {
+    const darwin = DARWIN_REMOTE_TARGETS.includes(target);
+    const engines = darwin ? ["rust"] : manifest.schema === 1 ? ["node"] : REMOTE_ENGINES;
+    for (const engine of engines) {
       const files = manifest.targets[target][engine];
       if (!files) stale(`manifest.json is missing ${target} ${engine}`);
       if (!hashes.has(engine)) {
@@ -194,8 +215,10 @@ export function checkRemoteDaemonRelease(root, out = join(root, "out/remote-daem
         if (!ARCHIVE.test(file.file)) stale(`invalid archive name for ${target} ${engine}`);
         const path = join(out, file.file);
         let valid = false;
-        try { valid = statSync(path).isFile() && statSync(path).size === file.size && sha256(readFileSync(path)) === file.sha256; }
-        catch { /* Report the exact archive below. */ }
+        try {
+          const stat = darwin ? lstatSync(path) : statSync(path);
+          valid = stat.isFile() && stat.size === file.size && sha256(readFileSync(path)) === file.sha256;
+        } catch { /* Report the exact archive below. */ }
         if (!valid) stale(`${file.file} is missing or does not match its size/sha256`);
       }
     }

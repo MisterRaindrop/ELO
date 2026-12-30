@@ -149,6 +149,31 @@ describe("registerHandoffIpc", () => {
     for (const key of ["model", "effort", "accountId", "continueChatId"]) expect(terminal).not.toHaveProperty(key);
   });
 
+  describe.each(["codex", "agy", "unknown"] as const)("%s cloud terminal", (provider) => {
+    it.each([
+      [handoffChannels.summarize, { sessionId: "term-1" }],
+      [handoffChannels.handoff, { source: { kind: "terminal", id: "term-1" }, targetMode: "chat" }],
+      [handoffChannels.handoff, { sessionId: "term-1", targetMode: "terminal" }],
+      [handoffChannels.forkSideChat, { sessionId: "term-1", question: "What changed?" }],
+    ] as const)("rejects %s before reading or replaying the launch prompt (%j)", async (channel, input) => {
+      const deps = makeDeps();
+      const session = deps.getSnapshot().hosts[0].sessions[0];
+      session.agentType = provider === "agy" ? "antigravity" : "codex";
+      session.cloud = { provider };
+      deps.getTerminalLaunchContext = vi.fn(() => ({ initialPrompt: "do not run locally" }));
+      const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, value: unknown) => unknown>();
+      registerHandoffIpc((ch, fn) => handlers.set(ch, fn), deps);
+
+      await expect(handlers.get(channel)!({} as Electron.IpcMainInvokeEvent, input))
+        .rejects.toThrow("云端会话暂不支持切回本地对话或侧聊 / Cloud sessions cannot hand off to local chat");
+      expect(deps.readTerminalTranscript).not.toHaveBeenCalled();
+      expect(deps.inspectGit).not.toHaveBeenCalled();
+      expect(deps.getTerminalLaunchContext).not.toHaveBeenCalled();
+      expect(deps.createChat).not.toHaveBeenCalled();
+      expect(deps.startSessionMock).not.toHaveBeenCalled();
+    });
+  });
+
   it("summarizes both terminal sessions and structured chats, respecting upToEventId", async () => {
     const deps = makeDeps();
     const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, value: unknown) => unknown>();

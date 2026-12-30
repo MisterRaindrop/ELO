@@ -94,6 +94,13 @@ export interface SessionBackend extends AgentTerminal {
    * the resume of that Agent only.
    */
   typeCommand?(host: HostRecord, paneId: string, command: string, launch?: NotedLaunch): Promise<TypeCommandResult>;
+  /**
+   * Optional shell-readiness probe for newly created terminals (e.g. daemon OSC 133;A prompt mark).
+   * Prevents typing while shell startup files (such as Powerlevel10k instant prompt) are still running.
+   */
+  shellPromptReady?(host: HostRecord, paneId: string): Promise<"ready" | "waiting" | "unsupported">;
+  /** Defaults to the local daemon. A fresh read must start after the launch, even if a probe is already running. */
+  getForegroundCommand?(terminalId: string, options?: { fresh?: boolean; host?: HostRecord }): Promise<string | undefined>;
 
   // --- terminal facts -----------------------------------------------------------------------
   /** Whether the mouse wheel must be sent as PageUp/PageDown (Codex's full-screen transcript). */

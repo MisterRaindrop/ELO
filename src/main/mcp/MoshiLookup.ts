@@ -6,6 +6,7 @@ import { redactSecrets } from "../../shared/secret-policy";
 import type { BotRepository, ThreadRow } from "../bots/BotRepository";
 import type { ExecutionStore, StoredExecution } from "../executions/ExecutionStore";
 import { conversationIsReadOnly } from "../executions/read-only";
+import { localTranscriptUnavailable } from "../mobile/agent-transcript-reader";
 import type { AgentChatTail } from "../mobile/mobile-session-chat";
 
 /** Moved to src/shared/secret-policy.ts with Bot memory's check; still offered here for its importers. */
@@ -261,6 +262,8 @@ export class MoshiLookup {
   async readSession(input: { sessionId: string; lines?: number }, scope?: MoshiLookupScope): Promise<string> {
     const found = this.findSession(this.options.snapshot(), input.sessionId, scope);
     if (!found) return `没有会话 ${input.sessionId}（list_sessions 可以列出所有会话）。`;
+    const unavailable = localTranscriptUnavailable(found.session);
+    if (unavailable) return unavailable.reason;
     if (found.session.provider === "shell") return plainShell(found.host, found.session);
     const lines = bounded(input.lines, 80, 400);
     const screen = await this.options.capture(found.host, found.session, lines);
@@ -275,6 +278,8 @@ export class MoshiLookup {
   async readAgentChat(input: { sessionId: string; before?: string; limit?: number; query?: string }, scope?: MoshiLookupScope): Promise<string> {
     const found = this.findSession(this.options.snapshot(), input.sessionId, scope);
     if (!found) return `没有会话 ${input.sessionId}（list_sessions 可以列出所有会话）。`;
+    const unavailable = localTranscriptUnavailable(found.session);
+    if (unavailable) return unavailable.reason;
     if (found.session.provider === "shell") return plainShell(found.host, found.session);
     const label = sessionLabel(found.host, found.session);
     if (!this.options.agentChat) return `${label} 的 Agent 记录这里读不到，可以用 read_session 看屏幕。`;
@@ -400,6 +405,8 @@ export class MoshiLookup {
   /** A session's state and the newest few things its Agent recorded, or the bottom of its screen. */
   private async sessionGlance(host: HostRecord, session: SessionRecord): Promise<string> {
     const label = sessionLabel(host, session);
+    const unavailable = localTranscriptUnavailable(session);
+    if (unavailable) return `终端会话：${label} · ${unavailable.reason}`;
     if (session.provider === "shell") return `终端会话：${label}，普通 shell，读不到内容`;
     const head = `终端会话：${label} · ${session.agentType ?? "未识别 Agent"} · ${session.hookState?.state ?? session.runtimeState}`;
     let why = "";
@@ -568,6 +575,8 @@ function sameSessionBlocker(execution: StoredExecution, active: readonly StoredE
 
 /** Which lookup reads a session, as list_sessions and get_task tell the model. */
 function readableBy(session: SessionRecord): string {
+  const unavailable = localTranscriptUnavailable(session);
+  if (unavailable) return unavailable.reason;
   if (session.provider === "shell") return "普通 shell，Bot 读不到内容";
   return session.agentType === "claude" || session.agentType === "codex"
     ? "read_agent_chat 读 Agent 对话记录，read_session 看当前屏幕"

@@ -1,10 +1,26 @@
 import { findModelOption, fixedEffortForModel } from "../../../shared/agent-launch-selection";
-import { allowsAppShortcut } from "../focus-scope";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
+import { allowsAppShortcut, useFocusScope } from "../focus-scope";
+import { createPortal } from "react-dom";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { listedInHub } from "./folders";
 import { botChannels, type BrainModelOption } from "../../../shared/bot-contracts";
 import { agentPermissions, isBuiltinAgent, isTerminalAgentId, terminalAgent, terminalAgents, type TerminalAgentId } from "../../../shared/agent-catalog";
 import { agentCatalogChannels, isAgentModelId, resolveAgentPermission, type AgentDetection, type AgentLaunchDefaults } from "../../../shared/agent-launch-defaults";
+import {
+  AGY_CLOUD_WEB_URL,
+  cloudChannels,
+  CODEX_CLOUD_MAX_IMAGES_BASE64_BYTES,
+  CODEX_CLOUD_WEB_URL,
+  estimateBase64Bytes,
+  isValidCloudEnvId,
+  isValidCloudProject,
+  normalizeGitHubRepo,
+  type AgyCloudStatus,
+  type CloudProjectRecord,
+  type CodexCloudStatus,
+  type SaveCloudProjectInput,
+} from "../../../shared/cloud-sessions";
+import { providerAccountChannels, SYSTEM_ACCOUNT_ID } from "../../../shared/provider-accounts";
 import {
   ipcChannels,
   type ClipboardImageData,
@@ -53,6 +69,7 @@ import {
   type PastedImage,
 } from "./new-session-draft";
 import "./new-session.css";
+import "./worktrees.css";
 
 /** Where the page opens: a host, and a directory on it (a project). */
 export interface NewSessionContext {
@@ -91,7 +108,8 @@ export interface NewSessionPageProps {
   /** The Work home page has no underlying session to return to. */
   hideClose?: boolean;
   onClose(): void;
-  onStart(input: StartSessionInput, images?: readonly ChatImage[]): Promise<void>;
+  /** Return false if launch did not deliver the draft and the user may need to retry. */
+  onStart(input: StartSessionInput, images?: readonly ChatImage[]): Promise<boolean | void> | boolean | void;
   onAttach(host: HostRecord, session: TmuxSessionInfo): Promise<void>;
   /** A plain shell over ssh that no keeper keeps (tmux hosts only). */
   onOpenShell(host: HostRecord): Promise<void>;
@@ -113,7 +131,7 @@ export interface NewSessionPageProps {
   onLaunchDefaults?(): Promise<AgentLaunchDefaults>;
   /** Runtime-registered custom agents from CustomAgentRegistry. */
   onCustomAgents?(): Promise<CustomAgentDto[]>;
-  /** Opens an Agent's install instructions in the browser. */
+  /** Opens an Agent's install instructions or its cloud console in the browser. */
   onOpenExternal?(url: string): void;
   /** The worktree settings of the repository a directory is in (shared directories, setup script). */
   onWorktreeSettings?(hostId: string, directory: string): Promise<WorktreeRepoSettings | undefined>;
@@ -150,7 +168,7 @@ const reads = {
     return Promise.resolve([]);
   },
   openExternal: (url: string) => {
-    void window.moshi.invoke(ipcChannels.externalOpen, { url }).catch(() => undefined);
+    void Promise.resolve(window.moshi?.invoke?.(ipcChannels.externalOpen, { url })).catch(() => undefined);
   },
   worktreeSettings: (hostId: string, directory: string) =>
     window.moshi.invoke<WorktreeRepoSettings | undefined>(worktreeChannels.settingsGet, { hostId, directory }),
@@ -205,8 +223,33 @@ const copy = {
     sshHosts: "SSH 主机",
     noServers: "暂无已连接的服务器",
     cloud: "云端",
-    comingSoon: "即将支持",
-    cloudNotice: "云端运行环境尚未配置，请先选择此计算机或服务器。",
+    envId: "Codex 环境 ID",
+    project: "云端项目",
+    agyProject: "AGY 项目名",
+    defaultEnv: "默认环境",
+    defaultProject: "默认项目",
+    addGithub: "添加 GitHub 项目",
+    editProject: "编辑项目",
+    deleteProject: "删除项目",
+    missingProject: "项目不可用，请重新选择",
+    badEnv: "Codex 环境 ID 须以字母或数字开头，仅可包含英文字母、数字和 . _ : -，最多 160 个字符。",
+    badProject: "AGY 项目名须以字母、数字或下划线开头，不能包含控制字符，最多 160 个字符。",
+    tooManyCloudBytes: "Codex 云端图片经 Base64 编码后合计不能超过 4 MiB。",
+    agyImages: "AGY 云端暂不支持启动时附带图片附件",
+    clearEnvs: "清除环境 ID 历史",
+    openCodex: "管理环境",
+    openAgy: "管理项目",
+    refreshCloud: "刷新",
+    checkingCloud: "检查中…",
+    cloudReady: "已就绪",
+    unknownAuth: "登录状态未知",
+    codexLogin: "请使用 ChatGPT 登录",
+    codexKey: "不支持 API Key，请使用 ChatGPT 登录",
+    agyLogin: "请运行 agy login",
+    copyLogin: "复制登录命令",
+    copyLoginFailed: "复制失败，重试",
+    cliUnsupported: "请安装或更新 CLI",
+    cloudUnavailable: "云端不可用",
     addHost: "添加新主机…",
     localUnavailable: "无法连接此计算机，请添加本地主机或选择服务器。",
     sessionOptions: "会话选项",
@@ -313,8 +356,33 @@ const copy = {
     sshHosts: "SSH Hosts",
     noServers: "No servers added yet",
     cloud: "Cloud",
-    comingSoon: "Coming soon",
-    cloudNotice: "Cloud execution is not configured yet. Choose This computer or a server to start.",
+    envId: "Codex Environment ID",
+    project: "Cloud Project",
+    agyProject: "AGY project name",
+    defaultEnv: "Default",
+    defaultProject: "Default project",
+    addGithub: "Add GitHub Project",
+    editProject: "Edit project",
+    deleteProject: "Delete project",
+    missingProject: "Project unavailable. Choose a project.",
+    badEnv: "Codex Environment ID must start with a letter or digit. Use up to 160 ASCII letters, digits or . _ : -.",
+    badProject: "AGY project name must start with a letter, digit or underscore. Use up to 160 characters without control characters.",
+    tooManyCloudBytes: "Codex Cloud images must total at most 4 MiB after Base64 encoding.",
+    agyImages: "AGY Cloud does not support image attachments at launch",
+    clearEnvs: "Clear recent Env IDs",
+    openCodex: "Manage environments",
+    openAgy: "Manage projects",
+    refreshCloud: "Refresh",
+    checkingCloud: "Checking…",
+    cloudReady: "Ready",
+    unknownAuth: "Sign-in unverified",
+    codexLogin: "Sign in with ChatGPT",
+    codexKey: "API keys unsupported. Sign in with ChatGPT.",
+    agyLogin: "Run agy login",
+    copyLogin: "Copy login command",
+    copyLoginFailed: "Copy failed, retry",
+    cliUnsupported: "Install or update the CLI",
+    cloudUnavailable: "Cloud unavailable",
     addHost: "Add host…",
     localUnavailable: "Could not connect to this computer. Add a local host or select a server.",
     sessionOptions: "Session options",
@@ -441,6 +509,278 @@ function writePreferences(preferences: Preferences): void {
   }
 }
 
+type CloudProbe =
+  | { target: "Codex"; status: CodexCloudStatus }
+  | { target: "AGY"; status: AgyCloudStatus };
+
+function useCloudStatus(target: CloudTarget | undefined) {
+  const [result, setResult] = useState<CloudProbe>();
+  const [checking, setChecking] = useState(false);
+  const [request, setRequest] = useState(0);
+  const refresh = useCallback(() => setRequest((value) => value + 1), []);
+  const probe = result?.target === target ? result : undefined;
+
+  useEffect(() => {
+    if (!target || typeof window.moshi?.invoke !== "function") {
+      setResult(undefined);
+      setChecking(false);
+      return;
+    }
+    let active = true;
+    setResult((current) => current?.target === target ? current : undefined);
+    setChecking(true);
+    const check = async (): Promise<void> => {
+      const next = target === "Codex"
+        ? { target, status: await window.moshi.invoke<CodexCloudStatus>(cloudChannels.codexStatus) } as const
+        : { target, status: await window.moshi.invoke<AgyCloudStatus>(cloudChannels.agyStatus) } as const;
+      if (active) setResult(next.status ? next : undefined);
+    };
+    void check().catch(() => {
+      if (active) setResult(undefined);
+    }).finally(() => {
+      if (active) setChecking(false);
+    });
+    return () => { active = false; };
+  }, [target, request]);
+
+  useEffect(() => {
+    if (!target || checking || probe?.status.ready) return;
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [target, checking, probe, refresh]);
+  return { probe, checking, refresh };
+}
+
+function cloudStatusError(probe: CloudProbe | undefined, t: NewSessionCopy): string | undefined {
+  if (!probe) return;
+  const { status } = probe;
+  if (status.commandOverrideError) return status.commandOverrideError;
+  if (status.cliInstalled === false || (probe.target === "Codex"
+    ? probe.status.supportsCloudFlag === false
+    : probe.status.supportsRemoteAgentFlag === false)) return status.reason || t.cliUnsupported;
+  if (status.authKind === "api_key") return t.codexKey;
+  if (status.authKind === "none") return probe.target === "Codex" ? t.codexLogin : t.agyLogin;
+  if (probe.target === "AGY" && probe.status.remoteEligibility === "unavailable") return status.reason || t.cloudUnavailable;
+  // Login probes can time out or miss a Keychain login. Main still checks the actual launch.
+  if (status.authKind !== "unknown" && status.ready === false) return status.reason || t.cloudUnavailable;
+}
+
+function cloudImageError(target: CloudTarget | undefined, images: readonly PastedImage[], t: NewSessionCopy): string | undefined {
+  if (!target || !images.length) return;
+  if (target === "AGY") return t.agyImages;
+  const bytes = images.reduce((sum, { data }) => {
+    // Each image is encoded separately, including its own Base64 padding.
+    const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+    return sum + estimateBase64Bytes(Math.floor(data.length * 3 / 4) - padding);
+  }, 0);
+  if (bytes > CODEX_CLOUD_MAX_IMAGES_BASE64_BYTES) return t.tooManyCloudBytes;
+}
+
+const recentEnvKey = (accountId: string) => `moshi-hub.new-session.codex-cloud-envs.${accountId}`;
+
+function recentEnvIds(accountId: string): string[] {
+  try {
+    const saved: unknown = JSON.parse(window.localStorage.getItem(recentEnvKey(accountId)) ?? "[]");
+    return Array.isArray(saved) ? saved.filter(isValidCloudEnvId).slice(0, 8) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberEnvId(accountId: string, envId?: string): void {
+  try {
+    if (!envId) {
+      window.localStorage.removeItem(recentEnvKey(accountId));
+      return;
+    }
+    const next = [envId, ...recentEnvIds(accountId).filter((id) => id !== envId)].slice(0, 8);
+    window.localStorage.setItem(recentEnvKey(accountId), JSON.stringify(next));
+  } catch { /* History is optional. */ }
+}
+
+function CopyCloudLogin({ target, accountId, t }: { target: CloudTarget; accountId: string; t: NewSessionCopy }): React.JSX.Element {
+  const [state, setState] = useState<"idle" | "copying" | "copied" | "failed">("idle");
+  const copyCommand = async (): Promise<void> => {
+    setState("copying");
+    try {
+      const command = target === "AGY" ? "agy login" : accountId === SYSTEM_ACCOUNT_ID ? "codex login"
+        : (await window.moshi.invoke<{ command: string }>(providerAccountChannels.loginCommand, { provider: "codex", accountId })).command;
+      if (!command) throw new Error(t.copyLoginFailed);
+      await navigator.clipboard.writeText(command);
+      setState("copied");
+    } catch {
+      setState("failed");
+    }
+  };
+  return (
+    <button type="button" className="new-session__link-button" disabled={state === "copying"} onClick={() => void copyCommand()}>
+      {state === "copied" ? t.copied : state === "failed" ? t.copyLoginFailed : t.copyLogin}
+    </button>
+  );
+}
+
+function useCloudProjects(enabled: boolean) {
+  const [projects, setProjects] = useState<CloudProjectRecord[]>();
+  const generation = useRef(0);
+  const refresh = useCallback(async () => {
+    const request = ++generation.current;
+    try {
+      const records = await window.moshi?.invoke?.<CloudProjectRecord[]>(cloudChannels.projectsList);
+      if (request === generation.current) setProjects(Array.isArray(records) ? records : []);
+    } catch {
+      if (request === generation.current) setProjects([]);
+    }
+  }, []);
+  useEffect(() => {
+    if (!enabled) {
+      setProjects(undefined);
+      return;
+    }
+    void refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      generation.current++;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [enabled, refresh]);
+  const change = (id: string, saved?: CloudProjectRecord) => {
+    // A list read started before this edit must not undo it.
+    generation.current++;
+    setProjects((current = []) => {
+      if (!saved) return current.filter((item) => item.id !== id);
+      return current.some((item) => item.id === id)
+        ? current.map((item) => item.id === id ? saved : item)
+        : [...current, saved];
+    });
+  };
+  return { projects, refresh, change };
+}
+
+type CloudProjectAction = { kind: "add"; project?: undefined } | { kind: "edit" | "delete"; project: CloudProjectRecord };
+
+function CloudProjectDialog({ action, projects, t, zh, onClose, onChange, onPickDirectory }: {
+  action: CloudProjectAction;
+  projects: readonly CloudProjectRecord[];
+  t: NewSessionCopy;
+  zh: boolean;
+  onClose(): void;
+  onChange(id: string, saved?: CloudProjectRecord): void;
+  onPickDirectory(defaultPath?: string): Promise<string | null>;
+}) {
+  const { kind, project } = action;
+  const deleting = kind === "delete";
+  const title = deleting ? t.deleteProject : project ? t.editProject : t.addGithub;
+  const dialog = useRef<HTMLFormElement>(null);
+  const titleId = useId();
+  const [repo, setRepo] = useState(project?.repo ?? "");
+  const [name, setName] = useState(project?.name === project?.repo.split("/")[1] ? undefined : project?.name);
+  const [env, setEnv] = useState(project?.codexEnvId ?? "");
+  const [agy, setAgy] = useState(project?.agyProject ?? "");
+  const [directory, setDirectory] = useState(project?.localDirectory ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const cancel = () => { if (!saving) onClose(); };
+  useFocusScope(dialog, { kind: "modal", initialFocus: "first", onEscape: cancel });
+  const normalized = normalizeGitHubRepo(repo);
+  const repoName = normalized?.split("/")[1] ?? "";
+  // Creating a duplicate repo would replace the saved provider settings.
+  const duplicate = !project && normalized && projects.find((item) => item.repo.toLowerCase() === normalized.toLowerCase());
+  const invalid = repo && !normalized ? (zh ? "请输入 owner/repo 或 GitHub 仓库网址" : "Enter owner/repo or a GitHub repository URL")
+    : duplicate ? (zh ? `已添加为「${duplicate.name}」，请在列表中选择或编辑` : `Already saved as “${duplicate.name}”. Select or edit it from the list.`)
+    : env.trim() && !isValidCloudEnvId(env.trim()) ? t.badEnv
+    : agy.trim() && !isValidCloudProject(agy.trim()) ? t.badProject : undefined;
+  const canSubmit = !saving && (deleting || Boolean(normalized && !invalid));
+  const submit = async () => {
+    if (!canSubmit) return;
+    setError("");
+    setSaving(true);
+    try {
+      if (deleting) {
+        await window.moshi.invoke(cloudChannels.projectsDelete, { id: project.id });
+        if (dialog.current) onChange(project.id);
+      } else if (normalized) {
+        const input: SaveCloudProjectInput = {
+          ...(project ? { id: project.id } : {}),
+          repo: normalized, name: name?.trim() || repoName,
+          ...(env.trim() ? { codexEnvId: env.trim() } : {}),
+          ...(agy.trim() ? { agyProject: agy.trim() } : {}),
+          ...(directory.trim() ? { localDirectory: directory.trim() } : {}),
+        };
+        const saved = await window.moshi.invoke<CloudProjectRecord>(cloudChannels.projectsSave, input);
+        if (!saved?.id) throw new Error(zh ? "无法保存项目" : "Could not save project");
+        if (dialog.current) onChange(saved.id, saved);
+      }
+    } catch (reason) {
+      setError(message(reason));
+      setSaving(false);
+    }
+  };
+  const browse = async () => {
+    try {
+      const picked = await onPickDirectory(directory.trim() || undefined);
+      if (picked) setDirectory(picked);
+    } catch (reason) {
+      setError(message(reason));
+    }
+  };
+  return createPortal(
+    <div className="wtd-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) cancel(); }}>
+      <form ref={dialog} role="dialog" aria-modal="true" aria-labelledby={titleId} className="wtd-dialog"
+        style={{ width: "min(390px, calc(100vw - 48px))" }}
+        autoComplete="off" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+        <h2 id={titleId}>{title}</h2>
+        {deleting ? (
+          <p>{zh ? `从云端项目列表中删除「${project.name}」？` : `Remove “${project.name}” from cloud projects?`}</p>
+        ) : <>
+          <label className="wtd-field">
+            <span>{zh ? "GitHub 仓库" : "GitHub repository"}</span>
+            <input className="wtd-input" placeholder="owner/repo" value={repo} spellCheck={false} disabled={saving}
+              onChange={(event) => setRepo(event.target.value)} />
+          </label>
+          <label className="wtd-field">
+            <span>{zh ? "项目名称（可选）" : "Project name (optional)"}</span>
+            <input className="wtd-input" maxLength={120} value={name ?? repoName} disabled={saving}
+              placeholder={repoName || (zh ? "默认使用仓库名" : "Defaults to repository name")}
+              onChange={(event) => setName(event.target.value)} />
+          </label>
+          <details>
+            <summary style={{ color: "var(--mac-secondary)", cursor: "pointer" }}>{zh ? "高级" : "Advanced"}</summary>
+            <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
+              <label className="wtd-field">
+                <span>{t.envId}</span>
+                <input className="wtd-input" value={env} placeholder="asenvcfg_…" disabled={saving}
+                  spellCheck={false} onChange={(event) => setEnv(event.target.value)} />
+              </label>
+              <label className="wtd-field">
+                <span>{t.agyProject}</span>
+                <input className="wtd-input" value={agy} placeholder={name || repoName} disabled={saving}
+                  onChange={(event) => setAgy(event.target.value)} />
+              </label>
+              <div style={{ display: "flex", gap: 6, alignItems: "end" }}>
+                <label className="wtd-field" style={{ flex: 1 }}>
+                  <span>{zh ? "关联本地目录" : "Linked local directory"}</span>
+                  <input className="wtd-input" spellCheck={false} value={directory} disabled={saving}
+                    onChange={(event) => setDirectory(event.target.value)} />
+                </label>
+                <button type="button" className="fast-composer-icon-btn" aria-label={zh ? "选择本地目录" : "Choose local directory"}
+                  disabled={saving} onClick={() => void browse()}><FolderIcon size={16} /></button>
+              </div>
+            </div>
+          </details>
+        </>}
+        {error || invalid ? <p className="new-session__menu-note--error" role="alert" style={{ overflowWrap: "anywhere" }}>{invalid || error}</p> : null}
+        <footer className="wtd-footer">
+          <button type="button" disabled={saving} onClick={cancel}>{zh ? "取消" : "Cancel"}</button>
+          <button type="submit" className={deleting ? "wtd-danger" : "wtd-primary"} disabled={!canSubmit}>
+            {deleting ? (zh ? "删除" : "Delete") : zh ? "保存" : "Save"}
+          </button>
+        </footer>
+      </form>
+    </div>,
+    document.body,
+  );
+}
+
 function leaf(path: string): string {
   return path.replace(/\/+$/u, "").split("/").pop() || path;
 }
@@ -549,11 +889,18 @@ export function NewSessionPage({
   useEffect(() => subscribeRecentDirectories(() => setRecent(readRecentDirectories())), []);
   const [localDraftStore] = useState(() => createNewSessionDraftStore());
   const draftStore = providedDraftStore ?? localDraftStore;
-  const [cloudTarget, setCloudTarget] = useState<CloudTarget>();
+  const [cloudTarget, setCloudTarget] = useNewSessionDraftField(draftStore, "cloudTarget");
+  const { cloudProjectId, cloudEnvId = "", cloudProject = "" } = draftStore.getSnapshot();
+  const cloudProjects = useCloudProjects(visible && Boolean(cloudTarget));
+  const selectedCloudProject = cloudProjects.projects?.find((item) => item.id === cloudProjectId);
+  const [cloudDialog, setCloudDialog] = useState<CloudProjectAction>();
+  const { probe, checking, refresh } = useCloudStatus(visible ? cloudTarget : undefined);
+  const codexStatus = probe?.target === "Codex" ? probe.status : undefined;
+  const accountId = codexStatus?.activeAccountId ?? SYSTEM_ACCOUNT_ID;
   // The registration result can arrive before the next host snapshot.
   const [registeredLocal, setRegisteredLocal] = useState<HostRecord>();
   const localEntry = hosts.find((candidate) => isLocalHost(candidate.host, localUser));
-  const localRecord = localEntry?.host ?? registeredLocal;
+  const localHost = localEntry?.host ?? registeredLocal;
   const initial = useMemo(() => {
     const known = (hostId: string | undefined) => hostId && hosts.some((entry) => entry.host.id === hostId) ? hostId : undefined;
     const fromContext = known(context?.hostId);
@@ -562,22 +909,27 @@ export function NewSessionPage({
       const fromSession = known(currentSession?.hostId);
       if (fromSession) return { hostId: fromSession, directory: currentSession?.cwd?.startsWith("/") ? currentSession.cwd : undefined };
     }
-    return { hostId: localRecord?.id, directory: context?.hostId ? undefined : context?.directory };
+    return { hostId: localHost?.id, directory: context?.hostId ? undefined : context?.directory };
     // Only where the page opened: later host list updates do not move the choice.
   }, [context?.hostId, context?.directory]);
   const [draftHostId, setHostId] = useNewSessionDraftField(draftStore, "hostId");
-  const hostId = draftHostId ?? registeredLocal?.id;
-  const [directory, setDirectory] = useNewSessionDraftField(draftStore, "directory");
+  // Never use an SSH path or host for cloud, even before a restored draft has been repaired.
+  const hostId = cloudTarget ? localHost?.id : draftHostId ?? registeredLocal?.id;
+  const [draftDirectory, setDirectory] = useNewSessionDraftField(draftStore, "directory");
+  const directory = cloudTarget && draftHostId && draftHostId !== hostId ? undefined : draftDirectory;
   const initialTargetRef = useRef(initial);
   useEffect(() => {
     if (!draftStore.getSnapshot().initialized || initialTargetRef.current !== initial) {
-      setCloudTarget(undefined);
       draftStore.update({ hostId: initial.hostId, directory: initial.directory, initialized: true });
       initialTargetRef.current = initial;
     }
   }, [draftStore, initial]);
   const preferences = useMemo(readPreferences, []);
   const [agent, setAgent] = useState<SelectableSessionAgent>(preferences.agent);
+  const effectiveAgent = cloudTarget === "Codex" ? "codex" : cloudTarget === "AGY" ? "antigravity" : agent;
+  // Remote models and effort are opt-in. Do not inherit or overwrite local CLI preferences.
+  const [cloudModels, setCloudModels] = useState<Partial<Record<CloudTarget, string>>>({});
+  const [agyEffort, setAgyEffort] = useState<Effort>("auto");
   const [models, setModels] = useState(preferences.models);
   const [agentEfforts, setAgentEfforts] = useState(preferences.efforts);
   const [permission, setPermission] = useState<NewSessionPermission>(preferences.permission);
@@ -594,8 +946,8 @@ export function NewSessionPage({
   const [images, setImages] = useNewSessionDraftField(draftStore, "images");
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   useEffect(() => {
-    if (!visible || agent === "shell") setPreviewIndex(null);
-  }, [visible, agent]);
+    if (!visible || effectiveAgent === "shell") setPreviewIndex(null);
+  }, [visible, effectiveAgent]);
   const imagesRef = useRef(images);
   imagesRef.current = images;
   const imageKey = useRef(Math.max(0, ...images.map((image) => image.key)));
@@ -661,7 +1013,10 @@ export function NewSessionPage({
     setCreateProjectOpen(false);
   }, []);
   useEffect(() => {
-    if (!visible) closeProjectDialog();
+    if (!visible) {
+      closeProjectDialog();
+      setCloudDialog(undefined);
+    }
   }, [visible, closeProjectDialog]);
   const [pending, setPending] = useState<"start" | "shell" | "attach" | "detect">();
   const [error, setError] = useState("");
@@ -680,22 +1035,24 @@ export function NewSessionPage({
   const checkoutTouchedForKey = useRef<string | undefined>(undefined);
 
   const entry = hosts.find((candidate) => candidate.host.id === hostId);
-  const host = entry?.host ?? (hostId === registeredLocal?.id ? registeredLocal : undefined);
+  const host = cloudTarget ? localHost : entry?.host ?? (hostId === registeredLocal?.id ? registeredLocal : undefined);
   // An absent host ID means this computer. Never silently send a local draft to a server.
   useEffect(() => {
     if (registeredLocal && hosts.some((candidate) => candidate.host.id === registeredLocal.id)) setRegisteredLocal(undefined);
-    const chosen = draftStore.getSnapshot().hostId;
-    if (!chosen) {
-      if (localRecord) setHostId(localRecord.id);
+    const { hostId: chosen, cloudTarget: target } = draftStore.getSnapshot();
+    if (target && chosen && chosen !== localHost?.id) {
+      draftStore.update({ hostId: localHost?.id, directory: undefined });
+    } else if (!chosen) {
+      if (localHost) setHostId(localHost.id);
     } else if (chosen !== registeredLocal?.id && !hosts.some((candidate) => candidate.host.id === chosen)) {
       draftStore.update({ hostId: localEntry?.host.id, directory: undefined });
     }
-  }, [draftStore, draftHostId, hosts, localEntry, localRecord, registeredLocal, setHostId]);
+  }, [draftStore, draftHostId, cloudTarget, hosts, localEntry, localHost, registeredLocal, setHostId]);
 
   const serverEntriesAll = useMemo(() => hosts.filter((candidate) => !isLocalHost(candidate.host, localUser)), [hosts, localUser]);
   const daemonHost = Boolean(host && hostSessionKeeper(host, localUser) === "daemon");
-  const localHost = !host || host === registeredLocal || isLocalHost(host, localUser);
-  const targetLabel = cloudTarget ? `${cloudTarget} ${t.cloud}` : localHost ? t.computer : host.displayName;
+  const isLocalTarget = !host || host === registeredLocal || isLocalHost(host, localUser);
+  const targetLabel = cloudTarget ? `${cloudTarget} ${t.cloud}` : isLocalTarget ? t.computer : host.displayName;
 
   const refreshModels = useCallback((): void => {
     const requestId = ++modelsRequestRef.current;
@@ -809,12 +1166,12 @@ export function NewSessionPage({
     };
   }, [onDetectAgents]);
   useEffect(() => {
-    if (!hostId) {
+    if (!hostId || cloudTarget) {
       setDetection(undefined);
       return undefined;
     }
     return detect(hostId, false);
-  }, [detect, hostId]);
+  }, [detect, hostId, cloudTarget]);
   const hostDetection = detection && detection.hostId === hostId ? detection : undefined;
 
   useEffect(() => {
@@ -848,7 +1205,7 @@ export function NewSessionPage({
       setError("");
       previousDraftTarget.current = gitKey;
     }
-    if (!gitKey || !hostId || !directory) {
+    if (cloudTarget || !gitKey || !hostId || !directory) {
       gitInspectPromiseRef.current = undefined;
       setGit(undefined);
       return;
@@ -871,7 +1228,7 @@ export function NewSessionPage({
     return () => {
       active = false;
     };
-  }, [directory, gitInspectNonce, gitKey, hostId, onInspectGit]);
+  }, [cloudTarget, directory, gitInspectNonce, gitKey, hostId, onInspectGit]);
   const repository = git && gitKey && git.key === gitKey && git.status?.repositoryPath ? git.status : undefined;
   const contextMachineRef = useRef<{ context?: NewSessionContext; machineKey?: string }>({});
   if (contextMachineRef.current.context !== context) {
@@ -891,9 +1248,10 @@ export function NewSessionPage({
     && (!context.directory || context.directory === directory)
     && (!contextMachineRef.current.machineKey || contextMachineRef.current.machineKey === hostMachineKey),
   );
+  const effectiveForceWorktree = !cloudTarget && forceContextWorktree;
   const currentBranch = repository?.branch;
   const baseBranch = startLabel(start, currentBranch);
-  const newWorktree = Boolean(repository) && checkout === "worktree";
+  const newWorktree = !cloudTarget && Boolean(repository) && checkout === "worktree";
   const planned = plannedBranch(taskName, branchName, language);
   const repoSettingsPromiseRef = useRef<{
     key: string;
@@ -901,8 +1259,9 @@ export function NewSessionPage({
   } | undefined>(undefined);
   // The repository's worktree settings, read as soon as a repository is detected for this directory.
   useEffect(() => {
-    if (!repository || !gitKey || !hostId || !directory) {
+    if (cloudTarget || !repository || !gitKey || !hostId || !directory) {
       repoSettingsPromiseRef.current = undefined;
+      setRepoSettings(undefined);
       return undefined;
     }
     let active = true;
@@ -923,23 +1282,23 @@ export function NewSessionPage({
     });
     return () => { active = false; };
     // Once per repository directory (or when explicitly retried via repoSettingsNonce).
-  }, [Boolean(repository), gitKey, repoSettingsNonce]);
+  }, [Boolean(repository), gitKey, repoSettingsNonce, cloudTarget]);
   const worktreeSettings = repoSettings && gitKey && repoSettings.key === gitKey && !repoSettings.loading && !repoSettings.failed ? repoSettings.settings : undefined;
   const repoSettingsFailed = Boolean(repoSettings && gitKey && repoSettings.key === gitKey && !repoSettings.loading && repoSettings.failed);
-  const shellDefaultsToCurrent = agent === "shell" && !forceContextWorktree;
+  const shellDefaultsToCurrent = effectiveAgent === "shell" && !effectiveForceWorktree;
   // Auto-select checkout from the global toggle and per-repository launchMode unless opened on a worktree row, forced to worktree, using plain terminal (shell), or manually changed.
   useEffect(() => {
-    if (!repository || !gitKey) return;
+    if (cloudTarget || !repository || !gitKey) return;
     if (checkoutTouchedForKey.current === gitKey) return;
     if (fromContextWorktree) {
       setCheckout("current");
       return;
     }
-    if (forceContextWorktree) {
+    if (effectiveForceWorktree) {
       setCheckout("worktree");
       return;
     }
-    if (agent === "shell") {
+    if (effectiveAgent === "shell") {
       setCheckout("current");
       return;
     }
@@ -948,17 +1307,17 @@ export function NewSessionPage({
       : undefined;
     const preferWorktree = resolveWorktreeLaunchMode(Boolean(worktreeDrivenMode), repoLaunchMode);
     setCheckout(preferWorktree ? "worktree" : "current");
-  }, [repository, gitKey, fromContextWorktree, forceContextWorktree, agent, worktreeDrivenMode, repoSettings]);
+  }, [repository, gitKey, fromContextWorktree, effectiveForceWorktree, cloudTarget, effectiveAgent, worktreeDrivenMode, repoSettings]);
   // An Agent that takes its first message after it starts cannot get one behind the setup script.
-  const hasFirstMessage = Boolean(prompt.trim() || (agent !== "shell" && images.length > 0));
-  const spec = isTerminalAgentId(agent) ? terminalAgent(agent) : undefined;
+  const hasFirstMessage = Boolean(prompt.trim() || (effectiveAgent !== "shell" && images.length > 0));
+  const spec = isTerminalAgentId(effectiveAgent) ? terminalAgent(effectiveAgent) : undefined;
   const afterStartAgent = spec?.prompt === "after-start" ? spec.label : undefined;
   const setupBlocksPrompt = (settings: WorktreeRepoSettings | undefined, hasMessage: boolean): boolean =>
     Boolean(settings?.setupScript && !settings.needsConfirmation && runSetup && afterStartAgent && hasMessage);
 
   // The host's kept sessions, for the attach list and its count; the previous host's never show.
   useEffect(() => {
-    if (!hostId) {
+    if (!hostId || cloudTarget) {
       setListed(undefined);
       return;
     }
@@ -974,34 +1333,34 @@ export function NewSessionPage({
     return () => {
       active = false;
     };
-  }, [hostId, onListSessions]);
+  }, [hostId, onListSessions, cloudTarget]);
   const attachable = listed && hostId && listed.hostId === hostId && listed.sessions
     ? listed.sessions.filter((item) => !inHub(sessions, hostId, item))
     : undefined;
 
   const projects = useMemo(() => {
-    if (panel !== "project") return [];
+    if (panel !== "project" || cloudTarget) return [];
     const orderedHosts = entry ? [entry, ...hosts.filter((candidate) => candidate !== entry)] : hosts;
     return orderedHosts.flatMap(({ host }) =>
       hostDirectories(host.id, sessions, recent, addedDirectories).map((path) => ({ host, path })));
-  }, [addedDirectories, entry, hosts, panel, recent, sessions]);
+  }, [addedDirectories, entry, hosts, panel, recent, sessions, cloudTarget]);
 
-  const selectedCustomAgentId = customSessionAgentId(agent);
+  const selectedCustomAgentId = customSessionAgentId(effectiveAgent);
   const selectedCustomAgent = selectedCustomAgentId
     ? customAgents.find((entry) => entry.id === selectedCustomAgentId)
     : undefined;
   const customProtocolTag = selectedCustomAgent ? customAgentProtocolLabel(selectedCustomAgent.protocol) : undefined;
   // The local catalog supplies choices. Leaving the model unset uses the target host's CLI default.
   const catalogProviders = useMemo(() => new Set(modelOptions.map((option) => option.provider)), [modelOptions]);
-  const builtin = isBuiltinAgent(agent);
+  const builtin = isBuiltinAgent(effectiveAgent);
   const agentModels = spec ? modelOptions.filter((option) => option.provider === spec.id) : [];
   const namedModels = agentModels.filter((option) => option.id)
     .map((option) => !zh && option.labelEn ? { ...option, label: option.labelEn } : option);
-  const storedModel = spec ? models[spec.id] ?? "" : "";
+  const storedModel = cloudTarget ? cloudModels[cloudTarget] ?? "" : spec ? models[spec.id] ?? "" : "";
   const match = spec ? findModelOption(namedModels, spec.id, storedModel) : undefined;
   const selectedModel = match?.option;
   const effort = match?.embeddedEffort ?? (spec ? agentEfforts[spec.id] : undefined) ?? "auto";
-  const allowUnlistedModel = builtin ? launchDefaults?.agents[agent]?.model === storedModel : Boolean(spec?.modelFlag);
+  const allowUnlistedModel = builtin ? launchDefaults?.agents[effectiveAgent]?.model === storedModel : Boolean(spec?.modelFlag);
   const fixedModel = spec?.id === "antigravity" && fixedEffortForModel(spec.id, storedModel);
   const customModel = (allowUnlistedModel || fixedModel) && isAgentModelId(storedModel) ? storedModel : "";
   const model = selectedModel?.id ?? customModel;
@@ -1013,22 +1372,27 @@ export function NewSessionPage({
   };
   const efforts = effortsFor(model);
   const supportedEfforts = [...new Set<Effort>(["auto", ...efforts])].filter((value) => EFFORTS.includes(value));
-  const shownEffort: Effort = supportedEfforts.includes(effort) ? effort : "auto";
+  const hidePermission = Boolean(cloudTarget);
+  // AGY preset model IDs already specify an effort, and Orchestrator chooses its own.
+  const hideEffort = cloudTarget === "Codex"
+    || (cloudTarget === "AGY" && /orchestrator|-(?:low|medium|high|xhigh|max)$/iu.test(model));
+  const selectedEffort = cloudTarget === "AGY" ? agyEffort : effort;
+  const shownEffort: Effort = !hideEffort && supportedEfforts.includes(selectedEffort) ? selectedEffort : "auto";
   const permissions = spec ? agentPermissions(spec.id) : PERMISSIONS;
   const shownPermission: NewSessionPermission = permissions.includes(permission) ? permission : "default";
-  const agentName = agent === "claude"
+  const agentName = effectiveAgent === "claude"
     ? "Claude"
-    : agent === "codex"
+    : effectiveAgent === "codex"
       ? "Codex"
       : selectedCustomAgent?.displayName ?? selectedCustomAgentId ?? spec?.label ?? t.shell;
-  const selectedLabel = agent === "claude" ? selectedModel?.label.replace(/^Claude\s+/u, "") : selectedModel?.label;
+  const selectedLabel = effectiveAgent === "claude" ? selectedModel?.label.replace(/^Claude\s+/u, "") : selectedModel?.label;
   const modelLabel = selectedLabel ?? spec?.models?.find((entry) => entry.id === model)?.label ?? (model || t.defaultModel);
   const agentSummary = [
     builtin || spec?.modelFlag || namedModels.length > 0 ? modelLabel : "",
-    supportedEfforts.length > 1 ? t.efforts[shownEffort] : "",
+    !hideEffort && supportedEfforts.length > 1 ? t.efforts[shownEffort] : "",
   ].filter(Boolean).join(" · ");
   const permissionSub = (value: NewSessionPermission): string => {
-    if (agent === "claude" || agent === "codex") return t.permissionSub[agent][value];
+    if (effectiveAgent === "claude" || effectiveAgent === "codex") return t.permissionSub[effectiveAgent][value];
     if (!spec) return "";
     const flags = value === "default" ? "" : [...Object.entries(spec.permissionEnv?.[value] ?? {}).map(([name, setting]) => `${name}=${setting}`), ...(spec.permissions[value] ?? [])].join(" ");
     return t.permissionSubAgent(spec.label, value, flags);
@@ -1090,7 +1454,7 @@ export function NewSessionPage({
   }, [panel]);
 
   const nameValid = !name.trim() || SESSION_NAME.test(name.trim());
-  const needsCheckoutDefault = Boolean(gitKey && !fromContextWorktree && !shellDefaultsToCurrent && checkoutTouchedForKey.current !== gitKey);
+  const needsCheckoutDefault = Boolean(!cloudTarget && gitKey && !fromContextWorktree && !shellDefaultsToCurrent && checkoutTouchedForKey.current !== gitKey);
   const gitCheckFailed = needsCheckoutDefault && git?.key === gitKey && git?.failed;
   const setupError = zh
     ? `${agentName} 要等启动后才能收第一条消息，请关掉「先运行设置脚本」，或者先不写第一条消息。`
@@ -1104,7 +1468,18 @@ export function NewSessionPage({
   const checkoutError = gitCheckFailed ? gitInspectFailedError
     : needsCheckoutDefault && repository && repoSettingsFailed ? repoSettingsFailedError : undefined;
   const worktreeError = newWorktree && (planned.error || (setupBlocksPrompt(worktreeSettings, hasFirstMessage) && setupError));
-  const validationError = cloudTarget ? undefined : !nameValid ? t.badName : checkoutError || worktreeError;
+  // Only a distinct manual override should supersede the project's current environment on the Mac.
+  const manualEnvId = cloudEnvId.trim();
+  const envId = manualEnvId === selectedCloudProject?.codexEnvId ? undefined : manualEnvId;
+  const project = cloudProjectId ? selectedCloudProject?.agyProject || selectedCloudProject?.name : cloudProject.trim();
+  const unresolvedProject = Boolean(cloudTarget && cloudProjectId && !selectedCloudProject);
+  const cloudFieldError = cloudTarget === "Codex" && envId && !isValidCloudEnvId(envId) ? t.badEnv
+    : cloudTarget === "AGY" && project && !isValidCloudProject(project) ? t.badProject : undefined;
+  const statusError = cloudStatusError(probe, t);
+  const cloudBlocked = unresolvedProject || Boolean(statusError);
+  const validationError = !nameValid ? t.badName : cloudTarget
+    ? cloudFieldError || cloudImageError(cloudTarget, images, t)
+    : checkoutError || worktreeError;
 
   async function run(key: NonNullable<typeof pending>, action: () => Promise<void>): Promise<void> {
     if (pending) return;
@@ -1131,29 +1506,26 @@ export function NewSessionPage({
     const draft = draftStore.getSnapshot();
     // A local folder can be picked from an SSH draft. Only accept the original target or the new local snapshot.
     if (!mountedRef.current || draft.directory !== directory || (draft.hostId !== draftHostId && draft.hostId !== ensured?.id)) return;
-    if (!ensured) throw new Error(t.localUnavailable);
+    if (!ensured || (cloudTarget && !isLocalHost(ensured, localUser || ensured.username))) throw new Error(t.localUnavailable);
     setRegisteredLocal(ensured);
     return ensured;
   };
 
-  const launchAfterRegistration = useRef<{ hostId: string; directory?: string; requireMessage: boolean } | undefined>(undefined);
+  const launchAfterRegistration = useRef<{ hostId: string; directory?: string; cloudTarget?: CloudTarget; requireMessage: boolean } | undefined>(undefined);
   const submit = (requireMessage = false): void => {
-    if (!visible || createProjectOpen || pending || previewIndex !== null) return;
-    if (cloudTarget) {
-      closeMenu();
-      setError(t.cloudNotice);
-      return;
-    }
+    if (!visible || createProjectOpen || cloudDialog || pending || previewIndex !== null || cloudBlocked) return;
     if (!nameValid) {
       setMenu("attach");
       return;
     }
+    if (cloudTarget && validationError) return;
     if (!host) {
       void run("start", async () => {
-        if (agent !== "shell" && pendingPastesRef.current.size && !(await waitForPendingPastes())) return;
+        if (effectiveAgent !== "shell" && pendingPastesRef.current.size && !(await waitForPendingPastes())) return;
         if (!mountedRef.current || (requireMessage && !prompt.trim() && !imagesRef.current.length)) return;
+        if (cloudImageError(cloudTarget, imagesRef.current, t)) return;
         const ensured = await ensureLocalHost();
-        if (ensured) launchAfterRegistration.current = { hostId: ensured.id, directory, requireMessage };
+        if (ensured) launchAfterRegistration.current = { hostId: ensured.id, directory, cloudTarget, requireMessage };
       });
       return;
     }
@@ -1169,14 +1541,35 @@ export function NewSessionPage({
     ): StartSessionInput | undefined => {
       const hasMessage = Boolean(prompt.trim() || attachedImages.length);
       if (requireMessage && !hasMessage) return undefined;
+      const common = {
+        agent: effectiveAgent,
+        ...(name.trim() ? { name: name.trim() } : {}),
+        ...(spec && model ? { model } : {}),
+        ...(spec && shownEffort !== "auto" ? { effort: shownEffort } : {}),
+        ...(prompt.trim() ? { prompt } : {}),
+      };
+      if (cloudTarget) {
+        // A pending paste may have completed since validation ran in render.
+        if (!localHost || cloudImageError(cloudTarget, attachedImages, t)) return undefined;
+        const identity = selectedCloudProject ? { projectId: selectedCloudProject.id } : {};
+        return {
+          ...common,
+          hostId: localHost.id,
+          directory: selectedCloudProject?.localDirectory,
+          checkout: "current",
+          cloud: cloudTarget === "Codex"
+            ? { provider: "codex", ...identity, ...(envId ? { envId } : {}) }
+            : { provider: "agy", ...identity, ...(project ? { project } : {}) },
+        };
+      }
       const effectiveNewWorktree = hasRepository && effectiveCheckout === "worktree";
       if (effectiveNewWorktree && (planned.error || setupBlocksPrompt(resolvedSettings, hasMessage))) {
         setMenu("worktree");
         return undefined;
       }
       return {
+        ...common,
         hostId: host.id,
-        agent,
         ...(directory ? { directory } : {}),
         checkout: hasRepository ? effectiveCheckout : "current",
         ...(effectiveNewWorktree && start.kind === "local" ? { baseRef: start.ref } : {}),
@@ -1186,33 +1579,30 @@ export function NewSessionPage({
         ...(effectiveNewWorktree && branchName.trim() ? { branchName: branchName.trim() } : {}),
         // A restored explicit choice must survive starting before repository settings finish loading.
         ...(effectiveNewWorktree && !runSetup ? { runSetup: false } : {}),
-        ...(name.trim() ? { name: name.trim() } : {}),
-        ...(spec && model ? { model } : {}),
-        ...(spec && shownEffort !== "auto" ? { effort: shownEffort } : {}),
         ...(spec ? { permission: shownPermission } : {}),
-        ...(prompt.trim() ? { prompt } : {}),
       };
     };
 
     const stageAndStart = async (input: StartSessionInput, attachedImages: readonly PastedImage[]): Promise<void> => {
       const launchedDraft = draftStore.getSnapshot();
-      if (input.agent !== "shell" && attachedImages.length > 0) {
-        const payloads: ChatImage[] = attachedImages.map(({ name: imageName, mimeType, data }) => ({ name: imageName, mimeType, data }));
-        await onStart(input, payloads);
-      } else {
-        await onStart(input);
-      }
+      // App stages these on input.hostId and sends Codex Cloud the resulting imagePaths.
+      const payloads = input.agent !== "shell" && attachedImages.length > 0
+        ? attachedImages.map(({ name, mimeType, data }) => ({ name, mimeType, data }))
+        : undefined;
+      const outcome = payloads ? await onStart(input, payloads) : await onStart(input);
+      if (outcome === false) return;
+      if (input.cloud?.provider === "codex" && !input.cloud.projectId && input.cloud.envId && codexStatus) rememberEnvId(accountId, input.cloud.envId);
       if (draftStore.getSnapshot() === launchedDraft) draftStore.clear();
-      if (directory) {
+      if (!input.cloud && directory) {
         setRecent(rememberRecentDirectory(host.id, directory));
       }
     };
-    const hasPendingPastes = agent !== "shell" && pendingPastesRef.current.size > 0;
+    const hasPendingPastes = effectiveAgent !== "shell" && pendingPastesRef.current.size > 0;
 
     if (!awaitingDefaultResolution) {
       if (checkoutError) return;
       if (!hasPendingPastes) {
-        const attachedImages = agent !== "shell" ? imagesRef.current : [];
+        const attachedImages = effectiveAgent !== "shell" ? imagesRef.current : [];
         const input = buildAndValidate(checkout, worktreeSettings, Boolean(repository), attachedImages);
         if (!input) return;
         void run("start", () => stageAndStart(input, attachedImages));
@@ -1236,7 +1626,7 @@ export function NewSessionPage({
 
     void run("start", async () => {
       // Attach to any in-flight paste immediately so a failure during Git/settings checks is not lost.
-      const pendingPastes = agent !== "shell" ? waitForPendingPastes() : Promise.resolve(true);
+      const pendingPastes = effectiveAgent !== "shell" ? waitForPendingPastes() : Promise.resolve(true);
       const hasLoadedGit = Boolean(git && git.key === gitKey && !git.loading);
       let gitInspectFailed = Boolean(hasLoadedGit && git?.failed);
       let resolvedGitStatus: RemoteGitStatus | undefined = hasLoadedGit ? git?.status : undefined;
@@ -1302,10 +1692,10 @@ export function NewSessionPage({
         return;
       }
       if (!(await pendingPastes) || !mountedRef.current) return;
-      const attachedImages = agent !== "shell" ? imagesRef.current : [];
+      const attachedImages = effectiveAgent !== "shell" ? imagesRef.current : [];
       const effectiveLaunchMode = resolvedSettings?.needsConfirmation ? undefined : resolvedSettings?.launchMode;
       const effectiveCheckout: "current" | "worktree" = hasRepository
-        && (forceContextWorktree || (agent !== "shell" && resolveWorktreeLaunchMode(Boolean(worktreeDrivenMode), effectiveLaunchMode)))
+        && (effectiveForceWorktree || (effectiveAgent !== "shell" && resolveWorktreeLaunchMode(Boolean(worktreeDrivenMode), effectiveLaunchMode)))
         ? "worktree"
         : "current";
       const input = buildAndValidate(effectiveCheckout, resolvedSettings, hasRepository, attachedImages);
@@ -1320,7 +1710,7 @@ export function NewSessionPage({
     const request = launchAfterRegistration.current;
     if (pending || !request) return;
     launchAfterRegistration.current = undefined;
-    if (request.hostId === host?.id && request.directory === directory && !cloudTarget) submit(request.requireMessage);
+    if (request.hostId === host?.id && request.directory === directory && request.cloudTarget === cloudTarget) submit(request.requireMessage);
   }, [pending, host, directory, cloudTarget]);
 
   const chooseHost = (next?: HostRecord): void => {
@@ -1335,18 +1725,17 @@ export function NewSessionPage({
   };
 
   const selectDirectory = (target: HostRecord, path: string): void => {
-    setCloudTarget(undefined);
     setError("");
     draftStore.update({ hostId: target.id, directory: path });
   };
   const pickLocalDirectory = async (): Promise<boolean> => {
     const request = ++folderRequest.current;
-    const chosen = await onPickLocalDirectory(localHost ? directory : undefined);
+    const chosen = await onPickLocalDirectory(isLocalTarget ? directory : undefined);
     const trimmed = chosen?.trim().replace(/(.)\/+$/u, "$1");
     const draft = draftStore.getSnapshot();
     if (!trimmed?.startsWith("/") || !mountedRef.current || request !== folderRequest.current) return false;
     if (draft.hostId !== draftHostId || draft.directory !== directory) return false;
-    const target = localRecord ?? await ensureLocalHost();
+    const target = localHost ?? await ensureLocalHost();
     if (!target || request !== folderRequest.current) return false;
     onPinLocalDirectory?.(target.id, trimmed);
     selectDirectory(target, trimmed);
@@ -1426,12 +1815,12 @@ export function NewSessionPage({
     }
   };
   const handlePromptPaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
-    if (!visible || busy || agent === "shell") return;
+    if (!visible || busy || effectiveAgent === "shell") return;
     pasteFromClipboardData(event.clipboardData, () => event.preventDefault());
   };
   const windowPasteRef = useRef<(event: globalThis.ClipboardEvent) => void>(() => undefined);
   windowPasteRef.current = (event: globalThis.ClipboardEvent): void => {
-    if (!visible || createProjectOpen || event.defaultPrevented || busy || menu || agent === "shell") return;
+    if (!visible || createProjectOpen || cloudDialog || event.defaultPrevented || busy || menu || effectiveAgent === "shell") return;
     const root = rootRef.current;
     if (!root || root.closest("[hidden]")) return;
     const target = event.target instanceof Element ? event.target : null;
@@ -1477,11 +1866,7 @@ export function NewSessionPage({
     if (next === "current") closeMenu();
   };
   const openTerminal = (): void => {
-    if (cloudTarget) {
-      closeMenu();
-      setError(t.cloudNotice);
-      return;
-    }
+    if (cloudTarget) return;
     // This shortcut never runs the task as a shell command or consumes the agent draft.
     void run("shell", async () => {
       const target = host ?? await ensureLocalHost();
@@ -1537,7 +1922,7 @@ export function NewSessionPage({
       <GearIcon size={14} />
     </button>
   ) : null;
-  const projectMenu = panel === "project" ? (
+  const projectMenu = !cloudTarget && panel === "project" ? (
     <ComposerPopover panel="project" label={t.projects} extraClassName="fast-composer-popover--project">
       {projects.length > 0 ? (
         <>
@@ -1665,17 +2050,17 @@ export function NewSessionPage({
         <button
           type="button"
           role="menuitemradio"
-          aria-checked={!cloudTarget && localHost}
+          aria-checked={!cloudTarget && isLocalTarget}
           className="env-menu__row"
           onMouseEnter={() => setEnvSubmenu(null)}
-          onClick={() => chooseHost(localRecord)}
+          onClick={() => chooseHost(localHost)}
         >
           <span className="env-menu__icon"><LaptopIcon size={17} /></span>
           <span className="env-menu__text">
             <span className="env-menu__title">{t.computer}</span>
             <span className="env-menu__sub">{t.runOnLocal}</span>
           </span>
-          {!cloudTarget && localHost ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
+          {!cloudTarget && isLocalTarget ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
         </button>
         <div className="env-menu__submenu-wrap" onMouseEnter={() => setEnvSubmenu("cloud")}>
           <button
@@ -1701,7 +2086,7 @@ export function NewSessionPage({
                   setCloudTarget(target);
                   setError("");
                   closeMenu();
-                }} trailing={<span className="fast-composer-popover__badge">{t.comingSoon}</span>}>
+                }}>
                   <CloudIcon size={14} />{target} {t.cloud}
                 </MenuItem>
               ))}
@@ -1720,7 +2105,7 @@ export function NewSessionPage({
           >
             <span className="env-menu__icon"><TerminalIcon size={16} /></span>
             <span className="env-menu__text"><span className="env-menu__title">{t.sshHosts}</span></span>
-            {!cloudTarget && !localHost && host ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
+            {!cloudTarget && !isLocalTarget && host ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
             <span className="env-menu__arrow"><ChevronIcon size={13} /></span>
           </button>
           {envSubmenu === "ssh" ? (
@@ -1751,7 +2136,10 @@ export function NewSessionPage({
     <ComposerPopover panel="agent" label="Agent" alignRight up>
       <NewSessionAgentMenu
         t={t}
-        agent={agent}
+        agent={effectiveAgent}
+        lockedAgent={cloudTarget ? spec?.id : undefined}
+        hidePermission={hidePermission}
+        hideEffort={hideEffort}
         hostName={targetLabel}
         detection={hostDetection}
         catalogProviders={catalogProviders}
@@ -1764,6 +2152,10 @@ export function NewSessionPage({
         shownEffort={shownEffort}
         onAgent={chooseAgent}
         onModel={(next) => {
+          if (cloudTarget) {
+            setCloudModels((current) => ({ ...current, [cloudTarget]: next }));
+            return;
+          }
           touched.current = true;
           if (!isTerminalAgentId(agent)) return;
           setModels((current) => ({ ...current, [agent]: next }));
@@ -1772,6 +2164,10 @@ export function NewSessionPage({
           }
         }}
         onEffort={(next) => {
+          if (cloudTarget === "AGY") {
+            setAgyEffort(next);
+            return;
+          }
           touched.current = true;
           if (isTerminalAgentId(agent)) setAgentEfforts((current) => ({ ...current, [agent]: next }));
         }}
@@ -1787,7 +2183,7 @@ export function NewSessionPage({
     </ComposerPopover>
   ) : null;
 
-  const permissionMenu = panel === "permission" && spec ? (
+  const permissionMenu = panel === "permission" && spec && !hidePermission ? (
     <ComposerPopover panel="permission" label={t.permission} up>
       <div className="fast-composer-popover__section">{t.permission}</div>
       {permissions.map((value) => (
@@ -1836,10 +2232,120 @@ export function NewSessionPage({
     type: "button" as const,
     "aria-haspopup": "menu" as const,
     "aria-expanded": panel === target,
-    disabled: busy || Boolean(cloudTarget && target !== "host" && target !== "attach"),
+    disabled: busy,
     onClick: () => toggle(target),
   });
   const chevron = <ChevronIcon open size={12} className="fast-composer-trigger__chevron" />;
+
+  const cloudInputId = useId();
+  const [historyVersion, setHistoryVersion] = useState(0);
+  // Wait for the account before exposing suggestions from its history.
+  const recentEnvs = useMemo(() => codexStatus ? recentEnvIds(accountId) : [], [codexStatus, accountId, historyVersion]);
+  const isCodex = cloudTarget === "Codex";
+  const defaultLabel = isCodex ? t.defaultEnv : t.defaultProject;
+  const override = isCodex ? cloudEnvId : cloudProject;
+  const cloudLabel = selectedCloudProject?.name ?? (cloudProjectId ? t.selectProject : override.trim() || defaultLabel);
+  const selectCloudProject = (id?: string) => {
+    draftStore.update({ cloudProjectId: id, cloudEnvId: undefined, cloudProject: undefined });
+    setError("");
+    closeMenu();
+    textRef.current?.focus();
+  };
+  const openCloudDialog = (action: CloudProjectAction) => {
+    closeMenu();
+    rootRef.current?.querySelector<HTMLButtonElement>('[data-ns-menu="project"] > button')?.focus();
+    setCloudDialog(action);
+  };
+  const cloudProjectMenu = cloudTarget && panel === "project" ? (
+    <ComposerPopover panel="project" label={t.project} extraClassName="fast-composer-popover--project">
+      <div style={{ width: 304, maxWidth: "100%" }}>
+        <button type="button" role="menuitemradio" aria-checked={!cloudProjectId && !override.trim()} className="project-menu__item"
+          onClick={() => selectCloudProject()}>
+          <CloudIcon size={15} />
+          <span className="project-menu__name">{defaultLabel}</span>
+          {!cloudProjectId && !override.trim() ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
+        </button>
+        <div className="project-menu__list">
+          {cloudProjects.projects?.map((item) => (
+            <div key={item.id} className="project-menu__entry">
+              <button type="button" role="menuitemradio" aria-checked={item.id === cloudProjectId} className="project-menu__item"
+                title={item.repo} onClick={() => selectCloudProject(item.id)}>
+                <span style={{ display: "grid", gap: 2, minWidth: 0, flex: 1 }}>
+                  <span className="project-menu__name">{item.name}</span>
+                  <span className="project-menu__name new-session__mono" style={{ fontSize: 11, color: "var(--mac-secondary)" }}>{item.repo}</span>
+                </span>
+                {item.id === cloudProjectId ? <span className="env-menu__check" aria-hidden="true">✓</span> : null}
+              </button>
+              <button type="button" className="project-menu__gear" role="menuitem" title={t.editProject}
+                aria-label={`${t.editProject} ${item.name}`} onClick={() => openCloudDialog({ kind: "edit", project: item })}>
+                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round">
+                  <path d="M4 16 16 4a2.8 2.8 0 0 1 4 4L8 20l-5 1zM14 6l4 4" />
+                </svg>
+              </button>
+              <button type="button" className="project-menu__gear" role="menuitem" title={t.deleteProject}
+                aria-label={`${t.deleteProject} ${item.name}`} onClick={() => openCloudDialog({ kind: "delete", project: item })}>
+                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round">
+                  <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7" />
+                </svg>
+              </button>
+            </div>
+          ))}
+        </div>
+        <hr className="fast-composer-popover__sep" />
+        <button type="button" role="menuitem" className="project-menu__item" onClick={() => openCloudDialog({ kind: "add" })}>
+          <PlusIcon size={15} />{t.addGithub}
+        </button>
+        <details style={{ padding: "6px 10px", color: "var(--mac-secondary)", fontSize: 12 }}>
+          <summary style={{ cursor: "pointer" }}>{zh ? "手动指定" : "Override"} {isCodex ? t.envId : t.agyProject}</summary>
+          <input className="new-session__menu-input" style={{ width: "100%", marginTop: 6 }} aria-label={isCodex ? t.envId : t.agyProject}
+            value={override} placeholder={isCodex ? "asenvcfg_…" : t.agyProject} autoComplete="off" spellCheck={false}
+            aria-invalid={Boolean(cloudFieldError)} list={recentEnvs.length ? cloudInputId : undefined}
+            onChange={(event) => {
+              setError("");
+              const value = event.currentTarget.value;
+              draftStore.update(isCodex ? { cloudEnvId: value } : { cloudProjectId: undefined, cloudProject: value });
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing && !cloudFieldError) {
+                event.preventDefault();
+                closeMenu();
+                textRef.current?.focus();
+              }
+            }} />
+          {recentEnvs.length ? <>
+            <datalist id={cloudInputId}>{recentEnvs.map((id) => <option key={id} value={id} />)}</datalist>
+            <button type="button" className="new-session__link-button" onClick={() => {
+              rememberEnvId(accountId);
+              setHistoryVersion((value) => value + 1);
+            }}>{t.clearEnvs}</button>
+          </> : null}
+        </details>
+      </div>
+    </ComposerPopover>
+  ) : null;
+  const statusIssue = unresolvedProject && cloudProjects.projects ? t.missingProject : statusError;
+  const statusPending = checking || (unresolvedProject && !cloudProjects.projects);
+  const ready = probe?.status.ready && !statusPending && !statusIssue;
+  const statusLabelText = statusIssue || (statusPending ? t.checkingCloud : ready ? t.cloudReady : t.unknownAuth);
+  const loginNeeded = statusIssue === t.codexLogin || statusIssue === t.codexKey || statusIssue === t.agyLogin;
+  const cloudStatus = cloudTarget ? (
+    <div className="fast-composer-footer__right" style={{ flexWrap: "nowrap", gap: 7, paddingInline: 10, fontSize: 11.5, color: "var(--mac-secondary)", whiteSpace: "nowrap" }}>
+      <span className="new-session__dot" aria-hidden="true" style={{ flex: "none", background: ready ? "var(--mac-accent)" : statusIssue ? "var(--mac-orange)" : undefined }} />
+      <span className="new-session__path" role={statusIssue ? "alert" : "status"} title={statusIssue || codexStatus?.activeAccountLabel || statusLabelText}>
+        {statusLabelText}
+      </span>
+      {loginNeeded && <CopyCloudLogin key={`${cloudTarget}:${accountId}`} target={cloudTarget} t={t} accountId={accountId} />}
+      <button type="button" className="new-session__link-button" disabled={busy || checking} onClick={() => { refresh(); void cloudProjects.refresh(); }}>
+        {t.refreshCloud}
+      </button>
+      {!loginNeeded && (
+        <button type="button" className="new-session__link-button"
+          onClick={() => onOpenExternal(isCodex ? CODEX_CLOUD_WEB_URL : AGY_CLOUD_WEB_URL)}>
+          {isCodex ? t.openCodex : t.openAgy}
+        </button>
+      )}
+    </div>
+  ) : null;
 
   return (
     <section className="new-session new-session--composer" aria-label={t.title} ref={rootRef}>
@@ -1855,15 +2361,15 @@ export function NewSessionPage({
       <div className="fast-composer">
         <div className="fast-composer__inner" style={{ position: "relative" }}>
           <div className="fast-composer__hero">
-            <div className="fast-composer__agent-mark" data-agent={agent} aria-hidden="true">
-              <AgentGlyph agent={agent === "shell" ? "terminal" : agent} size="lg" showTitle={false} />
+            <div className="fast-composer__agent-mark" data-agent={effectiveAgent} aria-hidden="true">
+              <AgentGlyph agent={effectiveAgent === "shell" ? "terminal" : effectiveAgent} size="lg" showTitle={false} />
             </div>
             <h1 className="fast-composer__heading">{t.heading}</h1>
           </div>
           <form onSubmit={(event) => { event.preventDefault(); submit(); }}>
             <div className="fast-composer-shell">
               <div className="fast-composer-body">
-                {agent !== "shell" && images.length > 0 ? (
+                {effectiveAgent !== "shell" && images.length > 0 ? (
                   <div className="new-session__images-wrap">
                     <div className="new-session__images-meta">
                       <span className="new-session__images-count">{t.imageCount(images.length)}</span>
@@ -1895,7 +2401,7 @@ export function NewSessionPage({
                     </div>
                   </div>
                 ) : null}
-                {visible && agent !== "shell" && previewIndex !== null && images.length > 0 ? (
+                {visible && effectiveAgent !== "shell" && previewIndex !== null && images.length > 0 ? (
                   <ImageLightbox
                     images={images.map((image) => ({ src: image.preview, name: image.name || t.image, alt: image.name || t.image }))}
                     index={previewIndex}
@@ -1908,8 +2414,8 @@ export function NewSessionPage({
                   ref={textRef}
                   className="fast-composer-card__input"
                   rows={3}
-                  aria-label={agent === "shell" ? t.placeholderShell : t.placeholderAgent(agentName)}
-                  placeholder={agent === "shell" ? t.placeholderShell : t.placeholder}
+                  aria-label={effectiveAgent === "shell" ? t.placeholderShell : t.placeholderAgent(agentName)}
+                  placeholder={effectiveAgent === "shell" ? t.placeholderShell : t.placeholder}
                   value={prompt}
                   disabled={busy}
                   onChange={(event) => setPrompt(event.target.value)}
@@ -1918,7 +2424,7 @@ export function NewSessionPage({
                     if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey
                       || event.nativeEvent.isComposing || event.keyCode === 229) return;
                     event.preventDefault();
-                    if (hasFirstMessage || (agent !== "shell" && pendingPastesRef.current.size)) submit(true);
+                    if (hasFirstMessage || (effectiveAgent !== "shell" && pendingPastesRef.current.size)) submit(true);
                   }}
                 />
                 {validationError || error ? <p className="fast-composer-error" role="alert">{validationError || error}</p> : null}
@@ -1936,7 +2442,7 @@ export function NewSessionPage({
                       ) : null}
                     </button>
                   </div>
-                  {spec && !cloudTarget ? (
+                  {spec && !hidePermission ? (
                     <div className="new-session__anchor" data-ns-menu="permission">
                       <button {...triggerProps("permission")} className="fast-composer-trigger"
                         aria-label={`${t.permission} · ${t.permissions[shownPermission]}`} title={permissionSub(shownPermission)}>
@@ -1951,30 +2457,26 @@ export function NewSessionPage({
                   <div className="new-session__anchor" data-ns-menu="agent" style={{ minWidth: 0 }}>
                     <button {...triggerProps("agent")} className="fast-composer-trigger" style={{ minWidth: 0 }}
                       aria-label={zh ? "Agent、模型与思考深度" : "Agent, model and thinking"}
-                      title={cloudTarget ? t.comingSoon : [agentName, agentSummary, customProtocolTag].filter(Boolean).join(" · ")}>
-                      {cloudTarget ? <><CloudIcon />{cloudTarget} · {t.comingSoon}</> : (
-                        <>
-                          <AgentMark agent={agent} />
-                          <span className="new-session__path">{agentName}</span>
-                          {customProtocolTag ? <span className="new-session__tag">{customProtocolTag}</span> : null}
-                          {agentSummary ? <span className="new-session__path" style={{ whiteSpace: "nowrap" }}>· {agentSummary}</span> : null}
-                        </>
-                      )}
+                      title={[agentName, agentSummary, customProtocolTag].filter(Boolean).join(" · ")}>
+                      <AgentMark agent={effectiveAgent} />
+                      <span className="new-session__path">{agentName}</span>
+                      {customProtocolTag ? <span className="new-session__tag">{customProtocolTag}</span> : null}
+                      {agentSummary ? <span className="new-session__path" style={{ whiteSpace: "nowrap" }}>· {agentSummary}</span> : null}
                       {chevron}
                     </button>
                   </div>
-                  <button type="submit" className="fast-composer-card__send" data-testid="new-session-submit" data-agent={agent} aria-label={t.start} title={t.start}
-                    disabled={busy || Boolean(validationError)}>
+                  <button type="submit" className="fast-composer-card__send" data-testid="new-session-submit" data-agent={effectiveAgent} aria-label={t.start} title={t.start}
+                    disabled={busy || cloudBlocked || Boolean(validationError)}>
                     {pending === "start" ? <span className="new-session__spinner" aria-label={t.starting} /> : <ArrowUpIcon size={16} />}
                   </button>
                 </div>
               </div>
             </div>
             <div className="fast-composer-footer">
-              <div className="fast-composer-footer__left">
-                <div className="new-session__anchor" data-ns-menu="host">
-                  <button {...triggerProps("host")} className="fast-composer-trigger fast-composer-trigger--footer" title={cloudTarget ? t.comingSoon : t.connectTo}>
-                    {cloudTarget ? <CloudIcon /> : localHost ? <LaptopIcon size={14} /> : <ServerIcon size={14} />}
+              <div className="fast-composer-footer__left" style={cloudTarget ? { flexWrap: "nowrap", maxWidth: "100%" } : undefined}>
+                <div className="new-session__anchor" data-ns-menu="host" style={cloudTarget ? { flexShrink: 0 } : undefined}>
+                  <button {...triggerProps("host")} className="fast-composer-trigger fast-composer-trigger--footer" title={t.connectTo}>
+                    {cloudTarget ? <CloudIcon /> : isLocalTarget ? <LaptopIcon size={14} /> : <ServerIcon size={14} />}
                     <span className="new-session__path">{targetLabel}</span>
                     {!cloudTarget && entry && entry.runtimeState !== "online" ? (
                       <span className={`new-session__dot new-session__dot--${entry.runtimeState}`} title={statusLabel(entry)} />
@@ -1982,11 +2484,11 @@ export function NewSessionPage({
                     {chevron}
                   </button>
                 </div>
-                <div className="new-session__anchor" data-ns-menu="project">
+                <div className="new-session__anchor" data-ns-menu="project" style={cloudTarget ? { maxWidth: 200 } : undefined}>
                   <button {...triggerProps("project")} className="fast-composer-trigger fast-composer-trigger--footer new-session__project"
-                    title={cloudTarget ? t.comingSoon : directory ? `${host?.displayName ?? t.computer}:${directory}` : t.selectProject}>
-                    <FolderIcon size={14} />
-                    <span className="new-session__path">{projectLabel}</span>
+                    title={cloudTarget ? selectedCloudProject?.repo ?? t.project : directory ? `${host?.displayName ?? t.computer}:${directory}` : t.selectProject}>
+                    {!cloudTarget && <FolderIcon size={14} />}
+                    <span className="new-session__path">{cloudTarget ? cloudLabel : projectLabel}</span>
                     {chevron}
                   </button>
                 </div>
@@ -1999,30 +2501,41 @@ export function NewSessionPage({
                     </button>
                   </div>
                 ) : null}
-                {context?.initialWorktreeStatusLabel ? (
+                {!cloudTarget && context?.initialWorktreeStatusLabel ? (
                   <span className="new-session__tag" data-testid="new-session-target-column">
                     {language === "zh-CN" ? "目标列" : "Column"} · {context.initialWorktreeStatusLabel}
                   </span>
                 ) : null}
               </div>
-              <ComposerIdleScene eligible={visible && !busy && !hasFirstMessage && panel === null} />
+              {cloudStatus ?? <ComposerIdleScene eligible={visible && !busy && !hasFirstMessage && panel === null} />}
             </div>
           </form>
           {/* Commit and model pickers have their own forms. Keep their submits separate. */}
           {hostMenu}
           {projectMenu}
+          {cloudProjectMenu}
           {checkoutMenu}
           {optionsMenu}
           {agentMenu}
           {permissionMenu}
         </div>
       </div>
+      {visible && cloudTarget && cloudDialog ? (
+        <CloudProjectDialog action={cloudDialog} projects={cloudProjects.projects ?? []} t={t} zh={zh} onPickDirectory={onPickLocalDirectory}
+          onClose={() => setCloudDialog(undefined)}
+          onChange={(id, saved) => {
+            cloudProjects.change(id, saved);
+            if (cloudDialog.kind === "add" || cloudProjectId === id) selectCloudProject(saved?.id);
+            setCloudDialog(undefined);
+          }} />
+      ) : null}
       <CreateProjectModal
         open={createProjectOpen}
         language={language}
-        initialTab={localHost || !serverEntriesAll.length ? "local" : "remote"}
+        localOnly={Boolean(cloudTarget)}
+        initialTab={isLocalTarget || !serverEntriesAll.length ? "local" : "remote"}
         remoteHosts={serverEntriesAll}
-        initialHostId={!localHost ? hostId : undefined}
+        initialHostId={!isLocalTarget ? hostId : undefined}
         onPickLocalFolder={pickLocalDirectory}
         onListRemoteDirectory={onListDirectory}
         onSelectRemoteFolder={selectDirectory}

@@ -11,6 +11,8 @@ import { describe, expect, it, type TestContext } from "vitest";
 import type { HostRecord } from "../../shared/contracts";
 import type { SshAskpassService } from "../hosts/ssh-askpass";
 import { KeychainSshRunner } from "../remote";
+// @ts-expect-error Shared CLI manifest builder has no declaration file.
+import { createBuildManifest } from "../../../scripts/remote-daemon/daemon-build-inputs.mjs";
 import { RemoteDaemonArtifacts, parseRemoteDaemonManifest } from "./remote-daemon-artifacts";
 import {
   RemoteDaemonError,
@@ -135,6 +137,29 @@ type Fixture = {
   installer: (artifacts: RemoteDaemonArtifacts, options?: Partial<ConstructorParameters<typeof RemoteDaemonInstaller>[0]>) => RemoteDaemonInstaller;
   root: string;
 };
+
+async function buildDarwinDaemon(scratch: string, target: "darwin-arm64" | "darwin-x64"): Promise<RemoteDaemonArtifacts> {
+  const stage = join(scratch, "rust");
+  mkdirSync(stage);
+  const executable = join(stage, "moshi-daemon");
+  // Keep the real Rust command line (moshi-daemon daemon ...) visible to ps.
+  writeFileSync(executable, `#!${process.execPath}
+if (process.argv[2] === 'version') process.exit(0)
+if (process.argv[2] !== 'daemon') process.exit(2)
+${FAKE_DAEMON}`, { mode: 0o755 });
+  const file = `moshi-daemon-${target}.tar.gz`;
+  const path = join(scratch, file);
+  await archive(file, stage, path);
+  const rust = {
+    sourceHash: "a".repeat(64), executableSha256: sha256(executable),
+    daemon: { file, sha256: sha256(path), size: statSync(path).size },
+  };
+  const manifest = createBuildManifest({
+    version: "1.0.0", release: true, protocolVersion: 1, epoch: "1", targets: { [target]: { rust } },
+  });
+  writeFileSync(join(scratch, "manifest.json"), JSON.stringify(manifest));
+  return RemoteDaemonArtifacts.load(scratch);
+}
 
 /**
  * A "remote host" on this machine: a stand-in ssh that runs the serialized remote command with
@@ -377,6 +402,7 @@ describe.concurrent("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
   it("refuses hosts it cannot serve, with the reason", async (context) => {
     const cases: [Parameters<typeof fixture>[1], string][] = [
       [{ os: "Darwin" }, "unsupported-os"],
+      [{ os: "FreeBSD" }, "unsupported-os"],
       [{ machine: "armv7l" }, "unsupported-arch"],
       [{ machine: "aarch64" }, "unsupported-arch"], // this build has only linux-x64
       [{ libc: "glibc 2.17" }, "glibc-too-old"],
@@ -385,6 +411,11 @@ describe.concurrent("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
       const f = fixture(context, facts);
       const installer = f.installer(await f.build("1.0.0"));
       await expect(installer.install(host)).rejects.toMatchObject({ code });
+      if (facts?.os === "Darwin") {
+        expect(await installer.probeReadOnly(host)).toMatchObject({
+          supported: false, unsupportedReason: "This Moshi build has no remote daemon for macOS (darwin-x64)",
+        });
+      }
       expect(f.uploads).toEqual([]);
     }));
     for (const check of checks) if (check.status === "rejected") throw check.reason;
@@ -394,6 +425,64 @@ describe.concurrent("RemoteDaemonInstaller", { timeout: 30_000 }, () => {
     expect(installer.unsupportedReason({ ...probe, libc: { kind: "musl", version: "1.2", raw: "musl" } })?.code).toBe("unsupported-libc");
     expect(installer.unsupportedReason({ ...probe, exec: false })?.code).toBe("noexec");
     expect(installer.unsupportedReason({ ...probe, tools: ["tar", "gzip"] })?.code).toBe("missing-tool");
+  });
+
+  it.for([
+    { machine: "arm64", arch: "arm64", target: "darwin-arm64" },
+    { machine: "x86_64", arch: "x64", target: "darwin-x64" },
+  ] as const)("manages the Rust-only $target daemon with the default Node preference", async ({ machine, arch, target }, context) => {
+    const f = fixture(context, { os: "Darwin", machine });
+    writeFileSync(join(f.scratch, "bin", "busctl"), "#!/bin/sh\necho 'b true'\n", { mode: 0o755 });
+    const artifacts = await buildDarwinDaemon(f.scratch, target);
+    const { installId } = artifacts.target(target, "rust");
+    const installer = f.installer(artifacts);
+    expect(installer.engine).toBe("node");
+    expect(await installer.probeReadOnly(host)).toMatchObject({
+      os: "Darwin", arch, libc: { raw: "darwin" }, supported: true, daemonEngine: "rust",
+    });
+    expect(existsSync(f.root)).toBe(false);
+    const probe = await installer.probe(host);
+    expect(probe).toMatchObject({ os: "Darwin", arch, libc: { raw: "darwin" }, killUserProcesses: "unset", linger: false });
+    expect(installer.unsupportedReason(probe)).toBeNull();
+    const otherArch = arch === "arm64" ? "x64" : "arm64";
+    expect(installer.unsupportedReason({ ...probe, arch: otherArch })).toMatchObject({
+      code: "unsupported-arch", message: `This Moshi build has no darwin-${otherArch} rust daemon`,
+    });
+
+    const profile = "moshi-hub";
+    const { installation, start } = await installer.ensure(host, profile);
+    const endpointName = `moshi-v1-${installId}`;
+    const bridge = { kind: "rust", executable: join(f.root, "versions", installId, "moshi-daemon") };
+    expect(installation).toMatchObject({ target, engine: "rust", installId, endpointName, bridge, uploaded: { runtime: false, daemon: true } });
+    expect(start).toMatchObject({ status: "started", ready: { daemonVersion: installId } });
+    const { pid } = start.ready;
+    expect((await installer.ensure(host, profile, "node")).start).toMatchObject({ status: "running", ready: { pid } });
+    expect(f.uploads).toEqual([expect.stringMatching(/\.daemon\.tar\.gz$/u)]);
+    expect(existsSync(join(f.root, "runtimes"))).toBe(false);
+    expect(await installer.probeReadOnly(host)).toMatchObject({ installedVersions: [installId], runningDaemons: [{ profile, endpointName, pid }] });
+    expect(await installer.endpoints(host, profile)).toMatchObject([
+      { endpointName, installId, engine: "rust", state: "live", pid, bridge, ready: start.ready },
+    ]);
+    expect(await installer.readToken(host, profile, endpointName, start.ready)).toBe(`token-of-${installId}-${pid}`);
+
+    // A reused PID must only protect the proxy with the current launch nonce.
+    const proxies = join(start.runtimeDir, "mcp-proxies");
+    mkdirSync(proxies);
+    for (const [id, launchNonce] of [["current", start.ready.launchNonce], ["previous", "old-nonce"]]) {
+      writeFileSync(join(proxies, `${id}.json`), JSON.stringify({ pid, launchNonce, engine: "rust", socketPath: join(proxies, `${id}.sock`) }));
+    }
+    expect(await installer.cleanup(host, profile)).toEqual(["mcp-proxies/previous.json"]);
+    expect(existsSync(join(proxies, "current.json"))).toBe(true);
+    expect(await installer.stop(host, profile)).toEqual({ stopped: true, pid, killed: false });
+    expect(await installer.endpoints(host, profile)).toEqual([]);
+
+    // Simulate leftovers after a crash, then prune with no running process protecting this install.
+    writeFileSync(join(start.runtimeDir, `${endpointName}.pid`), JSON.stringify({ pid, launchNonce: start.ready.launchNonce }));
+    writeFileSync(join(start.runtimeDir, `${endpointName}.token`), "stale");
+    expect((await installer.cleanup(host, profile)).sort()).toEqual(["mcp-proxies/current.json", `${endpointName}.pid`, `${endpointName}.token`]);
+    mkdirSync(join(f.root, "versions", "old"));
+    expect(await installer.prune(host)).toEqual({ removedVersions: ["old"], removedRuntimes: [], keptRunning: [] });
+    expect((await installer.list(host)).installedVersions).toEqual([installId]);
   });
 
   it("never installs into the home directory or beside the hooks' files", async (context) => {
