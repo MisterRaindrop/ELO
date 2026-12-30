@@ -6,7 +6,7 @@
 //                                                 a pty.node built for that architecture
 //     node-v<node>-linux-<arch>.tar.gz            the pinned official Node (bin/node and LICENSE)
 //     moshi-daemon-rust-<version>-linux-<arch>.tar.gz  static musl moshi-daemon
-//     moshi-daemon-rust-<version>-darwin-<arch>.tar.gz  ad-hoc signed macOS moshi-daemon
+//     moshi-daemon-rust-<version>-darwin-<arch>.tar.gz  signed macOS moshi-daemon
 //     manifest.json                               per-engine install identities and checksums
 //     SHA256SUMS
 //
@@ -18,8 +18,8 @@
 // supported by this build.
 //
 // Every input is hash-checked: Node and its headers against node-runtime-pin.json, node-pty and
-// node-addon-api against package-lock.json. The tarballs are packed reproducibly (see
-// build-in-container.sh), so the same source gives the same daemon tarball.
+// node-addon-api against package-lock.json. Packing is deterministic for identical executable
+// bytes. Developer ID signing adds a secure timestamp before the Darwin archive is hashed.
 //
 // Usage: node scripts/remote-daemon/build-remote-daemon.mjs [--arch x64,arm64] [--release]
 //          [--engine node|rust|all] [--version <v>] [--out <dir>] [--force]
@@ -35,13 +35,14 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
+import afterSign from "../after-sign.cjs";
 import {
   checkDaemonBundles, computeDaemonSourceHash, createBuildManifest, daemonBuildInputs,
-  normalizeRemoteDaemonManifest, REMOTE_TARGETS,
+  DARWIN_REMOTE_TARGETS, normalizeRemoteDaemonManifest, REMOTE_TARGETS,
 } from "./daemon-build-inputs.mjs";
 export { computeDaemonSourceHash, createBuildManifest, checkRemoteDaemonRelease } from "./daemon-build-inputs.mjs";
 
@@ -271,7 +272,32 @@ async function toolchainImage(arch) {
   return tag;
 }
 
-export function canReuseReleaseBundles(checkout, options) {
+function verifyCachedDarwinDaemons(out, manifest, run, inspect) {
+  // electron-builder ships every tarball, including other architectures left by a wider build.
+  const archives = new Set();
+  for (const target of DARWIN_REMOTE_TARGETS) {
+    const files = manifest.targets[target]?.rust;
+    if (!files) continue;
+    archives.add(files.daemon.file);
+    const bytes = execFileSync("tar", ["-xOzf", join(out, files.daemon.file), "moshi-daemon"], {
+      maxBuffer: 64 * 1024 * 1024, stdio: "pipe",
+    });
+    if (createHash("sha256").update(bytes).digest("hex") !== files.executableSha256) return false;
+    const dir = mkdtempSync(join(tmpdir(), "elo-daemon-verify-"));
+    try {
+      const binary = join(dir, "moshi-daemon");
+      writeFileSync(binary, bytes, { mode: 0o700 });
+      const details = afterSign.verifyRustDaemonSignature(binary, run, inspect);
+      if (!afterSign.hasTimestampedDeveloperId(details)) return false;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const darwinArchive = /^moshi-daemon-rust-.+-darwin-(arm64|x64)\.tar\.gz$/u;
+  return readdirSync(out).every((file) => !darwinArchive.test(file) || archives.has(file));
+}
+
+export function canReuseReleaseBundles(checkout, options, { env = process.env, run, inspect } = {}) {
   if (options.force || !options.release) return false;
   if (!options.darwinOnly && (options.engine !== "all" || options.arches.length !== 2)) return false;
   const arches = options.darwinArches?.length ? options.darwinArches : options.darwinOnly ? [hostArch] : [];
@@ -280,7 +306,11 @@ export function canReuseReleaseBundles(checkout, options) {
     for (const arch of arches) required.push(`darwin-${arch}`);
     const manifest = checkDaemonBundles(checkout, options.out, required);
     // Legacy releases only contain Node. An explicit version must still pass buildVersion.
-    return manifest.schema === 2 && buildVersion(options, manifest.version) === manifest.version;
+    if (manifest.schema !== 2 || buildVersion(options, manifest.version) !== manifest.version) return false;
+    if (env.MOSHI_SIGNED === "1" && arches.length) {
+      return verifyCachedDarwinDaemons(options.out, manifest, run, inspect);
+    }
+    return true;
   } catch {
     return false;
   }
@@ -569,12 +599,46 @@ export function packDeterministicTarGz(entryName, binaryBytes, epochSeconds) {
   return gz;
 }
 
+function listSigningIdentities() {
+  return execFileSync("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"], {
+    encoding: "utf8", stdio: "pipe",
+  });
+}
+
+export function resolveDarwinSigningIdentity(env = process.env, findIdentity = listSigningIdentities) {
+  if (env.MOSHI_SIGNED !== "1") return "-";
+  const configured = env.CSC_NAME?.trim();
+  if (configured === "-") throw new Error("MOSHI_SIGNED=1 requires a Developer ID Application identity. Remove CSC_NAME=-.");
+  if (configured) return configured;
+  let identities;
+  try {
+    identities = findIdentity();
+  } catch (cause) {
+    throw new Error("Cannot query the Keychain for a Developer ID Application signing identity", { cause });
+  }
+  const identity = /"(Developer ID Application: [^"\r\n]+)"/u.exec(identities)?.[1];
+  if (!identity) throw new Error("MOSHI_SIGNED=1 requires a Developer ID Application signing identity in the Keychain or CSC_NAME");
+  return identity;
+}
+
+export function signDarwinBinary(staged, identity, run = execFileSync, inspect = spawnSync) {
+  if (identity === "-") {
+    run("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", staged], { stdio: "pipe" });
+    return;
+  }
+  const details = afterSign.signRustDaemon(staged, identity, undefined, run, inspect);
+  if (!afterSign.hasTimestampedDeveloperId(details)) {
+    throw new Error(`Expected a timestamped Developer ID Application signature on ${staged}`);
+  }
+}
+
 // All native packages sign a private copy. Signing modifies the executable, so
 // validation, hashing and packaging must use the bytes after codesign.
 export function buildSignedDarwinBinary({ name, arch, targetDir, stage, epoch }) {
   if (process.platform !== "darwin") throw new Error(`Building ${name} for Darwin requires macOS`);
   const spec = DARWIN_RUST_TARGETS.find((target) => target.arch === arch);
   if (!spec) throw new Error(`Unsupported Darwin architecture: ${arch}`);
+  const identity = resolveDarwinSigningIdentity();
   const home = process.env.HOME || homedir();
   const cargo = process.env.CARGO ?? (existsSync(join(home, ".cargo/bin/cargo")) ? join(home, ".cargo/bin/cargo") : "cargo");
   mkdirSync(targetDir, { recursive: true });
@@ -591,7 +655,7 @@ export function buildSignedDarwinBinary({ name, arch, targetDir, stage, epoch })
   try {
     const staged = join(temporary, name);
     copyFileSync(join(targetDir, spec.target, "release", name), staged);
-    execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", staged], { stdio: "pipe" });
+    signDarwinBinary(staged, identity);
     const bytes = readFileSync(staged);
     assertMachO64(bytes, arch, name);
     assertRustElfPaths(bytes, home);

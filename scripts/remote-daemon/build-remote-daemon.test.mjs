@@ -16,7 +16,55 @@ function machO(cpu, type = 2) {
   return bytes;
 }
 
+const developerId = "Developer ID Application: Example (ABCD123456)";
+const signedDetails = [
+  "CodeDirectory v=20500 size=123 flags=0x10000(runtime)",
+  `Authority=${developerId}`,
+  "Timestamp=Dec 30, 2026 at 12:00:00 PM",
+].join("\n");
+
 describe("macOS remote daemon", () => {
+  it("uses ad-hoc signing only for unsigned builds and prefers an explicit release identity", () => {
+    const unexpectedLookup = () => assert.fail("unexpected Keychain lookup");
+    assert.equal(builder.resolveDarwinSigningIdentity({}, unexpectedLookup), "-");
+    assert.equal(builder.resolveDarwinSigningIdentity({ MOSHI_SIGNED: "0", CSC_NAME: developerId }, unexpectedLookup), "-");
+    assert.equal(builder.resolveDarwinSigningIdentity({ MOSHI_SIGNED: "1", CSC_NAME: "  explicit  " }, unexpectedLookup), "explicit");
+    assert.throws(() => builder.resolveDarwinSigningIdentity({ MOSHI_SIGNED: "1", CSC_NAME: "-" }, unexpectedLookup), /Developer ID Application/u);
+  });
+
+  it("selects the first Developer ID Application identity and fails closed if it is unavailable", () => {
+    const env = { MOSHI_SIGNED: "1", CSC_NAME: "  " };
+    const listed = [
+      '  1) AAAA "Apple Development: Example"',
+      '  2) BBBB "Developer ID Installer: Example"',
+      '  3) CCCC "' + developerId + '"',
+      '  4) DDDD "Developer ID Application: Other (123456ABCD)"',
+      "     4 valid identities found",
+    ];
+    assert.equal(builder.resolveDarwinSigningIdentity(env, () => listed.join("\n")), developerId);
+    assert.throws(() => builder.resolveDarwinSigningIdentity(env, () => listed.slice(0, 2).join("\n")), /Developer ID Application/u);
+    assert.throws(() => builder.resolveDarwinSigningIdentity(env, () => { throw new Error("unavailable"); }), /Keychain/u);
+  });
+
+  it("timestamps and strictly verifies Developer ID signatures before packaging", () => {
+    const calls = [];
+    const run = (program, args) => {
+      assert.equal(program, "/usr/bin/codesign");
+      calls.push(args);
+      return "";
+    };
+    const staged = "staged/moshi-daemon";
+    builder.signDarwinBinary(staged, "-", run);
+    assert.deepEqual(calls, [["--force", "--sign", "-", "--timestamp=none", staged]]);
+    calls.length = 0;
+    builder.signDarwinBinary(staged, developerId, run, () => ({ stderr: signedDetails }));
+    assert.deepEqual(calls[0], ["--force", "--options", "runtime", "--timestamp", "--sign", developerId, staged]);
+    assert.deepEqual(calls[1], ["--verify", "--strict", staged]);
+    assert.throws(() => builder.signDarwinBinary(staged, developerId, run, () => ({
+      stderr: signedDetails.replace("Timestamp=", "Signed Time="),
+    })), /timestamped Developer ID/u);
+  });
+
   it("keeps the Linux defaults, selects host or explicit Darwin arches and forces Rust for native-only builds", () => {
     const host = process.arch === "x64" ? "x64" : "arm64";
     assert.partialDeepStrictEqual(builder.parseArgs([]), {
@@ -115,7 +163,7 @@ cp "$out/fixture" "$out/$name"
       buildCore(join(dir, "core"), undefined, parseCoreArgs(["--platform", "darwin"]));
     `, dir], {
       cwd: join(import.meta.dirname, "../.."), stdio: "pipe",
-      env: { ...process.env, CARGO: cargo, CARGO_TARGET_DIR: join(dir, "target"), SOURCE_DATE_EPOCH: "0",
+      env: { ...process.env, MOSHI_SIGNED: "0", CARGO: cargo, CARGO_TARGET_DIR: join(dir, "target"), SOURCE_DATE_EPOCH: "0",
         TMPDIR: dir, CLANG_MODULE_CACHE_PATH: join(dir, "modules") },
     });
     for (const [subdir, name] of [["daemon", "moshi-daemon"], ["uplink", "elo-uplink"], ["core", "elo-core"]]) {
@@ -258,7 +306,7 @@ describe("remote daemon publication", () => {
     await publish();
     const first = readManifest();
     assert.deepEqual(Object.keys(first.targets), ["darwin-arm64"]);
-    assert.equal(builder.canReuseReleaseBundles(join(import.meta.dirname, "../.."), options), true);
+    assert.equal(builder.canReuseReleaseBundles(join(import.meta.dirname, "../.."), options, { env: {} }), true);
     const linux = builder.createBuildManifest({
       version: first.version, release: true, protocolVersion: first.protocolVersion, epoch: "1",
       pin: { version: "24.22.3", glibcFloor: "2.28" }, nodePtyVersion: "1.1.0",
@@ -412,6 +460,54 @@ const node = {
 const rust = { sourceHash: node.sourceHash, daemon: archive("rust.tar.gz", "b"), executableSha256: node.executableSha256 };
 
 describe("remote manifest identities", () => {
+  it("checks the archived daemon signature even when the release manifest and hashes match", () => {
+    const { root, put } = sourceFixture();
+    const out = join(root, "out", "remote-daemon");
+    const options = builder.parseArgs(["--release", "--out", out, "--darwin-only", "--darwin", "arm64"]);
+    const bytes = machO(0x0100000c);
+    const file = "moshi-daemon-rust-0.9.0-darwin-arm64.tar.gz";
+    const gz = builder.packDeterministicTarGz("moshi-daemon", bytes, 0);
+    const files = {
+      sourceHash: builder.computeDaemonSourceHash(root, "rust"),
+      daemon: { file, size: gz.length, sha256: createHash("sha256").update(gz).digest("hex") },
+      executableSha256: createHash("sha256").update(bytes).digest("hex"),
+    };
+    const manifest = builder.createBuildManifest({
+      version: "0.9.0", release: true, protocolVersion: 1, epoch: "0", targets: { "darwin-arm64": { rust: files } },
+    });
+    put("out/remote-daemon/" + file, gz);
+    put("out/remote-daemon/manifest.json", JSON.stringify(manifest));
+    const env = { MOSHI_SIGNED: "1" };
+    let staged;
+    const run = (_, args) => {
+      if (args[0] === "--verify") {
+        assert.equal(args[1], "--strict");
+        staged = args[2];
+        assert.deepEqual(readFileSync(staged), bytes);
+      }
+      return "";
+    };
+    const reuse = (stderr) => builder.canReuseReleaseBundles(root, options, { env, run, inspect: () => ({ stderr }) });
+    assert.equal(builder.canReuseReleaseBundles(root, options, { env: {} }), true);
+    assert.equal(reuse(signedDetails), true);
+    assert.ok(staged);
+    assert.equal(existsSync(staged), false);
+    for (const details of [
+      "CodeDirectory flags=0x2(adhoc)\nSignature=adhoc",
+      signedDetails.replace("Developer ID Application", "Apple Development"),
+      signedDetails.replace("0x10000(runtime)", "0x0(none)"),
+      signedDetails.replace("Timestamp=", "Signed Time="),
+    ]) {
+      assert.equal(reuse(details), false);
+      assert.equal(existsSync(staged), false);
+    }
+    assert.equal(builder.canReuseReleaseBundles(root, options, {
+      env, run: () => { throw new Error("invalid signature"); }, inspect: () => ({ stderr: signedDetails }),
+    }), false);
+    put("out/remote-daemon/moshi-daemon-rust-0.9.0-darwin-x64.tar.gz", gz);
+    assert.equal(reuse(signedDetails), false);
+  });
+
   it("reuses only complete verified releases and honors --force", () => {
     const { root, put } = sourceFixture();
     const out = join(root, "out", "remote-daemon");
@@ -442,8 +538,8 @@ describe("remote manifest identities", () => {
       files.installId = computeInstallId(manifest.version, name, "rust", manifest.protocolVersion, files);
       manifest.targets[name] = { rust: files };
       put("out/remote-daemon/manifest.json", JSON.stringify(manifest));
-      assert.equal(builder.canReuseReleaseBundles(root, native(arch)), true);
-      assert.equal(builder.canReuseReleaseBundles(root, both), arch === "x64");
+      assert.equal(builder.canReuseReleaseBundles(root, native(arch), { env: {} }), true);
+      assert.equal(builder.canReuseReleaseBundles(root, both, { env: {} }), arch === "x64");
     }
     for (const args of [["--force"], ["--engine", "node"], ["--arch", "arm64"], ["--version", "0.8.0"]]) {
       assert.equal(builder.canReuseReleaseBundles(root, builder.parseArgs(["--release", "--out", out, ...args])), false);

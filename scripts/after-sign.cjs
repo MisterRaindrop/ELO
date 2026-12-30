@@ -79,6 +79,7 @@ function verifyRustDaemonSignature(binary, run = execFileSync, inspect = spawnSy
     encoding: "utf8", stdio: "pipe",
   });
   if (entitlements.trim()) throw new Error(`Expected an entitlement-free Rust daemon signature: ${binary}`);
+  return details;
 }
 
 function signRustDaemon(binary, identity, keychain, run = execFileSync, inspect = spawnSync) {
@@ -86,7 +87,7 @@ function signRustDaemon(binary, identity, keychain, run = execFileSync, inspect 
     "--force", "--options", "runtime", identity === "-" ? "--timestamp=none" : "--timestamp",
     ...(keychain ? ["--keychain", keychain] : []), "--sign", identity, binary,
   ], { stdio: "pipe" });
-  verifyRustDaemonSignature(binary, run, inspect);
+  return verifyRustDaemonSignature(binary, run, inspect);
 }
 
 function configureRustDaemonSigning(macOptions) {
@@ -123,11 +124,13 @@ function resolveSigningAuthority(appPath) {
   return match?.[1]?.trim();
 }
 
+function hasTimestampedDeveloperId(details) {
+  return /^Authority=Developer ID Application: .+$/mu.test(details) && /^Timestamp=.*\d/mu.test(details);
+}
+
 function hasHardenedDeveloperIdSignature(targetPath) {
   const details = inspectSignature(targetPath);
-  return /^Authority=Developer ID Application:/mu.test(details)
-    && /flags=.*\(runtime\)/u.test(details)
-    && /^Timestamp=/mu.test(details);
+  return hasTimestampedDeveloperId(details) && /flags=.*\(runtime\)/u.test(details);
 }
 
 /**
@@ -301,4 +304,5 @@ module.exports.rustDaemonPath = rustDaemonPath;
 module.exports.rustBinaryPaths = rustBinaryPaths;
 module.exports.signRustDaemon = signRustDaemon;
 module.exports.verifyRustDaemonSignature = verifyRustDaemonSignature;
+module.exports.hasTimestampedDeveloperId = hasTimestampedDeveloperId;
 module.exports.configureRustDaemonSigning = configureRustDaemonSigning;
